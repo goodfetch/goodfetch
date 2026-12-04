@@ -55,33 +55,41 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 
-use goodfetch_engine::admission::Waiting;
+use goodfetch_engine::admission::{Admission, Journal, Waiting};
 use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
-use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice};
+use goodfetch_engine::runs::CompletenessReason;
+use goodfetch_fetch_tier::{
+    AttemptBytes, Choosing, HeldPlace, HttpFrom, PendingBytes, PooledSession, RunTier, TierChoice,
+};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_session_pool::{
-    Effect, LabelPools, PoolKey, PoolSettings, SendsFrom, SessionPool, Wanted,
+    Changes, Effect, PoolKey, PoolNotices, PoolSettings, SendsFrom, SessionPool, SettleOutcome,
+    Wanted,
 };
 use rusqlite::Connection;
 
+use crate::attempt_outcome::{self, Ended, Ending, Outcome};
 use crate::hooks::Hooks;
 use crate::labels;
 use crate::tier_choice::{
     AttemptPlan, ForcedOutcome, ForcedWallTest, Sampled, TierChoices, Unit, Weighed,
 };
 use crate::tier_race::Latencies;
-use crate::work_items::{Again, Changed, Claiming, Leased};
+use crate::work_items::{
+    self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
+};
 use goodfetch_frontier::revisit::{PreviousState, RevisitRow};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
 pub(crate) mod admission;
 mod asks;
+mod budget;
 mod kept;
 mod revisits;
 mod stored;
@@ -91,8 +99,27 @@ pub(crate) mod teacher;
 pub(crate) use asks::{
     Asked, Asking, Escalated, Message, PartitionCommand, PermitAsk, Question, mailbox,
 };
+use budget::AnalysisBudget;
 pub(crate) use stored::{Opening, QueuedEnd, Ran, Stored, Unkeyed, Within};
 pub(crate) use tally::Tally;
+
+/// Whether the Run's pending-analysis byte budget admits the next dispatch
+/// turn, holds it until pending bytes decrease, or detected a concurrent
+/// release during wake arming and asks the loop to re-check immediately
+/// (spec #2194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnalysisAdmission {
+    /// Budget admits dispatch (or dispatch is currently gated on something
+    /// else); any pending wake flag has been disarmed.
+    Allowed,
+    /// Budget cannot admit the next attempt; the wake flag is armed and the
+    /// caller should wait on [`RunState::wait_for_analysis_budget`].
+    Held,
+    /// Pending bytes dropped between the initial check and arming the wake;
+    /// the wake flag has been disarmed and the caller should loop immediately
+    /// to attempt dispatch.
+    RetryCheck,
+}
 
 /// Why the crawl's Run state did not take an operation.
 #[derive(Debug, thiserror::Error)]
@@ -159,6 +186,10 @@ pub(crate) struct Drawn {
     /// and none is open, and the attempt's Session reads them from its own
     /// transport, which never happens to a pool that holds a login.
     pub(crate) site_files: Option<DrawnSession>,
+    /// Per-attempt byte ledger (holding the upfront `all_bodies` reservation
+    /// when `crawl.analysis.budget_scope` is `all_bodies`, or an unreserved
+    /// ledger under `waiting`; spec #2194).
+    pub(crate) attempt_bytes: goodfetch_fetch_tier::AttemptBytes,
 }
 
 /// What the Run's settings say of a draw, resolved as the Run opened, and
@@ -399,6 +430,65 @@ pub(crate) struct RunState {
     /// Work items that already received one free sample-comparison
     /// re-admission after a transport refusal (#2419; ADR 0093; #1145).
     transport_refusals: BTreeSet<String>,
+    /// Per-Run pending-analysis byte budget gating Lease issuance (spec #2194).
+    analysis_budget: AnalysisBudget,
+}
+
+/// The Sessions an ended attempt held, passed to [`RunState::settle_sessions`].
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptSessions<'a> {
+    pub(crate) session: &'a ServingSession,
+    pub(crate) escalated: Option<&'a ServingSession>,
+    pub(crate) transport: Option<&'a ServingSession>,
+    pub(crate) site_files: Option<&'a ServingSession>,
+    pub(crate) transport_answered: bool,
+}
+
+/// Cloneable handle for queueing attempt outcomes and lost-outcome fallbacks
+/// from detached settlement futures without exposing [`Stored`].
+#[derive(Clone)]
+pub(crate) struct OutcomeWriter(Stored);
+
+impl OutcomeWriter {
+    /// Builds a [`attempt_outcome::DiscoveredFeeds`] bundle when feeds were
+    /// discovered on a committed page.
+    pub(crate) fn discovered_feeds(
+        &self,
+        feeds: Vec<String>,
+        label: String,
+    ) -> Option<attempt_outcome::DiscoveredFeeds> {
+        self.0.discovered_feeds(feeds, label)
+    }
+
+    /// Builds an [`Ending::Source`] for a completed sitemap or syndication read.
+    pub(crate) fn source_read(
+        &self,
+        attempt: AttemptKey<String>,
+        document: attempt_outcome::SourceDocument,
+        options: attempt_outcome::SourceReadOptions,
+    ) -> Ending {
+        self.0.source_read(attempt, document, options)
+    }
+
+    /// Queues an ended attempt's [`Outcome`] on the run-state writer.
+    pub(crate) async fn end(&self, outcome: Outcome) -> QueuedEnd {
+        self.0.end(outcome).await
+    }
+
+    /// Ends an attempt whose primary outcome job failed.
+    pub(crate) async fn end_lost(
+        &self,
+        attempt: AttemptKey<String>,
+        unsuccessful: Unsuccessful,
+        ended_at: SystemTime,
+    ) -> Result<Ran<(Ended, Changed)>, StateError> {
+        self.0.end_lost(attempt, unsuccessful, ended_at).await
+    }
+
+    /// Commits acknowledged by the run-state writer so far.
+    pub(crate) fn commits(&self) -> u64 {
+        self.0.commits()
+    }
 }
 
 /// A claim queued with the run-state writer: answers the IDs it did not
@@ -429,6 +519,7 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
         }
     }
 
@@ -451,6 +542,100 @@ impl RunState {
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
+            analysis_budget: AnalysisBudget::unlimited(),
+        }
+    }
+
+    /// Configures the Run's pending-analysis byte budget from `pending`.
+    pub(crate) fn configure_analysis_budget(&mut self, pending: PendingBytes) {
+        self.analysis_budget = AnalysisBudget::of(
+            pending.scope(),
+            pending.max_pending_bytes(),
+            pending.max_body_size(),
+            pending,
+        );
+    }
+
+    /// How many bodies the next attempt to dispatch needs reserved together
+    /// under the analysis byte budget: the next undrawn item's plan when one
+    /// waits, 2 when tier racing is enabled and two bodies fit in an empty
+    /// budget, else 1.
+    pub(crate) fn needed_analysis_bodies(&self, races: bool) -> u64 {
+        if !self.undrawn.is_empty() {
+            self.next_undrawn_bodies()
+        } else if races && self.analysis_budget.fits_when_empty(2) {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Checks whether the pending-analysis byte budget admits an attempt
+    /// needing `needed_bodies` when `active_in_flight` attempts are active and
+    /// the loop `can_dispatch`, maintaining the Dekker arm/recheck/disarm wake
+    /// protocol so no budget release is missed between check and select.
+    pub(crate) fn check_analysis_admission(
+        &self,
+        active_in_flight: usize,
+        needed_bodies: u64,
+        can_dispatch: bool,
+    ) -> AnalysisAdmission {
+        if !can_dispatch {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::Allowed;
+        }
+        if self
+            .analysis_budget
+            .allows_plan(active_in_flight, needed_bodies)
+        {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::Allowed;
+        }
+        self.analysis_budget.arm_wake();
+        if self
+            .analysis_budget
+            .allows_plan(active_in_flight, needed_bodies)
+        {
+            self.analysis_budget.disarm_wake();
+            return AnalysisAdmission::RetryCheck;
+        }
+        AnalysisAdmission::Held
+    }
+
+    /// Resolves when pending analysis bytes decrease after
+    /// [`check_analysis_admission`](Self::check_analysis_admission) returned
+    /// [`AnalysisAdmission::Held`].
+    pub(crate) async fn wait_for_analysis_budget(&self) {
+        self.analysis_budget.notified().await;
+    }
+
+    /// How many new Leases (each holding `bodies_per_lease` bodies together)
+    /// the pending-analysis byte budget admits now, capped by `room`, given
+    /// `in_flight` active attempts.
+    pub(crate) fn max_analysis_leases(
+        &self,
+        in_flight: usize,
+        room: usize,
+        bodies_per_lease: u64,
+    ) -> usize {
+        self.analysis_budget
+            .max_leases(in_flight, room, bodies_per_lease)
+    }
+
+    /// Pre-reserves analysis budget slots for up to `count` attempts before
+    /// claiming or redrawing: undrawn items use their planned body count in
+    /// queue order, while fresh claims reserve `bodies_per_lease` bodies each.
+    pub(crate) fn reserve_analysis_leases(
+        &self,
+        count: usize,
+        bodies_per_lease: u64,
+    ) -> Vec<AttemptBytes> {
+        if self.undrawn.is_empty() {
+            std::iter::from_fn(|| self.analysis_budget.try_reserve(bodies_per_lease, false))
+                .take(count)
+                .collect()
+        } else {
+            self.reserve_undrawn(count)
         }
     }
 
@@ -469,23 +654,130 @@ impl RunState {
 
     /// How many proxy-tier escalations or rotations `work_item` has used
     /// so far in this Run.
-    pub(crate) fn escalations_used(&self, work_item: &str) -> usize {
+    fn escalations_used(&self, work_item: &str) -> usize {
         self.escalations.get(work_item).copied().unwrap_or_default()
     }
 
     /// Records one proxy-tier escalation or rotation for `work_item`.
-    pub(crate) fn record_escalation(&mut self, work_item: &str) {
+    fn record_escalation(&mut self, work_item: &str) {
         *self.escalations.entry(work_item.to_owned()).or_default() += 1;
     }
 
     /// Drops the escalation counter for `work_item` once it ends.
-    pub(crate) fn clear_escalations(&mut self, work_item: &str) {
+    fn clear_escalations(&mut self, work_item: &str) {
         self.escalations.remove(work_item);
     }
 
-    /// What is still the run file's, as the loop reads and writes it.
-    pub(crate) fn stored(&self) -> &Stored {
-        &self.stored
+    /// Returns a cloneable [`OutcomeWriter`] handle for detached settlement
+    /// futures.
+    pub(crate) fn outcome_writer(&self) -> OutcomeWriter {
+        OutcomeWriter(self.stored.clone())
+    }
+
+    /// Where the delivery loop hears what the end of a batch moved of the
+    /// crawl's pending requests.
+    pub(crate) fn taught(&self) -> Arc<teacher::Taught> {
+        self.stored.taught()
+    }
+
+    /// The Frontier's invariants, where the crawl's pages note what they
+    /// teach.
+    pub(crate) fn frontier(&self) -> Arc<goodfetch_frontier::Invariants> {
+        self.stored.frontier()
+    }
+
+    /// Removes forgotten `identities` from the Frontier's unwritten visit
+    /// cache, if active.
+    pub(crate) fn forget_unwritten_visits(&self, identities: &[String]) {
+        if let Some(unwritten) = self.stored.frontier().unwritten() {
+            unwritten.forget(identities);
+        }
+    }
+
+    /// The crawl's `revisit.forget_after` window in milliseconds, if enabled.
+    pub(crate) fn forget_after_ms(&self) -> Option<u64> {
+        self.stored.frontier().forget_after_ms()
+    }
+
+    /// Commits acknowledged by the run-state writer so far.
+    pub(crate) fn commits(&self) -> u64 {
+        self.stored.commits()
+    }
+
+    /// The [`PartitionRouter`] attached to this crawl's invariants, if this Run
+    /// is a Partition of a Partitioned crawl (ADR 0054).
+    pub(crate) fn partition_router(&self) -> Option<&Arc<dyn crate::partition::PartitionRouter>> {
+        self.stored.partition_router()
+    }
+
+    /// Exports and removes moving `domains` from the sealed run file and
+    /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
+    pub(crate) async fn export_and_remove_domains(
+        &self,
+        domains: Vec<String>,
+    ) -> Result<(Vec<crate::partition::DomainHandoffSnapshot>, Tally), StateError> {
+        self.stored.export_and_remove_domains(domains).await
+    }
+
+    /// Installs a handed-off domain's snapshot into this Partition's run file
+    /// (ADR 0054).
+    pub(crate) async fn install_domain_handoff(
+        &self,
+        snapshot: crate::partition::DomainHandoffSnapshot,
+    ) -> Result<stored::Given, StateError> {
+        self.stored.install_domain_handoff(snapshot).await
+    }
+
+    /// Lists every distinct domain key persisted in the sealed run file
+    /// (ADR 0054 and ADR 0142).
+    pub(crate) async fn distinct_domains(&self) -> Result<Vec<String>, StateError> {
+        self.stored.distinct_domains().await
+    }
+
+    /// Flushes any accumulated tier-choice counts to the run file.
+    pub(crate) async fn flush_counted(&self, counted: Counted) -> Result<(), StateError> {
+        self.stored.count(counted).await
+    }
+
+    /// Closes the crawl's intake when no work item is pending or leased.
+    pub(crate) async fn close_if_drained(
+        &self,
+        counted: Counted,
+        unwritten: (Failure, u32),
+        ended_at: SystemTime,
+    ) -> Result<(Option<Vec<CompletenessReason>>, Changed), StateError> {
+        self.stored
+            .close_if_drained(counted, unwritten, ended_at)
+            .await
+    }
+
+    /// Returns leased work items to pending without counting them.
+    pub(crate) async fn release(&self) -> Result<(), StateError> {
+        self.stored.release().await
+    }
+
+    /// Writes `journal`, what the per-domain queues changed.
+    pub(crate) async fn journal(&self, journal: Journal) -> Result<(), StateError> {
+        self.stored.journal(journal).await
+    }
+
+    /// Keys any unkeyed pending work items, offering each to `admission` and
+    /// sealing keyed rounds.
+    pub(crate) async fn key_unkeyed(
+        &self,
+        admission: &mut Admission,
+        found: Unkeyed,
+    ) -> Result<bool, StateError> {
+        self.stored.key_unkeyed(admission, found).await
+    }
+
+    /// Leases and fails each unsent work item whose site refused it.
+    pub(crate) async fn end_unsent(
+        &self,
+        unsent: Vec<(String, Failure)>,
+        ended_at: SystemTime,
+    ) -> Result<Ran<Changed>, StateError> {
+        self.stored.end_unsent(unsent, ended_at).await
     }
 
     /// The pending work items of `key`, or of every key when `None`, at
@@ -511,8 +803,7 @@ impl RunState {
         let mut waiting = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.waiting(key.as_deref(), read)
         } else {
-            self.stored.lease_read();
-            self.stored.waiting(key.clone(), read).await?
+            self.stored.waiting(key.clone(), read, true).await?
         };
         waiting.retain(|waiting| !self.kept.holds(&waiting.id));
         let mut known: HashSet<String> = waiting.iter().map(|waiting| waiting.id.clone()).collect();
@@ -541,7 +832,6 @@ impl RunState {
         let pending = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.pending(read)
         } else {
-            self.stored.lease_read();
             self.stored.pending(read).await?
         };
         Ok(pending.iter().any(|id| !self.kept.holds(id)))
@@ -814,7 +1104,7 @@ impl RunState {
             )
             .expect("invariant: a draw that holds a place always draws a Session");
         self.drawn_session(
-            (&escalated.labels.pools, &escalated.pool),
+            (&escalated.labels, &escalated.pool),
             session,
             (SendsFrom::Browser, escalated.place.clone()),
         )
@@ -845,23 +1135,23 @@ impl RunState {
         charging: &RunCharging,
         charges: UnjournaledCharges,
         asked: Vec<(String, String)>,
+        mut reserved_bytes: Vec<AttemptBytes>,
         drawing: &Drawing<'_>,
     ) -> Result<Vec<Drawn>, StateError> {
         let leased = self.leasable(asked).await?;
-        let claim = charging.queue_charged(charges, self.claim(&leased)).await?;
-        if self.stored.claims_first() {
-            // Each claim is in the file before its fetch, as each attempt's
-            // own batch promises: one page wait (`F2.page_waits.full`).
-            self.stored.waited(leased.len());
-            let answered = claim.await;
-            self.claiming(Box::pin(std::future::ready(answered)), &leased);
-        } else {
-            self.claiming(Box::pin(claim), &leased);
-        }
+        let job = self.claim(&leased);
+        let claim = self
+            .stored
+            .queue_claim(charging, charges, leased.len(), job)
+            .await?;
+        self.claiming(claim, &leased);
         let mut drawn = Vec::with_capacity(leased.len());
         for leased in leased {
             let planned = self.plan(drawing, leased);
-            match self.draw(drawing, planned) {
+            let attempt_bytes = reserved_bytes.pop().expect(
+                "invariant: caller pre-reserved one AttemptBytes per asked work item before claiming",
+            );
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => self.undrawn.push_back(*waits),
             }
@@ -869,19 +1159,38 @@ impl RunState {
         Ok(drawn)
     }
 
+    /// Pre-reserves analysis budget slots for up to `room` undrawn work items
+    /// in queue order before calling [`redraw`](Self::redraw).
+    fn reserve_undrawn(&self, room: usize) -> Vec<AttemptBytes> {
+        let mut reserved = Vec::new();
+        for planned in self.undrawn.iter().take(room) {
+            let (bodies, keep) = chosen_bodies(&planned.chosen);
+            let Some(bytes) = self.analysis_budget.try_reserve(bodies, keep) else {
+                break;
+            };
+            reserved.push(bytes);
+        }
+        reserved
+    }
+
     /// Draws again, in the order they were leased, the Sessions of at most
-    /// `room` work items whose request waits for a Session of the browser
-    /// client to have room or for a browser-page place (#2178): those
-    /// drawn now, each still waiting kept in its turn.
-    pub(crate) fn redraw(&mut self, drawing: &Drawing<'_>, room: usize) -> Vec<Drawn> {
+    /// `reserved_bytes.len()` work items whose request waits for a Session of
+    /// the browser client to have room or for a browser-page place (#2178):
+    /// those drawn now, each still waiting kept in its turn.
+    pub(crate) fn redraw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        reserved_bytes: Vec<AttemptBytes>,
+    ) -> Vec<Drawn> {
+        let mut reserved = reserved_bytes.into_iter();
         let mut drawn = Vec::new();
         let mut still = VecDeque::with_capacity(self.undrawn.len());
         while let Some(planned) = self.undrawn.pop_front() {
-            if drawn.len() == room {
+            let Some(attempt_bytes) = reserved.next() else {
                 still.push_back(planned);
                 continue;
-            }
-            match self.draw(drawing, planned) {
+            };
+            match self.draw(drawing, planned, attempt_bytes) {
                 Ok(one) => drawn.push(one),
                 Err(waits) => still.push_back(*waits),
             }
@@ -894,6 +1203,14 @@ impl RunState {
     /// ([`redraw`](Self::redraw)).
     pub(crate) fn undrawn(&self) -> usize {
         self.undrawn.len()
+    }
+
+    /// How many bodies the next undrawn work item's plan holds together (or 1
+    /// when none is undrawn).
+    fn next_undrawn_bodies(&self) -> u64 {
+        self.undrawn
+            .front()
+            .map_or(1, |planned| chosen_bodies(&planned.chosen).0)
     }
 
     /// The domain keys of the leased work items waiting for a Session of
@@ -980,7 +1297,6 @@ impl RunState {
         } else if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.leasable(&unread)
         } else {
-            self.stored.lease_read();
             self.stored
                 .leasable(unread)
                 .await?
@@ -1024,14 +1340,22 @@ impl RunState {
         &mut self,
         leased: &[Leased],
     ) -> impl FnOnce(&Connection) -> rusqlite::Result<Vec<String>> + Send + 'static {
-        let claims = leased
+        let claims: Vec<Claiming> = leased
             .iter()
             .map(|leased| Claiming {
                 key: leased.attempt_key().owned(),
                 revisit: leased.is_revisit,
             })
             .collect();
-        Stored::claim(claims, (self.pool.changes(), self.learned.counted()))
+        let changes = self.pool.changes();
+        let counted = self.learned.counted();
+        move |connection| {
+            if !changes.is_empty() {
+                changes.write(connection)?;
+            }
+            counted.write(&BatchWriter::over(connection))?;
+            work_items::claim(connection, &claims)
+        }
     }
 
     /// Takes `claim`, the queued [`claim`](Self::claim) of `leased`, which
@@ -1044,9 +1368,75 @@ impl RunState {
         }
     }
 
-    /// The Session pool.
-    pub(crate) fn pool(&mut self) -> &mut SessionPool {
-        &mut self.pool
+    /// Drains session-rotation warnings and retired closable session IDs from
+    /// the Session pool.
+    pub(crate) fn drain_pool_notices(&mut self) -> PoolNotices {
+        self.pool.drain_notices()
+    }
+
+    /// Marks `domain_key` as moved to the browser tier in the Session pool
+    /// (ADR 0021).
+    pub(crate) fn moved_to_browser(&mut self, domain_key: &str) {
+        self.pool.moved_to_browser(domain_key);
+    }
+
+    /// Settles every Session an attempt held and answers the pool's changes and
+    /// whether the request should be re-admitted on the replacement Session
+    /// without spending `crawl.retry.max` (ADR 0021; spec #600).
+    pub(crate) fn settle_sessions(
+        &mut self,
+        sessions: AttemptSessions<'_>,
+        waiting: &Waiting,
+        effect: Effect,
+        pool_settings: &PoolSettings,
+        now: SystemTime,
+    ) -> (Changes, bool) {
+        let (escalated_outcome, on_session, on_transport) = match sessions.escalated {
+            Some(escalated) => (
+                Some(
+                    self.pool
+                        .settle(escalated, &waiting.key, effect, pool_settings, now),
+                ),
+                Effect::Neutral,
+                Effect::Neutral,
+            ),
+            None if sessions.transport_answered => (None, Effect::Neutral, effect),
+            None => (None, effect, Effect::Neutral),
+        };
+        let session_outcome = self.pool.settle(
+            sessions.session,
+            &waiting.key,
+            on_session,
+            pool_settings,
+            now,
+        );
+        let transport_outcome = sessions
+            .transport
+            .map_or(SettleOutcome::Unchanged, |transport| {
+                self.pool
+                    .settle(transport, &waiting.key, on_transport, pool_settings, now)
+            });
+        // The Session drawn only to read the attempt's site files: what they
+        // answer says nothing of how its client fares (#2422).
+        if let Some(reader) = sessions.site_files {
+            let _ = self
+                .pool
+                .settle(reader, &waiting.key, Effect::Neutral, pool_settings, now);
+        }
+        let changes = self.pool.changes();
+        let settle_outcome = match escalated_outcome {
+            Some(outcome) => outcome,
+            None if session_outcome == SettleOutcome::Unchanged => transport_outcome,
+            None => session_outcome,
+        };
+        let escalate_retry = if settle_outcome.should_re_admit(self.escalations_used(&waiting.id)) {
+            self.record_escalation(&waiting.id);
+            true
+        } else {
+            self.clear_escalations(&waiting.id);
+            false
+        };
+        (changes, escalate_retry)
     }
 
     /// Chooses how the tier of `leased` is chosen, and so the client its
@@ -1063,19 +1453,16 @@ impl RunState {
     fn plan(&mut self, drawing: &Drawing<'_>, leased: Leased) -> Planned {
         let request = &leased.crawl_request;
         let labels = drawing.labels;
-        let key = labels.pools.pool(&request.label);
+        let key = labels.pool(&request.label);
         let to_browser = self.pool.browser(&leased.waiting.key);
         // A sitemap or syndication feed's fetch runs no handler and takes no
         // tier choice: its attempt fetches it on the Run's HTTP tier.
-        let choosing = (!leased.is_source()).then(|| {
-            labels
-                .settings
-                .choose(&request.label, drawing.run_tier.clone())
-        });
+        let choosing =
+            (!leased.is_source()).then(|| labels.choose(&request.label, drawing.run_tier.clone()));
         // A request keeping its URL's fragment is served only by a tier
         // that runs the page's scripts, which the engine's choice is then
         // (ADR 0120); the start refused it on any forced tier but those.
-        let keeps_fragment = !leased.is_source() && labels.fragments.keeps(&request.label);
+        let keeps_fragment = !leased.is_source() && labels.keeps_fragment(&request.label);
         let browser = AttemptPlan::On(TierChoice {
             tier: FetchTier::Browser,
             forced: None,
@@ -1102,7 +1489,10 @@ impl RunState {
             }),
             Some(Choosing::Engine) if keeps_fragment => Chosen::Planned(browser),
             Some(Choosing::Engine)
-                if drawing.races && !to_browser && drawing.hooks.lets_race(&request.label) =>
+                if drawing.races
+                    && !to_browser
+                    && drawing.hooks.lets_race(&request.label)
+                    && self.analysis_budget.fits_when_empty(2) =>
             {
                 Chosen::Racing(learned())
             }
@@ -1158,7 +1548,14 @@ impl RunState {
     /// Sessions all send from the browser draws, in the same draw, a
     /// Session of the transport to read them, one already open while there
     /// is one (#2422).
-    fn draw(&mut self, drawing: &Drawing<'_>, planned: Planned) -> Result<Drawn, Box<Planned>> {
+    fn draw(
+        &mut self,
+        drawing: &Drawing<'_>,
+        planned: Planned,
+        attempt_bytes: AttemptBytes,
+    ) -> Result<Drawn, Box<Planned>> {
+        let (bodies, keep_reservation) = chosen_bodies(&planned.chosen);
+        attempt_bytes.fit_plan(bodies, keep_reservation);
         let labels = drawing.labels;
         let (key, sends_from) = (&planned.key, planned.sends_from);
         let domain_key = planned.leased.waiting.key.as_str();
@@ -1176,21 +1573,18 @@ impl RunState {
                 place.is_some()
             });
         let Some(session) = session else {
+            attempt_bytes.release_all();
             return Err(Box::new(planned));
         };
         let place = place.map(HeldPlace::holding).unwrap_or_default();
-        let session = self.drawn_session((&labels.pools, key), session, (sends_from, place));
+        let session = self.drawn_session((labels, key), session, (sends_from, place));
         let transport_wanted = Wanted {
             sends_from: SendsFrom::Transport,
             ..wanted
         };
         let transport = planned.from_transport.then(|| {
             let transport = self.transport(key, &transport_wanted, drawing);
-            self.drawn_session(
-                (&labels.pools, key),
-                transport,
-                untaken(SendsFrom::Transport),
-            )
+            self.drawn_session((labels, key), transport, untaken(SendsFrom::Transport))
         });
         // A site file is never read from a browser page, nor from a client
         // other than a Session's own transport (#2422). A pool that holds a
@@ -1216,11 +1610,7 @@ impl RunState {
                 })
                 .flatten()
                 .map(|reader| {
-                    self.drawn_session(
-                        (&labels.pools, &reading),
-                        reader,
-                        untaken(SendsFrom::Transport),
-                    )
+                    self.drawn_session((labels, &reading), reader, untaken(SendsFrom::Transport))
                 });
         let Planned { leased, chosen, .. } = planned;
         Ok(Drawn {
@@ -1229,6 +1619,7 @@ impl RunState {
             chosen,
             transport,
             site_files,
+            attempt_bytes,
         })
     }
 
@@ -1250,13 +1641,13 @@ impl RunState {
     /// first page, with its local addresses.
     fn drawn_session(
         &self,
-        (pools, key): (&LabelPools, &PoolKey),
+        (labels, key): (&crate::labels::Declared, &PoolKey),
         session: ServingSession,
         (sends_from, place): (SendsFrom, HeldPlace),
     ) -> DrawnSession {
         let in_browser = PooledSession {
             id: session.id.clone(),
-            source: pools.source(key),
+            source: labels.pool_source(key),
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,
@@ -1321,6 +1712,20 @@ impl RunState {
     /// navigation.
     pub(crate) fn race_delay(&self, label: &str, domain_key: &str) -> Duration {
         self.latencies.delay(label, domain_key)
+    }
+}
+
+/// How many bodies an attempt's chosen plan holds together, and whether its
+/// reservation stays held across sequential phases (`Sample`, `ForcedProbe`,
+/// `ForcedSample`).
+fn chosen_bodies(chosen: &Chosen) -> (u64, bool) {
+    match chosen {
+        Chosen::Planned(plan) => (
+            plan.bodies_held_together(),
+            plan.holds_reservation_across_phases(),
+        ),
+        Chosen::Racing(AttemptPlan::Sample(_)) => (1, true),
+        Chosen::Racing(_) => (2, false),
     }
 }
 

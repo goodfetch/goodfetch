@@ -28,6 +28,10 @@ pub(crate) struct Workspace {
     /// projects look for them.
     pub(crate) visual_tests: Vec<RepoPath>,
     pub(crate) models: Vec<Model>,
+    /// Crates configured in `ci/miri.toml` (`[[module]] crate = "..."`).
+    pub(crate) miri_crates: BTreeSet<String>,
+    /// Crates configured in `ci/loom.toml` (`[[module]] crate = "..."`).
+    pub(crate) loom_crates: BTreeSet<String>,
     pub(crate) kennel: Kennel,
 }
 
@@ -65,13 +69,28 @@ pub(crate) struct Crate {
     pub(crate) built_from: BTreeSet<String>,
     /// Its bench targets' names.
     pub(crate) benches: BTreeSet<String>,
+    /// Its example targets' names (used by `compile_scope` for
+    /// `include_benches_examples` and dynamic `compat-writer` / `compat-*`
+    /// closure discovery).
+    pub(crate) examples: BTreeSet<String>,
     /// Whether it builds an executable (a `bin` target).
     pub(crate) executable: bool,
+    /// Whether any target declares Cargo kind `"proc-macro"` (dynamic
+    /// detection for fail-closed `compile_scope`, `#4364`).
+    pub(crate) proc_macro: bool,
+    /// Repository-relative paths of `custom-build` targets (`build.rs` or
+    /// custom `package.build` scripts), dynamically read from `cargo metadata`.
+    pub(crate) build_scripts: BTreeSet<RepoPath>,
     /// The crates whose executables its tests run through the test tool
     /// manifest, from `[package.metadata.goodfetch] runs`: a change to one
     /// reaches its tests, not its bench targets or its dependants (issue
     /// 2090's F9).
     pub(crate) runs: BTreeSet<String>,
+    /// The non-Rust workspace package folders (pnpm or uv) whose files its
+    /// tests read at run time, from `[package.metadata.goodfetch] reads`: a
+    /// change to one (or a package it depends on) reaches its tests alone,
+    /// not its bench targets or its dependants (#4299).
+    pub(crate) reads: BTreeSet<RepoPath>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +109,11 @@ pub(crate) struct Package {
     /// The members of its own workspace it depends on, or its files
     /// import.
     pub(crate) dependencies: BTreeSet<String>,
+    /// The members of its own workspace it depends on at run time (excluding
+    /// dev-dependencies, dependency groups and scanned source imports), used
+    /// to trace `[package.metadata.goodfetch] reads` without leaking through
+    /// `test-support/*` dev/import cycles (#4299).
+    pub(crate) runtime_dependencies: BTreeSet<String>,
     /// The crates whose executables its tests run through the test tool
     /// manifest, from `goodfetch.runs` in `package.json` or
     /// `[tool.goodfetch] runs` in `pyproject.toml`: a change to one reaches
@@ -102,7 +126,10 @@ pub(crate) struct Package {
     pub(crate) loaded_by_every_run: bool,
 }
 
-pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
+pub(crate) fn read_with_packages(
+    cargo: &OsStr,
+    root: &Path,
+) -> Result<(Workspace, Vec<metadata::Package>)> {
     // cargo metadata reports canonical paths; folders are named from the root.
     let root = &root
         .canonicalize()
@@ -112,27 +139,58 @@ pub(crate) fn read(cargo: &OsStr, root: &Path) -> Result<Workspace> {
     let mut visual_tests = Vec::new();
     find_visual_tests(root, root, &mut visual_tests)?;
     visual_tests.sort();
-    let crates = crates(cargo, root)?;
+    let cargo_packages = metadata::packages(cargo, root)?;
+    let crates = crates(root, &cargo_packages, &packages)?;
     let kennel = kennel(cargo, root, &crates)?;
-    Ok(Workspace {
-        crates,
-        packages,
-        visual_tests,
-        models: tlc::models(root)?
-            .into_iter()
-            .map(|model| Model {
-                name: model.name,
-                folder: RepoPath::new(model.folder),
-                traces: model
-                    .traces
-                    .into_iter()
-                    .chain(model.trace_files)
-                    .map(RepoPath::new)
-                    .collect(),
-            })
-            .collect(),
-        kennel,
-    })
+    let miri_crates = manifest_crates(&root.join("ci/miri.toml"))?;
+    let loom_crates = manifest_crates(&root.join("ci/loom.toml"))?;
+    Ok((
+        Workspace {
+            crates,
+            packages,
+            visual_tests,
+            models: tlc::models(root)?
+                .into_iter()
+                .map(|model| Model {
+                    name: model.name,
+                    folder: RepoPath::new(model.folder),
+                    traces: model
+                        .traces
+                        .into_iter()
+                        .chain(model.trace_files)
+                        .map(RepoPath::new)
+                        .collect(),
+                })
+                .collect(),
+            miri_crates,
+            loom_crates,
+            kennel,
+        },
+        cargo_packages,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ModuleManifest {
+    #[serde(default)]
+    module: Vec<ModuleEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModuleEntry {
+    #[serde(rename = "crate")]
+    krate: String,
+}
+
+fn manifest_crates(path: &Path) -> Result<BTreeSet<String>> {
+    if !path.is_file() {
+        return Ok(BTreeSet::new());
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let parsed: ModuleManifest =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(parsed.module.into_iter().map(|entry| entry.krate).collect())
 }
 
 /// What the Kennel's workspace takes from `crates`, the root's, read from
@@ -153,6 +211,12 @@ fn kennel(cargo: &OsStr, root: &Path, crates: &[Crate]) -> Result<Kennel> {
                 .filter(|name| root_crate(name))
                 .cloned(),
         );
+        if !package.reads().is_empty() {
+            bail!(
+                "{}: `[package.metadata.goodfetch] reads` is not supported in the Kennel workspace",
+                package.name
+            );
+        }
         found.runs.extend(package.runs());
     }
     Ok(found)
@@ -229,12 +293,13 @@ fn relative(root: &Path, folder: &Path) -> Result<RepoPath> {
     Ok(RepoPath::new(segments.join("/")))
 }
 
-fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
-    let packages = metadata::packages(cargo, root)?;
+fn crates(root: &Path, packages: &[metadata::Package], non_rust: &[Package]) -> Result<Vec<Crate>> {
     let members: BTreeSet<&str> = packages
         .iter()
         .map(|package| package.name.as_str())
         .collect();
+    let non_rust_folders: BTreeSet<&RepoPath> =
+        non_rust.iter().map(|package| &package.folder).collect();
     packages
         .iter()
         .map(|package| {
@@ -242,6 +307,16 @@ fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
                 .manifest_path
                 .parent()
                 .with_context(|| format!("{} has no folder", package.manifest_path.display()))?;
+            let reads: BTreeSet<RepoPath> = package.reads().into_iter().map(RepoPath::new).collect();
+            for target in &reads {
+                if !non_rust_folders.contains(target) {
+                    bail!(
+                        "{}: `[package.metadata.goodfetch] reads` names `{}` which is not a pnpm or uv workspace package folder",
+                        package.name,
+                        target.as_str()
+                    );
+                }
+            }
             Ok(Crate {
                 name: package.name.clone(),
                 folder: relative(root, folder)?,
@@ -266,11 +341,28 @@ fn crates(cargo: &OsStr, root: &Path) -> Result<Vec<Crate>> {
                     .filter(|target| target.kind.iter().any(|kind| kind == "bench"))
                     .map(|target| target.name.clone())
                     .collect(),
+                examples: package
+                    .targets
+                    .iter()
+                    .filter(|target| target.kind.iter().any(|kind| kind == "example"))
+                    .map(|target| target.name.clone())
+                    .collect(),
                 executable: package
                     .targets
                     .iter()
                     .any(|target| target.kind.iter().any(|kind| kind == "bin")),
+                proc_macro: package
+                    .targets
+                    .iter()
+                    .any(|target| target.kind.iter().any(|kind| kind == "proc-macro")),
+                build_scripts: package
+                    .targets
+                    .iter()
+                    .filter(|target| target.kind.iter().any(|kind| kind == "custom-build"))
+                    .filter_map(|target| relative(root, &target.src_path).ok())
+                    .collect(),
                 runs: package.runs().into_iter().collect(),
+                reads,
             })
         })
         .collect()
@@ -362,6 +454,16 @@ fn typescript_packages(root: &Path) -> Result<Vec<Package>> {
             .cloned()
             .chain(imported)
             .collect(),
+            runtime_dependencies: [
+                &manifest.dependencies,
+                &manifest.peer_dependencies,
+                &manifest.optional_dependencies,
+            ]
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .filter(|name| names.contains(*name))
+            .cloned()
+            .collect(),
             name: manifest.name,
             runs: runs(manifest.goodfetch),
             folder,
@@ -446,10 +548,14 @@ fn python_packages(root: &Path) -> Result<Vec<Package>> {
             bail!("{} has no [project] table", folder.display());
         };
         let runs = runs(pyproject.tool.and_then(|tool| tool.goodfetch));
-        let requirements: Vec<String> = project
+        let runtime_requirements: Vec<String> = project
             .dependencies
             .iter()
             .chain(project.optional_dependencies.values().flatten())
+            .cloned()
+            .collect();
+        let requirements: Vec<String> = runtime_requirements
+            .iter()
             .cloned()
             .chain(
                 pyproject
@@ -464,16 +570,17 @@ fn python_packages(root: &Path) -> Result<Vec<Package>> {
             relative(root, &folder)?,
             python_name(&project.name),
             requirements,
+            runtime_requirements,
             runs,
             plugin,
         ));
     }
     let names: BTreeSet<String> = members
         .iter()
-        .map(|(_, name, _, _, _)| name.clone())
+        .map(|(_, name, _, _, _, _)| name.clone())
         .collect();
     let mut packages = Vec::new();
-    for (folder, name, requirements, runs, plugin) in members {
+    for (folder, name, requirements, runtime_requirements, runs, plugin) in members {
         let mut imported = imports::of_folder(&root.join(folder.as_str()), &["py"], |text| {
             imports::python(text, &names)
         })?;
@@ -485,6 +592,11 @@ fn python_packages(root: &Path) -> Result<Vec<Package>> {
                 .map(|requirement| python_name(requirement))
                 .filter(|dependency| names.contains(dependency))
                 .chain(imported)
+                .collect(),
+            runtime_dependencies: runtime_requirements
+                .iter()
+                .map(|requirement| python_name(requirement))
+                .filter(|dependency| names.contains(dependency))
                 .collect(),
             name,
             folder,

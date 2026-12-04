@@ -265,3 +265,27 @@ fn a_manifest_refuses_an_invalid_secret_scheme(#[case] scheme: &str) {
         "{refused:?}"
     );
 }
+
+#[test]
+fn a_settings_schema_with_the_raw_value_sentinel_key_round_trips() {
+    let raw = br#"{
+        "manifest_version": "0.1",
+        "name": "residential-proxies",
+        "version": "0.3.0",
+        "kinds": ["proxy"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "settings_schema": {"z":1,"$serde_json::private::RawValue":"  1"},
+        "entrypoint": "bin/proxies"
+    }"#;
+
+    let manifest = PluginManifest::read(raw).unwrap();
+    let written = serde_json::to_vec(&manifest).unwrap();
+    let again = PluginManifest::read(&written).unwrap();
+
+    assert_eq!(again, manifest);
+    assert_eq!(
+        again.settings_schema,
+        Some(json!({ "z": 1, "$serde_json::private::RawValue": "  1" }))
+    );
+    crate::plugin::fuzz_plugin_manifest(raw);
+}

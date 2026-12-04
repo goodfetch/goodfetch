@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::call::{Call, Note, Reply, Timeout, WIRE_TIMEOUT};
 use crate::error::Error;
+use crate::redirect::RedirectSlot;
 use crate::rpc::Sender;
 
 /// What a handle's raw call checks when it is awaited: whether its value
@@ -56,6 +57,7 @@ pub(crate) struct RawValue {
 #[must_use = "a call is sent only when it is awaited"]
 pub struct RawCall {
     sender: Sender,
+    redirect: RedirectSlot,
     operation: String,
     params: Value,
     /// The operation's own `timeout`, sent only when the program gave it
@@ -67,9 +69,15 @@ pub struct RawCall {
 impl RawCall {
     /// The raw call of `operation` over `sender`, on `value` when a handle
     /// makes it.
-    pub(crate) fn new(sender: Sender, operation: &str, value: Option<RawValue>) -> Self {
+    pub(crate) fn new(
+        sender: Sender,
+        redirect: RedirectSlot,
+        operation: &str,
+        value: Option<RawValue>,
+    ) -> Self {
         Self {
             sender,
+            redirect,
             operation: operation.to_owned(),
             params: Value::Object(Map::new()),
             timeout: Timeout::Default,
@@ -105,6 +113,7 @@ impl RawCall {
     fn checked(self) -> Result<Call<Value, Value>, Error> {
         let Self {
             sender,
+            redirect,
             operation,
             params,
             timeout,
@@ -158,7 +167,7 @@ impl RawCall {
             note = value.note;
         }
         params.insert(META.to_owned(), raw_mark());
-        let call = Call::new(sender, &operation, Ok(Value::Object(params)));
+        let call = Call::new(sender, redirect, &operation, Ok(Value::Object(params)));
         let call = match timeout {
             Timeout::Default => call,
             Timeout::Off => call.no_timeout().wire_timeout(WIRE_TIMEOUT),

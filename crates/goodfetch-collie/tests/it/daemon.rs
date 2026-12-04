@@ -333,6 +333,32 @@ fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
     );
 }
 
+/// Covers: story:3-19
+#[test]
+fn the_daemon_stays_up_while_a_client_is_connected_and_stops_after_it_disconnects() {
+    let env = TestEnv::new();
+    short_idle(&env, 300);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+
+    json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
+    let before = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
+    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+    let client = crate::daemon_client(&found);
+
+    // Hold the Connection open past `daemon.idle_timeout` (300 ms).
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let during = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
+    assert_eq!(during["pid"], before["pid"], "{during}");
+
+    drop(client);
+    wait_until_stopped(&env);
+    let after = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
+    assert_eq!(
+        (after["pid"].clone(), runtime_file(&env).exists()),
+        (Value::Null, false)
+    );
+}
+
 /// `daemon launched`, which a start and the major's service run, serves as
 /// the Daemon: once it listens it prints the runtime file that `daemon
 /// status` reads, and it exits `0` when `daemon stop` stops it.
@@ -748,4 +774,80 @@ fn a_cli_command_racing_a_stopping_daemon_waits_for_it_and_starts_the_next_daemo
     );
     let explained: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(explained.is_object(), "{explained}");
+}
+
+/// A Daemon started by `daemon start` does not inherit a caller's open file
+/// descriptors beyond stdio, so an inheritable `flock` held by the parent is
+/// released once the parent and `daemon start` close their copies even while
+/// the Daemon keeps running.
+///
+/// Covers: story:3-11
+#[cfg(unix)]
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "pre_exec and fcntl clear FD_CLOEXEC on a test lock descriptor to simulate an inheritable parent lock"
+)]
+fn daemon_start_does_not_inherit_parent_lock_descriptors() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let env = TestEnv::new();
+    short_idle(&env, 60_000);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    std::fs::create_dir_all(env.home()).unwrap();
+
+    let lock_path = env.home().join("inherited-parent.lock");
+    let lock_file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+    let raw_fd = lock_file.as_raw_fd();
+
+    let mut command = env.process_command(COLLIE);
+    command
+        .args(["daemon", "start", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure runs in the child between fork and exec, invoking
+    // only async-signal-safe `fcntl` calls on the inherited descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        serving_lock_held(&env),
+        "the Daemon should still be running when checking lock release"
+    );
+
+    drop(lock_file);
+
+    let probe = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        probe.try_lock().is_ok(),
+        "the started Daemon inherited the parent's locked file descriptor"
+    );
 }

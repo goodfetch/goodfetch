@@ -30,9 +30,11 @@
 )]
 
 mod blocks;
+mod changed;
 mod names;
 mod origin;
 pub(crate) mod render;
+mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -40,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::check::{self, Finding};
@@ -74,11 +76,50 @@ pub(crate) enum Command {
         /// runner's reported count differs from the manifest's count for it.
         #[arg(long)]
         runner_counts: Vec<PathBuf>,
+        /// Optional directory of runner case-count JSON files (`*.json`).
+        #[arg(long)]
+        runner_counts_dir: Option<PathBuf>,
+        /// Fail closed when zero runner count files are supplied or found.
+        #[arg(long)]
+        require_runner_counts: bool,
+        /// Expected active run ID stamped on every runner count report (implies
+        /// `--require-runner-counts`).
+        #[arg(long)]
+        expected_run_id: Option<String>,
+        /// Restrict completeness checks to these products (`collie`, `foxhound`,
+        /// or `none` to validate only the reports present without demanding
+        /// unscheduled products). When omitted, every `(runner, product)` in
+        /// `manifest.json` must report.
+        #[arg(long)]
+        expected_product: Vec<String>,
+        /// Restrict completeness checks to these runners. When omitted, every
+        /// `(runner, product)` in `manifest.json` must report.
+        #[arg(long, value_enum)]
+        expected_runner: Vec<Runner>,
+    },
+    /// Compares extracted runnable docs samples between a base commit and head
+    /// commit (`N5`, spec `#4339` / `#4344`), printing `key=value` counts per
+    /// runner/Product and optionally writing a JSON array of changed extracted
+    /// sample files for `GOODFETCH_DOCS_SAMPLES_FILTER`.
+    Changed {
+        /// Base commit to compare against (defaults to `git merge-base origin/main HEAD`).
+        #[arg(long)]
+        base: Option<String>,
+        /// Head commit to inspect (defaults to `HEAD`).
+        #[arg(long)]
+        head: Option<String>,
+        /// Optional path to write the JSON array of changed runnable extracted
+        /// sample file paths.
+        #[arg(long)]
+        write_filter: Option<PathBuf>,
     },
 }
 
 /// Where the samples are written, from the workspace's folder.
 const OUTPUT: &str = "target/docs-samples";
+
+/// The extracted docs-samples manifest, from the workspace's folder.
+pub(crate) const MANIFEST_PATH: &str = "target/docs-samples/manifest.json";
 
 /// Folders of `docs/` that publish no Product-section pages: the decisions,
 /// the agents' configuration, `TESTING.md`'s sections, and root pages (which
@@ -98,12 +139,38 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
             manifest,
             language_check,
             runner_counts,
-        } => check_manifest(
+            runner_counts_dir,
+            require_runner_counts,
+            expected_run_id,
+            expected_product,
+            expected_runner,
+        } => verify::check_manifest(
             &environment.root,
             manifest.as_deref(),
             language_check.as_deref(),
-            runner_counts,
+            &verify::RunnerCountOptions {
+                paths: runner_counts,
+                dir: runner_counts_dir.as_deref(),
+                require_counts: *require_runner_counts
+                    || (expected_run_id.is_some() && !expected_product.iter().any(|p| p == "none")),
+                expected_run_id: expected_run_id.as_deref(),
+                expected_products: expected_product,
+                expected_runners: expected_runner,
+            },
         ),
+        Command::Changed {
+            base,
+            head,
+            write_filter,
+        } => {
+            let filter_path = write_filter.as_ref().map(|path| environment.path(path));
+            changed::run(
+                &environment.root,
+                base.as_deref(),
+                head.as_deref(),
+                filter_path.as_deref(),
+            )
+        }
     }
 }
 
@@ -147,6 +214,29 @@ enum Check {
     Listed,
 }
 
+/// A docs-samples test runner (`Tool::runner()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub(crate) enum Runner {
+    Vitest,
+    Pytest,
+    Rustdoc,
+    Trycmd,
+    Rmcp,
+}
+
+impl Runner {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vitest => "vitest",
+            Self::Pytest => "pytest",
+            Self::Rustdoc => "rustdoc",
+            Self::Trycmd => "trycmd",
+            Self::Rmcp => "rmcp",
+        }
+    }
+}
+
 /// The tool a block is a sample for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -173,12 +263,13 @@ impl Tool {
 
     fn runner(self) -> &'static str {
         match self {
-            Self::TypeScript => "vitest",
-            Self::Python => "pytest",
-            Self::Rust => "rustdoc",
-            Self::Console => "trycmd",
-            Self::McpRequest | Self::McpAnswer => "rmcp",
+            Self::TypeScript => Runner::Vitest,
+            Self::Python => Runner::Pytest,
+            Self::Rust => Runner::Rustdoc,
+            Self::Console => Runner::Trycmd,
+            Self::McpRequest | Self::McpAnswer => Runner::Rmcp,
         }
+        .as_str()
     }
 }
 
@@ -216,20 +307,21 @@ fn pieces(blocks: &[Block]) -> Vec<Result<Piece<'_>, (&Block, &'static str)>> {
 }
 
 /// What the extraction writes: each file by its path from the output
-/// folder, and the manifest's entries.
+/// folder, the manifest's entries, and each sample's rendered content body.
 #[derive(Default)]
 struct Extraction {
     files: Vec<(String, String)>,
     samples: Vec<Sample>,
+    bodies: Vec<String>,
     findings: Vec<Finding>,
 }
 
-fn extract(root: &Path) -> Result<ExitCode> {
+pub(crate) fn extract(root: &Path) -> Result<ExitCode> {
+    extract_to(root, output::line)
+}
+
+pub(crate) fn extract_to(root: &Path, write: fn(&str)) -> Result<ExitCode> {
     let output = root.join(OUTPUT);
-    if output.exists() {
-        std::fs::remove_dir_all(&output)
-            .with_context(|| format!("clearing {}", output.display()))?;
-    }
     let mut extraction = Extraction::default();
     for source in sources(root)? {
         let text = std::fs::read_to_string(root.join(&source.path))
@@ -255,8 +347,14 @@ fn extract(root: &Path) -> Result<ExitCode> {
         }
     }
     if !extraction.findings.is_empty() {
-        return Ok(check::report(&extraction.findings));
+        if output.exists() {
+            std::fs::remove_dir_all(&output)
+                .with_context(|| format!("clearing {}", output.display()))?;
+        }
+        return Ok(check::report_to(&extraction.findings, write));
     }
+
+    let mut desired: BTreeMap<String, String> = BTreeMap::new();
     for product in [Product::Collie, Product::Foxhound] {
         let prefix = format!("rust/{}/", product.key());
         let mut includes =
@@ -280,265 +378,86 @@ fn extract(root: &Path) -> Result<ExitCode> {
                 "#[doc = include_str!(concat!(env!(\"GOODFETCH_DOCS_SAMPLES_DIR\"), \"/{path}\"))]\npub mod {ident} {{}}"
             );
         }
-        write(&output.join(format!("{prefix}include.rs")), &includes)?;
+        desired.insert(format!("{prefix}include.rs"), includes);
     }
     for (path, contents) in &extraction.files {
-        write(&output.join(path), contents)?;
+        desired.insert(path.clone(), contents.clone());
     }
     let manifest = serde_json::to_string_pretty(&Manifest {
         samples: extraction.samples,
     })
     .context("writing the manifest")?;
-    write(&output.join("manifest.json"), &format!("{manifest}\n"))?;
-    output::line(&format!(
-        "{} files of samples written to {OUTPUT}",
+    desired.insert("manifest.json".to_owned(), format!("{manifest}\n"));
+
+    std::fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
+    let mut written = 0usize;
+    let mut unchanged = 0usize;
+    for (rel, contents) in &desired {
+        if write_if_changed(&output.join(rel), contents)? {
+            written += 1;
+        } else {
+            unchanged += 1;
+        }
+    }
+    let pruned = prune_stale(&output, &output, &desired)?;
+    write(&format!(
+        "{} files of samples ({written} written, {unchanged} unchanged, {pruned} pruned) in {OUTPUT}",
         extraction.files.len()
     ));
     Ok(ExitCode::SUCCESS)
 }
 
-/// One entry of the docs build's `language-check` list (docs pages and
-/// published package READMEs; ADR 0097, issue 150).
-#[derive(Deserialize)]
-struct LanguageCheckEntry {
-    page: String,
-    rendering: String,
-    language: String,
-}
-
-#[derive(Deserialize)]
-struct LanguageCheckList {
-    samples: Vec<LanguageCheckEntry>,
-}
-
-/// One runner's reported case count for a Product (ADR 0068).
-#[derive(Deserialize)]
-struct RunnerCountEntry {
-    runner: String,
-    product: String,
-    count: usize,
-    #[serde(default)]
-    check: Option<Check>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RunnerCountsFile {
-    Many { counts: Vec<RunnerCountEntry> },
-    One(RunnerCountEntry),
-}
-
-impl RunnerCountsFile {
-    fn into_entries(self) -> Vec<RunnerCountEntry> {
-        match self {
-            Self::Many { counts } => counts,
-            Self::One(entry) => vec![entry],
-        }
+/// Writes `contents` to `path` only when the file does not exist or its bytes
+/// differ, preserving the file's modification time when unchanged.
+fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
+    if let Ok(existing) = std::fs::read(path)
+        && existing == contents.as_bytes()
+    {
+        return Ok(false);
     }
-}
-
-/// Counts sample entries directly from `sources` (docs pages and published
-/// package READMEs) when no `language-check.json` is supplied.
-fn count_from_sources(root: &Path) -> Result<Result<Vec<LanguageCheckEntry>, Vec<Finding>>> {
-    let mut counted = Vec::new();
-    for source in sources(root)? {
-        let text = std::fs::read_to_string(root.join(&source.path))
-            .with_context(|| format!("reading {}", source.path))?;
-        let renderings = match source.readme_of {
-            Some(product) => vec![render::readme(product, &text)],
-            None => match render::page(&source.path, &text) {
-                Ok(renderings) => renderings,
-                Err(findings) => return Ok(Err(findings)),
-            },
-        };
-        for rendering in &renderings {
-            let blocks = blocks::fenced(&rendering.lines);
-            for piece in pieces(&blocks) {
-                let Ok(piece) = piece else { continue };
-                let block = match piece {
-                    Piece::One(block, _) | Piece::Pair(block, _) => block,
-                };
-                counted.push(LanguageCheckEntry {
-                    page: source.path.clone(),
-                    rendering: rendering.product.key().to_owned(),
-                    language: block.language.clone(),
-                });
-            }
-        }
-    }
-    Ok(Ok(counted))
-}
-
-/// Checks each runner count report against `manifest`, returning the number of
-/// runner entries checked. When `runner_counts_paths` is non-empty, every
-/// `(runner, product)` with non-zero expected samples in `manifest` must appear
-/// in the supplied reports.
-fn check_runner_counts(
-    manifest: &Manifest,
-    runner_counts_paths: &[PathBuf],
-    findings: &mut Vec<Finding>,
-) -> Result<usize> {
-    if runner_counts_paths.is_empty() {
-        return Ok(0);
-    }
-    let mut expected_by_runner: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for sample in &manifest.samples {
-        let counts_for_runner = if sample.runner == "rustdoc" {
-            matches!(sample.check, Check::Run | Check::Static)
-        } else {
-            sample.check == Check::Run
-        };
-        if counts_for_runner {
-            *expected_by_runner
-                .entry((sample.runner.clone(), sample.product.clone()))
-                .or_default() += 1;
-        }
-    }
-
-    let mut runner_checks = 0usize;
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    for path in runner_counts_paths {
-        let raw =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let parsed: RunnerCountsFile =
-            serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        for entry in parsed.into_entries() {
-            runner_checks += 1;
-            seen.insert((entry.runner.clone(), entry.product.clone()));
-            let expected_count = manifest
-                .samples
-                .iter()
-                .filter(|sample| {
-                    sample.runner == entry.runner
-                        && sample.product == entry.product
-                        && match entry.check {
-                            Some(kind) => sample.check == kind,
-                            None if entry.runner == "rustdoc" => {
-                                matches!(sample.check, Check::Run | Check::Static)
-                            }
-                            None => sample.check == Check::Run,
-                        }
-                })
-                .count();
-            if entry.count != expected_count {
-                findings.push(Finding::new(
-                    "docs-samples-runner-count",
-                    format!("{}:{}", entry.runner, entry.product),
-                    format!(
-                        "{} ({}) reported {} case(s) but manifest.json expects {expected_count}",
-                        entry.runner, entry.product, entry.count
-                    ),
-                ));
-            }
-        }
-    }
-    for ((runner, product), expected_count) in expected_by_runner {
-        if !seen.contains(&(runner.clone(), product.clone())) {
-            findings.push(Finding::new(
-                "docs-samples-runner-count",
-                format!("{runner}:{product}"),
-                format!(
-                    "{runner} ({product}) reported no count, but manifest.json expects {expected_count}"
-                ),
-            ));
-        }
-    }
-    Ok(runner_checks)
-}
-
-/// Compares `manifest` against `language_check` (or counts directly from the
-/// workspace's `docs/` and published package READMEs when `language_check` is
-/// omitted) and any `runner_counts` files, failing on any mismatch.
-fn check_manifest(
-    root: &Path,
-    manifest_path: Option<&Path>,
-    language_check_path: Option<&Path>,
-    runner_counts_paths: &[PathBuf],
-) -> Result<ExitCode> {
-    let manifest_file = manifest_path.map_or_else(
-        || root.join(OUTPUT).join("manifest.json"),
-        Path::to_path_buf,
-    );
-    let manifest_raw = std::fs::read_to_string(&manifest_file)
-        .with_context(|| format!("reading {}", manifest_file.display()))?;
-    let manifest: Manifest = serde_json::from_str(&manifest_raw)
-        .with_context(|| format!("parsing {}", manifest_file.display()))?;
-
-    let expected_entries: Vec<LanguageCheckEntry> = if let Some(path) = language_check_path {
-        let raw =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let parsed: LanguageCheckList =
-            serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        parsed.samples
-    } else {
-        match count_from_sources(root)? {
-            Ok(counted) => counted,
-            Err(findings) => return Ok(check::report(&findings)),
-        }
-    };
-
-    let mut expected: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-    for entry in expected_entries {
-        *expected
-            .entry((entry.page, entry.rendering, entry.language))
-            .or_default() += 1;
-    }
-    let mut actual: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-    for sample in &manifest.samples {
-        *actual
-            .entry((
-                sample.page.clone(),
-                sample.rendering.clone(),
-                sample.language.clone(),
-            ))
-            .or_default() += 1;
-    }
-
-    let mut findings = Vec::new();
-    for (key, count) in &expected {
-        let got = actual.get(key).copied().unwrap_or(0);
-        if got != *count {
-            findings.push(Finding::new(
-                "docs-samples-count",
-                format!("{}:{}", key.0, key.1),
-                format!(
-                    "{} rendering ({}) appears {count} time(s) in language-check but {got} time(s) in manifest.json",
-                    key.1, key.2
-                ),
-            ));
-        }
-    }
-    for (key, count) in &actual {
-        if !expected.contains_key(key) {
-            findings.push(Finding::new(
-                "docs-samples-count",
-                format!("{}:{}", key.0, key.1),
-                format!(
-                    "{} rendering ({}) appears {count} time(s) in manifest.json but is absent from language-check",
-                    key.1, key.2
-                ),
-            ));
-        }
-    }
-
-    let runner_checks = check_runner_counts(&manifest, runner_counts_paths, &mut findings)?;
-
-    if !findings.is_empty() {
-        return Ok(check::report(&findings));
-    }
-    output::line(&format!(
-        "docs-samples check: {} sample entries match language-check ({runner_checks} runner count(s) checked)",
-        actual.values().sum::<usize>()
-    ));
-    Ok(ExitCode::SUCCESS)
-}
-
-fn write(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
+    std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
+}
+
+/// Removes files under `dir` whose relative path is absent from `desired`,
+/// then prunes any emptied subdirectories (never removing `root`).
+fn prune_stale(root: &Path, dir: &Path, desired: &BTreeMap<String, String>) -> Result<usize> {
+    let mut pruned = 0usize;
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let path = entry.path();
+        if entry
+            .file_type()
+            .with_context(|| format!("reading file type of {}", path.display()))?
+            .is_dir()
+        {
+            pruned += prune_stale(root, &path, desired)?;
+            if std::fs::read_dir(&path)
+                .with_context(|| format!("reading {}", path.display()))?
+                .next()
+                .is_none()
+            {
+                std::fs::remove_dir(&path)
+                    .with_context(|| format!("removing empty {}", path.display()))?;
+            }
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| format!("stripping {}", root.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !desired.contains_key(&rel) {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("removing stale {}", path.display()))?;
+                pruned += 1;
+            }
+        }
+    }
+    Ok(pruned)
 }
 
 /// A deterministic Rust module identifier for a generated `#[cfg(doctest)]`
@@ -626,34 +545,45 @@ impl Extraction {
             };
             let (product, mut check) = placement(block, rendering.product);
             let mut origin = origin_lines(&block.body);
-            let file = match piece {
-                Piece::One(_, Tool::TypeScript) => Some(self.file(
-                    format!(
-                        "{}/line_{}.{}",
-                        folder("typescript"),
-                        block.line,
-                        block.language
-                    ),
-                    module(&block.body, true),
-                )),
-                Piece::One(_, Tool::Python) => Some(self.file(
-                    format!("{}/line_{}.py", folder("python"), block.line),
-                    module(&block.body, false),
-                )),
+            let (file, body) = match piece {
+                Piece::One(_, Tool::TypeScript) => {
+                    let body = module(&block.body, true);
+                    let path = self.file(
+                        format!(
+                            "{}/line_{}.{}",
+                            folder("typescript"),
+                            block.line,
+                            block.language
+                        ),
+                        body.clone(),
+                    );
+                    (Some(path), body)
+                }
+                Piece::One(_, Tool::Python) => {
+                    let body = module(&block.body, false);
+                    let path = self.file(
+                        format!("{}/line_{}.py", folder("python"), block.line),
+                        body.clone(),
+                    );
+                    (Some(path), body)
+                }
                 // The page's one file, written once all its blocks are read.
                 Piece::One(_, Tool::Rust) => {
-                    rust.push(rust_block(block, check));
-                    Some(format!("{}.md", folder("rust")))
+                    let rendered = rust_block(block, check);
+                    rust.push(rendered.clone());
+                    (Some(format!("{}.md", folder("rust"))), rendered)
                 }
                 // A `console` block: `pieces` pairs the MCP blocks.
                 Piece::One(_, _) => {
                     check = listed_unless_run(check);
-                    (check == Check::Run).then(|| {
+                    let body = format!("```console\n{}```\n", module(&block.body, false));
+                    let path = (check == Check::Run).then(|| {
                         self.file(
                             format!("{}/line_{}.trycmd", folder("trycmd"), block.line),
-                            format!("```console\n{}```\n", module(&block.body, false)),
+                            body.clone(),
                         )
-                    })
+                    });
+                    (path, body)
                 }
                 Piece::Pair(_, answer) => {
                     if answer.marked("no_run") {
@@ -662,10 +592,14 @@ impl Extraction {
                     check = listed_unless_run(check);
                     origin.extend(origin_lines(&answer.body));
                     match (check == Check::Run).then(|| mcp_pair(block, answer)) {
-                        None => None,
-                        Some(Ok(pair)) => Some(
-                            self.file(format!("{}/line_{}.json", folder("mcp"), block.line), pair),
-                        ),
+                        None => (None, String::new()),
+                        Some(Ok(pair)) => {
+                            let path = self.file(
+                                format!("{}/line_{}.json", folder("mcp"), block.line),
+                                pair.clone(),
+                            );
+                            (Some(path), pair)
+                        }
                         Some(Err(message)) => {
                             self.malformed(page, rendering, block, &message);
                             continue;
@@ -685,6 +619,7 @@ impl Extraction {
                 file,
                 origin,
             });
+            self.bodies.push(body);
         }
         if !rust.is_empty() {
             self.file(format!("{}.md", folder("rust")), rust.join("\n"));
@@ -812,4 +747,77 @@ fn mcp_pair(request: &Block, answer: &Block) -> Result<String, String> {
     serde_json::to_string_pretty(&pair)
         .map(|text| format!("{text}\n"))
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[test]
+    fn expected_runner_cli_parses_known_variants_and_rejects_unknown() {
+        let parsed = TestCli::try_parse_from([
+            "docs-samples",
+            "check",
+            "--expected-runner",
+            "vitest",
+            "--expected-runner",
+            "pytest",
+            "--expected-runner",
+            "rustdoc",
+            "--expected-runner",
+            "trycmd",
+            "--expected-runner",
+            "rmcp",
+        ])
+        .expect("all known runners must parse");
+        let Command::Check {
+            expected_runner, ..
+        } = parsed.command
+        else {
+            panic!("expected Command::Check");
+        };
+        assert_eq!(
+            expected_runner,
+            vec![
+                Runner::Vitest,
+                Runner::Pytest,
+                Runner::Rustdoc,
+                Runner::Trycmd,
+                Runner::Rmcp,
+            ]
+        );
+
+        let err = TestCli::try_parse_from(["docs-samples", "check", "--expected-runner", "vitst"])
+            .err()
+            .expect("unknown runner name must fail closed at CLI parse time");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_removes_symlink_without_traversing_target_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let external_file = external.path().join("keep.txt");
+        std::fs::write(&external_file, "precious").unwrap();
+
+        let link = root.path().join("stale-link");
+        std::os::unix::fs::symlink(external.path(), &link).unwrap();
+
+        let pruned = prune_stale(root.path(), root.path(), &BTreeMap::new()).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(link.symlink_metadata().is_err(), "stale symlink removed");
+        assert!(
+            external_file.exists(),
+            "external directory contents must not be touched"
+        );
+    }
 }

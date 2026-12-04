@@ -2,38 +2,45 @@
 //! it waits for the browser's answer to the one before, and a Gesture cut at
 //! its deadline, or cancelled, leaves no key and no button down. Two Gestures
 //! sent at once on one page take turns, while reads go out beside them
-//! (ADR 0085). The whole engine runs over a scripted browser's in-memory
-//! pipe, which withholds its answer to one event, on the paused clock where
-//! a Gesture is cut at its deadline.
+//! (ADR 0085). The whole engine runs against pinned real Chrome for Testing
+//! through a loopback WebSocket relay that forwards all JS/DOM/guard commands
+//! untouched to real Chrome and withholds only the single chosen `Input.*`
+//! command (spec `#4190`, zero ad-hoc JS mocking).
+#![expect(
+    clippy::disallowed_types,
+    reason = "integration test binds a loopback WebSocket relay in front of real Chrome for Testing (ADR 0060)"
+)]
 #![expect(
     clippy::disallowed_methods,
-    reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
+    reason = "integration test creates a temporary browser profile directory for real Chrome for Testing"
 )]
 
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
-use goodfetch_page::{Launcher, ScriptedBrowsers};
-use goodfetch_test_support::runtime;
+use goodfetch_page::Launcher;
+use goodfetch_test_support::{TestEnv, browser_cache, chrome_for_testing_debugged};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
+use tokio_tungstenite::tungstenite::Message;
+use url::Url;
 
-use crate::session_counts::session::{Client, Page, RUN, Wire, answered, dependencies, engine};
+use crate::session_counts::session::{Client, RUN, dependencies, engine};
 
-/// How long the browser may take to hear what the engine sends, on the
-/// paused clock: past the action's deadline, so a Gesture that sends the rest
-/// of its input only then, or never, is seen to.
-const HEARD: Duration = Duration::from_secs(60);
+/// How long the relay may take to observe what the engine sends to real Chrome.
+const HEARD: Duration = Duration::from_secs(30);
 
 /// The action's window, in milliseconds.
 const WINDOW: u64 = 500;
 
-/// What the browser tells it heard when it answers the withheld event.
+/// What the relay records when it releases the withheld input event to Chrome.
 static RELEASED: LazyLock<Value> = LazyLock::new(|| json!({ "released": true }));
 
 /// The input event `command` sends, by its type and its key, if any, or the
@@ -54,52 +61,87 @@ fn inputs(commands: &[Value]) -> Vec<String> {
     commands.iter().filter_map(input).collect()
 }
 
-/// Plays the browser the engine launches: tells `heard` each command it
-/// reads, and answers each but the input event `withheld`, which it answers
-/// once `released` is, if given, telling `heard` [`RELEASED`] then, and
-/// never otherwise.
-async fn browser(
-    mut launched: ScriptedBrowsers,
+/// Loopback WebSocket relay in front of real Chrome for Testing: forwards
+/// every CDP frame verbatim between Collie and Chrome, recording every
+/// client-to-browser command in `heard`, and withholding only the first input
+/// command matching `withheld` until `released` fires (or forever when `None`).
+async fn proxy_chrome(
+    listener: TcpListener,
+    chrome_url: String,
     withheld: &str,
     heard: &watch::Sender<Vec<Value>>,
     mut released: Option<oneshot::Receiver<()>>,
 ) {
-    let pipe = launched.next().await.expect("the engine launches it");
-    let mut wire = Wire::pipe(pipe);
-    let mut page = Page::blank();
-    let mut held = None;
+    let Ok((stream, _)) = listener.accept().await else {
+        return;
+    };
+    let Ok(engine_ws) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+    let Ok(parsed) = Url::parse(&chrome_url) else {
+        return;
+    };
+    let Some(host) = parsed.host_str() else {
+        return;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let Ok(chrome_stream) = TcpStream::connect((host, port)).await else {
+        return;
+    };
+    let Ok((chrome_ws, _)) = tokio_tungstenite::client_async(&chrome_url, chrome_stream).await
+    else {
+        return;
+    };
+    let (mut to_engine, mut from_engine) = engine_ws.split();
+    let (mut to_chrome, mut from_chrome) = chrome_ws.split();
+    let mut held: Option<Message> = None;
+
     loop {
-        let text = tokio::select! {
-            text = wire.next() => text,
+        tokio::select! {
+            incoming = from_engine.next() => {
+                let Some(Ok(message)) = incoming else {
+                    break;
+                };
+                if let Message::Text(ref text) = message
+                    && let Ok(command) = serde_json::from_str::<Value>(text.as_str())
+                {
+                    let is_close = command["method"] == "Browser.close";
+                    heard.send_modify(|commands| commands.push(command.clone()));
+                    if held.is_none()
+                        && input(&command).is_some_and(|event| event == withheld)
+                    {
+                        held = Some(message);
+                        continue;
+                    }
+                    if to_chrome.send(message).await.is_err() || is_close {
+                        break;
+                    }
+                    continue;
+                }
+                if to_chrome.send(message).await.is_err() {
+                    break;
+                }
+            }
+            outgoing = from_chrome.next() => {
+                let Some(Ok(message)) = outgoing else {
+                    break;
+                };
+                if to_engine.send(message).await.is_err() {
+                    break;
+                }
+            }
             release = async { released.as_mut().expect("polled only while given").await },
                 if held.is_some() && released.is_some() =>
             {
                 released = None;
                 heard.send_modify(|commands| commands.push(RELEASED.clone()));
-                if release.is_ok() && !wire.send(held.take().expect("checked above")).await {
-                    return;
+                if release.is_ok()
+                    && let Some(message) = held.take()
+                    && to_chrome.send(message).await.is_err()
+                {
+                    break;
                 }
-                continue;
             }
-        };
-        let Some(text) = text else { return };
-        let command: Value = serde_json::from_str(&text).expect("a command is JSON");
-        let method = command["method"].as_str().expect("it names its method");
-        heard.send_modify(|commands| commands.push(command.clone()));
-        let mut answer = match answered(method, &command["params"], &mut page) {
-            Ok((result, _)) => json!({ "result": result }),
-            Err(error) => json!({ "error": error }),
-        };
-        answer["id"] = command["id"].clone();
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        if input(&command).is_some_and(|event| event == withheld) {
-            held = Some(answer.to_string());
-            continue;
-        }
-        if !wire.send(answer.to_string()).await || method == "Browser.close" {
-            return;
         }
     }
 }
@@ -113,21 +155,48 @@ enum Cut {
     Cancelled,
 }
 
-/// Calls `operation` with `params` on a page whose browser withholds its
-/// answer to the input event `withheld`, until `cut`: the error it raises
-/// and the input events the browser heard.
+fn live_runtime() -> tokio::runtime::Runtime {
+    goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts")
+}
+
+fn start_debugged_chrome(env: &TestEnv) -> goodfetch_test_support::DebuggedBrowser {
+    let cache = browser_cache(env).expect("Chrome for Testing is installed");
+    let profile = env.home().join("debugged-profile");
+    std::fs::create_dir_all(&profile).expect("debugged profile directory");
+    chrome_for_testing_debugged(env, &cache, &profile, &[] as &[&str])
+        .expect("debugged Chrome for Testing starts")
+}
+
+/// Calls `operation` with `params` on a real Chrome page whose CDP relay
+/// withholds the input event `withheld`, until `cut`: the error it raises
+/// and the input events the relay observed.
 fn cut_gesture(
     cut: Cut,
     operation: &str,
     mut params: Value,
     withheld: &str,
 ) -> (Value, Vec<String>) {
-    let home = tempfile::tempdir().expect("the OS gives a temporary folder");
-    let (launcher, browsers) = Launcher::scripted(None);
-    let engine = engine(Metrics::none(), launcher);
+    let env = TestEnv::new();
+    let debugged = start_debugged_chrome(&env);
+    let chrome_url = debugged.url.clone();
+
     let (telling, mut heard) = watch::channel(Vec::new());
-    let settings = Map::from_iter([("timeout".to_owned(), json!({ "action": WINDOW }))]);
-    let error = runtime().block_on(async {
+    let settings = Map::from_iter([
+        ("browser".to_owned(), json!({ "headless": false })),
+        ("timeout".to_owned(), json!({ "action": WINDOW })),
+    ]);
+    let error = live_runtime().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("invariant: loopback binds");
+        let proxy_url = format!(
+            "ws://{}/devtools/browser/gesture-proxy",
+            listener.local_addr().expect("invariant: bound")
+        );
+        let engine = engine(Metrics::none(), Launcher::cdp_endpoint(&proxy_url, None));
         let (network, dialer) = transport::in_memory();
         let client = async {
             let mut client = Client::connected(&dialer).await;
@@ -141,7 +210,17 @@ fn cut_gesture(
                     &json!({ "session_id": session["session_id"] }),
                 )
                 .await;
-            params["locator"] = json!({ "page_id": opened["page_id"], "selector": "#target" });
+            let page_id = opened["page_id"].clone();
+            client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id,
+                        "function": "() => { document.body.innerHTML = '<input id=\"target\" type=\"text\" value=\"existing\">'; }",
+                    }),
+                )
+                .await;
+            params["locator"] = json!({ "page_id": page_id, "selector": "#target" });
             let id = client.start(operation, &params).await;
             if cut == Cut::Cancelled {
                 let sent = heard
@@ -160,17 +239,18 @@ fn cut_gesture(
             answer["error"].clone()
         };
         let dependencies = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
-            ..dependencies(home.path())
+            clock: Clock::system(),
+            ..dependencies(env.home())
         };
         let (ended, error, ()) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies),
             client,
-            browser(browsers, withheld, &telling, None),
+            proxy_chrome(listener, chrome_url, withheld, &telling, None),
         );
         ended.expect("the engine got its Connection");
         error
     });
+    let _ = debugged.process.stop();
     (error, inputs(&heard.borrow()))
 }
 
@@ -191,9 +271,10 @@ const DELETION: [&str; 2] = ["rawKeyDown Delete", "keyUp Delete"];
 /// A Gesture whose window passes with one of its input events unanswered
 /// ends at its deadline, and the browser received every one of them, those
 /// that release its keys and buttons among them.
-/// Covers: operation:locator.click
 #[rstest]
+/// Covers: operation:locator.click
 #[case::a_click_at_its_first_event("locator.click", json!({}), "mouseMoved", &CLICK)]
+/// Covers: operation:locator.click
 #[case::a_click_at_its_press("locator.click", json!({}), "mousePressed", &CLICK)]
 /// Covers: operation:locator.press
 #[case::a_combination_at_its_first_key_up(
@@ -229,8 +310,8 @@ fn a_gesture_past_its_deadline_sent_all_its_input(
 
 /// A Gesture cancelled with one of its input events unanswered leaves no key
 /// and no button down either.
-/// Covers: operation:locator.click
 #[rstest]
+/// Covers: operation:locator.click
 #[case::a_click_at_its_press("locator.click", json!({}), "mousePressed", &CLICK)]
 /// Covers: operation:locator.press
 #[case::a_combination_at_its_key(
@@ -257,6 +338,27 @@ const READS: usize = 10;
 /// The function `page.read` calls in the page.
 const READ_FIELDS: &str = include_str!("../../src/fields/read.js");
 
+fn two_fills_fixture_html() -> String {
+    use std::fmt::Write as _;
+    let mut html =
+        String::from("<input id=\"first\" type=\"text\"><input id=\"second\" type=\"text\">");
+    for index in 0..READS {
+        let _ = write!(html, "<div id=\"item-{index}\">item-{index}</div>");
+    }
+    html
+}
+
+async fn bind_proxy_listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("invariant: loopback binds");
+    let proxy_url = format!(
+        "ws://{}/devtools/browser/gesture-proxy",
+        listener.local_addr().expect("invariant: bound")
+    );
+    (listener, proxy_url)
+}
+
 /// Two fills sent at once on one page take turns: the second's check and
 /// text go out only once the browser answered the first's text. Ten reads of
 /// an element's text, sent while the first waits, go out beside it, one
@@ -264,14 +366,20 @@ const READ_FIELDS: &str = include_str!("../../src/fields/read.js");
 /// Covers: story:5-7, operation:locator.fill, operation:page.read
 #[test]
 fn two_fills_at_once_take_turns_while_reads_answer_beside_them() {
-    let home = tempfile::tempdir().expect("the OS gives a temporary folder");
-    let (launcher, browsers) = Launcher::scripted(None);
-    let engine = engine(Metrics::none(), launcher);
+    let env = TestEnv::new();
+    let debugged = start_debugged_chrome(&env);
+    let chrome_url = debugged.url.clone();
+
     let (telling, mut heard) = watch::channel(Vec::new());
     let (release, released) = oneshot::channel();
-    let settings = Map::from_iter([("timeout".to_owned(), json!({ "action": 30_000 }))]);
+    let settings = Map::from_iter([
+        ("browser".to_owned(), json!({ "headless": false })),
+        ("timeout".to_owned(), json!({ "action": 30_000 })),
+    ]);
     let withheld = "insertText one";
-    let (reads, fills, before) = runtime().block_on(async {
+    let (reads, fills, before) = live_runtime().block_on(async {
+        let (listener, proxy_url) = bind_proxy_listener().await;
+        let engine = engine(Metrics::none(), Launcher::cdp_endpoint(&proxy_url, None));
         let (network, dialer) = transport::in_memory();
         let client = async {
             let mut client = Client::connected(&dialer).await;
@@ -286,21 +394,37 @@ fn two_fills_at_once_take_turns_while_reads_answer_beside_them() {
                 )
                 .await;
             let page = &opened["page_id"];
+            client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page,
+                        "function": "(html) => { document.body.innerHTML = html; }",
+                        "arg": two_fills_fixture_html(),
+                    }),
+                )
+                .await;
             let fill = |selector: &str, value: &str| {
                 json!({ "locator": { "page_id": page, "selector": selector }, "value": value })
             };
             let first = client.start("locator.fill", &fill("#first", "one")).await;
             let sent = heard
                 .wait_for(|commands| inputs(commands).iter().any(|event| event == withheld));
-            let sent = tokio::time::timeout(HEARD, sent).await.is_ok();
-            assert!(sent, "the first fill's text is sent: {:#?}", heard.borrow());
+            assert!(
+                tokio::time::timeout(HEARD, sent).await.is_ok(),
+                "the first fill's text is sent: {:#?}",
+                heard.borrow()
+            );
             let before = heard.borrow().len();
             let second = client.start("locator.fill", &fill("#second", "two")).await;
             let mut started = Vec::new();
             for index in 0..READS {
                 let field = json!({ "locator": { "kind": "css", "selector": format!("#item-{index}") } });
-                let read = json!({ "page_id": page, "fields": { "text": field } });
-                started.push(client.start("page.read", &read).await);
+                started.push(
+                    client
+                        .start("page.read", &json!({ "page_id": page, "fields": { "text": field } }))
+                        .await,
+                );
             }
             let mut reads = Vec::new();
             for id in started {
@@ -312,13 +436,14 @@ fn two_fills_at_once_take_turns_while_reads_answer_beside_them() {
             (reads, fills, before)
         };
         let (ended, outcome, ()) = tokio::join!(
-            engine.run_attached(Network::InMemory(network), dependencies(home.path())),
+            engine.run_attached(Network::InMemory(network), dependencies(env.home())),
             client,
-            browser(browsers, withheld, &telling, Some(released)),
+            proxy_chrome(listener, chrome_url, withheld, &telling, Some(released)),
         );
         ended.expect("the engine got its Connection");
         outcome
     });
+    let _ = debugged.process.stop();
     let heard = heard.borrow().clone();
     let at = heard
         .iter()

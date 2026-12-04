@@ -92,5 +92,13 @@ fn no_public_type_of_the_sdk_has_a_lifetime_parameter() {
         "{files:?}"
     );
 
-    assert_eq!(public_types_with_lifetimes(&files), Vec::<String>::new());
+    // An Effect's declaration (async and blocking) keeps a lifetime so its
+    // body may borrow locals from the declaring scope: declarations, not
+    // handles (ADR 0112's exception to ADR 0081).
+    let mut found = public_types_with_lifetimes(&files);
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        ["DeclareEffect".to_owned(), "DeclareEffect".to_owned()]
+    );
 }

@@ -15,7 +15,7 @@
 )]
 
 mod table;
-mod timings;
+pub(crate) mod timings;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -205,7 +205,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         }
     }
     if let Some(timings_path) = &arguments.timings {
-        let records = timings::read_records(&environment.path(timings_path))?;
+        let records = timings::read_records_with_archive(&environment.path(timings_path))?;
         let summary = timings::summarize(&records);
         for line in timings::format_summary(&summary, duration) {
             output::line(&line);

@@ -34,7 +34,7 @@ function parseScriptOutput(raw: unknown): {
   return { lifecycle, records };
 }
 
-describe("Foxhound plain TypeScript script without a framework", () => {
+describe("Foxhound plain TypeScript script without a framework", { tags: ["hermetic"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1506);
   test.override("withBrowser", false);

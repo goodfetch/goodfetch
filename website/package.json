@@ -4,7 +4,7 @@
   "private": true,
   "description": "Goodfetch's docs site at goodfetch.dev/docs (ADRs 0030 and 0097): Docusaurus over the source tree `xtask docs-site render` writes; never published.",
   "scripts": {
-    "render": "cd .. && cargo run --quiet --bin xtask -- docs-site render",
+    "render": "node -e \"const cp = require('node:child_process'); const bin = process.env.GOODFETCH_XTASK_BIN; const r = bin ? cp.spawnSync(bin, ['docs-site', 'render'], { cwd: '..', stdio: 'inherit' }) : cp.spawnSync('cargo', ['run', '--quiet', '--bin', 'xtask', '--', 'docs-site', 'render'], { cwd: '..', stdio: 'inherit' }); if (r.error) throw r.error; process.exit(r.status ?? 1);\"",
     "build": "pnpm run render && docusaurus build --out-dir ../target/docs-site/build",
     "start": "pnpm run render && docusaurus start",
     "typecheck": "tsc -p tsconfig.json"

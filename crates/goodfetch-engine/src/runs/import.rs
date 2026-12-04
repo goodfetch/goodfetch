@@ -18,14 +18,17 @@ use super::folder::read_recorded;
 /// The fuzz target's body for run-state import (ADR 0067): imports `data`
 /// as a per-run file, in a temporary folder, as `run.resume` imports a
 /// Checkpoint; it may refuse it, never panic.
+///
+/// # Panics
+///
+/// When no temporary folder can be made or the fuzz input cannot be written
+/// into it, so an unwritable fuzz environment fails loud instead of silently
+/// no-oping.
 pub fn fuzz_run_state_import(data: &[u8]) {
-    let Ok(folder) = tempfile::tempdir() else {
-        return;
-    };
+    let folder = tempfile::tempdir().expect("invariant: a temporary folder");
     let imported = folder.path().join("imported.sqlite");
-    if std::fs::write(&imported, data).is_err() {
-        return;
-    }
+    std::fs::write(&imported, data)
+        .expect("invariant: the fuzz input writes to its temporary file");
     let Ok(reader) = checkpoint::open_checkpoint(&imported) else {
         return;
     };

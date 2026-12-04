@@ -1,15 +1,24 @@
 //! The rules that turn a change's paths into the pull-request tier's
 //! selection, and the selection's `key=value` lines, which the workflow writes
 //! to its job outputs and `just` reads.
+//!
+//! Size: one cohesive concern — the pull-request selection rules, T2 path
+//! predicates, and `key=value` output formatter that `xtask affected` emits.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-use super::workspace::{Crate, Ecosystem, Model, Package, Workspace, is_visual_test};
+use super::path_rules::{
+    CATALOG_CRATE, TLC_INPUTS, is_codegen_test_input, is_prompt_affecting, is_published_docs_path,
+    is_python_file, is_typescript_file, is_visual_input, reaches_model,
+};
+use super::vitest_tiers::select_vitest_t2_tiers;
+use super::workspace::{Crate, Ecosystem, Package, Workspace};
 use super::{ChangedParts, RepoPath};
-use crate::register::document as register;
-use crate::{features, foxhound_side, kennel, perf, screenshots, tlc};
+use crate::register;
+use crate::test_tiers::CostTier;
+use crate::{features, foxhound_side, gate_narrowed, kennel, perf, tlc};
 
 /// A job of the pull-request tier that the selection may skip, by its job ID
 /// in `.github/workflows/pull-request.yml`. Jobs that are not written yet
@@ -35,6 +44,10 @@ pub(crate) enum Job {
     Evaluation,
     /// TLC on `models`, with their small constants (ADR 0060).
     Tlc,
+    /// Miri on opted-in `unsafe` modules (`ci/miri.toml`, ADR 0067).
+    Miri,
+    /// Loom concurrency model-checking (`ci/loom.toml`, ADR 0060).
+    Loom,
     /// The Kennel's checks, `just kennel-check` (ADR 0141): its module
     /// check and its workspace's tests, run when a change reaches its
     /// workspace, a root crate it is built on, or the code of an executable
@@ -43,7 +56,7 @@ pub(crate) enum Job {
 }
 
 impl Job {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::PreMerge,
         Self::Sinks,
         Self::Perf,
@@ -51,10 +64,12 @@ impl Job {
         Self::Docs,
         Self::Evaluation,
         Self::Tlc,
+        Self::Miri,
+        Self::Loom,
         Self::Kennel,
     ];
 
-    const fn id(self) -> &'static str {
+    pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::PreMerge => "pre-merge",
             Self::Sinks => "sinks",
@@ -63,6 +78,8 @@ impl Job {
             Self::Docs => "docs",
             Self::Evaluation => "evaluation",
             Self::Tlc => "tlc",
+            Self::Miri => "miri",
+            Self::Loom => "loom",
             Self::Kennel => "kennel",
         }
     }
@@ -76,12 +93,41 @@ enum Products {
     Both,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Selection stores independent orthogonal T2/gate path-gating predicates"
+)]
 pub(crate) struct Selection {
     jobs: BTreeSet<Job>,
     /// The changed crates and their dependants, with the crates whose tests
     /// alone change, for runs that select crates by name (`cargo -p`).
     crates: BTreeSet<String>,
     vitest_packages: BTreeSet<RepoPath>,
+    /// Vitest cost tiers selected for `T2` (`hermetic` always when any
+    /// TypeScript package is selected, plus `browser`, `container`, and/or
+    /// `registry` only when matching path triggers or workspace-wide inputs
+    /// reach them; spec `#4339` / N6, S2a).
+    vitest_t2_tiers: BTreeSet<CostTier>,
+    /// Whether `t2-suite` runs Playwright (`B8`): gated on `Job::Docs`,
+    /// `website/`/`docs/`, Playwright config/harness, or `*.spec.ts` edits.
+    t2_playwright: bool,
+    /// Whether `t2-suite` runs Pytest `test_*_attached.py` Chromium tests
+    /// (`B3`): gated on Python SDK, `goodfetch-page`, `goodfetch-cdp`, or
+    /// `goodfetch-protocol` edits (always full in `T3`).
+    pytest_t2_attached: bool,
+    /// Whether `t2-suite` runs `conformance/mcp` TS/Python suites (`B7`):
+    /// gated on MCP, SDK, or `goodfetch-protocol` edits (always full in `T3`).
+    mcp_conformance_t2: bool,
+    /// Whether `Form::T2` runs `docker-sinks` (`C4` / `P1-11`): reuses
+    /// `touched_sinks` and triggers only when `crates/foxhound/sinks/` or
+    /// `crates/foxhound/goodfetch-sink/` is touched (`+0s` on other PRs).
+    t2_docker_sinks: bool,
+    /// Whether `Form::T2` runs the tight 4-test `[profile.browser]` Rust
+    /// browser canary (`C4` / `P1-11`): triggered only by
+    /// `crates/goodfetch-page/`, `crates/goodfetch-cdp/`, or
+    /// `crates/goodfetch-engine/src/hooks*` (explicitly NOT
+    /// `goodfetch-protocol`).
+    rust_browser_canary: bool,
     pytest_packages: BTreeSet<RepoPath>,
     /// The Sinks whose suites run: every Sink until the merge queue exists
     /// (ADR 0032), whenever the Pre-merge suite runs.
@@ -101,21 +147,64 @@ pub(crate) struct Selection {
     /// (`is_codegen_test_input`), which `just quick` and the quick gate then
     /// run beside the Quick suite (`just codegen-tests`).
     codegen_tests: bool,
+    /// Workspace folders that host both a TypeScript (`package.json`) and a
+    /// Python (`pyproject.toml`) package (`E5`, #4324): members in these
+    /// folders are emitted with explicit `ts:` / `pytest:` runner prefixes so
+    /// neither language drops or masks the other.
+    dual_manifest_folders: BTreeSet<RepoPath>,
 }
 
 /// The folder of every sink process (ADR 0087).
 const SINKS_FOLDER: &str = "crates/foxhound/sinks";
 
-/// Folders and segments of prompt-affecting paths (ADR 0065): skills, the
-/// protocol crate whose doc comments are the catalog's descriptions, prompts
-/// and request snapshots. A ticket that adds prompts or request snapshots
-/// keeps them in a folder named so.
-const PROMPT_FOLDERS: [&str; 2] = ["skills", CATALOG_CRATE];
+/// The shared sink library crate folder (`C4` / `P1-11`).
+const GOODFETCH_SINK_FOLDER: &str = "crates/foxhound/goodfetch-sink";
 
-/// The crate whose types are the catalog, from which the docs' reference and
-/// samples are generated too.
-const CATALOG_CRATE: &str = "crates/goodfetch-protocol";
-const PROMPT_SEGMENTS: [&str; 2] = ["prompts", "request-snapshots"];
+/// Path triggers that activate `t2-suite` Playwright execution (`B8`).
+fn is_playwright_t2_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    path.is_in("website")
+        || path.is_in("docs")
+        || raw == "playwright.config.ts"
+        || path.is_in("test-support/typescript")
+        || path.is_in("ci/visual")
+        || raw.ends_with(".spec.ts")
+}
+
+/// Path triggers that activate Pytest `test_*_attached.py` Chromium tests in
+/// `T2` (`B3`; always full in `T3`).
+fn is_pytest_attached_trigger(path: &RepoPath) -> bool {
+    path.is_in("sdks/python")
+        || path.is_in("test-support/python")
+        || path.is_in("crates/goodfetch-page")
+        || path.is_in("crates/goodfetch-cdp")
+        || path.is_in("crates/goodfetch-protocol")
+}
+
+/// Path triggers that activate `conformance/mcp` TS/Python tests in `T2`
+/// (`B7`; always full in `T3`).
+fn is_mcp_conformance_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    path.is_in("conformance/mcp")
+        || path.is_in("crates/goodfetch-mcp")
+        || path.is_in("sdks/typescript")
+        || path.is_in("sdks/python")
+        || path.is_in("crates/goodfetch-protocol")
+        || raw.contains("/mcp")
+}
+
+/// Tight path triggers for the `T2` Rust browser canary (`C4` / `P1-11`):
+/// `crates/goodfetch-page/`, `crates/goodfetch-cdp/`,
+/// `crates/goodfetch-engine/src/plugin_kinds/hook.rs`, or
+/// `crates/goodfetch-collie/tests/it/hooks.rs` (explicitly excluding
+/// `goodfetch-protocol`).
+fn is_rust_browser_canary_trigger(path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    path.is_in("crates/goodfetch-page")
+        || path.is_in("crates/goodfetch-cdp")
+        || raw == "crates/goodfetch-engine/src/plugin_kinds/hook.rs"
+        || raw == "crates/goodfetch-collie/tests/it/hooks.rs"
+}
 
 /// Paths no test reads: the Quick suite, which always runs, checks them.
 pub(super) fn needs_no_tests(path: &RepoPath) -> bool {
@@ -147,106 +236,68 @@ fn is_document(path: &RepoPath) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
-/// What the visual job reads besides its tests and the code they exercise:
-/// the runner configs that define the `visual` projects, the pinned
-/// Playwright image and the scripts that run it (ADR 0073).
-const VISUAL_INPUTS: [&str; 4] = [
-    "playwright.config.ts",
-    "vitest.config.ts",
-    "ci/visual",
-    "ci/vm/visual.sh",
-];
-
-/// Whether the path is a visual test, a Reference screenshot or one of the
-/// visual job's own inputs, which select the job whatever owns them, even
-/// when the change deletes them.
-fn is_visual_input(path: &RepoPath) -> bool {
-    let name = path.as_str().rsplit('/').next().unwrap_or_default();
-    is_visual_test(name)
-        || screenshots::is_reference_screenshot(Path::new(path.as_str()))
-        || VISUAL_INPUTS.iter().any(|input| path.is_in(input))
-}
-
-/// What only xtask's codegen tests (`xtask/tests/it/codegen.rs`) check, as
-/// `tests/` tests the Quick suite never runs. `xtask codegen` writes their
-/// fixture's committed outputs and SDK layers from xtask's own code and the
-/// protocol crate's, and the fixture holds some of the protocol crate's files
-/// as they are: the emitter and the xtask modules it renders through
-/// (Feature schemas and inventory, the licence allowlist, the refusal
-/// samples, the skew jobs, the Product version, the Products' folders), the
-/// protocol files the fixture copies, those whose items the emitter writes into the fixture (the
-/// Attached engine's name, the engine path variables, the format and refusal
-/// types), and the tests' own file and fixture. A change to one can leave the
-/// fixture's copy, its committed outputs or the SDK layer snapshots stale
-/// without a red Quick suite, as commit f6abad1cf did (issue 2892).
-const CODEGEN_TEST_INPUTS: [&str; 20] = [
-    "xtask/src/codegen.rs",
-    "xtask/src/codegen",
-    "xtask/src/features.rs",
-    "xtask/src/features",
-    "xtask/src/license_allowlist.rs",
-    "xtask/src/compat/jobs.rs",
-    "xtask/src/compat/refusals.rs",
-    "xtask/src/product_version.rs",
-    "xtask/src/products.rs",
-    "crates/goodfetch-protocol/src/catalog.rs",
-    "crates/goodfetch-protocol/src/catalog",
-    "crates/goodfetch-protocol/src/wire_name.rs",
-    "crates/goodfetch-protocol/src/secret_reference.rs",
-    "crates/goodfetch-protocol/src/cli.rs",
-    "crates/goodfetch-protocol/src/settings/deployment.rs",
-    "crates/goodfetch-protocol/src/formats.rs",
-    "crates/goodfetch-protocol/src/refusals.rs",
-    "xtask/tests/it/codegen.rs",
-    "xtask/tests/it/fixtures/codegen",
-    "xtask/tests/it/workspace.rs",
-];
-
-/// The file-name prefix of the codegen tests' insta snapshots.
-const CODEGEN_TEST_SNAPSHOTS: &str = "xtask/tests/it/snapshots/it__codegen__";
-
-/// Whether a change to the path can turn xtask's codegen tests red.
-fn is_codegen_test_input(path: &RepoPath) -> bool {
-    CODEGEN_TEST_INPUTS.iter().any(|input| path.is_in(input))
-        || path.as_str().starts_with(CODEGEN_TEST_SNAPSHOTS)
-}
-
-/// What TLC's job reads besides the models: the pinned tools, the
-/// trace-validation spec template and the command that fetches the tools
-/// and runs TLC. A change to one selects every model.
-const TLC_INPUTS: [&str; 4] = [
-    tlc::TOOLS_FILE,
-    tlc::TEMPLATE_FOLDER,
-    "xtask/src/tlc.rs",
-    "xtask/src/tlc",
-];
-
-/// Whether a change to the path reaches the model: a file of its folder, or
-/// of a module it traces.
-fn reaches_model(path: &RepoPath, model: &Model) -> bool {
-    path.is_in(model.folder.as_str()) || model.traces.iter().any(|trace| path.is_in(trace.as_str()))
-}
-
-fn is_prompt_affecting(path: &RepoPath) -> bool {
-    PROMPT_FOLDERS.iter().any(|folder| path.is_in(folder))
-        || path
-            .as_str()
-            .split('/')
-            .any(|segment| PROMPT_SEGMENTS.contains(&segment))
-}
-
 fn is_sink(krate: &Crate) -> bool {
     krate.executable && krate.folder.is_in(SINKS_FOLDER)
 }
 
 /// What owns a changed path: the member of any workspace whose folder holds
 /// it most closely.
-enum Owner<'a> {
+pub(super) enum Owner<'a> {
     Crate(&'a Crate),
     Package(&'a Package),
 }
 
-fn owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Option<Owner<'a>> {
+/// Folders in `workspace` that host both a TypeScript and a Python package
+/// (`E5`, #4324).
+pub(super) fn dual_manifest_folders(workspace: &Workspace) -> BTreeSet<RepoPath> {
+    let ts: BTreeSet<&RepoPath> = workspace
+        .packages
+        .iter()
+        .filter(|pkg| pkg.ecosystem == Ecosystem::TypeScript)
+        .map(|pkg| &pkg.folder)
+        .collect();
+    workspace
+        .packages
+        .iter()
+        .filter(|pkg| pkg.ecosystem == Ecosystem::Python && ts.contains(&pkg.folder))
+        .map(|pkg| pkg.folder.clone())
+        .collect()
+}
+
+/// Formats a package member identifier, prefixing dual-manifest folders with
+/// `ts:` or `pytest:` so `(runner, member)` identity survives through gate
+/// planning into `just test` (`E5`, #4324).
+pub(super) fn package_member_id(
+    folder: &RepoPath,
+    ecosystem: Ecosystem,
+    dual: &BTreeSet<RepoPath>,
+) -> String {
+    if dual.contains(folder) {
+        match ecosystem {
+            Ecosystem::TypeScript => format!("ts:{}", folder.as_str()),
+            Ecosystem::Python => format!("pytest:{}", folder.as_str()),
+        }
+    } else {
+        folder.as_str().to_owned()
+    }
+}
+
+/// Strips an optional runner prefix (`nextest:`, `ts:`, `vitest:`,
+/// `playwright:`, `pytest:`) from a member identifier.
+pub(crate) fn strip_runner_prefix(member: &str) -> &str {
+    for prefix in ["nextest:", "ts:", "vitest:", "playwright:", "pytest:"] {
+        if let Some(rest) = member.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    member
+}
+
+/// All workspace members whose folder holds `path` most closely (`E5`, #4324).
+/// In dual-manifest folders hosting both TypeScript and Python packages,
+/// language-specific edits return only the matching ecosystem while shared
+/// files return both.
+pub(super) fn owners<'a>(workspace: &'a Workspace, path: &RepoPath) -> Vec<Owner<'a>> {
     let crates = workspace
         .crates
         .iter()
@@ -255,11 +306,47 @@ fn owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Option<Owner<'a>> {
         .packages
         .iter()
         .map(|package| (package.folder.as_str(), Owner::Package(package)));
-    crates
+    let matching: Vec<(&str, Owner<'a>)> = crates
         .chain(packages)
         .filter(|(folder, _)| path.is_in(folder))
-        .max_by_key(|(folder, _)| folder.len())
+        .collect();
+    let Some(max_len) = matching.iter().map(|(folder, _)| folder.len()).max() else {
+        return Vec::new();
+    };
+    let deepest: Vec<Owner<'a>> = matching
+        .into_iter()
+        .filter(|(folder, _)| folder.len() == max_len)
         .map(|(_, owner)| owner)
+        .collect();
+    if deepest.len() <= 1 {
+        return deepest;
+    }
+    let has_ts = deepest
+        .iter()
+        .any(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::TypeScript));
+    let has_py = deepest
+        .iter()
+        .any(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::Python));
+    if has_ts && has_py {
+        let raw = path.as_str();
+        if is_python_file(raw) {
+            return deepest
+                .into_iter()
+                .filter(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::Python))
+                .collect();
+        }
+        if is_typescript_file(raw) {
+            return deepest
+                .into_iter()
+                .filter(|o| matches!(o, Owner::Package(p) if p.ecosystem == Ecosystem::TypeScript))
+                .collect();
+        }
+    }
+    deepest
+}
+
+fn owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Option<Owner<'a>> {
+    owners(workspace, path).into_iter().next()
 }
 
 /// The name of a crate's integration tests' folder, which Cargo builds into
@@ -288,16 +375,18 @@ pub(super) fn tests_owner<'a>(workspace: &'a Workspace, path: &RepoPath) -> Opti
 }
 
 /// The name of the member that owns `path`, as the selection lists it: a
-/// crate's name, a package's folder.
+/// crate's name, a single-manifest package's folder, or `ts:<folder>` /
+/// `pytest:<folder>` for a dual-manifest folder.
 pub(crate) fn owner_name(workspace: &Workspace, path: &RepoPath) -> Option<String> {
+    let dual = dual_manifest_folders(workspace);
     owner(workspace, path).map(|owner| match owner {
         Owner::Crate(krate) => krate.name.clone(),
-        Owner::Package(package) => package.folder.as_str().to_owned(),
+        Owner::Package(package) => package_member_id(&package.folder, package.ecosystem, &dual),
     })
 }
 
 /// `roots` and every member that depends on one of them, directly or not.
-fn with_dependants<'a, T>(
+pub(super) fn with_dependants<'a, T>(
     members: &[&'a T],
     roots: &BTreeSet<String>,
     name: impl Fn(&T) -> &str,
@@ -342,7 +431,15 @@ struct Changed<'a> {
     /// (`runs`), so it reaches no dependant, no executable and no bench
     /// target.
     tested: BTreeSet<String>,
+    /// All affected packages for runner selection, including those reached
+    /// via `package.runs`.
     packages: Vec<&'a Package>,
+    /// Packages directly changed by the diff (or `change_everything`),
+    /// excluding `package.runs` feedback so `[package.metadata.goodfetch] reads`
+    /// never bounces Rust executable changes back into unrelated crates (#4299).
+    file_changed_packages: Vec<&'a Package>,
+    /// Whether an unowned workspace-wide input forced everything to change.
+    everything: bool,
 }
 
 /// A path no member owns, such as a lockfile, a tool's settings or a
@@ -365,6 +462,7 @@ fn change_everything<'a>(workspace: &'a Workspace, products: Products, changed: 
         .iter()
         .filter(|package| in_scope(&package.folder))
         .collect();
+    changed.file_changed_packages = changed.packages.clone();
 }
 
 fn is_package_readme(path: &RepoPath) -> bool {
@@ -380,10 +478,12 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         crates: BTreeSet::new(),
         tested: BTreeSet::new(),
         packages: Vec::new(),
+        file_changed_packages: Vec::new(),
+        everything: false,
     };
     let mut everything = false;
     for path in paths {
-        if path.is_in("docs")
+        if is_published_docs_path(path.as_str())
             || path.is_in("website")
             || path.is_in(CATALOG_CRATE)
             || is_package_readme(path)
@@ -398,22 +498,42 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         if path.is_in(kennel::FOLDER) {
             changed.jobs.insert(Job::Kennel);
         }
-        match owner(workspace, path) {
-            Some(Owner::Crate(krate)) if in_tests_folder(krate, path) => {
-                changed.tested.insert(krate.name.clone());
-            }
-            Some(Owner::Crate(krate)) => {
-                changed.crates.insert(krate.name.clone());
-            }
-            Some(Owner::Package(package)) => changed.packages.push(package),
-            // The models are checked by TLC alone, the Kennel by its job.
-            None if needs_no_tests(path)
+        let path_owners = owners(workspace, path);
+        if path_owners.is_empty() {
+            // The models are checked by TLC alone, the Kennel by its job,
+            // `ci/miri.toml` / `ci/loom.toml` by Miri / loom alone, and
+            // Guard-v2-verified zero-step narrowed entries (such as
+            // `ci/just/dev.just`, `R4` #4347) reach zero gate steps and no
+            // workspace member, routing to `gate=quick` unless a test has a
+            // literal-reader hit on them.
+            if !(needs_no_tests(path)
                 || path.is_in(tlc::MODELS_FOLDER)
-                || path.is_in(kennel::FOLDER) => {}
-            None => everything = true,
+                || path.is_in(kennel::FOLDER)
+                || path.as_str() == "ci/miri.toml"
+                || path.as_str() == "ci/loom.toml"
+                || gate_narrowed::is_zero_step(path.as_str()))
+            {
+                everything = true;
+            }
+        } else {
+            for owned in path_owners {
+                match owned {
+                    Owner::Crate(krate) if in_tests_folder(krate, path) => {
+                        changed.tested.insert(krate.name.clone());
+                    }
+                    Owner::Crate(krate) => {
+                        changed.crates.insert(krate.name.clone());
+                    }
+                    Owner::Package(package) => {
+                        changed.packages.push(package);
+                        changed.file_changed_packages.push(package);
+                    }
+                }
+            }
         }
     }
     if everything {
+        changed.everything = true;
         change_everything(workspace, products, &mut changed);
     }
     // A crate's executable changes with it and with what its build depends
@@ -450,12 +570,12 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
             .filter(|krate| runs_a_built_executable(&krate.runs))
             .map(|krate| krate.name.clone()),
     );
-    changed.packages.extend(
-        workspace
-            .packages
-            .iter()
-            .filter(|package| runs_a_built_executable(&package.runs)),
-    );
+    let executable_packages: Vec<&Package> = workspace
+        .packages
+        .iter()
+        .filter(|package| runs_a_built_executable(&package.runs))
+        .collect();
+    changed.packages.extend(executable_packages);
     changed
 }
 
@@ -486,11 +606,12 @@ fn package_folders(
 }
 
 /// The folders of the changed packages of one ecosystem and of the packages
-/// that depend on them.
-fn dependant_folders(
+/// that depend on them via the `dependencies` edge selector.
+fn dependant_folders_by(
     workspace: &Workspace,
     changed: &[&Package],
     ecosystem: Ecosystem,
+    dependencies: impl Fn(&Package) -> &BTreeSet<String>,
 ) -> BTreeSet<RepoPath> {
     let members: Vec<&Package> = workspace
         .packages
@@ -502,29 +623,82 @@ fn dependant_folders(
         .filter(|package| package.ecosystem == ecosystem)
         .map(|package| package.name.clone())
         .collect();
-    with_dependants(
-        &members,
-        &roots,
-        |package| &package.name,
-        |package| &package.dependencies,
-    )
-    .into_iter()
-    .map(|package| package.folder.clone())
-    .collect()
+    with_dependants(&members, &roots, |package| &package.name, dependencies)
+        .into_iter()
+        .map(|package| package.folder.clone())
+        .collect()
+}
+
+/// The folders of the changed packages of one ecosystem and of the packages
+/// that depend on them (including dev-dependencies and scanned imports).
+fn dependant_folders(
+    workspace: &Workspace,
+    changed: &[&Package],
+    ecosystem: Ecosystem,
+) -> BTreeSet<RepoPath> {
+    dependant_folders_by(workspace, changed, ecosystem, |package| {
+        &package.dependencies
+    })
+}
+
+/// The folders of the changed packages of one ecosystem and of the packages
+/// that depend on them at run time (excluding dev-dependencies, dependency
+/// groups, scanned imports, and `loaded_by_every_run` fan-out).
+fn runtime_dependant_folders(
+    workspace: &Workspace,
+    changed: &[&Package],
+    ecosystem: Ecosystem,
+) -> BTreeSet<RepoPath> {
+    dependant_folders_by(workspace, changed, ecosystem, |package| {
+        &package.runtime_dependencies
+    })
 }
 
 fn names<'a>(crates: impl IntoIterator<Item = &'a &'a Crate>) -> BTreeSet<String> {
     crates.into_iter().map(|krate| krate.name.clone()).collect()
 }
 
+/// Resolves affected pnpm and uv package folders and records every Rust crate
+/// whose tests read one of them (`[package.metadata.goodfetch] reads`; #4299).
+fn select_packages(
+    workspace: &Workspace,
+    changed: &mut Changed<'_>,
+) -> (BTreeSet<RepoPath>, BTreeSet<RepoPath>) {
+    let vitest = package_folders(workspace, &changed.packages, Ecosystem::TypeScript);
+    let pytest = package_folders(workspace, &changed.packages, Ecosystem::Python);
+    let read_ts = runtime_dependant_folders(
+        workspace,
+        &changed.file_changed_packages,
+        Ecosystem::TypeScript,
+    );
+    let read_py =
+        runtime_dependant_folders(workspace, &changed.file_changed_packages, Ecosystem::Python);
+    changed.tested.extend(
+        workspace
+            .crates
+            .iter()
+            .filter(|krate| {
+                krate
+                    .reads
+                    .iter()
+                    .any(|folder| read_ts.contains(folder) || read_py.contains(folder))
+            })
+            .map(|krate| krate.name.clone()),
+    );
+    (vitest, pytest)
+}
+
 pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedParts) -> Selection {
     let products = products(paths);
+    let mut changed = changed(workspace, paths, products);
+    let (vitest_packages, pytest_packages) = select_packages(workspace, &mut changed);
     let Changed {
         mut jobs,
         crates: changed_crates,
         tested,
-        packages: changed_packages,
-    } = changed(workspace, paths, products);
+        everything,
+        ..
+    } = changed;
 
     let members: Vec<&Crate> = workspace.crates.iter().collect();
     let built = with_dependants(
@@ -542,11 +716,17 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
             tested.contains(&krate.name) || built.iter().any(|other| other.name == krate.name)
         })
         .collect();
-    let vitest_packages = package_folders(workspace, &changed_packages, Ecosystem::TypeScript);
-    let pytest_packages = package_folders(workspace, &changed_packages, Ecosystem::Python);
+    let vitest_t2_tiers = select_vitest_t2_tiers(&vitest_packages, paths, everything);
+    let t2_playwright =
+        jobs.contains(&Job::Docs) || everything || paths.iter().any(is_playwright_t2_trigger);
+    let pytest_t2_attached = everything || paths.iter().any(is_pytest_attached_trigger);
+    let mcp_conformance_t2 = everything || paths.iter().any(is_mcp_conformance_trigger);
+    let rust_browser_canary = paths.iter().any(is_rust_browser_canary_trigger);
     // A visual test exercises its own package and the packages it depends on.
     let reaches_a_visual_test = workspace.visual_tests.iter().any(|test| {
-        matches!(owner(workspace, test), Some(Owner::Package(package)) if vitest_packages.contains(&package.folder))
+        owners(workspace, test).into_iter().any(|owned| {
+            matches!(owned, Owner::Package(package) if vitest_packages.contains(&package.folder))
+        })
     });
     if reaches_a_visual_test || paths.iter().any(is_visual_input) {
         jobs.insert(Job::Visual);
@@ -563,38 +743,14 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     if !sinks.is_empty() {
         jobs.insert(Job::Sinks);
     }
-    // A changed ceiling is checked at once, on the crates it reads.
-    let ceilinged: BTreeSet<&str> = if paths.iter().any(|path| path.as_str() == perf::BUDGET_FILE) {
-        perf::ceilinged_crates()
-    } else {
-        BTreeSet::new()
-    };
-    // A newly pinned reference build is compared at once, on every benchmark.
-    let reference_moved = paths
-        .iter()
-        .any(|path| path.as_str() == perf::REFERENCE_FILE);
-    let bench_targets: BTreeSet<String> = built
-        .iter()
-        .copied()
-        .chain(
-            members
-                .iter()
-                .copied()
-                .filter(|krate| reference_moved || ceilinged.contains(krate.name.as_str())),
-        )
-        .flat_map(|krate| {
-            krate
-                .benches
-                .iter()
-                .map(|bench| format!("{}/{bench}", krate.name))
-        })
-        .collect();
+    let bench_targets = select_bench_targets(&members, &built, paths);
     // `xtask counts`, in the perf job, holds the counted rows to the
     // register's limits, so a changed register is counted at once; a
-    // change to another part of its file is not one to the register.
-    let register_moved = paths
-        .iter()
-        .any(|path| path.as_str() == register::FILE && parts.reaches(path, register::SECTION));
+    // change to another part of TESTING.md is not one to the register.
+    let register_moved = paths.iter().any(|path| {
+        path.as_str() == register::MANIFEST
+            || (path.as_str() == register::TESTING_FILE && parts.reaches(path, register::SECTION))
+    });
     if !bench_targets.is_empty() || register_moved {
         jobs.insert(Job::Perf);
     }
@@ -610,18 +766,90 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     if !models.is_empty() {
         jobs.insert(Job::Tlc);
     }
+    select_formal_jobs(workspace, paths, &reached, &mut jobs);
 
+    let touched_sinks = names(reached.iter().filter(|krate| is_sink(krate)));
+    let t2_docker_sinks = paths
+        .iter()
+        .any(|path| path.is_in(SINKS_FOLDER) || path.is_in(GOODFETCH_SINK_FOLDER));
+    let dual_manifest_folders = dual_manifest_folders(workspace);
     Selection {
         jobs,
         crates: names(&reached),
         vitest_packages,
+        vitest_t2_tiers,
+        t2_playwright,
+        pytest_t2_attached,
+        mcp_conformance_t2,
+        t2_docker_sinks,
+        rust_browser_canary,
         pytest_packages,
         sinks,
-        touched_sinks: names(reached.iter().filter(|krate| is_sink(krate))),
+        touched_sinks,
         bench_targets,
         models,
         documents_only: !paths.is_empty() && paths.iter().all(is_document),
         codegen_tests: paths.iter().any(is_codegen_test_input),
+        dual_manifest_folders,
+    }
+}
+
+fn select_bench_targets(
+    members: &[&Crate],
+    built: &[&Crate],
+    paths: &[RepoPath],
+) -> BTreeSet<String> {
+    // A changed ceiling is checked at once, on the crates it reads.
+    let ceilinged: BTreeSet<&str> = if paths.iter().any(|path| path.as_str() == perf::BUDGET_FILE) {
+        perf::ceilinged_crates()
+    } else {
+        BTreeSet::new()
+    };
+    // A newly pinned reference build is compared at once, on every benchmark.
+    let reference_moved = paths
+        .iter()
+        .any(|path| path.as_str() == perf::REFERENCE_FILE);
+    built
+        .iter()
+        .copied()
+        .chain(
+            members
+                .iter()
+                .copied()
+                .filter(|krate| reference_moved || ceilinged.contains(krate.name.as_str())),
+        )
+        .flat_map(|krate| {
+            krate
+                .benches
+                .iter()
+                .map(|bench| format!("{}/{bench}", krate.name))
+        })
+        .collect()
+}
+
+fn select_formal_jobs(
+    workspace: &Workspace,
+    paths: &[RepoPath],
+    reached: &[&Crate],
+    jobs: &mut BTreeSet<Job>,
+) {
+    let miri_touched = paths
+        .iter()
+        .any(|path| path.as_str() == "ci/miri.toml" || path.is_in("xtask/src/miri"))
+        || reached
+            .iter()
+            .any(|krate| workspace.miri_crates.contains(&krate.name));
+    if miri_touched {
+        jobs.insert(Job::Miri);
+    }
+    let loom_touched = paths
+        .iter()
+        .any(|path| path.as_str() == "ci/loom.toml" || path.is_in("xtask/src/loom"))
+        || reached
+            .iter()
+            .any(|krate| workspace.loom_crates.contains(&krate.name));
+    if loom_touched {
+        jobs.insert(Job::Loom);
     }
 }
 
@@ -646,17 +874,19 @@ impl Selection {
     }
 
     /// Every member whose tests the selection runs, as `just test` takes
-    /// them: the crates by name, the pnpm and uv packages by folder.
+    /// them: crates by name, single-manifest packages by folder, and
+    /// dual-manifest packages with explicit `ts:` / `pytest:` runner prefixes
+    /// (`E5`, #4324).
     pub(crate) fn members(&self) -> BTreeSet<String> {
         self.crates
             .iter()
             .cloned()
-            .chain(
-                self.vitest_packages
-                    .iter()
-                    .chain(&self.pytest_packages)
-                    .map(|folder| folder.as_str().to_owned()),
-            )
+            .chain(self.vitest_packages.iter().map(|folder| {
+                package_member_id(folder, Ecosystem::TypeScript, &self.dual_manifest_folders)
+            }))
+            .chain(self.pytest_packages.iter().map(|folder| {
+                package_member_id(folder, Ecosystem::Python, &self.dual_manifest_folders)
+            }))
             .collect()
     }
 
@@ -686,6 +916,38 @@ impl Selection {
     pub(crate) fn is_read_by_a_test(&self) -> bool {
         !self.jobs.iter().all(|job| *job == Job::Docs)
     }
+    /// Native Vitest `--tags-filter` expression for `T2` execution (`None` when
+    /// no TypeScript package is selected or every heavy tier is triggered).
+    pub(crate) fn vitest_t2_tags_filter(&self) -> Option<String> {
+        let tiers: Vec<CostTier> = self.vitest_t2_tiers.iter().copied().collect();
+        CostTier::vitest_tags_filter(&tiers)
+    }
+
+    /// Whether `t2-suite` runs Playwright (`B8`).
+    pub(crate) const fn runs_playwright_in_t2(&self) -> bool {
+        self.t2_playwright
+    }
+
+    /// Whether `t2-suite` runs Pytest `test_*_attached.py` Chromium tests (`B3`).
+    pub(crate) const fn runs_pytest_attached_in_t2(&self) -> bool {
+        self.pytest_t2_attached
+    }
+
+    /// Whether `t2-suite` runs `conformance/mcp` TS/Python suites (`B7`).
+    pub(crate) const fn runs_mcp_conformance_in_t2(&self) -> bool {
+        self.mcp_conformance_t2
+    }
+
+    /// Whether `Form::T2` runs `docker-sinks` (`C4` / `P1-11`).
+    pub(crate) const fn runs_docker_sinks_in_t2(&self) -> bool {
+        self.t2_docker_sinks
+    }
+
+    /// Whether `Form::T2` runs the tight `[profile.browser]` Rust browser
+    /// canary (`C4` / `P1-11`).
+    pub(crate) const fn runs_rust_browser_canary_in_t2(&self) -> bool {
+        self.rust_browser_canary
+    }
 }
 
 impl fmt::Display for Selection {
@@ -701,6 +963,16 @@ impl fmt::Display for Selection {
             formatter,
             "vitest-packages={}",
             joined(self.vitest_packages.iter().map(RepoPath::as_str))
+        )?;
+        writeln!(
+            formatter,
+            "vitest-t2-tiers={}",
+            joined(self.vitest_t2_tiers.iter().map(|tier| tier.name()))
+        )?;
+        writeln!(
+            formatter,
+            "vitest-t2-tags-filter={}",
+            self.vitest_t2_tags_filter().unwrap_or_default()
         )?;
         writeln!(
             formatter,

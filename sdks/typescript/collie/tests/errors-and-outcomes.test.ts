@@ -300,7 +300,7 @@ async function checkPlayed(
   );
 }
 
-describe("A Collie Connection on the Scripted engine", () => {
+describe("A Collie Connection on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "returns an outcome as a value and raises each failure as its code's class, rendering no Secret",
     {

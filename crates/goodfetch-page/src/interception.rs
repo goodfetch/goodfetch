@@ -144,7 +144,7 @@ use self::routes::{Route, RouteTable};
 use crate::approvals::{Approvals, SourceDomains};
 use crate::blocks::{BlockClassifier, NoBlocks};
 use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{OnWorker, PageDriver, ServiceWorkers};
+use crate::cdp::driver::{AttachedTarget, OnWorker, PageDriver, ServiceWorkers};
 use crate::cdp::{
     CdpPage, ContinueRequest, Fulfill, Header, InitScriptId, PausedId, RequestHeaders,
 };
@@ -178,6 +178,7 @@ pub(crate) struct RunPowers {
     pub(crate) secrets: RunSecrets,
     pub(crate) governor: RunGovernor,
     pub(crate) charging: Option<goodfetch_engine::ledger::RunCharging>,
+    pub(crate) blocking_off: Option<goodfetch_engine::blocking_off::BlockingOffSync>,
 }
 
 impl RunPowers {
@@ -202,6 +203,7 @@ impl RunPowers {
             secrets,
             governor,
             charging: None,
+            blocking_off: None,
         }
     }
 
@@ -209,6 +211,17 @@ impl RunPowers {
     /// through `ledger::charging` from held Slices (ADR 0046, issue 803).
     pub(crate) fn with_charging(mut self, charging: goodfetch_engine::ledger::RunCharging) -> Self {
         self.charging = Some(charging);
+        self
+    }
+
+    /// Attaches the engine's cross-host [`BlockingOffSync`] table so learned
+    /// blocking-off domains stay synchronized across sibling Browser hosts
+    /// (ADR 0047; issue 753).
+    pub(crate) fn with_blocking_off(
+        mut self,
+        blocking_off: goodfetch_engine::blocking_off::BlockingOffSync,
+    ) -> Self {
+        self.blocking_off = Some(blocking_off);
         self
     }
 
@@ -312,23 +325,129 @@ impl Shared {
         Arc::clone(&self.blocks)
     }
 
+    /// The versions of the Clean-up rules the engine's Runs hold to.
+    fn versions(&self) -> Arc<Versions> {
+        self.clean_up.versions()
+    }
+
+    /// Resolves step 4's blocking rules for `choices` under `lists`.
+    async fn blocking(
+        &self,
+        choices: Choices,
+        lists: &ListsRun,
+    ) -> (steps::Blocking, Option<String>, Option<SettingsLayer>) {
+        self.clean_up.blocking(choices, lists).await
+    }
+
+    /// Builds cosmetic rules sharing this interception's per-Run host cache.
+    fn cosmetic(
+        &self,
+        blocking: &steps::Blocking,
+        version: Option<String>,
+        run: &RunPowers,
+    ) -> Option<Cosmetic> {
+        Cosmetic::of(blocking, version, run, &self.hosts)
+    }
+
+    /// Returns a page-scoped answers handle counting held requests into `routed`.
+    fn counting_answers(&self, routed: Arc<watch::Sender<usize>>) -> Answers {
+        self.answers.counting(routed)
+    }
+
+    /// Delivers `answer` to the route handler waiting on `route_id`.
+    fn deliver_answer(
+        &self,
+        route_id: &RouteId,
+        answer: Answer,
+    ) -> Result<impl Future<Output = Result<Reply, CallError>> + use<>, CallError> {
+        self.answers.deliver(route_id, answer)
+    }
+
+    /// Builds a [`PageContext`] for a service or shared worker target.
+    fn worker_context(
+        &self,
+        (driver, sender): (PageDriver, Sender),
+        state: Arc<PageState>,
+        (policy, blocking, lookups): (Policy, steps::Blocking, Option<Arc<Lookups>>),
+        run: RunPowers,
+    ) -> Arc<PageContext> {
+        Arc::new(
+            PageContext::new(
+                driver,
+                sender,
+                state,
+                self.answers.clone(),
+                policy,
+                blocking,
+                Refusals::default(),
+                run,
+            )
+            .with_lookups(lookups),
+        )
+    }
+
+    /// Resolves and caches the cosmetic rules for a fetch-tier served document.
+    async fn served_cosmetic(&self, run: &RunPowers) -> Option<Cosmetic> {
+        let identity = run.identity();
+        // A fetch tier already sent the served document's request, so the
+        // lists' cosmetic rules are all it would take from them: under
+        // `off` it takes nothing, and the lists are not loaded for it.
+        if ConsentHandling::of(identity) == ConsentHandling::Off {
+            return None;
+        }
+        let cell = {
+            let mut served = lock(&self.served);
+            served.retain(|_, held| !held.live.is_cancelled());
+            Arc::clone(
+                &served
+                    .entry(identity.id().clone())
+                    .or_insert_with(|| ServedCosmetic {
+                        live: identity.owner().child_token(),
+                        cosmetic: Arc::default(),
+                    })
+                    .cosmetic,
+            )
+        };
+        cell.get_or_init(|| async {
+            let choices = clean_up::choices(
+                identity.settings().map(RunSettings::resolved),
+                &Values::default(),
+            );
+            let (blocking, version, _) = self.clean_up.blocking(choices, &run.lists).await;
+            Cosmetic::of(&blocking, version, run, &self.hosts)
+        })
+        .await
+        .clone()
+    }
+
     /// The domains `run` learned blocking off for, which its pages share.
-    fn learned(&self, run: &RunId) -> Arc<Learned> {
+    fn learned(&self, run: &RunPowers) -> Arc<Learned> {
+        let run_id = run.identity().id();
         let mut learned = lock(&self.learned);
-        if let Some(held) = learned.get(run).and_then(Weak::upgrade) {
+        if let Some(held) = learned.get(run_id).and_then(Weak::upgrade) {
             return held;
         }
         learned.retain(|_, held| held.strong_count() > 0);
-        let held = Arc::new(Learned::default());
-        learned.insert(run.clone(), Arc::downgrade(&held));
+        let held = Arc::new(Learned {
+            local: Mutex::default(),
+            sync: run
+                .blocking_off
+                .as_ref()
+                .map(|sync| (run_id.clone(), sync.clone())),
+        });
+        learned.insert(run_id.clone(), Arc::downgrade(&held));
         held
     }
 }
 
 /// The domains a Run learned blocking off for (ADR 0047), each keyed as
-/// ADR 0004 keys a domain.
+/// ADR 0004 keys a domain, with optional cross-host sync across sibling
+/// Browser hosts.
 #[derive(Default)]
-struct Learned(Mutex<BTreeSet<String>>);
+struct Learned {
+    local: Mutex<BTreeSet<String>>,
+    sync: Option<(RunId, goodfetch_engine::blocking_off::BlockingOffSync)>,
+}
 
 impl Learned {
     /// Whether blocking was learned off for the domain of `url`.
@@ -340,12 +459,23 @@ impl Learned {
     /// off for it, without parsing the URL when no domain is learned off
     /// (ADR 0140's C4, case C4-5).
     fn domain_of(&self, url: &str) -> Option<String> {
-        let learned = lock(&self.0);
-        if learned.is_empty() {
+        let sync_has = self
+            .sync
+            .as_ref()
+            .is_some_and(|(run_id, sync)| sync.any_learned(run_id));
+        let learned = lock(&self.local);
+        if learned.is_empty() && !sync_has {
             return None;
         }
         let domain = domain_key(url)?;
-        learned.contains(&domain).then_some(domain)
+        if learned.contains(&domain) {
+            return Some(domain);
+        }
+        drop(learned);
+        self.sync
+            .as_ref()
+            .is_some_and(|(run_id, sync)| sync.is_learned(run_id, &domain))
+            .then_some(domain)
     }
 }
 
@@ -429,6 +559,10 @@ pub(crate) struct SessionInterception {
     /// service and shared workers so pooled Sessions reused across crawl
     /// attempts never hold a prior attempt's ended lease.
     worker_value: crate::cdp::driver::RequestValue,
+    /// Whether this Session suppresses Chromium's implicit `/favicon.ico`
+    /// subresource probes in interception (headless, non-stealth,
+    /// engine-launched Foxhound pool Sessions; #2100).
+    suppress_favicon: bool,
 }
 
 impl SessionInterception {
@@ -464,6 +598,7 @@ impl SessionInterception {
             worker_value: crate::cdp::driver::RequestValue::new(
                 crate::page_value::PageValue::empty(),
             ),
+            suppress_favicon: false,
         }
     }
 
@@ -499,6 +634,15 @@ impl SessionInterception {
     pub(crate) fn with_replay_script(self, replay_script: Option<String>) -> Self {
         Self {
             replay_script: replay_script.map(Arc::from),
+            ..self
+        }
+    }
+
+    /// The same, suppressing Chromium's implicit `/favicon.ico` subresource
+    /// probes on this Session's pages when `suppress_favicon` is true (#2100).
+    pub(crate) fn with_suppress_favicon(self, suppress_favicon: bool) -> Self {
+        Self {
+            suppress_favicon,
             ..self
         }
     }
@@ -569,8 +713,6 @@ pub(super) struct PageState {
     /// Steps 3 to 8 as its Session chose them, for the engine's own
     /// requests from the Session.
     engine_requests: EngineRequests,
-    /// Its Session's pending navigations.
-    pending: Arc<Pending>,
     /// Its main frame's navigation, while one is pending.
     navigation: PendingNavigation,
     /// What a service worker's request carrying one of its navigations is
@@ -667,6 +809,13 @@ pub(super) struct PageState {
     /// `children_of` and `ensure_fetch` hand off atomically without dropping
     /// any concurrent child frame (#1895).
     deferred_frames: Mutex<DeferredFrames>,
+    /// Whether this page suppresses Chromium's implicit `/favicon.ico`
+    /// subresource probes in interception (#2100); always false for workers.
+    pub(super) suppress_favicon: bool,
+    /// Cancelled when this page closes (`PageInterception::close` or
+    /// `clear_on_close`) so any in-flight `route.fetch` ends promptly with
+    /// `closed`.
+    pub(super) closed: tokio_util::sync::CancellationToken,
 }
 
 /// Synchronizes lazy `Fetch.enable` between `PageState::ensure_fetch` and
@@ -738,7 +887,6 @@ fn worker_page_state(
         routes: Arc::new(RouteTable::owned(owner.clone())),
         session: Arc::clone(&session.routes),
         own_settings: session.own_settings.clone(),
-        pending: Arc::clone(&session.pending),
         navigation: PendingNavigation::default(),
         navigating: None,
         failure: Arc::clone(&session.failure),
@@ -753,7 +901,7 @@ fn worker_page_state(
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: AtomicU16::new(0),
-        learned: shared.learned(run.identity().id()),
+        learned: shared.learned(run),
         cosmetic: None,
         engine_requests: EngineRequests {
             policy: policy.clone(),
@@ -785,6 +933,8 @@ fn worker_page_state(
             },
             owner,
         ),
+        suppress_favicon: false,
+        closed: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -1637,7 +1787,7 @@ impl Interception {
     /// The versions of the Clean-up rules the engine's Runs hold to, which
     /// choose each new Run's (ADR 0047).
     pub(crate) fn versions(&self) -> Arc<Versions> {
-        self.shared.clean_up.versions()
+        self.shared.versions()
     }
 
     /// Puts the page whose request's Page ID `page_id` holds, of the
@@ -1679,10 +1829,9 @@ impl Interception {
         let page_scriptlets = clean_up::page_scriptlets(resolved, own);
         let blocked = (!choices.block_resources.is_empty())
             .then(|| clean_up::effective(resolved, own, &BROWSER_BLOCK_RESOURCES).to_string());
-        let (blocking, version, extra_layer) =
-            self.shared.clean_up.blocking(choices, &run.lists).await;
+        let (blocking, version, extra_layer) = self.shared.blocking(choices, &run.lists).await;
         let clean_up = PageCleanUp {
-            cosmetic: Cosmetic::of(&blocking, version.clone(), run, &self.shared.hosts),
+            cosmetic: self.shared.cosmetic(&blocking, version.clone(), run),
             live_hiding: clean_up::live_hiding(resolved, own),
         };
         if let Some(blocked) = blocked {
@@ -1732,7 +1881,7 @@ impl Interception {
         )
         .await?;
         let routed = Arc::new(watch::Sender::new(0));
-        let answers = self.shared.answers.counting(Arc::clone(&routed));
+        let answers = self.shared.counting_answers(Arc::clone(&routed));
         let run = &run.of_page(page_tasks);
         let children = Self::children_of(
             page_id,
@@ -1760,11 +1909,11 @@ impl Interception {
                 session.approvals.clone(),
             ),
         );
-        run.identity().spawn(pipeline::dispatch(events, context));
+        run.identity().spawn(context.dispatch(events));
         // Join `session.pending` only once `deferred_driver` and
-        // `pipeline::dispatch` are live, then recheck `session.routes` in case
+        // `PageContext::dispatch` are live, then recheck `session.routes` in case
         // a concurrent `session.route` arrived while priming auth.
-        let page = PageInterception::joined(page_id, &state);
+        let page = PageInterception::joined(page_id, &session.pending, &state);
         if !needs_fetch
             && (!session.routes.is_empty() || state.fetch_wanted.load(Ordering::Acquire))
         {
@@ -1794,6 +1943,9 @@ impl Interception {
         blocking: steps::Blocking,
     ) -> Result<(), CallError> {
         session.replace_worker_value(crate::page_value::PageValue::clone(&driver.value()));
+        session
+            .pending
+            .record_worker_browser(driver.worker_browser());
         let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
             Some(BLOCK) => ServiceWorkers::Block,
             _ => ServiceWorkers::Allow(self.workers_of(
@@ -1850,7 +2002,6 @@ impl Interception {
             routes: Arc::new(RouteTable::owned(owner.clone())),
             session: Arc::clone(&session.routes),
             own_settings: session.own_settings.clone(),
-            pending: Arc::clone(&session.pending),
             navigation: PendingNavigation::default(),
             navigating: Some(navigating),
             failure: LeftFailure::default(),
@@ -1865,7 +2016,7 @@ impl Interception {
             lists_blocked: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
             removed_fields: AtomicU16::new(0),
-            learned: self.shared.learned(run.identity().id()),
+            learned: self.shared.learned(run),
             cosmetic,
             engine_requests: EngineRequests {
                 policy: policy.clone(),
@@ -1897,6 +2048,8 @@ impl Interception {
                 },
                 owner,
             ),
+            suppress_favicon: session.suppress_favicon,
+            closed: tokio_util::sync::CancellationToken::new(),
         });
         (state, session.lookups.clone())
     }
@@ -1972,7 +2125,7 @@ impl Interception {
                     .with_lookups(lookups)
                     .with_document(&url),
                 );
-                run.identity().spawn(pipeline::dispatch(events, context));
+                run.identity().spawn(context.dispatch(events));
                 true
             })
         })
@@ -2005,7 +2158,7 @@ impl Interception {
         let value = session.worker_value.clone();
         let (session, egress, run) = (Arc::downgrade(session), page.egress_handle(), run.clone());
         Arc::new(
-            move |driver: PageDriver, gone: CancellationToken, browser: RunIdentity| {
+            move |attached: AttachedTarget, gone: CancellationToken, browser: RunIdentity| {
                 let (shared, session, egress, run, value) = (
                     Arc::clone(&shared),
                     Weak::clone(&session),
@@ -2019,6 +2172,10 @@ impl Interception {
                     let Some(session) = session.upgrade().filter(|s| !s.routes.is_closed()) else {
                         return false;
                     };
+                    let Some(driver) = session.pending.worker_driver(attached) else {
+                        return false;
+                    };
+                    browser.spawn(driver.reading(None));
                     let log = Arc::new(RequestLog::new(&run.lists.trace));
                     let driver = driver
                         .with_egress(egress)
@@ -2030,29 +2187,24 @@ impl Interception {
                         return false;
                     }
                     let state = worker_page_state(&shared, &session, &run, &policy, &blocking);
-                    let context = Arc::new(
-                        PageContext::new(
-                            driver,
-                            match worker {
-                                Worker::Service => Sender::ServiceWorker {
-                                    session: session.id.clone(),
-                                    log,
-                                },
-                                Worker::Shared => Sender::SharedWorker,
-                            },
-                            state,
-                            shared.answers.clone(),
-                            policy,
-                            blocking,
-                            Refusals::default(),
-                            run.clone(),
-                        )
-                        .with_lookups(lookups),
+                    let sender = match worker {
+                        Worker::Service => Sender::ServiceWorker {
+                            session: session.id.clone(),
+                            log,
+                            pending: Arc::clone(&session.pending),
+                        },
+                        Worker::Shared => Sender::SharedWorker,
+                    };
+                    let context = shared.worker_context(
+                        (driver, sender),
+                        state,
+                        (policy, blocking, lookups),
+                        run.clone(),
                     );
                     run.identity().spawn(async move {
                         tokio::select! {
                             () = gone.cancelled() => {}
-                            () = pipeline::dispatch(events, context) => {}
+                            () = context.dispatch(events) => {}
                         }
                     });
                     true
@@ -2069,36 +2221,7 @@ impl Interception {
     /// They are made on the Run's first served document and held until the
     /// Run ends, so its Filter lists are compiled once for it.
     pub(crate) async fn served_cosmetic(&self, run: &RunPowers) -> Option<Cosmetic> {
-        let identity = run.identity();
-        // A fetch tier already sent the served document's request, so the
-        // lists' cosmetic rules are all it would take from them: under
-        // `off` it takes nothing, and the lists are not loaded for it.
-        if ConsentHandling::of(identity) == ConsentHandling::Off {
-            return None;
-        }
-        let cell = {
-            let mut served = lock(&self.shared.served);
-            served.retain(|_, held| !held.live.is_cancelled());
-            Arc::clone(
-                &served
-                    .entry(identity.id().clone())
-                    .or_insert_with(|| ServedCosmetic {
-                        live: identity.owner().child_token(),
-                        cosmetic: Arc::default(),
-                    })
-                    .cosmetic,
-            )
-        };
-        cell.get_or_init(|| async {
-            let choices = clean_up::choices(
-                identity.settings().map(RunSettings::resolved),
-                &Values::default(),
-            );
-            let (blocking, version, _) = self.shared.clean_up.blocking(choices, &run.lists).await;
-            Cosmetic::of(&blocking, version, run, &self.shared.hosts)
-        })
-        .await
-        .clone()
+        self.shared.served_cosmetic(run).await
     }
 
     /// Warns `run`, once for the Session whose side is `session`, that its
@@ -2197,7 +2320,7 @@ impl Interception {
         route_id: &RouteId,
         answer: Answer,
     ) -> Result<impl Future<Output = Result<Reply, CallError>> + use<>, CallError> {
-        self.shared.answers.deliver(route_id, answer)
+        self.shared.deliver_answer(route_id, answer)
     }
 
     /// Steps 3 to 8 for the engine's own requests from the Session whose
@@ -2217,7 +2340,7 @@ impl Interception {
     ) -> Result<EngineRequests, CallError> {
         let policy = policy_of(run.identity())?;
         let choices = clean_up::choices(run.identity().settings().map(RunSettings::resolved), own);
-        let (blocking, _, _) = self.shared.clean_up.blocking(choices, &run.lists).await;
+        let (blocking, _, _) = self.shared.blocking(choices, &run.lists).await;
         Ok(EngineRequests {
             policy,
             blocking,
@@ -2233,8 +2356,12 @@ impl PageInterception {
     /// The side, `state`, of the page whose request's Page ID `page_id`
     /// holds, listed among its Session's pages, whose navigations its
     /// service workers' requests may carry.
-    fn joined(page_id: &watch::Receiver<PageId>, state: &Arc<PageState>) -> Self {
-        state.pending.join(state);
+    fn joined(
+        page_id: &watch::Receiver<PageId>,
+        pending: &Pending,
+        state: &Arc<PageState>,
+    ) -> Self {
+        pending.join(state);
         Self {
             state: Arc::clone(state),
             page_id: page_id.clone(),
@@ -2413,7 +2540,10 @@ impl PageInterception {
     pub(crate) fn learn_off(&self, url: &str) -> Option<String> {
         let domain = domain_key(url)?;
         let state = self.held()?;
-        lock(&state.learned.0).insert(domain.clone());
+        lock(&state.learned.local).insert(domain.clone());
+        if let Some((run_id, sync)) = &state.learned.sync {
+            sync.record_learned(run_id, &domain);
+        }
         Some(domain)
     }
 
@@ -2568,6 +2698,7 @@ impl PageInterception {
     /// Session's routes stay with its other pages.
     pub(crate) fn close(&self) {
         if self.held().is_some() {
+            self.state.closed.cancel();
             self.state.routes.close();
             self.state.navigation.ended();
             lock(&self.state.deferred_driver).take();

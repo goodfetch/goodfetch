@@ -3,8 +3,7 @@
 //! telling a prefix of keys from an unknown name, and the closest key to a
 //! misspelt one, and each key's catalog default.
 
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::entries::MODULES;
@@ -17,28 +16,94 @@ pub(crate) struct Key {
     pub(crate) product: Product,
 }
 
+/// Total number of settings across every catalog module.
+const SETTING_COUNT: usize = {
+    let mut count = 0;
+    let mut module_index = 0;
+    while module_index < MODULES.len() {
+        count += MODULES[module_index].settings.len();
+        module_index += 1;
+    }
+    count
+};
+
+/// The first setting declared in the catalog, used as the compile-time
+/// initializer for [`SETTINGS`].
+const fn first_setting() -> &'static Setting {
+    let mut module_index = 0;
+    while module_index < MODULES.len() {
+        if let [first, ..] = MODULES[module_index].settings {
+            return first;
+        }
+        module_index += 1;
+    }
+    panic!("invariant: catalog defines at least one setting")
+}
+
+/// Every setting in declaration order, computed at compile time and held in
+/// one `static` table so [`ALL`] and [`default_of`] share identical
+/// `&'static Setting` addresses for the pointer fast-path.
+static SETTINGS: [&Setting; SETTING_COUNT] = {
+    let mut settings = [first_setting(); SETTING_COUNT];
+    let mut cursor = 0;
+    let mut module_index = 0;
+    while module_index < MODULES.len() {
+        let slice = MODULES[module_index].settings;
+        let mut setting_index = 0;
+        while setting_index < slice.len() {
+            settings[cursor] = &slice[setting_index];
+            cursor += 1;
+            setting_index += 1;
+        }
+        module_index += 1;
+    }
+    assert!(cursor == SETTING_COUNT);
+    settings
+};
+
+/// Every key of either Product, in declaration order, computed once so
+/// `all()` and `find()` do not re-run [`Product::of_module`] on every scan.
+static ALL: LazyLock<[Key; SETTING_COUNT]> = LazyLock::new(|| {
+    let mut keys = [Key {
+        setting: SETTINGS[0],
+        product: Product::Collie,
+    }; SETTING_COUNT];
+    let mut cursor = 0;
+    for entries in MODULES {
+        if entries.settings.is_empty() {
+            continue;
+        }
+        let product = Product::of_module(entries.defined_in);
+        for _ in entries.settings {
+            keys[cursor] = Key {
+                setting: SETTINGS[cursor],
+                product,
+            };
+            cursor += 1;
+        }
+    }
+    debug_assert_eq!(cursor, SETTING_COUNT);
+    keys
+});
+
 /// Every key of either Product, in declaration order.
 pub(crate) fn all() -> impl Iterator<Item = Key> {
-    MODULES.into_iter().flat_map(|entries| {
-        let product = Product::of_module(entries.defined_in);
-        entries
-            .settings
-            .iter()
-            .map(move |setting| Key { setting, product })
-    })
+    ALL.iter().copied()
 }
 
 /// The key named `name`.
 pub(crate) fn find(name: &str) -> Option<Key> {
-    all().find(|key| key.setting.name == name)
+    ALL.iter().copied().find(|key| key.setting.name == name)
 }
 
 /// The keys whose feature is not built (`Setting::unbuilt`), in the
 /// catalog's order, read once: no product code reads one, so a scope that
 /// sets one away from its default is refused as it opens (ADR 0083).
 static UNBUILT: LazyLock<Vec<(&'static Setting, &'static str)>> = LazyLock::new(|| {
-    all()
-        .filter_map(|key| key.setting.unbuilt.map(|feature| (key.setting, feature)))
+    SETTINGS
+        .iter()
+        .copied()
+        .filter_map(|setting| setting.unbuilt.map(|feature| (setting, feature)))
         .collect()
 });
 
@@ -49,9 +114,10 @@ pub(crate) fn unbuilt() -> impl Iterator<Item = (&'static Setting, &'static str)
 
 /// The keys fixed for a Run's life (`Setting::fixed_for_run`), read once.
 static FIXED_FOR_RUN: LazyLock<Vec<&'static Setting>> = LazyLock::new(|| {
-    all()
-        .filter(|key| key.setting.fixed_for_run)
-        .map(|key| key.setting)
+    SETTINGS
+        .iter()
+        .copied()
+        .filter(|setting| setting.fixed_for_run)
         .collect()
 });
 
@@ -66,25 +132,30 @@ pub(crate) fn fixed_keys() -> impl Iterator<Item = &'static Setting> {
     FIXED_FOR_RUN.iter().copied()
 }
 
-/// Every key's catalog default, built once: a pure function of the
-/// catalog's constants.
-static DEFAULTS: LazyLock<BTreeMap<&'static str, Value>> = LazyLock::new(|| {
-    all()
-        .map(|key| (key.setting.name, (key.setting.default)()))
-        .collect()
-});
+/// Each key's catalog default, populated lazily on first read of that key in
+/// `.bss` so engine startups pay nothing for keys they never read.
+static DEFAULTS: [OnceLock<Value>; SETTING_COUNT] = [const { OnceLock::new() }; SETTING_COUNT];
+
+/// `setting`'s index in [`SETTINGS`], matching by static pointer first and
+/// falling back to its key name for `const`-copied `Setting` references.
+fn index_of(setting: &Setting) -> usize {
+    SETTINGS
+        .iter()
+        .position(|&entry| std::ptr::eq(entry, setting))
+        .or_else(|| SETTINGS.iter().position(|entry| entry.name == setting.name))
+        .expect("invariant: every setting is a key of the catalog")
+}
 
 /// `setting`'s catalog default.
 pub(crate) fn default_of(setting: &Setting) -> &'static Value {
-    DEFAULTS
-        .get(setting.name)
-        .expect("invariant: every setting is a key of the catalog")
+    let index = index_of(setting);
+    DEFAULTS[index].get_or_init(SETTINGS[index].default)
 }
 
 /// Whether `path` is the first segments of at least one key.
 pub(crate) fn is_prefix(path: &str) -> bool {
-    all().any(|key| {
-        key.setting
+    SETTINGS.iter().any(|setting| {
+        setting
             .name
             .strip_prefix(path)
             .is_some_and(|rest| rest.starts_with('.'))
@@ -94,7 +165,7 @@ pub(crate) fn is_prefix(path: &str) -> bool {
 /// The key closest to `name`, when one is within a third of its length in
 /// edits (at least two).
 pub(crate) fn closest(name: &str) -> Option<&'static str> {
-    nearest(name, all().map(|key| key.setting.name))
+    nearest(name, SETTINGS.iter().map(|setting| setting.name))
 }
 
 /// The name of `candidates` closest to `name`, when one is within a third of

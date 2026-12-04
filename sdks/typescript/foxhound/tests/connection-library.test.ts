@@ -24,7 +24,7 @@ const products = [
   },
 ] as const;
 
-describe("connection-library's finishOneRun", () => {
+describe("connection-library's finishOneRun", { tags: ["hermetic"] }, () => {
   test.for(products)(
     "takes $product's Connection and finishes a Run on it",
     { tags: ["story:11-180", "story:11-1011"] },

@@ -17,31 +17,27 @@
 //! it is sent with.
 //!
 //! Size: one concern, the run state's work item tables and the statements
-//! that move a work item through them; a fetched document's Provenance
-//! marks (encoding, certificate exception, robots.txt) are fields its
-//! commit writes, not a concern of their own.
+//! that lease, commit, end, count and recover work items (header/seed
+//! validation lives in `validation`, Frontier-backed admission in
+//! `admission`, and Partition domain handoff in `handoff`); a fetched
+//! document's Provenance marks (encoding, certificate exception,
+//! robots.txt) are fields its commit writes, not a concern of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_dataset::{Checked, Committing};
-use goodfetch_engine::CallError;
-use goodfetch_engine::admission::{Keys, Waiting};
-use goodfetch_engine::egress::Policy;
-use goodfetch_engine::hostile_input;
+use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
-use goodfetch_frontier::payload::{self, Payload};
-use goodfetch_frontier::trap_links::{self, Mark};
-use goodfetch_frontier::{
-    Candidate, Declared, Entering, Keyed, LANE_FIRST_VISIT, LANE_SOURCE, Url, sitemap, syndication,
-};
+use goodfetch_frontier::payload;
+use goodfetch_frontier::trap_links;
+use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, sitemap, syndication};
 use goodfetch_protocol::foxhound::block::BlockCause;
-use goodfetch_protocol::foxhound::crawl::{CrawlRequest, Seed, SitemapSeed, SyndicationSeed};
-use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, HttpMethod, NotAddedReason};
-use goodfetch_protocol::foxhound::hook::is_allowed_crawl_secret_header;
+use goodfetch_protocol::foxhound::crawl::CrawlRequest;
+use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, DatasetRecords, Ending, NotAddedAtCommit, NothingCommitted,
     OutcomeKind, OutcomeRequest, SkipReason,
@@ -50,16 +46,25 @@ use goodfetch_protocol::foxhound::provenance::{
     CertificateExceptionMark, EncodingProvenance, RecordProvenance, RobotsTxtMark, TierProvenance,
 };
 use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
-use goodfetch_protocol::hook::{
-    HEADER_FORBIDDEN, HeaderForbiddenDetails, is_forbidden_request_header,
-};
 use goodfetch_protocol::page::read::{TransformProvenance, UnreadField};
 use goodfetch_protocol::page::request::SecretHeader;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
 
-use crate::invariants::Invariants;
-use crate::partition::{ForwardedItem, PartitionRouter};
+mod admission;
+mod handoff;
+mod validation;
+
+#[cfg(test)]
+use admission::add;
+#[cfg(test)]
+use admission::admit_sitemap_seed;
+pub(crate) use admission::{
+    Adding, Decided, Positions, SitemapHintPolicy, TrapJudgement, admit, admit_discovered_feeds,
+    admit_keyed, admit_seeds, read_sitemap, read_syndication, read_syndication_unchanged,
+};
+pub(crate) use handoff::{distinct_domains, export_and_remove_domains, install_domain_handoff};
+pub(crate) use validation::{CheckedSeed, check_headers, check_seeds, is_http_token_byte};
 
 /// The tables of a crawl's work items, Records and outcomes.
 pub(crate) const TABLES: RunStateTables = RunStateTables {
@@ -220,7 +225,7 @@ impl Leased {
     /// The same work item as its next lease takes it, once this attempt
     /// left it pending for a retry: one attempt and one try further, under
     /// the next lease epoch.
-    pub(crate) fn next(self) -> Self {
+    fn next(self) -> Self {
         Self {
             attempt: self.attempt.saturating_add(1),
             tries: self.tries.saturating_add(1),
@@ -254,7 +259,7 @@ impl Leased {
     /// The same work item as its next lease takes it, once this attempt
     /// left it pending uncounted, released: the same attempt and try,
     /// under the next lease epoch.
-    pub(crate) fn released(self) -> Self {
+    fn released(self) -> Self {
         Self {
             lease_epoch: self.lease_epoch.saturating_add(1),
             is_revisit: false,
@@ -304,12 +309,6 @@ impl AttemptKey<&str> {
 }
 
 impl AttemptKey<String> {
-    /// The key of the attempt of `work_item` under `lease_epoch`, owning
-    /// its work item.
-    pub(crate) fn of(work_item: &str, lease_epoch: u64) -> Self {
-        AttemptKey::new(work_item, lease_epoch).owned()
-    }
-
     /// The same key, borrowing its work item.
     pub(crate) fn borrowed(&self) -> AttemptKey<&str> {
         AttemptKey::new(&self.work_item, self.lease_epoch)
@@ -336,13 +335,6 @@ pub(crate) enum Again {
     /// Pending, its attempt uncounted: the program gave its request back
     /// (ADR 0102).
     Released,
-}
-
-impl Again {
-    /// Whether its work item waits in its queue again.
-    pub(crate) fn waits(self) -> bool {
-        !matches!(self, Self::Not)
-    }
 }
 
 /// What an attempt that committed no Record failed with.
@@ -404,1287 +396,8 @@ pub(crate) enum Unsuccessful {
     Released,
 }
 
-fn integer(value: u64) -> i64 {
+pub(super) fn integer(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-/// What a work item the Frontier admits carries beside its URL.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Adding<'a> {
-    /// The method it is sent with.
-    pub(crate) method: &'a HttpMethod,
-    /// Extra request headers sent with the request, if any.
-    pub(crate) headers: Option<&'a BTreeMap<String, String>>,
-    /// Extra request headers carrying Secret placeholders, if any (ADRs 0092
-    /// and 0104).
-    pub(crate) secret_headers: Option<&'a BTreeMap<String, SecretHeader>>,
-    /// The body it is sent with, if any.
-    pub(crate) body: Option<&'a HttpBody>,
-    /// Its Label.
-    pub(crate) label: &'a str,
-    /// Its Payload.
-    pub(crate) payload: Option<&'a Arc<Payload>>,
-    /// Its priority within its domain.
-    pub(crate) priority: i64,
-    /// Whether it goes ahead of every request its domain holds pending.
-    pub(crate) forefront: bool,
-    /// Its depth: 0 for a seed.
-    pub(crate) depth: u32,
-    /// Optional initial revisit interval hint in milliseconds (e.g. from a
-    /// sitemap `<changefreq>`).
-    pub(crate) initial_interval_ms: Option<u64>,
-}
-
-/// Whether `byte` is an RFC 9110 / RFC 7230 HTTP header name token byte (`tchar`).
-pub(crate) fn is_http_token_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
-}
-
-/// Checks `headers` on a seed or enqueue: refuses invalid HTTP header names,
-/// ADR 0033's forbidden headers (`Host`, `Cookie`, `Authorization`, `Proxy-*`,
-/// method overrides) with `header_forbidden`, and CR/LF/NUL characters with
-/// `header_value_invalid`.
-///
-/// # Errors
-///
-/// `header_value_invalid`, `invalid_params`, or `header_forbidden`.
-pub(crate) fn check_request_headers(headers: &BTreeMap<String, String>) -> Result<(), CallError> {
-    for (name, value) in headers {
-        hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header name `{name}` is not a valid HTTP header token."),
-            ));
-        }
-        if is_forbidden_request_header(name) {
-            return Err(CallError::new(
-                &HEADER_FORBIDDEN,
-                format!(
-                    "The header `{name}` is forbidden on a crawl request: remove it and use the engine's session, proxy or method APIs instead."
-                ),
-                &HeaderForbiddenDetails { name: name.clone() },
-            ));
-        }
-        hostile_input::check_header_value(name, value).map_err(|invalid| invalid.error())?;
-    }
-    Ok(())
-}
-
-/// Checks `secret_headers` on a seed or enqueue (ADRs 0033, 0092 and 0104):
-/// refuses invalid HTTP header names, case-insensitive duplicates or overlap
-/// with `plain_headers` (`invalid_params`), CR/LF/NUL characters
-/// (`header_value_invalid`), and forbidden headers other than `Authorization`
-/// carrying a Secret placeholder optionally after an auth scheme
-/// (`header_forbidden`).
-///
-/// # Errors
-///
-/// `header_value_invalid`, `invalid_params`, or `header_forbidden`.
-pub(crate) fn check_request_secret_headers(
-    plain_headers: &BTreeMap<String, String>,
-    secret_headers: &BTreeMap<String, SecretHeader>,
-) -> Result<(), CallError> {
-    let mut seen: Vec<&str> = Vec::with_capacity(secret_headers.len());
-    for (name, header) in secret_headers {
-        hostile_input::check_header_value(name, name).map_err(|invalid| invalid.error())?;
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header name `{name}` is not a valid HTTP header token."),
-            ));
-        }
-        if seen
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(name))
-        {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!("The header `{name}` is named twice in `secret_headers`."),
-            ));
-        }
-        if plain_headers
-            .keys()
-            .any(|plain| plain.eq_ignore_ascii_case(name))
-        {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
-                format!(
-                    "The header `{name}` cannot appear in both `headers` and `secret_headers`."
-                ),
-            ));
-        }
-        if !is_allowed_crawl_secret_header(name, header) {
-            return Err(CallError::new(
-                &HEADER_FORBIDDEN,
-                format!(
-                    "The header `{name}` is forbidden on a crawl request: only `Authorization` with a Secret placeholder value (optionally after an auth scheme such as `Bearer `) is allowed."
-                ),
-                &HeaderForbiddenDetails { name: name.clone() },
-            ));
-        }
-        match header {
-            SecretHeader::Value {
-                prefix: Some(prefix),
-                ..
-            } => {
-                hostile_input::check_header_value(name, prefix)
-                    .map_err(|invalid| invalid.error())?;
-            }
-            SecretHeader::Basic { username, .. } => {
-                hostile_input::check_header_value(name, username)
-                    .map_err(|invalid| invalid.error())?;
-            }
-            SecretHeader::Value { prefix: None, .. } => {}
-        }
-        seen.push(name);
-    }
-    Ok(())
-}
-
-/// A `GET`, the method of a sitemap's fetch and of its entries.
-static GET: LazyLock<HttpMethod> = LazyLock::new(HttpMethod::get);
-
-/// How sitemap `<changefreq>` and `<priority>` hints are applied to admitted
-/// entries (`revisit.site_hints.changefreq` and `revisit.site_hints.priority`).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SitemapHintPolicy {
-    pub(crate) labels: Arc<goodfetch_fetch_tier::LabelSettings>,
-    pub(crate) run_changefreq: bool,
-    pub(crate) run_priority: bool,
-}
-
-impl SitemapHintPolicy {
-    fn priority_for(&self, label: &str, raw: Option<f32>) -> i64 {
-        if !self
-            .labels
-            .revisit_site_hints_priority(label, self.run_priority)
-        {
-            return 0;
-        }
-        let Some(p) = raw else {
-            return 0;
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "sitemap priority is validated in 0.0..=1.0, so (p - 0.5) * 100.0 fits in -50..=50"
-        )]
-        let scaled = ((f64::from(p) - 0.5) * 100.0).round() as i64;
-        scaled
-    }
-
-    fn initial_interval_for(
-        &self,
-        label: &str,
-        changefreq: Option<sitemap::ChangeFreq>,
-    ) -> Option<u64> {
-        if !self
-            .labels
-            .revisit_site_hints_changefreq(label, self.run_changefreq)
-        {
-            return None;
-        }
-        changefreq.map(sitemap::ChangeFreq::interval_ms)
-    }
-}
-
-/// What a sitemap's read adds: its fetch, a `GET` at depth 0 of no Label,
-/// which runs no handler and writes no outcome, or one of its entries, a
-/// `GET` at depth 0 of its rule's Label, with no Payload (ADR 0093).
-fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> Adding<'a> {
-    let (label, priority, initial_interval_ms) = match adding {
-        sitemap::Adding::Entry {
-            label,
-            changefreq,
-            priority,
-        } => (
-            label,
-            hints.priority_for(label, priority),
-            hints.initial_interval_for(label, changefreq),
-        ),
-        sitemap::Adding::Sitemap => ("", 0, None),
-    };
-    Adding {
-        method: &GET,
-        headers: None,
-        secret_headers: None,
-        body: None,
-        label,
-        payload: None,
-        priority,
-        forefront: false,
-        depth: 0,
-        initial_interval_ms,
-    }
-}
-
-/// A seed checked as [`check_seed`] does, its Payload serialized once,
-/// for its check and for the run file (#1896).
-#[derive(Clone, Debug)]
-pub(crate) struct CheckedSeed {
-    /// The seed, its Payload taken out into `payload`.
-    seed: Seed,
-    payload: Option<Arc<Payload>>,
-}
-
-impl CheckedSeed {
-    /// A sitemap seed the engine adds beside the Client's, which carries
-    /// no Payload and whose rules the engine wrote.
-    pub(crate) const fn sitemap(seed: SitemapSeed) -> Self {
-        Self {
-            seed: Seed::Sitemap(seed),
-            payload: None,
-        }
-    }
-
-    /// The seed, its Payload taken out.
-    pub(crate) const fn seed(&self) -> &Seed {
-        &self.seed
-    }
-}
-
-/// Checks each of `seeds` as [`check_seed`] does, failing at the first
-/// that does not hold.
-pub(crate) fn check_seeds(
-    invariants: &Invariants,
-    seeds: impl IntoIterator<Item = Seed>,
-    work: &CountedWork,
-) -> Result<Vec<CheckedSeed>, CallError> {
-    seeds
-        .into_iter()
-        .map(|seed| check_seed(invariants, seed, work))
-        .collect()
-}
-
-/// Checks `seed` before it is admitted: a request's Label, one the crawl
-/// declares, and its Payload, serialized once, against its Label's schema
-/// and the cap the Run's `invariants` hold, and a sitemap seed's rules,
-/// each pattern one the engine matches (`pattern_unsupported`), kept
-/// compiled for its sitemaps' reads, and each Label one the crawl declares
-/// that takes no Payload, since an entry carries none.
-///
-/// # Errors
-///
-/// `label_unknown`, `payload_invalid` or `pattern_unsupported`.
-pub(crate) fn check_seed(
-    invariants: &Invariants,
-    mut seed: Seed,
-    work: &CountedWork,
-) -> Result<CheckedSeed, CallError> {
-    let payloads = invariants.payloads();
-    match &mut seed {
-        Seed::Request(request) => {
-            check_request_headers(&request.headers)?;
-            check_request_secret_headers(&request.headers, &request.secret_headers)?;
-            let payload = request
-                .payload
-                .take()
-                .map(|payload| Arc::new(Payload::of(payload, work)));
-            payloads.check(&request.label, payload.as_deref(), work)?;
-            Ok(CheckedSeed { seed, payload })
-        }
-        Seed::Sitemap(sitemap) => {
-            invariants
-                .frontier()
-                .know_sitemap_rules(&sitemap.rules)
-                .map_err(CallError::from)?;
-            sitemap
-                .rules
-                .iter()
-                .try_for_each(|rule| payloads.check(&rule.label, None, work))?;
-            Ok(CheckedSeed {
-                seed,
-                payload: None,
-            })
-        }
-        Seed::Syndication(syndication) => {
-            invariants
-                .frontier()
-                .know_sitemap_rules(&syndication.rules)
-                .map_err(CallError::from)?;
-            syndication
-                .rules
-                .iter()
-                .try_for_each(|rule| payloads.check(&rule.label, None, work))?;
-            Ok(CheckedSeed {
-                seed,
-                payload: None,
-            })
-        }
-    }
-}
-
-/// Reads `document`, what the sitemap fetch `id` holding its lease under
-/// `lease_epoch` gave, admitting its entries and nested sitemaps within the
-/// Scope of the Run's `invariants` and under its domain policy `policy`,
-/// and ends the fetch, with no outcome. Each work item it adds is keyed
-/// under `keys` as it is added, as an attempt's commit keys its links, so
-/// its fetch's outcome is the one write its read asks for (#2167); answers
-/// them keyed, in order, as they wait for their domains' queues, or `None`
-/// when its lease no longer held. What it did counts in `changed`.
-pub(crate) fn read_sitemap(
-    connection: &Connection,
-    invariants: &goodfetch_frontier::Invariants,
-    policy: &Policy,
-    (id, lease_epoch): (&str, u64),
-    document: &sitemap::Document,
-    (options, hints): (sitemap::ReadOptions, &SitemapHintPolicy),
-    (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
-) -> rusqlite::Result<Option<(Vec<Waiting>, sitemap::ReadOutcome)>> {
-    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
-        return Ok(None);
-    }
-    let mut positions = Positions::keying(connection, keys.clone())?;
-    let outcome = sitemap::read(
-        connection,
-        invariants,
-        policy,
-        id,
-        document,
-        options,
-        work,
-        |url, adding| add(connection, &mut positions, url, from_sitemap(adding, hints)),
-    )?;
-    connection
-        .prepare_cached(ENDED)
-        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.fetches_ended += 1;
-    Ok(Some((changed.adds(&mut positions), outcome)))
-}
-
-/// Reads `document`, what the syndication feed fetch `id` holding its lease
-/// under `lease_epoch` gave, admitting its entries in one links batch within
-/// `invariants` and `policy` (ADR 0139, ADR 0140 F3), and ends the fetch with
-/// no outcome.
-pub(crate) fn read_syndication(
-    connection: &Connection,
-    invariants: &goodfetch_frontier::Invariants,
-    policy: &Policy,
-    (id, lease_epoch): (&str, u64),
-    document: &syndication::FeedDocument,
-    options: sitemap::ReadOptions,
-    (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
-) -> rusqlite::Result<Option<(Vec<Waiting>, syndication::ReadOutcome)>> {
-    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
-        return Ok(None);
-    }
-    let mut positions = Positions::keying(connection, keys.clone())?;
-    let no_hints = SitemapHintPolicy::default();
-    let outcome = syndication::read(
-        connection,
-        invariants,
-        policy,
-        id,
-        (document, options),
-        work,
-        |url, label| {
-            add(
-                connection,
-                &mut positions,
-                url,
-                from_sitemap(
-                    sitemap::Adding::Entry {
-                        label,
-                        changefreq: None,
-                        priority: None,
-                    },
-                    &no_hints,
-                ),
-            )
-        },
-    )?;
-    connection
-        .prepare_cached(ENDED)
-        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.fetches_ended += 1;
-    Ok(Some((changed.adds(&mut positions), outcome)))
-}
-
-/// Ends a standing syndication feed fetch whose conditional request answered
-/// `304 Not Modified`, incrementing its read count with no new entries.
-pub(crate) fn read_syndication_unchanged(
-    connection: &Connection,
-    (id, lease_epoch): (&str, u64),
-    changed: &mut Changed,
-) -> rusqlite::Result<bool> {
-    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
-        return Ok(false);
-    }
-    syndication::record_unchanged_read(connection, id)?;
-    connection
-        .prepare_cached(ENDED)
-        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.fetches_ended += 1;
-    Ok(true)
-}
-
-/// Admits RSS/Atom feeds discovered via `<link rel="alternate">` on a page in
-/// scope (`crawl.syndication.discover`, ADR 0139), returning the newly added
-/// source work items ready to enter their domains' `LANE_SOURCE` queues.
-pub(crate) fn admit_discovered_feeds(
-    connection: &Connection,
-    invariants: &goodfetch_frontier::Invariants,
-    policy: &Policy,
-    feeds: &[String],
-    label: &str,
-    (keys, changed): (&Keys, &mut Changed),
-) -> rusqlite::Result<Vec<Leased>> {
-    if feeds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut positions = Positions::keying(connection, keys.clone())?;
-    let rules = vec![goodfetch_protocol::foxhound::crawl::SitemapRule {
-        pattern: "**".to_owned(),
-        label: label.to_owned(),
-    }];
-    let no_hints = SitemapHintPolicy::default();
-    for feed_url in feeds {
-        let seed = SyndicationSeed {
-            syndication: feed_url.clone(),
-            rules: rules.clone(),
-        };
-        let answer = syndication::admit_discovered(connection, invariants, policy, &seed, |url| {
-            add(
-                connection,
-                &mut positions,
-                url,
-                from_sitemap(sitemap::Adding::Sitemap, &no_hints),
-            )
-        })?;
-        if matches!(answer, Enqueued::Added { .. }) {
-            positions.mark_syndication_seed();
-        }
-    }
-    let waiting = changed.adds(&mut positions);
-    let mut leased = leasable_added(connection, &waiting)?;
-    for item in &mut leased {
-        item.waiting.lane = LANE_SOURCE;
-    }
-    Ok(leased)
-}
-
-/// Admits each seed through the Frontier within the Run's `invariants` and
-/// under its domain policy `policy`, as a pending work item at depth 0 when
-/// added, carrying the Payload its check serialized, at its position from
-/// `positions`, and answers each seed's answer, in order, its key keeping
-/// its URL's fragment when its Label does.
-pub(crate) fn admit_seeds(
-    connection: &Connection,
-    positions: &mut Positions,
-    invariants: &Invariants,
-    policy: &Policy,
-    seeds: &[CheckedSeed],
-) -> rusqlite::Result<Vec<Enqueued>> {
-    seeds
-        .iter()
-        .map(|checked| {
-            let seed = match &checked.seed {
-                Seed::Request(seed) => seed,
-                Seed::Sitemap(seed) => {
-                    let answer = admit_sitemap_seed(
-                        connection,
-                        positions,
-                        invariants.frontier(),
-                        policy,
-                        seed,
-                    )?;
-                    if matches!(answer, Enqueued::Added { .. }) {
-                        positions.decide(|| {
-                            Decided::Sitemap(Box::new((
-                                invariants.shared_frontier(),
-                                policy.clone(),
-                                seed.clone(),
-                            )))
-                        });
-                    }
-                    return Ok(answer);
-                }
-                Seed::Syndication(seed) => {
-                    let answer = admit_syndication_seed(
-                        connection,
-                        positions,
-                        invariants.frontier(),
-                        policy,
-                        seed,
-                    )?;
-                    if matches!(answer, Enqueued::Added { .. }) {
-                        positions.decide(|| {
-                            Decided::Syndication(Box::new((
-                                invariants.shared_frontier(),
-                                policy.clone(),
-                                seed.clone(),
-                            )))
-                        });
-                    }
-                    return Ok(answer);
-                }
-            };
-            let declared = Declared {
-                method: &seed.method,
-                body: seed.body.as_ref().map(HttpBody::bytes),
-                key: seed.key.as_deref(),
-                keeps_fragment: invariants.keeps_fragment(&seed.label),
-            };
-            let candidate = Candidate::Seed {
-                url: &seed.url,
-                declared,
-            };
-            let adding = Adding {
-                method: &seed.method,
-                headers: (!seed.headers.is_empty()).then_some(&seed.headers),
-                secret_headers: (!seed.secret_headers.is_empty()).then_some(&seed.secret_headers),
-                body: seed.body.as_ref(),
-                label: &seed.label,
-                payload: checked.payload.as_ref(),
-                priority: seed.priority,
-                forefront: seed.forefront,
-                depth: 0,
-                initial_interval_ms: None,
-            };
-            admit(connection, positions, invariants, policy, candidate, adding)
-        })
-        .collect()
-}
-
-/// Admits the sitemap seed `seed` through the Frontier within the Run's
-/// `invariants` and under its domain policy `policy`: its sitemap's fetch,
-/// added at its position from `positions`.
-fn admit_sitemap_seed(
-    connection: &Connection,
-    positions: &mut Positions,
-    invariants: &goodfetch_frontier::Invariants,
-    policy: &Policy,
-    seed: &SitemapSeed,
-) -> rusqlite::Result<Enqueued> {
-    let mut admitting = std::mem::take(&mut positions.admitting);
-    let answer = sitemap::admit_seed_in(
-        connection,
-        invariants,
-        policy,
-        seed,
-        &mut admitting,
-        |url| {
-            add(
-                connection,
-                positions,
-                url,
-                from_sitemap(sitemap::Adding::Sitemap, &SitemapHintPolicy::default()),
-            )
-        },
-    );
-    positions.admitting = admitting;
-    if matches!(answer, Ok(Enqueued::Added { .. })) {
-        positions.sitemap_seed = true;
-    }
-    answer
-}
-
-/// Admits the syndication seed `seed` through the Frontier within `invariants`
-/// and `policy`: its feed's fetch, added at its position from `positions`.
-fn admit_syndication_seed(
-    connection: &Connection,
-    positions: &mut Positions,
-    invariants: &goodfetch_frontier::Invariants,
-    policy: &Policy,
-    seed: &SyndicationSeed,
-) -> rusqlite::Result<Enqueued> {
-    let mut admitting = std::mem::take(&mut positions.admitting);
-    let answer = syndication::admit_seed_in(
-        connection,
-        invariants,
-        policy,
-        seed,
-        &mut admitting,
-        |url| {
-            add(
-                connection,
-                positions,
-                url,
-                from_sitemap(sitemap::Adding::Sitemap, &SitemapHintPolicy::default()),
-            )
-        },
-    );
-    positions.admitting = admitting;
-    if matches!(answer, Ok(Enqueued::Added { .. })) {
-        positions.mark_syndication_seed();
-    }
-    answer
-}
-
-/// Admits `candidate` through the Frontier within the Run's `invariants`
-/// and under its domain policy `policy`, as a pending work item carrying
-/// `adding` when added, at its position from `positions`, against what
-/// `positions` holds beside the run file: an attempt's earlier staged
-/// admissions while it stages, what its commit does not add at the commit
-/// (ADR 0093). While an attempt stages, a candidate whose judgement wrote
-/// to the run file is kept in `positions` as decided, for the attempt's
-/// commit to apply (#2245).
-pub(crate) fn admit(
-    connection: &Connection,
-    positions: &mut Positions,
-    invariants: &Invariants,
-    policy: &Policy,
-    candidate: Candidate<'_>,
-    adding: Adding<'_>,
-) -> rusqlite::Result<Enqueued> {
-    let (given, keyed, entering) =
-        goodfetch_frontier::key_candidate(invariants.frontier(), policy, candidate);
-    let coming = Coming {
-        given,
-        keyed: &keyed,
-        entering,
-        adding,
-        via: Via::Request,
-    };
-    let (enqueued, again) = coming.admit(
-        connection,
-        positions,
-        invariants.frontier(),
-        invariants.partition_router(),
-    )?;
-    if again {
-        positions.decide(|| Decided::Request(Box::new(coming.kept(invariants))));
-    }
-    Ok(enqueued)
-}
-
-/// Whether a link admitted through [`admit_keyed`] was judged by
-/// `trap_links` (`crawl.trap_links.avoid` on) or left unjudged (off, so
-/// nothing of `trap_links` is read or written).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum TrapJudgement {
-    /// `crawl.trap_links.avoid` is off: neither mark nor clear trap-link
-    /// state.
-    Unjudged,
-    /// `crawl.trap_links.avoid` is on: the link's suspected trap mark, if
-    /// any (`None` for a link a person sees).
-    Judged(Option<Mark>),
-}
-
-/// Admits the link given as `given` and keyed as `keyed` through the
-/// Frontier as [`admit`] does, entering as `entering` says: the part of a
-/// page's link's admission that needs the Run's state (#2244), its key
-/// made on the task that serves its call. When `trap_judgement` is
-/// [`TrapJudgement::Judged`], the request it adds is marked as `suspected`
-/// says its link is suspected a trap, and a request it reaches again,
-/// answered `duplicate`, is told how it was seen (ADR 0035). While an
-/// attempt stages, both are kept in `positions` as decided, for the
-/// attempt's commit to apply (#2245).
-///
-/// # Errors
-///
-/// The run state's.
-pub(crate) fn admit_keyed(
-    connection: &Connection,
-    positions: &mut Positions,
-    invariants: &Invariants,
-    (given, keyed): (&str, &Keyed),
-    entering: Entering<'_>,
-    (adding, trap_judgement): (Adding<'_>, TrapJudgement),
-) -> rusqlite::Result<Enqueued> {
-    let via = match trap_judgement {
-        TrapJudgement::Unjudged => Via::Request,
-        TrapJudgement::Judged(suspected) => Via::Link(suspected),
-    };
-    let coming = Coming {
-        given,
-        keyed,
-        entering,
-        adding,
-        via,
-    };
-    let (enqueued, again) = coming.admit(
-        connection,
-        positions,
-        invariants.frontier(),
-        invariants.partition_router(),
-    )?;
-    if again {
-        positions.decide(|| Decided::Request(Box::new(coming.kept(invariants))));
-    } else if let TrapJudgement::Judged(suspected) = trap_judgement
-        && let Enqueued::NotAdded {
-            reason: NotAddedReason::Duplicate,
-            ..
-        } = &enqueued
-        && let Some(revealable) = reaching_again(suspected)
-    {
-        let frontier = invariants.shared_frontier();
-        positions.decide(|| Decided::SeenAgain(Box::new((frontier, keyed.clone(), revealable))));
-    }
-    Ok(enqueued)
-}
-
-/// How a link suspected a trap as `suspected` says, or one a person sees
-/// (`None`), answered `duplicate`, reaches the request it names again: as
-/// one a person sees (`Some(false)`), which clears its mark, as one a
-/// person reveals (`Some(true)`), which leaves it followed on every tier,
-/// or as a suspected trap (`None`), which leaves its mark as it is.
-const fn reaching_again(suspected: Option<Mark>) -> Option<bool> {
-    match suspected {
-        None => Some(false),
-        Some(Mark::Revealable) => Some(true),
-        Some(Mark::Hidden) => None,
-    }
-}
-
-/// What gives a keyed candidate to the crawl.
-#[derive(Clone, Copy, Debug)]
-enum Via {
-    /// A call that names the request itself: a seed, a handler's enqueue.
-    Request,
-    /// A link of a page, suspected a trap as its mark says (ADR 0035);
-    /// `None` for one a person sees.
-    Link(Option<Mark>),
-}
-
-/// A keyed candidate coming to the part of its admission that needs the
-/// Run's state: as it was given and keyed, what it enters the crawl with,
-/// what its work item carries and what gives it.
-#[derive(Clone, Copy)]
-struct Coming<'a> {
-    given: &'a str,
-    keyed: &'a Keyed,
-    entering: Entering<'a>,
-    adding: Adding<'a>,
-    via: Via,
-}
-
-impl Coming<'_> {
-    /// Admits it through the Frontier within the Run's `invariants`, at
-    /// its position from `positions`, and, for a page's link, marks the
-    /// request it adds as its link is suspected, or tells the request it
-    /// reaches again how it was seen (ADR 0035). Answers, beside its
-    /// answer, whether its judgement wrote to the run file what an
-    /// attempt's staging rolls back, so that the attempt's commit judges
-    /// it again: it was added, a bound refused it, counted, or a learned
-    /// rule merged or refused it, recorded.
-    fn admit(
-        self,
-        connection: &Connection,
-        positions: &mut Positions,
-        invariants: &goodfetch_frontier::Invariants,
-        partition_router: Option<&Arc<dyn PartitionRouter>>,
-    ) -> rusqlite::Result<(Enqueued, bool)> {
-        // Partitioned crawl F3 routing (ADR 0054, ADR 0140): check domain
-        // ownership from the partition map built once per map epoch before
-        // touching the local Frontier. Zero extra work when `None`.
-        if let Some(router) = partition_router
-            && let Some(resolved_url) = self.keyed.url_str()
-            && let Some((domain_key, target_partition)) = router.route_url(resolved_url)
-        {
-            if positions.decided.is_none() {
-                let payload_json = self
-                    .adding
-                    .payload
-                    .and_then(|p| serde_json::from_str::<Value>(p.json()).ok());
-                positions.forwarded.push(ForwardedItem {
-                    url: resolved_url.to_owned(),
-                    label: self.adding.label.to_owned(),
-                    payload: payload_json,
-                    method: self.adding.method.clone(),
-                    body: self.adding.body.cloned(),
-                    key: None,
-                    priority: self.adding.priority,
-                    forefront: self.adding.forefront,
-                    domain_key,
-                    target_partition,
-                    map_epoch: router.map_epoch(),
-                });
-            }
-            return Ok((
-                Enqueued::Added {
-                    id: format!("fwd:{target_partition}"),
-                    url: resolved_url.to_owned(),
-                },
-                positions.decided.is_some(),
-            ));
-        }
-        let left = positions.admitting.left();
-        let mut admitting = std::mem::take(&mut positions.admitting);
-        let answer = goodfetch_frontier::admit_keyed(
-            connection,
-            invariants,
-            (self.given, self.keyed),
-            self.entering,
-            &mut admitting,
-            |url| add(connection, positions, url, self.adding),
-        );
-        positions.admitting = admitting;
-        let enqueued = answer?;
-        let again =
-            matches!(enqueued, Enqueued::Added { .. }) || positions.admitting.left() != left;
-        let Via::Link(suspected) = self.via else {
-            return Ok((enqueued, again));
-        };
-        match &enqueued {
-            Enqueued::Added { id, .. } => {
-                if let Some(mark) = suspected {
-                    trap_links::suspect(connection, invariants.unwritten(), id, mark)?;
-                }
-            }
-            Enqueued::NotAdded {
-                reason: NotAddedReason::Duplicate,
-                ..
-            } => {
-                if let Some(revealable) = reaching_again(suspected) {
-                    let unwritten = invariants.unwritten();
-                    trap_links::seen_again(connection, unwritten, self.keyed, revealable)?;
-                }
-            }
-            Enqueued::NotAdded { .. } => {}
-        }
-        Ok((enqueued, again))
-    }
-
-    /// It, owned, as an attempt's staging keeps a candidate its commit
-    /// judges again, within the Run's `invariants`.
-    fn kept(self, invariants: &Invariants) -> Request {
-        Request {
-            invariants: invariants.shared_frontier(),
-            partition_router: invariants.partition_router().cloned(),
-            given: self.given.to_owned(),
-            keyed: self.keyed.clone(),
-            from: self.entering.from.cloned(),
-            entering: self.entering.depth,
-            method: self.adding.method.clone(),
-            headers: self.adding.headers.cloned().unwrap_or_default(),
-            secret_headers: self.adding.secret_headers.cloned().unwrap_or_default(),
-            body: self.adding.body.cloned(),
-            label: self.adding.label.to_owned(),
-            payload: self.adding.payload.cloned(),
-            priority: self.adding.priority,
-            forefront: self.adding.forefront,
-            depth: self.adding.depth,
-            via: self.via,
-        }
-    }
-}
-
-/// What an attempt's staging decided, in the order it decided it, which
-/// the attempt's commit applies in place of running the staged admission
-/// again (#2245, closing #2069; ADR 0093): each candidate whose judgement
-/// wrote to the run file, which the staging rolled back, and each request
-/// a link of its page reached again. Any other candidate it answered not
-/// added, a plain duplicate or one out of the scope among them, wrote
-/// nothing, is decided for good, and is not judged again.
-#[derive(Debug)]
-pub(crate) enum Decided {
-    /// A candidate whose judgement wrote to the run file: a request it
-    /// answered `added`, one a bound refused, which the bound counts, or
-    /// one a learned rule merged or refused, which the rule records.
-    Request(Box<Request>),
-    /// A sitemap seed it answered `added`, with the Frontier's invariants
-    /// and the domain policy it was admitted under.
-    Sitemap(Box<(Arc<goodfetch_frontier::Invariants>, Policy, SitemapSeed)>),
-    /// A syndication seed it answered `added`, with the Frontier's invariants
-    /// and the domain policy it was admitted under.
-    Syndication(Box<(Arc<goodfetch_frontier::Invariants>, Policy, SyndicationSeed)>),
-    /// A request the visited set holds that a link of the attempt's page
-    /// reached again, seen as `revealable` says (ADR 0035).
-    SeenAgain(Box<(Arc<goodfetch_frontier::Invariants>, Keyed, bool)>),
-}
-
-/// A candidate an attempt's commit judges again, with all it adds it
-/// with: a [`Coming`], owned.
-#[derive(Debug)]
-pub(crate) struct Request {
-    invariants: Arc<goodfetch_frontier::Invariants>,
-    partition_router: Option<Arc<dyn PartitionRouter>>,
-    given: String,
-    keyed: Keyed,
-    from: Option<Url>,
-    /// The depth it enters the crawl at.
-    entering: u32,
-    method: HttpMethod,
-    headers: BTreeMap<String, String>,
-    secret_headers: BTreeMap<String, SecretHeader>,
-    body: Option<HttpBody>,
-    label: String,
-    payload: Option<Arc<Payload>>,
-    priority: i64,
-    forefront: bool,
-    /// Its work item's depth.
-    depth: u32,
-    via: Via,
-}
-
-impl Decided {
-    /// The [`PartitionRouter`] carried by this decided admission, if any.
-    pub(crate) fn partition_router(&self) -> Option<&Arc<dyn PartitionRouter>> {
-        match self {
-            Self::Request(request) => request.partition_router.as_ref(),
-            Self::Sitemap(_) | Self::Syndication(_) | Self::SeenAgain(_) => None,
-        }
-    }
-
-    /// Applies it in `connection`'s transaction, at its attempt's commit,
-    /// at the position `positions` kept for it. A candidate is judged
-    /// again by the part of its admission that needs the Run's state,
-    /// which reads the run file as it stands now: a seed that reaches it,
-    /// its identity in the visited set, a learned refusal and the Bounds'
-    /// counts. It is added, or its refusal counted or recorded, as the
-    /// run file now says; a request the staging answered `added` that is
-    /// not added is noted in `positions`.
-    ///
-    /// # Errors
-    ///
-    /// The run state's.
-    pub(crate) fn apply(
-        &self,
-        connection: &Connection,
-        positions: &mut Positions,
-    ) -> rusqlite::Result<()> {
-        match self {
-            Self::Request(request) => {
-                let coming = Coming {
-                    given: &request.given,
-                    keyed: &request.keyed,
-                    entering: Entering {
-                        from: request.from.as_ref(),
-                        depth: request.entering,
-                    },
-                    adding: Adding {
-                        method: &request.method,
-                        headers: (!request.headers.is_empty()).then_some(&request.headers),
-                        secret_headers: (!request.secret_headers.is_empty())
-                            .then_some(&request.secret_headers),
-                        body: request.body.as_ref(),
-                        label: &request.label,
-                        payload: request.payload.as_ref(),
-                        priority: request.priority,
-                        forefront: request.forefront,
-                        depth: request.depth,
-                        initial_interval_ms: None,
-                    },
-                    via: request.via,
-                };
-                coming
-                    .admit(
-                        connection,
-                        positions,
-                        &request.invariants,
-                        request.partition_router.as_ref(),
-                    )
-                    .map(drop)
-            }
-            Self::Sitemap(seed) => {
-                let (invariants, policy, seed) = &**seed;
-                admit_sitemap_seed(connection, positions, invariants, policy, seed).map(drop)
-            }
-            Self::Syndication(seed) => {
-                let (invariants, policy, seed) = &**seed;
-                admit_syndication_seed(connection, positions, invariants, policy, seed).map(drop)
-            }
-            Self::SeenAgain(seen) => {
-                let (invariants, keyed, revealable) = &**seen;
-                trap_links::seen_again(connection, invariants.unwritten(), keyed, *revealable)
-            }
-        }
-    }
-}
-
-/// The positions work items are added at, each its ID: after every work
-/// item the run file holds and every position reserved for one an attempt
-/// staged (ADR 0093), so a staged request keeps the ID its enqueue
-/// answered once its attempt commits, and a discarded one leaves a gap.
-/// Beside them, what the Frontier admits against beside the run file: an
-/// attempt's earlier staged admissions while it stages one more, and the
-/// URLs its commit does not add.
-#[derive(Debug)]
-pub(crate) struct Positions {
-    /// The positions the staging of the admission being applied gave each
-    /// URL it added.
-    kept: BTreeMap<String, u64>,
-    /// The URLs of `kept` given their position again.
-    used: BTreeSet<String>,
-    next: u64,
-    /// The positions given since the last [`Positions::taken`], by URL.
-    taken: BTreeMap<String, u64>,
-    admitting: goodfetch_frontier::Admitting,
-    /// How each work item it adds is keyed as it is added, and those it
-    /// keyed, in order: an attempt's commit keys its links so (ADR 0138);
-    /// `None` leaves them for the delivery to key.
-    keyed: Option<(Keys, Vec<Waiting>)>,
-    /// What the admission staged now decided, in order, while an attempt
-    /// stages: what its commit applies (#2245).
-    decided: Option<Vec<Decided>>,
-    /// How many work items it added.
-    added: u64,
-    /// Whether a sitemap seed is among them.
-    sitemap_seed: bool,
-    /// Remote-Partition items discovered during this admission batch (always
-    /// empty for single-run crawls).
-    forwarded: Vec<ForwardedItem>,
-    /// Whether a syndication seed is among them.
-    syndication_seed: bool,
-}
-
-impl Positions {
-    /// Hands any remote-Partition items collected during this admission batch
-    /// to `router` in one call (ADR 0140, F3).
-    pub(crate) fn flush_forwarded(&mut self, router: Option<&Arc<dyn PartitionRouter>>) {
-        if !self.forwarded.is_empty()
-            && let Some(router) = router
-        {
-            router.forward(std::mem::take(&mut self.forwarded));
-        }
-    }
-
-    fn mark_syndication_seed(&mut self) {
-        self.syndication_seed = true;
-    }
-
-    fn apply_adds(&mut self, changed: &mut Changed) -> Vec<Waiting> {
-        changed.added += std::mem::take(&mut self.added);
-        changed.sitemap_seed |= std::mem::take(&mut self.sitemap_seed);
-        changed.syndication_seed |= std::mem::take(&mut self.syndication_seed);
-        self.keyed()
-    }
-
-    /// The positions after everything the run file `connection` holds,
-    /// admitting against the run file alone.
-    pub(crate) fn of(connection: &Connection) -> rusqlite::Result<Self> {
-        let next: i64 = connection
-            .prepare_cached(
-                "SELECT max(
-                 (SELECT coalesce(max(position), 0) FROM work_items),
-                 (SELECT coalesce(max(reserved), 0) FROM work_item_positions)
-             ) + 1",
-            )
-            .and_then(|mut cached| cached.query_row([], |row| row.get(0)))?;
-        Ok(Self {
-            kept: BTreeMap::new(),
-            used: BTreeSet::new(),
-            next: u64::try_from(next).unwrap_or(1),
-            taken: BTreeMap::new(),
-            admitting: goodfetch_frontier::Admitting::RunFile,
-            keyed: None,
-            decided: None,
-            added: 0,
-            sitemap_seed: false,
-            forwarded: Vec::new(),
-            syndication_seed: false,
-        })
-    }
-
-    /// The same, keying each work item it adds under `keys` as it adds
-    /// it: an admission with no attempt, which nothing keys later.
-    pub(crate) fn keying(connection: &Connection, keys: Keys) -> rusqlite::Result<Self> {
-        Ok(Self {
-            keyed: Some((keys, Vec::new())),
-            ..Self::of(connection)?
-        })
-    }
-
-    /// The same, admitting while an attempt stages, against what its
-    /// earlier staged admissions did, `earlier`.
-    pub(crate) fn staging(
-        connection: &Connection,
-        earlier: std::sync::Arc<goodfetch_frontier::Staged>,
-    ) -> rusqlite::Result<Self> {
-        Ok(Self {
-            admitting: goodfetch_frontier::Admitting::Staging {
-                earlier,
-                now: goodfetch_frontier::Staged::default(),
-            },
-            decided: Some(Vec::new()),
-            ..Self::of(connection)?
-        })
-    }
-
-    /// Keeps what `decided` answers, while an attempt stages.
-    fn decide(&mut self, decided: impl FnOnce() -> Decided) {
-        if let Some(kept) = &mut self.decided {
-            kept.push(decided());
-        }
-    }
-
-    /// What the admission staged now decided, in order, for its attempt's
-    /// commit to apply; nothing outside a staging.
-    pub(crate) fn decided(&mut self) -> Vec<Decided> {
-        self.decided.take().unwrap_or_default()
-    }
-
-    /// The same, admitting at an attempt's commit, which notes each URL it
-    /// does not add, and keys each work item it adds under `keys`, when
-    /// given, as it adds it.
-    pub(crate) fn committing(
-        connection: &Connection,
-        keys: Option<Keys>,
-    ) -> rusqlite::Result<Self> {
-        Ok(Self {
-            admitting: goodfetch_frontier::Admitting::Commit {
-                refused: Vec::new(),
-            },
-            keyed: keys.map(|keys| (keys, Vec::new())),
-            ..Self::of(connection)?
-        })
-    }
-
-    /// Each work item it added keyed, in order, as it waits for its
-    /// domain's queue.
-    pub(crate) fn keyed(&mut self) -> Vec<Waiting> {
-        self.keyed
-            .as_mut()
-            .map(|(_, keyed)| std::mem::take(keyed))
-            .unwrap_or_default()
-    }
-
-    /// Gives each URL in `kept` the position it holds there from now on,
-    /// as what an admission staged before decided is applied.
-    pub(crate) fn keeping(&mut self, kept: BTreeMap<String, u64>) {
-        self.kept = kept;
-        self.used.clear();
-        self.taken.clear();
-        if let goodfetch_frontier::Admitting::Commit { refused } = &mut self.admitting {
-            refused.clear();
-        }
-    }
-
-    /// The position of the work item added at `url`.
-    fn take(&mut self, url: &str) -> u64 {
-        if let Some(kept) = self.kept.get(url) {
-            self.used.insert(url.to_owned());
-            return *kept;
-        }
-        let position = self.next;
-        self.next += 1;
-        self.taken.insert(url.to_owned(), position);
-        position
-    }
-
-    /// The positions given since the last call, by URL.
-    pub(crate) fn taken(&mut self) -> BTreeMap<String, u64> {
-        std::mem::take(&mut self.taken)
-    }
-
-    /// What the staged admission did beside the run file, once it ran, as
-    /// the attempt's later admissions read it.
-    pub(crate) fn staged(self) -> goodfetch_frontier::Staged {
-        match self.admitting {
-            goodfetch_frontier::Admitting::Staging { now, .. } => now,
-            goodfetch_frontier::Admitting::RunFile
-            | goodfetch_frontier::Admitting::Commit { .. } => goodfetch_frontier::Staged::default(),
-        }
-    }
-
-    /// Each request the admission applied at the commit kept a position
-    /// for and did not add, since [`Positions::keeping`]: the ID its
-    /// staging answered, its URL and why the commit did not add it.
-    pub(crate) fn not_added(&self) -> Vec<NotAddedAtCommit> {
-        let goodfetch_frontier::Admitting::Commit { refused } = &self.admitting else {
-            return Vec::new();
-        };
-        refused
-            .iter()
-            .filter(|refused| !self.used.contains(&refused.url))
-            .filter_map(|refused| {
-                let id = self.kept.get(&refused.url)?;
-                Some(NotAddedAtCommit {
-                    id: id.to_string(),
-                    url: refused.url.clone(),
-                    reason: refused.reason.clone(),
-                    duplicate_of: refused.duplicate_of.clone(),
-                })
-            })
-            .collect()
-    }
-
-    /// Reserves in the run file every position given so far, so that no
-    /// later work item takes one, though none of it is written yet.
-    pub(crate) fn reserve(&self, connection: &Connection) -> rusqlite::Result<()> {
-        connection
-            .prepare_cached(
-                "INSERT INTO work_item_positions (id, reserved) VALUES (1, ?1)
-             ON CONFLICT (id) DO UPDATE SET reserved = max(reserved, excluded.reserved)",
-            )
-            .and_then(|mut cached| cached.execute([integer(self.next.saturating_sub(1))]))?;
-        Ok(())
-    }
-}
-
-/// Adds a request to `url`, the URL it is fetched at, as a pending work
-/// item at its position from `positions`, its Payload kept apart in the
-/// Frontier's own table, and answers its ID, its position.
-pub(crate) fn add(
-    connection: &Connection,
-    positions: &mut Positions,
-    url: &Url,
-    adding: Adding<'_>,
-) -> rusqlite::Result<String> {
-    let position = integer(positions.take(url.as_str()));
-    let key = positions
-        .keyed
-        .as_ref()
-        .map(|(keys, _)| keys.key(url.as_str()));
-    let headers = adding
-        .headers
-        .filter(|headers| !headers.is_empty())
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let secret_headers = adding
-        .secret_headers
-        .filter(|headers| !headers.is_empty())
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let initial_interval_ms = adding
-        .initial_interval_ms
-        .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
-    let id: String = connection.prepare_cached("INSERT INTO work_items
-             (id, position, url, method, headers, secret_headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key, initial_interval_ms)
-         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, 0, 0, ?9, CASE WHEN ?10 THEN ?1 END, ?11, ?12)
-         RETURNING id").and_then(|mut cached| cached.query_row((
-            position,
-            url.as_str(),
-            adding.method.as_str(),
-            headers.as_deref(),
-            secret_headers.as_deref(),
-            adding.body.map(HttpBody::bytes),
-            adding.label,
-            adding.depth,
-            adding.priority,
-            adding.forefront,
-            key.as_deref(),
-            initial_interval_ms,
-        ), |row| row.get(0)))?;
-    payload::store(connection, &id, adding.payload.map(|payload| &**payload))?;
-    positions.added += 1;
-    if let (Some(key), Some((_, keyed))) = (key, positions.keyed.as_mut()) {
-        keyed.push(Waiting {
-            id: id.clone(),
-            key,
-            priority: adding.priority,
-            order: position,
-            forefront: adding.forefront,
-            lane: if adding.label.is_empty() {
-                LANE_SOURCE
-            } else {
-                LANE_FIRST_VISIT
-            },
-        });
-    }
-    Ok(id)
 }
 
 /// The IDs of the work items of `label` not ended, pending or leased, in
@@ -1742,6 +455,44 @@ pub(crate) fn attempt(
         .optional()
 }
 
+/// Maps a work item's `label = ''` source flag to its scheduler lane.
+const fn lane_of(is_source: bool) -> u8 {
+    if is_source {
+        LANE_SOURCE
+    } else {
+        LANE_FIRST_VISIT
+    }
+}
+
+/// Parses an unkeyed work-item row `(url, id, priority, position, forefront, is_source)`.
+fn unkeyed_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Waiting)> {
+    let is_source: bool = row.get(5)?;
+    Ok((
+        row.get(0)?,
+        Waiting {
+            id: row.get(1)?,
+            key: String::new(),
+            priority: row.get(2)?,
+            order: row.get(3)?,
+            forefront: row.get(4)?,
+            lane: lane_of(is_source),
+        },
+    ))
+}
+
+/// Parses a keyed pending work-item row `(id, domain_key, priority, position, forefront, is_source)`.
+fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Waiting> {
+    let is_source: bool = row.get(5)?;
+    Ok(Waiting {
+        id: row.get(0)?,
+        key: row.get(1)?,
+        priority: row.get(2)?,
+        order: row.get(3)?,
+        forefront: row.get(4)?,
+        lane: lane_of(is_source),
+    })
+}
+
 /// The first `limit` work items not keyed yet, in order: each one's URL,
 /// and how it waits once keyed, its key still empty.
 pub(crate) fn unkeyed(
@@ -1753,24 +504,7 @@ pub(crate) fn unkeyed(
             "SELECT url, id, priority, position, forefront IS NOT NULL, label = '' FROM work_items
              WHERE domain_key IS NULL ORDER BY position LIMIT ?1",
         )?
-        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-            let is_source: bool = row.get(5)?;
-            Ok((
-                row.get(0)?,
-                Waiting {
-                    id: row.get(1)?,
-                    key: String::new(),
-                    priority: row.get(2)?,
-                    order: row.get(3)?,
-                    forefront: row.get(4)?,
-                    lane: if is_source {
-                        LANE_SOURCE
-                    } else {
-                        LANE_FIRST_VISIT
-                    },
-                },
-            ))
-        })?
+        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], unkeyed_from_row)?
         .collect()
 }
 
@@ -1798,21 +532,6 @@ pub(crate) fn waiting(
     bound: usize,
 ) -> rusqlite::Result<Vec<Waiting>> {
     let bound = i64::try_from(bound).unwrap_or(i64::MAX);
-    let row = |row: &rusqlite::Row<'_>| {
-        let is_source: bool = row.get(5)?;
-        Ok(Waiting {
-            id: row.get(0)?,
-            key: row.get(1)?,
-            priority: row.get(2)?,
-            order: row.get(3)?,
-            forefront: row.get(4)?,
-            lane: if is_source {
-                LANE_SOURCE
-            } else {
-                LANE_FIRST_VISIT
-            },
-        })
-    };
     match key {
         Some(key) => connection
             .prepare_cached(
@@ -1820,7 +539,7 @@ pub(crate) fn waiting(
                  WHERE status = 'pending' AND domain_key = ?1
                  ORDER BY forefront DESC, priority DESC, position LIMIT ?2",
             )?
-            .query_map((key, bound), row)?
+            .query_map((key, bound), waiting_from_row)?
             .collect(),
         None => connection
             .prepare_cached(
@@ -1831,7 +550,7 @@ pub(crate) fn waiting(
                      FROM work_items WHERE status = 'pending' AND domain_key IS NOT NULL
                  ) WHERE rank <= ?1 ORDER BY position",
             )?
-            .query_map([bound], row)?
+            .query_map([bound], waiting_from_row)?
             .collect(),
     }
 }
@@ -1875,6 +594,102 @@ pub(crate) fn leasable_added(
     Ok(rows)
 }
 
+/// Reads a non-negative `INTEGER` column as `u64`, saturating negative values to `0`.
+fn parse_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    Ok(u64::try_from(row.get::<_, i64>(column)?).unwrap_or(0))
+}
+
+/// Reads a nullable non-negative `INTEGER` column as `Option<u64>`.
+fn parse_opt_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
+    Ok(row
+        .get::<_, Option<i64>>(column)?
+        .map(|value| u64::try_from(value).unwrap_or(0)))
+}
+
+/// Decodes a JSON `TEXT` column into `T`, reporting decode errors as SQL conversion failures.
+fn decode_sql_json<T: serde::de::DeserializeOwned>(
+    column: usize,
+    json: &str,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+/// Decodes a nullable JSON `TEXT` column into `T`, defaulting when `NULL`.
+fn decode_optional_sql_json<T: serde::de::DeserializeOwned + Default>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    row.get::<_, Option<String>>(column)?
+        .map(|json| decode_sql_json(column, &json))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// Parses an HTTP method column, reporting invalid methods as SQL conversion failures.
+fn parse_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<HttpMethod> {
+    HttpMethod::parse(&row.get::<_, String>(column)?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+/// Parses a persisted `revisits` row for `leased`.
+fn parse_revisit_row(
+    row: &rusqlite::Row<'_>,
+    leased: &Leased,
+) -> rusqlite::Result<goodfetch_frontier::revisit::RevisitRow> {
+    Ok(goodfetch_frontier::revisit::RevisitRow {
+        work_item: leased.crawl_request.id.clone(),
+        identity: leased.crawl_request.url.clone(),
+        domain_key: leased.waiting.key.clone(),
+        next_visit_at: None,
+        interval_ms: parse_opt_u64(row, 0)?,
+        last_fetched_at: parse_opt_u64(row, 1)?,
+        last_changed_at: parse_opt_u64(row, 2)?,
+        signature: row.get(3)?,
+        etag: row.get(4)?,
+        last_modified: row.get(5)?,
+        visits: parse_u64(row, 6)?,
+        changes: parse_u64(row, 7)?,
+        consecutive_gone: u32::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+        last_tier: row.get(9)?,
+        at_min_floor: row.get::<_, i64>(10)? != 0,
+        floor_at_ms: parse_opt_u64(row, 11)?,
+    })
+}
+
+/// Loads the prior outcome bucket and `revisits` schedule row onto `leased`.
+fn load_revisit_state(
+    connection: &Connection,
+    prev_stmt: &mut rusqlite::CachedStatement<'_>,
+    leased: &mut Leased,
+) -> rusqlite::Result<()> {
+    leased.is_revisit = true;
+    leased.revisit_previous_outcome =
+        latest_outcome(connection, &leased.crawl_request.id)?.map(|o| counted_as(&o.ending));
+    if let Some(prev_row) = prev_stmt
+        .query_row([&leased.crawl_request.id], |r| parse_revisit_row(r, leased))
+        .optional()?
+    {
+        leased.revisit_previous = goodfetch_frontier::revisit::PreviousState {
+            interval_ms: prev_row.interval_ms,
+            visits: prev_row.visits,
+            changes: prev_row.changes,
+        };
+        leased.revisit_row = Some(prev_row);
+    }
+    Ok(())
+}
+
 /// Each revisit work item of `ids` whose status is ended (`succeeded`,
 /// `failed`, `unchanged`), in that order, as its next revisit lease takes it:
 /// attempts and lease epoch one up, `tries = 1`, `is_revisit = true`, with its
@@ -1898,43 +713,7 @@ pub(crate) fn leasable_revisits(
     )?;
     let mut rows = leased_rows(connection, &mut statement, ids)?;
     for row in &mut rows {
-        row.is_revisit = true;
-        row.revisit_previous_outcome =
-            latest_outcome(connection, &row.crawl_request.id)?.map(|o| counted_as(&o.ending));
-        if let Some(prev_row) = prev_stmt
-            .query_row([&row.crawl_request.id], |r| {
-                let opt_u64 = |idx| -> rusqlite::Result<Option<u64>> {
-                    Ok(r.get::<_, Option<i64>>(idx)?
-                        .map(|v| u64::try_from(v).unwrap_or(0)))
-                };
-                Ok(goodfetch_frontier::revisit::RevisitRow {
-                    work_item: row.crawl_request.id.clone(),
-                    identity: row.crawl_request.url.clone(),
-                    domain_key: row.waiting.key.clone(),
-                    next_visit_at: None,
-                    interval_ms: opt_u64(0)?,
-                    last_fetched_at: opt_u64(1)?,
-                    last_changed_at: opt_u64(2)?,
-                    signature: r.get(3)?,
-                    etag: r.get(4)?,
-                    last_modified: r.get(5)?,
-                    visits: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-                    changes: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
-                    consecutive_gone: u32::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
-                    last_tier: r.get(9)?,
-                    at_min_floor: r.get::<_, i64>(10)? != 0,
-                    floor_at_ms: opt_u64(11)?,
-                })
-            })
-            .optional()?
-        {
-            row.revisit_previous = goodfetch_frontier::revisit::PreviousState {
-                interval_ms: prev_row.interval_ms,
-                visits: prev_row.visits,
-                changes: prev_row.changes,
-            };
-            row.revisit_row = Some(prev_row);
-        }
+        load_revisit_state(connection, &mut prev_stmt, row)?;
     }
     Ok(rows)
 }
@@ -1946,6 +725,33 @@ pub(crate) fn leasable_revisits(
 pub(crate) struct Claiming {
     pub(crate) key: AttemptKey<String>,
     pub(crate) revisit: bool,
+}
+
+/// Claims a normal pending work item at `lease_epoch`, returning whether it was claimed.
+fn claim_pending(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    id: &str,
+    lease_epoch: u64,
+) -> rusqlite::Result<bool> {
+    Ok(stmt.execute((id, integer(lease_epoch)))? > 0)
+}
+
+/// Claims an ended work item for a Continuous crawl revisit and uncounts its prior outcome.
+fn claim_revisit(connection: &Connection, id: &str, lease_epoch: u64) -> rusqlite::Result<bool> {
+    let mut revisit_stmt = connection.prepare_cached(
+        "UPDATE work_items
+         SET status = 'leased', error_code = NULL, retried_from = attempts,
+             attempts = attempts + 1, lease_epoch = lease_epoch + 1
+         WHERE id = ?1 AND status IN ('succeeded', 'failed', 'unchanged')
+           AND lease_epoch + 1 = ?2",
+    )?;
+    if revisit_stmt.execute((id, integer(lease_epoch)))? == 0 {
+        return Ok(false);
+    }
+    if let Some(outcome) = latest_outcome(connection, id)? {
+        count(connection, &outcome.ending, -1)?;
+    }
+    Ok(true)
 }
 
 /// Leases the work item of each attempt of `claims` that is still pending (or
@@ -1966,24 +772,70 @@ pub(crate) fn claim(connection: &Connection, claims: &[Claiming]) -> rusqlite::R
         revisit,
     } in claims
     {
-        if *revisit {
-            let mut revisit_stmt = connection.prepare_cached(
-                "UPDATE work_items
-                 SET status = 'leased', error_code = NULL, retried_from = attempts,
-                     attempts = attempts + 1, lease_epoch = lease_epoch + 1
-                 WHERE id = ?1 AND status IN ('succeeded', 'failed', 'unchanged')
-                   AND lease_epoch + 1 = ?2",
-            )?;
-            if revisit_stmt.execute((id, integer(*lease_epoch)))? == 0 {
-                unclaimed.push(id.clone());
-            } else if let Some(outcome) = latest_outcome(connection, id)? {
-                count(connection, &outcome.ending, -1)?;
-            }
-        } else if pending_stmt.execute((id, integer(*lease_epoch)))? == 0 {
+        let claimed = if *revisit {
+            claim_revisit(connection, id, *lease_epoch)?
+        } else {
+            claim_pending(&mut pending_stmt, id, *lease_epoch)?
+        };
+        if !claimed {
             unclaimed.push(id.clone());
         }
     }
     Ok(unclaimed)
+}
+
+/// Parses a leased work-item row from the standard 15-column projection.
+fn parse_leased_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Leased> {
+    Ok(Leased {
+        crawl_request: CrawlRequest {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            label: row.get(2)?,
+            payload: None,
+            method: parse_http_method(row, 9)?,
+            headers: decode_optional_sql_json(row, 12)?,
+            body: row.get::<_, Option<Vec<u8>>>(10)?.map(HttpBody::new),
+        },
+        attempt: row.get(3)?,
+        tries: row.get(11)?,
+        lease_epoch: parse_u64(row, 4)?,
+        waiting: Waiting {
+            id: row.get(0)?,
+            key: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            priority: row.get(6)?,
+            order: row.get(7)?,
+            forefront: row.get(8)?,
+            lane: LANE_FIRST_VISIT,
+        },
+        source: None,
+        trap_link_suspected: false,
+        is_revisit: false,
+        revisit_previous: goodfetch_frontier::revisit::PreviousState::default(),
+        revisit_row: None,
+        revisit_previous_outcome: None,
+        initial_interval_ms: row
+            .get::<_, Option<i64>>(13)?
+            .and_then(|v| u64::try_from(v).ok()),
+        secret_headers: decode_optional_sql_json(row, 14)?,
+    })
+}
+
+/// Populates a leased row's Payload, source kind, scheduler lane, and trap-link mark.
+fn enrich_leased(connection: &Connection, leased: &mut Leased) -> rusqlite::Result<()> {
+    leased.crawl_request.payload = payload::of_request(connection, &leased.crawl_request.id)?;
+    leased.source = if sitemap::is_fetch(connection, &leased.crawl_request.id)? {
+        Some(SourceKind::Sitemap)
+    } else if syndication::is_fetch(connection, &leased.crawl_request.id)? {
+        Some(SourceKind::Syndication)
+    } else {
+        None
+    };
+    if leased.is_source() {
+        leased.waiting.lane = LANE_SOURCE;
+    }
+    leased.trap_link_suspected = trap_links::suspected(connection, &leased.crawl_request.id)?
+        == Some(trap_links::Mark::Hidden);
+    Ok(())
 }
 
 /// Each row `statement` answers for each of `ids`, in that order, as a
@@ -1997,84 +849,8 @@ fn leased_rows(
 ) -> rusqlite::Result<Vec<Leased>> {
     let mut leased = Vec::with_capacity(ids.len());
     for id in ids {
-        let row = statement
-            .query_row([id], |row| {
-                Ok(Leased {
-                    crawl_request: CrawlRequest {
-                        id: row.get(0)?,
-                        url: row.get(1)?,
-                        label: row.get(2)?,
-                        payload: None,
-                        method: HttpMethod::parse(&row.get::<_, String>(9)?).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                9,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?,
-                        headers: row
-                            .get::<_, Option<String>>(12)?
-                            .map(|json| serde_json::from_str(&json))
-                            .transpose()
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    12,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })?
-                            .unwrap_or_default(),
-                        body: row.get::<_, Option<Vec<u8>>>(10)?.map(HttpBody::new),
-                    },
-                    attempt: row.get(3)?,
-                    tries: row.get(11)?,
-                    lease_epoch: u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
-                    waiting: Waiting {
-                        id: row.get(0)?,
-                        key: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                        priority: row.get(6)?,
-                        order: row.get(7)?,
-                        forefront: row.get(8)?,
-                        lane: LANE_FIRST_VISIT,
-                    },
-                    source: None,
-                    trap_link_suspected: false,
-                    is_revisit: false,
-                    revisit_previous: goodfetch_frontier::revisit::PreviousState::default(),
-                    revisit_row: None,
-                    revisit_previous_outcome: None,
-                    initial_interval_ms: row
-                        .get::<_, Option<i64>>(13)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    secret_headers: row
-                        .get::<_, Option<String>>(14)?
-                        .map(|json| serde_json::from_str(&json))
-                        .transpose()
-                        .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                14,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?
-                        .unwrap_or_default(),
-                })
-            })
-            .optional()?;
-        if let Some(mut row) = row {
-            row.crawl_request.payload = payload::of_request(connection, &row.crawl_request.id)?;
-            row.source = if sitemap::is_fetch(connection, &row.crawl_request.id)? {
-                Some(SourceKind::Sitemap)
-            } else if syndication::is_fetch(connection, &row.crawl_request.id)? {
-                Some(SourceKind::Syndication)
-            } else {
-                None
-            };
-            if row.is_source() {
-                row.waiting.lane = LANE_SOURCE;
-            }
-            row.trap_link_suspected = trap_links::suspected(connection, &row.crawl_request.id)?
-                == Some(trap_links::Mark::Hidden);
+        if let Some(mut row) = statement.query_row([id], parse_leased_row).optional()? {
+            enrich_leased(connection, &mut row)?;
             leased.push(row);
         }
     }
@@ -2192,6 +968,30 @@ impl CleanUpRules {
     }
 }
 
+/// Marks work item `id` ended with `status` and clears its `error_code`.
+fn mark_work_item_ended(connection: &Connection, status: &str, id: &str) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(ENDED)
+        .and_then(|mut cached| cached.execute((status, id)))?;
+    Ok(())
+}
+
+/// Explains why a succeeded attempt committed no Record, if it committed none.
+fn nothing_committed_reason(
+    keeps_records: bool,
+    counted: &[DatasetRecords],
+) -> Option<NothingCommitted> {
+    if !keeps_records {
+        Some(NothingCommitted::RecordsOff)
+    } else if counted.is_empty() {
+        Some(NothingCommitted::NonePushed)
+    } else if counted.iter().all(|dataset| dataset.committed == 0) {
+        Some(NothingCommitted::NoneKept)
+    } else {
+        None
+    }
+}
+
 /// Commits an attempt's Records, once, each numbered in its Dataset and
 /// naming its Provenance: its request, how its document was fetched and
 /// the Clean-up rules the Run holds to; marks its work item succeeded and
@@ -2231,18 +1031,8 @@ pub(crate) fn commit(
     } else {
         Vec::new()
     };
-    connection
-        .prepare_cached(ENDED)
-        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    let nothing_committed = if !keeps_records {
-        Some(NothingCommitted::RecordsOff)
-    } else if counted.is_empty() {
-        Some(NothingCommitted::NonePushed)
-    } else if counted.iter().all(|dataset| dataset.committed == 0) {
-        Some(NothingCommitted::NoneKept)
-    } else {
-        None
-    };
+    mark_work_item_ended(connection, SUCCEEDED, id)?;
+    let nothing_committed = nothing_committed_reason(keeps_records, &counted);
     write_outcome(
         &mut EndWrite {
             connection,
@@ -2299,6 +1089,27 @@ fn commit_records(
     goodfetch_dataset::commit(connection, committing, records)
 }
 
+/// Updates a work item's `status` and optional `error_code`.
+fn update_work_item_status(
+    connection: &Connection,
+    id: &str,
+    status: &str,
+    error_code: Option<&str>,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached("UPDATE work_items SET status = ?1, error_code = ?2 WHERE id = ?3")
+        .and_then(|mut cached| cached.execute((status, error_code, id)))?;
+    Ok(())
+}
+
+/// Returns one leased work item to `pending` without counting its attempt.
+fn release_single_lease(connection: &Connection, id: &str) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached("UPDATE work_items SET status = ?1, attempts = attempts - 1 WHERE id = ?2")
+        .and_then(|mut cached| cached.execute((PENDING, id)))?;
+    Ok(())
+}
+
 /// Ends an attempt that committed nothing as `unsuccessful` says, ended at
 /// `ended_at`, when its lease is the one the run file holds; answers
 /// whether it did. Its ending counts in `changed`; a retry leaves it
@@ -2315,45 +1126,36 @@ pub(crate) fn end(
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
         return Ok(false);
     }
-    let set = |status: &str, error_code: Option<&str>| {
-        connection
-            .prepare_cached("UPDATE work_items SET status = ?1, error_code = ?2 WHERE id = ?3")
-            .and_then(|mut cached| cached.execute((status, error_code, id)))
-    };
     let ending = match unsuccessful {
         Unsuccessful::Retried(failure) => {
-            set(PENDING, Some(&failure.code))?;
+            update_work_item_status(connection, id, PENDING, Some(&failure.code))?;
             keep_error(connection, id, &failure)?;
             return Ok(true);
         }
         Unsuccessful::Failed(failure) => {
-            set(FAILED, Some(&failure.code))?;
+            update_work_item_status(connection, id, FAILED, Some(&failure.code))?;
             Ending::Failed {
                 error: keep_error(connection, id, &failure)?,
             }
         }
         Unsuccessful::Skipped { reason, message } => {
-            set(SKIPPED, None)?;
+            update_work_item_status(connection, id, SKIPPED, None)?;
             Ending::Skipped { reason, message }
         }
         Unsuccessful::Blocked(cause) => {
-            set(BLOCKED, None)?;
+            update_work_item_status(connection, id, BLOCKED, None)?;
             Ending::Blocked { cause }
         }
         Unsuccessful::Unchanged => {
-            set(UNCHANGED, None)?;
+            update_work_item_status(connection, id, UNCHANGED, None)?;
             Ending::Unchanged
         }
         Unsuccessful::Gone => {
-            set(GONE, None)?;
+            update_work_item_status(connection, id, GONE, None)?;
             Ending::Gone
         }
         Unsuccessful::Released => {
-            connection
-                .prepare_cached(
-                    "UPDATE work_items SET status = ?1, attempts = attempts - 1 WHERE id = ?2",
-                )
-                .and_then(|mut cached| cached.execute((PENDING, id)))?;
+            release_single_lease(connection, id)?;
             return Ok(true);
         }
     };
@@ -2367,6 +1169,41 @@ pub(crate) fn end(
         ending,
     )?;
     Ok(true)
+}
+
+/// State of one work item in an equivalence class merged by a learned Frontier rule.
+struct MergedMember {
+    id: String,
+    position: i64,
+    status: String,
+    url: String,
+    domain_key: Option<String>,
+    merged: bool,
+}
+
+/// Loads one candidate member for [`end_merged`], including whether its latest
+/// outcome was already a duplicate skip.
+fn load_merged_member(connection: &Connection, id: &str) -> rusqlite::Result<Option<MergedMember>> {
+    connection
+        .prepare_cached(
+            "SELECT position, status, url, domain_key, coalesce((
+                 SELECT kind = ?2 AND json_extract(outcome, '$.reason') = 'duplicate'
+                 FROM outcomes WHERE work_item = ?1 ORDER BY position DESC LIMIT 1), 0)
+             FROM work_items WHERE id = ?1",
+        )
+        .and_then(|mut cached| {
+            cached.query_row((id, SKIPPED), |row| {
+                Ok(MergedMember {
+                    id: id.to_owned(),
+                    position: row.get(0)?,
+                    status: row.get(1)?,
+                    url: row.get(2)?,
+                    domain_key: row.get(3)?,
+                    merged: row.get(4)?,
+                })
+            })
+        })
+        .optional()
 }
 
 /// Ends the pending work items a rule the Frontier learned later merged
@@ -2383,51 +1220,32 @@ pub(crate) fn end_merged(
     let connection = write.connection;
     let mut members = Vec::with_capacity(ids.len());
     for id in ids {
-        let member = connection
-            .prepare_cached(
-                "SELECT position, status, url, domain_key, coalesce((
-                     SELECT kind = ?2 AND json_extract(outcome, '$.reason') = 'duplicate'
-                     FROM outcomes WHERE work_item = ?1 ORDER BY position DESC LIMIT 1), 0)
-                 FROM work_items WHERE id = ?1",
-            )
-            .and_then(|mut cached| {
-                cached.query_row((id, SKIPPED), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, bool>(4)?,
-                    ))
-                })
-            })
-            .optional()?;
-        members.extend(member.map(|member| (id.clone(), member)));
+        if let Some(member) = load_merged_member(connection, id)? {
+            members.push(member);
+        }
     }
-    members.sort_by_key(|(_, (position, ..))| *position);
+    members.sort_by_key(|member| member.position);
     let kept = members
         .iter()
-        .any(|(_, (_, status, _, _, merged))| status != PENDING && !merged);
+        .any(|member| member.status != PENDING && !member.merged);
     let mut pending = members
         .into_iter()
-        .filter(|(_, (_, status, ..))| status == PENDING);
+        .filter(|member| member.status == PENDING);
     if !kept {
         pending.next();
     }
     let mut ended = Vec::new();
-    for (id, (_, _, url, key, _)) in pending {
-        connection
-            .prepare_cached(ENDED)
-            .and_then(|mut cached| cached.execute((SKIPPED, &id)))?;
+    for member in pending {
+        mark_work_item_ended(connection, SKIPPED, &member.id)?;
         write_outcome(
             write,
-            &id,
+            &member.id,
             Ending::Skipped {
                 reason: SkipReason::Duplicate,
                 message: None,
             },
         )?;
-        ended.push((id, url, key));
+        ended.push((member.id, member.url, member.domain_key));
     }
     Ok(ended)
 }
@@ -2465,30 +1283,23 @@ fn keep_error(
     })
 }
 
-/// Writes the outcome of the work item `id`, next in commit order, as
-/// `write` says, with the errors of its attempts since its previous
-/// outcome. Attempts count on across a re-admission, so the attempts of
-/// each outcome are the work item's attempts so far.
-fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite::Result<()> {
-    let (connection, ended_at, changed) = (write.connection, write.ended_at, &mut *write.changed);
-    // A sitemap's fetch is no crawl request: its sitemap's counts, or why
-    // it could not be read, are its ending (ADR 0102).
-    if sitemap::is_fetch(connection, id)? {
-        changed.fetches_ended += 1;
-        return sitemap::ended(connection, id, &ending);
-    }
-    if syndication::is_fetch(connection, id)? {
-        changed.fetches_ended += 1;
-        return syndication::ended(connection, id, &ending);
-    }
-    let (url, label, depth, attempts): (String, String, u32, u32) = connection
+/// Loads the `(url, label, depth, attempts)` fields of `id` for its outcome row.
+fn load_outcome_request(
+    connection: &Connection,
+    id: &str,
+) -> rusqlite::Result<(String, String, u32, u32)> {
+    connection
         .prepare_cached("SELECT url, label, depth, attempts FROM work_items WHERE id = ?1")
         .and_then(|mut cached| {
             cached.query_row([id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
-        })?;
-    let errors = connection
+        })
+}
+
+/// Loads the failed attempt errors of `id` recorded since its previous outcome.
+fn load_attempt_errors(connection: &Connection, id: &str) -> rusqlite::Result<Vec<AttemptError>> {
+    connection
         .prepare_cached(
             "SELECT attempt, code, message, details FROM attempt_errors
              WHERE work_item = ?1
@@ -2506,19 +1317,40 @@ fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite
                     .unwrap_or_default(),
             })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let position: u64 = connection
+        .collect()
+}
+
+/// Computes the next commit-order position for the `outcomes` table.
+fn next_outcome_position(connection: &Connection) -> rusqlite::Result<u64> {
+    connection
         .prepare_cached("SELECT coalesce(max(position), 0) + 1 FROM outcomes")
-        .and_then(|mut cached| {
-            cached.query_row([], |row| {
-                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
-            })
-        })?;
+        .and_then(|mut cached| cached.query_row([], |row| parse_u64(row, 0)))
+}
+
+/// Writes the outcome of the work item `id`, next in commit order, as
+/// `write` says, with the errors of its attempts since its previous
+/// outcome. Attempts count on across a re-admission, so the attempts of
+/// each outcome are the work item's attempts so far.
+fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite::Result<()> {
+    let (connection, ended_at, changed) = (write.connection, write.ended_at, &mut *write.changed);
+    // A sitemap's fetch is no crawl request: its sitemap's counts, or why
+    // it could not be read, are its ending (ADR 0102).
+    if sitemap::is_fetch(connection, id)? {
+        changed.record_fetch_ended();
+        return sitemap::ended(connection, id, &ending);
+    }
+    if syndication::is_fetch(connection, id)? {
+        changed.record_fetch_ended();
+        return syndication::ended(connection, id, &ending);
+    }
+    let (url, label, depth, attempts) = load_outcome_request(connection, id)?;
+    let errors = load_attempt_errors(connection, id)?;
+    let position = next_outcome_position(connection)?;
     let kind = ending.kind();
     // The work item had no counted outcome: it was leased or pending, a
     // re-admission having taken its last one out of the counts.
     count(connection, &ending, 1)?;
-    changed.ended.push(counted_as(&ending));
+    changed.record_ended(&ending);
     let outcome = CrawlRequestOutcome {
         position,
         request: OutcomeRequest {
@@ -2605,10 +1437,55 @@ pub(crate) struct Changed {
 }
 
 impl Changed {
-    /// Counts the work items `positions` added, and answers them keyed,
-    /// in order, as [`Positions::keyed`] does.
-    pub(crate) fn adds(&mut self, positions: &mut Positions) -> Vec<Waiting> {
-        positions.apply_adds(self)
+    /// Records `added` newly admitted work items and whether a sitemap or
+    /// syndication seed was among them.
+    pub(super) fn record_adds(&mut self, added: u64, sitemap_seed: bool, syndication_seed: bool) {
+        self.added += added;
+        self.sitemap_seed |= sitemap_seed;
+        self.syndication_seed |= syndication_seed;
+    }
+
+    /// Records one completed sitemap or syndication source fetch.
+    pub(super) fn record_fetch_ended(&mut self) {
+        self.fetches_ended += 1;
+    }
+
+    /// Records one ended crawl request under its outcome count key.
+    fn record_ended(&mut self, ending: &Ending) {
+        self.ended.push(counted_as(ending));
+    }
+
+    /// Records one previously ended crawl request moved back to pending.
+    fn record_reopened(&mut self, ending: &Ending) {
+        self.reopened.push(counted_as(ending));
+    }
+
+    /// Records one failed sitemap or syndication fetch moved back to pending.
+    fn record_fetch_reopened(&mut self) {
+        self.fetches_reopened += 1;
+    }
+
+    /// Applies every outcome count delta in this change through `on_outcome`
+    /// and returns the net delta to remaining work items plus any updated
+    /// sitemap and syndication reports.
+    pub(crate) fn apply_outcomes(
+        self,
+        mut on_outcome: impl FnMut(&CountedAs, i64),
+    ) -> (i64, Option<Vec<SitemapReport>>, Option<Vec<SourceReport>>) {
+        let signed = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
+        let ended_count = u64::try_from(self.ended.len()).unwrap_or(u64::MAX);
+        let reopened_count = u64::try_from(self.reopened.len()).unwrap_or(u64::MAX);
+        let left_delta =
+            signed(self.added) + signed(self.fetches_reopened) + signed(reopened_count)
+                - signed(self.fetches_ended)
+                - signed(ended_count);
+        for ended in &self.ended {
+            on_outcome(ended, 1);
+        }
+        for reopened in &self.reopened {
+            on_outcome(reopened, -1);
+        }
+        (left_delta, self.sitemaps, self.sources)
     }
 
     /// Counts what another job, or another part of the same one, `other`,
@@ -2669,6 +1546,32 @@ fn counted_as(ending: &Ending) -> CountedAs {
     (ending.kind(), name)
 }
 
+/// Applies a `+1` or `-1` delta to per-Dataset committed/dropped/rejected totals.
+fn count_record_totals(
+    connection: &Connection,
+    records: &[DatasetRecords],
+    by: i64,
+) -> rusqlite::Result<()> {
+    let mut counted = connection.prepare_cached(
+        "INSERT INTO record_counts (dataset, committed, dropped, rejected)
+         VALUES (?1, ?2 * ?5, ?3 * ?5, ?4 * ?5)
+         ON CONFLICT (dataset) DO UPDATE SET
+             committed = committed + excluded.committed,
+             dropped = dropped + excluded.dropped,
+             rejected = rejected + excluded.rejected",
+    )?;
+    for dataset in records {
+        counted.execute((
+            &dataset.dataset,
+            integer(dataset.committed),
+            integer(dataset.dropped),
+            integer(dataset.rejected),
+            by,
+        ))?;
+    }
+    Ok(())
+}
+
 /// Counts `ending` once more, `by` 1, or once less, `by` -1, among the
 /// ended requests and, for a request that succeeded, its Records.
 pub(crate) fn count(connection: &Connection, ending: &Ending, by: i64) -> rusqlite::Result<()> {
@@ -2681,23 +1584,7 @@ pub(crate) fn count(connection: &Connection, ending: &Ending, by: i64) -> rusqli
         )
         .and_then(|mut cached| cached.execute((kind, name, by)))?;
     if let Ending::Succeeded { records, .. } = ending {
-        let mut counted = connection.prepare_cached(
-            "INSERT INTO record_counts (dataset, committed, dropped, rejected)
-             VALUES (?1, ?2 * ?5, ?3 * ?5, ?4 * ?5)
-             ON CONFLICT (dataset) DO UPDATE SET
-                 committed = committed + excluded.committed,
-                 dropped = dropped + excluded.dropped,
-                 rejected = rejected + excluded.rejected",
-        )?;
-        for dataset in records {
-            counted.execute((
-                &dataset.dataset,
-                integer(dataset.committed),
-                integer(dataset.dropped),
-                integer(dataset.rejected),
-                by,
-            ))?;
-        }
+        count_record_totals(connection, records, by)?;
     }
     Ok(())
 }
@@ -2706,6 +1593,33 @@ pub(crate) fn count(connection: &Connection, ending: &Ending, by: i64) -> rusqli
 /// Error code or Block cause (empty for a success) count:
 /// `(kind, name, count)`.
 pub(crate) type KindCount = (String, String, u64);
+
+/// Reads positive request counts grouped by `(kind, name)`.
+fn read_request_counts(connection: &Connection) -> rusqlite::Result<Vec<KindCount>> {
+    connection
+        .prepare_cached(
+            "SELECT kind, name, count FROM request_counts WHERE count > 0 ORDER BY kind, name",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, parse_u64(row, 2)?)))?
+        .collect()
+}
+
+/// Reads per-Dataset committed, dropped and rejected Record totals.
+fn read_record_counts(connection: &Connection) -> rusqlite::Result<Vec<DatasetRecords>> {
+    connection
+        .prepare_cached(
+            "SELECT dataset, committed, dropped, rejected FROM record_counts ORDER BY dataset",
+        )?
+        .query_map([], |row| {
+            Ok(DatasetRecords {
+                dataset: row.get(0)?,
+                committed: parse_u64(row, 1)?,
+                dropped: parse_u64(row, 2)?,
+                rejected: parse_u64(row, 3)?,
+            })
+        })?
+        .collect()
+}
 
 /// The ended requests, by the kind of each one's latest outcome and its
 /// skip reason, Error code or Block cause, and the Records their
@@ -2718,36 +1632,33 @@ pub(crate) type KindCount = (String, String, u64);
 pub(crate) fn ended_counts(
     connection: &Connection,
 ) -> rusqlite::Result<(Vec<KindCount>, Vec<DatasetRecords>)> {
-    let requests = connection
-        .prepare_cached(
-            "SELECT kind, name, count FROM request_counts WHERE count > 0 ORDER BY kind, name",
-        )?
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let records = connection
-        .prepare_cached(
-            "SELECT dataset, committed, dropped, rejected FROM record_counts ORDER BY dataset",
-        )?
-        .query_map([], |row| {
-            let count = |at: usize| {
-                row.get::<_, i64>(at)
-                    .map(|count| u64::try_from(count).unwrap_or_default())
-            };
-            Ok(DatasetRecords {
-                dataset: row.get(0)?,
-                committed: count(1)?,
-                dropped: count(2)?,
-                rejected: count(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok((requests, records))
+    Ok((
+        read_request_counts(connection)?,
+        read_record_counts(connection)?,
+    ))
+}
+
+/// Whether `ending` is a duplicate skip eligible to be given back when a
+/// learned Frontier rule is contradicted.
+const fn is_duplicate_skipped(ending: &Ending) -> bool {
+    matches!(
+        ending,
+        Ending::Skipped {
+            reason: SkipReason::Duplicate,
+            ..
+        }
+    )
+}
+
+/// Subtracts a reopened work item's prior ending from SQLite counts and `changed`.
+fn uncount_reopened(
+    connection: &Connection,
+    ending: &Ending,
+    changed: &mut Changed,
+) -> rusqlite::Result<()> {
+    count(connection, ending, -1)?;
+    changed.record_reopened(ending);
+    Ok(())
 }
 
 /// Makes pending again each work item of `ids` that a rule the Frontier
@@ -2774,20 +1685,13 @@ pub(crate) fn give_back(
         let Some(outcome) = latest_outcome(connection, id)? else {
             continue;
         };
-        if !matches!(
-            outcome.ending,
-            Ending::Skipped {
-                reason: SkipReason::Duplicate,
-                ..
-            }
-        ) {
+        if !is_duplicate_skipped(&outcome.ending) {
             continue;
         }
         connection
             .prepare_cached("UPDATE work_items SET status = ?1 WHERE id = ?2")
             .and_then(|mut cached| cached.execute((PENDING, id)))?;
-        count(connection, &outcome.ending, -1)?;
-        changed.reopened.push(counted_as(&outcome.ending));
+        uncount_reopened(connection, &outcome.ending, changed)?;
         given.push(id.clone());
     }
     Ok(given)
@@ -2804,15 +1708,7 @@ fn latest_outcome(
         )
         .and_then(|mut cached| cached.query_row([id], |row| row.get(0)).optional())?;
     outcome
-        .map(|outcome| {
-            serde_json::from_str(&outcome).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })
-        })
+        .map(|outcome| decode_sql_json(0, &outcome))
         .transpose()
 }
 
@@ -2826,6 +1722,20 @@ pub(crate) fn readmitted(blocked: bool) -> &'static [&'static str] {
     }
 }
 
+/// Encodes [`readmitted`] statuses as a JSON array for SQLite `json_each`.
+fn statuses_json(blocked: bool) -> String {
+    serde_json::to_string(readmitted(blocked)).expect("invariant: names encode")
+}
+
+/// Whether `connection` has the crawl's `work_items` table.
+fn work_items_table_exists(connection: &Connection) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'work_items'")
+        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
+        .optional()?
+        .is_some())
+}
+
 /// The Labels of the work items [`readmit`] would re-admit with `blocked`
 /// now, each once, in order. A sitemap's fetch, whose Label is the
 /// engine's empty one, is none of them.
@@ -2833,37 +1743,41 @@ pub(crate) fn readmitted_labels(
     connection: &Connection,
     blocked: bool,
 ) -> rusqlite::Result<Vec<String>> {
-    let statuses = serde_json::to_string(readmitted(blocked)).expect("invariant: names encode");
     connection
         .prepare_cached(
             "SELECT DISTINCT label FROM work_items
              WHERE status IN (SELECT value FROM json_each(?1)) AND label <> '' ORDER BY label",
         )?
-        .query_map([statuses], |row| row.get(0))?
+        .query_map([statuses_json(blocked)], |row| row.get(0))?
         .collect()
 }
 
 /// How many work items [`readmit`] would re-admit with `blocked` now: none
 /// in a run file no crawl wrote.
 pub(crate) fn readmittable(connection: &Connection, blocked: bool) -> rusqlite::Result<u64> {
-    let crawled = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'work_items'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some();
-    if !crawled {
+    if !work_items_table_exists(connection)? {
         return Ok(0);
     }
-    let statuses = serde_json::to_string(readmitted(blocked)).expect("invariant: names encode");
     connection
         .prepare_cached(
             "SELECT COUNT(*) FROM work_items WHERE status IN (SELECT value FROM json_each(?1))",
         )
-        .and_then(|mut cached| {
-            cached.query_row([statuses], |row| {
-                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
-            })
-        })
+        .and_then(|mut cached| cached.query_row([statuses_json(blocked)], |row| parse_u64(row, 0)))
+}
+
+/// Uncounts a re-admitted item's latest outcome, or marks a failed source fetch reopened.
+fn reopen_item_outcome(
+    connection: &Connection,
+    id: &str,
+    changed: &mut Changed,
+) -> rusqlite::Result<()> {
+    // A sitemap's fetch that failed left no outcome and no count.
+    if let Some(outcome) = latest_outcome(connection, id)? {
+        uncount_reopened(connection, &outcome.ending, changed)
+    } else {
+        changed.record_fetch_reopened();
+        Ok(())
+    }
 }
 
 /// Re-admits every work item [`readmitted`] names, which ends again with a
@@ -2878,25 +1792,19 @@ pub(crate) fn readmit(
     blocked: bool,
     changed: &mut Changed,
 ) -> rusqlite::Result<Vec<String>> {
-    let statuses = serde_json::to_string(readmitted(blocked)).expect("invariant: names encode");
     let mut ids = connection
         .prepare_cached(
             "UPDATE work_items SET status = 'pending', error_code = NULL, retried_from = attempts
              WHERE status IN (SELECT value FROM json_each(?1))
              RETURNING id, position",
         )?
-        .query_map([statuses], |row| Ok((row.get::<_, i64>(1)?, row.get(0)?)))?
+        .query_map([statuses_json(blocked)], |row| {
+            Ok((row.get::<_, i64>(1)?, row.get(0)?))
+        })?
         .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
     ids.sort();
     for (_, id) in &ids {
-        // A sitemap's fetch that failed left no outcome and no count.
-        match latest_outcome(connection, id)? {
-            Some(outcome) => {
-                count(connection, &outcome.ending, -1)?;
-                changed.reopened.push(counted_as(&outcome.ending));
-            }
-            None => changed.fetches_reopened += 1,
-        }
+        reopen_item_outcome(connection, id, changed)?;
     }
     Ok(ids.into_iter().map(|(_, id)| id).collect())
 }
@@ -2919,8 +1827,7 @@ pub(crate) fn pending_and_leased(
 ) -> rusqlite::Result<(u64, BTreeSet<(String, u32)>)> {
     let pending = connection
         .prepare_cached("SELECT COUNT(*) FROM work_items WHERE status = ?1")
-        .and_then(|mut cached| cached.query_row([PENDING], |row| row.get::<_, i64>(0)))
-        .map(|pending| u64::try_from(pending).unwrap_or(0))?;
+        .and_then(|mut cached| cached.query_row([PENDING], |row| parse_u64(row, 0)))?;
     let mut statement =
         connection.prepare_cached("SELECT id, attempts FROM work_items WHERE status = ?1")?;
     let leased = statement
@@ -2934,8 +1841,24 @@ pub(crate) fn pending_and_leased(
 pub(crate) fn left(connection: &Connection) -> rusqlite::Result<u64> {
     connection
         .prepare_cached("SELECT COUNT(*) FROM work_items WHERE status IN (?1, ?2)")
-        .and_then(|mut cached| cached.query_row([PENDING, LEASED], |row| row.get::<_, i64>(0)))
-        .map(|left| u64::try_from(left).unwrap_or(0))
+        .and_then(|mut cached| cached.query_row([PENDING, LEASED], |row| parse_u64(row, 0)))
+}
+
+/// Loads all work items left `leased` from a prior engine run along with
+/// whether each still has retries remaining under `retry_max`.
+fn load_lost_leases(
+    connection: &Connection,
+    retry_max: u32,
+) -> rusqlite::Result<Vec<(String, u64, bool)>> {
+    connection
+        .prepare_cached(
+            "SELECT id, lease_epoch, attempts - retried_from <= ?1 FROM work_items
+             WHERE status = ?2 ORDER BY position",
+        )?
+        .query_map((i64::from(retry_max), LEASED), |row| {
+            Ok((row.get(0)?, parse_u64(row, 1)?, row.get(2)?))
+        })?
+        .collect()
 }
 
 /// Settles every work item still leased when its engine stopped without
@@ -2951,19 +1874,7 @@ pub(crate) fn recover_leases(
     ended_at: SystemTime,
     changed: &mut Changed,
 ) -> rusqlite::Result<u64> {
-    let lost = connection
-        .prepare_cached(
-            "SELECT id, lease_epoch, attempts - retried_from <= ?1 FROM work_items
-             WHERE status = ?2 ORDER BY position",
-        )?
-        .query_map((i64::from(retry_max), LEASED), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
-                row.get::<_, bool>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let lost = load_lost_leases(connection, retry_max)?;
     let recovered = u64::try_from(lost.len()).unwrap_or(u64::MAX);
     for (id, lease_epoch, retried) in lost {
         let unsuccessful = if retried {
@@ -3001,342 +1912,6 @@ pub(crate) fn pending(connection: &Connection, limit: usize) -> rusqlite::Result
             row.get(0)
         })?
         .collect()
-}
-
-/// Checks whether the `partition_domain_state` table exists in `connection`
-/// (added by `goodfetch-partitioned-crawl` for per-domain state attachments).
-fn has_partition_domain_state_table(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partition_domain_state'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some())
-}
-
-/// Exports and removes every pending work item, seen fingerprint (for already
-/// handled URLs), and attached per-domain state for each domain key in
-/// `domains`, and excludes handed-off domains' non-succeeded outcomes from
-/// `request_counts` so this Partition's Completeness counts only the domains it
-/// still owned at its end (ADR 0054).
-///
-/// Must run after the crawl's open Run-state batch has been sealed (ADR 0142).
-pub(crate) fn export_and_remove_domains(
-    connection: &Connection,
-    invariants: &Invariants,
-    domains: &[String],
-) -> rusqlite::Result<Vec<crate::partition::DomainHandoffSnapshot>> {
-    let has_state_table = has_partition_domain_state_table(connection)?;
-    let mut snapshots = Vec::with_capacity(domains.len());
-    for domain_key in domains {
-        let (snapshot, deleted_pending_visits) =
-            export_and_remove_one_domain(connection, domain_key, has_state_table)?;
-        invariants
-            .frontier()
-            .forget_visited(&deleted_pending_visits);
-        snapshots.push(snapshot);
-    }
-    Ok(snapshots)
-}
-
-/// Lists every distinct domain key currently stored in `work_items` or
-/// `partition_domain_state` (after the open Run-state batch has been sealed,
-/// ADR 0054 and ADR 0142).
-pub(crate) fn distinct_domains(connection: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut domains: BTreeSet<String> = connection
-        .prepare_cached(
-            "SELECT DISTINCT domain_key FROM work_items
-             WHERE domain_key IS NOT NULL AND domain_key <> ''",
-        )?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    if has_partition_domain_state_table(connection)? {
-        let state_domains = connection
-            .prepare_cached("SELECT DISTINCT domain_key FROM partition_domain_state")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        domains.extend(state_domains);
-    }
-    Ok(domains.into_iter().collect())
-}
-
-struct PendingHandoffRow {
-    id: String,
-    url: String,
-    method: String,
-    body: Option<Vec<u8>>,
-    label: String,
-    depth: i64,
-    priority: i64,
-    forefront: Option<i64>,
-    visited_identity: Option<String>,
-}
-
-fn export_and_remove_one_domain(
-    connection: &Connection,
-    domain_key: &str,
-    has_state_table: bool,
-) -> rusqlite::Result<(crate::partition::DomainHandoffSnapshot, Vec<String>)> {
-    let pending_rows: Vec<PendingHandoffRow> = connection
-        .prepare_cached(
-            "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
-                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
-             FROM work_items AS w
-             WHERE w.domain_key = ?1 AND w.status = 'pending'
-             ORDER BY w.position",
-        )?
-        .query_map([domain_key], |row| {
-            Ok(PendingHandoffRow {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                method: row.get(2)?,
-                body: row.get(3)?,
-                label: row.get(4)?,
-                depth: row.get(5)?,
-                priority: row.get(6)?,
-                forefront: row.get(7)?,
-                visited_identity: row.get(8)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut pending = Vec::with_capacity(pending_rows.len());
-    for row in pending_rows {
-        let payload_val = payload::of_request(connection, &row.id)?;
-        let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
-        let body = row.body.map(HttpBody::new);
-        let key = row
-            .visited_identity
-            .as_deref()
-            .and_then(goodfetch_frontier::declared_key_of)
-            .map(str::to_owned);
-        pending.push(crate::partition::DomainHandoffItem {
-            url: row.url,
-            label: row.label,
-            payload: payload_val,
-            method,
-            body,
-            key,
-            priority: row.priority,
-            forefront: row.forefront.is_some(),
-            depth: u32::try_from(row.depth).unwrap_or(0),
-            domain_key: domain_key.to_owned(),
-        });
-    }
-
-    let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
-    let domain_state = take_domain_attached_state(connection, domain_key, has_state_table)?;
-    let deleted_pending_visits = remove_domain_pending_and_counts(connection, domain_key)?;
-
-    Ok((
-        crate::partition::DomainHandoffSnapshot {
-            domain_key: domain_key.to_owned(),
-            pending,
-            seen_fingerprints: seen.into_iter().collect(),
-            domain_state,
-        },
-        deleted_pending_visits,
-    ))
-}
-
-fn collect_domain_seen_fingerprints(
-    connection: &Connection,
-    domain_key: &str,
-) -> rusqlite::Result<BTreeSet<String>> {
-    let mut seen: BTreeSet<String> = connection
-        .prepare_cached(
-            "SELECT v.identity
-             FROM visited AS v
-             INNER JOIN work_items AS w ON w.id = v.crawl_request
-             WHERE w.domain_key = ?1 AND w.status <> 'pending'",
-        )?
-        .query_map([domain_key], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    let handoff_visits: Vec<String> = connection
-        .prepare_cached("SELECT identity FROM visited WHERE crawl_request = 'handoff'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for identity in handoff_visits {
-        if identity.contains(domain_key) {
-            seen.insert(identity);
-        }
-    }
-    Ok(seen)
-}
-
-fn take_domain_attached_state(
-    connection: &Connection,
-    domain_key: &str,
-    has_state_table: bool,
-) -> rusqlite::Result<BTreeMap<String, Value>> {
-    let mut domain_state = BTreeMap::new();
-    if !has_state_table {
-        return Ok(domain_state);
-    }
-    let rows: Vec<(String, String)> = connection
-        .prepare_cached(
-            "SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1",
-        )?
-        .query_map([domain_key], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (area, json_str) in rows {
-        if let Ok(value) = serde_json::from_str::<Value>(&json_str) {
-            domain_state.insert(area, value);
-        }
-    }
-    connection
-        .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?
-        .execute([domain_key])?;
-    Ok(domain_state)
-}
-
-fn remove_domain_pending_and_counts(
-    connection: &Connection,
-    domain_key: &str,
-) -> rusqlite::Result<Vec<String>> {
-    let deleted_pending_visits: Vec<String> = connection
-        .prepare_cached(
-            "SELECT identity FROM visited WHERE crawl_request IN (
-                SELECT id FROM work_items WHERE domain_key = ?1 AND status = 'pending'
-             )",
-        )?
-        .query_map([domain_key], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    connection
-        .prepare_cached(
-            "DELETE FROM visited WHERE crawl_request IN (
-                SELECT id FROM work_items WHERE domain_key = ?1 AND status = 'pending'
-             )",
-        )?
-        .execute([domain_key])?;
-    connection
-        .prepare_cached(
-            "DELETE FROM payloads WHERE request IN (
-                SELECT id FROM work_items WHERE domain_key = ?1 AND status = 'pending'
-             )",
-        )?
-        .execute([domain_key])?;
-    connection
-        .prepare_cached("DELETE FROM work_items WHERE domain_key = ?1 AND status = 'pending'")?
-        .execute([domain_key])?;
-
-    let outcome_rows: Vec<String> = connection
-        .prepare_cached(
-            "SELECT o.outcome
-             FROM work_items AS w
-             INNER JOIN outcomes AS o ON o.work_item = w.id
-             WHERE w.domain_key = ?1
-               AND w.status IN ('failed', 'skipped', 'blocked')
-               AND o.position = (
-                   SELECT MAX(o2.position) FROM outcomes AS o2 WHERE o2.work_item = w.id
-               )",
-        )?
-        .query_map([domain_key], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut decrements: BTreeMap<(String, String), i64> = BTreeMap::new();
-    for raw in outcome_rows {
-        if let Ok(outcome) = serde_json::from_str::<CrawlRequestOutcome>(&raw) {
-            let (kind, name) = counted_as(&outcome.ending);
-            *decrements
-                .entry((kind.as_str().to_owned(), name))
-                .or_insert(0) += 1;
-        }
-    }
-    for ((kind, name), count) in decrements {
-        connection
-            .prepare_cached(
-                "UPDATE request_counts
-                 SET count = MAX(0, count - ?1)
-                 WHERE kind = ?2 AND name = ?3",
-            )?
-            .execute((count, kind.as_str(), name.as_str()))?;
-    }
-    connection
-        .prepare_cached("DELETE FROM request_counts WHERE count <= 0")?
-        .execute([])?;
-    Ok(deleted_pending_visits)
-}
-
-/// Installs one handed-off domain's seen fingerprints, pending work items, and
-/// per-domain state into the receiving Partition's run file (ADR 0054).
-pub(crate) fn install_domain_handoff(
-    connection: &Connection,
-    positions: &mut Positions,
-    invariants: &Invariants,
-    snapshot: &crate::partition::DomainHandoffSnapshot,
-) -> rusqlite::Result<(Vec<Leased>, Changed)> {
-    invariants
-        .frontier()
-        .install_transferred_visits(connection, &snapshot.seen_fingerprints)?;
-
-    if !snapshot.domain_state.is_empty() && has_partition_domain_state_table(connection)? {
-        let mut stmt = connection.prepare_cached(
-            "INSERT INTO partition_domain_state (domain_key, area, state_json)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-        )?;
-        for (area, val) in &snapshot.domain_state {
-            let encoded =
-                serde_json::to_string(val).expect("invariant: domain state value encodes as JSON");
-            stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
-        }
-    }
-
-    let mut visited_ids = Vec::new();
-    for item in &snapshot.pending {
-        let Ok(parsed_url) = Url::parse(&item.url) else {
-            continue;
-        };
-        let identity_key = goodfetch_frontier::canonical_identity(
-            &parsed_url,
-            goodfetch_frontier::Declared {
-                method: &item.method,
-                body: item.body.as_ref().map(HttpBody::bytes),
-                key: item.key.as_deref(),
-                keeps_fragment: invariants.keeps_fragment(&item.label),
-            },
-        );
-        let already_visited: bool = connection
-            .prepare_cached("SELECT 1 FROM visited WHERE identity = ?1 LIMIT 1")?
-            .query_row([identity_key.as_str()], |_| Ok(()))
-            .optional()?
-            .is_some();
-        if already_visited {
-            continue;
-        }
-        let payload_checked = item
-            .payload
-            .as_ref()
-            .map(|v| Arc::new(Payload::of(v.clone(), &CountedWork::default())));
-        let adding = Adding {
-            method: &item.method,
-            headers: None,
-            secret_headers: None,
-            body: item.body.as_ref(),
-            label: &item.label,
-            payload: payload_checked.as_ref(),
-            priority: item.priority,
-            forefront: item.forefront,
-            depth: item.depth,
-            initial_interval_ms: None,
-        };
-        let id = add(connection, positions, &parsed_url, adding)?;
-        connection
-            .prepare_cached(
-                "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, ?2)",
-            )?
-            .execute((identity_key.as_str(), id.as_str()))?;
-        visited_ids.push(identity_key);
-    }
-    if !visited_ids.is_empty()
-        && let Some(unwritten) = invariants.frontier().unwritten()
-    {
-        unwritten.note_transferred_visits(&visited_ids);
-    }
-    let mut changed = Changed::default();
-    let added = leasable_added(connection, &changed.adds(positions))?;
-    Ok((added, changed.with_sitemaps(connection)?))
 }
 
 #[cfg(test)]

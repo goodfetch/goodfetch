@@ -1,34 +1,87 @@
 //! Cross-platform benchmarking harness and fail-closed host metrology core for
-//! Collie and Foxhound (ADRs 0025, 0071, 0087; spec #4140).
+//! Collie and Foxhound (ADRs 0025, 0071, 0087; specs #4140, #4142).
 //!
 //! This crate carries zero POSIX or shell assumptions in its core domain model:
 //! every OS-specific isolation, accounting, and probing primitive sits behind
 //! [`backend::HostBackend`] with explicit capability disclosure and fail-closed
 //! error semantics.
 
+pub mod ablation;
+pub mod adapter;
 pub mod backend;
+pub mod baseline;
+pub mod bricks;
+pub mod calibrate;
+pub mod calibration;
+pub mod compare;
+pub mod competitor;
+pub mod extraction;
+pub mod first_party;
 pub mod gate;
 pub mod identity;
 pub mod lock;
+pub mod open_loop;
+pub mod pgo;
 pub mod platform;
+pub mod profiler;
+pub mod proving_ground;
+pub mod publish;
+pub mod release_gate;
+pub mod runner;
+pub mod schema;
+pub mod session;
+pub mod stats;
+pub mod telemetry;
+pub mod trial_schema;
 pub mod types;
+pub mod valgrind;
+pub mod validate;
+pub mod views;
+pub mod workloads;
 
+pub use ablation::{
+    ABLATION_REPORT_SCHEMA_VERSION, AblationDryRunRow, AblationMetrics, AblationProduct,
+    AblationReport, AblationRequest, AblationRowKind, AblationRowResult, AblationRowStatus,
+    AblationWorkerOutput, CostModel, InteractionOverhead, MarginalDelta, SettingDiff, run_ablation,
+    run_ablation_with_backend, run_ablation_worker,
+};
 pub use backend::{HostBackend, IdentityContext};
+pub use bricks::{BrickRunOptions, BrickSpec, all_bricks, resolve_target};
+pub use extraction::{
+    CORPUS_HOST, DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, EXTRACTION_REPORT_SCHEMA_VERSION,
+    ExtractionCorpusPage, ExtractionReport, ExtractionRequest, ExtractorEvaluation, ExtractorKind,
+    PageQualityScore, TemplateScore, compute_pareto_frontier, compute_rouge_lsum, evaluate_corpus,
+    load_local_corpus, load_proving_ground_corpus, naive_main_selector_text, run_extraction,
+    run_extraction_with_backend, score_page, tokenize,
+};
 pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,
     evaluate_mid_block_breach, evaluate_probe, plan_disjoint_cores, validate_capabilities,
 };
 pub use identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
 pub use lock::{HostLockGuard, HostLockManager};
+pub use open_loop::{
+    ArrivalSample, ArrivalSchedule, OPEN_LOOP_REPORT_SCHEMA_VERSION, OpenLoopReport,
+    OpenLoopRequest, OpenLoopTarget, OpenLoopTrialRecord, SimulatedTrial, TargetOpenLoopReport,
+    generate_arrival_offsets_ns, run_open_loop, run_open_loop_with_backend, simulate_open_loop,
+};
 #[cfg(target_os = "linux")]
 pub use platform::linux::LinuxHostBackend;
 #[cfg(target_os = "macos")]
 pub use platform::macos::MacOsHostBackend;
 #[cfg(target_os = "windows")]
 pub use platform::windows::WindowsHostBackend;
+pub use runner::{MicroRunRequest, run_micro, run_micro_with_backend};
+pub use schema::{
+    BenchmarkLayer, BrickTrialRecord, CallgrindAggregation, CallgrindMetrics, CountedMetrics,
+    CountingVfsMetrics, DhatMetrics, MeasurementMode, MicroError, ProfileArtifact, ProfileStatus,
+    TRIAL_SCHEMA_VERSION, TokioRuntimeMetrics, TrialArtifact, TrialMode, ValgrindStatus,
+    WallMetrics, WorkerOutput, WorkloadDescriptor,
+};
 pub use types::{
     CommandSpec, CoreAssignment, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities,
-    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkShaperMode, OptimizationFlag,
-    OptionalCapabilities, OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage,
-    RunTermination, ThermalState, TransparentHugePagesState, WorkloadKind, WorkloadRun,
+    HostError, HostFailureStatus, HostProbe, MemoryBreakdown, NetworkLatencyProfile,
+    NetworkShaperMode, OptimizationFlag, OptionalCapabilities, OptionalCapabilityState,
+    PageCacheMode, PgoDisclosure, ProcessTreeUsage, RunTermination, ThermalState,
+    TransparentHugePagesState, WorkloadKind, WorkloadRun,
 };

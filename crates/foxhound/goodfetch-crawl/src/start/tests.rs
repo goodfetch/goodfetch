@@ -16,6 +16,7 @@
 )]
 
 mod admission;
+mod analysis_budget;
 mod blocking_client;
 mod continuous;
 mod detached;
@@ -38,6 +39,7 @@ mod report;
 mod resume;
 mod safe_point;
 mod sent_from;
+mod sharded_model;
 mod staging;
 mod start_table;
 mod verdict;

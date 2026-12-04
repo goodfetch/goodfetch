@@ -216,29 +216,6 @@ impl CallError {
         }
     }
 
-    /// Its numeric class on the wire, whether a retry may succeed and its
-    /// details, for the RPC layer.
-    pub(crate) fn wire_parts(&self) -> (i32, bool, Map<String, Value>) {
-        match &*self.0 {
-            Failure::Code {
-                definition,
-                details,
-                ..
-            } => (
-                definition.group.json_rpc_class(),
-                definition.retryable,
-                details.clone(),
-            ),
-            Failure::Protocol { failure, .. } => (failure.code(), false, Map::new()),
-            Failure::Forwarded {
-                code,
-                retryable,
-                details,
-                ..
-            } => (*code, *retryable, details.clone()),
-        }
-    }
-
     /// Its error object, as the wire carries it and as a CLI command that
     /// fails before any call prints it: each name it marks canonical.
     pub fn to_error_object(&self) -> ErrorObject {
@@ -283,13 +260,14 @@ impl CallError {
 
 impl fmt::Debug for CallError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (_, retryable, details) = self.wire_parts();
+        let empty = Map::new();
+        let details = self.details().unwrap_or(&empty);
         formatter
             .debug_struct("CallError")
             .field("code", &self.code())
             .field("message", &self.message())
-            .field("retryable", &retryable)
-            .field("details", &details)
+            .field("retryable", &self.retryable())
+            .field("details", details)
             .finish()
     }
 }

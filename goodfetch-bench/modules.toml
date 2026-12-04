@@ -1,8 +1,119 @@
 # Which of goodfetch-bench's top-level modules may import which (ADR 0126).
 [modules]
+ablation = [
+    "backend",
+    "bricks",
+    "identity",
+    "lock",
+    "platform",
+    "proving_ground",
+    "schema",
+    "session",
+    "telemetry",
+    "types",
+    "valgrind",
+]
+adapter = ["backend", "competitor", "platform", "types"]
 backend = ["identity", "types"]
+baseline = [
+    "ablation",
+    "backend",
+    "bricks",
+    "calibration",
+    "compare",
+    "competitor",
+    "extraction",
+    "identity",
+    "open_loop",
+    "release_gate",
+    "runner",
+    "schema",
+    "session",
+    "trial_schema",
+    "types",
+    "valgrind",
+    "views",
+]
+bricks = ["schema", "telemetry", "workloads"]
+calibrate = ["backend", "calibration", "identity", "schema", "session", "types"]
+calibration = []
+compare = [
+    "adapter",
+    "backend",
+    "competitor",
+    "extraction",
+    "identity",
+    "pgo",
+    "proving_ground",
+    "schema",
+    "session",
+    "stats",
+    "trial_schema",
+    "types",
+    "validate",
+    "views",
+]
+competitor = []
+extraction = [
+    "backend",
+    "identity",
+    "lock",
+    "platform",
+    "proving_ground",
+    "schema",
+    "session",
+    "telemetry",
+    "types",
+]
+first_party = ["ablation", "adapter", "bricks", "competitor", "proving_ground", "schema"]
 gate = ["identity", "types"]
 identity = ["types"]
 lock = ["types"]
+open_loop = [
+    "backend",
+    "bricks",
+    "identity",
+    "lock",
+    "schema",
+    "session",
+    "telemetry",
+    "types",
+]
+pgo = ["competitor", "types"]
 platform = ["backend", "identity", "types"]
+profiler = ["schema", "types"]
+proving_ground = ["schema", "types"]
+publish = ["compare", "competitor", "identity", "stats", "trial_schema", "views"]
+release_gate = ["calibration", "stats", "trial_schema", "views"]
+runner = [
+    "backend",
+    "bricks",
+    "gate",
+    "identity",
+    "lock",
+    "platform",
+    "profiler",
+    "schema",
+    "telemetry",
+    "types",
+    "valgrind",
+    "workloads",
+]
+schema = ["identity", "types"]
+session = ["backend", "gate", "identity", "lock", "platform", "schema", "types"]
+stats = ["calibration", "competitor", "trial_schema", "views"]
+telemetry = ["schema", "types"]
+trial_schema = ["competitor", "open_loop", "types"]
 types = []
+validate = [
+    "adapter",
+    "backend",
+    "competitor",
+    "proving_ground",
+    "schema",
+    "session",
+    "types",
+]
+valgrind = ["schema", "types"]
+views = ["competitor", "open_loop", "schema", "trial_schema"]
+workloads = ["schema"]

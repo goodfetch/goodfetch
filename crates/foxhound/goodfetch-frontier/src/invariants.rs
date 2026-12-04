@@ -27,7 +27,7 @@ use url::{Position, Url};
 
 use crate::behind::{Behind, Lesson, Watches};
 use crate::bounds::{Bounds, SoFar, count_refused, keep_counts};
-use crate::identity::{self, Fixed, Hop, Identities, Key, keep_learned};
+use crate::identity::{self, Fixed, Hop, Identities, VisitedStore, keep_learned};
 use crate::learn::EndMerged;
 use crate::rules;
 use crate::scope::{Asked, Narrowing, Scope};
@@ -169,7 +169,7 @@ impl Invariants {
         policy: &Policy,
         url: &Url,
     ) -> rusqlite::Result<Option<goodfetch_protocol::foxhound::outcomes::SkipReason>> {
-        identity::rewrite(connection, &self.scope, policy, url)
+        VisitedStore::new(connection).rewrite(&self.scope, policy, url)
     }
 
     /// The core statements this Run's invariants prepare once on each writer
@@ -235,7 +235,7 @@ impl Invariants {
 
     /// Brings the learned rules and identities in `holding` up to date when
     /// the Run learns and `admitting` writes, then computes the candidate's
-    /// identities under `fixed` and `key`.
+    /// identities under `fixed`.
     ///
     /// # Errors
     ///
@@ -243,7 +243,7 @@ impl Invariants {
     pub(crate) fn key_identities<'a>(
         &self,
         connection: &Connection,
-        (fixed, key): (&'a Fixed, &Key),
+        fixed: &'a Fixed,
         admitting: &Admitting,
         mut holding: Option<&mut Holding<'_>>,
     ) -> rusqlite::Result<Identities<'a>> {
@@ -254,11 +254,11 @@ impl Invariants {
             let hosts = rules::keep_held(connection, holding)?;
             keep_learned(connection, holding, &hosts)?;
         }
-        fixed.identities(connection, key, self.bounds.learning, holding.as_deref())
+        fixed.identities(connection, self.bounds.learning, holding.as_deref())
     }
 
-    /// Checks whether a learned rule refuses `key_url`, recording the merge
-    /// against `url` when it does.
+    /// Checks whether a learned rule refuses `fixed`'s keyed URL, recording the
+    /// merge against `url` when it does.
     ///
     /// # Errors
     ///
@@ -266,12 +266,12 @@ impl Invariants {
     pub(crate) fn rule_refuses(
         &self,
         connection: &Connection,
-        key_url: &Url,
+        fixed: &identity::Fixed,
         url: &str,
         holding: Option<&Holding<'_>>,
     ) -> rusqlite::Result<Option<NotAddedReason>> {
         let held = holding.and_then(Holding::rules);
-        let Some((reason, rule)) = rules::refuses(connection, key_url, self.bounds.learning, held)?
+        let Some((reason, rule)) = fixed.rule_refusal(connection, self.bounds.learning, held)?
         else {
             return Ok(None);
         };
@@ -517,23 +517,25 @@ impl Invariants {
     pub(crate) fn admission_evidence(
         &self,
         connection: &Connection,
-        (key, from): (&Url, Option<&Url>),
+        (fixed, from): (&identity::Fixed, Option<&Url>),
         writes: bool,
     ) -> rusqlite::Result<()> {
         if !self.bounds.learning {
             return Ok(());
         }
-        let from = from.map(identity::keyed);
         if let Some(behind) = self.behind.get() {
             if writes {
-                behind.admitted(key.clone(), from);
+                let (key, from) = fixed.admitted_urls(from);
+                behind.admitted(key, from);
             }
             return Ok(());
         }
-        if let Some(work) = self.work() {
+        let work = self.work();
+        if let Some(work) = work {
             work.count(Row::PageLearning);
         }
-        rules::admitted(connection, key, from.as_ref(), self.work())
+        let (key, from) = fixed.admitted_urls(from);
+        rules::admitted(connection, &key, from.as_ref(), work)
     }
 
     /// The visits the Run's writer has not committed, once the Run holds

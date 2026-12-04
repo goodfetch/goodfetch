@@ -12173,6 +12173,26 @@
       ]
     },
     {
+      "id": "setting:crawl.analysis.budget_scope",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.analysis.max_pending_bytes",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:crawl.browser.page_reuse",
       "kind": "setting",
       "area": 5,
@@ -26214,7 +26234,7 @@
       "id": "story:4-101",
       "kind": "story",
       "area": 4,
-      "milestone": "M1 Core",
+      "milestone": "M4 Everything else",
       "status": "active",
       "products": [
         "foxhound"
@@ -33602,7 +33622,7 @@
       "id": "story:8-62",
       "kind": "story",
       "area": 8,
-      "milestone": "M1 Core",
+      "milestone": "M4 Everything else",
       "status": "active",
       "products": [
         "collie",
@@ -33954,7 +33974,7 @@
       "id": "story:8-91",
       "kind": "story",
       "area": 8,
-      "milestone": "M1 Core",
+      "milestone": "M2 Client surfaces",
       "status": "active",
       "products": [
         "collie",

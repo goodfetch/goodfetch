@@ -446,3 +446,23 @@ how = "holds no value: group membership metadata, mTLS certificates, revocation 
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/store.rs"
 count = 3
 how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, and transferred Partition domain state metadata"
+
+[[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j009.rs"
+count = 1
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test project configuration inside TestEnv"
+
+[[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j027.rs"
+count = 1
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing exported Audit log JSONL inside TestEnv"
+
+[[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j051.rs"
+count = 5
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures, temp config files, and mock plugin payloads inside TestEnv"
+
+[[writer]]
+path = "crates/goodfetch-test-client/src/journey_steps/j075.rs"
+count = 2
+how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test fixtures and temp files inside TestEnv"

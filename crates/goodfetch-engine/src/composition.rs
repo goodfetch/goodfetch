@@ -251,8 +251,8 @@ impl CallContext {
 
     /// The call's id, which the handler requests it sends its Client may
     /// name, such as a route's `route.handle`.
-    pub fn id(&self) -> &RequestId {
-        &self.id
+    pub fn id(&self) -> RequestId {
+        self.id.clone()
     }
 
     /// The call's stream of input from its Client, which only a handler
@@ -426,10 +426,31 @@ impl CallContext {
         self.engine().person().to_owned()
     }
 
-    /// Cancelled when the call is: a handler that waits watches it at each
-    /// cancellation point.
-    pub fn cancellation(&self) -> &CancellationToken {
-        &self.token
+    /// Resolves when the call is cancelled: a handler that waits watches it at
+    /// each cancellation point.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: delegates to [`CancellationToken::cancelled`], which
+    /// preserves cancellation state if dropped before completion.
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await;
+    }
+
+    /// Whether the call has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// A child token that is cancelled when the call is, without exposing the
+    /// call's own cancellation token to be cancelled by callers.
+    pub fn child_cancellation(&self) -> CancellationToken {
+        self.token.child_token()
+    }
+
+    /// Encodes a JSON-RPC success line for this call's id and `result`.
+    fn encode_answer(&self, result: &impl Serialize) -> Result<Answered, CallError> {
+        Answered::of(&self.id, result)
     }
 }
 
@@ -448,7 +469,7 @@ impl Answered {
     /// `internal_error` when `result` does not encode as JSON, such as a
     /// map whose keys are no strings.
     pub fn encode(context: &CallContext, result: &impl Serialize) -> Result<Self, CallError> {
-        Self::of(context.id(), result)
+        context.encode_answer(result)
     }
 
     fn of(id: &RequestId, result: &impl Serialize) -> Result<Self, CallError> {
@@ -553,6 +574,12 @@ impl Enclose {
 pub struct ReadParams<'read>(Option<&'read dyn Any>);
 
 impl<'read> ReadParams<'read> {
+    /// Whether the call's params parsed into its handler's type.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.0.is_some()
+    }
+
     /// The params as `P`: `None` when they did not read into the handler's
     /// type or its type is not `P`.
     #[must_use]
@@ -630,7 +657,7 @@ impl Handler {
             // is read, so what it does before its future (arming a route or
             // a waiter, ADR 0080) is done in the Connection's arrival order.
             let answering = read.map(|params| {
-                let id = context.id().clone();
+                let id = context.id();
                 (id, handle(params, context))
             });
             Ok(Box::pin(async move {
@@ -682,6 +709,16 @@ impl Handler {
     /// The operation it handles.
     pub fn operation(&self) -> &'static Operation {
         self.operation
+    }
+
+    /// Appends `guard` to the guards checked before this handler runs.
+    fn push_guard(&mut self, guard: &Guard) {
+        self.guards = self.guards.iter().chain([guard]).map(Arc::clone).collect();
+    }
+
+    /// Appends `enclose` to the wrappers applied to this handler's cancellable answers.
+    fn push_enclose(&mut self, enclose: &Enclose) {
+        self.encloses = self.encloses.iter().chain([enclose]).cloned().collect();
     }
 
     /// Starts its call on `params`: the guards it asks, then the handler,
@@ -954,12 +991,7 @@ impl Contribution {
     #[must_use]
     pub fn guarded(mut self, guard: &Guard) -> Self {
         for handler in &mut self.handlers {
-            handler.guards = handler
-                .guards
-                .iter()
-                .chain([guard])
-                .map(Arc::clone)
-                .collect();
+            handler.push_guard(guard);
         }
         self
     }
@@ -969,7 +1001,7 @@ impl Contribution {
     #[must_use]
     pub fn enclosed(mut self, enclose: &Enclose) -> Self {
         for handler in &mut self.handlers {
-            handler.encloses = handler.encloses.iter().chain([enclose]).cloned().collect();
+            handler.push_enclose(enclose);
         }
         self
     }
@@ -1088,7 +1120,7 @@ impl Contribution {
     }
 
     /// Who contributes it.
-    pub fn name(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         self.name
     }
 }
@@ -1431,12 +1463,7 @@ impl Composition {
             for (operations, guard) in &contribution.operation_guards {
                 for &operation in *operations {
                     if let Some(handler) = handlers.get_mut(operation) {
-                        handler.guards = handler
-                            .guards
-                            .iter()
-                            .chain([guard])
-                            .map(Arc::clone)
-                            .collect();
+                        handler.push_guard(guard);
                     }
                 }
             }

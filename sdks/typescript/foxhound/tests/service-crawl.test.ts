@@ -138,7 +138,7 @@ async function liveRunCount(foxhound: Foxhound): Promise<number> {
   return runs.filter((row) => asObject(row)["lifecycle"] === "running").length;
 }
 
-describe("a crawl inside a service", () => {
+describe("a crawl inside a service", { tags: ["browser"] }, () => {
   test.override("product", "foxhound");
   test.override("provingGroundSeed", 1467);
   test.override("withBrowser", true);

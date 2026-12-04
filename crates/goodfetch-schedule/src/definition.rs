@@ -8,12 +8,14 @@
 //! `setting_not_applicable`, and enforcing Operator policy locks and caps),
 //! and enforces the three Operator policy caps (`schedule.max_count`,
 //! `schedule.min_interval` and `schedule.limits_max`) with
-//! `schedule_cap_exceeded`.
+//! `schedule_cap_exceeded`, and refuses a target whose settings set
+//! `cache.mode` to `"replay"` with `replay_not_allowed`.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::settings::{Layers, MachineLayers, Resolved, SettingsError, Values, resolve};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode};
 use goodfetch_protocol::run::RunLimit;
 use goodfetch_protocol::schedule::{
     SCHEDULE_AUTO_PAUSE_FAILURES, SCHEDULE_CATCH_UP, SCHEDULE_JITTER, SCHEDULE_LIMITS_MAX,
@@ -140,6 +142,7 @@ pub(crate) enum DefinitionError {
     LimitsInvalid(String),
     Settings(SettingsError),
     CapExceeded(CapExceeded),
+    ReplayNotAllowed,
 }
 
 /// Everything [`check`] reads from its caller, with no I/O and no clock.
@@ -177,8 +180,10 @@ pub(crate) struct CheckedDefinition {
 /// # Errors
 ///
 /// [`DefinitionError`] on an invalid trigger, unknown time zone, malformed
-/// period Limits, refused setting layer/lock/cap, or exceeded Operator
-/// policy cap (`schedule_cap_exceeded`).
+/// period Limits, a target setting `cache.mode` to `"replay"`
+/// ([`DefinitionError::ReplayNotAllowed`], `replay_not_allowed`),
+/// refused setting layer/lock/cap, or exceeded Operator policy cap
+/// (`schedule_cap_exceeded`).
 pub(crate) fn check(
     definition: ScheduleDefinition,
     context: CheckContext<'_>,
@@ -190,6 +195,9 @@ pub(crate) fn check(
         .map_err(DefinitionError::ZoneUnknown)?;
     if let Some(limits) = &definition.limits {
         limits.check().map_err(DefinitionError::LimitsInvalid)?;
+    }
+    if target_sets_cache_replay(&definition.target) {
+        return Err(DefinitionError::ReplayNotAllowed);
     }
 
     let schedule_values =
@@ -388,6 +396,31 @@ fn limit_label(limit: &RunLimit) -> String {
         Some(currency) => format!("`{}` ({currency})", limit.usage_kind),
         None => format!("`{}`", limit.usage_kind),
     }
+}
+
+/// Whether `target`'s `settings` sets `cache.mode` to `"replay"`, in either
+/// dotted (`"cache.mode"`) or nested (`"cache": { "mode": "replay" }`) form.
+fn target_sets_cache_replay(target: &ScheduleTarget) -> bool {
+    let settings = match target {
+        ScheduleTarget::Recipe(recipe) => recipe.settings.as_ref(),
+        ScheduleTarget::Run(run) => run.settings.as_ref(),
+    };
+    let Some(settings) = settings else {
+        return false;
+    };
+    let replay = Some(CacheMode::Replay.as_str());
+    if settings.get(CACHE_MODE.name).and_then(Value::as_str) == replay {
+        return true;
+    }
+    let Some((section, leaf)) = CACHE_MODE.name.split_once('.') else {
+        return false;
+    };
+    settings
+        .get(section)
+        .and_then(Value::as_object)
+        .and_then(|cache| cache.get(leaf))
+        .and_then(Value::as_str)
+        == replay
 }
 
 #[cfg(test)]

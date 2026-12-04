@@ -368,6 +368,10 @@ struct Shared {
     /// Run's driver serves what the Run's other tasks send it
     /// ([`Admission::serve_politeness`], #2171).
     own: Option<OwnPoliteness>,
+    /// The Run's handle to its shared Politeness, notified when
+    /// [`Admission::close`] withdraws waiters so Run end skips a duplicate
+    /// `STOP_WAITING` transaction.
+    run_politeness: Option<crate::politeness::RunPoliteness>,
     holder: Holder,
     rule: SharedRule,
     clock: Clock,
@@ -521,7 +525,7 @@ impl Wakes {
 impl Admission {
     /// Admission through `gate` under the rate cap `settings` give.
     #[cfg(test)]
-    pub(crate) fn new(gate: Box<dyn Gate>, settings: &Resolved) -> Self {
+    fn new(gate: Box<dyn Gate>, settings: &Resolved) -> Self {
         Self {
             gate,
             rate: Arc::new(Mutex::new(rate_cap_of(settings).map(RateCap::per_minute))),
@@ -531,11 +535,7 @@ impl Admission {
     }
 
     /// As [`Self::new`], binding the rate-cap state to `owner` (ADR 0148).
-    pub(crate) fn owned(
-        gate: Box<dyn Gate>,
-        settings: &Resolved,
-        owner: crate::sync::StateOwner,
-    ) -> Self {
+    fn owned(gate: Box<dyn Gate>, settings: &Resolved, owner: crate::sync::StateOwner) -> Self {
         Self {
             gate,
             rate: Arc::new(Mutex::owned(
@@ -552,7 +552,7 @@ impl Admission {
     /// `own` when it is a Politeness of the Run's own that `politeness` is
     /// the handle of; unchanged when the gate names none, or one that
     /// paces nothing.
-    pub(crate) fn sharing(
+    fn sharing(
         mut self,
         (politeness, own): (Politeness, Option<OwnPoliteness>),
         holder: Holder,
@@ -564,6 +564,7 @@ impl Admission {
             self.shared = Some(Shared {
                 politeness,
                 own,
+                run_politeness: None,
                 holder,
                 rule,
                 clock,
@@ -573,6 +574,19 @@ impl Admission {
                 turns: BTreeSet::new(),
                 wakes,
             });
+        }
+        self
+    }
+
+    /// Associates this admission with its Run's [`crate::politeness::RunPoliteness`]
+    /// so [`Admission::close`] marks waiters withdrawn and avoids a duplicate
+    /// `STOP_WAITING` transaction when the Run finishes.
+    pub(crate) fn with_run_politeness(
+        mut self,
+        run_politeness: crate::politeness::RunPoliteness,
+    ) -> Self {
+        if let Some(shared) = &mut self.shared {
+            shared.run_politeness = Some(run_politeness);
         }
         self
     }
@@ -601,7 +615,7 @@ impl Admission {
 
     /// Whether its gate names a rule of shared Politeness under
     /// `settings` that paces its keys (ADR 0138).
-    pub(crate) fn shares(&self, settings: &Resolved) -> bool {
+    fn shares(&self, settings: &Resolved) -> bool {
         self.gate.rule(settings).is_some_and(|rule| rule.paces())
     }
 
@@ -1000,6 +1014,9 @@ impl Admission {
         if let Err(error) = shared.stop_waiting().await {
             tracing::warn!(%error, run_id = %shared.holder.run_id, "a stopped Run's waiters were not withdrawn");
         }
+        if let Some(run_politeness) = &shared.run_politeness {
+            run_politeness.mark_stopped();
+        }
     }
 
     /// Runs the jobs the Run's other tasks send the Politeness of its own
@@ -1187,14 +1204,14 @@ impl SecondCopies {
 /// Algorithm with no burst, so two admissions are at least a minute's
 /// `n`th apart. A cap of 0 admits nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RateCap {
+struct RateCap {
     interval: Option<Duration>,
     next: Option<Instant>,
 }
 
 impl RateCap {
     /// At most `per_minute` admissions a minute.
-    pub fn per_minute(per_minute: u64) -> Self {
+    fn per_minute(per_minute: u64) -> Self {
         Self {
             interval: interval(per_minute),
             next: None,
@@ -1203,7 +1220,7 @@ impl RateCap {
 
     /// The earliest moment from `now` it admits, `None` when it admits
     /// nothing.
-    pub fn ready_at(&self, now: Instant) -> Option<Instant> {
+    fn ready_at(&self, now: Instant) -> Option<Instant> {
         let _ = self.interval?;
         Some(self.next.map_or(now, |next| next.max(now)))
     }
@@ -1213,7 +1230,7 @@ impl RateCap {
     /// # Errors
     ///
     /// The earliest moment it admits, `None` when it admits nothing.
-    pub fn admit(&mut self, now: Instant) -> Result<(), Option<Instant>> {
+    fn admit(&mut self, now: Instant) -> Result<(), Option<Instant>> {
         let interval = self.interval.ok_or(None)?;
         let ready_at = self.next.map_or(now, |next| next.max(now));
         if ready_at > now {
@@ -1239,7 +1256,7 @@ fn interval(per_minute: u64) -> Option<Duration> {
 }
 
 /// The rate cap `settings` give a Run, `None` when unset.
-pub(crate) fn rate_cap_of(settings: &Resolved) -> Option<u64> {
+fn rate_cap_of(settings: &Resolved) -> Option<u64> {
     settings.get(&ADMISSION_MAX_REQUESTS_PER_MINUTE)
 }
 

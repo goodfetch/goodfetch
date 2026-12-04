@@ -64,7 +64,7 @@ pub(crate) struct SourceReadOptions {
 #[derive(Clone, Debug)]
 pub(crate) struct LastmodClaimConfig {
     /// Per-Label settings (for `revisit.policy` and `revisit.site_hints.lastmod`).
-    pub(crate) labels: Arc<goodfetch_fetch_tier::LabelSettings>,
+    pub(crate) labels: Arc<crate::labels::Declared>,
     /// Run-level fallback `revisit.policy`.
     pub(crate) run_policy: RevisitPolicy,
     /// Run-level fallback `revisit.site_hints.lastmod`.
@@ -330,7 +330,8 @@ fn write_revisit_and_claim(
     revisit::upsert(connection, row)?;
     work_items::prune_old_outcomes(connection, &row.work_item)?;
     if touch_visited && let Some(seen_at_ms) = row.last_fetched_at {
-        goodfetch_frontier::touch_visited(connection, &row.work_item, seen_at_ms)?;
+        goodfetch_frontier::VisitedStore::new(connection)
+            .touch_visited(&row.work_item, seen_at_ms)?;
     }
     if let Some(judge) = claim_judgement {
         lastmod_trust::judge_visit(
@@ -392,8 +393,9 @@ fn write_source(
     if let Some(forget_ms) = invariants.forget_after_ms()
         && let Some(now_ms) = options.revisit.as_ref().map(|plan| plan.now_ms)
     {
-        goodfetch_frontier::stamp_unseen_visited(connection, now_ms)?;
-        let stale = goodfetch_frontier::forget_stale(connection, now_ms.saturating_sub(forget_ms))?;
+        let store = goodfetch_frontier::VisitedStore::new(connection);
+        store.stamp_unseen(now_ms)?;
+        let stale = store.forget_stale(now_ms.saturating_sub(forget_ms))?;
         if !stale.is_empty() {
             let (identities, work_items): (Vec<String>, Vec<String>) = stale.into_iter().unzip();
             if let Some(unwritten) = invariants.unwritten() {

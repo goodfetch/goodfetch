@@ -66,9 +66,10 @@
 
 use goodfetch_protocol::point_in_time;
 use rstest::rstest;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::CountedWork;
@@ -933,6 +934,7 @@ impl ReferenceStateMachine for Model {
 struct Crawl {
     owner: TaskOwner,
     writer: goodfetch_engine::run_state::RunState,
+    stored: Stored,
     state: RunState,
     asking: Asking,
     asked: Asked,
@@ -959,10 +961,6 @@ struct Running {
 }
 
 impl Crawl {
-    fn stored(&self) -> Stored {
-        self.state.stored().clone()
-    }
-
     /// What `call`, another task's, is answered once the loop, which this
     /// plays, took its ask from the mailbox and answered it.
     async fn asks<T>(&mut self, call: impl Future<Output = Result<T, StateError>>) -> T {
@@ -1000,7 +998,12 @@ struct Subject {
     discarded: usize,
     crawl: Option<Crawl>,
     finished: bool,
+    changed: bool,
+    reader: RefCell<Option<Connection>>,
 }
+
+static EVERY_HOST: LazyLock<Arc<Policy>> =
+    LazyLock::new(|| Arc::new(Policy::new(&["*"], &[] as &[&str]).unwrap()));
 
 /// A memory budget that holds a few pending work items, which a case's
 /// crawl outgrows as its pages add more: they spill from memory.
@@ -1029,7 +1032,9 @@ fn record(connection: &Connection, bound: Bound) -> rusqlite::Result<()> {
 fn admitted(connection: &Connection) -> (u64, u64) {
     let count = |sql: &str| {
         connection
-            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .prepare_cached(sql)
+            .unwrap()
+            .query_row([], |row| row.get::<_, i64>(0))
             .optional()
             .unwrap()
             .map_or(0, |count| u64::try_from(count).unwrap())
@@ -1101,7 +1106,7 @@ fn refused(answers: &[Enqueued]) -> Vec<Option<NotAddedReason>> {
 /// What the run file `connection` reads shows of each work item.
 fn view(connection: &Connection) -> View {
     connection
-        .prepare(
+        .prepare_cached(
             "SELECT url, status, domain_key IS NOT NULL, attempts, lease_epoch FROM work_items
              ORDER BY position",
         )
@@ -1194,7 +1199,7 @@ impl Subject {
     /// A crawl started with the seeds of `pages` on a run file of its
     /// own, at `level`, within `budget` bytes of memory, under `bound`.
     fn new((level, budget): (Level, u64), bound: Bound, pages: &[usize]) -> Self {
-        let env = TestEnv::new();
+        let env = TestEnv::in_memory();
         let folder = env
             .folder()
             .file_name()
@@ -1215,6 +1220,8 @@ impl Subject {
             discarded: 0,
             crawl: None,
             finished: false,
+            changed: true,
+            reader: RefCell::new(None),
         };
         subject.open(Some(pages.iter().copied().map(seed).collect()), false);
         subject
@@ -1237,18 +1244,30 @@ impl Subject {
         .unwrap()
     }
 
+    fn with_reader<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
+        let mut reader = self.reader.borrow_mut();
+        let connection = reader.get_or_insert_with(|| self.reader());
+        read(connection)
+    }
+
+    fn close_reader(&self) {
+        self.reader.borrow_mut().take();
+    }
+
     /// The crawl's process ends: its writer stops and its tasks end.
     fn close(&mut self) {
+        self.close_reader();
         if let Some(crawl) = self.crawl.take() {
             let Crawl {
                 owner,
                 writer,
+                stored,
                 state,
                 attempts,
                 ..
             } = crawl;
             // Every handle on the writer goes before its owner waits for it.
-            drop((writer, state, attempts));
+            drop((writer, stored, state, attempts));
             self.runtime.block_on(owner.wait());
         }
     }
@@ -1277,7 +1296,7 @@ impl Subject {
             )
             .await
             .unwrap();
-            let egress = Arc::new(Policy::new(&["*"], &[] as &[&str]).unwrap());
+            let egress = Arc::clone(&EVERY_HOST);
             let admitting = Arc::clone(&egress);
             let resumed = start.is_none();
             let intake = Intake::default();
@@ -1305,11 +1324,11 @@ impl Subject {
                     invariants: invariants.clone(),
                     staging: staging.clone(),
                     intake,
+                    recorder: None,
                 },
                 (keys.clone(), Clock::paused(start_time)),
                 &metrics,
             );
-            stored.fill_memory().await.unwrap();
             if resumed {
                 loop {
                     let unkeyed = stored.unkeyed(KEYED_AT_ONCE).await.unwrap();
@@ -1329,6 +1348,7 @@ impl Subject {
             Crawl {
                 owner,
                 writer,
+                stored: stored.clone(),
                 state: RunState::new(pool, TierChoices::default(), opening, stored),
                 asking,
                 asked,
@@ -1577,7 +1597,7 @@ impl Subject {
                         Err(CommitError::LeaseLost) => {
                             if !settled {
                                 // No job ran: its work item stays leased.
-                                let committed = crawl.stored().commits();
+                                let committed = crawl.state.commits();
                                 crawl.state.settled(leased, Again::Not, committed);
                             }
                             return false;
@@ -1615,10 +1635,10 @@ impl Subject {
             warc_files: Vec::new(),
             ending,
         };
-        let stored = crawl.stored();
+        let outcomes = crawl.state.outcome_writer();
         let written = self
             .runtime
-            .block_on(async { stored.end(outcome).await.await })
+            .block_on(async { outcomes.end(outcome).await.await })
             .unwrap();
         crawl.state.changed(written.answer.changed);
         let (ended, again) = match written.answer.ended {
@@ -1649,7 +1669,7 @@ impl Subject {
     /// the whole index of pending work items go, as `key_new` does; answers
     /// their pages.
     fn seal(&mut self) -> Vec<usize> {
-        let stored = self.crawl().stored();
+        let stored = self.crawl().stored.clone();
         let unkeyed = self
             .runtime
             .block_on(stored.unkeyed(KEYED_AT_ONCE))
@@ -1701,11 +1721,10 @@ impl Subject {
         else {
             return false;
         };
-        let stored = crawl.stored();
         let unsent = vec![(waiting.id.clone(), failure(SITE_REFUSED))];
         let ran = self
             .runtime
-            .block_on(stored.end_unsent(unsent, ended_at()))
+            .block_on(crawl.state.end_unsent(unsent, ended_at()))
             .unwrap();
         crawl.state.changed(ran.answer);
         crawl.state.gone([(waiting.id, ran.commits)]);
@@ -1719,12 +1738,15 @@ impl Subject {
         if self.crawl().in_flight > 0 {
             return None;
         }
-        let stored = self.crawl().stored();
         let counted = self.crawl().state.counted();
         let unwritten = (failure("outcome_unwritten"), POLICY.retry_max);
+        let crawl = self
+            .crawl
+            .as_mut()
+            .expect("invariant: the crawl runs until the case ends");
         let (short, changed) = self
             .runtime
-            .block_on(stored.close_if_drained(counted, unwritten, ended_at()))
+            .block_on(crawl.state.close_if_drained(counted, unwritten, ended_at()))
             .unwrap();
         let state = &mut self.crawl().state;
         state.changed(changed);
@@ -1780,6 +1802,7 @@ impl Subject {
     /// and what the file the next process opens shows of each work item, once
     /// it passed `PRAGMA integrity_check`.
     fn crash(&mut self, kind: CrashKind) -> (Lifecycle, View) {
+        self.close_reader();
         self.vfs.crash(kind);
         self.close();
         let connection = after_crash(&self.vfs, &self.path.to_string_lossy()).unwrap();
@@ -1794,6 +1817,7 @@ impl Subject {
     /// engine's discard is tested in `goodfetch-engine`'s
     /// `engine::tests::durability`.
     fn discard(&mut self, kind: CrashKind) {
+        self.close_reader();
         self.vfs.crash(kind);
         self.close();
         let marks = Connection::open_with_flags_and_vfs(
@@ -1886,22 +1910,23 @@ impl Subject {
     /// `items`, every write's, and the run file's those of `written`; with
     /// nothing left to commit, the two counts are one.
     fn holds(&self, items: &[Item], written: &[Item], written_lifecycle: Lifecycle) {
-        let connection = self.reader();
         let crawl = self
             .crawl
             .as_ref()
             .expect("invariant: the crawl runs until the case ends");
         let tally = crawl.state.tally();
-        let read = Tally::read(&connection).unwrap();
-        let items_written = u64::try_from(written.len()).unwrap();
-        assert_eq!(run_row::lifecycle(&connection).unwrap(), written_lifecycle);
-        assert_eq!(
+        let (lifecycle, file_view, file_admitted, read) = self.with_reader(|connection| {
             (
-                view(&connection),
-                admitted(&connection),
-                counts(&tally),
-                counts(&read)
-            ),
+                run_row::lifecycle(connection).unwrap(),
+                view(connection),
+                admitted(connection),
+                Tally::read(connection).unwrap(),
+            )
+        });
+        let items_written = u64::try_from(written.len()).unwrap();
+        assert_eq!(lifecycle, written_lifecycle);
+        assert_eq!(
+            (file_view, file_admitted, counts(&tally), counts(&read)),
             (
                 view_of(written),
                 (items_written, items_written),
@@ -1926,20 +1951,30 @@ impl StateMachineTest for Subject {
 
     fn apply(mut subject: Self, model: &Model, transition: Transition) -> Self {
         if subject.finished {
+            subject.changed = false;
             return subject;
         }
         let attempts = subject.crawl().attempts.len();
         let chosen = |index: Index| (attempts > 0).then(|| index.index(attempts));
+        let mut changed = true;
         let answered = match transition {
             Transition::Seed(pages) => Answer::Admitted(subject.seeds(&pages)),
             Transition::Seal => Answer::Keyed(subject.seal()),
             Transition::Lease(count) => Answer::Leased(subject.lease(count)),
-            Transition::Enqueue(index, page) => chosen(index).map_or(Answer::Nothing, |index| {
-                Answer::Admitted(subject.enqueue(index, page))
-            }),
-            Transition::End(index, how) => chosen(index).map_or(Answer::Nothing, |index| {
-                Answer::Ended(subject.end(index, how))
-            }),
+            Transition::Enqueue(index, page) => chosen(index).map_or_else(
+                || {
+                    changed = false;
+                    Answer::Nothing
+                },
+                |index| Answer::Admitted(subject.enqueue(index, page)),
+            ),
+            Transition::End(index, how) => chosen(index).map_or_else(
+                || {
+                    changed = false;
+                    Answer::Nothing
+                },
+                |index| Answer::Ended(subject.end(index, how)),
+            ),
             Transition::Readmit => Answer::Readmitted(subject.readmit()),
             Transition::Refuse => Answer::Refused(subject.refuse()),
             Transition::Drain => Answer::Drained(subject.drain()),
@@ -1953,6 +1988,7 @@ impl StateMachineTest for Subject {
                 Answer::Nothing
             }
         };
+        subject.changed = changed;
         assert_eq!(
             answered, model.answered,
             "the step answered otherwise than the model says: {model:?}"
@@ -1961,7 +1997,7 @@ impl StateMachineTest for Subject {
     }
 
     fn check_invariants(subject: &Self, model: &Model) {
-        if !subject.finished {
+        if !subject.finished && subject.changed {
             subject.holds(&model.items, &model.written, model.written_lifecycle);
         }
     }
@@ -2015,10 +2051,10 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
             ended_at: ended_at(),
         },
     };
-    let stored = crawl.stored();
+    let outcomes = crawl.state.outcome_writer();
     let written = subject
         .runtime
-        .block_on(async { stored.end(outcome).await.await })
+        .block_on(async { outcomes.end(outcome).await.await })
         .unwrap();
     assert!(matches!(
         written.answer.ended,
@@ -2051,7 +2087,7 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
     );
     assert!(subject.runtime.block_on(crawl.state.any_pending()).unwrap());
     // The writer closes once nothing holds it.
-    drop((stored, lease));
+    drop((outcomes, lease));
     subject.close();
 }
 
@@ -2222,4 +2258,521 @@ fn a_commit_adds_no_staged_page_past_the_bound(#[case] level: (Level, u64)) {
     both.commits(1, &[4]);
     both.commits(0, &[2]);
     both.close();
+}
+
+/// Model-based safety and liveness proof for the Run state's analysis byte
+/// budget (#3245 AC #2 and AC #5):
+/// - **Safety:** under `waiting`, no Lease is issued past the budget unless
+///   nothing is pending and nothing is in flight;
+/// - **Liveness:** even when an attempt ends before its body guard drops (as
+///   on a late handler answer), once the last guard drops and pending bytes
+///   fall under the budget, the actor's `arm_wake` / `notified` wake never
+///   stays parked forever and the next Lease is issued.
+#[derive(Clone, Debug)]
+enum BudgetStep {
+    /// Attempt to lease up to `room` items.
+    TryLease(usize),
+    /// An in-flight attempt completes its fetch with `bytes`.
+    FetchComplete(Index, u64),
+    /// An in-flight attempt ends; if `late_drop` is true, its body guard
+    /// remains alive until a later `DropLateGuard` step.
+    EndAttempt(Index, bool),
+    /// One late body guard drops after its attempt already ended.
+    DropLateGuard(Index),
+}
+
+proptest! {
+    #![proptest_config(goodfetch_test_support::proptest_config())]
+
+    /// Covers: setting:crawl.analysis.max_pending_bytes
+    #[test]
+    fn analysis_budget_gate_safety_and_liveness(
+        budget in prop_oneof![Just(None), Just(Some(0_u64)), Just(Some(512_u64)), Just(Some(1_024_u64))],
+        steps in prop::collection::vec(
+            prop_oneof![
+                3 => (1_usize..=4).prop_map(BudgetStep::TryLease),
+                2 => (any::<Index>(), 1_u64..=1_536).prop_map(|(i, b)| BudgetStep::FetchComplete(i, b)),
+                2 => (any::<Index>(), any::<bool>()).prop_map(|(i, late)| BudgetStep::EndAttempt(i, late)),
+                2 => any::<Index>().prop_map(BudgetStep::DropLateGuard),
+            ],
+            1..40,
+        ),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            type HeldWake = (
+                std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+                bool,
+            );
+            let pending = goodfetch_fetch_tier::PendingBytes::untracked();
+            let gate = crate::run_state::AnalysisBudget::new(budget, pending.clone());
+            let mut in_flight: Vec<(goodfetch_fetch_tier::AttemptBytes, Vec<goodfetch_fetch_tier::PendingBytesGuard>)> = Vec::new();
+            let mut late_guards: Vec<goodfetch_fetch_tier::PendingBytesGuard> = Vec::new();
+            let mut held_wake: Option<HeldWake> = None;
+
+            for step in steps {
+                match step {
+                    BudgetStep::TryLease(room) => {
+                        let before_pending = pending.read();
+                        let before_in_flight = in_flight.len();
+                        let allowed = gate.max_leases(before_in_flight, room, 1);
+                        if let Some(limit) = budget {
+                            if before_pending >= limit {
+                                if before_pending == 0 && before_in_flight == 0 {
+                                    prop_assert!(allowed <= 1);
+                                } else {
+                                    prop_assert_eq!(
+                                        allowed,
+                                        0,
+                                        "leased past budget {} at pending={}, in_flight={}",
+                                        limit,
+                                        before_pending,
+                                        before_in_flight
+                                    );
+                                }
+                            } else {
+                                prop_assert_eq!(allowed, room);
+                            }
+                        } else {
+                            prop_assert_eq!(allowed, room);
+                        }
+                        if allowed == 0 {
+                            gate.arm_wake();
+                            if !gate.allows_lease(in_flight.len()) {
+                                let armed_with_bytes = pending.read() > 0;
+                                let g = gate.clone();
+                                held_wake = Some((
+                                    Box::pin(async move { g.notified().await; }),
+                                    armed_with_bytes,
+                                ));
+                            }
+                        } else {
+                            gate.disarm_wake();
+                            held_wake = None;
+                            for _ in 0..allowed {
+                                in_flight.push((pending.attempt(), Vec::new()));
+                            }
+                        }
+                    }
+                    BudgetStep::FetchComplete(idx, bytes) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            let guard = in_flight[i].0.hold(bytes);
+                            in_flight[i].1.push(guard);
+                        }
+                    }
+                    BudgetStep::EndAttempt(idx, late_drop) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            let (attempt_bytes, guards) = in_flight.remove(i);
+                            if late_drop {
+                                // Keep the body guards alive past the attempt's end
+                                // message (simulating a late guard drop).
+                                late_guards.extend(guards);
+                            } else {
+                                drop(guards);
+                                attempt_bytes.release_all();
+                            }
+                        }
+                    }
+                    BudgetStep::DropLateGuard(idx) => {
+                        if !late_guards.is_empty() {
+                            let i = idx.index(late_guards.len());
+                            drop(late_guards.remove(i));
+                        }
+                    }
+                }
+            }
+
+            // Liveness: once all in-flight attempts and late guards drop, pending
+            // bytes reach 0, any wake armed while bytes were pending resolves
+            // immediately without hanging (no fallback escape hatch), and the
+            // Run state issues its next Lease.
+            in_flight.clear();
+            late_guards.clear();
+            prop_assert_eq!(pending.read(), 0);
+            if let Some((wake, armed_with_bytes)) = held_wake
+                && armed_with_bytes
+            {
+                prop_assert!(
+                    futures_util::FutureExt::now_or_never(wake).is_some(),
+                    "liveness violation: actor remained parked after pending bytes returned to 0"
+                );
+            }
+            prop_assert!(gate.allows_lease(0), "next Lease must be issued once pending bytes == 0");
+            Ok(())
+        })?;
+    }
+
+    /// Model test for #3247 / #3248 / #3249: under `all_bodies`, no Lease is
+    /// issued unless `pending + bodies * max_body_size <= budget`, hedges share
+    /// the exact same atomic counter, pending bytes never exceed `budget` at
+    /// any step, armed wakes always fire when bytes return to 0, and once room
+    /// for a body exists, the next Lease is issued.
+    /// Covers: setting:crawl.analysis.budget_scope, setting:crawl.analysis.max_pending_bytes
+    #[test]
+    fn analysis_budget_all_bodies_gate_safety_and_liveness(
+        max_body in 256_u64..=1_024,
+        budget_slots in 1_u64..=5,
+        steps in prop::collection::vec(
+            prop_oneof![
+                3 => (0_u64..=2, any::<bool>()).prop_map(|(bodies, keep)| AllBodiesStep::TryLease { bodies, keep }),
+                2 => (any::<Index>(), 0_u64..=1_024).prop_map(|(i, raw)| AllBodiesStep::DownloadComplete(i, raw)),
+                2 => any::<Index>().prop_map(AllBodiesStep::EndAttempt),
+                2 => Just(AllBodiesStep::TryHedge),
+                2 => any::<Index>().prop_map(AllBodiesStep::DropHedge),
+            ],
+            1..50,
+        ),
+    ) {
+        let budget = max_body * budget_slots;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pending = goodfetch_fetch_tier::PendingBytes::untracked_with(
+                goodfetch_fetch_tier::BudgetScope::AllBodies,
+                Some(budget),
+                max_body,
+            );
+            let gate = crate::run_state::AnalysisBudget::of(
+                goodfetch_fetch_tier::BudgetScope::AllBodies,
+                Some(budget),
+                max_body,
+                pending.clone(),
+            );
+            prop_assert_eq!(gate.fits_when_empty(2), budget_slots >= 2);
+            let mut in_flight: Vec<(
+                goodfetch_fetch_tier::AttemptBytes,
+                u64,
+                Vec<goodfetch_fetch_tier::PendingBytesGuard>,
+            )> = Vec::new();
+            let mut hedges: Vec<goodfetch_fetch_tier::HedgeBytesGuard> = Vec::new();
+            let mut held_wake: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = None;
+
+            for step in steps {
+                match step {
+                    AllBodiesStep::TryLease { bodies, keep } => {
+                        // Mirror RunState::plan: never plan 2 bodies when budget < 2 * max_body.
+                        let effective_bodies = if bodies == 2 && !gate.fits_when_empty(2) {
+                            1
+                        } else {
+                            bodies
+                        };
+                        let before = pending.read();
+                        let fits = before + effective_bodies * max_body <= budget;
+                        prop_assert_eq!(
+                            gate.allows_plan(in_flight.len(), effective_bodies),
+                            fits,
+                            "allows_plan mismatch at pending={}, bodies={}, max_body={}, budget={}",
+                            before,
+                            effective_bodies,
+                            max_body,
+                            budget
+                        );
+                        let reserved = gate.try_reserve(effective_bodies, keep);
+                        prop_assert_eq!(reserved.is_some(), fits);
+                        if let Some(attempt_bytes) = reserved {
+                            gate.disarm_wake();
+                            held_wake = None;
+                            in_flight.push((attempt_bytes, effective_bodies, Vec::new()));
+                        } else {
+                            gate.arm_wake();
+                            if !gate.allows_plan(in_flight.len(), effective_bodies) {
+                                let g = gate.clone();
+                                held_wake = Some(Box::pin(async move { g.notified().await; }));
+                            }
+                        }
+                    }
+                    AllBodiesStep::DownloadComplete(idx, raw) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            if in_flight[i].1 > 0 {
+                                in_flight[i].1 -= 1;
+                                // Accepted bodies never exceed `network.max_body_size`.
+                                let actual = raw % (max_body + 1);
+                                let guard = in_flight[i].0.body_fetched(actual);
+                                in_flight[i].2.push(guard);
+                            }
+                        }
+                    }
+                    AllBodiesStep::EndAttempt(idx) => {
+                        if !in_flight.is_empty() {
+                            let i = idx.index(in_flight.len());
+                            let (attempt_bytes, _, guards) = in_flight.remove(i);
+                            drop(guards);
+                            attempt_bytes.release_all();
+                        }
+                    }
+                    AllBodiesStep::TryHedge => {
+                        let before = pending.read();
+                        let fits = before + max_body <= budget;
+                        let guard = pending.try_reserve_hedge();
+                        prop_assert_eq!(guard.is_some(), fits);
+                        if let Some(guard) = guard {
+                            hedges.push(guard);
+                        }
+                    }
+                    AllBodiesStep::DropHedge(idx) => {
+                        if !hedges.is_empty() {
+                            let i = idx.index(hedges.len());
+                            drop(hedges.remove(i));
+                        }
+                    }
+                }
+                let now = pending.read();
+                prop_assert!(
+                    now <= budget,
+                    "all_bodies safety violation: pending={} > budget={}",
+                    now,
+                    budget
+                );
+            }
+
+            // Liveness: dropping all attempts and hedges returns pending to 0,
+            // resolves any armed wake immediately, and allows the next Lease.
+            in_flight.clear();
+            hedges.clear();
+            prop_assert_eq!(pending.read(), 0);
+            prop_assert!(pending.peak() <= budget);
+            if let Some(wake) = held_wake {
+                prop_assert!(
+                    futures_util::FutureExt::now_or_never(wake).is_some(),
+                    "all_bodies liveness violation: armed wake did not fire when bytes returned to 0"
+                );
+            }
+            prop_assert!(gate.allows_plan(0, 1));
+            Ok(())
+        })?;
+    }
+}
+
+/// Regression proof for F1(a) and F1(c) against the real [`RunState`] actor:
+/// - F1(a): under `all_bodies` with `max_body <= budget < 2 * max_body` and
+///   `races = true`, `RunState::plan` downgrades `Chosen::Racing` to a
+///   1-body `Chosen::Planned` plan instead of deadlocking in `undrawn`.
+/// - F1(c): when a concurrent hedge claims the last `all_bodies` slot before
+///   leasing, pre-reservation fails before `RunState::lease`, keeping
+///   `undrawn() == 0`.
+#[test]
+fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
+    use goodfetch_engine::governor::Governor;
+    use goodfetch_fetch_tier::{BudgetScope, HttpFrom, PendingBytes, RunTier};
+    use goodfetch_session_pool::PoolSettings;
+
+    use crate::hooks::Hooks;
+    use crate::labels::Declared;
+    use crate::run_state::{AnalysisAdmission, Chosen, Drawing};
+    use crate::tier_choice::ForcedWallTest;
+
+    let mut subject = Subject::new((Level::Batch, 64 * 1024), Bound::LOOSE, &[0, 1]);
+    let sealed = subject.seal();
+    assert_eq!(sealed.len(), 2);
+
+    let pending = PendingBytes::untracked_with(BudgetScope::AllBodies, Some(1_536), 1_024);
+    subject
+        .crawl()
+        .state
+        .configure_analysis_budget(pending.clone());
+
+    let governor = Governor::unsampled();
+    let share = governor.join(1);
+    let resolved = goodfetch_engine::settings::resolve(
+        &goodfetch_engine::settings::Layers::default(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap();
+    let labels = Declared::none(&resolved);
+    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
+    let drawing = Drawing {
+        labels: &labels,
+        settings: PoolSettings::of(&resolved),
+        run_tier: RunTier::Auto,
+        http_from: HttpFrom::Transport,
+        wall_test: ForcedWallTest::Off,
+        races: true,
+        hooks: &hooks,
+        reads_site_files: false,
+        wall: (subject.env.start_time(), 0),
+        places: &share,
+    };
+
+    // Concurrent hedge consumes the only 1024 B slot: pre-reservation fails
+    // before claiming/drawing, keeping undrawn == 0 (F1c).
+    let hedge = pending.try_reserve_hedge().expect("hedge takes sole slot");
+    assert_eq!(
+        subject.crawl().state.check_analysis_admission(0, 1, true),
+        AnalysisAdmission::Held
+    );
+    assert!(
+        subject
+            .crawl()
+            .state
+            .reserve_analysis_leases(1, 1)
+            .is_empty()
+    );
+    assert_eq!(subject.crawl().state.undrawn(), 0);
+    drop(hedge);
+    assert_eq!(
+        subject.crawl().state.check_analysis_admission(0, 1, true),
+        AnalysisAdmission::Allowed
+    );
+
+    // Now reserve 1 body (since 2 * max_body > budget downgrades racing) and plan+draw item 0.
+    let needed = subject.crawl().state.needed_analysis_bodies(true);
+    assert_eq!(needed, 1);
+    let id0 = {
+        let conn = subject.reader();
+        conn.query_row("SELECT id FROM work_items ORDER BY id LIMIT 1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let reserved = subject
+        .crawl()
+        .state
+        .reserve_analysis_leases(1, needed)
+        .pop()
+        .expect("1 body fits");
+    let leased0 = {
+        let crawl = subject.crawl.as_mut().unwrap();
+        subject
+            .runtime
+            .block_on(crawl.state.leasable(vec![(id0, KEY.to_owned())]))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let planned0 = subject.crawl().state.plan(&drawing, leased0);
+    let Ok(drawn0) = subject.crawl().state.draw(&drawing, planned0, reserved) else {
+        panic!("downgraded 1-body plan must draw immediately");
+    };
+    assert!(
+        matches!(drawn0.chosen, Chosen::Planned(_)),
+        "must downgrade Racing to Planned when 2 * max_body > budget"
+    );
+    assert_eq!(subject.crawl().state.undrawn(), 0);
+    drop(drawn0);
+    assert_eq!(pending.read(), 0);
+}
+
+/// Regression proof for F1(b) against the real [`RunState`] actor:
+/// under `waiting` with `max_pending_bytes == 0`, when browser-Session draw
+/// fails (`undrawn() == 1`), `allows_plan(active_in_flight = 0, _)` still
+/// allows redraw once a browser-page place frees up.
+#[test]
+fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
+    use goodfetch_engine::governor::Governor;
+    use goodfetch_fetch_tier::{BudgetScope, HttpFrom, PendingBytes, RunTier};
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::governor::WorkKind;
+    use goodfetch_session_pool::PoolSettings;
+
+    use crate::hooks::Hooks;
+    use crate::labels::Declared;
+    use crate::run_state::{AnalysisAdmission, Drawing};
+    use crate::tier_choice::ForcedWallTest;
+
+    let mut subject = Subject::new((Level::Batch, 64 * 1024), Bound::LOOSE, &[0]);
+    let sealed = subject.seal();
+    assert_eq!(sealed.len(), 1);
+
+    let pending_zero = PendingBytes::untracked_with(BudgetScope::Waiting, Some(0), 0);
+    subject
+        .crawl()
+        .state
+        .configure_analysis_budget(pending_zero);
+
+    let governor = Governor::unsampled();
+    let share = governor.join(1);
+    let held_places: Vec<_> =
+        std::iter::from_fn(|| share.try_admit(WorkKind::BrowserPage)).collect();
+    assert!(!held_places.is_empty());
+
+    let resolved = goodfetch_engine::settings::resolve(
+        &goodfetch_engine::settings::Layers::default(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap();
+    let labels = Declared::none(&resolved);
+    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
+    let browser_drawing = Drawing {
+        labels: &labels,
+        settings: PoolSettings::of(&resolved),
+        run_tier: RunTier::Forced(FetchTier::Browser),
+        http_from: HttpFrom::Transport,
+        wall_test: ForcedWallTest::Off,
+        races: false,
+        hooks: &hooks,
+        reads_site_files: false,
+        wall: (subject.env.start_time(), 0),
+        places: &share,
+    };
+    let id1 = {
+        let conn = subject.reader();
+        conn.query_row("SELECT id FROM work_items ORDER BY id LIMIT 1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let reserved = subject
+        .crawl()
+        .state
+        .reserve_analysis_leases(1, 1)
+        .pop()
+        .unwrap();
+    let leased1 = {
+        let crawl = subject.crawl.as_mut().unwrap();
+        subject
+            .runtime
+            .block_on(crawl.state.leasable(vec![(id1, KEY.to_owned())]))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let planned1 = subject.crawl().state.plan(&browser_drawing, leased1);
+    match subject
+        .crawl()
+        .state
+        .draw(&browser_drawing, planned1, reserved)
+    {
+        Ok(_) => panic!("browser page places are full -> draw must return Err(undrawn)"),
+        Err(waits) => subject.crawl().state.undrawn.push_back(*waits),
+    }
+    assert_eq!(subject.crawl().state.undrawn(), 1);
+    // With 0 active server attempts (undrawn excluded!), budget == 0 still allows redraw.
+    let needed = subject.crawl().state.needed_analysis_bodies(false);
+    assert_eq!(
+        subject
+            .crawl()
+            .state
+            .check_analysis_admission(0, needed, true),
+        AnalysisAdmission::Allowed
+    );
+    drop(held_places);
+    let redraw_reserved = subject.crawl().state.reserve_analysis_leases(1, needed);
+    assert_eq!(redraw_reserved.len(), 1);
+    let redrawn = subject
+        .crawl()
+        .state
+        .redraw(&browser_drawing, redraw_reserved);
+    assert_eq!(redrawn.len(), 1);
+    assert_eq!(subject.crawl().state.undrawn(), 0);
+}
+
+#[derive(Clone, Debug)]
+enum AllBodiesStep {
+    TryLease { bodies: u64, keep: bool },
+    DownloadComplete(proptest::sample::Index, u64),
+    EndAttempt(proptest::sample::Index),
+    TryHedge,
+    DropHedge(proptest::sample::Index),
 }

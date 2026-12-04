@@ -49,6 +49,8 @@ enum Attribution {
     Passed {
         /// The crates that passed in full; the step's other members are red.
         crates: BTreeSet<String>,
+        /// The crates that had failing tests in the JUnit evidence.
+        failing: BTreeSet<String>,
         /// The crates short of their counts with no failing test, each with
         /// the clean passes this run gave each of its selected tests.
         clean: BTreeMap<String, BTreeMap<Test, u32>>,
@@ -92,13 +94,22 @@ pub(super) struct Evidence {
     /// breaker (#4202): when `true`, only crates that actually executed and
     /// passed in full in `junit` are recorded green; unrun crates remain red.
     pub(super) halted: bool,
+    /// When `true` (e.g. a `waived` `t2-suite` run whose JUnit failures came
+    /// from Vitest/Playwright/pytest while every Rust crate passed), zero
+    /// nextest failures is expected rather than unattributed.
+    pub(super) allow_empty_nextest_failures: bool,
 }
 
-/// What a failed step's evidence says of its members.
+/// What a failed or waived step's evidence says of its members.
 #[derive(Default)]
 pub(super) struct Judged {
     /// Those that passed in full.
     pub(super) passed: BTreeSet<String>,
+    /// Those that executed and had failing tests in nextest JUnit.
+    pub(super) failed: BTreeSet<String>,
+    /// Whether the evidence accounted for the failure (as opposed to an
+    /// unreadable/unattributed failure where every member must record `fail`).
+    pub(super) accounted: bool,
     /// Those short of their counts with no failing test, with the clean passes
     /// the run gave each of their selected tests.
     pub(super) clean: BTreeMap<String, BTreeMap<String, u32>>,
@@ -114,15 +125,27 @@ impl Evidence {
             .filter(|member| self.crates.contains(*member))
             .cloned()
             .collect();
-        match attribute(&crates, &self.junit, self.stress.as_ref(), self.halted) {
+        match attribute(
+            &crates,
+            &self.junit,
+            self.stress.as_ref(),
+            self.halted,
+            self.allow_empty_nextest_failures,
+        ) {
             Attribution::Passed {
                 crates: passed,
+                failing,
                 clean,
             } => {
                 let unjudged: BTreeSet<String> =
                     passed.intersection(&self.unjudged).cloned().collect();
                 let passed: BTreeSet<String> = passed.difference(&unjudged).cloned().collect();
-                let failed: BTreeSet<String> = crates
+                let failed: BTreeSet<String> = failing
+                    .intersection(&crates)
+                    .filter(|krate| !unjudged.contains(*krate))
+                    .cloned()
+                    .collect();
+                let unpassed: BTreeSet<String> = crates
                     .difference(&passed)
                     .filter(|krate| !unjudged.contains(*krate))
                     .cloned()
@@ -130,7 +153,7 @@ impl Evidence {
                 output::error(&format!(
                     "Gate: {} failed in {}; its other crates passed in full and are recorded green: {}",
                     step.name(),
-                    listed(&failed),
+                    listed(&unpassed),
                     listed(&passed)
                 ));
                 if !unjudged.is_empty() {
@@ -139,7 +162,12 @@ impl Evidence {
                         listed(&unjudged)
                     ));
                 }
-                Judged { passed, clean }
+                Judged {
+                    passed,
+                    failed,
+                    accounted: true,
+                    clean,
+                }
             }
             Attribution::Unattributed(why) => {
                 output::error(&format!(
@@ -176,6 +204,7 @@ fn attribute(
     junit: &[PathBuf],
     stress: Option<&StressEvidence>,
     halted: bool,
+    allow_empty_nextest_failures: bool,
 ) -> Attribution {
     let runs = match tally(junit) {
         Ok(runs) => runs,
@@ -194,7 +223,8 @@ fn attribute(
     // A stress run's crates are judged by its selection; the Quick suite's
     // by its failing tests, of which there must be one (unless halted early
     // by the circuit breaker on an infrastructure fault after earlier green
-    // crates finished).
+    // crates finished, or a waived step whose JUnit failures came from a
+    // non-Rust runner).
     let (failing, clean) = if let Some(stress) = stress {
         if let Err(why) = red_commands_accounted_for(&stress.red_commands, &failed) {
             return Attribution::Unattributed(why);
@@ -209,7 +239,7 @@ fn attribute(
             }
         }
     } else {
-        if failed.is_empty() && !halted {
+        if failed.is_empty() && !halted && !allow_empty_nextest_failures {
             return Attribution::Unattributed(
                 "no nextest test failed in it, so the failure was elsewhere".to_owned(),
             );
@@ -234,6 +264,7 @@ fn attribute(
     };
     Attribution::Passed {
         crates: passed,
+        failing,
         clean,
     }
 }
@@ -336,7 +367,7 @@ fn tally(paths: &[PathBuf]) -> Result<BTreeMap<Test, Runs>, String> {
     for file in files {
         let text = std::fs::read_to_string(&file)
             .map_err(|error| format!("{} could not be read: {error}", file.display()))?;
-        let cases = junit::test_cases("nextest", &text)
+        let cases = junit::test_case_outcomes("nextest", &text)
             .map_err(|error| format!("{} could not be read: {error:#}", file.display()))?;
         let declared = junit::declared_tests(&text)
             .map_err(|error| format!("{} could not be read: {error:#}", file.display()))?;
@@ -367,7 +398,7 @@ fn tally(paths: &[PathBuf]) -> Result<BTreeMap<Test, Runs>, String> {
 /// its binary ID: `crate::it@stress-3 a::test` is `crate::it a::test`.
 fn without_iteration(test: &str) -> Test {
     let (binary, name) = test.split_once(' ').unwrap_or((test, ""));
-    let binary = binary.split_once('@').map_or(binary, |(binary, _)| binary);
+    let binary = crate::junit::strip_nextest_stress_suffix(binary);
     format!("{binary} {name}")
 }
 

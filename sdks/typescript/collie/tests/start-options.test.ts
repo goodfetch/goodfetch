@@ -10,10 +10,15 @@
 // another Plan file or Response recording is `run_conflict` naming each.
 // The Rust client crate's `start_options.rs` and Python's
 // `test_start_options.py` are its twins.
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+
 import { Collie, RunConflictError, SettingInvalidError } from "@goodfetch/collie";
 import {
+  REPLAY_WARC,
   failure,
   recordingLogger,
+  replayWarcScript,
   scriptedEngineClientMethods,
   scriptedEngineEnv,
   test,
@@ -30,84 +35,95 @@ const ZERO_TIMEOUT = {
   fix: expect.stringContaining("`timeout: null`"),
 };
 
-describe("A start's options on the Scripted engine as the Attached engine", () => {
-  test(
-    "sends every option and a null timeout, refuses a zero timeout, and gives up a start its signal aborts with $/cancel",
-    {
-      tags: [
-        "client_case/start-takes-every-option",
-        "attached",
-        "story:11-50",
-        "story:11-132",
-        "operation:run.start",
-      ],
-    },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "run/start-takes-every-option.json");
-      const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
-      const resumed = await collie.start({
-        runId: "nightly",
-        settings: { timeout: { wait: 5_000 } },
-        timeout: 3_600_000,
-        plan: "plans/nightly.json",
-        recording: { mode: "replay", path: "recordings/nightly.warc" },
-        acceptPluginChange: ["shop-prices"],
-      });
-      await resumed.close();
-      const ended = await collie.start({ runId: "done", timeout: null });
-      await ended.close();
-      const zero = await failure(collie.start({ runId: "never", timeout: 0 }));
+describe(
+  "A start's options on the Scripted engine as the Attached engine",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "sends every option and a null timeout, refuses a zero timeout, and gives up a start its signal aborts with $/cancel",
+      {
+        tags: [
+          "client_case/start-takes-every-option",
+          "attached",
+          "story:11-50",
+          "story:11-132",
+          "operation:run.start",
+        ],
+      },
+      async ({ testEnv, clientCase }) => {
+        const replayPath = path.resolve(path.join(testEnv.folder, "nightly.warc"));
+        writeFileSync(replayPath, REPLAY_WARC);
+        const scriptPath = replayWarcScript(
+          testEnv,
+          "run/start-takes-every-option.json",
+          replayPath,
+        );
+        const env = scriptedEngineEnv(testEnv, "collie", scriptPath);
+        const { logger, warned } = recordingLogger();
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
+        const resumed = await collie.start({
+          runId: "nightly",
+          settings: { timeout: { wait: 5_000 } },
+          timeout: 3_600_000,
+          plan: "plans/nightly.json",
+          recording: { mode: "replay", path: replayPath },
+          acceptPluginChange: ["shop-prices"],
+        });
+        await resumed.close();
+        const ended = await collie.start({ runId: "done", timeout: null });
+        await ended.close();
+        const zero = await failure(collie.start({ runId: "never", timeout: 0 }));
 
-      const giveUp = new AbortController();
-      const givenUp = new Error("the program gave the start up");
-      const slow = failure(collie.start({ runId: "slow", signal: giveUp.signal }));
-      await vi.waitFor(
-        () => {
-          expect(
-            scriptedEngineClientMethods(testEnv.home).filter((read) => read === "run.start"),
-          ).toHaveLength(3);
-        },
-        { timeout: READ_DEADLINE_MS, interval: 10 },
-      );
-      giveUp.abort(givenUp);
-      const cancelled = await slow;
-      await collie.close();
+        const giveUp = new AbortController();
+        const givenUp = new Error("the program gave the start up");
+        const slow = failure(collie.start({ runId: "slow", signal: giveUp.signal }));
+        await vi.waitFor(
+          () => {
+            expect(
+              scriptedEngineClientMethods(testEnv.home).filter((read) => read === "run.start"),
+            ).toHaveLength(3);
+          },
+          { timeout: READ_DEADLINE_MS, interval: 10 },
+        );
+        giveUp.abort(givenUp);
+        const cancelled = await slow;
+        await collie.close();
 
-      await clientCase.check("each start answers its Run as the engine started it", () =>
-        expect([resumed.startedAs(), ended.startedAs()]).toEqual(["resumed", "ended"]),
-      );
-      await clientCase.check(
-        "a zero timeout is setting_invalid from the argument, naming the null form",
-        () => {
-          expect(zero).toBeInstanceOf(SettingInvalidError);
-          expect(zero).toMatchObject(ZERO_TIMEOUT);
-        },
-      );
-      await clientCase.check(
-        "a start its signal aborts rejects with the signal's reason after one $/cancel",
-        () => {
-          expect(cancelled).toBe(givenUp);
-          expect(scriptedEngineClientMethods(testEnv.home)).toEqual([
-            "hello",
-            "run.start",
-            "run.abort",
-            "run.start",
-            "run.start",
-            "$/cancel",
-          ]);
-        },
-      );
-      await clientCase.check(
-        "the only warning is the ended start's: the engine's call_cancelled answer adds none",
-        () => expect(warned).toEqual([expect.stringContaining("the Run `done` ended")]),
-      );
-    },
-  );
-});
+        await clientCase.check("each start answers its Run as the engine started it", () =>
+          expect([resumed.startedAs(), ended.startedAs()]).toEqual(["resumed", "ended"]),
+        );
+        await clientCase.check(
+          "a zero timeout is setting_invalid from the argument, naming the null form",
+          () => {
+            expect(zero).toBeInstanceOf(SettingInvalidError);
+            expect(zero).toMatchObject(ZERO_TIMEOUT);
+          },
+        );
+        await clientCase.check(
+          "a start its signal aborts rejects with the signal's reason after one $/cancel",
+          () => {
+            expect(cancelled).toBe(givenUp);
+            expect(scriptedEngineClientMethods(testEnv.home)).toEqual([
+              "hello",
+              "run.start",
+              "run.abort",
+              "run.start",
+              "run.start",
+              "$/cancel",
+            ]);
+          },
+        );
+        await clientCase.check(
+          "the only warning is the ended start's: the engine's call_cancelled answer adds none",
+          () => expect(warned).toEqual([expect.stringContaining("the Run `done` ended")]),
+        );
+      },
+    );
+  },
+);
 
-describe("A start's options on the Daemon of the same commit", () => {
+describe("A start's options on the Daemon of the same commit", { tags: ["hermetic"] }, () => {
   test.override("withDaemon", true);
 
   test(
@@ -115,7 +131,7 @@ describe("A start's options on the Daemon of the same commit", () => {
     {
       tags: ["client_case/start-takes-every-option", "daemon", "story:11-50", "story:11-132"],
     },
-    async ({ env, clientCase }) => {
+    async ({ env, testEnv, clientCase }) => {
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env, engine: "daemon" });
       const timed = await collie.start({ runId: "timed", timeout: 1 });
@@ -127,7 +143,7 @@ describe("A start's options on the Daemon of the same commit", () => {
       const first = await collie.start({
         runId: "planned",
         plan: "plans/a.json",
-        recording: { mode: "record", path: "recordings/a.warc" },
+        recording: { mode: "record", path: path.join(testEnv.home, "recordings", "a.warc") },
         acceptPluginChange: ["shop-prices"],
         timeout: null,
       });

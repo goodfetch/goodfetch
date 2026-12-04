@@ -8,13 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::settings::{HostDefaults, MachineLayers, Policy, SettingsError, Values};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode};
 use goodfetch_protocol::run::RunLimit;
 use goodfetch_protocol::schedule::{
-    CronTrigger, EveryTrigger, RecipeTarget, SCHEDULE_AUTO_PAUSE_FAILURES, SCHEDULE_JITTER,
-    SCHEDULE_LIMITS_MAX, SCHEDULE_MAX_COUNT, SCHEDULE_MIN_INTERVAL, SCHEDULE_OVERLAP,
-    SCHEDULE_RETENTION_RUNS, SCHEDULE_TICK, SCHEDULE_WAKE_THRESHOLD, ScheduleCapExceededDetails,
-    ScheduleCapKind, ScheduleCatchUp, ScheduleDefinition, ScheduleOverlap, SchedulePauseTimeout,
-    SchedulePeriodLimits, ScheduleTarget, ScheduleTrigger,
+    CronTrigger, EveryTrigger, RecipeTarget, RunTarget, SCHEDULE_AUTO_PAUSE_FAILURES,
+    SCHEDULE_JITTER, SCHEDULE_LIMITS_MAX, SCHEDULE_MAX_COUNT, SCHEDULE_MIN_INTERVAL,
+    SCHEDULE_OVERLAP, SCHEDULE_RETENTION_RUNS, SCHEDULE_TICK, SCHEDULE_WAKE_THRESHOLD,
+    ScheduleCapExceededDetails, ScheduleCapKind, ScheduleCatchUp, ScheduleDefinition,
+    ScheduleOverlap, SchedulePauseTimeout, SchedulePeriodLimits, ScheduleTarget, ScheduleTrigger,
 };
 use goodfetch_protocol::settings::SettingsLayer;
 use rstest::rstest;
@@ -540,4 +541,56 @@ fn schedule_own_settings_resolve_all_nine_keys() {
         checked.resolved_settings.wake_threshold,
         Duration::from_secs(90)
     );
+}
+
+/// A Schedule target whose settings set `cache.mode` to `"replay"` — whether
+/// dotted or nested, and on either a recipe or a run target — is refused with
+/// `replay_not_allowed`; `"revalidate"` and `"off"` are allowed.
+///
+/// Covers: error:replay_not_allowed
+#[rstest]
+#[case::recipe_dotted_replay(true, json!({ CACHE_MODE.name: CacheMode::Replay.as_str() }), true)]
+#[case::recipe_nested_replay(true, json!({ "cache": { "mode": CacheMode::Replay.as_str() } }), true)]
+#[case::run_dotted_replay(false, json!({ CACHE_MODE.name: CacheMode::Replay.as_str() }), true)]
+#[case::run_nested_replay(false, json!({ "cache": { "mode": CacheMode::Replay.as_str() } }), true)]
+#[case::recipe_revalidate(true, json!({ CACHE_MODE.name: CacheMode::Revalidate.as_str() }), false)]
+#[case::recipe_off(true, json!({ "cache": { "mode": CacheMode::Off.as_str() } }), false)]
+#[case::run_revalidate(false, json!({ "cache": { "mode": CacheMode::Revalidate.as_str() } }), false)]
+#[case::run_off(false, json!({ CACHE_MODE.name: CacheMode::Off.as_str() }), false)]
+fn target_cache_mode_replay_is_refused_and_other_modes_are_allowed(
+    #[case] is_recipe: bool,
+    #[case] target_settings: Value,
+    #[case] expect_refused: bool,
+) {
+    let machine = machine_with(None, None, None, None, None);
+    let mut def = base_definition(ScheduleTrigger::Every(EveryTrigger {
+        every: 3_600_000,
+        anchor: None,
+    }));
+    let settings = Some(map_of(target_settings));
+    def.target = if is_recipe {
+        ScheduleTarget::Recipe(RecipeTarget {
+            recipe: "./prices.recipe.ts".to_owned(),
+            inputs: None,
+            settings,
+            timeout: None,
+        })
+    } else {
+        ScheduleTarget::Run(RunTarget {
+            run: map_of(json!({ "kind": "page" })),
+            settings,
+            timeout: None,
+        })
+    };
+
+    let result = run_check(def, &machine, 0);
+    if expect_refused {
+        let error = result.expect_err("cache.mode = replay must be refused");
+        assert!(
+            matches!(error, DefinitionError::ReplayNotAllowed),
+            "expected ReplayNotAllowed, got {error:?}"
+        );
+    } else {
+        result.expect("non-replay cache.mode must be allowed");
+    }
 }

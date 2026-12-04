@@ -13,18 +13,18 @@
 //! through the engine's relay with user configuration trusting the Proving
 //! ground's authority (`tls.trusted_cas`, ADR 0042).
 
-use goodfetch_protocol::connection::CANCEL;
-use goodfetch_protocol::events::{CREDIT, EVENTS, EVENTS_SUBSCRIBE};
+use goodfetch_protocol::events::{CREDIT, EVENTS_SUBSCRIBE};
 use goodfetch_protocol::page::{
     PAGE_DOWNLOAD, PAGE_GOTO, PAGE_RELOAD, RESPONSE_TRUNCATED, TOO_MANY_REDIRECTS,
 };
 use serde_json::{Value, json};
 
 use super::consent::walls;
+use super::exchange::Exchange;
 use super::navigation::{answered, call, failed_with, open, open_page, response, url_on};
 use super::{Checks, Site, finish_run};
 use crate::protocol::connection::{Connection, Gone};
-use crate::protocol::target::EngineTarget;
+use crate::protocol::target::{DEADLINE, EngineTarget};
 
 /// The Proving ground's HTTP/2 fetch-edge host (ADR 0118).
 pub(super) const HTTP2_HOST: &str = "h2.fetch-edge.test";
@@ -382,31 +382,22 @@ fn file_navigation(
         return finish_if(connection, run_id, &[&document, &file]);
     };
     let (document, file) = (document.unwrap_or_default(), file.unwrap_or_default());
-    call(
-        connection,
-        PAGE_GOTO.name,
-        &page,
-        &json!({ "url": document }),
-    )?;
+    // Subscribe before the initial navigation so the subscription is active
+    // before the file navigation starts, and wait for the asynchronous
+    // `page.download` event before cancelling it (through a Browser host,
+    // the event traverses the remote event bridge after `page.goto` answers).
     let subscription = connection.request(EVENTS_SUBSCRIBE.name, &json!({}))?;
     connection.notify(CREDIT, &json!({ "id": subscription, "credits": CREDITS }))?;
-    let goto_id = connection.request(PAGE_GOTO.name, &json!({ "page_id": page, "url": file }))?;
-    let goto = connection.browser_answer(goto_id)?;
-    connection.notify(CANCEL, &json!({ "id": subscription }))?;
-    let ended = connection.answer(subscription)?;
+    let mut exchange = Exchange::new(connection).with_events(subscription);
+    exchange.call(PAGE_GOTO.name, &json!({ "page_id": page, "url": document }))?;
+    let goto = exchange.call(PAGE_GOTO.name, &json!({ "page_id": page, "url": file }))?;
     checks.check(
         "`page.goto` to a file answers no response",
-        goto.message.get("result") == Some(&json!({ "response": null })),
+        goto.get("result") == Some(&json!({ "response": null })),
     );
-    let download = goto
-        .others
-        .iter()
-        .chain(&ended.others)
-        .filter(|message| message["method"] == json!(EVENTS))
-        .filter_map(|message| message["params"]["events"].as_array())
-        .flatten()
-        .find(|event| event["event"] == json!(PAGE_DOWNLOAD.name))
-        .map(|event| event["data"].clone());
+    let download = exchange.until_within(PAGE_DOWNLOAD.name, |_| true, DEADLINE)?;
+    exchange.cancel(subscription)?;
+    exchange.answer(subscription)?;
     checks.check(
         format!("it emits `{}`", PAGE_DOWNLOAD.name),
         download.is_some(),
@@ -416,7 +407,7 @@ fn file_navigation(
         "the download names the page, the file's URL and its suggested name",
         download == json!({ "page_id": page, "url": file, "suggested_filename": "report.pdf" }),
     );
-    let reload = call(connection, PAGE_RELOAD.name, &page, &json!({}))?;
+    let reload = exchange.call(PAGE_RELOAD.name, &json!({ "page_id": page }))?;
     answered(
         &reload,
         "`page.reload` after the download",
@@ -424,7 +415,7 @@ fn file_navigation(
         200,
         checks,
     );
-    finish_run(connection, run_id)
+    exchange.finish_run(run_id)
 }
 
 /// Each document's response names the encoding the browser decoded it

@@ -3,20 +3,15 @@
 //! `fetch.tier: browser` on Foxhound's executable against the `pacing`
 //! family's host, whose latency rises with the Proving ground's time step,
 //! and against the `statuses` family's host (`statuses.test`) for multi-hop
-//! redirect chains, judged on when the host received each request. The
-//! adaptive delay lengthens a domain's delay as its responses slow, never
-//! below `politeness.domain.delay` and never past `politeness.backoff.max`;
-//! and `politeness.domain.rate` holds two runs sharing the domain key, each
+//! redirect chains, judged on when the host received each request.
+//! `politeness.domain.rate` holds two runs sharing the domain key, each
 //! in an engine of its own under one Goodfetch home, and redirect hops on
 //! HTTP and browser tiers alike, to the rate together. A Run whose
 //! Politeness is its own (`politeness.sharing: run`), held in memory, keeps
 //! the same delay and rate (#2171). Eight handlers and eight fetches/pages
 //! run at once, and eight requests may be in flight on the domain, so only
-//! the pacing under test spaces the pages, not their answers.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! the pacing under test spaces the pages, not their answers. The adaptive
+//! delay tests live in `foxhound_heavy` (HTTP) and `pacing_browser` (browser).
 
 use std::time::Duration;
 
@@ -29,20 +24,20 @@ use crate::attached;
 use crate::robots_txt::arrivals;
 
 /// The Proving ground's seed.
-const SEED: u64 = 897;
+pub(crate) const SEED: u64 = 897;
 
 /// The `pacing` family's host.
-const HOST: &str = "pacing.test";
+pub(crate) const HOST: &str = "pacing.test";
 
 /// The `statuses` family's host, serving four-redirect chains.
 const STATUSES_HOST: &str = "statuses.test";
 
 /// The time step whose answers the host holds about 4.9 s.
-const SLOW: u64 = 245;
+pub(crate) const SLOW: u64 = 245;
 
 /// A home whose governor admits eight HTTP fetches and eight browser pages at
 /// once.
-fn home() -> TestEnv {
+pub(crate) fn home() -> TestEnv {
     let env = TestEnv::new();
     env.user_configuration(
         "governor.http.floor = 8\ngovernor.http.ceiling = 8\n\
@@ -55,7 +50,7 @@ fn home() -> TestEnv {
 /// in flight on the domain at most, with `domain` and `backoff` merged into
 /// `politeness`, whose Politeness is shared with the user's other Runs or,
 /// under `sharing: run`, the Run's own.
-fn settings_for(
+pub(crate) fn settings_for(
     proving_ground: &ProvingGround,
     host: &str,
     tier: &str,
@@ -80,7 +75,7 @@ fn settings_for(
 /// once and eight requests in flight on the domain at most, with `domain`
 /// and `backoff` merged into `politeness`, whose Politeness is shared with
 /// the user's other Runs or, under `sharing: run`, the Run's own.
-fn settings(
+pub(crate) fn settings(
     proving_ground: &ProvingGround,
     sharing: &str,
     domain: &Value,
@@ -89,7 +84,10 @@ fn settings(
     settings_for(proving_ground, HOST, "http", sharing, domain, backoff)
 }
 
-fn articles(proving_ground: &ProvingGround, numbers: std::ops::RangeInclusive<u64>) -> Vec<Value> {
+pub(crate) fn articles(
+    proving_ground: &ProvingGround,
+    numbers: std::ops::RangeInclusive<u64>,
+) -> Vec<Value> {
     numbers
         .map(|number| {
             json!({ "url": proving_ground.url(HOST, &format!("/articles/{number}")), "label": "page" })
@@ -101,13 +99,17 @@ fn articles(proving_ground: &ProvingGround, numbers: std::ops::RangeInclusive<u6
 /// each in an engine of its own under `env`'s home, their handlers
 /// committing nothing and `handled` told of each page handled, until every
 /// Run finished with each of its seeds succeeded.
-fn crawl_at_once(env: &TestEnv, runs: &[(&str, Vec<Value>, Value)], handled: &mut dyn FnMut()) {
+pub(crate) fn crawl_at_once(
+    env: &TestEnv,
+    runs: &[(&str, Vec<Value>, Value)],
+    handled: &mut dyn FnMut(),
+) {
     crawl_with(env, runs, attached, handled);
 }
 
 /// [`crawl_at_once`] with a custom engine starter (for browser-tier crawls
 /// that bind the Chrome for Testing cache).
-fn crawl_with(
+pub(crate) fn crawl_with(
     env: &TestEnv,
     runs: &[(&str, Vec<Value>, Value)],
     start_engine: fn(&TestEnv) -> Attached,
@@ -160,7 +162,7 @@ fn crawl_with(
 
 /// The gaps between the arrivals of the host's pages, robots.txt left out,
 /// in microseconds.
-fn gaps(proving_ground: &ProvingGround) -> Vec<u64> {
+pub(crate) fn gaps(proving_ground: &ProvingGround) -> Vec<u64> {
     let pages: Vec<u64> = arrivals(proving_ground, HOST)
         .into_iter()
         .filter(|(target, _)| target != "/robots.txt")
@@ -170,65 +172,6 @@ fn gaps(proving_ground: &ProvingGround) -> Vec<u64> {
         .windows(2)
         .map(|pair| pair[1].saturating_sub(pair[0]))
         .collect()
-}
-
-/// A crawl of 12 of the host's articles, with the adaptive delay on, a
-/// `politeness.domain.delay` of 2 s and a `politeness.backoff.max` of 3 s,
-/// while the host slows from about 15 ms an answer to about 4.9 s once
-/// three pages were handled: its pages arrive at least the delay apart
-/// throughout (within the tenth the robots.txt cases allow, since a delay
-/// counts between sends), their gaps lengthen to the cap as the slow
-/// answers come in, and none reaches 4 s, short of the 4.9 s the latency
-/// alone would space them. (The delay is long enough for that tenth to
-/// cover a loaded host: as the host slows, each page goes on a new
-/// connection while the earlier ones are held, and there a page reached
-/// the Proving ground up to about 180 ms after its engine recorded the
-/// send, fix-queue item 79. Under that load a gap also came up to 850 ms
-/// past the delay in force, from a send that left late.) A Run whose
-/// Politeness is its own, held in memory, paces its pages alike: its grant
-/// reserves each send, and each send and latency it notes hold the next
-/// (#2171).
-///
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.backoff.max, format:politeness-file
-#[rstest]
-#[case::shared("shared")]
-/// Covers: setting:politeness.sharing
-#[case::the_runs_own("run")]
-fn the_adaptive_delay_lengthens_as_the_host_slows_within_the_delay_and_the_backoff_max(
-    #[case] sharing: &str,
-) {
-    let env = home();
-    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let mut handled = 0;
-
-    crawl_at_once(
-        &env,
-        &[(
-            "adaptive",
-            articles(&proving_ground, 1..=12),
-            settings(
-                &proving_ground,
-                sharing,
-                &json!({ "delay": 2_000, "adaptive_delay": true }),
-                &json!({ "max": 3_000 }),
-            ),
-        )],
-        &mut || {
-            handled += 1;
-            if handled == 3 {
-                proving_ground.set_time_step(SLOW).unwrap();
-            }
-        },
-    );
-    let gaps = gaps(&proving_ground);
-
-    let never_below = gaps.iter().all(|gap| *gap >= 1_800_000);
-    let lengthened = gaps.iter().rev().take(4).all(|gap| *gap >= 2_250_000);
-    let never_past = gaps.iter().all(|gap| *gap < 4_000_000);
-    assert!(
-        gaps.len() == 11 && never_below && lengthened && never_past,
-        "{gaps:?}"
-    );
 }
 
 /// Two runs, each in an engine of its own under one Goodfetch home,
@@ -297,60 +240,6 @@ fn a_domain_rate_holds_a_run_whose_politeness_is_its_own_to_it() {
 
     assert!(
         gaps.len() == 5 && gaps.iter().all(|gap| *gap >= 1_800_000),
-        "{gaps:?}"
-    );
-}
-
-/// A browser-tier crawl of `pacing.test` with `politeness.domain.adaptive_delay`
-/// on lengthens its gaps as the host slows, bounded between
-/// `politeness.domain.delay` and `politeness.backoff.max`, judged on the
-/// Proving ground's article arrivals (#1621).
-///
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.backoff.max, setting:fetch.tier
-#[test]
-fn a_browser_tier_crawl_lengthens_its_gaps_under_the_adaptive_delay() {
-    let env = home();
-    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let mut handled = 0;
-
-    crawl_with(
-        &env,
-        &[(
-            "browser-adaptive",
-            articles(&proving_ground, 1..=11),
-            settings_for(
-                &proving_ground,
-                HOST,
-                "browser",
-                "shared",
-                &json!({ "delay": 1_500, "adaptive_delay": true }),
-                &json!({ "max": 2_500 }),
-            ),
-        )],
-        crate::fetch_tiers::engine,
-        &mut || {
-            handled += 1;
-            if handled == 3 {
-                proving_ground.set_time_step(SLOW).unwrap();
-            }
-        },
-    );
-
-    let article_arrivals: Vec<u64> = arrivals(&proving_ground, HOST)
-        .into_iter()
-        .filter(|(target, _)| target.starts_with("/articles/"))
-        .map(|(_, at)| at)
-        .collect();
-    let gaps: Vec<u64> = article_arrivals
-        .windows(2)
-        .map(|pair| pair[1].saturating_sub(pair[0]))
-        .collect();
-
-    let never_below = gaps.iter().all(|gap| *gap >= 1_200_000);
-    let lengthened = gaps.iter().rev().take(3).all(|gap| *gap >= 2_250_000);
-    let never_past = gaps.iter().rev().take(3).all(|gap| *gap < 4_500_000);
-    assert!(
-        gaps.len() == 10 && never_below && lengthened && never_past,
         "{gaps:?}"
     );
 }

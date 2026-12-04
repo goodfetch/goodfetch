@@ -435,24 +435,19 @@ impl StateMachineTest for Subject {
                         let url = Url::parse(&to.url()).unwrap();
                         let body = to.body();
                         let crawl_request = from.to_string();
-                        let hop = identity::redirect_hop(
+                        let store = identity::VisitedStore::new(connection);
+                        let scope = Scope::read(connection)?;
+                        let hop = identity::admit_hop(
                             connection,
-                            &Scope::read(connection)?,
+                            (&scope, None),
                             &Policy::new(&["*"], &[] as &[&str])
                                 .expect("invariant: every host is an entry"),
                             &crawl_request,
-                            &url,
-                            &method,
-                            body.as_deref(),
+                            (&url, &method, body.as_deref()),
                         )?;
                         if hop == Hop::Follow {
-                            return identity::redirect_reached(
-                                connection,
-                                &crawl_request,
-                                &url,
-                                &method,
-                                body.as_deref(),
-                            );
+                            return store
+                                .admit_reached(&crawl_request, (&url, &method, body.as_deref()));
                         }
                         Ok(hop)
                     }))

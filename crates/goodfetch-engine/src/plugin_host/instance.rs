@@ -269,8 +269,8 @@ pub struct InstanceHooks {
     pub direct_destinations: Vec<goodfetch_confinement::windows::broker::AllowedDestination>,
     /// Optional Goodfetch release provenance attestation used to authenticate
     /// the launcher with `goodfetch-filter-broker` on Windows. When `None`, the
-    /// launcher looks for `GOODFETCH_BROKER_ATTESTATION` or a sidecar
-    /// `<launcher>.attestation.json` and fails closed if absent.
+    /// launcher reads the sidecar `<launcher>.attestation.json` and fails
+    /// closed if absent.
     pub windows_broker_attestation:
         Option<goodfetch_protocol::plugin::index::ProvenanceAttestation>,
 }
@@ -1596,8 +1596,12 @@ impl Running {
                                     goodfetch_confinement::windows::broker::DEFAULT_PIPE_NAME
                                         .to_owned(),
                                 ),
-                                attestation: self
-                                    .resolve_windows_broker_attestation(&start.launcher),
+                                attestation: resolve_windows_broker_attestation(
+                                    self.hooks.windows_broker_attestation.as_ref(),
+                                    &start.launcher,
+                                    &self.owner,
+                                )
+                                .await,
                             });
                     }
                     let started =
@@ -1621,7 +1625,12 @@ impl Running {
                     pipe_name: Some(
                         goodfetch_confinement::windows::broker::DEFAULT_PIPE_NAME.to_owned(),
                     ),
-                    attestation: self.resolve_windows_broker_attestation(&start.launcher),
+                    attestation: resolve_windows_broker_attestation(
+                        self.hooks.windows_broker_attestation.as_ref(),
+                        &start.launcher,
+                        &self.owner,
+                    )
+                    .await,
                 });
             }
             (
@@ -1630,29 +1639,6 @@ impl Running {
                 PluginProcess::start_with_env(&start.launcher, launch, &start.launcher_env),
             )
         }
-    }
-
-    #[cfg(windows)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Windows broker attestation path override and small local sidecar read once before launching a confined Windows process"
-    )]
-    fn resolve_windows_broker_attestation(
-        &self,
-        launcher: &std::path::Path,
-    ) -> Option<goodfetch_protocol::plugin::index::ProvenanceAttestation> {
-        if let Some(attestation) = &self.hooks.windows_broker_attestation {
-            return Some(attestation.clone());
-        }
-        let candidate = std::env::var_os("GOODFETCH_BROKER_ATTESTATION")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let mut sidecar = launcher.as_os_str().to_owned();
-                sidecar.push(".attestation.json");
-                PathBuf::from(sidecar)
-            });
-        let raw = std::fs::read_to_string(&candidate).ok()?;
-        serde_json::from_str(&raw).ok()
     }
 
     async fn run_process_generation(
@@ -2955,6 +2941,31 @@ async fn wait_cancelled(token: Option<&CancellationToken>) {
     } else {
         std::future::pending::<()>().await;
     }
+}
+
+#[cfg(any(windows, test))]
+async fn resolve_windows_broker_attestation(
+    explicit: Option<&goodfetch_protocol::plugin::index::ProvenanceAttestation>,
+    launcher: &std::path::Path,
+    owner: &TaskOwner,
+) -> Option<goodfetch_protocol::plugin::index::ProvenanceAttestation> {
+    if let Some(attestation) = explicit {
+        return Some(attestation.clone());
+    }
+    let mut sidecar = launcher.as_os_str().to_owned();
+    sidecar.push(".attestation.json");
+    let candidate = PathBuf::from(sidecar);
+    let raw = owner
+        .blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runs on the tasks module's blocking policy before launching"
+            )]
+            std::fs::read_to_string(&candidate)
+        })
+        .await
+        .ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 #[cfg(test)]

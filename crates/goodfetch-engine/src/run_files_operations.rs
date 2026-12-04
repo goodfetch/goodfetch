@@ -30,6 +30,7 @@ use goodfetch_protocol::run_trace::{
     RUN_TRACE, RunTraceResult, TRACE_SAVE_AS, TRACE_STREAM, TraceSaveAsParams, TraceSaved,
     TraceStreamParams, TraceStreamed,
 };
+use goodfetch_saved_file::{os_code, reason_of};
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
 
@@ -257,7 +258,7 @@ async fn deliver_recording_bytes(
         Some(path) if context.daemon().is_none() => {
             let target = PathBuf::from(&path);
             let owner = Arc::clone(context.engine().owner());
-            let token = context.cancellation().clone();
+            let token = context.child_cancellation();
             owner
                 .blocking(move || {
                     if token.is_cancelled() {
@@ -282,7 +283,7 @@ async fn deliver_recording_bytes(
         _ => {
             let sent = context.stream().send_bytes(&bytes).await;
             if sent < size {
-                let error = if context.cancellation().is_cancelled() {
+                let error = if context.is_cancelled() {
                     SaveError::Cancelled
                 } else {
                     SaveError::Source {
@@ -540,7 +541,7 @@ async fn written(
     path: String,
 ) -> Result<(), CallError> {
     let owner = Arc::clone(context.engine().owner());
-    let token = context.cancellation().clone();
+    let token = context.child_cancellation();
     let target = PathBuf::from(&path);
     owner
         .blocking(move || run_files::save(&source, &target, &|| token.is_cancelled()))
@@ -568,8 +569,8 @@ pub async fn send_kept(
     let unreadable = |error: std::io::Error| {
         save_error(
             SaveError::Source {
-                reason: run_files::reason_of(error.kind()),
-                os_code: error.raw_os_error().and_then(run_files::os_code),
+                reason: reason_of(error.kind()),
+                os_code: error.raw_os_error().and_then(os_code),
                 message: format!("could not read the kept file: {error}"),
             },
             "",

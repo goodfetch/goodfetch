@@ -1,12 +1,15 @@
 // Modified by Goodfetch (2026-11-05): `get_node_matching_string` copies an
 // attribute's text with `push_slice` instead of `push_tendril`, so it builds
 // whether dom_query's tendrils are atomic or not (#2109).
+// Modified by Goodfetch (2026-12-04): `is_phrasing_content` is iterative so
+// deeply nested `<a>`/`<del>`/`<ins>` trees cannot overflow the stack; unused
+// `text_density` replaced by `prep_article`'s linear bottom-up summary pass.
 use std::collections::HashSet;
 
 use foldhash::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
-use dom_query::{NodeId, NodeRef, Selection};
+use dom_query::{NodeId, NodeRef};
 
 use tendril::StrTendril;
 
@@ -40,25 +43,36 @@ pub(crate) fn text_similarity(text_a: &str, text_b: &str) -> f64 {
 }
 
 pub(crate) fn is_phrasing_content(node: &NodeRef) -> bool {
-    if node.is_text() {
-        return true;
-    }
+    let mut stack = vec![*node];
+    while let Some(curr) = stack.pop() {
+        if curr.is_text() {
+            continue;
+        }
 
-    // only elements has a node name
-    let Some(qual_name) = node.qual_name_ref() else {
+        // only elements have a node name
+        let Some(qual_name) = curr.qual_name_ref() else {
+            return false;
+        };
+        let node_name = qual_name.local.as_ref();
+        if PHRASING_ELEMS.contains(node_name) {
+            continue;
+        }
+
+        if matches!(node_name, "a" | "del" | "ins") {
+            // There is no big sense to consider link content as phrasing content if they don't have children.
+            let mut has_child = false;
+            for child in curr.children_it(false) {
+                has_child = true;
+                stack.push(child);
+            }
+            if !has_child {
+                return false;
+            }
+            continue;
+        }
         return false;
-    };
-    let node_name = qual_name.local.as_ref();
-    if PHRASING_ELEMS.contains(node_name) {
-        return true;
     }
-
-    if matches!(node_name, "a" | "del" | "ins") {
-        // There is no big sense to consider link content as phrasing content if they doesn't have children element.
-        let children = node.children();
-        return !children.is_empty() && children.into_iter().all(|n| is_phrasing_content(&n));
-    }
-    false
+    true
 }
 
 pub(crate) fn is_whitespace(node: &NodeRef) -> bool {
@@ -75,26 +89,6 @@ where
 {
     let max_depth = max_depth.map(|max_depth| if max_depth == 0 { 3 } else { max_depth });
     node.ancestors_it(max_depth).any(|a| filter_fn(&a))
-}
-
-pub(crate) fn text_density(node: &NodeRef, selector: &str, char_count: Option<usize>) -> f32 {
-    let sel = Selection::from(*node).select(selector);
-    let sel_nodes = sel.nodes();
-
-    let children_length: f32 = sel_nodes
-        .iter()
-        .map(|n| n.normalized_char_count())
-        .sum::<usize>() as f32;
-
-    if children_length == 0.0 {
-        return 0.0;
-    }
-    let text_length = char_count.unwrap_or_else(|| node.normalized_char_count()) as f32;
-
-    if text_length == 0.0 {
-        return 0.0;
-    }
-    children_length / text_length
 }
 
 pub(crate) fn normalize_spaces(text: &str) -> String {

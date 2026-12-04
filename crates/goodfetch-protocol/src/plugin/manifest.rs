@@ -52,7 +52,11 @@ pub struct PluginManifest {
     pub protocol: PluginProtocolRange,
     /// The JSON Schema of its settings, which the engine validates them
     /// against and the CLI and MCP take the fields of.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::jsonrpc::deserialize_option_plain_value"
+    )]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub settings_schema: Option<serde_json::Value>,
     /// The language runtime it runs on, which the engine provides from its

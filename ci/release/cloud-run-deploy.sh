@@ -281,7 +281,7 @@ fi
 
 echo "Running Foxhound smoke crawl against ${pg_url} via /v1/rpc..."
 foxhound_crawl_payload=$(jq -cn --arg url "${pg_url}/" \
-  '{jsonrpc:"2.0",id":4,method:"crawl.start",params:{seeds:[{url:$url}]}}')
+  '{jsonrpc:"2.0",id:4,method:"crawl.start",params:{seeds:[{url:$url}]}}')
 foxhound_crawl=$(rpc_call "$foxhound_url" "foxhound" "$id_token" "$foxhound_crawl_payload")
 if ! printf '%s' "$foxhound_crawl" | jq -e '.result != null and .error == null' >/dev/null 2>&1; then
   echo "error: Foxhound smoke crawl failed: ${foxhound_crawl}" >&2

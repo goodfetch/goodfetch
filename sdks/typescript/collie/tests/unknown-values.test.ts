@@ -134,7 +134,7 @@ async function checkPlayed(
   );
 }
 
-describe("A Collie Connection on the Scripted engine", () => {
+describe("A Collie Connection on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "keeps each value a newer engine sends as it was sent, raising nothing of its own",
     {

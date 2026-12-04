@@ -1,0 +1,43 @@
+# Tracked registry of `target/` top-level entries preserved across local gate
+# worktree checkouts (`ci/gate-worktree.sh`, spec #4301 / #4303).
+#
+# One entry name per line; comments (`# ...`) and blank lines are ignored.
+# Ephemeral gate outputs (junit, nextest, tlc, steps, logs, skipped.txt,
+# clippy-excluded) and Miri/Loom target directories (miri, loom) are
+# intentionally excluded so every gate starts from a clean slate for them.
+
+# Cargo's cache tag and host build profiles
+CACHEDIR.TAG
+debug
+release
+ci-test
+msrv
+
+# Perf and stress base builds / listings, reference cache, and local checkpoints
+perf-base
+perf-base-tree
+perf-reference
+perf-reference-cache.json
+perf-checkpoints.jsonl
+stress-base
+stress-listings
+
+# Test fixture temp builds and SHA-256-verified TLA+ tools
+tmp
+tla-tools
+
+# Preserved cross-target Cargo build folders (invalidated via external-input
+# stamps in `ci/target-stamp.sh` when toolchain/container inputs change)
+musl-check
+windows-check
+aarch64-apple-darwin
+
+# Extracted docs code samples (selectively updated in place to preserve mtimes;
+# per-run runner counts live separately in `target/docs-samples-counts`, which
+# is intentionally excluded so every gate starts with a clean counts directory)
+docs-samples
+
+# Counts Callgrind-named bench build, simulation build, and trybuild compile-fail cache
+goodfetch_callgrind_names
+simulation
+tests

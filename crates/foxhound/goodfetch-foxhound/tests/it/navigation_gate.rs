@@ -1063,7 +1063,10 @@ fn goto_declaring(host: &str, path: &str, site_preferences: &Value) -> (Value, V
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
     let reserved = proving_ground.url(host, path);
-    let more = json!({ "site_preferences": site_preferences });
+    let more = json!({
+        "site_preferences": site_preferences,
+        "consent": { "handling": "off" },
+    });
 
     let (mut went, mut text) = (Value::Null, Value::Null);
     let report = crawl_with(
@@ -1200,7 +1203,10 @@ fn on_the_served_page(
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
-    let more = json!({ "site_preferences": site_preferences });
+    let more = json!({
+        "site_preferences": site_preferences,
+        "consent": { "handling": "off" },
+    });
     let calls = calls(&proving_ground);
 
     let (mut answers, mut blank) = (Vec::new(), Value::Null);
@@ -1716,7 +1722,7 @@ fn code(answer: &Value) -> Value {
 /// handler starts the Run's browser before the handler under test is
 /// leased ([`warm_up_the_browser`]).
 ///
-/// Covers: story:5-135, error:attempt_ended, setting:timeout.handler, setting:crawl.retry.max, operation:page.goto, operation:page.request, operation:locator.click, operation:run.new_page
+/// Covers: story:5-135, story:3-42, error:attempt_ended, setting:timeout.handler, setting:crawl.retry.max, operation:page.goto, operation:page.request, operation:locator.click, operation:run.new_page
 #[test]
 fn a_handlers_page_past_its_work_items_lease_sends_nothing_more() {
     let env = TestEnv::new();

@@ -33,8 +33,8 @@
 //! sheds a browser under a Session that is opening its first page.
 //!
 //! Size: one concern, a Run's browsers and the seats its Sessions hold in
-//! them, kept whole so seating, recycling, moving and closing run through
-//! one seat actor in arrival order.
+//! them, kept whole so seating, recycling, moving, evacuating and closing run
+//! one whole operation at a time through one seat actor.
 
 mod rules;
 
@@ -222,6 +222,26 @@ struct Browsers {
     running: BTreeMap<std::path::PathBuf, Arc<BorrowedBrowser>>,
 }
 
+/// Handle by which a closing browser asks a seated Session's place actor to
+/// evacuate it without holding a strong reference to the seat.
+#[derive(Clone)]
+struct Evacuator {
+    tx: mpsc::WeakSender<(u64, oneshot::Sender<()>)>,
+}
+
+impl Evacuator {
+    async fn evacuate(&self, number: u64) {
+        let Some(tx) = self.tx.upgrade() else {
+            return;
+        };
+        let (answer, answered) = oneshot::channel();
+        if tx.send((number, answer)).await.is_ok() {
+            // An actor that ended holds no context to evacuate.
+            let _ = answered.await;
+        }
+    }
+}
+
 /// A browser of the pool.
 struct Pooled {
     browser: Arc<LocalBrowser>,
@@ -230,7 +250,7 @@ struct Pooled {
     /// How it shows its pages.
     window: Window,
     /// The seats in it, by their number.
-    seated: BTreeMap<u64, Weak<SeatShared>>,
+    seated: BTreeMap<u64, Evacuator>,
     /// Requests served, open-page high-water mark, warm-up and footprint.
     usage: Use,
     /// Its open pages, by the number of the seat that opened each.
@@ -388,7 +408,7 @@ impl Pool {
             };
             drop(browser);
             // A panicked browser's loss is its panic watch's to tell.
-            if !behind.tasks().has_panicked() {
+            if !behind.has_panicked() {
                 pool.lost(LostAt::Browser(number), lost).await;
             }
         });
@@ -413,7 +433,7 @@ impl Pool {
             };
             drop(browser);
             // A panicked browser's loss is its panic watch's to tell.
-            if !behind.tasks().has_panicked() {
+            if !behind.has_panicked() {
                 pool.lost(LostAt::Borrowed { seat }, lost).await;
             }
         });
@@ -432,18 +452,11 @@ impl Pool {
         let run = Arc::clone(&self.shared.run);
         let span = run.identity.span().clone();
         let stopping = run.identity.owner().child_token();
-        let closed = browser.tasks().child_token();
         let task = async move {
-            tokio::select! {
-                biased;
-                () = stopping.cancelled() => return,
-                () = browser.tasks().panicked() => {}
-                () = closed.cancelled() => return,
-            }
-            let error = browser_panicked(
-                run.identity.metrics(),
-                browser.tasks().panicked_crash_report(),
-            );
+            let Some(crash_report) = browser.wait_for_panic(stopping).await else {
+                return;
+            };
+            let error = browser_panicked(run.identity.metrics(), crash_report.as_deref());
             tracing::error!(
                 ?at,
                 %error,
@@ -622,219 +635,51 @@ impl Pool {
         }))
     }
 
-    /// A seat for a Session whose requests leave through `egress`, its
-    /// proxy and its egress relay, and whose pages run under `emulation` in
-    /// every browser it is seated in, placed under `placement` on its first
-    /// use, in browsers that show its pages as `window` says. Its place actor
-    /// and its pages' readers are tasks of `tasks`, its Session's owner.
-    pub(crate) fn seat(
-        &self,
-        placement: (BrowserPlacement, Window),
-        egress: SessionEgress,
-        emulation: SessionEmulation,
-        tasks: TaskStarter,
-    ) -> Seat {
-        self.seat_of(
-            (placement, egress, emulation),
-            None,
-            Carried::default(),
-            tasks,
-        )
+    fn run(&self) -> &Arc<BrowserRun> {
+        &self.shared.run
     }
 
-    /// A seat for a Session reopened from run state, carrying `carried`
-    /// cookies and `localStorage` into the first browser context it opens
-    /// (ADRs 0092, 0102).
-    pub(crate) fn seat_with_carried(
-        &self,
-        placement: (BrowserPlacement, Window),
-        egress: SessionEgress,
-        emulation: SessionEmulation,
-        carried: Carried,
-        tasks: TaskStarter,
-    ) -> Seat {
-        self.seat_of((placement, egress, emulation), None, carried, tasks)
+    fn allocate_seat(&self) -> u64 {
+        let mut browsers = lock(&self.shared.browsers);
+        browsers.seats += 1;
+        browsers.seats
     }
 
-    /// A seat for a Session on an engine-managed loopback CDP server (such
-    /// as `lightpanda serve`, issue 1653): never enters Chromium's pool,
-    /// creates its own browser context on that server, and closes its
-    /// connection when the Run ends.
-    pub(crate) fn local_cdp_seat(&self, ws_url: String, tasks: TaskStarter) -> Seat {
-        let browser = Arc::new(BorrowedBrowser::new_local(
-            Arc::clone(&self.shared.run),
-            ws_url,
-        ));
-        lock(&self.shared.browsers)
-            .borrowed
-            .push(Arc::clone(&browser));
-        self.seat_of(
-            (
-                (BrowserPlacement::Shared, Window::Headless),
-                SessionEgress::default(),
-                SessionEmulation::borrowed(),
-            ),
-            Some(BorrowedSeat {
-                browser,
-                context: None,
-            }),
-            Carried::default(),
-            tasks,
-        )
+    fn register_borrowed(&self, browser: Arc<BorrowedBrowser>) {
+        lock(&self.shared.browsers).borrowed.push(browser);
     }
 
-    /// A seat for a Session on the Borrowed browser at `cdp_url`, which
-    /// never enters the pool: it is neither recycled, nor counted, nor
-    /// closed (ADR 0056). Its tasks are `tasks`', as [`Pool::seat`]'s.
-    pub(crate) fn borrowed_seat(
-        &self,
-        cdp_url: CdpUrl,
-        egress: SessionEgress,
-        tasks: TaskStarter,
-    ) -> Seat {
-        let browser = Arc::new(BorrowedBrowser::new(
-            Arc::clone(&self.shared.run),
-            BorrowedSource::CdpUrl(cdp_url),
-        ));
-        lock(&self.shared.browsers)
-            .borrowed
-            .push(Arc::clone(&browser));
-        // A Borrowed browser shows its pages as it was started: the window
-        // is never asked for.
-        self.seat_of(
-            (
-                (BrowserPlacement::Shared, Window::Headless),
-                egress,
-                SessionEmulation::borrowed(),
-            ),
-            Some(BorrowedSeat {
-                browser,
-                context: None,
-            }),
-            Carried::default(),
-            tasks,
-        )
-    }
-
-    /// A seat for a Session on a person's running browser (`running_browser`,
-    /// ADR 0056; ticket #742): shares one consented connection per Run per
-    /// user data directory, held for the Run's life, never closing the browser.
-    pub(crate) fn running_browser_seat(
+    fn get_or_register_running(
         &self,
         data_dir: std::path::PathBuf,
         cdp_url: CdpUrl,
-        egress: SessionEgress,
-        tasks: TaskStarter,
-    ) -> Seat {
-        let browser = {
-            let mut browsers = lock(&self.shared.browsers);
-            if let Some(existing) = browsers.running.get(&data_dir)
-                && !existing.is_stopped()
-            {
-                Arc::clone(existing)
-            } else {
-                let created = Arc::new(BorrowedBrowser::new(
-                    Arc::clone(&self.shared.run),
-                    BorrowedSource::CdpUrl(cdp_url),
-                ));
-                browsers.borrowed.push(Arc::clone(&created));
-                browsers.running.insert(data_dir, Arc::clone(&created));
-                created
-            }
-        };
-        self.seat_of(
-            (
-                (BrowserPlacement::Shared, Window::Headless),
-                egress,
-                SessionEmulation::borrowed(),
-            ),
-            Some(BorrowedSeat {
-                browser,
-                context: None,
-            }),
-            Carried::default(),
-            tasks,
-        )
+    ) -> Arc<BorrowedBrowser> {
+        let mut browsers = lock(&self.shared.browsers);
+        if let Some(existing) = browsers.running.get(&data_dir)
+            && !existing.is_stopped()
+        {
+            Arc::clone(existing)
+        } else {
+            let created = Arc::new(BorrowedBrowser::new(
+                Arc::clone(&self.shared.run),
+                BorrowedSource::CdpUrl(cdp_url),
+            ));
+            browsers.borrowed.push(Arc::clone(&created));
+            browsers.running.insert(data_dir, Arc::clone(&created));
+            created
+        }
     }
 
-    /// A seat for a Session on a `run.borrow()` relayed browser in a specific
-    /// browser context (ADRs 0056 and 0089).
-    pub(crate) fn relayed_seat(
+    /// Seats `seat_number` in a browser under `placement`: the first of the Run
+    /// with room, or one launched for it, returning the RAII [`Opening`] guard
+    /// that keeps it non-idle until dropped.
+    fn place(
         &self,
-        browser: Arc<BorrowedBrowser>,
-        borrowed_context: Option<(String, bool)>,
-        egress: SessionEgress,
-        tasks: TaskStarter,
-    ) -> Seat {
-        lock(&self.shared.browsers)
-            .borrowed
-            .push(Arc::clone(&browser));
-        self.seat_of(
-            (
-                (BrowserPlacement::Shared, Window::Headless),
-                egress,
-                SessionEmulation::borrowed(),
-            ),
-            Some(BorrowedSeat {
-                browser,
-                context: borrowed_context,
-            }),
-            Carried::default(),
-            tasks,
-        )
-    }
-
-    fn seat_of(
-        &self,
-        ((placement, window), egress, emulation): (
-            (BrowserPlacement, Window),
-            SessionEgress,
-            SessionEmulation,
-        ),
-        borrowed: Option<BorrowedSeat>,
-        carried: Carried,
-        tasks: TaskStarter,
-    ) -> Seat {
-        let number = {
-            let mut browsers = lock(&self.shared.browsers);
-            browsers.seats += 1;
-            browsers.seats
-        };
-        let origins = Origins::default();
-        origins.seed(carried.origins());
-        let (place, commands) = mpsc::channel(PLACE_COMMANDS);
-        let (borrowed_browser, borrowed_context) = match borrowed {
-            Some(BorrowedSeat { browser, context }) => (Some(browser), context),
-            None => (None, None),
-        };
-        let shared = Arc::new(SeatShared {
-            pool: self.clone(),
-            number,
-            placement,
-            window,
-            egress,
-            emulation,
-            borrowed: borrowed_browser.clone(),
-            relayed_browsers: SyncMutex::new(borrowed_browser.into_iter().collect()),
-            borrowed_context,
-            origins,
-            place,
-            tasks,
-        });
-        let ended = shared.tasks.child_token();
-        shared.spawn(keep_place(
-            Arc::downgrade(&shared),
-            commands,
-            carried,
-            ended,
-        ));
-        Seat { shared }
-    }
-
-    /// Seats `seat` in a browser under `placement`: the first of the Run
-    /// with room, or one launched for it, which is not idle until the
-    /// returned [`Opening`] drops.
-    fn place(&self, seat: &Arc<SeatShared>) -> (u64, Arc<LocalBrowser>, Opening) {
+        seat_number: u64,
+        placement: &BrowserPlacement,
+        window: Window,
+        evacuator: Evacuator,
+    ) -> (u64, Arc<LocalBrowser>, Opening) {
         let mut browsers = lock(&self.shared.browsers);
         let found = rules::place(
             browsers.list.iter().map(|(number, pooled)| {
@@ -850,7 +695,7 @@ impl Pool {
                     },
                 )
             }),
-            (seat.placement.rule(), seat.window),
+            (placement.rule(), window),
             &self.shared.limits,
         );
         let number = found.unwrap_or_else(|| {
@@ -863,12 +708,12 @@ impl Pool {
                         (Arc::clone(&self.shared.run), self.shared.launcher.clone()),
                         self.shared.home.clone(),
                         self.shared.pins.clone(),
-                        (number, seat.window),
+                        (number, window),
                         self.shared.authority.clone(),
-                        (seat.placement.gpc(), seat.placement.profile().cloned()),
+                        (placement.gpc(), placement.profile().cloned()),
                     )),
-                    own: seat.placement.rule() == Placement::OwnProcess,
-                    window: seat.window,
+                    own: placement.rule() == Placement::OwnProcess,
+                    window,
                     seated: BTreeMap::new(),
                     usage: Use::default(),
                     open: BTreeMap::new(),
@@ -888,20 +733,25 @@ impl Pool {
             .list
             .get_mut(&number)
             .expect("invariant: the browser was just found or made");
-        pooled.seated.insert(seat.number, Arc::downgrade(seat));
+        pooled.seated.insert(seat_number, evacuator);
         let browser = Arc::clone(&pooled.browser);
-        let opening = self.opening_in(&mut browsers, number);
+        Self::begin_opening_in(&mut browsers, number);
         self.settle(&mut browsers, number);
-        (number, browser, opening)
+        (
+            number,
+            browser,
+            Opening {
+                pool: self.clone(),
+                number,
+            },
+        )
     }
 
-    /// A Session is seated in the browser `number` or opens a page there:
-    /// the browser is not idle, nor does it close, until the value drops.
-    fn opening(&self, number: u64) -> Opening {
-        self.opening_in(&mut lock(&self.shared.browsers), number)
+    fn begin_opening(&self, number: u64) {
+        Self::begin_opening_in(&mut lock(&self.shared.browsers), number);
     }
 
-    fn opening_in(&self, browsers: &mut Browsers, number: u64) -> Opening {
+    fn begin_opening_in(browsers: &mut Browsers, number: u64) {
         if let Some(pooled) = browsers.list.get_mut(&number) {
             if pooled.open_pages() == 0 && pooled.opening == 0 {
                 pooled.busy += 1;
@@ -909,10 +759,65 @@ impl Pool {
             pooled.opening += 1;
             pooled.report();
         }
-        Opening {
-            pool: self.clone(),
-            number,
+    }
+
+    fn end_opening_on_drop(&self, number: u64) {
+        let Some(mut browsers) = self.shared.browsers.lock_on_drop() else {
+            return;
+        };
+        if let Some(pooled) = browsers.list.get_mut(&number) {
+            pooled.opening -= 1;
         }
+        self.settle(&mut browsers, number);
+    }
+
+    fn is_browser_recycled(&self, number: u64) -> bool {
+        lock(&self.shared.browsers)
+            .list
+            .get(&number)
+            .is_none_or(|pooled| pooled.stage != Stage::Serving)
+    }
+
+    fn record_request_served(&self, number: u64) {
+        let mut browsers = lock(&self.shared.browsers);
+        if let Some(pooled) = browsers.list.get_mut(&number) {
+            let open_pages = pooled.open_pages();
+            pooled.usage.record_request(open_pages);
+            pooled.report();
+        }
+        self.judge_pages(&mut browsers, number);
+    }
+
+    fn begin_hold(&self, number: u64, by: PageHold) {
+        let mut browsers = lock(&self.shared.browsers);
+        if let Some(pooled) = browsers.list.get_mut(&number) {
+            pooled.held += 1;
+            if by == PageHold::Person {
+                pooled.persons += 1;
+            }
+            pooled.report();
+        }
+    }
+
+    fn end_hold_on_drop(&self, number: u64, by: PageHold) {
+        let Some(mut browsers) = self.shared.browsers.lock_on_drop() else {
+            return;
+        };
+        if let Some(pooled) = browsers.list.get_mut(&number) {
+            pooled.held -= 1;
+            if by == PageHold::Person {
+                pooled.persons -= 1;
+            }
+        }
+        self.settle(&mut browsers, number);
+    }
+
+    #[cfg(test)]
+    fn browser(&self, number: u64) -> Option<Arc<LocalBrowser>> {
+        lock(&self.shared.browsers)
+            .list
+            .get(&number)
+            .map(|pooled| Arc::clone(&pooled.browser))
     }
 
     /// How many browsers of the Run are currently draining (retiring or closing).
@@ -1043,8 +948,8 @@ impl Pool {
         Stage::Retiring
     }
 
-    /// A page of the seat `seat` opens in the browser `number`.
-    fn page_opening(&self, number: u64, seat: u64) -> InBrowser {
+    /// Records a page of the seat `seat` opening in the browser `number`.
+    fn page_opening_started(&self, number: u64, seat: u64) {
         let mut browsers = lock(&self.shared.browsers);
         if let Some(pooled) = browsers.list.get_mut(&number) {
             if pooled.open_pages() == 0 {
@@ -1056,17 +961,6 @@ impl Pool {
             pooled.report();
         }
         self.judge_pages(&mut browsers, number);
-        #[expect(
-            clippy::disallowed_types,
-            reason = "active hold count on one page, never paired with any lock (ADR 0060)"
-        )]
-        let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        InBrowser {
-            pool: self.clone(),
-            number,
-            seat,
-            holds,
-        }
     }
 
     /// A page of the seat `seat` in the browser `number` closed.
@@ -1253,10 +1147,10 @@ impl Pool {
     /// answers once the browser's owner stopped: the browser is gone, and
     /// every task it started ended (ADR 0146).
     async fn close(&self, number: u64) {
-        let seated: Vec<Arc<SeatShared>> = lock(&self.shared.browsers)
+        let seated: Vec<Evacuator> = lock(&self.shared.browsers)
             .list
             .get(&number)
-            .map(|pooled| pooled.seated.values().filter_map(Weak::upgrade).collect())
+            .map(|pooled| pooled.seated.values().cloned().collect())
             .unwrap_or_default();
         for seat in seated {
             seat.evacuate(number).await;
@@ -1304,6 +1198,21 @@ pub(crate) struct InBrowser {
 }
 
 impl InBrowser {
+    fn begin(pool: Pool, number: u64, seat: u64) -> Self {
+        pool.page_opening_started(number, seat);
+        #[expect(
+            clippy::disallowed_types,
+            reason = "active hold count on one page, never paired with any lock (ADR 0060)"
+        )]
+        let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        Self {
+            pool,
+            number,
+            seat,
+            holds,
+        }
+    }
+
     /// The number of the page's browser in its Run's pool.
     pub(crate) fn browser(&self) -> u64 {
         self.number
@@ -1323,10 +1232,7 @@ impl InBrowser {
         if self.number == BORROWED {
             return false;
         }
-        lock(&self.pool.shared.browsers)
-            .list
-            .get(&self.number)
-            .is_none_or(|pooled| pooled.stage != Stage::Serving)
+        self.pool.is_browser_recycled(self.number)
     }
 
     /// Counts one more request served on this page's browser (ADR 0143:
@@ -1335,13 +1241,7 @@ impl InBrowser {
         if self.number == BORROWED {
             return;
         }
-        let mut browsers = lock(&self.pool.shared.browsers);
-        if let Some(pooled) = browsers.list.get_mut(&self.number) {
-            let open_pages = pooled.open_pages();
-            pooled.usage.record_request(open_pages);
-            pooled.report();
-        }
-        self.pool.judge_pages(&mut browsers, self.number);
+        self.pool.record_request_served(self.number);
     }
 
     /// Holds the page's browser from being recycled or shed until the
@@ -1350,14 +1250,7 @@ impl InBrowser {
     /// by `PageHold::Person`, whose Run the governor's last resort stops
     /// last (ADR 0040).
     pub(crate) fn hold(&self, by: PageHold) -> Hold {
-        let mut browsers = lock(&self.pool.shared.browsers);
-        if let Some(pooled) = browsers.list.get_mut(&self.number) {
-            pooled.held += 1;
-            if by == PageHold::Person {
-                pooled.persons += 1;
-            }
-            pooled.report();
-        }
+        self.pool.begin_hold(self.number, by);
         self.holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Hold {
             pool: self.pool.clone(),
@@ -1381,15 +1274,16 @@ struct Opening {
     number: u64,
 }
 
+impl Opening {
+    fn begin(pool: Pool, number: u64) -> Self {
+        pool.begin_opening(number);
+        Self { pool, number }
+    }
+}
+
 impl Drop for Opening {
     fn drop(&mut self) {
-        let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
-            return;
-        };
-        if let Some(pooled) = browsers.list.get_mut(&self.number) {
-            pooled.opening -= 1;
-        }
-        self.pool.settle(&mut browsers, self.number);
+        self.pool.end_opening_on_drop(self.number);
     }
 }
 
@@ -1409,16 +1303,7 @@ impl Drop for Hold {
     fn drop(&mut self) {
         self.page_holds
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
-            return;
-        };
-        if let Some(pooled) = browsers.list.get_mut(&self.number) {
-            pooled.held -= 1;
-            if self.by == PageHold::Person {
-                pooled.persons -= 1;
-            }
-        }
-        self.pool.settle(&mut browsers, self.number);
+        self.pool.end_hold_on_drop(self.number, self.by);
     }
 }
 
@@ -1458,8 +1343,11 @@ struct SeatShared {
     /// The actor that alone holds its [`Place`] (STYLE.md: state with one
     /// owner is an actor): seating it, moving it out of a recycled browser,
     /// closing it and evacuating a closing browser each run whole, one at a
-    /// time, in the order they were asked.
+    /// time, draining queued evacuations deterministically ahead of commands.
     place: mpsc::Sender<PlaceCommand>,
+    /// Keepalive sender for browser-close evacuation notifications; browsers
+    /// hold weak handles ([`Evacuator`]) downgraded from this sender.
+    evacuate: mpsc::Sender<(u64, oneshot::Sender<()>)>,
     /// Its Session's owner's starting side, on which its place actor and
     /// its pages' readers run, in its Run's span: its Session's end stops
     /// them (ADR 0146).
@@ -1548,8 +1436,6 @@ enum PlaceCommand {
     IsIn(u64, oneshot::Sender<bool>),
     /// Take its browser contexts out of its place, for its closing.
     Close(oneshot::Sender<Contexts>),
-    /// The browser of this number closes.
-    Evacuate(u64, oneshot::Sender<()>),
 }
 
 /// A seat's browser contexts: the one it is seated in, and those it left
@@ -1593,6 +1479,195 @@ fn place_closed() -> CallError {
 }
 
 impl Seat {
+    /// A seat for a Session whose requests leave through `egress`, its
+    /// proxy and its egress relay, and whose pages run under `emulation` in
+    /// every browser it is seated in, placed under `placement` on its first
+    /// use, in browsers that show its pages as `window` says. Its place actor
+    /// and its pages' readers are tasks of `tasks`, its Session's owner.
+    pub(crate) fn new(
+        pool: &Pool,
+        placement: (BrowserPlacement, Window),
+        egress: SessionEgress,
+        emulation: SessionEmulation,
+        tasks: TaskStarter,
+    ) -> Self {
+        Self::of(
+            pool,
+            (placement, egress, emulation),
+            None,
+            Carried::default(),
+            tasks,
+        )
+    }
+
+    /// A seat for a Session reopened from run state, carrying `carried`
+    /// cookies and `localStorage` into the first browser context it opens
+    /// (ADRs 0092, 0102).
+    pub(crate) fn with_carried(
+        pool: &Pool,
+        placement: (BrowserPlacement, Window),
+        egress: SessionEgress,
+        emulation: SessionEmulation,
+        carried: Carried,
+        tasks: TaskStarter,
+    ) -> Self {
+        Self::of(pool, (placement, egress, emulation), None, carried, tasks)
+    }
+
+    /// A seat for a Session on an engine-managed loopback CDP server (such
+    /// as `lightpanda serve`, issue 1653): never enters Chromium's pool,
+    /// creates its own browser context on that server, and closes its
+    /// connection when the Run ends.
+    pub(crate) fn local_cdp(pool: &Pool, ws_url: String, tasks: TaskStarter) -> Self {
+        let browser = Arc::new(BorrowedBrowser::new_local(Arc::clone(pool.run()), ws_url));
+        pool.register_borrowed(Arc::clone(&browser));
+        Self::of(
+            pool,
+            (
+                (BrowserPlacement::Shared, Window::Headless),
+                SessionEgress::default(),
+                SessionEmulation::borrowed(),
+            ),
+            Some(BorrowedSeat {
+                browser,
+                context: None,
+            }),
+            Carried::default(),
+            tasks,
+        )
+    }
+
+    /// A seat for a Session on the Borrowed browser at `cdp_url`, which
+    /// never enters the pool: it is neither recycled, nor counted, nor
+    /// closed (ADR 0056). Its tasks are `tasks`', as [`Seat::new`]'s.
+    pub(crate) fn borrowed(
+        pool: &Pool,
+        cdp_url: CdpUrl,
+        egress: SessionEgress,
+        tasks: TaskStarter,
+    ) -> Self {
+        let browser = Arc::new(BorrowedBrowser::new(
+            Arc::clone(pool.run()),
+            BorrowedSource::CdpUrl(cdp_url),
+        ));
+        pool.register_borrowed(Arc::clone(&browser));
+        // A Borrowed browser shows its pages as it was started: the window
+        // is never asked for.
+        Self::of(
+            pool,
+            (
+                (BrowserPlacement::Shared, Window::Headless),
+                egress,
+                SessionEmulation::borrowed(),
+            ),
+            Some(BorrowedSeat {
+                browser,
+                context: None,
+            }),
+            Carried::default(),
+            tasks,
+        )
+    }
+
+    /// A seat for a Session on a person's running browser (`running_browser`,
+    /// ADR 0056; ticket #742): shares one consented connection per Run per
+    /// user data directory, held for the Run's life, never closing the browser.
+    pub(crate) fn running_browser(
+        pool: &Pool,
+        data_dir: std::path::PathBuf,
+        cdp_url: CdpUrl,
+        egress: SessionEgress,
+        tasks: TaskStarter,
+    ) -> Self {
+        let browser = pool.get_or_register_running(data_dir, cdp_url);
+        Self::of(
+            pool,
+            (
+                (BrowserPlacement::Shared, Window::Headless),
+                egress,
+                SessionEmulation::borrowed(),
+            ),
+            Some(BorrowedSeat {
+                browser,
+                context: None,
+            }),
+            Carried::default(),
+            tasks,
+        )
+    }
+
+    /// A seat for a Session on a `run.borrow()` relayed browser in a specific
+    /// browser context (ADRs 0056 and 0089).
+    pub(crate) fn relayed(
+        pool: &Pool,
+        browser: Arc<BorrowedBrowser>,
+        borrowed_context: Option<(String, bool)>,
+        egress: SessionEgress,
+        tasks: TaskStarter,
+    ) -> Self {
+        pool.register_borrowed(Arc::clone(&browser));
+        Self::of(
+            pool,
+            (
+                (BrowserPlacement::Shared, Window::Headless),
+                egress,
+                SessionEmulation::borrowed(),
+            ),
+            Some(BorrowedSeat {
+                browser,
+                context: borrowed_context,
+            }),
+            Carried::default(),
+            tasks,
+        )
+    }
+
+    fn of(
+        pool: &Pool,
+        ((placement, window), egress, emulation): (
+            (BrowserPlacement, Window),
+            SessionEgress,
+            SessionEmulation,
+        ),
+        borrowed: Option<BorrowedSeat>,
+        carried: Carried,
+        tasks: TaskStarter,
+    ) -> Self {
+        let number = pool.allocate_seat();
+        let origins = Origins::default();
+        origins.seed(carried.origins());
+        let (place, commands) = mpsc::channel(PLACE_COMMANDS);
+        let (evacuate, evacuations) = mpsc::channel(PLACE_COMMANDS);
+        let (borrowed_browser, borrowed_context) = match borrowed {
+            Some(BorrowedSeat { browser, context }) => (Some(browser), context),
+            None => (None, None),
+        };
+        let shared = Arc::new(SeatShared {
+            pool: pool.clone(),
+            number,
+            placement,
+            window,
+            egress,
+            emulation,
+            borrowed: borrowed_browser.clone(),
+            relayed_browsers: SyncMutex::new(borrowed_browser.into_iter().collect()),
+            borrowed_context,
+            origins,
+            place,
+            evacuate,
+            tasks,
+        });
+        let ended = shared.tasks.child_token();
+        shared.spawn(keep_place(
+            Arc::downgrade(&shared),
+            commands,
+            evacuations,
+            carried,
+            ended,
+        ));
+        Self { shared }
+    }
+
     /// Makes the Session's browser context, launching a browser first when
     /// none of the Run has room: a missing build or a browser that does
     /// not start raises its code here.
@@ -1642,7 +1717,7 @@ impl Seat {
         budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
         let (number, driver, opening) = self.shared.seated_for_page(opens, budget).await?;
-        let in_browser = self.shared.pool.page_opening(number, self.shared.number);
+        let in_browser = InBrowser::begin(self.shared.pool.clone(), number, self.shared.number);
         drop(opening);
         let page = match opens {
             Opens::ProgramPage => {
@@ -1671,9 +1746,7 @@ impl Seat {
     /// Registers an additional `run.borrow()` relayed browser sharing this
     /// Session's context so ending an earlier borrow does not kill the Session.
     pub(crate) fn add_relayed_browser(&self, browser: Arc<BorrowedBrowser>) {
-        lock(&self.shared.pool.shared.browsers)
-            .borrowed
-            .push(Arc::clone(&browser));
+        self.shared.pool.register_borrowed(Arc::clone(&browser));
         lock(&self.shared.relayed_browsers).push(browser);
     }
 
@@ -1696,7 +1769,7 @@ impl Seat {
             self.shared.borrowed_context.clone(),
         );
         driver.open().await?;
-        let in_browser = self.shared.pool.page_opening(BORROWED, self.shared.number);
+        let in_browser = InBrowser::begin(self.shared.pool.clone(), BORROWED, self.shared.number);
         let page = driver.attach_existing_page(target_id).await?;
         self.shared.read(&page);
         Ok((page, in_browser))
@@ -1706,7 +1779,7 @@ impl Seat {
     /// browser `number`, its opener's: it counts there as a page the
     /// Session opened, and its documents' origins are carried as theirs.
     pub(crate) fn popup_in(&self, number: u64, popup: &PageDriver) -> InBrowser {
-        let in_browser = self.shared.pool.page_opening(number, self.shared.number);
+        let in_browser = InBrowser::begin(self.shared.pool.clone(), number, self.shared.number);
         self.shared.read(popup);
         in_browser
     }
@@ -1833,10 +1906,7 @@ impl Seat {
 impl Seat {
     /// The pool's browser `number`, while the pool holds it.
     pub(crate) fn browser(&self, number: u64) -> Option<Arc<LocalBrowser>> {
-        lock(&self.shared.pool.shared.browsers)
-            .list
-            .get(&number)
-            .map(|pooled| Arc::clone(&pooled.browser))
+        self.shared.pool.browser(number)
     }
 }
 
@@ -1927,8 +1997,8 @@ impl SeatShared {
     /// ends with its Session, as its close does, or with its Run, whose
     /// stop the ask then fails as.
     fn place_ended(&self) -> CallError {
-        if self.pool.shared.run.identity.owner().is_cancelled() {
-            crate::errors::run_stopped(&self.pool.shared.run.identity)
+        if self.pool.run().identity.owner().is_cancelled() {
+            crate::errors::run_stopped(&self.pool.run().identity)
         } else {
             place_closed()
         }
@@ -1939,7 +2009,7 @@ impl SeatShared {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let span = self.pool.shared.run.identity.span().clone();
+        let span = self.pool.run().identity.span().clone();
         self.tasks.spawn(task.instrument(span));
     }
 
@@ -1954,64 +2024,56 @@ impl SeatShared {
             }
         });
     }
-
-    /// The browser `number` closes: the Session leaves it if seated there,
-    /// and its contexts left there go with it.
-    async fn evacuate(&self, number: u64) {
-        let (answer, answered) = oneshot::channel();
-        if self
-            .place
-            .send(PlaceCommand::Evacuate(number, answer))
-            .await
-            .is_ok()
-        {
-            // An actor that ended holds no context to evacuate.
-            let _ = answered.await;
-        }
-    }
 }
 
 /// The place actor of the seat `seat`: it alone holds the seat's
-/// [`Place`], and answers `commands` one at a time until the seat is
-/// dropped or `ended` is cancelled, as its Session's owner is at its end
-/// or its Run's.
+/// [`Place`], and answers `commands` and `evacuations` one at a time until
+/// the seat is dropped or `ended` is cancelled, as its Session's owner is at
+/// its end or its Run's.
 async fn keep_place(
     seat: Weak<SeatShared>,
     mut commands: mpsc::Receiver<PlaceCommand>,
+    mut evacuations: mpsc::Receiver<(u64, oneshot::Sender<()>)>,
     carried: Carried,
     ended: CancellationToken,
 ) {
+    enum Input {
+        Command(PlaceCommand),
+        Evacuate(u64, oneshot::Sender<()>),
+    }
     let mut place = Place {
         carried,
         ..Place::default()
     };
     loop {
-        let command = tokio::select! {
-            command = commands.recv() => command,
+        let input = tokio::select! {
+            biased;
             () = ended.cancelled() => None,
+            evacuation = evacuations.recv() => evacuation.map(|(n, a)| Input::Evacuate(n, a)),
+            command = commands.recv() => command.map(Input::Command),
         };
-        let Some(command) = command else {
+        let Some(input) = input else {
             break;
         };
         let Some(seat) = seat.upgrade() else {
             break;
         };
-        match command {
+        match input {
             // A seat its Session closed opens no browser context again,
             // whatever asked before the close and arrives after it.
-            PlaceCommand::Seated { answer, .. } if place.closed => {
+            Input::Command(PlaceCommand::Seated { answer, .. }) if place.closed => {
                 let _ = answer.send(Err(place_closed()));
             }
             // Its Session settles the failure into the loss once it reaches
             // it (`SessionLife::settled`).
-            PlaceCommand::Seated { answer, .. } if place.lost.is_some() => {
+            Input::Command(PlaceCommand::Seated { answer, .. }) if place.lost.is_some() => {
                 let _ = answer.send(Err(crate::errors::browser_crashed(None)));
             }
-            PlaceCommand::Seated {
+            Input::Command(PlaceCommand::Seated {
                 opens,
                 budget,
                 mut answer,
-            } => {
+            }) => {
                 if let Some(mut budget) = budget {
                     let seated = tokio::select! {
                         biased;
@@ -2029,16 +2091,16 @@ async fn keep_place(
                     let _ = answer.send(seated.map(|seated| (seated, None)));
                 }
             }
-            PlaceCommand::IsIn(number, answer) => {
+            Input::Command(PlaceCommand::IsIn(number, answer)) => {
                 let seated = place.at.as_ref().is_some_and(|(at, _)| *at == number);
                 let _ = answer.send(seated || place.lost == Some(number));
             }
-            PlaceCommand::Close(answer) => {
+            Input::Command(PlaceCommand::Close(answer)) => {
                 place.closed = true;
                 place.carried = Carried::default();
                 let _ = answer.send((place.at.take(), std::mem::take(&mut place.left)));
             }
-            PlaceCommand::Evacuate(number, answer) => {
+            Input::Evacuate(number, answer) => {
                 place.left.retain(|(left, _)| *left != number);
                 let (here, lost) = place.at.as_ref().map_or((false, false), |(at, driver)| {
                     (*at == number, *at == number && driver.browser_lost())
@@ -2100,7 +2162,11 @@ impl SeatShared {
     ) -> Result<(u64, Driver, Opening), CallError> {
         if let Some((number, driver)) = &place.at {
             if !driver.browser_lost() {
-                return Ok((*number, Arc::clone(driver), self.pool.opening(*number)));
+                return Ok((
+                    *number,
+                    Arc::clone(driver),
+                    Opening::begin(self.pool.clone(), *number),
+                ));
             }
             // If a relayed borrow ended while a sibling borrow is still active
             // in the same context, re-seat on a live sibling relayed browser.
@@ -2119,9 +2185,17 @@ impl SeatShared {
                 within_budget(budget, driver.open_context(&connected)).await??;
                 place.at = Some((BORROWED, Arc::clone(&driver)));
                 self.pool.follow_borrowed(self.number, borrowed);
-                return Ok((BORROWED, driver, self.pool.opening(BORROWED)));
+                return Ok((
+                    BORROWED,
+                    driver,
+                    Opening::begin(self.pool.clone(), BORROWED),
+                ));
             }
-            return Ok((*number, Arc::clone(driver), self.pool.opening(*number)));
+            return Ok((
+                *number,
+                Arc::clone(driver),
+                Opening::begin(self.pool.clone(), *number),
+            ));
         }
         if let Some(borrowed) = &self.borrowed {
             let active = lock(&self.relayed_browsers)
@@ -2139,9 +2213,18 @@ impl SeatShared {
             within_budget(budget, driver.open_context(&connected)).await??;
             place.at = Some((BORROWED, Arc::clone(&driver)));
             self.pool.follow_borrowed(self.number, active);
-            return Ok((BORROWED, driver, self.pool.opening(BORROWED)));
+            return Ok((
+                BORROWED,
+                driver,
+                Opening::begin(self.pool.clone(), BORROWED),
+            ));
         }
-        let (number, browser, opening) = self.pool.place(self);
+        let evacuator = Evacuator {
+            tx: self.evacuate.downgrade(),
+        };
+        let (number, browser, opening) =
+            self.pool
+                .place(self.number, &self.placement, self.window, evacuator);
         let driver = Arc::new(SessionDriver::new(
             Behind::Launched(browser),
             self.egress.clone(),

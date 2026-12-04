@@ -9,9 +9,13 @@ import pytest
 from goodfetch_test_support.docs_samples import (
     DOCS_ORIGIN_PLACEHOLDER,
     DocsSample,
+    active_docs_samples_run_id,
+    docs_samples_counts_dir,
+    filter_samples,
     lint_python_samples,
     proving_ground_docs_origin,
     read_manifest,
+    read_samples_filter_from_env,
     run_python_sample,
     select_samples,
     write_runner_count,
@@ -23,16 +27,28 @@ if TYPE_CHECKING:
     from goodfetch_test_support.environment import TestEnv
     from goodfetch_test_support.proving_ground import ProvingGround
 
+pytestmark = pytest.mark.xdist_group("docs-samples-collie")
+
 REPO_ROOT = Path(__file__).resolve().parents[5]
 MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
 MANIFEST_PATH = MANIFEST_DIR / "manifest.json"
+SAMPLES_FILTER = read_samples_filter_from_env()
 SAMPLES: list[DocsSample] = (
-    select_samples(
-        read_manifest(MANIFEST_PATH), runner="pytest", product="collie", check="run"
+    filter_samples(
+        select_samples(
+            read_manifest(MANIFEST_PATH), runner="pytest", product="collie", check="run"
+        ),
+        SAMPLES_FILTER,
     )
     if MANIFEST_PATH.exists()
     else []
 )
+if SAMPLES_FILTER is not None and not SAMPLES:
+    msg = (
+        "GOODFETCH_DOCS_SAMPLES_FILTER matched 0 Collie Python docs samples "
+        f"(manifest={MANIFEST_PATH})"
+    )
+    raise RuntimeError(msg)
 
 
 @pytest.fixture
@@ -52,12 +68,13 @@ def executed_samples() -> Iterator[set[str]]:
     """Counts executed Collie Python docs samples and writes the runner report."""
     executed: set[str] = set()
     yield executed
-    if MANIFEST_PATH.exists():
+    if SAMPLES_FILTER is None and MANIFEST_PATH.exists():
         write_runner_count(
-            MANIFEST_DIR / "counts" / "pytest-collie.json",
+            docs_samples_counts_dir(REPO_ROOT) / "pytest-collie.json",
             runner="pytest",
             product="collie",
             count=len(executed),
+            run_id=active_docs_samples_run_id(),
         )
 
 

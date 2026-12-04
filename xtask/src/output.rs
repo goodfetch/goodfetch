@@ -30,7 +30,10 @@ pub(crate) fn append(path: &Path, text: &str) -> Result<()> {
 pub(crate) fn line(text: &str) {
     let mut stdout = std::io::stdout().lock();
     // A closed stdout (`xtask … | head`) loses output, never the verdict.
+    // Flush every line so live gate logs and redirected files observe step
+    // boundaries immediately instead of waiting on block-buffered stdout.
     let _ = writeln!(stdout, "{text}");
+    let _ = stdout.flush();
 }
 
 #[expect(

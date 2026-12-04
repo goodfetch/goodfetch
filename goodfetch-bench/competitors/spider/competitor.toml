@@ -1,0 +1,71 @@
+name = "spider"
+display_name = "Spider"
+ecosystem = "rust"
+tier = "core"
+version = "2.53.9"
+lockfile = "Cargo.lock"
+license = "MIT"
+homepage = "https://github.com/spider-rs/spider"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = [
+    "cargo",
+    "build",
+    "--locked",
+    "--release",
+    "--manifest-path",
+    "{dir}/Cargo.toml",
+    "--target-dir",
+    "{target_dir}/competitors/spider-{allocator}",
+]
+
+[run_cmd]
+default = ["{target_dir}/competitors/spider-{allocator}/release/goodfetch-compare-spider{exe_suffix}"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Spider 2.53.9 release build with default system allocator (Base x Matched)."
+
+[profiles.peak_default]
+allocator = "jemalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+build_args = ["--features", "jemalloc"]
+notes = "Spider README recommended tikv-jemallocator promoted to Row::Main under Peak (spec #4144)."
+
+[profiles.peak_matched]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+build_args = ["--features", "mimalloc"]
+notes = "Spider README recommended mimalloc allocator promoted to Row::Main under Peak (spec #4144)."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "HTTP Spider build omits the `chrome` feature; browser rendering runs in dedicated browser arms."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Single-page CDP browser automation is benchmarked against Playwright and Puppeteer/Stagehand."

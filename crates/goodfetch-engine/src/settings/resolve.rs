@@ -15,7 +15,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{Authority, Product, Setting, ValueKind};
-use goodfetch_protocol::entries::{PRESET_SOURCES, PresetSource, YIELDING};
+use goodfetch_protocol::entries::{ANALYSIS_BUDGET_RULE, PRESET_SOURCES, PresetSource, YIELDING};
 use goodfetch_protocol::governor::{THREAD_COUNT_SHAPE, ThreadCount};
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
 use goodfetch_protocol::plugin::hook::HOOKS;
@@ -515,6 +515,7 @@ impl Resolved {
                 fixed_for_run: keys::fixed_for_run(key),
                 yields_to: self.yields_to(key, effective),
                 inactive: Vec::new(),
+                note: self.note(key, effective),
             })
             .chain(
                 self.unapplied
@@ -534,6 +535,7 @@ impl Resolved {
                         fixed_for_run: keys::fixed_for_run(key),
                         yields_to: None,
                         inactive: Vec::new(),
+                        note: None,
                     }),
             )
             .filter(|setting| wanted(&setting.key))
@@ -545,6 +547,24 @@ impl Resolved {
             settings,
             plugins: Vec::new(),
         }
+    }
+
+    /// Derived note for `config explain` when two settings combine into a
+    /// concrete figure (spec #2194).
+    fn note(&self, key: &str, effective: &Effective) -> Option<String> {
+        if key != ANALYSIS_BUDGET_RULE.scope.name
+            || effective.value.as_str() != Some(ANALYSIS_BUDGET_RULE.all_bodies)
+        {
+            return None;
+        }
+        let budget: Option<u64> = self.get(ANALYSIS_BUDGET_RULE.max_pending_bytes);
+        let max_body: u64 = self.get(ANALYSIS_BUDGET_RULE.max_body_size);
+        let budget = budget?;
+        if max_body == 0 || budget < max_body {
+            return None;
+        }
+        let concurrent = budget / max_body;
+        Some(format!("at most {concurrent} requests download at once"))
     }
 
     /// The setting `key`'s value, `effective` for the Run, yields to, with

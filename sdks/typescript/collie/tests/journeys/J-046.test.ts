@@ -37,7 +37,7 @@ async function runProgram(
 
 test(
   "J-046@sdk-typescript",
-  { tags: ["J-046", "sdk-typescript"] },
+  { tags: ["browser", "J-046", "sdk-typescript"] },
   journey(
     async (run) => {
       const provingGround = run.provingGround;

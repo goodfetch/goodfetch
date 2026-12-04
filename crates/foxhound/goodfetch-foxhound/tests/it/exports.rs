@@ -4,14 +4,11 @@
 //! `run.export` writes a Dataset's Records committed when the call is made,
 //! in number order, as JSON or JSONL in UTF-8 with no BOM, characters as
 //! themselves and each value as committed, so the Unicode record
-//! round-trips byte for byte; it answers an Export only once its file is
-//! whole, which `export.save_as` writes at the program's path and
-//! `export.stream` sends, and which outlives the engine killed during the
-//! next call. On Linux, on a tmpfs of its own, a write the full filesystem refuses
-//! fails with `file_write_failed`, side `engine`, leaving no unfinished
-//! file, and one at the `critical` storage level fails before writing. An
-//! XLSX Export past what a sheet holds fails with `sheet_capacity_exceeded`
-//! and leaves no file.
+//! round-trips byte for byte; `export.save_as` writes at the program's path
+//! and `export.stream` sends the committed file; and an XLSX Export past what
+//! a sheet holds fails with `sheet_capacity_exceeded` and leaves no file.
+//! The kill-during-next-call, full-tmpfs, critical-storage, and logged-in
+//! browser export tests live in `foxhound_heavy`.
 //! Exports and Records read under `TZ=Pacific/Chatham` and
 //! `LANG=tr_TR.UTF-8` are byte-identical to those read under the host's.
 #![expect(
@@ -31,16 +28,7 @@ use goodfetch_test_support::{DISPATCH_TARGET, TestEnv, unicode_record};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-#[cfg(target_os = "linux")]
-use goodfetch_test_support::{fill_filesystem, free_filesystem, inside_mount, tmpfs_mounted_home};
-
-use crate::attached;
-#[cfg(target_os = "linux")]
-use crate::attached_spawned;
 use crate::site::Site;
-
-#[cfg(target_os = "linux")]
-const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 /// The shared Unicode record as one Record's value: each field's text
 /// under its name.
@@ -73,6 +61,7 @@ fn crawl_with(
     mut settings: Value,
 ) {
     settings["crawl"]["handler"] = json!({ "concurrency": 1 });
+    settings["politeness"] = json!({ "domain": { "delay": 0 } });
     let seeds: Vec<Value> = (1..=pages)
         .map(|page| json!({ "url": site.page(&format!("/{page}")), "label": "page" }))
         .collect();
@@ -138,7 +127,7 @@ fn finish_sending(engine: &mut Attached, run_id: &str, record: impl Fn(u64) -> S
 }
 
 /// `run.export`'s reply for `books` of `run_id` in `format`.
-fn export(engine: &mut Attached, run_id: &str, format: &str) -> Value {
+pub(crate) fn export(engine: &mut Attached, run_id: &str, format: &str) -> Value {
     engine.call(
         "export",
         "run.export",
@@ -217,17 +206,17 @@ fn records(engine: &mut Attached, run_id: &str) -> Vec<Value> {
     }
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
 /// The Run folder of `run_id` in the test's home.
-fn run_folder(env: &TestEnv, run_id: &str) -> PathBuf {
+pub(crate) fn run_folder(env: &TestEnv, run_id: &str) -> PathBuf {
     HomeLayout::of(env.home()).run_folder(run_id)
 }
 
 /// The names in `folder`, sorted, none when it does not exist.
-fn names_in(folder: &Path) -> Vec<String> {
+pub(crate) fn names_in(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(folder)
         .map(|entries| {
             entries
@@ -401,60 +390,6 @@ fn an_export_holds_the_records_committed_when_the_call_is_made_in_number_order()
     );
 }
 
-/// An Export the engine answered is whole even when the engine is killed
-/// during the next call, another Export: a new engine on the same home
-/// saves it with the bytes its SHA-256 names, and every file the Run's
-/// Exports folder shows is whole, named by its own bytes' SHA-256, a killed
-/// write leaving at most a hidden temporary file; the same Export made there
-/// has the same SHA-256.
-///
-/// Covers: story:6-280, operation:run.export, operation:export.save_as
-#[test]
-fn an_export_answered_is_whole_after_the_engine_is_killed_during_the_next_call() {
-    let env = TestEnv::new();
-    let site = Site::start(&env);
-    let mut engine = site.engine(&env);
-    crawl((&mut engine, &site), "killed", 200);
-    finish(&mut engine, "killed", book);
-    let held = export(&mut engine, "killed", "json");
-    engine.send(&json!({
-        "jsonrpc": "2.0", "id": "next", "method": "run.export",
-        "params": { "run_id": "killed", "dataset": "books", "format": "jsonl" },
-    }));
-    engine.kill();
-
-    let mut later = attached(&env);
-    let saved_to = env.home().join("books.json");
-    let saved = save_as(&mut later, &held["result"]["export_id"], &saved_to);
-    let exports = run_folder(&env, "killed").join("exports").join("1");
-    let visible_whole: Vec<bool> = names_in(&exports)
-        .into_iter()
-        .filter(|name| !name.starts_with('.'))
-        .map(|name| sha256(&std::fs::read(exports.join(&name)).unwrap()) == name)
-        .collect();
-    // The same Export again, on the engine that exits as it should.
-    let again = export(&mut later, "killed", "json");
-    assert!(later.finished());
-    let file = std::fs::read(&saved_to).unwrap();
-    let values: Vec<Value> = serde_json::from_slice(&file).unwrap();
-    assert_eq!(
-        (
-            &saved["result"]["sha256"],
-            sha256(&file).as_str() == held["result"]["sha256"],
-            values.len(),
-            !visible_whole.is_empty() && visible_whole.iter().all(|whole| *whole),
-            &again["result"]["sha256"],
-        ),
-        (
-            &held["result"]["sha256"],
-            true,
-            200,
-            true,
-            &held["result"]["sha256"]
-        )
-    );
-}
-
 /// An Export carries the run epoch of the Run's state it was written from:
 /// a crawl resumed after its engine was killed writes under run epoch 2,
 /// which its answer, its ID and its kept file's folder carry, and which
@@ -539,6 +474,7 @@ fn an_export_answered_before_the_engine_is_killed_stays_in_the_tests_exercise_re
             vec![
                 json!("hello"),
                 json!("crawl.start"),
+                json!("crawl_request.push"),
                 json!("run.finish"),
                 json!("run.export")
             ]
@@ -625,133 +561,6 @@ fn exports_and_records_under_another_time_zone_and_locale_are_byte_identical() {
     let on_elsewhere = crawled_on(&elsewhere, &site);
 
     assert_eq!(on_elsewhere, on_host);
-}
-
-#[cfg(target_os = "linux")]
-const MIB: u64 = 1 << 20;
-
-/// The tmpfs's size over the home.
-#[cfg(target_os = "linux")]
-const SIZE: u64 = 64 * MIB;
-
-/// An Attached engine on a tmpfs of its own over the test's home, whose
-/// user configuration holds `settings`, with a finished crawl `run_id` of
-/// 40 Records of about 50 kB each in `books`. The tmpfs is Linux's: its
-/// mount runs through `unshare`.
-#[cfg(target_os = "linux")]
-fn crawled_on_a_tmpfs((env, site): (&TestEnv, &Site), settings: &str, run_id: &str) -> Attached {
-    env.user_configuration(settings);
-    let mut command = tmpfs_mounted_home(env, SIZE, FOXHOUND);
-    command.arg("attached-engine");
-    let mut engine =
-        attached_spawned(env, None, &mut command).settings_by_default(&site.settings());
-    crawl((&mut engine, site), run_id, 40);
-    finish(
-        &mut engine,
-        run_id,
-        |page| json!({ "page": page, "text": "é".repeat(25_000) }),
-    );
-    engine
-}
-
-/// A write the engine's storage refuses mid-file fails `run.export` with
-/// `file_write_failed`, side `engine`, reason `storage_full`, naming the
-/// Run's folder, and leaves no unfinished file there, hidden or not; once
-/// space is freed the same call writes the Export.
-///
-/// Covers: story:6-280, operation:run.export, error:file_write_failed
-#[cfg(target_os = "linux")]
-#[test]
-fn a_write_the_full_filesystem_refuses_fails_with_file_write_failed_and_leaves_no_file() {
-    let env = TestEnv::new();
-    let site = Site::start(&env);
-    let mut engine = crawled_on_a_tmpfs(
-        (&env, &site),
-        "storage.low_free = 0\nstorage.critical_free = 0\n",
-        "full",
-    );
-    let pid = engine.pid();
-    let folder = run_folder(&env, "full");
-    let filler = fill_filesystem(pid, env.home(), 512 * 1024);
-    let failed = export(&mut engine, "full", "json");
-    let exports = folder.join("exports").join("1");
-    let left = names_in(&inside_mount(pid, &exports));
-    free_filesystem(&filler);
-    let written = export(&mut engine, "full", "json");
-    let kept = names_in(&inside_mount(pid, &exports));
-    assert!(engine.finished());
-
-    let data = &failed["error"]["data"];
-    assert_eq!(
-        (
-            (
-                &data["code"],
-                &data["side"],
-                &data["reason"],
-                &data["os_code"]
-            ),
-            &data["path"],
-            left,
-            (&written["result"]["records"], kept),
-        ),
-        (
-            (
-                &json!("file_write_failed"),
-                &json!("engine"),
-                &json!("storage_full"),
-                &json!("ENOSPC")
-            ),
-            &json!(folder.display().to_string()),
-            Vec::<String>::new(),
-            (
-                &json!(40),
-                vec![written["result"]["sha256"].as_str().unwrap().to_owned()]
-            ),
-        )
-    );
-}
-
-/// While the Run folder's filesystem is at the `critical` storage level,
-/// `run.export` fails at once with `file_write_failed`, side `engine`,
-/// reason `storage_full`, before writing a byte: the Run's folder holds no
-/// Exports folder at all (ADR 0122).
-///
-/// Covers: story:6-280, operation:run.export, error:file_write_failed, setting:storage.critical_free
-#[cfg(target_os = "linux")]
-#[test]
-fn an_export_at_the_critical_storage_level_fails_before_writing() {
-    let env = TestEnv::new();
-    let site = Site::start(&env);
-    let mut engine = crawled_on_a_tmpfs(
-        (&env, &site),
-        "storage.low_free = 41943040\nstorage.critical_free = 20971520\n",
-        "critical",
-    );
-    let pid = engine.pid();
-    let folder = run_folder(&env, "critical");
-    let filler = fill_filesystem(pid, env.home(), 10 * MIB);
-    let failed = export(&mut engine, "critical", "json");
-    let exports = inside_mount(pid, &folder.join("exports")).exists();
-    free_filesystem(&filler);
-    assert!(engine.finished());
-
-    let data = &failed["error"]["data"];
-    assert_eq!(
-        (
-            (&data["code"], &data["side"], &data["reason"]),
-            &data["path"],
-            exports,
-        ),
-        (
-            (
-                &json!("file_write_failed"),
-                &json!("engine"),
-                &json!("storage_full")
-            ),
-            &json!(folder.display().to_string()),
-            false,
-        )
-    );
 }
 
 /// `run.export`'s reply for `books` of `run_id` in `format`, under the
@@ -1246,176 +1055,6 @@ fn an_xlsx_export_past_what_a_sheet_holds_fails_and_leaves_no_file() {
             json!(1)
         )
     );
-}
-
-/// Drives the `canaries/3` login flow on `handle`'s page, visits
-/// `account_url`, writes `storage_canary` into `localStorage` and
-/// `sessionStorage`, and returns `(status, saw_storage, title)`.
-fn log_in_and_plant_storage(
-    inside: &mut crate::frontier::Inside<'_>,
-    handle: &Value,
-    (username, password): (&str, &str),
-    account_url: &str,
-    storage_canary: &str,
-) -> (Value, bool, String) {
-    let page_id = handle["page_id"].clone();
-    for (selector, value) in [
-        ("input[name=username]", username),
-        ("input[name=password]", password),
-    ] {
-        let filled = inside.call(
-            "locator.fill",
-            &json!({
-                "locator": { "page_id": page_id, "selector": selector },
-                "value": value,
-            }),
-        );
-        assert!(filled.get("result").is_some(), "{filled}");
-    }
-    let clicked = inside.call(
-        "locator.click",
-        &json!({
-            "locator": { "page_id": page_id, "selector": "button[type=submit]" },
-        }),
-    );
-    assert!(clicked.get("result").is_some(), "{clicked}");
-    let waited = inside.call(
-        "page.wait_for_url",
-        &json!({
-            "page_id": page_id,
-            "url": { "kind": "glob", "pattern": "**/account" },
-        }),
-    );
-    assert!(waited.get("result").is_some(), "{waited}");
-    let visited = inside.call(
-        "page.goto",
-        &json!({ "page_id": page_id, "url": account_url }),
-    );
-    assert!(visited.get("result").is_some(), "{visited}");
-    let status = visited["result"]["response"]["status"].clone();
-    let planted_storage = inside.call(
-        "page.evaluate",
-        &json!({
-            "page_id": page_id,
-            "function": "(token) => { localStorage.setItem('session_token', token); sessionStorage.setItem('session_token', token); return [localStorage.getItem('session_token'), sessionStorage.getItem('session_token'), document.title]; }",
-            "arg": storage_canary,
-        }),
-    );
-    let values = planted_storage["result"]["value"]
-        .as_array()
-        .unwrap_or_else(|| panic!("expected evaluation array: {planted_storage}"));
-    let saw_storage =
-        values[0].as_str() == Some(storage_canary) && values[1].as_str() == Some(storage_canary);
-    let title = values[2].as_str().unwrap_or("account").to_owned();
-    (status, saw_storage, title)
-}
-
-/// An Export of a crawl that logged in carries no Session cookie or browser
-/// storage value (ADRs 0015 and 0067): a browser-tier crawl logs into the
-/// Proving ground's `canaries/3` login flow (which plants a `SessionCookie`
-/// canary in the Session's cookies) and writes a storage canary into both
-/// `localStorage` and `sessionStorage`, verifies all three are active in the
-/// Session, commits a Record from the authenticated page, and exports the
-/// Dataset as JSON, JSONL and CSV; searching every Export finds zero canary
-/// leaks.
-///
-/// Covers: story:4-114, operation:run.export, operation:export.save_as
-#[test]
-fn an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage() {
-    use goodfetch_test_support::{Canaries, Output, ProvingGround, SecretKind};
-
-    let env = TestEnv::new();
-    let proving_ground = ProvingGround::start(&env, 683).unwrap();
-    let mut canaries = Canaries::new(env.seed());
-    let planted_cookie = canaries
-        .plant_through(&proving_ground, SecretKind::SessionCookie)
-        .unwrap();
-    let account = planted_cookie.account().unwrap().clone();
-    let storage_canary = canaries.plant(SecretKind::CallerAnswer).value().to_owned();
-    let login = proving_ground.start_url("canaries/3").unwrap();
-    let account_url = login.replace("/login", "/account");
-    let mut engine = crate::fetch_tiers::engine(&env);
-    let mut account_status = Value::Null;
-    let mut saw_storage = false;
-
-    let finished = crate::frontier::crawl_declaring(
-        &mut engine,
-        "logged-in-export",
-        &[json!({ "url": login, "label": "page" })],
-        &json!({ "page": {} }),
-        &crate::fetch_tiers::settings(
-            &proving_ground,
-            &json!({
-                "fetch": { "tier": "browser" },
-                "crawl": { "handler": { "concurrency": 1 } },
-                "politeness": { "domain": { "delay": 0 } },
-                "site_preferences": { "respect_robots_txt": false },
-            }),
-        ),
-        &mut |inside, handle| {
-            let (status, stored, title) = log_in_and_plant_storage(
-                inside,
-                handle,
-                (account.username.as_str(), account.password.as_str()),
-                &account_url,
-                &storage_canary,
-            );
-            account_status = status;
-            saw_storage = stored;
-            inside.push(
-                handle,
-                "pages",
-                json!({ "url": account_url, "title": title }),
-            );
-            json!({ "result": {} })
-        },
-    );
-    assert_eq!(
-        finished["result"]["lifecycle"],
-        json!("finished"),
-        "{finished}"
-    );
-    assert_eq!(
-        account_status,
-        json!(200),
-        "authenticated /account page loaded"
-    );
-    assert_ne!(
-        canaries.sightings(&proving_ground).unwrap().len(),
-        0,
-        "the login flow planted and sent the HttpOnly session cookie canary"
-    );
-    assert!(saw_storage, "the session stored the browser storage canary");
-
-    let out_dir = env.folder().join("exported");
-    let saved_files: Vec<(&str, Vec<u8>)> = ["json", "jsonl", "csv"]
-        .into_iter()
-        .map(|format| {
-            let exported = engine.call(
-                &format!("export-{format}"),
-                "run.export",
-                &json!({ "run_id": "logged-in-export", "dataset": "pages", "format": format }),
-                &mut |_| None,
-            );
-            assert_eq!(exported["result"]["records"], json!(1), "{exported}");
-            let path = out_dir.join(format!("pages.{format}"));
-            let saved = engine.call(
-                &format!("save-{format}"),
-                "export.save_as",
-                &json!({ "export_id": exported["result"]["export_id"], "path": path }),
-                &mut |_| None,
-            );
-            assert!(saved.get("result").is_some(), "{saved}");
-            (format, std::fs::read(&path).unwrap())
-        })
-        .collect();
-    assert!(engine.finished());
-
-    let outputs: Vec<Output<'_>> = saved_files
-        .iter()
-        .map(|(name, bytes)| Output::Bytes { name, bytes })
-        .collect();
-    assert_eq!(canaries.leaks(&outputs).unwrap(), Vec::new());
 }
 
 /// Every hostile Export file name in the committed path table (ADR 0067) is

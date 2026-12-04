@@ -1,0 +1,561 @@
+//! Cross-platform helper for spawning or connecting to a local
+//! `goodfetch-proving-ground` server during Layer 2 benchmarks (specs #4143).
+//!
+//! Ensures every spawned `goodfetch-proving-ground` child process is cleanly
+//! terminated and reaped on [`Drop`] on Linux, macOS, and Windows.
+
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use goodfetch_runtime::{Threads, named};
+use goodfetch_test_support::{
+    LOOPBACK_PORT_0, OBSERVATIONS_RESET_ROUTE, ROUTES, ServeLine, serve_arguments,
+};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+#[expect(
+    clippy::disallowed_types,
+    reason = "connects directly to local loopback proving-ground HTTP fixture server"
+)]
+use tokio::net::TcpStream;
+
+use crate::schema::MicroError;
+use crate::types::{NetworkLatencyProfile, NetworkShaperMode};
+
+/// Builds the exact `goodfetch-proving-ground serve` argument vector for `seed`,
+/// `address`, `network_profile`, and `shaper_mode`.
+///
+/// Unshaped profiles (`NetworkLatencyProfile::None`) emit `--network-profile none`
+/// without `--shaper`; shaped profiles (`rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`)
+/// append `--shaper netem` for [`NetworkShaperMode::KernelTcNetem`] or
+/// `--shaper proxy` for [`NetworkShaperMode::ProvingGroundUserSpace`].
+#[must_use]
+pub fn build_serve_command_args(
+    seed: u64,
+    address: &str,
+    network_profile: NetworkLatencyProfile,
+    shaper_mode: NetworkShaperMode,
+) -> Vec<String> {
+    let mut args = serve_arguments(seed, address, network_profile.proving_ground_arg()).to_vec();
+    if network_profile.is_shaped() {
+        let shaper = match shaper_mode {
+            NetworkShaperMode::KernelTcNetem => "netem",
+            NetworkShaperMode::None | NetworkShaperMode::ProvingGroundUserSpace => "proxy",
+        };
+        args.push("--shaper".to_owned());
+        args.push(shaper.to_owned());
+    }
+    args
+}
+
+/// Handle to either an externally managed or harness-spawned local
+/// `goodfetch-proving-ground` server.
+#[derive(Debug)]
+pub struct ProvingGroundHandle {
+    address: SocketAddr,
+    serve_line: Option<ServeLine>,
+    child: Option<Child>,
+}
+
+impl ProvingGroundHandle {
+    /// Connects to an already running local `goodfetch-proving-ground` address.
+    #[must_use]
+    pub const fn connect(address: SocketAddr) -> Self {
+        Self {
+            address,
+            serve_line: None,
+            child: None,
+        }
+    }
+
+    /// Starts a fresh `goodfetch-proving-ground` process on loopback (`127.0.0.1:0`)
+    /// with the given deterministic `seed` and unshaped loopback networking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if the binary cannot be located, fails to start,
+    /// or fails to emit a valid JSON [`ServeLine`].
+    pub fn start(seed: u64, bin_override: Option<&Path>) -> Result<Self, MicroError> {
+        Self::start_with_network(
+            seed,
+            bin_override,
+            NetworkLatencyProfile::None,
+            NetworkShaperMode::None,
+        )
+    }
+
+    /// Starts a fresh `goodfetch-proving-ground` process on loopback (`127.0.0.1:0`)
+    /// with the given deterministic `seed`, [`NetworkLatencyProfile`], and
+    /// [`NetworkShaperMode`] (`tc netem` or user-space latency proxy).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if the binary cannot be located, fails to start,
+    /// or fails to emit a valid JSON [`ServeLine`].
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns the local proving-ground fixture server synchronously"
+    )]
+    pub fn start_with_network(
+        seed: u64,
+        bin_override: Option<&Path>,
+        network_profile: NetworkLatencyProfile,
+        shaper_mode: NetworkShaperMode,
+    ) -> Result<Self, MicroError> {
+        let program = resolve_proving_ground_bin(bin_override)?;
+        let args = build_serve_command_args(seed, LOOPBACK_PORT_0, network_profile, shaper_mode);
+        let mut child = Command::new(&program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|source| MicroError::Io {
+                context: format!("spawning proving-ground `{}`", program.display()),
+                source,
+            })?;
+
+        let Some(stdout) = child.stdout.take() else {
+            terminate_child(&mut child);
+            return Err(MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: "proving-ground stdout pipe was unavailable".to_owned(),
+            });
+        };
+
+        let mut reader = BufReader::new(stdout);
+        let mut first_line = String::new();
+        if let Err(source) = reader.read_line(&mut first_line) {
+            terminate_child(&mut child);
+            return Err(MicroError::Io {
+                context: "reading proving-ground serve line".to_owned(),
+                source,
+            });
+        }
+        if first_line.trim().is_empty() {
+            let status = child.try_wait().ok().flatten();
+            terminate_child(&mut child);
+            return Err(MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!(
+                    "proving-ground exited before printing serve line (status={status:?})"
+                ),
+            });
+        }
+
+        let serve_line: ServeLine = match serde_json::from_str(&first_line) {
+            Ok(line) => line,
+            Err(source) => {
+                terminate_child(&mut child);
+                return Err(MicroError::Json {
+                    context: format!("parsing proving-ground serve line `{}`", first_line.trim()),
+                    source,
+                });
+            }
+        };
+
+        Ok(Self {
+            address: serve_line.address,
+            serve_line: Some(serve_line),
+            child: Some(child),
+        })
+    }
+
+    /// Returns the bound loopback socket address.
+    #[must_use]
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Returns the initial [`ServeLine`] emitted by a spawned Proving ground.
+    #[must_use]
+    pub const fn serve_line(&self) -> Option<&ServeLine> {
+        self.serve_line.as_ref()
+    }
+
+    /// Builds an HTTP URL pointing to `host` and `path` on this Proving ground's port.
+    #[must_use]
+    pub fn url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.address.port())
+    }
+
+    /// Performs an HTTP/1.1 `GET` request against this Proving ground with an
+    /// explicit `Host` header (or the bound loopback address when `host` is `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on connection, HTTP protocol, or timeout failure.
+    pub fn http_get(&self, host: Option<&str>, path: &str) -> Result<(u16, Vec<u8>), MicroError> {
+        self.http_request(Method::GET, host, path, None, Vec::new())
+    }
+
+    /// Performs an HTTP/1.1 request with an optional body against this Proving ground.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on connection, HTTP protocol, or timeout failure.
+    pub fn http_request(
+        &self,
+        method: Method,
+        host: Option<&str>,
+        path: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), MicroError> {
+        let runtime = named(Threads {
+            workers: NonZeroUsize::new(1),
+            blocking: NonZeroUsize::new(1).expect("invariant: 1 is non-zero"),
+        })
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "proving-ground".to_owned(),
+            detail: format!("failed to build HTTP client runtime: {err}"),
+        })?;
+        runtime.block_on(http_request_async(
+            self.address,
+            method,
+            host,
+            path,
+            content_type,
+            body,
+        ))
+    }
+
+    /// Resets per-attempt Proving ground observations and mutable site state
+    /// (`POST /observations/reset`) so attempt `t-1` can never leak into attempt `t`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] if the reset endpoint returns a non-2xx status or fails.
+    pub fn reset_observations(&self) -> Result<(), MicroError> {
+        let (status, body) = self.http_request(
+            Method::POST,
+            None,
+            OBSERVATIONS_RESET_ROUTE,
+            None,
+            Vec::new(),
+        )?;
+        if status != 204 && status != 200 {
+            let detail = String::from_utf8_lossy(&body);
+            return Err(MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!(
+                    "POST `{OBSERVATIONS_RESET_ROUTE}` returned HTTP {status}: {detail}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fetches the current `GET /observations` JSON document from the Proving ground.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on HTTP or JSON decoding failure.
+    pub fn observations(&self) -> Result<Value, MicroError> {
+        self.get_json(ROUTES.observations)
+    }
+
+    /// Posts a JSON payload to a Proving ground control endpoint (such as `POST /oracle`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] on serialization, HTTP, or response decoding failure.
+    pub fn post_json<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<(u16, R), MicroError> {
+        let bytes = serde_json::to_vec(payload).map_err(|source| MicroError::Json {
+            context: format!("encoding JSON body for `{path}`"),
+            source,
+        })?;
+        let (status, resp) =
+            self.http_request(Method::POST, None, path, Some("application/json"), bytes)?;
+        let decoded = serde_json::from_slice(&resp).map_err(|source| MicroError::Json {
+            context: format!("decoding JSON response from `{path}` (HTTP {status})"),
+            source,
+        })?;
+        Ok((status, decoded))
+    }
+
+    /// Fetches and deserializes a JSON control endpoint (such as `/corpus-answers/<n>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] when the request fails, returns non-200, or fails JSON decoding.
+    pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, MicroError> {
+        let (status, body) = self.http_get(None, path)?;
+        if status != 200 {
+            return Err(MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!("GET `{path}` returned HTTP {status}"),
+            });
+        }
+        serde_json::from_slice(&body).map_err(|source| MicroError::Json {
+            context: format!("decoding JSON from proving-ground `{path}`"),
+            source,
+        })
+    }
+
+    /// Fetches multiple `(host, path)` pages sequentially over a single async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MicroError`] when any page fails to load or returns non-200.
+    pub fn fetch_html_batch(
+        &self,
+        host: &str,
+        paths: &[String],
+    ) -> Result<Vec<String>, MicroError> {
+        let runtime = named(Threads {
+            workers: NonZeroUsize::new(1),
+            blocking: NonZeroUsize::new(1).expect("invariant: 1 is non-zero"),
+        })
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "proving-ground".to_owned(),
+            detail: format!("failed to build HTTP batch runtime: {err}"),
+        })?;
+        runtime.block_on(async {
+            let mut pages = Vec::with_capacity(paths.len());
+            for path in paths {
+                let (status, body) = http_get_async(self.address, Some(host), path).await?;
+                if status != 200 {
+                    return Err(MicroError::WorkerFailed {
+                        brick: "proving-ground".to_owned(),
+                        detail: format!("GET `http://{host}{path}` returned HTTP {status}"),
+                    });
+                }
+                let html = String::from_utf8(body).map_err(|err| MicroError::WorkerFailed {
+                    brick: "proving-ground".to_owned(),
+                    detail: format!("non-UTF-8 HTML from `http://{host}{path}`: {err}"),
+                })?;
+                pages.push(html);
+            }
+            Ok(pages)
+        })
+    }
+}
+
+impl Drop for ProvingGroundHandle {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            terminate_child(child);
+        }
+    }
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+async fn http_get_async(
+    address: SocketAddr,
+    host: Option<&str>,
+    path: &str,
+) -> Result<(u16, Vec<u8>), MicroError> {
+    http_request_async(address, Method::GET, host, path, None, Vec::new()).await
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "connects directly to the local proving-ground loopback HTTP fixture server (ADR 0060)"
+)]
+async fn http_request_async(
+    address: SocketAddr,
+    method: Method,
+    host: Option<&str>,
+    path: &str,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>), MicroError> {
+    let stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(address))
+        .await
+        .map_err(|_| MicroError::WorkerFailed {
+            brick: "proving-ground".to_owned(),
+            detail: format!("timed out connecting to proving-ground at {address}"),
+        })?
+        .map_err(|source| MicroError::Io {
+            context: format!("connecting to proving-ground at {address}"),
+            source,
+        })?;
+
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: "proving-ground".to_owned(),
+            detail: format!("HTTP/1.1 handshake with proving-ground failed: {err}"),
+        })?;
+
+    let host_header = host.map_or_else(
+        || address.to_string(),
+        |h| format!("{h}:{}", address.port()),
+    );
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header(http::header::HOST, host_header)
+        .header(http::header::CONTENT_LENGTH, body.len())
+        .header(http::header::CONNECTION, "close");
+    if let Some(ct) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, ct);
+    }
+    let req =
+        builder
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!("building {method} `{path}` request failed: {err}"),
+            })?;
+
+    let response_fut = async {
+        let response = sender
+            .send_request(req)
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!("sending {method} `{path}` failed: {err}"),
+            })?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|err| MicroError::WorkerFailed {
+                brick: "proving-ground".to_owned(),
+                detail: format!("reading {method} `{path}` response body failed: {err}"),
+            })?
+            .to_bytes()
+            .to_vec();
+        Ok::<(u16, Vec<u8>), MicroError>((status, bytes))
+    };
+
+    let (result, _conn_res) = tokio::join!(response_fut, conn);
+    result
+}
+
+/// Resolves the `goodfetch-proving-ground` executable path across Linux, macOS,
+/// and Windows without assuming a POSIX shell.
+///
+/// # Errors
+///
+/// Returns [`MicroError`] if the executable cannot be found or built.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probing and optionally building the local goodfetch-proving-ground binary synchronously"
+)]
+pub fn resolve_proving_ground_bin(bin_override: Option<&Path>) -> Result<PathBuf, MicroError> {
+    if let Some(explicit) = bin_override {
+        if explicit.is_file() {
+            return Ok(explicit.to_path_buf());
+        }
+        return Err(MicroError::InvalidArgument(format!(
+            "proving-ground binary `{}` does not exist",
+            explicit.display()
+        )));
+    }
+
+    let exe_name = format!("goodfetch-proving-ground{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(dir) = current_exe.parent()
+    {
+        let direct = dir.join(&exe_name);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        // Integration tests live in `<target>/<profile>/deps/<test-bin>`.
+        if dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(profile_dir) = dir.parent()
+        {
+            let sibling = profile_dir.join(&exe_name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    if let Some(root) = find_workspace_root() {
+        for profile in ["release", "debug"] {
+            let candidate = root.join("target").join(profile).join(&exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    // Fall back to building the proving-ground binary in the active profile.
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "build",
+        "-p",
+        "goodfetch-proving-ground",
+        "--bin",
+        "goodfetch-proving-ground",
+    ]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let output = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|source| MicroError::Io {
+            context: "building goodfetch-proving-ground binary".to_owned(),
+            source,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().take(6).collect::<Vec<_>>().join(" | ");
+        return Err(MicroError::WorkerFailed {
+            brick: "proving-ground".to_owned(),
+            detail: format!("failed to build goodfetch-proving-ground: {detail}"),
+        });
+    }
+
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(dir) = current_exe.parent()
+    {
+        let profile_dir = if dir.file_name().is_some_and(|n| n == "deps") {
+            dir.parent().unwrap_or(dir)
+        } else {
+            dir
+        };
+        let built = profile_dir.join(&exe_name);
+        if built.is_file() {
+            return Ok(built);
+        }
+    }
+
+    if let Some(root) = find_workspace_root() {
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let built = root.join("target").join(profile).join(&exe_name);
+        if built.is_file() {
+            return Ok(built);
+        }
+    }
+
+    Err(MicroError::WorkerFailed {
+        brick: "proving-ground".to_owned(),
+        detail: "goodfetch-proving-ground binary not found after build".to_owned(),
+    })
+}
+
+fn find_workspace_root() -> Option<PathBuf> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir.parent().map(Path::to_path_buf)
+}

@@ -40,21 +40,24 @@
 # amendment of 2026-11-22). When GitHub cannot say, the hook keeps the rule
 # above.
 #
-# A push to `spec/<n>`, a run's ticket, runs no `just quick`: the batch that
-# holds the spec's pull request runs it once on the combined tree (`just
-# batch-check`; TESTING.md, Checks by role, the owner's decision of
-# 2026-11-23). Its commits are judged all the same, and it runs the static
-# steps that take seconds and that a red batch-check, a rerun of the whole
-# batch, would otherwise be the first to name: over what each pushed head
-# adds to `origin/main`, the floor guard (`just floor-guard`) and the scan
-# for secrets (`just commit-leaks`, as `just quick` runs it; gate 3983 reached
-# its gate red on it, 2026-11-26); and the module, received-requests and
-# mask-writers checks (`xtask modules`, `xtask received-requests`, `xtask
-# mask-writers`), which read the checkout, so they run when the checkout's
-# head is among those pushed. A red one refuses the push. Clippy over the touched crates
-# stays in the batch: warm, over one crate, it took 24 seconds for xtask and
-# 35 for goodfetch-engine (2026-11-23), against under a second for the floor
-# guard, a few for the scan and about 11 for the module check.
+# A push to any non-`main` pull-request branch (`spec/*`, `fix/*`, `feat/*`,
+# `chore/*`, `docs/*`, etc.) runs no `just quick`: `just merge` always runs the
+# authoritative `T1`/`T2` gate locally, whereas `just quick` writes only to
+# `quick-runs` which `just merge` never reads (TESTING.md, Checks by role). Its
+# commits are judged all the same, and it runs the fast static steps that take
+# seconds and that a red merge gate would otherwise be the first to name: over
+# what each pushed head adds to `origin/main`, the floor guard (`just
+# floor-guard`) and the scan for secrets (`just commit-leaks`, as `just quick`
+# runs it; gate 3983 reached its gate red on it, 2026-11-26); and the `xtask`
+# static checks (`xtask modules`, `xtask received-requests`, `xtask
+# mask-writers`, `xtask interrupted-locks`, `xtask wording`, `xtask register
+# check`, `xtask no-retry`, `xtask test-tiers --rust-only`), which read the
+# checkout, so they run when the checkout's head is among those pushed. A red
+# one refuses the push. Clippy over the touched crates stays in `just merge`
+# (and the implementer's pre-commit check): warm, over one crate, it took 24
+# seconds for xtask and 35 for goodfetch-engine (2026-11-23), against under a
+# second for the floor guard, a few for the scan and about 11 for the module
+# check. Direct pushes to `main` keep the `_quick-held` / `just quick` guard.
 #
 # When that head's change against `origin/main` also reaches a file the
 # drift checks read (`drift_paths` below: the SDKs and the Products' crates
@@ -103,7 +106,10 @@ while read -r _local_ref local_oid remote_ref remote_oid; do
   # A deletion pushes no tree.
   [[ $local_oid =~ ^0+$ ]] && continue
   pushed="$pushed $local_oid"
-  if [[ $remote_ref == refs/heads/spec/* ]]; then
+  if [[ $remote_ref == refs/heads/batch/* ]] && served "$remote_ref"; then
+    echo "pre-push: ${remote_ref#refs/heads/} has an open pull request to main that the hosted tier serves, so its hosted run runs the Quick suite and the hook judges the commits alone."
+    continue
+  elif [[ $remote_ref == refs/heads/* && $remote_ref != refs/heads/main ]]; then
     spec_diff_base=""
     if [[ ! $remote_oid =~ ^0+$ ]] && git cat-file -e "$remote_oid^{commit}" 2>/dev/null \
       && git merge-base --is-ancestor "$remote_oid" "$local_oid"; then
@@ -113,10 +119,7 @@ while read -r _local_ref local_oid remote_ref remote_oid; do
       fi
     fi
     specs="$specs$local_oid ${spec_diff_base:-origin/main}"$'\n'
-    echo "pre-push: a push to ${remote_ref#refs/heads/} runs no \`just quick\`: its batch's \`just batch-check\` runs it on the combined tree."
-    continue
-  elif served "$remote_ref"; then
-    echo "pre-push: ${remote_ref#refs/heads/} has an open pull request to main that the hosted tier serves, so its hosted run runs the Quick suite and the hook judges the commits alone."
+    echo "pre-push: a push to ${remote_ref#refs/heads/} runs static checks only (no \`just quick\`): \`just merge\` runs the authoritative T1/T2 gate locally."
     continue
   fi
   ref_base=""
@@ -152,8 +155,8 @@ while read -r oid held_base; do
   just floor-guard "$held_base" "$oid" < /dev/null || commits=1
   just commit-leaks "$held_base" "$oid" < /dev/null || commits=1
 done <<< "$held"
-# The static steps of a push to `spec/<n>`, all of them even after one
-# failed, as the commit checks.
+# The static steps of a push to a non-`main` pull-request branch, all of them
+# even after one failed, as the commit checks.
 static=0
 modules=0
 # What the drift steps read, by the paths their `xtask` code names: the SDKs
@@ -175,28 +178,43 @@ drift_paths=(sdks/ tsconfig.base.json crates/goodfetch-protocol/ compat/ conform
   xtask/src/codegen.rs xtask/src/codegen/ xtask/src/clients.rs xtask/src/sdk_manifests.rs
   xtask/src/sdk_manifests/ xtask/src/compat.rs xtask/src/compat/ xtask/src/api_check.rs
   xtask/src/api_check/ xtask/src/sdk_api.rs xtask/src/containment.rs)
-# What the copy check (ci/copies.sh) reads: the Rust under crates/ but its
-# tests, which the script leaves out, and the script and its list. It reads
-# the whole tree, but a change that reaches none of these cannot turn it red.
-copies_paths=(':(glob)crates/**/*.rs' ':(exclude,glob)crates/**/tests/**'
-  ':(exclude,glob)crates/**/tests.rs' ':(exclude,glob)crates/**/benches/**'
-  ':(exclude,glob)crates/**/fixtures/**' ci/copies.sh ci/copies.json)
+# What the copy check (ci/copies.sh) reads: the Rust under crates/ and
+# goodfetch-bench/ but their tests, which the script leaves out, and the script
+# and its list. It reads the whole tree, but a change that reaches none of
+# these cannot turn it red.
+copies_paths=(':(glob)crates/**/*.rs' ':(glob)goodfetch-bench/**/*.rs'
+  ':(exclude,glob)crates/**/tests/**' ':(exclude,glob)crates/**/tests.rs'
+  ':(exclude,glob)crates/**/benches/**' ':(exclude,glob)crates/**/fixtures/**'
+  ':(exclude,glob)goodfetch-bench/**/tests/**' ':(exclude,glob)goodfetch-bench/**/tests.rs'
+  ':(exclude,glob)goodfetch-bench/**/benches/**' ':(exclude,glob)goodfetch-bench/**/fixtures/**'
+  ci/copies.sh ci/copies.json)
+cdp_protocol_paths=(crates/goodfetch-cdp/ crates/goodfetch-page/)
+vitest_tiers_paths=(vitest.config.ts ':(glob)**/vitest.config.*' ':(glob)**/*.test.ts'
+  ':(glob)**/*.test.tsx' xtask/src/test_tiers.rs xtask/src/runners/listing.rs)
 drift=0
 copies=0
+cdp_protocol=0
+vitest_tiers=0
 while read -r oid spec_base; do
   [[ -n $oid ]] || continue
   just floor-guard origin/main "$oid" </dev/null || static=1
   just commit-leaks "" "$oid" </dev/null || static=1
   reaches_drift=0
   reaches_copies=0
+  reaches_cdp_protocol=0
+  reaches_vitest_tiers=0
   diff_range="origin/main...$oid"
   [[ $spec_base != origin/main ]] && diff_range="$spec_base..$oid"
   git diff --quiet "$diff_range" -- "${drift_paths[@]}" || reaches_drift=1
   git diff --quiet "$diff_range" -- "${copies_paths[@]}" || reaches_copies=1
+  git diff --quiet "$diff_range" -- "${cdp_protocol_paths[@]}" || reaches_cdp_protocol=1
+  git diff --quiet "$diff_range" -- "${vitest_tiers_paths[@]}" || reaches_vitest_tiers=1
   if [[ $oid == "$head" ]]; then
     modules=1
     drift=$((drift | reaches_drift))
     copies=$((copies | reaches_copies))
+    cdp_protocol=$((cdp_protocol | reaches_cdp_protocol))
+    vitest_tiers=$((vitest_tiers | reaches_vitest_tiers))
   elif ((reaches_drift || reaches_copies)); then
     echo "pre-push: $oid reaches what the drift steps, xtask's tests or the copy check read, but they read the checkout, whose head it is not: run them in its own worktree (\`just lint-drift\`, \`cargo run --bin xtask -- containment\`, \`just test quick xtask\` and \`ci/copies.sh\`)."
   fi
@@ -225,6 +243,23 @@ if ((modules)); then
   cargo run --quiet --bin xtask -- modules </dev/null || static=1
   cargo run --quiet --bin xtask -- received-requests </dev/null || static=1
   cargo run --quiet --bin xtask -- mask-writers </dev/null || static=1
+  cargo run --quiet --bin xtask -- interrupted-locks </dev/null || static=1
+  cargo run --quiet --bin xtask -- wording </dev/null || static=1
+  cargo run --quiet --bin xtask -- register check </dev/null || static=1
+  cargo run --quiet --bin xtask -- no-retry </dev/null || static=1
+  cargo run --quiet --bin xtask -- test-tiers --rust-only </dev/null || static=1
+  if ((cdp_protocol)); then
+    cargo run --quiet --bin xtask -- chromium protocol check </dev/null || static=1
+  fi
+fi
+if ((vitest_tiers)); then
+  echo "pre-push: the change reaches Vitest test-tier configuration or tests, so full \`xtask test-tiers\` runs."
+  if ! node_install; then
+    echo "pre-push: pnpm's locked install failed (above), so full \`xtask test-tiers\` did not run."
+    static=1
+  else
+    cargo run --quiet --bin xtask -- test-tiers </dev/null || static=1
+  fi
 fi
 if ((drift)); then
   echo "pre-push: the change reaches what the drift steps read (\`drift_paths\` in this hook), so they run."
@@ -234,17 +269,25 @@ if ((drift)); then
   # containment check.
   drift_steps=()
   while IFS= read -r line; do
-    [[ $line =~ ^(cargo\ run\ --quiet\ --bin\ xtask\ --\ .+)\ \ \#\ (xtask-[a-z-]+),\ after\ xtask$ ]] || continue
-    case ${BASH_REMATCH[2]} in
+    if [[ $line =~ ^xtask\ --\ (.+)\ \ \#\ (xtask-[a-z-]+)(,\ after\ .+)?$ ]]; then
+      step_cmd="cargo run --quiet --bin xtask -- ${BASH_REMATCH[1]}"
+      step_name=${BASH_REMATCH[2]}
+    elif [[ $line =~ ^(cargo\ run\ --quiet\ --bin\ xtask\ --\ .+)\ \ \#\ (xtask-[a-z-]+)(,\ after\ .+)?$ ]]; then
+      step_cmd=${BASH_REMATCH[1]}
+      step_name=${BASH_REMATCH[2]}
+    else
+      continue
+    fi
+    case $step_name in
       xtask-modules) ;;
-      *) drift_steps+=("${BASH_REMATCH[1]}") ;;
+      *) drift_steps+=("$step_cmd") ;;
     esac
   done < <(GOODFETCH_STEPS_LIST=1 just lint-drift </dev/null
-    GOODFETCH_STEPS_LIST=1 just lint </dev/null | grep -F '# xtask-containment,')
+    GOODFETCH_STEPS_LIST=1 just lint </dev/null | grep -E '# xtask-containment(,|$)')
   # The SDK steps read the TypeScript packages through `node_modules` and the
-  # Python one through `.venv`, which a new worktree has neither of: the
-  # locked installs first, as `just batch-check` does. xtask builds once, as
-  # `lint-drift`'s steps wait on its build.
+  # Python one through `.venv`, which a new worktree has neither of: run the
+  # locked installs first. xtask builds once, as `lint-drift`'s steps wait on
+  # its build.
   if ((${#drift_steps[@]} < 2)); then
     echo "pre-push: the step lists of \`just lint-drift\` and \`just lint\` gave ${#drift_steps[@]} drift steps, so none ran."
     static=1
@@ -272,7 +315,7 @@ if ((commits)); then
   echo "error: pre-push refuses this push: a commit it adds is not signed off, its subject is no Conventional Commit, or, on a tree a green \`just quick\` holds, the floor guard or the scan for secrets is red (above, CONTRIBUTING.md, TESTING.md's Quality register). Rewrite it and push again; \`just quick\` did not run." >&2
 fi
 if ((static)); then
-  echo "error: pre-push refuses this push: the floor guard, the scan for secrets, the module, received-requests or mask-writers checks, the copy check, a drift step or xtask's tests failed on what it pushes to a \`spec/\` branch (above). Fix it and push again." >&2
+  echo "error: pre-push refuses this push: the floor guard, the scan for secrets, the module, received-requests or mask-writers checks, the copy check, a drift step or xtask's tests failed on what it pushes to a pull-request branch (above). Fix it and push again." >&2
 fi
 if ((commits || static)); then
   exit 1

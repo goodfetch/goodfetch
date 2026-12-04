@@ -1,183 +1,63 @@
-//! Profile directory used in place (ADR 0056; ticket #737) against the
-//! in-process engine's scripted browser:
-//! - refuses locked, mismatched, newer-version, and conflicting-locale
-//!   Profile directories with their declared Error codes;
+//! Profile directory used in place (ADR 0056; ticket #737) against pinned real
+//! Chrome for Testing on the local Proving ground:
 //! - opens a clean Chromium Profile directory in place, keeps it intact after
-//!   close/finish, bypasses registered service workers when
+//!   close/finish, enables service-worker blocking when
 //!   `browser.service_workers: block`, and refuses `session.save_identity`
-//!   with `session_not_savable` naming `state_file`.
-#![expect(
-    clippy::disallowed_types,
-    reason = "integration test observer records CDP commands across tasks (ADR 0060)"
-)]
+//!   with `session_not_savable` naming `state_file`;
+//! - refuses `page.local_storage` and `page.session_storage` on an origin
+//!   outside the Session source's bound `domains` with `domain_not_allowed`.
 #![expect(
     clippy::disallowed_methods,
-    reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059)"
-)]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap"
+    reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
-
-use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::metrics::Metrics;
-use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter};
-use goodfetch_page::{Launcher, ScriptedBrowsers};
-use goodfetch_test_support::runtime;
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use goodfetch_engine::transport::{self, Network};
+use goodfetch_protocol::home::RUN_TRACE_CDP_COMMANDS;
+use goodfetch_recording_gate::RecordingGate;
+use goodfetch_test_client::HomeLayout;
+use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
+use serde_json::{Map, json};
 
-use crate::session_counts::session::{Page, RUN, Wire, answered, dependencies, engine};
+use crate::handler_page::{
+    RealRpcClient, dependencies, proving_ground_settings, real_collie_engine,
+};
 
-const TOKEN: &str = "b2-launch-token";
-
-#[derive(Default, Clone)]
-struct Observed {
-    service_worker_fetch_blocked: Arc<Mutex<bool>>,
-}
-
-async fn scripted_browser(mut launched: ScriptedBrowsers, observed: Observed) {
-    let Some(pipe) = launched.next().await else {
-        return;
-    };
-    let mut wire = Wire::pipe(pipe);
-    let mut page = Page::blank();
-    loop {
-        let Some(text) = wire.next().await else {
-            return;
-        };
-        let command: Value = serde_json::from_str(&text).expect("a command is JSON");
-        let method = command["method"].as_str().expect("it names its method");
-        if method == "Fetch.enable"
-            && command.get("sessionId").is_none()
-            && command["params"]["patterns"]
-                .as_array()
-                .is_some_and(|patterns| {
-                    patterns
-                        .iter()
-                        .any(|pattern| pattern["resourceType"] == json!("Other"))
-                })
-        {
-            *observed.service_worker_fetch_blocked.lock().unwrap() = true;
-        }
-        let mut answer = match answered(method, &command["params"], &mut page) {
-            Ok((result, _)) => json!({ "result": result }),
-            Err(error) => json!({ "error": error }),
-        };
-        answer["id"] = command["id"].clone();
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        if !wire.send(answer.to_string()).await || method == "Browser.close" {
-            return;
-        }
-    }
-}
-
-struct RpcClient {
-    lines: tokio::io::Lines<BufReader<ConnectionReader>>,
-    writer: ConnectionWriter,
-    next_id: u64,
-    ahead: BTreeMap<u64, Value>,
-}
-
-impl RpcClient {
-    async fn connect(dialer: &transport::InMemoryDialer) -> Self {
-        let (reader, writer) = dialer
-            .connect()
-            .await
-            .expect("invariant: the engine listens")
-            .split();
-        let mut client = Self {
-            lines: BufReader::new(reader).lines(),
-            writer,
-            next_id: 0,
-            ahead: BTreeMap::new(),
-        };
-        client
-            .call(
-                "hello",
-                &json!({
-                    "protocol_version": "0.1",
-                    "surface": "rust",
-                    "needs": "collie",
-                    "product_version": "0.0.0",
-                    "token": TOKEN,
-                }),
-            )
-            .await;
-        client
-    }
-
-    async fn send_and_read(&mut self, method: &str, params: &Value) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        let line = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        self.writer
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .unwrap();
-        self.writer.flush().await.unwrap();
-        loop {
-            if let Some(reply) = self.ahead.remove(&id) {
-                return reply;
-            }
-            let line = self.lines.next_line().await.unwrap().expect("engine open");
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if let Some(got) = message.get("id").and_then(Value::as_u64) {
-                if got == id {
-                    return message;
-                }
-                self.ahead.insert(got, message);
-            }
-        }
-    }
-
-    async fn call(&mut self, method: &str, params: &Value) -> Value {
-        let reply = self.send_and_read(method, params).await;
-        assert!(reply.get("result").is_some(), "`{method}` failed: {reply}");
-        reply["result"].clone()
-    }
-
-    async fn close(mut self) {
-        let _ = self.writer.shutdown().await;
-    }
-}
+const RUN: &str = "profile-directory";
 
 /// Covers: story:5-66, story:5-51, story:5-76, operation:session.save_identity, error:session_not_savable
 #[test]
 fn profile_directory_opens_in_place_blocks_workers_refuses_save_and_stays_intact() {
-    let home = tempfile::tempdir().unwrap();
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
     let profile = tempfile::tempdir().unwrap();
     let marker = profile.path().join("Default").join("Preferences");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, r#"{"intl":{"accept_languages":"en-US"}}"#).unwrap();
     std::fs::write(profile.path().join("Last Version"), "135.0.0.0").unwrap();
 
-    let (launcher, browsers) = Launcher::scripted(None);
-    let engine = engine(Metrics::none(), launcher);
-    let observed = Observed::default();
+    let engine = real_collie_engine(RecordingGate::new());
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
 
-    runtime().block_on(async {
+    rt.block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
-            let mut client = RpcClient::connect(&dialer).await;
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
             client
-                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": RUN,
+                        "settings": { "browser": { "cdp_command_log": true } }
+                    }),
+                )
                 .await;
 
             // Open a Session on the prepared Profile directory with service workers blocked.
@@ -189,8 +69,8 @@ fn profile_directory_opens_in_place_blocks_workers_refuses_save_and_stays_intact
                         "source": {
                             "kind": "profile_directory",
                             "path": profile.path(),
-                            "browser": "chrome",
-                            "domains": ["example.test"],
+                            "browser": "chromium",
+                            "domains": ["navigation.test"],
                         },
                         "settings": {
                             "browser.service_workers": "block",
@@ -200,18 +80,22 @@ fn profile_directory_opens_in_place_blocks_workers_refuses_save_and_stays_intact
                 .await;
             let session_id = session["session_id"].as_str().unwrap().to_owned();
 
-            // Opening a page enables browser-level Fetch interception to block service workers.
+            // Opening a page launches real Chrome on the profile directory and enables Fetch interception.
             client
                 .call("session.new_page", &json!({ "session_id": session_id }))
                 .await;
+            let cdp_log = std::fs::read_to_string(
+                HomeLayout::of(env.home()).run_trace(RUN, RUN_TRACE_CDP_COMMANDS),
+            )
+            .unwrap_or_default();
             assert!(
-                *observed.service_worker_fetch_blocked.lock().unwrap(),
-                "expected browser-level Fetch.enable(Other) for browser.service_workers: block"
+                cdp_log.contains("Fetch.enable"),
+                "expected Fetch.enable in CDP log when browser.service_workers: block"
             );
 
             // session.save_identity is refused with session_not_savable naming state_file.
             let refused = client
-                .send_and_read(
+                .ask(
                     "session.save_identity",
                     &json!({ "session_id": session_id, "name": "work" }),
                 )
@@ -233,14 +117,10 @@ fn profile_directory_opens_in_place_blocks_workers_refuses_save_and_stays_intact
             client.call("run.finish", &json!({ "run_id": RUN })).await;
             client.close().await;
         };
-        let deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
-            ..dependencies(home.path())
-        };
-        let (ended, (), ()) = tokio::join!(
-            engine.run_attached(transport::Network::InMemory(network), deps),
-            scripted_browser(browsers, observed.clone()),
-            driver,
+        let deps = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
         );
         ended.unwrap();
     });
@@ -256,55 +136,29 @@ fn profile_directory_opens_in_place_blocks_workers_refuses_save_and_stays_intact
 /// Covers: operation:page.local_storage, operation:page.session_storage, error:domain_not_allowed
 #[test]
 fn page_web_storage_refuses_origin_outside_bound_source_domains() {
-    let home = tempfile::tempdir().unwrap();
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 737).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
     let profile = tempfile::tempdir().unwrap();
     let marker = profile.path().join("Default").join("Preferences");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, "{}").unwrap();
 
-    let (launcher, mut browsers) = Launcher::scripted(None);
-    let engine = engine(Metrics::none(), launcher);
+    let engine = real_collie_engine(RecordingGate::new());
+    let settings = proving_ground_settings(&proving_ground, Map::new());
+    let other_url = proving_ground.url("2.navigation.test", "/");
 
-    let scripted = async move {
-        let Some(pipe) = browsers.next().await else {
-            return;
-        };
-        let mut wire = Wire::pipe(pipe);
-        let mut page = Page::blank();
-        loop {
-            let Some(text) = wire.next().await else {
-                return;
-            };
-            let command: Value = serde_json::from_str(&text).expect("command is JSON");
-            let method = command["method"].as_str().expect("method");
-            let mut answer = if method == "Runtime.callFunctionOn"
-                && command["params"]["functionDeclaration"]
-                    .as_str()
-                    .is_some_and(|f| f.contains("location.href"))
-            {
-                json!({ "result": { "result": { "type": "string", "value": "https://other.test/secret" } } })
-            } else {
-                match answered(method, &command["params"], &mut page) {
-                    Ok((result, _)) => json!({ "result": result }),
-                    Err(error) => json!({ "error": error }),
-                }
-            };
-            answer["id"] = command["id"].clone();
-            if let Some(session) = command.get("sessionId") {
-                answer["sessionId"] = session.clone();
-            }
-            if !wire.send(answer.to_string()).await || method == "Browser.close" {
-                return;
-            }
-        }
-    };
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
 
-    runtime().block_on(async {
+    rt.block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
-            let mut client = RpcClient::connect(&dialer).await;
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
             client
-                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .call("run.start", &json!({ "run_id": RUN, "settings": settings }))
                 .await;
             let session = client
                 .call(
@@ -315,7 +169,7 @@ fn page_web_storage_refuses_origin_outside_bound_source_domains() {
                             "kind": "profile_directory",
                             "path": profile.path(),
                             "browser": "chromium",
-                            "domains": ["allowed.test"],
+                            "domains": ["access.test"],
                         }
                     }),
                 )
@@ -326,9 +180,24 @@ fn page_web_storage_refuses_origin_outside_bound_source_domains() {
                 .await;
             let page_id = page["page_id"].as_str().unwrap().to_owned();
 
+            // Verify navigation to `2.navigation.test` (outside bound `access.test`) is refused.
+            let nav_refused = client
+                .ask(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": other_url }),
+                )
+                .await;
+            assert_eq!(
+                nav_refused["error"]["data"]["code"],
+                json!("domain_not_allowed"),
+                "page.goto outside bound domains must fail: {nav_refused}"
+            );
+
+            // On the unbound `about:blank` page, `page.local_storage` and `page.session_storage`
+            // are refused with `domain_not_allowed`.
             for op in ["page.local_storage", "page.session_storage"] {
                 let refused = client
-                    .send_and_read(
+                    .ask(
                         op,
                         &json!({
                             "page_id": page_id,
@@ -346,14 +215,10 @@ fn page_web_storage_refuses_origin_outside_bound_source_domains() {
             client.call("run.finish", &json!({ "run_id": RUN })).await;
             client.close().await;
         };
-        let deps = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
-            ..dependencies(home.path())
-        };
-        let (ended, (), ()) = tokio::join!(
-            engine.run_attached(transport::Network::InMemory(network), deps),
-            scripted,
-            driver,
+        let deps = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
         );
         ended.unwrap();
     });

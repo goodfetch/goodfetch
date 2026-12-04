@@ -48,16 +48,17 @@ mod index;
 mod life;
 pub(crate) mod lifecycle;
 mod memory;
-pub(crate) mod robots_txt;
+mod robots_txt;
 mod session_pages;
 mod spare;
+mod spare_store;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use goodfetch_engine::browser_cache::{PinnedArtifact, Pins};
@@ -109,6 +110,7 @@ use goodfetch_protocol::tls::{
 use goodfetch_protocol::usage::PROXY_BYTES;
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
+use tracing::Instrument as _;
 
 use crate::sync::AsyncMutex as Mutex;
 
@@ -126,15 +128,18 @@ use crate::approvals::{
     caller_actor_label, record_login_audit, source_requires_approval,
 };
 use crate::browser_run::BrowserRun;
-use crate::cdp::CREATE_TARGET;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
 use crate::cdp::carried::Carried;
-use crate::cdp::driver::{PageDriver, SessionEgress, Visibility, counted_as_opening};
+use crate::cdp::driver::{
+    AttachedTarget, OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility,
+    counted_as_opening,
+};
 use crate::cdp::launch::{Launcher, Window};
 use crate::cdp::live_view::WatchedTabs;
+use crate::cdp::{CREATE_TARGET, TargetId};
 use crate::consent::Consent;
 use crate::consent::gpc::GpcPlan;
-use crate::dialogs::Dialogs;
+use crate::dialogs::{Dialogs, PageDialogs};
 use crate::document_request::{DocumentRequest, Unread};
 use crate::egress_relay::{self, EgressRelay};
 use crate::emulation::{self, SessionEmulation};
@@ -143,11 +148,16 @@ use crate::errors::{cancelled, invalid_transition};
 use crate::fingerprint_method::FingerprintPlan;
 use crate::hiding::SessionHiding;
 use crate::human_input;
-use crate::interception::{HeldBrowser, Interception, Lookups, RunPowers, SessionInterception};
-use crate::page_events;
+use crate::interception::{
+    EngineRequests, HeldBrowser, Interception, Lookups, RunPowers, SessionInterception,
+};
+use crate::page_events::{self, PageEvents};
 use crate::page_functions::Injections;
 use crate::page_owner::{PageOwner, PageOwners};
-use crate::page_value::{HandlerPages, HeldPlace, PageOpening, PageValue, PooledSession};
+use crate::page_value::{
+    HandlerPages, HeldPlace, Observer, PageOpening, PageValue, PooledSession, Reader,
+    ReleaseOptions,
+};
 use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, OpenBudget, Placement, Pool, Seat};
 use crate::proxy::{self, Opening, SessionProxy};
 use crate::recovery::{Checking, Declared};
@@ -323,7 +333,7 @@ struct Session {
     /// Its pages, which it holds until it ends.
     pages: HeldPages,
     /// Spare browser pages held between crawl requests (ADR 0143; #2182).
-    spares: spare::SessionSpares,
+    spares: spare_store::SessionSpares,
     /// Kept hidden browser-fetch hop pages held between HTTP hops (ADR 0143; #3266).
     hop_pages: hop::SessionHopPages,
     /// Its Run's shared in-flight Spare-page eviction count.
@@ -358,7 +368,7 @@ struct Session {
     /// On a Borrowed browser, the main frames of every page it held, whose
     /// popups alone are its own; none elsewhere, where its browser context
     /// holds only its pages.
-    held_frames: Option<session_pages::HeldFrames>,
+    held_frames: Option<HeldFrames>,
     /// Its marks of main-world injections in Provenance, each once.
     injections: Injections,
     /// How its pages mask their browser's fingerprint, when it is
@@ -432,6 +442,103 @@ struct SavedState {
     last: Carried,
 }
 
+/// On a Borrowed browser, the main frames of every page a Session held:
+/// only their popups are the Session's, since the person's own windows share
+/// its browser context (ADR 0056).
+#[derive(Clone, Default)]
+struct HeldFrames(Arc<crate::sync::AsyncMutex<BTreeSet<TargetId>>>);
+
+/// What a Session does with the page targets its browser context's pages
+/// open: in a browser context of its own, each is its popup; on a Borrowed
+/// browser, only one a page it held opened.
+struct SessionPopups {
+    sessions: Sessions,
+    session: SessionId,
+    /// On a Borrowed browser, the frames it held.
+    held: Option<HeldFrames>,
+}
+
+impl PopupHandler for SessionPopups {
+    fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let held = self.held.clone();
+        Box::pin(async move {
+            match held {
+                Some(held) => held.0.lock().await.contains(&opener),
+                None => true,
+            }
+        })
+    }
+
+    fn take_in(
+        &self,
+        target: AttachedTarget,
+        opener: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let (sessions, session) = (self.sessions.clone(), self.session.clone());
+        Box::pin(async move { sessions.popup(&session, target, &opener, true).await })
+    }
+
+    fn take_in_lent(
+        &self,
+        target: AttachedTarget,
+        lent_page: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let (sessions, session) = (self.sessions.clone(), self.session.clone());
+        Box::pin(async move { sessions.popup(&session, target, &lent_page, false).await })
+    }
+}
+
+impl Session {
+    /// Error raised when a weak handle to `session` can no longer be upgraded
+    /// because the Session was closed and dropped.
+    pub(super) fn closed_error(session: &SessionId) -> CallError {
+        session_closed(session)
+    }
+
+    /// Opens a page of this Session that the engine drives itself, apart from
+    /// the Session's pages (ADR 0020, ADR 0040).
+    pub(super) async fn open_engine_page(
+        &self,
+        value: &PageValue,
+        work: EngineWork,
+    ) -> Result<EnginePage, CallError> {
+        let races = match work {
+            EngineWork::ArrivingDocument => true,
+            EngineWork::Request => {
+                self.interception.navigation_pending()
+                    || self.pages.find(|page| page.life.navigating()).is_some()
+            }
+        };
+        if let Some(failed) = &self.reopen_failed {
+            return Err(failed.clone());
+        }
+        self.life.call().await?;
+        lease_holds(value)?;
+        let clock = self.run.identity.clock();
+        let mut budget = OpenBudget::new(page_open_deadline(&self.run.identity), clock);
+        let (driver, in_browser) =
+            match Box::pin(self.seat.new_engine_page(races, &mut budget)).await {
+                Ok(opened) => opened,
+                Err(error) => return Err(self.life.settled(error).await),
+            };
+        Ok(EnginePage {
+            driver: driver
+                .with_value(value.clone(), self.run.identity.clock())
+                .with_progress(self.run.progress.clone(), self.run.identity.clock()),
+            in_browser: Some(in_browser),
+            owner: TaskStarter::clone(&self.owner),
+            document_continued: false,
+            isolated: false,
+        })
+    }
+
+    /// Whether this Session serves an engine page for `value` now, with no
+    /// wait: it is open and serves calls, and `value`'s lease holds.
+    pub(super) fn serves_value(&self, value: &PageValue) -> bool {
+        self.reopen_failed.is_none() && self.life.serves() && lease_holds(value).is_ok()
+    }
+}
+
 /// A fresh Session a program opened, in a browser the engine launched.
 const FRESH: Attributes = Attributes {
     source: Source::Launched,
@@ -462,35 +569,40 @@ const POOL_BORROWED: Attributes = Attributes {
 /// (`BrowserPages::open`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageRole {
-    /// Interactive caller page: always opened shown (`Visibility::Visible`).
+    /// Interactive caller page: opened visible (`Visibility::Visible`).
     Interactive,
-    /// Crawl browser-tier pool page: opened hidden (`Visibility::Hidden`) when
-    /// headless, non-stealth, and engine-launched so Chromium skips
-    /// `/favicon.ico` fetches (#1608, #2100), and may reuse a Spare page held
-    /// by the Session first when `reuse_spare` is true (ADR 0143; #2182).
+    /// Crawl browser-tier pool page: opened visible (`Visibility::Visible`) so
+    /// `window.innerHeight` and `IntersectionObserver` work, while headless,
+    /// non-stealth, engine-launched pool Sessions suppress `/favicon.ico` in
+    /// interception (#2100), and may reuse a Spare page held by the Session
+    /// first when `reuse_spare` is true (ADR 0143; #2182).
     Pool { reuse_spare: bool },
 }
 
-/// Target visibility for a Foxhound browser-tier pool page (#2100).
+/// Whether a Foxhound browser-tier pool Session suppresses Chromium's implicit
+/// `/favicon.ico` subresource probes in interception (#2100).
 ///
-/// Headless, non-stealth, engine-launched pool pages open with
-/// `Target.createTarget { hidden: true }` so Chromium has no tab UI icon to
-/// draw and never issues extra `/favicon.ico` requests. Headful, `stealth`,
-/// and Borrowed-browser Sessions stay `Visibility::Visible`.
-fn pool_page_visibility(open: &Session) -> Visibility {
-    let settings = SessionSettings::new(
-        &open.settings,
-        open.run.identity.settings().map(RunSettings::resolved),
-    );
-    let headless: bool = value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0);
-    if headless
-        && open.access_mode != crate::access_mode::AccessMode::Stealth
-        && open.borrowed_source.is_none()
+/// Headless, non-stealth, engine-launched pool Sessions suppress default
+/// `/favicon.ico` requests so pool pages stay visible (`Visibility::Visible`,
+/// keeping `window.innerHeight` and `IntersectionObserver` functional) without
+/// sending spurious favicon traffic to target sites. Headful, `stealth`,
+/// Borrowed-browser, and interactive (`Opener::Default`) Sessions leave
+/// `/favicon.ico` untouched.
+fn pool_suppresses_favicon(
+    opener: &Opener,
+    own: &Values,
+    run: &BrowserRun,
+    access_mode: crate::access_mode::AccessMode,
+    borrowed: Option<&BorrowedTarget>,
+) -> bool {
+    if !matches!(opener, Opener::Pool { .. })
+        || access_mode == crate::access_mode::AccessMode::Stealth
+        || borrowed.is_some()
     {
-        Visibility::Hidden
-    } else {
-        Visibility::Visible
+        return false;
     }
+    let settings = SessionSettings::new(own, run.identity.settings().map(RunSettings::resolved));
+    value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0)
 }
 
 /// Who opens a Session no `run.new_session` call opens.
@@ -824,6 +936,7 @@ pub(crate) fn interception_run(run: &BrowserRun) -> RunPowers {
         run.governor.clone(),
     )
     .with_charging(run.charging.clone())
+    .with_blocking_off(run.engine.blocking_off().clone())
 }
 
 /// The identity and the powers of `run` a Session's egress relay takes
@@ -1119,10 +1232,53 @@ impl Sessions {
         self.index.watched()
     }
 
-    /// Each open page's owner, by its ID, which a call that acts as it
-    /// arrives reads.
-    pub(crate) fn page_owners(&self) -> &PageOwners {
-        &self.page_owners
+    /// The owner of the open page `page_id`, if it is open.
+    pub(crate) fn page_owner(&self, page_id: &PageId) -> Option<PageOwner> {
+        self.page_owners.get(page_id)
+    }
+
+    /// The events of the open page `page_id`, or `closed`.
+    pub(crate) fn page_events(&self, page_id: &PageId) -> Result<PageEvents, CallError> {
+        self.page_owners.events(page_id)
+    }
+
+    /// The dialog handlers of the open page `page_id`, or `closed`.
+    pub(crate) fn page_dialogs(&self, page_id: &PageId) -> Result<PageDialogs, CallError> {
+        self.page_owners.dialogs(page_id)
+    }
+
+    /// The wait until no init script of the open page `page_id` is on its way
+    /// in or out; none while none is, or for a page that is not open.
+    pub(crate) fn page_settling(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.page_owners.settling(page_id)
+    }
+
+    /// The wait until no `page.on` of the open page `page_id` sent before now
+    /// is still turning `Runtime` on; none while none is, or for a page that
+    /// is not open.
+    pub(crate) fn page_arming(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.page_owners.arming(page_id)
+    }
+
+    /// Registers `owner` as the owner of the kept page `page_id`.
+    pub(super) fn keep_page_owner(&self, page_id: PageId, owner: PageOwner) {
+        self.page_owners.kept(page_id, owner);
+    }
+
+    /// Closes the owners of `pages` as they leave the open-page index.
+    pub(super) fn close_page_owners(&self, pages: &[PageId]) {
+        self.page_owners.close(pages);
+    }
+
+    /// Renames `page_id` to `next` in the open-page index under `owner`.
+    pub(super) fn rename_page_owner(&self, page_id: &PageId, next: PageId, owner: PageOwner) {
+        self.page_owners.renamed(page_id, next, owner);
     }
 
     /// How browsers are launched (executable or in-process scripted).
@@ -1293,7 +1449,7 @@ impl Sessions {
             );
             let session = session_id(run.identity.id(), position);
             let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 borrowed,
                 (relay.is_some(), proxy.is_some()),
@@ -1305,7 +1461,7 @@ impl Sessions {
                 saved_identity_name.as_deref(),
                 Some((&self.approvals, context)),
                 (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-            );
+            ));
             let saved_state = carried.map_or_else(Arc::default, |carried| {
                 Arc::new(Mutex::new(SavedState {
                     storage: carried.storage_map(),
@@ -1314,7 +1470,7 @@ impl Sessions {
             });
             let open = Arc::new(Session {
                 pages: HeldPages::owned(owner.state_owner()),
-                spares: spare::SessionSpares::owned(owner.state_owner()),
+                spares: spare_store::SessionSpares::owned(owner.state_owner()),
                 hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
                 evicting_spares: runs.evicting_spares.clone(),
                 owner,
@@ -1329,7 +1485,7 @@ impl Sessions {
                 relay,
                 http_credentials,
                 reopen_failed: None,
-                held_frames: borrowed.map(|_| session_pages::HeldFrames::default()),
+                held_frames: borrowed.map(|_| HeldFrames::default()),
                 injections: Injections::default(),
                 fingerprint,
                 human_input,
@@ -1631,7 +1787,7 @@ impl Sessions {
             None
         };
         let seat = match (borrowed, local_cdp) {
-            (None, Some(ws_url)) => pool.local_cdp_seat(ws_url, TaskStarter::clone(&owner)),
+            (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
             _ => open_seat(
                 &pool,
                 borrowed,
@@ -1663,18 +1819,22 @@ impl Sessions {
         // The Run may have stopped while its record was written: a Session
         // goes into the table only while its Run is there, under the lock
         // its clean-up takes it out under (#1763).
-        let interception = session_interception(
-            (&session, run),
-            borrowed,
-            (relay.is_some(), proxy.is_some()),
-            signing,
-            gpc.header_only(),
-            identity.mode == crate::access_mode::AccessMode::Identified,
-            own.clone(),
-            resolved.source_domains.clone(),
-            saved_identity_name.as_deref(),
-            Some((&self.approvals, context)),
-            (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+        let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
+        let interception = Arc::new(
+            session_interception(
+                (&session, run),
+                borrowed,
+                (relay.is_some(), proxy.is_some()),
+                signing,
+                gpc.header_only(),
+                identity.mode == crate::access_mode::AccessMode::Identified,
+                own.clone(),
+                resolved.source_domains.clone(),
+                saved_identity_name.as_deref(),
+                Some((&self.approvals, context)),
+                (proxy.as_deref(), fingerprint.as_ref(), &emulation),
+            )
+            .with_suppress_favicon(suppress_favicon),
         );
         let saved_state = carried.map_or_else(Arc::default, |carried| {
             Arc::new(Mutex::new(SavedState {
@@ -1702,7 +1862,7 @@ impl Sessions {
         };
         let held = Arc::new(Session {
             pages: HeldPages::owned(owner.state_owner()),
-            spares: spare::SessionSpares::owned(owner.state_owner()),
+            spares: spare_store::SessionSpares::owned(owner.state_owner()),
             hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
             evicting_spares,
             owner,
@@ -1717,7 +1877,7 @@ impl Sessions {
             relay,
             http_credentials,
             reopen_failed: None,
-            held_frames: borrowed.map(|_| session_pages::HeldFrames::default()),
+            held_frames: borrowed.map(|_| HeldFrames::default()),
             injections: Injections::default(),
             fingerprint,
             human_input,
@@ -1853,10 +2013,10 @@ impl Sessions {
         let open_session = Arc::clone(&open);
         let clock = run.identity.clock();
         let mut budget = OpenBudget::new(page_open_deadline(&run.identity), clock);
-        let visibility = match role {
-            PageRole::Interactive => Visibility::Visible,
-            PageRole::Pool { .. } => pool_page_visibility(&open),
-        };
+        // Interactive and pool pages both open visible (`Visibility::Visible`)
+        // so `window.innerHeight` and `IntersectionObserver` work; only
+        // engine-only `browser_fetch` hops open `Visibility::Hidden` (#1608,
+        // #2100).
         // The whole non-launch opening of a page — making or moving its
         // Session's browser context (with recycle carry-over), creating and
         // preparing its target, and taking it into the Session — is bounded
@@ -1864,11 +2024,11 @@ impl Sessions {
         // `timeout.launch` (ADR 0080, #2683, #2813).
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
-        let (driver, in_browser) = match Box::pin(open.seat.new_page(visibility, &mut budget)).await
-        {
-            Ok(opened) => opened,
-            Err(error) => return Err(open_session.life.settled(error).await),
-        };
+        let (driver, in_browser) =
+            match Box::pin(open.seat.new_page(Visibility::Visible, &mut budget)).await {
+                Ok(opened) => opened,
+                Err(error) => return Err(open_session.life.settled(error).await),
+            };
         let driver = driver
             .with_value(value, clock)
             .with_progress(run.progress.clone(), clock)
@@ -1973,14 +2133,15 @@ impl Sessions {
             runs.last += 1;
             let position = runs.last;
             let session = session_id(run.identity.id(), position);
-            let seat = runs.pool.relayed_seat(
+            let seat = Seat::relayed(
+                &runs.pool,
                 browser,
                 Some((browser_context_id.clone(), is_default_context)),
                 SessionEgress::default(),
                 TaskStarter::clone(&owner),
             );
             let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
-            let interception = session_interception(
+            let interception = Arc::new(session_interception(
                 (&session, &run),
                 None,
                 (false, false),
@@ -1992,12 +2153,12 @@ impl Sessions {
                 None,
                 Some((&self.approvals, context)),
                 (None, None, &SessionEmulation::borrowed()),
-            );
+            ));
             let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
                 pages: HeldPages::default(),
-                spares: spare::SessionSpares::owned(state_owner.clone()),
+                spares: spare_store::SessionSpares::owned(state_owner.clone()),
                 hop_pages: hop::SessionHopPages::owned(state_owner),
                 evicting_spares: runs.evicting_spares.clone(),
                 run: Arc::clone(&run),
@@ -2011,7 +2172,7 @@ impl Sessions {
                 relay: None,
                 http_credentials: None,
                 reopen_failed: None,
-                held_frames: Some(session_pages::HeldFrames::default()),
+                held_frames: Some(HeldFrames::default()),
                 injections: Injections::default(),
                 fingerprint: None,
                 human_input: None,
@@ -2178,7 +2339,7 @@ impl Sessions {
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
                     engine: context.engine(),
-                    cancellation: context.cancellation().clone(),
+                    cancellation: context.child_cancellation(),
                 })
                 .await?;
         }
@@ -2773,7 +2934,7 @@ impl Sessions {
                 &spare.last_page_id,
                 spare::SpareCloseReason::SessionRetired,
             );
-            spare::close_spare_parts(spare);
+            spare_store::close_spare_parts(spare);
             let _ = spare.page.life.end(ending);
         }
         let hop_pages = open.hop_pages.end();
@@ -2842,14 +3003,7 @@ impl Sessions {
         let position = open.position;
         open.run
             .state
-            .write(move |connection| {
-                connection
-                    .prepare_cached(
-                        "UPDATE page_sessions SET closed = 1, state = NULL WHERE position = ?1",
-                    )?
-                    .execute([position])
-                    .map(drop)
-            })
+            .write(move |connection| mark_session_closed(connection, position))
             .await
     }
 
@@ -2947,46 +3101,306 @@ impl Sessions {
             .index
             .session(session)
             .ok_or_else(|| self.closed_session(session))?;
-        let races = match work {
-            EngineWork::ArrivingDocument => true,
-            EngineWork::Request => {
-                open.interception.navigation_pending()
-                    || open.pages.find(|page| page.life.navigating()).is_some()
-            }
-        };
-        if let Some(failed) = &open.reopen_failed {
-            return Err(failed.clone());
-        }
-        open.life.call().await?;
-        lease_holds(value)?;
-        let clock = open.run.identity.clock();
-        let mut budget = OpenBudget::new(page_open_deadline(&open.run.identity), clock);
-        let (driver, in_browser) =
-            match Box::pin(open.seat.new_engine_page(races, &mut budget)).await {
-                Ok(opened) => opened,
-                Err(error) => return Err(open.life.settled(error).await),
-            };
-        Ok(EnginePage {
-            driver: driver
-                .with_value(value.clone(), open.run.identity.clock())
-                .with_progress(open.run.progress.clone(), open.run.identity.clock()),
-            in_browser: Some(in_browser),
-            owner: TaskStarter::clone(&open.owner),
-            document_continued: false,
-            isolated: false,
-        })
+        open.open_engine_page(value, work).await
     }
 
-    /// Whether the open Session `session` serves the engine's own page for
-    /// a page carrying `value` now, with no wait: it is open and serves
-    /// calls, and `value`'s lease holds. A fetch from its engine's page that
-    /// failed while it no longer did failed in the engine, not at the site.
-    pub(crate) fn serves(&self, session: &SessionId, value: &PageValue) -> bool {
-        let serving = self
+    /// Starts a robots.txt Provenance reading for a `page.request` response on
+    /// `page` when the Run's `site_preferences.read_robots_txt_for_navigation`
+    /// is on (ADR 0086).
+    pub(crate) fn read_robots_txt_for_response(
+        &self,
+        page: &OpenPage,
+        steps: EngineRequests,
+        url: &str,
+    ) {
+        let open = self
+            .index
+            .session(&page.session)
+            .map_or_else(Weak::new, |open| Arc::downgrade(&open));
+        if let Some(reader) = robots_txt::Reader::of(
+            open,
+            page.owner.request_part().page_id.subscribe(),
+            &page.session,
+            &page.driver.value(),
+            (&page.run, page.owner.tasks()),
+        ) {
+            reader.read(steps, url);
+        }
+    }
+
+    /// Hands the page targets the pages of `driver`'s browser context open
+    /// to the Session `session`, `open`, which on a Borrowed browser now
+    /// holds `driver`'s main frame too.
+    async fn follow_popups(&self, session: &SessionId, open: &Session, driver: &PageDriver) {
+        if let Some(held) = &open.held_frames {
+            held.0.lock().await.insert(driver.target());
+        }
+        let popups: OnPopup = Arc::new(SessionPopups {
+            sessions: self.clone(),
+            session: session.clone(),
+            held: open.held_frames.clone(),
+        });
+        driver.follow_popups(popups);
+    }
+
+    /// Returns a hidden engine page for a browser-fetch HTTP hop on `session`,
+    /// reusing a kept hop page from `open.hop_pages` when `reuse` is true and
+    /// one is healthy, or opening a fresh hidden engine page otherwise
+    /// (ADR 0143; #3266).
+    pub(crate) async fn hop_engine_page(
+        &self,
+        session: &SessionId,
+        value: &PageValue,
+        reuse: bool,
+    ) -> Result<EnginePage, CallError> {
+        let open = self
             .index
             .session(session)
-            .is_some_and(|open| open.reopen_failed.is_none() && open.life.serves());
-        serving && lease_holds(value).is_ok()
+            .ok_or_else(|| self.closed_session(session))?;
+        hop::hop_engine_page(&open, value, reuse).await
+    }
+
+    /// Releases a hidden hop page after a browser-fetch HTTP hop finished
+    /// cleanly with a whole body: keeps it on `session`'s `hop_pages` when
+    /// `options.reuse` is true and the page, Session, and browser are healthy,
+    /// or closes it detached otherwise (ADR 0143; #3266).
+    pub(crate) fn release_hop_page(
+        &self,
+        session: &SessionId,
+        engine_page: EnginePage,
+        options: ReleaseOptions,
+    ) {
+        let Some(open) = self.index.session(session) else {
+            engine_page.close_detached();
+            return;
+        };
+        hop::release_hop_page(&open, engine_page, options);
+    }
+
+    /// Releases a crawl handler's browser page `page_id` back to its Session
+    /// as a Spare page when `options` and the page's health allow it,
+    /// otherwise closes it off the caller's path (ADR 0143; #2182).
+    pub(crate) fn release_pool_page(&self, page_id: &PageId, options: ReleaseOptions) {
+        let Some(page) = self.index.page(page_id) else {
+            return;
+        };
+        let Some(open) = self.index.session(&page.session) else {
+            return;
+        };
+        let healthy = options.reuse
+            && options.healthy
+            && page.life.open()
+            && !page.driver.is_lost()
+            && !page.in_browser.is_held()
+            && !page.owner.dialogs().has_open_dialog()
+            && !page.has_open_popup()
+            && open.life.serves()
+            && !page.in_browser.is_recycled()
+            && !page.owner.events().started_download();
+        if !healthy {
+            if options.reuse && options.healthy && page.in_browser.is_recycled() {
+                spare::record_spare_close(
+                    &open.run,
+                    &page.session,
+                    page_id,
+                    spare::SpareCloseReason::BrowserRecycled,
+                );
+            }
+            self.close_page_detached(page_id);
+            return;
+        }
+        // Check governor demand right now: if memory is under pressure, the
+        // Run owes browser pages, or another Session of this Run is waiting,
+        // close immediately instead of holding a Spare page.
+        if let Some(reason) = spare::release_demand_reason(&open) {
+            spare::record_spare_close(&open.run, &page.session, page_id, reason);
+            let guard = open.evicting_spares.begin();
+            self.close_page_detached_inner(page_id, Some(guard));
+            return;
+        }
+        if page.life.release_to_spare().is_err() {
+            self.close_page_detached(page_id);
+            return;
+        }
+        // Remove the released Page ID from the open-page tables synchronously
+        // so any subsequent call on the old Page ID immediately raises `closed`.
+        let _ = self.index.remove_page(page_id);
+        let _ = self.page_owners.take(page_id);
+        spare::park_spare_page(&open, &page, page_id, options);
+    }
+
+    /// Tries to take the newest healthy Spare page from `open` (`session`) for
+    /// its next request carrying `value`, `reader`, and `observer` (ADR 0143).
+    /// Returns `Some(new_page_id)` on reuse, or `None` when no usable Spare
+    /// page is available so the caller opens a fresh page target.
+    async fn try_take_spare_page(
+        &self,
+        session: &SessionId,
+        open: &Arc<Session>,
+        value: &PageValue,
+        reader: Option<Reader>,
+        observer: Option<Observer>,
+    ) -> Result<Option<PageId>, CallError> {
+        let page_check = open.checking(value.page_check())?;
+        let needs_fetch = value.gate().is_some() || reader.is_some() || observer.is_some();
+        let Some((spare, next)) = spare::take_ready_spare(open, &self.state, needs_fetch).await
+        else {
+            return Ok(None);
+        };
+        let owner = spare.page.owner.for_request(&next);
+        let renamed = spare
+            .page
+            .for_next_request(owner.clone(), Arc::clone(&page_check));
+        owner.request_part().replace_request(next.clone());
+        owner.events().replace_observer(observer);
+        spare
+            .page
+            .life
+            .renamed(next.clone(), value.lease().cloned());
+        open.interception.replace_worker_value(value.clone());
+        spare.page.driver.replace_value(value.clone());
+        spare.page.driver.replace_reader(reader);
+        self.page_owners.kept(next.clone(), owner);
+        if !open.pages.hold(next.clone(), renamed) {
+            self.page_owners.close(std::slice::from_ref(&next));
+            spare::close_spare_page(
+                open,
+                spare,
+                Some(spare::SpareCloseReason::SessionRetired),
+                None,
+            );
+            return Ok(None);
+        }
+        if !self.index.kept(&next, (session, open)) {
+            self.page_owners.close(std::slice::from_ref(&next));
+            let _ = self.index.remove_page(&next);
+            spare::close_spare_page(
+                open,
+                spare,
+                Some(spare::SpareCloseReason::SessionRetired),
+                None,
+            );
+            return Ok(None);
+        }
+        spare.page.in_browser.record_request_served();
+        Ok(Some(next))
+    }
+
+    /// Evicts the oldest Spare page across all Sessions of `run_id` with
+    /// `reason`, returning `true` if one was evicted.
+    fn evict_oldest_spare(
+        &self,
+        run_id: &RunId,
+        reason: spare::SpareCloseReason,
+        evicting: &EvictingSpares,
+    ) -> bool {
+        let sessions = self.index.sessions_of(run_id);
+        let oldest = sessions
+            .into_iter()
+            .filter_map(|(_, open)| {
+                let order = open.spares.oldest_order()?;
+                Some((order, open))
+            })
+            .min_by_key(|(order, _)| *order);
+        let Some((order, open)) = oldest else {
+            return false;
+        };
+        let Some(spare) = open.spares.take_by_order(order) else {
+            return false;
+        };
+        let guard = evicting.begin();
+        spare::close_spare_page(&open, spare, Some(reason), Some(guard));
+        true
+    }
+
+    /// Watches the Run's governor pressure, owed browser-page count, and
+    /// browser pool recycling so Spare pages close promptly under memory
+    /// pressure, governor demand, or browser recycling (ADR 0143; #2182).
+    fn watch_spares(&self, run: &Arc<BrowserRun>, pool: &Pool, evicting: EvictingSpares) {
+        let sessions = self.clone();
+        let run_owned = Arc::clone(run);
+        let mut pressure = run.governor.share().sample_pressure();
+        let mut recycled = pool.recycled();
+        let stopping = run.identity.owner().child_token();
+        let run_id = run.identity.id().clone();
+        let span = run.identity.span().clone();
+        run.identity.spawn(
+            async move {
+                let share = run_owned.governor.share();
+                let evict_for_memory_pressure = || {
+                    for (_, open) in sessions.index.sessions_of(&run_id) {
+                        for spare in open.spares.take_all() {
+                            let guard = evicting.begin();
+                            spare::close_spare_page(
+                                &open,
+                                spare,
+                                Some(spare::SpareCloseReason::MemoryPressure),
+                                Some(guard),
+                            );
+                        }
+                        for kept in open.hop_pages.take_all() {
+                            hop::close_kept_hop_page(&open, kept);
+                        }
+                    }
+                };
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = stopping.cancelled() => return,
+                        changed = pressure.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let (level, source) = *pressure.borrow_and_update();
+                            if is_memory_pressure(level, source) {
+                                evict_for_memory_pressure();
+                            }
+                        }
+                        () = share.owes_more() => {
+                            let (level, source) = *pressure.borrow();
+                            if is_memory_pressure(level, source) {
+                                evict_for_memory_pressure();
+                                continue;
+                            }
+                            let owed = share.owes_detail();
+                            let mut already = evicting.count();
+                            let total = owed.total();
+                            while already < total {
+                                let reason = if already < owed.for_lowered_target {
+                                    spare::SpareCloseReason::LoweredCount
+                                } else {
+                                    spare::SpareCloseReason::OtherRun
+                                };
+                                if !sessions.evict_oldest_spare(&run_id, reason, &evicting) {
+                                    break;
+                                }
+                                already += 1;
+                            }
+                        }
+                        changed = recycled.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let _ = *recycled.borrow_and_update();
+                            for (_, open) in sessions.index.sessions_of(&run_id) {
+                                for spare in open.spares.take_recycled() {
+                                    spare::close_spare_page(
+                                        &open,
+                                        spare,
+                                        Some(spare::SpareCloseReason::BrowserRecycled),
+                                        None,
+                                    );
+                                }
+                                for kept in open.hop_pages.take_recycled() {
+                                    hop::close_kept_hop_page(&open, kept);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .instrument(span),
+        );
     }
 
     /// The page `page_id` this engine holds; `page_crashed` again for a
@@ -3223,7 +3637,7 @@ impl Sessions {
             for (_, open) in &ended {
                 sessions.page_owners.close(&open.pages.end());
                 for spare in open.spares.end() {
-                    spare::close_spare_parts(&spare);
+                    spare_store::close_spare_parts(&spare);
                     drop(spare);
                 }
                 for kept in open.hop_pages.end() {
@@ -3357,6 +3771,41 @@ impl Sessions {
             .await
             .map_err(|error| unavailable(run, &error, context))
     }
+}
+
+/// Highest recorded `position` in `page_sessions`, or `0` when the table is
+/// empty (used to seed monotonic remote Session positions after `run.resume`).
+pub(crate) fn max_session_position(connection: &rusqlite::Connection) -> rusqlite::Result<u32> {
+    connection
+        .prepare_cached("SELECT COALESCE(MAX(position), 0) FROM page_sessions")?
+        .query_row([], |row| row.get::<_, u32>(0))
+}
+
+/// Inserts a placeholder `page_sessions` row for a Browser-host remote Session.
+pub(crate) fn insert_remote_session(
+    connection: &rusqlite::Connection,
+    position: u32,
+    is_default: bool,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT INTO page_sessions \
+             (position, is_default, closed, settings, identity_seed, source, state) \
+             VALUES (?1, ?2, 0, '{}', 0, NULL, NULL)",
+        )?
+        .execute(rusqlite::params![position, i64::from(is_default)])
+        .map(drop)
+}
+
+/// Marks `position` closed and clears its sealed `state` in `page_sessions`.
+pub(crate) fn mark_session_closed(
+    connection: &rusqlite::Connection,
+    position: u32,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached("UPDATE page_sessions SET closed = 1, state = NULL WHERE position = ?1")?
+        .execute([position])
+        .map(drop)
 }
 
 /// Reads a Session's own `settings` (ADRs 0083 and 0092): the Clean-up
@@ -3911,7 +4360,7 @@ async fn reopened_session(
     } else {
         crate::access_mode::AccessMode::Standard
     };
-    let interception = session_interception(
+    let interception = Arc::new(session_interception(
         (&session, run),
         borrowed.as_ref(),
         (relay.is_some(), proxy.is_some()),
@@ -3923,17 +4372,19 @@ async fn reopened_session(
         reopened_source.saved_identity_name.as_deref(),
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-    );
+    ));
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
-                Some(data_dir) => pool.running_browser_seat(
+                Some(data_dir) => Seat::running_browser(
+                    pool,
                     data_dir.clone(),
                     target.cdp_url.clone(),
                     egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                     TaskStarter::clone(&owner),
                 ),
-                None => pool.borrowed_seat(
+                None => Seat::borrowed(
+                    pool,
                     target.cdp_url.clone(),
                     egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                     TaskStarter::clone(&owner),
@@ -3942,7 +4393,8 @@ async fn reopened_session(
             BORROWED,
         ),
         None => (
-            pool.seat_with_carried(
+            Seat::with_carried(
+                pool,
                 placement(run, &settings, fingerprint.as_ref(), gpc, None),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation,
@@ -3966,7 +4418,7 @@ async fn reopened_session(
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages: HeldPages::owned(owner.state_owner()),
-        spares: spare::SessionSpares::owned(owner.state_owner()),
+        spares: spare_store::SessionSpares::owned(owner.state_owner()),
         hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
         evicting_spares: evicting_spares.clone(),
         owner,
@@ -3981,9 +4433,7 @@ async fn reopened_session(
         relay,
         http_credentials,
         reopen_failed,
-        held_frames: borrowed
-            .as_ref()
-            .map(|_| session_pages::HeldFrames::default()),
+        held_frames: borrowed.as_ref().map(|_| HeldFrames::default()),
         injections: Injections::default(),
         fingerprint,
         human_input,
@@ -4410,7 +4860,7 @@ async fn opening_source(
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
                 engine: context.engine(),
-                cancellation: context.cancellation().clone(),
+                cancellation: context.child_cancellation(),
             })
             .await?;
     }
@@ -5022,16 +5472,20 @@ fn open_seat(
 ) -> Seat {
     match borrowed {
         Some(target) => match &target.running_browser_key {
-            Some(data_dir) => {
-                pool.running_browser_seat(data_dir.clone(), target.cdp_url.clone(), egress, tasks)
-            }
-            None => pool.borrowed_seat(target.cdp_url.clone(), egress, tasks),
+            Some(data_dir) => Seat::running_browser(
+                pool,
+                data_dir.clone(),
+                target.cdp_url.clone(),
+                egress,
+                tasks,
+            ),
+            None => Seat::borrowed(pool, target.cdp_url.clone(), egress, tasks),
         },
         None => match carried.filter(|carried| !carried.is_empty()) {
             Some(carried) => {
-                pool.seat_with_carried(placement, egress, emulation, carried.clone(), tasks)
+                Seat::with_carried(pool, placement, egress, emulation, carried.clone(), tasks)
             }
-            None => pool.seat(placement, egress, emulation, tasks),
+            None => Seat::new(pool, placement, egress, emulation, tasks),
         },
     }
 }
@@ -5188,7 +5642,7 @@ fn session_interception(
         Option<&FingerprintPlan>,
         &SessionEmulation,
     ),
-) -> Arc<SessionInterception> {
+) -> SessionInterception {
     let resolve = resolve_of(run.identity.settings().map(RunSettings::resolved));
     let replay_script = run
         .engine
@@ -5237,19 +5691,17 @@ fn session_interception(
             caller_actor_label(context, run.identity.is_recipe_run()),
         )
     });
-    Arc::new(
-        SessionInterception::new(
-            session.clone(),
-            lookups,
-            signing,
-            send_gpc_header,
-            identified,
-            own_settings,
-        )
-        .with_caching(caching)
-        .with_source_domains(source_domains, approval_ctx)
-        .with_replay_script(replay_script),
+    SessionInterception::new(
+        session.clone(),
+        lookups,
+        signing,
+        send_gpc_header,
+        identified,
+        own_settings,
     )
+    .with_caching(caching)
+    .with_source_domains(source_domains, approval_ctx)
+    .with_replay_script(replay_script)
 }
 
 /// Forgets what `open`, the Session `session` that ended, kept in its own
@@ -5631,4 +6083,105 @@ fn action_timeout(identity: &RunIdentity) -> (SettingLimit, Duration) {
         &TIMEOUT_ACTION,
     );
     (action.limit().clone(), action.duration())
+}
+
+#[cfg(test)]
+mod favicon_suppression_tests {
+    use super::{
+        BorrowedTarget, CdpUrl, CdpUrlOrigin, Opener, SettingsLayer, pool_suppresses_favicon,
+    };
+    use crate::access_mode::AccessMode;
+    use crate::live_run::LiveRun;
+    use goodfetch_engine::settings::Values;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Map, json};
+
+    fn pool_opener() -> Opener {
+        Opener::Pool {
+            address_ordinal: None,
+            proxy_kind: None,
+            local_cdp: None,
+        }
+    }
+
+    fn borrowed_target() -> BorrowedTarget {
+        BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: "http://127.0.0.1:9222".to_owned(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+            exclusive: false,
+        }
+    }
+
+    #[test]
+    fn pool_suppresses_favicon_only_for_headless_non_stealth_engine_launched_pool_sessions() {
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+            let run = &live.run;
+            let own = Values::default();
+            let borrowed = borrowed_target();
+
+            assert!(pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Standard,
+                None
+            ));
+            assert!(pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Identified,
+                None
+            ));
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Stealth,
+                None
+            ));
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                run,
+                AccessMode::Standard,
+                Some(&borrowed)
+            ));
+            assert!(!pool_suppresses_favicon(
+                &Opener::Default,
+                &own,
+                run,
+                AccessMode::Standard,
+                None
+            ));
+
+            drop(live);
+            engine.await;
+
+            // Headful pool Session does not suppress `/favicon.ico`.
+            let headful_env = TestEnv::new();
+            let headful_settings =
+                Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]);
+            let (headful_live, headful_engine) =
+                LiveRun::start_with_settings(&headful_env, headful_settings).await;
+            assert!(!pool_suppresses_favicon(
+                &pool_opener(),
+                &own,
+                &headful_live.run,
+                AccessMode::Standard,
+                None
+            ));
+            drop(headful_live);
+            headful_engine.await;
+        });
+    }
 }

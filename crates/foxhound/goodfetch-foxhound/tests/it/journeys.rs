@@ -4,6 +4,7 @@
 
 mod j001;
 mod j002;
+mod j003;
 mod j005;
 mod j007;
 mod j008;
@@ -11,7 +12,10 @@ mod j009;
 mod j010;
 mod j012;
 mod j014;
+mod j015;
 mod j024;
+mod j027;
+mod j029;
 mod j030;
 mod j031;
 mod j032;
@@ -29,3 +33,4 @@ mod j075;
 mod j115;
 mod j163;
 mod j164;
+mod j167;

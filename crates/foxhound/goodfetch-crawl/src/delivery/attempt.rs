@@ -106,7 +106,6 @@ use goodfetch_fetch_tier::{
     RemovedFields, ReplayPlan, Request, Requester, RobotsTxtCopies, RunHandOver, SitePreferences,
     Stop, TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance, tier_serves,
 };
-use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::effect::EffectAttempt;
@@ -124,9 +123,6 @@ use goodfetch_protocol::foxhound::provenance::{
     CertificateExceptionMark, EncodingProvenance, TierProvenance,
 };
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
-use goodfetch_protocol::foxhound::settings::{
-    POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
-};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
 use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
@@ -522,18 +518,14 @@ pub(super) async fn run_hand_over(
     (egress, hops): (&Arc<Policy>, Arc<dyn HopChecks>),
 ) -> Arc<RunHandOver> {
     let site_preferences = SitePreferences::of(settings);
-    let replaying = run
-        .browser
-        .engine
-        .recordings()
-        .is_replaying(run.browser.identity.id());
+    let replaying = run.is_replaying();
     // The Run reads robots.txt from the copy its user's runs share in the
     // Politeness file (ADR 0086); a crawl whose Politeness paces nothing
     // records no start, send or latency in it (ADR 0138). A replaying Run
     // takes no Politeness permit/delay/backoff and neither reads nor writes
     // the shared robots.txt copy (ADR 0105).
     let paces = !replaying && goodfetch_frontier::paces(settings);
-    let robots_txt = RobotsTxtCopies::of(&run.browser.identity, &run.browser.own_robots_txt);
+    let robots_txt = RobotsTxtCopies::of(run.identity(), run.own_robots_txt());
     let shared = if !replaying
         && (paces
             || site_preferences.reads_robots_txt(Request::CrawlRequest)
@@ -543,28 +535,14 @@ pub(super) async fn run_hand_over(
     } else {
         None
     };
-    Arc::new(RunHandOver {
-        run: Arc::clone(&run.browser),
-        keys: DomainKeys::of(settings),
-        politeness: shared.clone().filter(|_| paces),
-        crawl_delays: shared.map(goodfetch_frontier::CrawlDelays::new),
-        domain_delay: if replaying {
-            Duration::ZERO
-        } else {
-            settings
-                .get::<Option<Duration>>(&POLITENESS_DOMAIN_DELAY)
-                .unwrap_or_default()
-        },
-        adaptive_delay: !replaying && settings.get(&POLITENESS_DOMAIN_ADAPTIVE_DELAY),
-        domain_concurrency: settings.get(&POLITENESS_DOMAIN_CONCURRENCY),
-        pace: goodfetch_frontier::Pace::of(settings),
-        site_preferences,
-        robots_txt,
-        egress: Arc::clone(egress),
-        hops,
-        addresses: http.map(HttpTier::address_check),
-        following: goodfetch_fetch_tier::Following::of(settings),
-    })
+    run.hand_over(
+        settings,
+        http,
+        (egress, hops),
+        (site_preferences, robots_txt),
+        shared,
+        (replaying, paces),
+    )
 }
 
 /// The lease check of the handler pages of the attempt of `leased`,
@@ -607,7 +585,7 @@ impl std::fmt::Debug for HandlerLease {
             .debug_struct("HandlerLease")
             .field("lease", &self.lease)
             .field("watch", &self.watch)
-            .field("run", self.run.browser.identity.id())
+            .field("run", self.run.identity().id())
             .field("request_id", &self.request_id)
             .field("in_flight", &self.in_flight)
             .finish()
@@ -626,7 +604,7 @@ impl LeaseCheck for HandlerLease {
     fn permit_wait(&self, _url: &str) -> PermitWait {
         let (stop, stopped) = oneshot::channel::<()>();
         let waiting = self.clone();
-        self.run.browser.identity.spawn(self.watch.over(async move {
+        self.run.identity().spawn(self.watch.over(async move {
             let id = &waiting.request_id;
             let run = &waiting.run;
             waiting.in_flight.lock().await.permit_wait_began(run, id);
@@ -639,7 +617,7 @@ impl LeaseCheck for HandlerLease {
     fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
         let (stop, stopped) = oneshot::channel::<()>();
         let waiting = self.clone();
-        self.run.browser.identity.spawn(self.watch.over(async move {
+        self.run.identity().spawn(self.watch.over(async move {
             let id = &waiting.request_id;
             let run = &waiting.run;
             waiting
@@ -733,17 +711,6 @@ pub(super) struct Attempt {
 /// The answer of an attempt that needs the crawl's HTTP tier, which could
 /// not be built: its `what` was not fetched, retried as a failed
 /// navigation.
-/// The Record stage runs once, on the answer that counts: a handled,
-/// unskipped one, when the Run has Record-stage Hooks.
-async fn record_stage_once(on: &On<'_>, answer: Answer) -> Answer {
-    match answer {
-        Answer::Handled(handled) if handled.skipped.is_none() && on.hooks.at_record_stage() => {
-            record_stage::passed(on, handled).await
-        }
-        answer => answer,
-    }
-}
-
 fn without_http_tier(what: &str) -> Answer {
     Answer::failed(AttemptFailure::named(
         NAVIGATION_FAILED.name,
@@ -839,7 +806,7 @@ pub(super) async fn attempt(
         ),
     };
     let document = document.into_inner().filter(|_| ran);
-    note_unparsable_retry_after(&run.browser.identity, &hand_over, document.as_ref()).await;
+    note_unparsable_retry_after(run.identity(), &hand_over, document.as_ref()).await;
     let waiting_for_admission = in_flight
         .lock()
         .await
@@ -981,11 +948,69 @@ impl<'t> ServedLight<'t> {
         }
     }
 
-    /// The page's ID.
-    fn page_id(&self) -> &PageId {
+    fn id(&self) -> &PageId {
         self.page_id
             .as_ref()
             .expect("invariant: a light_browser page is held until it is closed")
+    }
+
+    /// Checks whether a redirected navigation reached an already-visited final
+    /// URL ([`check_browser_reached_page`]).
+    async fn check_reached(
+        &self,
+        hand_over: &Arc<HandOver>,
+        navigated: &goodfetch_protocol::page::Navigated,
+    ) -> Option<Arc<[Redirected]>> {
+        check_browser_reached_page(self.tiers, hand_over, self.id(), navigated).await
+    }
+
+    /// Returns a content-type refusal skip if interception stopped this page's
+    /// document before its body was read ([`refused_type`]).
+    async fn refused_type(&self, run: &RunIdentity, leased: &Leased) -> Option<Answer> {
+        refused_type(self.tiers, self.id(), run, leased).await
+    }
+
+    /// The encoding the browser read the page's document in ([`read_by_browser`]).
+    fn read_encoding(&self, response: Option<&PageResponse>) -> Option<EncodingProvenance> {
+        read_by_browser(self.tiers, self.id(), response)
+    }
+
+    /// Any TLS certificate exception recorded on `url` for this page.
+    fn light_exception(&self, url: &str) -> Option<CertificateExceptionMark> {
+        self.tiers.light_exception(self.id(), url)
+    }
+
+    /// Builds `crawl_request.handle` parameters for this live `light_browser` page.
+    fn handle_params(
+        &self,
+        run: &CrawlRun,
+        leased: &Leased,
+        session: &ServingSession,
+        response: Option<PageResponse>,
+    ) -> CrawlRequestHandleParams {
+        build_handle_params(
+            run,
+            leased,
+            session,
+            FetchTier::LightBrowser,
+            self.id().clone(),
+            response,
+        )
+    }
+
+    /// The call that escalated this page during handling, if any.
+    fn escalated(&self) -> Option<&'static str> {
+        self.tiers.light_escalated(self.id())
+    }
+
+    /// The URL this page ended on after handling, if recorded.
+    fn ended_at(&self) -> Option<String> {
+        self.tiers.browser_ended_at(self.id())
+    }
+
+    /// The browser sample facts collected for this page.
+    async fn sample_facts(&self) -> BrowserSampleFacts {
+        self.tiers.browser_sample_facts(self.id()).await
     }
 
     /// Closes the page on its tiers and releases Lightpanda's open-page slot.
@@ -1144,7 +1169,7 @@ impl On<'_> {
             }
             (AttemptPlan::ForcedWalled(_), _) => {
                 record_block(
-                    &self.run.browser.trace,
+                    self.run.trace(),
                     self.leased,
                     self.session,
                     &BlockCause::ConsentRequired,
@@ -1188,12 +1213,20 @@ impl On<'_> {
                 None,
             ) => without_http_tier("request"),
         };
-        (
-            record_stage_once(self, answer).await,
-            sampled,
-            forced,
-            raced,
-        )
+        (self.record_stage_once(answer).await, sampled, forced, raced)
+    }
+
+    /// The Record stage runs once, on the answer that counts: a handled,
+    /// unskipped one, when the Run has Record-stage Hooks.
+    async fn record_stage_once(&self, answer: Answer) -> Answer {
+        match answer {
+            Answer::Handled(handled)
+                if handled.skipped.is_none() && self.hooks.at_record_stage() =>
+            {
+                record_stage::passed(self.hook_target(), handled).await
+            }
+            answer => answer,
+        }
     }
 
     /// Where the run `how` names on `choice` met a block (`escalation`):
@@ -1263,16 +1296,7 @@ impl On<'_> {
         page_id: PageId,
         response: Option<PageResponse>,
     ) -> CrawlRequestHandleParams {
-        CrawlRequestHandleParams {
-            run_id: self.run.browser.identity.id().clone(),
-            crawl_request: self.leased.crawl_request.clone(),
-            attempt: self.leased.attempt,
-            lease_epoch: self.leased.lease_epoch,
-            session: self.session.clone(),
-            tier,
-            page_id,
-            response,
-        }
+        build_handle_params(self.run, self.leased, self.session, tier, page_id, response)
     }
 
     pub(super) fn hook_target(&self) -> hook_call::HookTarget<'_> {
@@ -1291,6 +1315,9 @@ impl On<'_> {
     /// request then take its Permit, in a crawl that takes it after them
     /// ([`On::permitted`]).
     async fn ended_in(&self, stages: &[CrawlHookStage]) -> Option<Answer> {
+        let release_admission = stages.contains(&CrawlHookStage::BeforeRequest)
+            && (self.permit.is_some() || self.hooks.before_request());
+        let released = release_admission && self.hand_over.fetch_admission.give_back();
         for stage in stages {
             if *stage == CrawlHookStage::BeforeRequest {
                 match hook_call::before_request(self.hook_target()).await {
@@ -1308,7 +1335,12 @@ impl On<'_> {
             }
         }
         if stages.contains(&CrawlHookStage::BeforeRequest) {
-            return self.permitted().await;
+            if let Some(ended) = self.permitted().await {
+                return Some(ended);
+            }
+            if released {
+                return self.reacquire_fetch_admission().await;
+            }
         }
         None
     }
@@ -1447,7 +1479,21 @@ impl On<'_> {
     /// client is its browser, drawn for it from its Label's pool, which
     /// carries nothing of the first (#2416). A failed answer, retried, when
     /// the crawl ended before that Session was drawn.
+    /// Re-reserves a body slot under `all_bodies` before an escalated browser
+    /// fetch runs (after the HTTP page already dropped its settled bytes),
+    /// without holding a browser-page place while waiting.
+    pub(super) async fn reserve_for_escalation(&self) -> Option<Answer> {
+        tokio::select! {
+            biased;
+            _ = self.lease.ended() => Some(Answer::LeaseEnded),
+            () = self.hand_over.attempt_bytes.reserve_slot() => None,
+        }
+    }
+
     async fn escalate(&self, tiering: &Tiering, choice: &TierChoice, call: &'static str) -> Answer {
+        if let Some(ended) = self.reserve_for_escalation().await {
+            return ended;
+        }
         let how = Chosen::Escalated(call);
         let escalating = match &tiering.escalating {
             Some(escalating) if self.sends_from == SendsFrom::Transport => escalating,
@@ -1466,8 +1512,7 @@ impl On<'_> {
         );
         let place = self
             .run
-            .browser
-            .governor
+            .governor()
             .share()
             .admit(WorkKind::BrowserPage)
             .await;
@@ -1481,7 +1526,7 @@ impl On<'_> {
                 domain_key: self.leased.waiting.key.clone(),
                 host: goodfetch_frontier::host_of(&self.leased.crawl_request.url).to_owned(),
                 settings: escalating.settings,
-                now: self.run.browser.identity.clock().wall(),
+                now: self.run.identity().clock().wall(),
                 place: HeldPlace::holding(place),
             })
             .await;
@@ -1518,7 +1563,7 @@ impl On<'_> {
         match self.sends_from {
             SendsFrom::Browser => tiers.in_browser(
                 http,
-                &self.run.browser.identity,
+                self.run.identity(),
                 self.in_browser,
                 self.hand_over,
                 self.context,
@@ -1620,7 +1665,11 @@ impl On<'_> {
                     return (answer, Some((sample.clone(), ForcedOutcome::Walled)), false);
                 }
             }
-            Err(Unserved { answer, .. }) if browser_could_not_start(&answer) => (None, true),
+            Err(Unserved { answer, .. })
+                if browser_could_not_start(&answer) || is_non_consent_block(&answer) =>
+            {
+                (None, true)
+            }
             Err(Unserved { answer, .. }) => return (answer, None, false),
         };
         self.lease.renew(self.lease.length());
@@ -1649,7 +1698,7 @@ impl On<'_> {
         http: &HttpTier,
         sample: &ForcedSample,
     ) -> (Answer, Option<(ForcedSample, ForcedOutcome)>) {
-        let limits = Limits::of_run(self.run.browser.identity.settings());
+        let limits = Limits::of_run(self.run.identity().settings());
         let capture = Capture::under(limits);
         let browser = self
             .browser_run(
@@ -1686,7 +1735,7 @@ impl On<'_> {
                 let calls = capture.calls();
                 let plan = infer_plan(&document, &calls);
                 tracing::debug!(
-                    run_id = %self.run.browser.identity.id(),
+                    run_id = %self.run.identity().id(),
                     work_item = %self.leased.crawl_request.id,
                     calls = calls.len(),
                     ?plan,
@@ -1718,6 +1767,28 @@ impl On<'_> {
     /// `http` run differed runs once more on `browser_fetch`, and one whose
     /// replay differed from the transport replays once more from the
     /// browser ([`Self::replays`]).
+    /// Converts an `IpBlock` failure from a sample's initial HTTP run into an
+    /// unhandled `HttpRun` so the sample falls through to `browser_sample()`
+    /// and `aside()` without running the handler on the 403.
+    fn sample_ip_blocked_fallback(answer: Answer) -> Result<HttpRun, Answer> {
+        if matches!(
+            &answer,
+            Answer::Failed(f) if f.block_cause() == Some(&BlockCause::IpBlock)
+        ) {
+            Ok(HttpRun {
+                answer,
+                escalated: None,
+                document: true,
+                encoding: None,
+                url: None,
+                removed_fields: RemovedFields::EMPTY,
+                lesson: None,
+            })
+        } else {
+            Err(answer)
+        }
+    }
+
     async fn sample(
         &self,
         tiering: &Tiering,
@@ -1736,6 +1807,7 @@ impl On<'_> {
                 Chosen::Sample(None),
             )
             .await
+            .or_else(Self::sample_ip_blocked_fallback)
         {
             Ok(ran) => ran,
             Err(answer) => return (answer, None),
@@ -1836,7 +1908,7 @@ impl On<'_> {
         tiering: &Tiering,
         escalated: Option<&'static str>,
     ) -> Result<(BrowserRun, Option<crate::staging::SetAside>, Capture, bool), Answer> {
-        let limits = Limits::of_run(self.run.browser.identity.settings());
+        let limits = Limits::of_run(self.run.identity().settings());
         if tiering.blocking_off {
             let capture = Capture::under(limits);
             let browser = self
@@ -1908,7 +1980,7 @@ impl On<'_> {
     /// Whether this request's host is covered by the Run's `wall_domains`
     /// allowance (and not in `wall_denied_domains`; ADR 0052).
     fn wall_allowed(&self) -> bool {
-        let Some(settings) = self.run.browser.identity.settings() else {
+        let Some(settings) = self.run.identity().settings() else {
             return false;
         };
         let host = goodfetch_frontier::host_of(&self.leased.crawl_request.url);
@@ -1936,7 +2008,7 @@ impl On<'_> {
         let document = goodfetch_frontier::Url::parse(&self.leased.crawl_request.url).ok()?;
         let calls = capture.calls();
         let plan = infer_plan(&document, &calls);
-        tracing::debug!(run_id = %self.run.browser.identity.id(), work_item = %self.leased.crawl_request.id, calls = calls.len(), ?plan, "a sample's browser calls were read as a plan");
+        tracing::debug!(run_id = %self.run.identity().id(), work_item = %self.leased.crawl_request.id, calls = calls.len(), ?plan, "a sample's browser calls were read as a plan");
         let plan = plan?;
         let from = if sender
             .aside(tiering, sent_on, (&REPLAYED, Some(&plan)), browser)
@@ -2190,20 +2262,18 @@ impl On<'_> {
         {
             Ok(opened) => opened,
             Err(Unserved { answer, redirects }) => {
+                hand_over.fetch_admission.give_back();
                 self.note_redirects(&redirects, how);
                 return Err(answer);
             }
         };
+        hand_over.fetch_admission.give_back();
         let served = ServedLight::new(tiers, page_id);
-        if let Some(answer) = self
-            .check_browser_reached(tiers, &hand_over, served.page_id(), &navigated, how)
-            .await
-        {
-            return Err(answer);
+        if let Some(redirects) = served.check_reached(&hand_over, &navigated).await {
+            self.note_redirects(&redirects, how);
+            return Err(Answer::Refused(SkipReason::Duplicate));
         }
-        if let Some(refused) =
-            refused_type(tiers, served.page_id(), &run.browser.identity, leased).await
-        {
+        if let Some(refused) = served.refused_type(run.identity(), leased).await {
             return Err(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
@@ -2211,7 +2281,7 @@ impl On<'_> {
             served.close().await;
             return Err(ended);
         }
-        let encoding = read_by_browser(tiers, served.page_id(), navigated.response.as_ref());
+        let encoding = served.read_encoding(navigated.response.as_ref());
         let document = navigated.response.clone().map(|response| Document {
             response,
             forwarded: false,
@@ -2220,10 +2290,10 @@ impl On<'_> {
         let certificate_exception = navigated
             .response
             .as_ref()
-            .and_then(|response| tiers.light_exception(served.page_id(), &response.url));
+            .and_then(|response| served.light_exception(&response.url));
         let recorded = tier_provenance(choice, how);
         record_tier(
-            &run.browser.trace,
+            run.trace(),
             leased,
             lease,
             (recorded, no_wall_test),
@@ -2240,15 +2310,11 @@ impl On<'_> {
             .response
             .as_ref()
             .map(|response| response.url.clone());
-        let params = self.params(
-            FetchTier::LightBrowser,
-            served.page_id().clone(),
-            navigated.response,
-        );
+        let params = served.handle_params(run, leased, self.session, navigated.response);
         let answer = self.page_ready(&params).await;
-        let escalated = tiers.light_escalated(served.page_id());
-        let ended_at = tiers.browser_ended_at(served.page_id());
-        let sample_facts = tiers.browser_sample_facts(served.page_id()).await;
+        let escalated = served.escalated();
+        let ended_at = served.ended_at();
+        let sample_facts = served.sample_facts().await;
         let lesson = self.light_redirects_lesson(&answer, &hand_over, how);
         served.close().await;
         Ok(HttpRun {
@@ -2297,11 +2363,11 @@ impl On<'_> {
     ) -> Option<Result<HttpRun, Answer>> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         let tiers = &tiering.tiers;
-        match self.found(tiering, page_id, facts, (choice, how)).await {
+        match self.found(tiering, page_id, facts).await {
             Found::Unreadable(call) => {
                 tiers.close(page_id);
                 record_tier(
-                    &run.browser.trace,
+                    run.trace(),
                     leased,
                     lease,
                     (recorded.clone(), no_wall_test),
@@ -2316,7 +2382,7 @@ impl On<'_> {
             Found::Blocked(cause, error) => {
                 tiers.close(page_id);
                 record_tier(
-                    &run.browser.trace,
+                    run.trace(),
                     leased,
                     lease,
                     (recorded.clone(), no_wall_test),
@@ -2325,7 +2391,7 @@ impl On<'_> {
                     facts.origin.clone(),
                 )
                 .await;
-                record_block(&run.browser.trace, leased, self.session, &cause).await;
+                record_block(run.trace(), leased, self.session, &cause).await;
                 return Some(match self.on_block(&cause, choice, how) {
                     Action::MoveToBrowser => Ok(escalated_unhandled(
                         BLOCKED,
@@ -2338,7 +2404,7 @@ impl On<'_> {
             Found::Readable => {}
         }
         record_tier(
-            &run.browser.trace,
+            run.trace(),
             leased,
             lease,
             (recorded.clone(), no_wall_test),
@@ -2351,14 +2417,9 @@ impl On<'_> {
             facts.origin,
             Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
         ) {
-            let _ = self
-                .run
-                .browser
-                .charging
-                .reclassify_request_as_cache_hit()
-                .await;
+            let _ = self.run.charging().reclassify_request_as_cache_hit().await;
         }
-        match judged(&run.browser.identity, tiering, page_id).await {
+        match judged(run.identity(), tiering, page_id).await {
             Some(Judged::Passed) | None => None,
             Some(Judged::Failed(error)) => {
                 tiers.close(page_id);
@@ -2378,18 +2439,11 @@ impl On<'_> {
         }
     }
 
-    /// What the run `how` names on `choice` finds of its served page
-    /// `page_id`, whose `facts` it read as it was served, before the
-    /// Frontier learns from it or its handler runs, checked in one order on
-    /// every document tier, a tier race's first request included
-    /// ([`Found`]).
-    async fn found(
-        &self,
-        tiering: &Tiering,
-        page_id: &PageId,
-        facts: &PageFacts,
-        (choice, how): (&TierChoice, Chosen),
-    ) -> Found {
+    /// What an attempt finds of its served page `page_id`, whose `facts` it
+    /// read as it was served, before the Frontier learns from it or its
+    /// handler runs, checked in one order on every document tier, a tier
+    /// race's first request included ([`Found`]).
+    async fn found(&self, tiering: &Tiering, page_id: &PageId, facts: &PageFacts) -> Found {
         if let Some(call) = facts.escalated {
             return Found::Unreadable(call);
         }
@@ -2405,7 +2459,6 @@ impl On<'_> {
                         | BlockCause::ConsentRequired
                         | BlockCause::Decoy
                 )
-                || escalation::on_block(&cause, &self.met(choice, how)) == Action::Sample
             {
                 return Found::Blocked(cause, error);
             }
@@ -2462,18 +2515,16 @@ impl On<'_> {
         let fetched = tokio::select! {
             biased;
             document = async {
-                address_check(&run.browser.identity, http, leased).await?;
+                address_check(run.identity(), http, leased).await?;
                 if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
                 }
                 let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
-                    tiers
-                        .light_in_memory(http, &run.browser, &request, &requester, choice, &hand_over)
+                    run.light_in_memory(tiers, http, &request, &requester, choice, &hand_over)
                         .await
                 } else {
-                    tiers
-                        .serve(http, &run.browser, &request, &requester, choice, &hand_over)
+                    run.serve(tiers, http, &request, &requester, choice, &hand_over)
                         .await
                 };
                 served.map_err(|unfollowed| {
@@ -2512,7 +2563,7 @@ impl On<'_> {
             // retry; a skipped request's are noted now (ADR 0120).
             Stop::Skipped(skip) => {
                 tracing::debug!(
-                    run_id = %self.run.browser.identity.id(),
+                    run_id = %self.run.identity().id(),
                     work_item = %self.leased.crawl_request.id,
                     reason = ?skip.reason,
                     message = skip.message,
@@ -2609,7 +2660,7 @@ impl On<'_> {
         if let Some(http) = self.http {
             tokio::select! {
                 biased;
-                checked = address_check(&run.browser.identity, http, leased) => checked?,
+                checked = address_check(run.identity(), http, leased) => checked?,
                 _ = lease.ended() => return Err(Answer::LeaseEnded),
             }
         }
@@ -2640,7 +2691,7 @@ impl On<'_> {
         hand_over: &Arc<HandOver>,
     ) -> Result<(), Answer> {
         if tiers
-            .browser_session_open(self.run.browser.identity.id(), self.in_browser)
+            .browser_session_open(self.run.identity().id(), self.in_browser)
             .await
         {
             return Ok(());
@@ -2678,7 +2729,7 @@ impl On<'_> {
         tokio::select! {
             biased;
             checked = async {
-                address_check(&self.run.browser.identity, http, self.leased).await?;
+                address_check(self.run.identity(), http, self.leased).await?;
                 if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
@@ -2695,9 +2746,9 @@ impl On<'_> {
         let _ = hand_over.browser_stop.take();
         tokio::select! {
             biased;
-            opened = tiers.open_light(
+            opened = self.run.open_light(
+                tiers,
                 http,
-                &self.run.browser,
                 self.in_browser,
                 request,
                 choice,
@@ -2770,21 +2821,9 @@ impl On<'_> {
         navigated: &goodfetch_protocol::page::Navigated,
         how: Chosen,
     ) -> Option<Answer> {
-        let redirects = hand_over.browser_chain.redirects();
-        if redirects.is_empty() {
-            return None;
-        }
-        if let Some(response) = &navigated.response
-            && let Some(hop) = hand_over
-                .browser_chain
-                .final_hop(&hand_over.crawl_request, &response.url)
-            && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
-        {
-            self.note_redirects(&redirects, how);
-            tiers.close_browser(page_id).await;
-            return Some(Answer::Refused(SkipReason::Duplicate));
-        }
-        None
+        let redirects = check_browser_reached_page(tiers, hand_over, page_id, navigated).await?;
+        self.note_redirects(&redirects, how);
+        Some(Answer::Refused(SkipReason::Duplicate))
     }
 
     /// Opens this attempt's browser page under its lease, with Filter-list
@@ -2854,7 +2893,7 @@ impl On<'_> {
         if !matches!(how, Chosen::Sample(_))
             && let Some(decoy) = reached_through_trap(leased)
         {
-            tracing::debug!(run_id = %run.browser.identity.id(), work_item = %leased.crawl_request.id, "a page reached through a suspected trap link is a decoy on the browser tier");
+            tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "a page reached through a suspected trap link is a decoy on the browser tier");
             return ended(decoy);
         }
         if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeNavigation]).await {
@@ -2875,17 +2914,19 @@ impl On<'_> {
         {
             Ok(opened) => opened,
             Err(Unserved { answer, redirects }) => {
+                hand_over.fetch_admission.give_back();
                 self.note_redirects(&redirects, how);
                 return ended(answer);
             }
         };
+        hand_over.fetch_admission.give_back();
         if let Some(answer) = self
             .check_browser_reached(tiers, &hand_over, &page_id, &navigated, how)
             .await
         {
             return ended(answer);
         }
-        if let Some(refused) = refused_type(tiers, &page_id, &run.browser.identity, leased).await {
+        if let Some(refused) = refused_type(tiers, &page_id, run.identity(), leased).await {
             return ended(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
@@ -2914,7 +2955,7 @@ impl On<'_> {
             None => None,
         };
         record_tier(
-            &run.browser.trace,
+            run.trace(),
             leased,
             lease,
             (tier_provenance(&browser, how), false),
@@ -2933,7 +2974,7 @@ impl On<'_> {
         let sample_facts = tiers.browser_sample_facts(&page_id).await;
         let healthy = matches!(answer, Answer::Handled(_));
         tiers
-            .release_browser(&run.browser.identity, &page_id, healthy)
+            .release_browser(run.identity(), &page_id, healthy)
             .await;
         BrowserRun {
             answer,
@@ -3005,11 +3046,13 @@ impl On<'_> {
         {
             return ended;
         }
-        if self
+        match self
             .browser_revisit_unchanged(tiers, page_id, response.as_ref(), how)
             .await
         {
-            return Answer::Unchanged;
+            Ok(true) => return Answer::Unchanged,
+            Ok(false) => {}
+            Err(ended) => return ended,
         }
         self.in_flight.lock().await.went_on(
             self.run,
@@ -3076,19 +3119,20 @@ impl On<'_> {
         page_id: &PageId,
         response: Option<&PageResponse>,
         how: Chosen,
-    ) -> bool {
+    ) -> Result<bool, Answer> {
         if !self.revisit.continuous || matches!(how, Chosen::Sample(_)) {
-            return false;
+            return Ok(false);
         }
         let page_url = response.map_or(self.leased.crawl_request.url.as_str(), |r| r.url.as_str());
         let signature = tiers
             .browser_signature(
-                &self.run.browser.identity,
+                self.run.identity(),
                 page_id,
                 page_url,
                 self.hand_over.extractor,
             )
             .await
+            .map_err(|error| failed(&error))?
             .map(hex_signature);
         let unchanged = self.leased.is_revisit_attempt()
             && signature.is_some()
@@ -3104,8 +3148,55 @@ impl On<'_> {
             unchanged,
             ..RevisitMeta::default()
         });
-        unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip
+        Ok(unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip)
     }
+}
+
+/// Builds `crawl_request.handle` parameters for an attempt on `tier` and
+/// `page_id` with its document `response`.
+fn build_handle_params(
+    run: &CrawlRun,
+    leased: &Leased,
+    session: &ServingSession,
+    tier: FetchTier,
+    page_id: PageId,
+    response: Option<PageResponse>,
+) -> CrawlRequestHandleParams {
+    CrawlRequestHandleParams {
+        run_id: run.identity().id().clone(),
+        crawl_request: leased.crawl_request.clone(),
+        attempt: leased.attempt,
+        lease_epoch: leased.lease_epoch,
+        session: session.clone(),
+        tier,
+        page_id,
+        response,
+    }
+}
+
+/// Checks whether a redirected browser or `light_browser` navigation reached an
+/// already-visited final URL via [`HopChecks::reached`] (ADR 0120); closes
+/// `page_id` and returns the followed redirects when duplicate.
+async fn check_browser_reached_page(
+    tiers: &FetchTiers,
+    hand_over: &Arc<HandOver>,
+    page_id: &PageId,
+    navigated: &goodfetch_protocol::page::Navigated,
+) -> Option<Arc<[Redirected]>> {
+    let redirects = hand_over.browser_chain.redirects();
+    if redirects.is_empty() {
+        return None;
+    }
+    if let Some(response) = &navigated.response
+        && let Some(hop) = hand_over
+            .browser_chain
+            .final_hop(&hand_over.crawl_request, &response.url)
+        && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
+    {
+        tiers.close_browser(page_id).await;
+        return Some(redirects);
+    }
+    None
 }
 
 /// The skip of the attempt whose browser page `page_id` the interception
@@ -3190,6 +3281,19 @@ fn is_consent_wall(answer: &Answer) -> bool {
     matches!(
         answer,
         Answer::Failed(failure) if failure.block_cause() == Some(&BlockCause::ConsentRequired)
+    )
+}
+
+/// Whether `answer` failed with a non-consent Block cause (such as a Challenge
+/// or captcha) during the forced-tier consent wall probe: the probe only checks
+/// for a consent wall, so non-consent blocks fall through to the forced tier,
+/// which applies `fetch.block_classification` and records its own Provenance
+/// (ADRs 0048 and 0138).
+fn is_non_consent_block(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure)
+            if matches!(failure.block_cause(), Some(cause) if *cause != BlockCause::ConsentRequired)
     )
 }
 
@@ -3502,11 +3606,11 @@ async fn handled(
     (params, sent_at): (&CrawlRequestHandleParams, &Mutex<Option<SystemTime>>),
     lease: &WorkItemLease,
 ) -> Answer {
-    *sent_at.lock().await = Some(run.browser.identity.clock().wall());
+    *sent_at.lock().await = Some(run.identity().clock().wall());
     if let Some(code_free) = code_free {
         return tokio::select! {
             biased;
-            handled = code_free.handled(params, run.browser.identity.point_in_time()) => match handled {
+            handled = code_free.handled(params, run.identity().point_in_time()) => match handled {
                 Ok((handled, fields)) => {
                     lease.fields_read(fields);
                     Answer::Handled(handled)
@@ -3547,10 +3651,10 @@ async fn handled(
             _ = lease.ended() => {
                 sent.cancel().await;
                 let after = watch::after(
-                    run.browser.identity.metrics(),
+                    run.identity().metrics(),
                     late(Arc::clone(run), lease.clone(), sent),
                 );
-                run.browser.identity.spawn(after);
+                run.identity().spawn(after);
                 Answer::LeaseEnded
             }
         },
@@ -3597,13 +3701,13 @@ pub(super) fn leased_count(run: &RunIdentity) -> Counted {
 async fn late(run: Arc<CrawlRun>, lease: WorkItemLease, mut sent: Sent<CrawlRequestHandled>) {
     tokio::select! {
         biased;
-        () = run.browser.identity.owner().cancelled() => {}
+        () = run.identity().owner().cancelled() => {}
         answer = sent.answer() => {
             if answer.is_ok() {
-                match lease.commit(&run.browser.state, run.browser.keys.secrets().mask().masks(), run.browser.identity.point_in_time()).await {
-                    Err(CommitError::LeaseLost) => record_outcome(&run.browser.identity, LEASE_LOST.name),
+                match lease.commit(run.state(), run.keys().secrets().mask().masks(), run.identity().point_in_time()).await {
+                    Err(CommitError::LeaseLost) => record_outcome(run.identity(), LEASE_LOST.name),
                     Err(CommitError::RunState(error)) => {
-                        tracing::debug!(%error, run_id = %run.browser.identity.id(), "a late answer was not written");
+                        tracing::debug!(%error, run_id = %run.identity().id(), "a late answer was not written");
                     }
                     Ok(_) => {}
                 }

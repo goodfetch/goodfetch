@@ -31,7 +31,7 @@ const SEED: u64 = 624;
 /// settings every test's home starts with, which keep the engine's JSON log
 /// and so the test's exercise record.
 fn configure(env: &TestEnv, proving_ground: &ProvingGround) {
-    let resolve = &proving_ground.description().resolve;
+    let resolve = proving_ground.description().resolve;
     let hosts: Vec<String> = resolve.keys().map(|host| format!("{host:?}")).collect();
     let mapping: Vec<String> = resolve
         .iter()

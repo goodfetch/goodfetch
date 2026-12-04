@@ -9,19 +9,19 @@ use goodfetch_protocol::needs_you::{NeedsYouChange, NeedsYouItem, NeedsYouRemova
 use super::kinds::Kinds;
 
 /// One item, under its number.
-pub(super) struct Row {
+struct Row {
     /// Its number, from 1, never given to another.
-    pub(super) number: usize,
+    number: usize,
     /// It.
-    pub(super) item: NeedsYouItem,
+    item: NeedsYouItem,
     /// Whether the person answered it, since it last changed.
-    pub(super) answered: bool,
+    answered: bool,
 }
 
 impl Row {
     /// Its lines: its summary, its answers, and what can be done about it
     /// elsewhere.
-    pub(super) fn lines(&self, kinds: Kinds) -> Vec<String> {
+    fn lines(&self, kinds: Kinds) -> Vec<String> {
         let answered = if self.answered { " (answered)" } else { "" };
         let mut lines = vec![format!("{}{answered}", self.heading())];
         let answers = kinds.answers(&self.item);
@@ -53,9 +53,18 @@ pub(super) struct List {
 }
 
 impl List {
-    /// Its rows, in the order of their numbers.
-    pub(super) fn rows(&self) -> &[Row] {
-        &self.rows
+    /// All lines rendered for every waiting item, in the order of their numbers.
+    pub(super) fn all_lines(&self, kinds: Kinds) -> Vec<String> {
+        self.rows.iter().flat_map(|row| row.lines(kinds)).collect()
+    }
+
+    /// Lines rendered for the item matching `id`, if listed.
+    pub(super) fn lines_for(&self, id: &str, kinds: Kinds) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| row.item.id == id)
+            .flat_map(|row| row.lines(kinds))
+            .collect()
     }
 
     /// Whether nothing waits.

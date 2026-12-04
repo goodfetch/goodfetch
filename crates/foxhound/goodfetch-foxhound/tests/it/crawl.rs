@@ -196,7 +196,12 @@ fn a_slow_handler_holds_the_crawl_back_and_a_slow_subscriber_loses_no_record_or_
         .collect();
     engine.send(&json!({
         "jsonrpc": "2.0", "id": "start", "method": "crawl.start",
-        "params": { "run_id": "held", "seeds": seeds, "labels": { "page": {} } },
+        "params": {
+            "run_id": "held",
+            "seeds": seeds,
+            "labels": { "page": {} },
+            "settings": { "politeness": { "domain": { "concurrency": null, "delay": 0 } } },
+        },
     }));
 
     let (mut started, mut waiting, mut most_waiting) = (false, Vec::new(), 0);

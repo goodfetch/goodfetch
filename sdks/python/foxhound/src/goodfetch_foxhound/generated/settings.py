@@ -537,6 +537,22 @@ class ConnectionContentSettings(TypedDict):
     """
 
 
+class ConnectionCrawlAnalysisSettings(TypedDict):
+    """The `crawl.analysis` settings of `FoxhoundSettings`."""
+
+    budget_scope: NotRequired[Literal["waiting", "all_bodies"]]
+    """What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+
+    `crawl.analysis.budget_scope`.
+    """
+
+    max_pending_bytes: NotRequired[int | None]
+    """The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+
+    `crawl.analysis.max_pending_bytes`.
+    """
+
+
 class ConnectionCrawlBrowserSettings(TypedDict):
     """The `crawl.browser` settings of `FoxhoundSettings`."""
 
@@ -1015,6 +1031,8 @@ class ConnectionCrawlTrapLinksSettings(TypedDict):
 
 class ConnectionCrawlSettings(TypedDict):
     """The `crawl` settings of `FoxhoundSettings`."""
+
+    analysis: NotRequired[ConnectionCrawlAnalysisSettings]
 
     browser: NotRequired[ConnectionCrawlBrowserSettings]
 
@@ -1773,7 +1791,7 @@ class ConnectionNetworkSettings(TypedDict):
     """The `network` settings of `FoxhoundSettings`."""
 
     max_body_size: NotRequired[int]
-    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
 
     `network.max_body_size`.
     """
@@ -3711,6 +3729,22 @@ class RunContentSettings(TypedDict):
     """
 
 
+class RunCrawlAnalysisSettings(TypedDict):
+    """The `crawl.analysis` settings of `CrawlSettings`."""
+
+    budget_scope: NotRequired[Literal["waiting", "all_bodies"]]
+    """What `crawl.analysis.max_pending_bytes` counts. `waiting` counts complete pages until their analysis and handler finish. `all_bodies` also counts every body from the moment the Run commits to fetching it, at `network.max_body_size` until its real size is known: the bodies kept then never pass the budget, at most budget ÷ `network.max_body_size` requests download at once, a hedge's second copy is sent only when the budget has room for it, and a rendered page's document obeys `network.max_body_size` too. A body a browser hands over is judged once the engine has it and is not counted before, whereas the engine's own HTTP client reads piece by piece and stops at the limit. `all_bodies` with a per-body limit larger than the budget, or with no budget, is refused when the crawl starts.
+
+    `crawl.analysis.budget_scope`.
+    """
+
+    max_pending_bytes: NotRequired[int | None]
+    """The most bytes of fetched pages this Run lets wait for analysis. Past it, the Run starts no new request until analysis catches up. Under `waiting`, requests already started still finish, so the bytes held can pass it by their bodies, each at most `network.max_body_size`, and one request always goes through when nothing waits. It counts the bytes of bodies only: not what analysis builds from them, nor bytes still in the network stack or inside a browser; the Resource governor measures the engine's memory. Unset bounds waiting pages only by the handler slots.
+
+    `crawl.analysis.max_pending_bytes`.
+    """
+
+
 class RunCrawlBrowserSettings(TypedDict):
     """The `crawl.browser` settings of `CrawlSettings`."""
 
@@ -3945,6 +3979,8 @@ class RunCrawlTrapLinksSettings(TypedDict):
 
 class RunCrawlSettings(TypedDict):
     """The `crawl` settings of `CrawlSettings`."""
+
+    analysis: NotRequired[RunCrawlAnalysisSettings]
 
     browser: NotRequired[RunCrawlBrowserSettings]
 
@@ -4613,7 +4649,7 @@ class RunNetworkSettings(TypedDict):
     """The `network` settings of `CrawlSettings`."""
 
     max_body_size: NotRequired[int]
-    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
+    """The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
 
     `network.max_body_size`.
     """

@@ -214,6 +214,7 @@ fn journey(steps: Vec<Step>, expect: Vec<Check>, tasks: Vec<TaskId>) -> Journey 
         area: 3,
         product: Product::Foxhound,
         status: Status::Active,
+        smoke: false,
         replaced_by: Vec::new(),
         reason: None,
         covers: Vec::new(),

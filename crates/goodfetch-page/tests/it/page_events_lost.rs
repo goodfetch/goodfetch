@@ -2,29 +2,25 @@
 //! 0085's note of 2026-11-10): its call in flight and every later call
 //! raise `page_events_lost`, its target closes, so no request it had paused
 //! stays paused, and the Run trace records the close once. The whole engine
-//! runs, on the paused clock, over a scripted browser's in-memory pipe,
-//! which floods the page's session as its navigation starts.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
-)]
+//! runs over [`CertifiedFakeCdp`] on loopback WebSocket, which floods the
+//! page's session as its navigation starts.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::time::SystemTime;
-
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
-use goodfetch_page::{Launcher, ScriptedBrowsers};
-use goodfetch_test_support::{OUTCOME_TARGET, capturing, runtime};
+use goodfetch_page::Launcher;
+use goodfetch_test_support::{
+    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, TestEnv,
+    capturing_with_exercise,
+};
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
 
-use crate::session_counts::session::{Client, Page, RUN, Wire, answered, dependencies, engine};
+use crate::session_counts::session::{Client, RUN, dependencies, engine};
 
 /// How many events the browser sends at once on the page's session: far
 /// past the 4,096 its reader may hold, so the reader, which takes a share of
@@ -41,24 +37,20 @@ const PAUSED: &str = "paused-after-the-flood";
 /// What the browser saw of the page it flooded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Seen {
-    /// Its target, once opened.
-    target: Option<String>,
-    /// Whether the engine closed that target, which ends the requests it
-    /// paused.
+    /// Whether the engine closed the flooded page's target, which ends the
+    /// requests it paused.
     closed: bool,
     /// Whether the engine answered the request paused after the flood.
     answered: bool,
 }
 
-/// The flood, then the paused request, on `session`, as one write: the
-/// events joined by the framing's NUL, the last one's added on sending.
-fn flood(session: &Value) -> String {
+/// The flood, then the paused request, on `session` as individual CDP events.
+fn flood_messages(session: Option<&str>, frame_id: &str) -> Vec<Value> {
     let event = json!({
         "method": "Animation.animationCanceled",
         "sessionId": session,
         "params": { "id": "animation" },
-    })
-    .to_string();
+    });
     let paused = json!({
         "method": "Fetch.requestPaused",
         "sessionId": session,
@@ -71,58 +63,13 @@ fn flood(session: &Value) -> String {
                 "initialPriority": "VeryHigh",
                 "referrerPolicy": "strict-origin-when-cross-origin",
             },
-            "frameId": "page-target",
+            "frameId": frame_id,
             "resourceType": "Document",
         },
-    })
-    .to_string();
+    });
     let mut events = vec![event; FLOOD];
     events.push(paused);
-    events.join("\0")
-}
-
-/// Plays the browser the engine launches: answers each command, but floods
-/// the page's session in place of answering its navigation, and tells
-/// `seen` what the engine did to the page.
-async fn browser(mut launched: ScriptedBrowsers, seen: &watch::Sender<Seen>) {
-    let pipe = launched.next().await.expect("the engine launches it");
-    let mut wire = Wire::pipe(pipe);
-    let mut page = Page::blank();
-    while let Some(text) = wire.next().await {
-        let command: Value = serde_json::from_str(&text).expect("a command is JSON");
-        let method = command["method"].as_str().expect("it names its method");
-        let params = &command["params"];
-        let target = seen.borrow().target.clone();
-        if method == "Target.closeTarget" && target.as_deref() == params["targetId"].as_str() {
-            seen.send_modify(|seen| seen.closed = true);
-        }
-        if method.starts_with("Fetch.") && params["requestId"] == PAUSED {
-            seen.send_modify(|seen| seen.answered = true);
-        }
-        // A headless browser's identity read navigates a page of its own
-        // first, which the browser answers.
-        if method == "Page.navigate" && params["url"] == URL {
-            if !wire.send(flood(&command["sessionId"])).await {
-                return;
-            }
-            continue;
-        }
-        let mut answer = match answered(method, params, &mut page) {
-            Ok((result, _)) => json!({ "result": result }),
-            Err(error) => json!({ "error": error }),
-        };
-        if method == "Target.createTarget" && params["background"] != json!(true) {
-            let opened = answer["result"]["targetId"].as_str().map(str::to_owned);
-            seen.send_modify(|seen| seen.target = opened);
-        }
-        answer["id"] = command["id"].clone();
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        if !wire.send(answer.to_string()).await || method == "Browser.close" {
-            return;
-        }
-    }
+    events
 }
 
 /// What a flooded page's navigation and a later call on it raised, and the
@@ -138,16 +85,41 @@ struct Flooded {
 /// flood, then calls on the page once the navigation ended.
 fn flooded() -> Flooded {
     let home = tempfile::tempdir().expect("the OS gives a temporary folder");
-    let (launcher, browsers) = Launcher::scripted(None);
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(|cmd, cdp| {
+            if cmd.method == "Page.navigate" && cmd.params["url"] == URL {
+                let frame_id = cmd
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| cdp.frame_id_for_session(sid))
+                    .unwrap_or("TARGET-2")
+                    .to_owned();
+                return CdpPipeAction::Respond {
+                    messages: flood_messages(cmd.session_id.as_deref(), &frame_id),
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    )
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let engine = engine(Metrics::none(), launcher);
-    let (telling, seen) = watch::channel(Seen::default());
-    let (subscriber, captured) = capturing(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
+    let (subscriber, captured) =
+        capturing_with_exercise(&[(OUTCOME_TARGET, tracing::Level::TRACE)]);
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
     let (navigation, later) = tracing::subscriber::with_default(subscriber, || {
-        runtime().block_on(async {
+        rt.block_on(async {
             let (network, dialer) = transport::in_memory();
             let client = async {
                 let mut client = Client::connected(&dialer).await;
-                client.start_run(Map::new()).await;
+                let settings =
+                    Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]);
+                client.start_run(settings).await;
                 let session = client
                     .call("run.new_session", &json!({ "run_id": RUN }))
                     .await;
@@ -173,25 +145,33 @@ fn flooded() -> Flooded {
                 (navigation["error"].clone(), later["error"].clone())
             };
             let dependencies = Dependencies {
-                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                clock: Clock::system(),
                 ..dependencies(home.path())
             };
-            let (ended, errors, ()) = tokio::join!(
+            let (ended, errors) = tokio::join!(
                 engine.run_attached(Network::InMemory(network), dependencies),
                 client,
-                browser(browsers, &telling),
             );
             ended.expect("the engine got its Connection");
             errors
         })
     });
+    let received = fake.received();
+    let seen = Seen {
+        closed: received
+            .iter()
+            .any(|cmd| cmd.method == "Target.closeTarget"),
+        answered: received
+            .iter()
+            .any(|cmd| cmd.method.starts_with("Fetch.") && cmd.params["requestId"] == PAUSED),
+    };
+    fake.shutdown();
     let written = String::from_utf8(captured.written()).expect("the log is UTF-8");
     let recorded = written
         .lines()
         .filter_map(|line| line.split("error_code=").nth(1))
         .map(|code| code.trim_matches('"').to_owned())
         .collect();
-    let seen = seen.borrow().clone();
     Flooded {
         navigation,
         later,
@@ -207,6 +187,7 @@ fn flooded() -> Flooded {
 /// Covers: error:page_events_lost
 #[test]
 fn a_page_that_fell_behind_is_closed_with_page_events_lost() {
+    let _env = TestEnv::new();
     let Flooded {
         navigation,
         later,

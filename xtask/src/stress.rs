@@ -4,7 +4,8 @@
 //!   changed, plus what Vitest's `--changed` and Playwright's
 //!   `--only-changed` reach) run 20 times; a test the change takes off the
 //!   quarantine list, on it at the base or at any of the change's commits and
-//!   not at the head, runs 200 times, whatever its file's state. A test still
+//!   not at the head, runs 50 times (lightweight) or 20 times (heavy `T3`),
+//!   whatever its file's state. A test still
 //!   on the list runs never, as in every suite. The base's listings are read
 //!   from those the cache-warming job saved for its commit, else listed from
 //!   a checkout of the base in the same job.
@@ -16,8 +17,9 @@
 //!   Stress runs are always scoped to the pull request's merge base (cumulative
 //!   `stress.base` walkback was retired in spec #4186 / #4205), tiered into
 //!   synchronous `T2` (`--tier t2`, lightweight PR-diff tests 20x) and
-//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/integration
-//!   tests), with stratified quarantine exit (`200` lightweight / `50` heavy).
+//!   asynchronous `T3` (`--tier t3`, heavy browser/container/E2E/Valgrind/
+//!   harness tests 20x), with stratified quarantine exit (`50` lightweight /
+//!   `20` heavy; ADR 0064 amended 2026-12-02 in `#4368`).
 //!   A test the base lists and the head does not fails the selection,
 //!   unless a `Quality-change` trailer of the change names its ID (the
 //!   Floor; `deleted`).
@@ -44,6 +46,7 @@ use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::gate;
 use crate::git;
+use crate::known_failures;
 use crate::metadata::{self, Package};
 use crate::output;
 use crate::quarantine;
@@ -52,14 +55,6 @@ use crate::runners::{Runner, TestId};
 
 /// How many times a new or changed test runs (ADR 0064).
 const CHANGED_RUNS: u32 = 20;
-
-/// How many times a lightweight (`hermetic`) test taken off the quarantine
-/// list runs before exiting quarantine (ADR 0064, amended 2026-11-30).
-const UNQUARANTINED_LIGHTWEIGHT_RUNS: u32 = 200;
-
-/// How many times a heavy (`browser`/`container`/E2E) test taken off the
-/// quarantine list runs in a `T3` window (ADR 0064, amended 2026-11-30).
-const UNQUARANTINED_HEAVY_RUNS: u32 = 50;
 
 /// Cost tier for stress test selection (ADR 0064, amended 2026-11-30;
 /// spec #4186, #4205).
@@ -86,84 +81,9 @@ impl StressTier {
     }
 }
 
-/// Classifies whether a test belongs to the heavy (`browser`, `container`,
-/// E2E, `lazyfs`, `soak`, `journeys`, trybuild `compile_fail`) tier deferred
-/// to asynchronous `T3` stress (#4205).
-pub(crate) fn is_heavy_test(runner: Runner, test: &TestId, test_file: Option<&str>) -> bool {
-    match runner {
-        Runner::Playwright => true,
-        Runner::Nextest => {
-            let name = test.nextest_name();
-            let binary = test.nextest_binary();
-            let has_prefix = |prefixes: &[&str]| {
-                prefixes
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix) || name.contains(&format!("::{prefix}")))
-            };
-            let heavy_name_prefix = has_prefix(&[
-                "lazyfs::",
-                "soak::",
-                "journeys::",
-                "browser_",
-                "browsers::",
-                "light_browser::",
-                "background_traffic::",
-                "container::",
-                "docker::",
-                "launch::",
-                "proxy::",
-                "service_manager::",
-                "virtual_display::",
-                "compile_fail::",
-            ]);
-            let heavy_sink_container = binary == "goodfetch-sink::it"
-                && has_prefix(&[
-                    "postgres::",
-                    "cloud_stores::",
-                    "mysql_duckdb_smtp::",
-                    "sftp_ftp::",
-                ]);
-            let heavy_collie_browser = binary == "goodfetch-collie::it"
-                && has_prefix(&[
-                    "navigation_egress::",
-                    "request_kinds::",
-                    "page::",
-                    "page_events::",
-                    "locator::",
-                    "sessions::",
-                    "source_build::",
-                ]);
-            let heavy_binary = matches!(
-                binary,
-                "goodfetch-proving-ground::it"
-                    | "goodfetch-conformance::it"
-                    | "goodfetch-foxhound-compile-fail::it"
-            );
-            let heavy_file = test_file.is_some_and(is_heavy_path);
-            heavy_name_prefix
-                || heavy_sink_container
-                || heavy_collie_browser
-                || heavy_binary
-                || heavy_file
-        }
-        Runner::Vitest | Runner::Pytest => test_file.is_some_and(is_heavy_path),
-    }
-}
-
-fn is_heavy_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/e2e/")
-        || lower.starts_with("e2e/")
-        || lower.contains("/browser/")
-        || lower.contains("/browsers/")
-        || lower.contains("/container/")
-        || lower.contains("/containers/")
-        || lower.contains("/integration/")
-        || lower.contains("/journeys/")
-        || lower.contains("/visual/")
-        || lower.contains("lazyfs")
-        || lower.contains("soak")
-}
+/// Canonical heavy-test cost-tier classifier owned by `runners` (#4205, #4214).
+#[cfg(test)]
+use crate::runners::is_heavy_test;
 
 /// The file a runner's saved listing is written to, in its commit's folder.
 fn saved_file(runner: Runner) -> &'static str {
@@ -198,14 +118,23 @@ struct Runners<'a> {
 }
 
 impl Runners<'_> {
-    fn output(&self, runner: Runner, root: &Path, changed_since: Option<&str>) -> Result<Vec<u8>> {
-        listing::output(
+    fn output_with_cache(
+        &self,
+        cache: Option<&listing::ListingCache>,
+        runner: Runner,
+        root: &Path,
+        changed_since: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        listing::output_with_cache(
+            cache,
             runner,
             root,
             self.cargo,
-            self.cargo_profile,
-            None,
-            changed_since,
+            &listing::ListingOptions {
+                cargo_profile: self.cargo_profile,
+                changed_since,
+                ..listing::ListingOptions::default()
+            },
         )
     }
 
@@ -286,8 +215,10 @@ impl Narrowing {
     fn holds(&self, location: &Location) -> bool {
         let member = match location {
             Location::Target { package, .. } => Some(package.clone()),
-            Location::File(Some(file)) => self.members.owner(file),
-            Location::File(None) => None,
+            Location::File {
+                path: Some(file), ..
+            } => self.members.owner(file),
+            Location::File { path: None, .. } => None,
         };
         self.within.contains(member.as_deref().unwrap_or(UNOWNED))
     }
@@ -324,12 +255,9 @@ fn owed_count(
     tier: StressTier,
     deferred_heavy: &mut usize,
 ) -> Option<u32> {
-    let heavy = is_heavy_test(runner, &listed.test, test_file);
-    let unquarantined_runs = if heavy {
-        UNQUARANTINED_HEAVY_RUNS
-    } else {
-        UNQUARANTINED_LIGHTWEIGHT_RUNS
-    };
+    let exit_tier = quarantine::exit_tier_with_tags(runner, &listed.test, test_file, &listed.tags);
+    let heavy = exit_tier.is_heavy();
+    let unquarantined_runs = exit_tier.runs();
     let pull_request = if listed_in_the_change.contains(&(runner, listed.test.clone())) {
         Some(unquarantined_runs)
     } else if !listed_at_base.contains(&listed.test)
@@ -359,8 +287,84 @@ fn owed_count(
     (owed > 0).then_some(owed)
 }
 
+/// Pre-existing baseline failures listed in `ci/known-failures.toml` are
+/// excluded from synchronous `T2` stress (`--tier t2`, no-new-red ratchet mode)
+/// so a PR touching a shared test file is not blocked by an unrelated tracked
+/// baseline failure; `T3` and `all` stress runs still include them.
+fn read_t2_known_failures(
+    root: &Path,
+    tier: StressTier,
+) -> Result<BTreeMap<Runner, BTreeSet<String>>> {
+    let mut known: BTreeMap<Runner, BTreeSet<String>> = BTreeMap::new();
+    if tier != StressTier::T2 || !root.join(known_failures::MANIFEST).is_file() {
+        return Ok(known);
+    }
+    for entry in known_failures::read(root)? {
+        if let Some(runner) = Runner::from_name(&entry.runner) {
+            known.entry(runner).or_default().insert(entry.id);
+        }
+    }
+    Ok(known)
+}
+
 /// The tests the change from `base` to the workspace at `root` stresses,
 /// and those it deletes.
+struct HeadListing {
+    runner: Runner,
+    full: Vec<u8>,
+    reached: Option<Vec<u8>>,
+}
+
+/// Collects HEAD full listings (plus `--changed`/`--only-changed` listings for
+/// Vitest and Playwright) in parallel across `active_runners`, sharing the
+/// per-`HEAD` cache when `root` is clean.
+fn collect_head_listings(
+    root: &Path,
+    runners: &Runners<'_>,
+    base: &str,
+    active_runners: &[Runner],
+) -> Result<Vec<HeadListing>> {
+    let cache = listing::probe_cache(root);
+    let results: Vec<Result<HeadListing>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = active_runners
+            .iter()
+            .copied()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                let full_handle =
+                    scope.spawn(move || runners.output_with_cache(cache, runner, root, None));
+                let reached_handle =
+                    matches!(runner, Runner::Vitest | Runner::Playwright).then(|| {
+                        scope.spawn(move || {
+                            runners.output_with_cache(cache, runner, root, Some(base))
+                        })
+                    });
+                (runner, full_handle, reached_handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(runner, full_h, reached_h)| {
+                let full = full_h
+                    .join()
+                    .expect("invariant: stress listing worker panicked")?;
+                let reached = reached_h
+                    .map(|h| {
+                        h.join()
+                            .expect("invariant: stress changed-listing worker panicked")
+                    })
+                    .transpose()?;
+                Ok(HeadListing {
+                    runner,
+                    full,
+                    reached,
+                })
+            })
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
 fn select(
     root: &Path,
     runners: &Runners<'_>,
@@ -387,34 +391,48 @@ fn select(
     } else {
         BTreeSet::new()
     };
+    let t2_known_failures = read_t2_known_failures(root, tier)?;
     let listed_in_the_change = quarantined(lists_in_the_change(root, &base)?);
     let base_listings = base_listings(root, runners, &base, saved, &lists)?;
     let packages = metadata::packages(runners.cargo, root)?;
     let root = canonical(root)?;
 
+    let active_runners: Vec<Runner> = Runner::ALL
+        .into_iter()
+        .filter(|runner| lists(*runner))
+        .collect();
+    let collected = collect_head_listings(&root, runners, &base, &active_runners)?;
+
     let mut selection = Vec::new();
     let mut deferred_heavy = 0usize;
     let mut head_listings = BTreeMap::new();
-    for runner in Runner::ALL.into_iter().filter(|runner| lists(*runner)) {
-        let head = listing::parse(runner, &root, &runners.output(runner, &root, None)?)?;
+    for HeadListing {
+        runner,
+        full,
+        reached: reached_bytes,
+    } in collected
+    {
+        let head = listing::parse(runner, &root, &full)?;
         head_listings.insert(
             runner,
             head.iter()
                 .map(|listed| listed.test.clone())
                 .collect::<BTreeSet<TestId>>(),
         );
-        let reached: BTreeSet<TestId> = match runner {
-            Runner::Vitest | Runner::Playwright => {
-                listing::parse(runner, &root, &runners.output(runner, &root, Some(&base))?)?
-                    .into_iter()
-                    .map(|listed| listed.test)
-                    .collect()
-            }
-            Runner::Nextest | Runner::Pytest => BTreeSet::new(),
+        let reached: BTreeSet<TestId> = match reached_bytes {
+            Some(bytes) => listing::parse(runner, &root, &bytes)?
+                .into_iter()
+                .map(|listed| listed.test)
+                .collect(),
+            None => BTreeSet::new(),
         };
         let listed_at_base = &base_listings[&runner];
         for listed in head {
-            if head_list.contains(&(runner, listed.test.clone())) {
+            if head_list.contains(&(runner, listed.test.clone()))
+                || t2_known_failures
+                    .get(&runner)
+                    .is_some_and(|ids| ids.contains(listed.test.as_str()))
+            {
                 continue;
             }
             let test_file = file(&root, &packages, &listed.location, &listed.test);
@@ -482,6 +500,12 @@ fn quarantine_at(root: &Path, commit: &str) -> Result<Vec<quarantine::Entry>> {
         .with_context(|| format!("reading {object}"))
 }
 
+struct ListedRunner {
+    runner: Runner,
+    raw_output: Vec<u8>,
+    ids: BTreeSet<TestId>,
+}
+
 /// Each runner's tests at `base`: from the listings saved for it when they
 /// exist, else listed from a checkout of it.
 fn base_listings(
@@ -514,24 +538,92 @@ fn base_listings(
         let checkout = Checkout::new(root, base)?;
         let listed = checkout
             .build_console(runners.cargo, &target_directory)
+            .and_then(|()| checkout.extract_docs_samples())
             .and_then(|()| {
-                missing
-                    .iter()
-                    .map(|&runner| {
-                        output::error(&format!(
-                            "{}: no listing is saved for the base, so it is listed from a checkout of {base}",
-                            runner.name()
-                        ));
-                        let output =
-                            runners.checkout_output(runner, checkout.path(), &target_directory)?;
-                        Ok((runner, ids(runner, checkout.path(), &output)?))
-                    })
-                    .collect::<Result<Vec<_>>>()
+                for &runner in &missing {
+                    output::error(&format!(
+                        "{}: no listing is saved for the base, so it is listed from a checkout of {base}",
+                        runner.name()
+                    ));
+                }
+                let checkout_path = checkout.path();
+                let target_dir = target_directory.as_path();
+                let results: Vec<Result<ListedRunner>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = missing
+                        .iter()
+                        .copied()
+                        .map(|runner| {
+                            scope.spawn(move || {
+                                let raw_output =
+                                    runners.checkout_output(runner, checkout_path, target_dir)?;
+                                let ids = ids(runner, checkout_path, &raw_output)?;
+                                Ok(ListedRunner {
+                                    runner,
+                                    raw_output,
+                                    ids,
+                                })
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .expect("invariant: base listing worker panicked")
+                        })
+                        .collect()
+                });
+                results.into_iter().collect::<Result<Vec<_>>>()
             });
         checkout.remove()?;
-        listings.extend(listed?);
+        let listed = listed?;
+        if let Some(dir) = saved {
+            persist_saved_listings(dir, base, &listed);
+        }
+        for item in listed {
+            listings.insert(item.runner, item.ids);
+        }
     }
     Ok(listings)
+}
+
+/// Best-effort atomic write-back of freshly listed base outputs into `--saved`
+/// so later runs for the same base commit skip the checkout and listing step.
+/// Failures warn via stderr and never fail a selection whose listings already
+/// succeeded.
+fn persist_saved_listings(dir: &Path, base: &str, listed: &[ListedRunner]) {
+    let base_dir = dir.join(base);
+    if let Err(err) = std::fs::create_dir_all(&base_dir) {
+        output::error(&format!(
+            "stress: warning: could not create saved base listings folder {}: {err}",
+            base_dir.display()
+        ));
+        return;
+    }
+    for item in listed {
+        let filename = saved_file(item.runner);
+        let dest = base_dir.join(filename);
+        let write_result = (|| -> Result<()> {
+            use std::io::Write as _;
+            let mut tmp = tempfile::NamedTempFile::new_in(&base_dir).with_context(|| {
+                format!("creating temporary base listing in {}", base_dir.display())
+            })?;
+            tmp.write_all(&item.raw_output).with_context(|| {
+                format!("writing temporary base listing {}", tmp.path().display())
+            })?;
+            tmp.persist(&dest)
+                .map_err(|err| err.error)
+                .with_context(|| format!("persisting base listing {}", dest.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            output::error(&format!(
+                "stress: warning: could not cache {} base listing at {}: {err:#}",
+                item.runner.name(),
+                dest.display()
+            ));
+        }
+    }
 }
 
 fn ids(runner: Runner, root: &Path, output: &[u8]) -> Result<BTreeSet<TestId>> {
@@ -544,7 +636,7 @@ fn ids(runner: Runner, root: &Path, output: &[u8]) -> Result<BTreeSet<TestId>> {
 /// A test's file, `/`-separated from the workspace's canonical folder.
 fn file(root: &Path, packages: &[Package], location: &Location, test: &TestId) -> Option<String> {
     match location {
-        Location::File(file) => file.clone(),
+        Location::File { path, .. } => path.clone(),
         Location::Target {
             package,
             kind,
@@ -677,6 +769,15 @@ impl<'a> Checkout<'a> {
         )
     }
 
+    /// Extracts the checkout's own docs samples into its `target/docs-samples/`
+    /// when the head workspace has an extracted manifest, so base and head
+    /// share identical manifest presence during pytest listing (avoiding
+    /// `[NOTSET]` placeholders in the base checkout that `stress` would
+    /// otherwise report as `error[deleted-test]`).
+    fn extract_docs_samples(&self) -> Result<()> {
+        extract_docs_samples_if_present(self.root, &self.path)
+    }
+
     fn run_install(&self, command: &mut Process, name: &str) -> Result<()> {
         let output = command
             .current_dir(&self.path)
@@ -711,16 +812,41 @@ impl<'a> Checkout<'a> {
     }
 }
 
+fn extract_docs_samples_if_present(root: &Path, checkout: &Path) -> Result<()> {
+    if !root.join(crate::docs_samples::MANIFEST_PATH).is_file() {
+        return Ok(());
+    }
+    let exit = crate::docs_samples::extract_to(checkout, output::error)
+        .context("extracting docs samples in the checkout of the base")?;
+    if exit != ExitCode::SUCCESS {
+        bail!("xtask docs-samples extract in the checkout of the base failed");
+    }
+    Ok(())
+}
+
 /// Writes the four listings of the workspace at `root` into
 /// `<folder>/<HEAD's commit>/`, for later changes whose base it is.
 fn save(root: &Path, runners: &Runners<'_>, folder: &Path) -> Result<PathBuf> {
     let commit = git::commit(root, "HEAD")?;
     let out = folder.join(&commit);
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
-    for runner in Runner::ALL {
-        let output = runners.output(runner, root, None)?;
+    let cache = listing::probe_cache(root);
+    let results: Vec<(Runner, Result<Vec<u8>>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = Runner::ALL
+            .into_iter()
+            .map(|runner| {
+                let cache = cache.as_ref();
+                scope.spawn(move || (runner, runners.output_with_cache(cache, runner, root, None)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("invariant: save listing worker panicked"))
+            .collect()
+    });
+    for (runner, output) in results {
         let file = out.join(saved_file(runner));
-        std::fs::write(&file, output).with_context(|| format!("writing {}", file.display()))?;
+        std::fs::write(&file, output?).with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(out)
 }
@@ -734,8 +860,8 @@ fn canonical(path: &Path) -> Result<PathBuf> {
 pub(crate) enum Command {
     /// Prints the tests a change stresses, as `<count>\t<runner>\t<test ID>`
     /// lines: each new or changed test 20 times, each test the change takes
-    /// off the quarantine list 200 times, less the clean passes `--earned`
-    /// gives it.
+    /// off the quarantine list 50 times (lightweight) or 20 times (heavy `T3`),
+    /// less the clean passes `--earned` gives it.
     Select {
         /// The commit the head is compared with: the change's base, or the
         /// head of the last full gate from `just merge`'s full gate.
@@ -896,5 +1022,228 @@ mod tests {
                 "expected lightweight T2 classification for `{raw}`"
             );
         }
+    }
+
+    #[test]
+    fn t2_stress_excludes_known_failures_while_t3_and_all_keep_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ci = dir.path().join("ci");
+        std::fs::create_dir_all(&ci).unwrap();
+        std::fs::write(
+            ci.join("known-failures.toml"),
+            r##"[[failure]]
+runner = "nextest"
+id = "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+issue = "#4258"
+recorded_at = "2026-12-02"
+reason = "Pre-existing baseline failure"
+"##,
+        )
+        .unwrap();
+
+        let t2 = read_t2_known_failures(dir.path(), StressTier::T2).unwrap();
+        assert!(
+            t2.get(&Runner::Nextest).is_some_and(|ids| ids.contains(
+                "goodfetch-foxhound::it exports::an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage"
+            ))
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::T3)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_t2_known_failures(dir.path(), StressTier::All)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn owed_count_uses_20x_changed_50x_lightweight_20x_heavy_and_defers_heavy_t3() {
+        let light = Listed {
+            test: TestId::parse(Runner::Nextest, "goodfetch-engine::it router::matches").unwrap(),
+            location: Location::File {
+                path: None,
+                line: None,
+            },
+            tags: Vec::new(),
+        };
+        let heavy = Listed {
+            test: TestId::parse(
+                Runner::Nextest,
+                "goodfetch-foxhound::it exports::whole_after_kill",
+            )
+            .unwrap(),
+            location: Location::File {
+                path: None,
+                line: None,
+            },
+            tags: Vec::new(),
+        };
+        let empty = BTreeSet::new();
+        let empty_files = BTreeSet::new();
+        let eval = |listed: &Listed,
+                    quarantined: &BTreeSet<(Runner, TestId)>,
+                    tier: StressTier,
+                    deferred: &mut usize| {
+            owed_count(
+                Runner::Nextest,
+                listed,
+                None,
+                quarantined,
+                &empty,
+                &empty,
+                &empty_files,
+                &empty_files,
+                None,
+                tier,
+                deferred,
+            )
+        };
+
+        let empty_q = BTreeSet::new();
+        let mut deferred = 0;
+        // New lightweight test: 20x in T2, skipped in T3.
+        assert_eq!(
+            eval(&light, &empty_q, StressTier::T2, &mut deferred),
+            Some(20)
+        );
+        assert_eq!(deferred, 0);
+        assert_eq!(eval(&light, &empty_q, StressTier::T3, &mut deferred), None);
+
+        // New HeavyT3 test (`exports::`): deferred in T2, selected at 20x in T3.
+        assert_eq!(eval(&heavy, &empty_q, StressTier::T2, &mut deferred), None);
+        assert_eq!(deferred, 1);
+        assert_eq!(
+            eval(&heavy, &empty_q, StressTier::T3, &mut deferred),
+            Some(20)
+        );
+
+        // Unquarantined tests: 50x lightweight in T2, 20x heavy in T3.
+        let quarantined = BTreeSet::from([
+            (Runner::Nextest, light.test.clone()),
+            (Runner::Nextest, heavy.test.clone()),
+        ]);
+        assert_eq!(
+            eval(&light, &quarantined, StressTier::T2, &mut deferred),
+            Some(50)
+        );
+        assert_eq!(
+            eval(&heavy, &quarantined, StressTier::T3, &mut deferred),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn extract_docs_samples_mirrors_head_manifest_presence_and_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let docs = checkout.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(
+            docs.join("guide.md"),
+            "# Guide\n\n```python\nprint('hello')\n```\n",
+        )
+        .unwrap();
+
+        let checkout_manifest = checkout.path().join(crate::docs_samples::MANIFEST_PATH);
+
+        // When head has no extracted manifest, base checkout skips extraction.
+        extract_docs_samples_if_present(root.path(), checkout.path()).unwrap();
+        assert!(!checkout_manifest.exists());
+
+        // When head has an extracted manifest, base checkout extracts its own.
+        let root_manifest = root.path().join(crate::docs_samples::MANIFEST_PATH);
+        std::fs::create_dir_all(root_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&root_manifest, "{\"samples\":[]}\n").unwrap();
+
+        extract_docs_samples_if_present(root.path(), checkout.path()).unwrap();
+        let manifest_text = std::fs::read_to_string(&checkout_manifest).unwrap();
+        assert!(
+            manifest_text.contains("docs/guide.md"),
+            "expected extracted manifest to contain docs/guide.md, got: {manifest_text}"
+        );
+
+        // Malformed docs samples in the base checkout fail closed.
+        std::fs::write(
+            docs.join("guide.md"),
+            "# Guide\n\n```json mcp-answer\n{\"ok\": true}\n```\n",
+        )
+        .unwrap();
+        let err = extract_docs_samples_if_present(root.path(), checkout.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("docs-samples extract"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn persist_saved_listings_writes_atomically_and_handles_errors_best_effort() {
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        let listed = vec![
+            ListedRunner {
+                runner: Runner::Nextest,
+                raw_output: br#"{"rust-suites":{}}"#.to_vec(),
+                ids: BTreeSet::new(),
+            },
+            ListedRunner {
+                runner: Runner::Pytest,
+                raw_output: b"tests/test_smoke.py::test_ok\n".to_vec(),
+                ids: BTreeSet::new(),
+            },
+        ];
+
+        // Cache-miss persistence writes both runner files atomically with no temp files left behind.
+        let saved = tempfile::tempdir().unwrap();
+        persist_saved_listings(saved.path(), base, &listed);
+        let base_dir = saved.path().join(base);
+        assert_eq!(
+            std::fs::read(base_dir.join("nextest.json")).unwrap(),
+            br#"{"rust-suites":{}}"#
+        );
+        assert_eq!(
+            std::fs::read(base_dir.join("pytest.txt")).unwrap(),
+            b"tests/test_smoke.py::test_ok\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&base_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "expected no leaked temp files in {}",
+            base_dir.display()
+        );
+
+        // Uncreatable saved root (regular file blocking directory creation) degrades cleanly.
+        let blocked = tempfile::tempdir().unwrap();
+        let blocked_root = blocked.path().join("not-a-dir");
+        std::fs::write(&blocked_root, b"file").unwrap();
+        persist_saved_listings(&blocked_root, base, &listed);
+        assert_eq!(std::fs::read(&blocked_root).unwrap(), b"file");
+
+        // Per-file persist failure (destination is a directory) warns and still caches sibling runners
+        // without leaking temp files.
+        let partial = tempfile::tempdir().unwrap();
+        let partial_base = partial.path().join(base);
+        std::fs::create_dir_all(partial_base.join("nextest.json")).unwrap();
+        persist_saved_listings(partial.path(), base, &listed);
+        assert!(partial_base.join("nextest.json").is_dir());
+        assert_eq!(
+            std::fs::read(partial_base.join("pytest.txt")).unwrap(),
+            b"tests/test_smoke.py::test_ok\n"
+        );
+        let partial_entries: Vec<_> = std::fs::read_dir(&partial_base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            partial_entries.len(),
+            2,
+            "expected no leaked temp files after persist error in {}",
+            partial_base.display()
+        );
     }
 }

@@ -47,6 +47,49 @@ fn case_outcomes(document: &ConformanceDocument) -> Vec<(&str, CaseOutcome)> {
         .collect()
 }
 
+/// Concise failure summary listing only unproved capabilities, non-passing
+/// cases with their failed checks, and the saved result-document path so test
+/// logs and JUnit XML stay compact instead of embedding full JSON evidence.
+fn failure_summary(document: &ConformanceDocument, kept: Option<&Path>) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    match kept {
+        Some(path) => {
+            let _ = writeln!(out, "result document: {}", path.display());
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "result document: not kept (set GOODFETCH_TEST_RESULT_DOCUMENTS to save)"
+            );
+        }
+    }
+    for capability in document.capabilities() {
+        if capability.outcome() == Outcome::Proved {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "capability `{}`: {:?}",
+            capability.name(),
+            capability.outcome()
+        );
+        for case in capability.cases() {
+            if case.outcome() == CaseOutcome::Passed {
+                continue;
+            }
+            let _ = writeln!(out, "  case `{}`: {:?}", case.facts().id, case.outcome());
+            for entry in &case.facts().entries {
+                for check in entry.checks.iter().filter(|check| !check.passed) {
+                    let _ = writeln!(out, "    failed check: {}", check.name);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The target `tool` names, started in `mode` with the test's environment.
 fn target(env: &TestEnv, tool: Tool, mode: EngineMode) -> EngineTarget {
     EngineTarget {
@@ -399,7 +442,7 @@ fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
     let target = target(&env, Tool::Foxhound, EngineMode::Attached);
 
     let document = run_protocol_suite(&ProtocolSuite::fetch(), &target, &proving_ground).unwrap();
-    crate::keep(&document, "fetch-foxhound-attached");
+    let kept = crate::keep(&document, "fetch-foxhound-attached");
 
     assert_eq!(
         (outcomes(&document), case_outcomes(&document)),
@@ -416,7 +459,7 @@ fn the_fetch_suite_is_proved_against_foxhounds_attached_engine() {
                 .collect::<Vec<_>>()
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -438,7 +481,7 @@ fn the_delivery_suite_is_proved_against_foxhounds_attached_engine_and_daemon(
 
     let document =
         run_protocol_suite(&ProtocolSuite::delivery(), &target, &proving_ground).unwrap();
-    crate::keep(
+    let kept = crate::keep(
         &document,
         &format!("delivery-foxhound-{mode:?}").to_lowercase(),
     );
@@ -471,7 +514,7 @@ fn the_delivery_suite_is_proved_against_foxhounds_attached_engine_and_daemon(
             ]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -516,7 +559,7 @@ fn the_reset_gate_is_proved_against_collie_in_either_layout(
     let target = target(&env, Tool::Collie, mode);
 
     let document = run_protocol_suite(&ProtocolSuite::reset(), &target, &proving_ground).unwrap();
-    crate::keep(
+    let kept = crate::keep(
         &document,
         &format!("reset-collie-{mode:?}-{layout:?}").to_lowercase(),
     );
@@ -541,7 +584,7 @@ fn the_reset_gate_is_proved_against_collie_in_either_layout(
             ]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -561,7 +604,7 @@ fn the_start_table_is_proved_against_collie() {
 
     let document =
         run_protocol_suite(&ProtocolSuite::run_start(), &target, &proving_ground).unwrap();
-    crate::keep(&document, "run-start-collie");
+    let kept = crate::keep(&document, "run-start-collie");
 
     assert_eq!(
         (outcomes(&document), case_outcomes(&document)),
@@ -592,7 +635,7 @@ fn the_start_table_is_proved_against_collie() {
             ]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -612,7 +655,7 @@ fn the_start_table_of_a_crawl_is_proved_against_foxhound() {
 
     let document =
         run_protocol_suite(&ProtocolSuite::run_start_crawl(), &target, &proving_ground).unwrap();
-    crate::keep(&document, "run-start-crawl-foxhound");
+    let kept = crate::keep(&document, "run-start-crawl-foxhound");
 
     assert_eq!(
         (outcomes(&document), case_outcomes(&document)),
@@ -638,7 +681,7 @@ fn the_start_table_of_a_crawl_is_proved_against_foxhound() {
             ]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -657,7 +700,7 @@ fn the_fenced_copy_has_its_writes_refused_against_foxhound() {
 
     let document =
         run_protocol_suite(&ProtocolSuite::two_copies(), &target, &proving_ground).unwrap();
-    crate::keep(&document, "two-copies-foxhound");
+    let kept = crate::keep(&document, "two-copies-foxhound");
 
     assert_eq!(
         (outcomes(&document), case_outcomes(&document)),
@@ -669,7 +712,7 @@ fn the_fenced_copy_has_its_writes_refused_against_foxhound() {
             )]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -711,7 +754,7 @@ fn the_schedule_store_is_proved_against_collies_attached_engine_and_daemon(
 
     let document =
         run_protocol_suite(&ProtocolSuite::schedule(), &target, &proving_ground).unwrap();
-    crate::keep(
+    let kept = crate::keep(
         &document,
         &format!("schedule-collie-{mode:?}").to_lowercase(),
     );
@@ -741,7 +784,7 @@ fn the_schedule_store_is_proved_against_collies_attached_engine_and_daemon(
             ]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -768,13 +811,13 @@ fn the_schedule_suite_is_independent_of_the_hosts_time_zone_and_locale() {
 
     let document =
         run_protocol_suite(&ProtocolSuite::schedule(), &target, &proving_ground).unwrap();
-    crate::keep(&document, "schedule-collie-chatham-tr");
+    let kept = crate::keep(&document, "schedule-collie-chatham-tr");
 
     assert_eq!(
         outcomes(&document),
         vec![("schedule", Outcome::Proved)],
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -818,7 +861,7 @@ day = [{ usage_kind = "pages", amount = 100 }]
 
     let document =
         run_protocol_suite(&ProtocolSuite::schedule_caps(), &target, &proving_ground).unwrap();
-    crate::keep(
+    let kept = crate::keep(
         &document,
         &format!("schedule-caps-collie-{mode:?}").to_lowercase(),
     );
@@ -839,7 +882,7 @@ day = [{ usage_kind = "pages", amount = 100 }]
             ]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 
@@ -857,7 +900,7 @@ fn the_http_listener_suite_is_proved_against_collies_daemon_on_port_0() {
 
     let document =
         run_protocol_suite(&ProtocolSuite::http_listener(), &target, &proving_ground).unwrap();
-    crate::keep(&document, "http-listener-collie-daemon");
+    let kept = crate::keep(&document, "http-listener-collie-daemon");
 
     assert_eq!(
         (outcomes(&document), case_outcomes(&document)),
@@ -894,7 +937,7 @@ fn the_http_listener_suite_is_proved_against_collies_daemon_on_port_0() {
             ]
         ),
         "{}",
-        serde_json::to_string_pretty(&document).unwrap()
+        failure_summary(&document, kept.as_deref())
     );
 }
 

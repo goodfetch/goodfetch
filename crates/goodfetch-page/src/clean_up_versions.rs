@@ -50,9 +50,11 @@ use goodfetch_clean_up_rules::rules::{
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation, HeldArtifact, VerifyMode};
 use goodfetch_engine::clock::{self, Clock};
+use goodfetch_engine::egress::Policy;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::pinned_download::{Digest, Fetching};
-use goodfetch_engine::response_limits::Limits;
+use goodfetch_engine::response_limits::{JsonFailure, Limits, parse_json};
+use goodfetch_engine::rule_sources::{self, Fetched, SourceFailure};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunState, run_row};
 use goodfetch_engine::run_trace::RunTrace;
@@ -339,6 +341,15 @@ impl Kept {
         Ok((digest.to_string(), held))
     }
 
+    /// Runs blocking filesystem work on this cache's task owner.
+    pub(crate) async fn blocking<F, T>(&self, work: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.owner.blocking(work).await
+    }
+
     /// The version of `digest` the cache holds, whatever its source, held.
     pub(crate) async fn cached(
         &self,
@@ -385,17 +396,17 @@ pub(crate) struct Sources {
     /// What a fetch may do: `egress.offline`, `network.resolve`,
     /// `egress.no_private_endpoints`, and the certificate authorities
     /// `tls.trusted_cas` lists for each source's own domain.
-    pub(crate) fetching: Fetching,
+    fetching: Fetching,
     /// Where the versions are kept.
-    pub(crate) kept: Kept,
+    kept: Kept,
     /// The sources' state file.
     state: PathBuf,
     /// The daily channel's repository, `host[:port]/path`.
-    pub(crate) channel: String,
+    channel: String,
     /// The URL of each Filter list `upstream` fetches, by list.
-    pub(crate) lists: BTreeMap<String, String>,
+    lists: BTreeMap<String, String>,
     /// `network.max_json_depth`, for the daily channel's manifest and token.
-    pub(crate) limits: Limits,
+    limits: Limits,
 }
 
 impl Sources {
@@ -437,11 +448,122 @@ impl Sources {
         }
     }
 
+    /// Runs blocking filesystem work on this source's cache owner.
+    pub(crate) async fn blocking<F, T>(&self, work: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.kept.blocking(work).await
+    }
+
+    /// Stores `files` as a version of `source` in the cache.
+    pub(crate) async fn keep(
+        &self,
+        source: RulesSource,
+        files: Vec<(String, Vec<u8>)>,
+        now: jiff::Timestamp,
+    ) -> Result<(Version, HeldArtifact), Unobtained> {
+        self.kept.keep(source, files, now).await
+    }
+
+    /// Stores `filter_lists.extra` files in the cache.
+    pub(crate) async fn keep_extra(
+        &self,
+        files: Vec<(String, Vec<u8>)>,
+        now: jiff::Timestamp,
+    ) -> Result<(String, HeldArtifact), Unobtained> {
+        self.kept.keep_extra(files, now).await
+    }
+
+    /// Looks up a cached version by `digest`.
+    pub(crate) async fn cached(
+        &self,
+        digest: &str,
+        now: jiff::Timestamp,
+    ) -> Option<(Version, HeldArtifact)> {
+        self.kept.cached(digest, now).await
+    }
+
+    /// The registry host of `clean_up.channel`.
+    pub(crate) fn daily_registry(&self) -> &str {
+        self.channel
+            .split_once('/')
+            .map_or(self.channel.as_str(), |(registry, _)| registry)
+    }
+
+    /// Splits `clean_up.channel` into `(registry, repository)`.
+    pub(crate) fn daily_channel_parts(&self) -> Result<(&str, &str), Unobtained> {
+        self.channel.split_once('/').ok_or_else(|| {
+            Unobtained::Unreadable(
+                "`clean_up.channel` names no repository `host[:port]/path`".to_owned(),
+            )
+        })
+    }
+
+    /// Parses JSON under this Run's response limits.
+    pub(crate) fn parse_json(&self, url: &str, body: &[u8]) -> Result<Value, JsonFailure> {
+        parse_json(url, body, &self.limits)
+    }
+
+    /// Fetches a Clean-up rules source URL under this Run's fetch policy.
+    pub(crate) async fn get_source(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        limit: usize,
+    ) -> Result<Fetched, Unobtained> {
+        rule_sources::get(url, headers, &self.fetching, limit)
+            .await
+            .map_err(|failure| Unobtained::of(failure, &self.fetching))
+    }
+
+    /// Fetches a `filter_lists.extra` URL under this Run's fetch and page policies.
+    pub(crate) async fn get_extra_source(
+        &self,
+        url: &str,
+        page_policy: Option<&Policy>,
+        limit: usize,
+    ) -> Result<Result<Fetched, CallError>, Unobtained> {
+        match rule_sources::get_extra(url, &self.fetching, page_policy, limit).await {
+            Ok(answer) => Ok(Ok(answer)),
+            Err(SourceFailure::Refused(refused)) => Ok(Err(refused.error())),
+            Err(failure) => Err(Unobtained::of(failure, &self.fetching)),
+        }
+    }
+
+    /// Stable deduplication key for in-flight upstream fetches sharing the same
+    /// list URLs and fetch policy.
+    pub(crate) fn upstream_flight_key(&self) -> String {
+        json!({ "lists": self.lists, "fetching": format!("{:?}", self.fetching) }).to_string()
+    }
+
+    /// Whether `state` records upstream lists matching this Run's configured URLs.
+    pub(crate) fn upstream_matches(&self, state: &Value) -> bool {
+        state["upstream"]["lists"] == json!(self.lists)
+    }
+
+    /// Persists `digest` and the current upstream list URLs into the sources' state file.
+    pub(crate) async fn record_upstream(&self, digest: &str) {
+        let mut state = self.read_state().await;
+        state["upstream"] = json!({ "version": digest, "lists": self.lists });
+        self.write_state(state).await;
+    }
+
+    /// Looks up the configured upstream URL for `list`.
+    pub(crate) fn upstream_list_url(&self, list: &str) -> Result<&str, Unobtained> {
+        self.lists.get(list).map(String::as_str).ok_or_else(|| {
+            Unobtained::Unreadable(format!(
+                "`clean_up.lists` names no URL for the `{list}` Filter list"
+            ))
+        })
+    }
+
     /// The sources' state, as last written; an empty one when it does not
     /// read, so the sources fetch again.
     pub(crate) async fn read_state(&self) -> Value {
         let path = self.state.clone();
-        let read = self.kept.owner.blocking(move || std::fs::read(path)).await;
+        let read = self.kept.blocking(move || std::fs::read(path)).await;
         match read.map(|bytes| serde_json::from_slice::<Value>(&bytes)) {
             Ok(Ok(state)) => state,
             Ok(Err(error)) => {
@@ -460,7 +582,6 @@ impl Sources {
         let path = self.state.clone();
         let written = self
             .kept
-            .owner
             .blocking(move || replace(&path, state.to_string().as_bytes()))
             .await;
         if let Err(error) = written {
@@ -807,7 +928,6 @@ impl Versions {
             return None;
         }
         let artifact = sources
-            .kept
             .cached(&newest.digest, now)
             .await
             .map(|(_, held)| held);
@@ -1257,7 +1377,7 @@ async fn obtain(
     if digest.parse::<Digest>().is_err() {
         return Err(Unobtained::NotADigest);
     }
-    if let Some((version, held)) = sources.kept.cached(digest, now).await {
+    if let Some((version, held)) = sources.cached(digest, now).await {
         return Ok((version, Some(held)));
     }
     if explicit || asked.update == Update::Daily {

@@ -1,0 +1,530 @@
+//! Synthetic NDJSON verification suites for ADR 0025 3+1 views, compute-density
+//! economics, paired-block statistics, invalidation propagation, non-destructive
+//! interleaved `--redo`, and fail-closed `release-gate` (spec #4144, ticket #4173).
+
+use std::collections::BTreeMap;
+
+use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
+use goodfetch_bench::open_loop::histogram::{
+    DEFAULT_HIGHEST_NS, DEFAULT_LOWEST_NS, DEFAULT_SIGFIGS, HdrHistogram,
+};
+use goodfetch_bench::release_gate::{
+    ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
+    evaluate_release_gate_path,
+};
+use goodfetch_bench::stats::{
+    CorrectionMode, PairedStatsConfig, StandingVerdict, compare_paired_blocks,
+    exact_wilcoxon_signed_rank_p, paired_hodges_lehmann,
+};
+use goodfetch_bench::trial_schema::{
+    InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
+    apply_interleaved_redo, parse_ndjson, serialize_ndjson,
+};
+use goodfetch_bench::types::{CpuUsage, MemoryBreakdown, ProcessTreeUsage};
+use goodfetch_bench::views::{
+    ComputeRateCard, CostValue, build_views, geometric_mean, weighted_arithmetic_mean,
+    weighted_harmonic_mean,
+};
+use tempfile::TempDir;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synthetic NDJSON fixture builder exposes explicit pairing and measurement knobs"
+)]
+fn make_trial(
+    family: &str,
+    product: &str,
+    arm: &str,
+    concurrency: u32,
+    block: u32,
+    task: &str,
+    window_ms: f64,
+    wall_ms: f64,
+    verified: u64,
+) -> Layer3TrialRecord {
+    Layer3TrialRecord {
+        schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+        key: PairingKey {
+            campaign: "synthetic-4173".to_owned(),
+            product_version: "0.1.0-rc.1".to_owned(),
+            commit: "deadbeef".to_owned(),
+            run_id: "run-1".to_owned(),
+            host_id: "ccx53-quiet".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency,
+            block,
+            task: task.to_owned(),
+            arm: arm.to_owned(),
+            attempt_id: format!("{arm}-{family}-c{concurrency}-b{block}-{task}"),
+        },
+        family: family.to_owned(),
+        product: product.to_owned(),
+        lifecycle: LifecycleKind::Warm,
+        window_ms,
+        wall_ms,
+        verified_results: verified,
+        false_success_count: 0,
+        same_work_ok: true,
+        oracle_ok: true,
+        timed_out: false,
+        failed_reason: None,
+        usage: ProcessTreeUsage {
+            cpu: CpuUsage {
+                user_seconds: 0.4,
+                system_seconds: 0.1,
+            },
+            peak_memory_bytes: 64 * 1024 * 1024,
+            ram_gb_seconds: 0.064,
+            memory_samples: 10,
+            memory_breakdown: MemoryBreakdown::default(),
+            processes_observed: 1,
+            wall_seconds: wall_ms / 1000.0,
+        },
+        surviving_children: 0,
+        open_loop: None,
+        latency_histogram: None,
+        invalidation: InvalidationState::Valid,
+        archived: false,
+        archived_at_utc: None,
+        redo_generation: 0,
+        redo_seed: None,
+        extraction_f1: None,
+        extraction_rouge_lsum: None,
+    }
+}
+
+#[test]
+fn concurrent_window_reports_2_per_sec_and_1_host_second_vs_1_per_sec_and_2_host_seconds_sequential()
+ {
+    let rate_card = ComputeRateCard::default_public();
+
+    // Two simultaneous 1 s tasks inside ONE 1 s wall window -> 2/s and 1 host-second.
+    let parallel = vec![
+        make_trial("raw", "foxhound", "foxhound", 2, 0, "t1", 1000.0, 1000.0, 1),
+        make_trial("raw", "foxhound", "foxhound", 2, 0, "t2", 1000.0, 1000.0, 1),
+    ];
+    let parallel_views = build_views(&parallel, &rate_card).expect("parallel views");
+    assert_eq!(parallel_views.len(), 1);
+    let pv = &parallel_views[0];
+    assert!(
+        (pv.view1_raw.throughput_verified_per_sec - 2.0).abs() < 1e-9,
+        "expected 2.0/s, got {}",
+        pv.view1_raw.throughput_verified_per_sec
+    );
+    assert!(
+        (pv.view3_dedicated_host.dedicated_host_seconds - 1.0).abs() < 1e-9,
+        "expected 1.0 host-second, got {}",
+        pv.view3_dedicated_host.dedicated_host_seconds
+    );
+
+    // Two sequential 1 s tasks in a 2 s wall window -> 1/s and 2 host-seconds.
+    let sequential = vec![
+        make_trial("raw", "foxhound", "foxhound", 1, 0, "t1", 1000.0, 1000.0, 1),
+        make_trial("raw", "foxhound", "foxhound", 1, 1, "t2", 1000.0, 1000.0, 1),
+    ];
+    let seq_views = build_views(&sequential, &rate_card).expect("sequential views");
+    assert_eq!(seq_views.len(), 1);
+    let sv = &seq_views[0];
+    assert!(
+        (sv.view1_raw.throughput_verified_per_sec - 1.0).abs() < 1e-9,
+        "expected 1.0/s, got {}",
+        sv.view1_raw.throughput_verified_per_sec
+    );
+    assert!(
+        (sv.view3_dedicated_host.dedicated_host_seconds - 2.0).abs() < 1e-9,
+        "expected 2.0 host-seconds, got {}",
+        sv.view3_dedicated_host.dedicated_host_seconds
+    );
+}
+
+#[test]
+fn missing_rate_card_prices_report_unknown_never_zero() {
+    let trials = vec![make_trial(
+        "raw", "foxhound", "foxhound", 1, 0, "t1", 1000.0, 1000.0, 100,
+    )];
+    let views = build_views(&trials, &ComputeRateCard::missing_prices()).expect("views");
+    assert_eq!(
+        views[0].view3_dedicated_host.usd_per_1k_verified,
+        CostValue::unknown()
+    );
+    assert_eq!(
+        views[0].view4_compute_density.usd_per_1k_verified,
+        CostValue::unknown()
+    );
+    let serialized = serde_json::to_value(&views[0]).expect("json");
+    assert_eq!(
+        serialized["view3_dedicated_host"]["usd_per_1k_verified"],
+        "unknown"
+    );
+    assert_eq!(
+        serialized["view4_compute_density"]["usd_per_1k_verified"],
+        "unknown"
+    );
+}
+
+#[test]
+fn exact_aggregation_algebra_and_merged_hdr_histograms() {
+    // Harmonic mean of 100/s and 200/s with equal work = 2 / (1/100 + 1/200) = 133.333...
+    let hm = weighted_harmonic_mean(&[(100.0, 1.0), (200.0, 1.0)]).expect("harmonic mean");
+    assert!((hm - 400.0 / 3.0).abs() < 1e-9);
+
+    let am = weighted_arithmetic_mean(&[(10.0, 1.0), (20.0, 3.0)]).expect("arithmetic mean");
+    assert!((am - 17.5).abs() < 1e-9);
+
+    let gm = geometric_mean(&[2.0, 0.5]).expect("geometric mean");
+    assert!((gm - 1.0).abs() < 1e-9);
+
+    // Merged HdrHistogram suppresses p95 when N < 20 and p99 when N < 100.
+    let mut h1 = HdrHistogram::new(DEFAULT_LOWEST_NS, DEFAULT_HIGHEST_NS, DEFAULT_SIGFIGS).unwrap();
+    let mut h2 = HdrHistogram::new(DEFAULT_LOWEST_NS, DEFAULT_HIGHEST_NS, DEFAULT_SIGFIGS).unwrap();
+    for i in 1..=10_u64 {
+        h1.record(i * 1_000_000);
+        h2.record((i + 10) * 1_000_000);
+    }
+    let mut t1 = make_trial(
+        "raw", "foxhound", "foxhound", 1, 0, "t1", 1000.0, 1000.0, 10,
+    );
+    t1.latency_histogram = Some(h1.to_snapshot());
+    let mut t2 = make_trial(
+        "raw", "foxhound", "foxhound", 1, 1, "t1", 1000.0, 1000.0, 10,
+    );
+    t2.latency_histogram = Some(h2.to_snapshot());
+
+    let views = build_views(&[t1, t2], &ComputeRateCard::default_public()).expect("views");
+    let q = views[0]
+        .view1_raw
+        .latency_quantiles
+        .as_ref()
+        .expect("merged quantiles");
+    assert_eq!(q.sample_count, 20);
+    assert!(q.p50_ns.is_some());
+    assert!(q.p95_ns.is_some(), "N=20 must unlock p95");
+    assert!(q.p99_ns.is_none(), "N=20 < 100 must suppress p99");
+}
+
+#[test]
+fn five_blocks_by_two_tasks_reports_n5_with_zero_cross_concurrency_pairing_and_permutation_invariance()
+ {
+    let mut rows = Vec::new();
+    for block in 0..5_u32 {
+        for task in ["t1", "t2"] {
+            // Concurrency 4: candidate is 2x faster than rival.
+            rows.push(make_trial(
+                "raw", "foxhound", "foxhound", 4, block, task, 500.0, 500.0, 100,
+            ));
+            rows.push(make_trial(
+                "raw", "spider", "spider", 4, block, task, 1000.0, 1000.0, 100,
+            ));
+            // Concurrency 16: only candidate present — must NEVER pair with concurrency 4 rival!
+            rows.push(make_trial(
+                "raw", "foxhound", "foxhound", 16, block, task, 250.0, 250.0, 100,
+            ));
+        }
+    }
+
+    let cfg = PairedStatsConfig::confirmatory("foxhound");
+    let forward = compare_paired_blocks(&rows, &cfg);
+    assert_eq!(
+        forward.len(),
+        1,
+        "concurrency 16 must never cross-pair with concurrency 4"
+    );
+    assert_eq!(forward[0].concurrency, 4);
+    assert_eq!(
+        forward[0].blocks_total, 5,
+        "5 blocks x 2 tasks must report n=5 blocks, never n=10"
+    );
+    assert!(
+        (forward[0].effect_ratio_geomean.expect("ratio") - 2.0).abs() < 1e-6,
+        "expected 2.0x ratio"
+    );
+
+    // Row-permutation invariance: reverse NDJSON order must produce bit-identical Standings.
+    let mut reversed = rows;
+    reversed.reverse();
+    let roundtrip = parse_ndjson(&serialize_ndjson(&reversed).expect("ndjson")).expect("parse");
+    let backward = compare_paired_blocks(&roundtrip, &cfg);
+    assert_eq!(
+        forward, backward,
+        "results must be row-permutation invariant"
+    );
+}
+
+#[test]
+fn worst_rank_completion_rate_b1_unranked_and_tost_equivalence() {
+    // 1. B = 1 stays unranked Inconclusive.
+    let b1 = vec![
+        make_trial("raw", "foxhound", "foxhound", 4, 0, "t1", 500.0, 500.0, 100),
+        make_trial("raw", "spider", "spider", 4, 0, "t1", 1000.0, 1000.0, 100),
+    ];
+    let cfg = PairedStatsConfig::confirmatory("foxhound");
+    let res_b1 = compare_paired_blocks(&b1, &cfg);
+    assert_eq!(res_b1[0].verdict, StandingVerdict::Inconclusive);
+    assert!(res_b1[0].reason.contains("insufficient_blocks"));
+
+    // 2. 6 blocks where candidate is 2x faster on 5 blocks, but fails 1 block (83.3% vs 100% rival):
+    //    NEVER earns Ahead!
+    let mut partial_fail = Vec::new();
+    for block in 0..6_u32 {
+        let mut c = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        );
+        if block == 5 {
+            c.timed_out = true;
+            c.verified_results = 0;
+        }
+        partial_fail.push(c);
+        partial_fail.push(make_trial(
+            "raw", "spider", "spider", 4, block, "t1", 1000.0, 1000.0, 100,
+        ));
+    }
+    let res_partial = compare_paired_blocks(&partial_fail, &cfg);
+    assert_ne!(
+        res_partial[0].verdict,
+        StandingVerdict::Ahead,
+        "completion < 100% against 100% rival must never earn Ahead"
+    );
+    assert!((res_partial[0].candidate_completion_rate - 5.0 / 6.0).abs() < 1e-9);
+
+    // 3. > 20% failed blocks (2/6 = 33.3%) -> Unreliable!
+    let mut unreliable = partial_fail;
+    for rec in &mut unreliable {
+        if rec.key.arm == "foxhound" && rec.key.block == 4 {
+            rec.same_work_ok = false;
+        }
+    }
+    let res_unrel = compare_paired_blocks(&unreliable, &cfg);
+    assert_eq!(res_unrel[0].verdict, StandingVerdict::Unreliable);
+
+    // 4. Practically identical arms across 8 blocks -> TOST 90% CI inside ROPE -> Equivalent!
+    let mut eq_rows = Vec::new();
+    for block in 0..8_u32 {
+        let jitter = 1.0 + f64::from(block % 3) * 0.005;
+        eq_rows.push(make_trial(
+            "polite",
+            "foxhound",
+            "foxhound",
+            4,
+            block,
+            "t1",
+            1000.0 * jitter,
+            1000.0 * jitter,
+            100,
+        ));
+        eq_rows.push(make_trial(
+            "polite", "spider", "spider", 4, block, "t1", 1000.0, 1000.0, 100,
+        ));
+    }
+    let res_eq = compare_paired_blocks(&eq_rows, &cfg);
+    assert_eq!(res_eq[0].verdict, StandingVerdict::Equivalent);
+    assert!(res_eq[0].hodges_lehmann_log_ratio.is_some());
+    assert!(exact_wilcoxon_signed_rank_p(&[0.5, 0.6, 0.7, 0.8, 0.9, 1.0]).unwrap() < 0.05);
+    assert!((paired_hodges_lehmann(&[1.0, 2.0, 3.0]).unwrap() - 2.0).abs() < 1e-9);
+}
+
+#[test]
+fn non_destructive_interleaved_redo_and_invalidation_propagation() {
+    let mut orig = Vec::new();
+    for block in 0..6_u32 {
+        let mut c = make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 1000.0, 1000.0, 100,
+        );
+        if block == 0 {
+            c.invalidation = InvalidationState::InvalidatedHost {
+                reason: "CPU idle dropped to 42%".to_owned(),
+            };
+        }
+        orig.push(c);
+        orig.push(make_trial(
+            "raw", "spider", "spider", 4, block, "t1", 1000.0, 1000.0, 100,
+        ));
+    }
+
+    // Invalidation propagates to BOTH views and Standings.
+    let inv_views = build_views(&orig, &ComputeRateCard::default_public()).expect("views");
+    assert!(
+        inv_views
+            .iter()
+            .any(|v| v.arm == "foxhound" && !v.invalidation.is_valid())
+    );
+    let cfg = PairedStatsConfig::confirmatory("foxhound");
+    let inv_standings = compare_paired_blocks(&orig, &cfg);
+    assert_eq!(inv_standings[0].verdict, StandingVerdict::Invalidated);
+
+    // Single-arm --redo MUST be rejected (non-interleaved).
+    let bad_redo = vec![make_trial(
+        "raw", "foxhound", "foxhound", 4, 0, "t1", 500.0, 500.0, 100,
+    )];
+    assert!(
+        apply_interleaved_redo(&orig, &bad_redo, "2026-11-30T16:00:00Z", 99).is_err(),
+        "single-arm redo must fail closed"
+    );
+
+    // Valid interleaved --redo of block 0 archives originals and clears invalidation cleanly.
+    let good_redo = vec![
+        make_trial("raw", "foxhound", "foxhound", 4, 0, "t1", 500.0, 500.0, 100),
+        make_trial("raw", "spider", "spider", 4, 0, "t1", 1000.0, 1000.0, 100),
+    ];
+    let merged =
+        apply_interleaved_redo(&orig, &good_redo, "2026-11-30T16:00:00Z", 99).expect("redo");
+    assert_eq!(
+        merged.len(),
+        orig.len() + 2,
+        "originals must be archived, never deleted"
+    );
+    assert_eq!(merged.iter().filter(|r| r.archived).count(), 2);
+    assert_eq!(merged.iter().filter(|r| r.redo_generation == 1).count(), 2);
+
+    let clean_views = build_views(&merged, &ComputeRateCard::default_public()).expect("views");
+    assert!(clean_views.iter().all(|v| v.invalidation.is_valid()));
+    let clean_standings = compare_paired_blocks(&merged, &cfg);
+    assert_ne!(clean_standings[0].verdict, StandingVerdict::Invalidated);
+}
+
+#[test]
+fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_passes_complete() {
+    // 1. Missing path -> InsufficientData (exit 75).
+    let tmp = TempDir::new().expect("tempdir");
+    let missing =
+        evaluate_release_gate_path(&tmp.path().join("nope.json"), ReleaseGateMode::Release);
+    assert_eq!(missing.decision, ReleaseGateDecisionKind::InsufficientData);
+    assert_eq!(missing.decision.exit_code(), 75);
+
+    // 2. Empty directory -> InsufficientData (fixing P0 bug A).
+    let empty_dir = evaluate_release_gate_path(tmp.path(), ReleaseGateMode::Release);
+    assert_eq!(
+        empty_dir.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+
+    // 3. Empty candidate_trials -> InsufficientData.
+    let empty_input = ReleaseGateInput {
+        candidate_version: "0.1.0-rc.1".to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families: BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]),
+        candidate_trials: Vec::new(),
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: Vec::new(),
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: None,
+    };
+    let empty_res = evaluate_release_gate_input(&empty_input, ReleaseGateMode::Release);
+    assert_eq!(
+        empty_res.decision,
+        ReleaseGateDecisionKind::InsufficientData
+    );
+
+    // 4. Complete valid input for BOTH collie and foxhound (6 blocks each) -> Pass (exit 0).
+    let mut valid_trials = Vec::new();
+    for block in 0..6_u32 {
+        valid_trials.push(make_trial(
+            "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
+        ));
+        valid_trials.push(make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
+        ));
+    }
+    let mut full_input = empty_input;
+    full_input.claims = vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()];
+    full_input.candidate_trials = valid_trials;
+    let pass_res = evaluate_release_gate_input(&full_input, ReleaseGateMode::Release);
+    assert_eq!(
+        pass_res.decision,
+        ReleaseGateDecisionKind::Pass,
+        "unexpected blocking reasons: {:?}",
+        pass_res.blocking_reasons
+    );
+    assert_eq!(pass_res.decision.exit_code(), 0);
+
+    // 5. Unpropagated invalidation -> Failed (exit 1).
+    let mut bad_inv = full_input;
+    bad_inv.candidate_trials[0].invalidation = InvalidationState::InvalidatedHost {
+        reason: "thermal throttling".to_owned(),
+    };
+    bad_inv.declared_views_valid = Some(true);
+    let inv_res = evaluate_release_gate_input(&bad_inv, ReleaseGateMode::Release);
+    assert_eq!(inv_res.decision, ReleaseGateDecisionKind::Failed);
+    assert_eq!(inv_res.decision.exit_code(), 1);
+}
+
+#[test]
+fn five_block_strongly_separated_cell_ranks_ahead_under_block_bootstrap() {
+    let mut trials = Vec::new();
+    for block in 0..5_u32 {
+        trials.push(make_trial(
+            "raw", "foxhound", "foxhound", 4, block, "t1", 200.0, 200.0, 100,
+        ));
+        trials.push(make_trial(
+            "raw", "spider", "spider", 4, block, "t1", 1000.0, 1000.0, 100,
+        ));
+    }
+    let standings = compare_paired_blocks(&trials, &PairedStatsConfig::confirmatory("foxhound"));
+    assert_eq!(standings.len(), 1);
+    assert_eq!(standings[0].blocks_total, 5);
+    assert_eq!(
+        standings[0].verdict,
+        StandingVerdict::Ahead,
+        "strongly separated B=5 cell must rank Ahead (not blocked by Wilcoxon 2/2^5=0.0625): {:?}",
+        standings[0]
+    );
+    assert!(standings[0].wilcoxon_p_value.is_some());
+
+    // Exploratory BH mode produces bounded adjusted p-values and ranks the same separation.
+    let mut bh_cfg = PairedStatsConfig::confirmatory("foxhound");
+    bh_cfg.correction = CorrectionMode::BenjaminiHochbergExploratory;
+    let bh = compare_paired_blocks(&trials, &bh_cfg);
+    assert_eq!(bh.len(), 1);
+    assert!(bh[0].adjusted_p_value.is_some_and(|p| p < 0.05));
+    assert_eq!(bh[0].verdict, StandingVerdict::Ahead);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test fixture write"
+)]
+fn summary_release_gate_fails_closed_when_required_product_or_claims_missing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let partial = tmp.path().join("partial.json");
+    std::fs::write(
+        &partial,
+        serde_json::json!({
+            "mode": "release",
+            "claims": [],
+            "candidate_rows": [{
+                "family": "http-crawl",
+                "product": "foxhound",
+                "is_competitor": false,
+                "gate_passed": true,
+                "verified": 15,
+                "false_success": 0,
+                "failed": 0,
+                "primary_metric_value": 200
+            }],
+            "previous_release_rows": []
+        })
+        .to_string(),
+    )
+    .expect("write partial summary input");
+
+    let res = evaluate_release_gate_path(&partial, ReleaseGateMode::Release);
+    assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
+    assert_eq!(res.decision.exit_code(), 75);
+    assert!(
+        res.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "missing_required_product")
+    );
+    assert!(
+        res.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "empty_claims")
+    );
+}

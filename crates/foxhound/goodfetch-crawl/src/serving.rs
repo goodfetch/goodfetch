@@ -180,7 +180,7 @@ pub(crate) fn keeps_records(run: &RunIdentity) -> bool {
 /// Whether the crawl `run` indexes the Records it keeps for full-text
 /// search, its `dataset.search.index` (ADR 0138): off, it writes no index
 /// row.
-fn indexes_records(run: &RunIdentity) -> bool {
+pub(crate) fn indexes_records(run: &RunIdentity) -> bool {
     get_or_default(
         run.settings().map(RunSettings::resolved),
         &DATASET_SEARCH_INDEX,
@@ -212,7 +212,7 @@ impl Crawls {
         datasets: Datasets,
         initial_held_domains: Vec<String>,
     ) -> Opened {
-        let identity = &run.browser.identity;
+        let identity = run.identity();
         let datasets = datasets.keeping_records(keeps_records(identity), indexes_records(identity));
         let (joining, joined) = mpsc::channel(JOINING);
         let (asking, asked) = run_state::mailbox(identity.metrics().counted_work().clone());
@@ -319,9 +319,7 @@ impl Crawls {
 
     async fn staging_now(&self, run_id: &RunId) -> Option<Arc<dyn AttemptWrites>> {
         let crawls = self.live.lock().await;
-        let live = crawls
-            .get(run_id)
-            .filter(|live| !live.run.end.is_decided())?;
+        let live = crawls.get(run_id).filter(|live| !live.run.is_decided())?;
         let writes: Arc<dyn AttemptWrites> = Arc::new(live.staging.clone());
         Some(writes)
     }

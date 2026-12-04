@@ -1,0 +1,1250 @@
+//! Host-local fingerprinted multi-entry results cache for `xtask perf`
+//! (amended ADR 0071, Spec #4141 / #4161 / W2-C).
+//!
+//! Stores strictly host-local benchmark results outside Git (by default
+//! `<target_directory>/perf-reference-cache.json`) in a bounded multi-entry
+//! store (`SCHEMA_VERSION = 3`):
+//! - **Commit-keyed entries** keyed by `(commit, target, tree_position,
+//!   host_fingerprint)`, written ONLY from clean Git trees, plus per-side
+//!   metadata (`absent_targets`, `size_json`, `protocol_json`).
+//! - **Head executable SHA-256 entries** keyed by `(target, sha256(exe),
+//!   host_fingerprint)` so unchanged head bench binaries reuse earlier counts
+//!   even on dirty working trees.
+//!
+//! Any change to any [`HostFingerprint`] field (`cpu_model`, `kernel`,
+//! `rustc_version`, `ci_image_digest`, `valgrind_version`,
+//! `gungraun_runner_version`, `glibc_version`, `tmpdir`, `rustflags`,
+//! `cargo_profile_bench`, `callgrind_names`) invalidates lookup automatically.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "xtask is a synchronous CLI tool outside loom-tested async crates (ADR 0060)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+/// Current schema version of the host-local multi-entry perf results cache JSON file.
+pub(crate) const SCHEMA_VERSION: u32 = 3;
+
+/// Default filename inside Cargo's `target_directory` (git-ignored, host-local).
+pub(crate) const DEFAULT_CACHE_FILE: &str = "perf-reference-cache.json";
+
+/// Bounded capacity for commit-keyed per-target entries (LRU-evicted).
+pub(crate) const MAX_COMMIT_TARGET_ENTRIES: usize = 512;
+
+/// Bounded capacity for commit-keyed per-side metadata records (LRU-evicted).
+pub(crate) const MAX_COMMIT_SIDE_RECORDS: usize = 64;
+
+/// Bounded capacity for head executable SHA-256 entries (LRU-evicted).
+pub(crate) const MAX_HEAD_EXE_ENTRIES: usize = 256;
+
+/// Environment variable that alters Callgrind symbol naming and invalidates cache.
+const CALLGRIND_NAMES_ENV: &str = "GOODFETCH_CALLGRIND_NAMES";
+
+/// Monotonic counter for unique atomic temp filenames within one process.
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Which tree position a commit-keyed cache entry came from.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum TreePosition {
+    Base,
+    Head,
+    Reference,
+}
+
+/// Strictly host-local fingerprint keying perf results cache entries.
+/// Changing any single field invalidates cache hits automatically.
+///
+/// Newer fields carry `#[serde(default)]` so legacy 4-field `--host-fingerprint`
+/// overrides in deterministic tests keep deserializing.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostFingerprint {
+    pub(crate) cpu_model: String,
+    pub(crate) kernel: String,
+    pub(crate) rustc_version: String,
+    pub(crate) ci_image_digest: String,
+    #[serde(default)]
+    pub(crate) valgrind_version: String,
+    #[serde(default)]
+    pub(crate) gungraun_runner_version: String,
+    #[serde(default)]
+    pub(crate) glibc_version: String,
+    #[serde(default)]
+    pub(crate) tmpdir: String,
+    #[serde(default)]
+    pub(crate) rustflags: String,
+    #[serde(default)]
+    pub(crate) cargo_profile_bench: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) callgrind_names: String,
+}
+
+impl HostFingerprint {
+    /// Detects the current host's full fingerprint, including toolchain,
+    /// Valgrind, `gungraun-runner`, glibc, `TMPDIR`, `RUSTFLAGS`,
+    /// `CARGO_PROFILE_BENCH_*`, and `GOODFETCH_CALLGRIND_NAMES`.
+    pub(crate) fn detect(root: &Path) -> Self {
+        Self {
+            cpu_model: detect_cpu_model(),
+            kernel: detect_kernel(),
+            rustc_version: detect_rustc_version(),
+            ci_image_digest: detect_ci_image_digest(root),
+            valgrind_version: detect_valgrind_version(),
+            gungraun_runner_version: detect_gungraun_runner_version(),
+            glibc_version: detect_glibc_version(),
+            tmpdir: std::env::var("TMPDIR").unwrap_or_default(),
+            rustflags: detect_rustflags(),
+            cargo_profile_bench: detect_cargo_profile_bench(),
+            callgrind_names: std::env::var(CALLGRIND_NAMES_ENV).unwrap_or_default(),
+        }
+    }
+}
+
+/// Projected view of one `(commit, tree_position, fingerprint)` entry returned
+/// on a full side cache hit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CacheEntry {
+    pub(crate) commit: String,
+    pub(crate) tree_position: TreePosition,
+    pub(crate) fingerprint: HostFingerprint,
+    /// Per-target raw gungraun JSONL lines for targets present at `commit`.
+    pub(crate) gungraun_by_target: BTreeMap<String, String>,
+    /// Targets checked against `commit` that do not exist in the tree.
+    pub(crate) absent_targets: BTreeSet<String>,
+    /// Optional raw size-limit JSON report for the cached build.
+    pub(crate) size_json: Option<String>,
+    /// Optional raw protocol wire-byte JSON report for the cached build.
+    pub(crate) protocol_json: Option<String>,
+}
+
+impl CacheEntry {
+    /// Subset of `targets` known to exist at `commit` in this cache entry.
+    pub(crate) fn present_targets(&self, targets: &[String]) -> Vec<String> {
+        targets
+            .iter()
+            .filter(|target| self.gungraun_by_target.contains_key(*target))
+            .cloned()
+            .collect()
+    }
+}
+
+/// One commit-keyed per-target measurement record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitTargetRecord {
+    commit: String,
+    target: String,
+    tree_position: TreePosition,
+    fingerprint: HostFingerprint,
+    gungraun_jsonl: String,
+    #[serde(default)]
+    last_used_seq: u64,
+}
+
+/// Per-`(commit, tree_position, fingerprint)` side metadata (`absent_targets`,
+/// `size_json`, `protocol_json`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitSideRecord {
+    commit: String,
+    tree_position: TreePosition,
+    fingerprint: HostFingerprint,
+    #[serde(default)]
+    absent_targets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol_json: Option<String>,
+    #[serde(default)]
+    last_used_seq: u64,
+}
+
+/// One head executable SHA-256 cache record keyed by
+/// `(target, exe_sha256, fingerprint)`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeadExecutableRecord {
+    target: String,
+    exe_sha256: String,
+    fingerprint: HostFingerprint,
+    gungraun_jsonl: String,
+    #[serde(default)]
+    last_used_seq: u64,
+}
+
+/// Bounded host-local multi-entry perf results cache store.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheStore {
+    schema_version: u32,
+    #[serde(default)]
+    next_seq: u64,
+    #[serde(default)]
+    commit_targets: Vec<CommitTargetRecord>,
+    #[serde(default)]
+    commit_sides: Vec<CommitSideRecord>,
+    #[serde(default)]
+    head_executables: Vec<HeadExecutableRecord>,
+}
+
+impl CacheStore {
+    fn empty() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            next_seq: 0,
+            commit_targets: Vec::new(),
+            commit_sides: Vec::new(),
+            head_executables: Vec::new(),
+        }
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn enforce_bounds(
+        &mut self,
+        max_commit_targets: usize,
+        max_sides: usize,
+        max_head_exes: usize,
+    ) {
+        if self.commit_targets.len() > max_commit_targets {
+            self.commit_targets
+                .sort_by_key(|record| std::cmp::Reverse(record.last_used_seq));
+            self.commit_targets.truncate(max_commit_targets);
+        }
+        if self.commit_sides.len() > max_sides {
+            self.commit_sides
+                .sort_by_key(|record| std::cmp::Reverse(record.last_used_seq));
+            self.commit_sides.truncate(max_sides);
+        }
+        if self.head_executables.len() > max_head_exes {
+            self.head_executables
+                .sort_by_key(|record| std::cmp::Reverse(record.last_used_seq));
+            self.head_executables.truncate(max_head_exes);
+        }
+    }
+}
+
+/// Why a cache lookup missed or invalidated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Lookup {
+    Hit(Box<CacheEntry>),
+    Miss(&'static str),
+}
+
+/// Cache keys hit during a run whose `last_used_seq` should be bumped in one
+/// atomic write so LRU eviction never drops actively reused entries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CacheHits {
+    pub(crate) commit_targets: Vec<(String, String, TreePosition)>,
+    pub(crate) commit_sides: Vec<(String, TreePosition)>,
+    pub(crate) head_executables: Vec<(String, String)>,
+}
+
+impl CacheHits {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.commit_targets.is_empty()
+            && self.commit_sides.is_empty()
+            && self.head_executables.is_empty()
+    }
+}
+
+enum StoreLoad {
+    Loaded(CacheStore),
+    Miss(&'static str),
+}
+
+/// Default strictly host-local path inside Cargo's `target_directory`.
+pub(crate) fn default_path(target_directory: &Path) -> PathBuf {
+    target_directory.join(DEFAULT_CACHE_FILE)
+}
+
+/// Computes the lowercase 64-hex-char SHA-256 digest of the file at `path`.
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {} to hash", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 8 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {} to hash", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn load_store(path: &Path) -> StoreLoad {
+    let Ok(bytes) = std::fs::read(path) else {
+        return StoreLoad::Miss("no host-local cache file");
+    };
+    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(version) = raw
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+        && version != u64::from(SCHEMA_VERSION)
+    {
+        return StoreLoad::Miss("cache schema version mismatch");
+    }
+    let Ok(store) = serde_json::from_slice::<CacheStore>(&bytes) else {
+        return StoreLoad::Miss("cache file unreadable or invalid JSON");
+    };
+    if store.schema_version != SCHEMA_VERSION {
+        return StoreLoad::Miss("cache schema version mismatch");
+    }
+    StoreLoad::Loaded(store)
+}
+
+/// Convenience wrapper looking up a pinned drift reference entry
+/// (`TreePosition::Reference`).
+pub(crate) fn lookup(
+    path: &Path,
+    commit: &str,
+    targets: &[String],
+    fingerprint: &HostFingerprint,
+) -> Lookup {
+    lookup_commit_side(path, commit, TreePosition::Reference, targets, fingerprint)
+}
+
+/// Loads `path` and returns [`Lookup::Hit`] only when schema version,
+/// `commit`, `tree_position`, every [`HostFingerprint`] field match, and every
+/// target in `targets` is either cached or recorded absent.
+pub(crate) fn lookup_commit_side(
+    path: &Path,
+    commit: &str,
+    tree_position: TreePosition,
+    targets: &[String],
+    fingerprint: &HostFingerprint,
+) -> Lookup {
+    let store = match load_store(path) {
+        StoreLoad::Loaded(store) => store,
+        StoreLoad::Miss(reason) => return Lookup::Miss(reason),
+    };
+    let mut gungraun_by_target = BTreeMap::new();
+    for record in &store.commit_targets {
+        if record.commit == commit
+            && record.tree_position == tree_position
+            && record.fingerprint == *fingerprint
+        {
+            gungraun_by_target.insert(record.target.clone(), record.gungraun_jsonl.clone());
+        }
+    }
+    let side = store.commit_sides.iter().find(|record| {
+        record.commit == commit
+            && record.tree_position == tree_position
+            && record.fingerprint == *fingerprint
+    });
+    let absent_targets = side
+        .map(|record| record.absent_targets.clone())
+        .unwrap_or_default();
+    let has_exact_records = !gungraun_by_target.is_empty() || side.is_some();
+    let all_covered = if targets.is_empty() {
+        side.is_some()
+    } else {
+        targets.iter().all(|target| {
+            gungraun_by_target.contains_key(target) || absent_targets.contains(target)
+        })
+    };
+    if all_covered {
+        return Lookup::Hit(Box::new(CacheEntry {
+            commit: commit.to_owned(),
+            tree_position,
+            fingerprint: fingerprint.clone(),
+            gungraun_by_target,
+            absent_targets,
+            size_json: side.and_then(|record| record.size_json.clone()),
+            protocol_json: side.and_then(|record| record.protocol_json.clone()),
+        }));
+    }
+    if has_exact_records {
+        return Lookup::Miss("requested targets not all present in cache");
+    }
+    let has_same_commit_other_fp = store
+        .commit_targets
+        .iter()
+        .any(|r| r.commit == commit && r.tree_position == tree_position)
+        || store
+            .commit_sides
+            .iter()
+            .any(|r| r.commit == commit && r.tree_position == tree_position);
+    if has_same_commit_other_fp {
+        return Lookup::Miss("host fingerprint mismatch");
+    }
+    let has_same_fp_other_commit = store
+        .commit_targets
+        .iter()
+        .any(|r| r.tree_position == tree_position && r.fingerprint == *fingerprint)
+        || store
+            .commit_sides
+            .iter()
+            .any(|r| r.tree_position == tree_position && r.fingerprint == *fingerprint);
+    if has_same_fp_other_commit {
+        return Lookup::Miss(match tree_position {
+            TreePosition::Reference => "pinned reference commit changed",
+            TreePosition::Base => "base commit changed",
+            TreePosition::Head => "head commit changed",
+        });
+    }
+    let has_position_other_fp = store
+        .commit_targets
+        .iter()
+        .any(|r| r.tree_position == tree_position)
+        || store
+            .commit_sides
+            .iter()
+            .any(|r| r.tree_position == tree_position);
+    if has_position_other_fp {
+        return Lookup::Miss("host fingerprint mismatch");
+    }
+    Lookup::Miss("no matching cache entry")
+}
+
+/// Looks up one commit-keyed target entry `(commit, target, tree_position,
+/// fingerprint)`.
+pub(crate) fn lookup_commit_target(
+    path: &Path,
+    commit: &str,
+    target: &str,
+    tree_position: TreePosition,
+    fingerprint: &HostFingerprint,
+) -> Option<String> {
+    let StoreLoad::Loaded(store) = load_store(path) else {
+        return None;
+    };
+    store
+        .commit_targets
+        .into_iter()
+        .find(|record| {
+            record.commit == commit
+                && record.target == target
+                && record.tree_position == tree_position
+                && record.fingerprint == *fingerprint
+        })
+        .map(|record| record.gungraun_jsonl)
+}
+
+/// Looks up one head executable SHA-256 cache entry `(target, exe_sha256,
+/// fingerprint)`.
+pub(crate) fn lookup_head_executable(
+    path: &Path,
+    target: &str,
+    exe_sha256: &str,
+    fingerprint: &HostFingerprint,
+) -> Option<String> {
+    let StoreLoad::Loaded(store) = load_store(path) else {
+        return None;
+    };
+    store
+        .head_executables
+        .into_iter()
+        .find(|record| {
+            record.target == target
+                && record.exe_sha256 == exe_sha256
+                && record.fingerprint == *fingerprint
+        })
+        .map(|record| record.gungraun_jsonl)
+}
+
+/// Convenience wrapper merging and saving a pinned drift reference entry
+/// (`TreePosition::Reference`).
+#[cfg(test)]
+pub(crate) fn merge_and_save(
+    path: &Path,
+    commit: &str,
+    fingerprint: &HostFingerprint,
+    measured_by_target: BTreeMap<String, String>,
+    absent_targets: BTreeSet<String>,
+    size_json: Option<String>,
+    protocol_json: Option<String>,
+) -> Result<()> {
+    merge_and_save_commit_side(
+        path,
+        commit,
+        TreePosition::Reference,
+        fingerprint,
+        measured_by_target,
+        absent_targets,
+        size_json,
+        protocol_json,
+    )
+}
+
+/// Merges `measured_by_target` and `absent_targets` additively into the
+/// bounded multi-entry store at `path` under `(commit, tree_position,
+/// fingerprint)`, preserving unrelated entries across commits, tree positions,
+/// and fingerprints, then writes atomically.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit key components plus side payload fields avoid hidden global state"
+)]
+pub(crate) fn merge_and_save_commit_side(
+    path: &Path,
+    commit: &str,
+    tree_position: TreePosition,
+    fingerprint: &HostFingerprint,
+    measured_by_target: BTreeMap<String, String>,
+    absent_targets: BTreeSet<String>,
+    size_json: Option<String>,
+    protocol_json: Option<String>,
+) -> Result<()> {
+    merge_and_save_commit_side_bounded(
+        path,
+        commit,
+        tree_position,
+        fingerprint,
+        measured_by_target,
+        absent_targets,
+        size_json,
+        protocol_json,
+        MAX_COMMIT_TARGET_ENTRIES,
+        MAX_COMMIT_SIDE_RECORDS,
+        MAX_HEAD_EXE_ENTRIES,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper parameterized with bounds for deterministic eviction tests"
+)]
+fn merge_and_save_commit_side_bounded(
+    path: &Path,
+    commit: &str,
+    tree_position: TreePosition,
+    fingerprint: &HostFingerprint,
+    measured_by_target: BTreeMap<String, String>,
+    absent_targets: BTreeSet<String>,
+    size_json: Option<String>,
+    protocol_json: Option<String>,
+    max_commit_targets: usize,
+    max_sides: usize,
+    max_head_exes: usize,
+) -> Result<()> {
+    let mut store = match load_store(path) {
+        StoreLoad::Loaded(store) => store,
+        StoreLoad::Miss(_) => CacheStore::empty(),
+    };
+    let seq = store.bump_seq();
+    let measured_keys: BTreeSet<String> = measured_by_target.keys().cloned().collect();
+    for (target, gungraun_jsonl) in measured_by_target {
+        if let Some(existing) = store.commit_targets.iter_mut().find(|record| {
+            record.commit == commit
+                && record.target == target
+                && record.tree_position == tree_position
+                && record.fingerprint == *fingerprint
+        }) {
+            existing.gungraun_jsonl = gungraun_jsonl;
+            existing.last_used_seq = seq;
+        } else {
+            store.commit_targets.push(CommitTargetRecord {
+                commit: commit.to_owned(),
+                target,
+                tree_position,
+                fingerprint: fingerprint.clone(),
+                gungraun_jsonl,
+                last_used_seq: seq,
+            });
+        }
+    }
+    let present_targets: BTreeSet<String> = store
+        .commit_targets
+        .iter()
+        .filter(|r| {
+            r.commit == commit && r.tree_position == tree_position && r.fingerprint == *fingerprint
+        })
+        .map(|r| r.target.clone())
+        .collect();
+    if let Some(side) = store.commit_sides.iter_mut().find(|record| {
+        record.commit == commit
+            && record.tree_position == tree_position
+            && record.fingerprint == *fingerprint
+    }) {
+        for target in &measured_keys {
+            side.absent_targets.remove(target);
+        }
+        for target in absent_targets {
+            if !present_targets.contains(&target) {
+                side.absent_targets.insert(target);
+            }
+        }
+        if size_json.is_some() {
+            side.size_json = size_json;
+        }
+        if protocol_json.is_some() {
+            side.protocol_json = protocol_json;
+        }
+        side.last_used_seq = seq;
+    } else {
+        let filtered_absent: BTreeSet<String> = absent_targets
+            .into_iter()
+            .filter(|target| !present_targets.contains(target))
+            .collect();
+        store.commit_sides.push(CommitSideRecord {
+            commit: commit.to_owned(),
+            tree_position,
+            fingerprint: fingerprint.clone(),
+            absent_targets: filtered_absent,
+            size_json,
+            protocol_json,
+            last_used_seq: seq,
+        });
+    }
+    store.enforce_bounds(max_commit_targets, max_sides, max_head_exes);
+    save_store(path, &store)
+}
+
+/// Saves head executable SHA-256 entries `(target, exe_sha256, gungraun_jsonl)`
+/// into the bounded multi-entry store at `path`.
+pub(crate) fn save_head_executables(
+    path: &Path,
+    fingerprint: &HostFingerprint,
+    entries: &[(String, String, String)],
+) -> Result<()> {
+    save_head_executables_bounded(
+        path,
+        fingerprint,
+        entries,
+        MAX_COMMIT_TARGET_ENTRIES,
+        MAX_COMMIT_SIDE_RECORDS,
+        MAX_HEAD_EXE_ENTRIES,
+    )
+}
+
+fn save_head_executables_bounded(
+    path: &Path,
+    fingerprint: &HostFingerprint,
+    entries: &[(String, String, String)],
+    max_commit_targets: usize,
+    max_sides: usize,
+    max_head_exes: usize,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut store = match load_store(path) {
+        StoreLoad::Loaded(store) => store,
+        StoreLoad::Miss(_) => CacheStore::empty(),
+    };
+    let seq = store.bump_seq();
+    for (target, exe_sha256, gungraun_jsonl) in entries {
+        if let Some(existing) = store.head_executables.iter_mut().find(|record| {
+            record.target == *target
+                && record.exe_sha256 == *exe_sha256
+                && record.fingerprint == *fingerprint
+        }) {
+            existing.gungraun_jsonl.clone_from(gungraun_jsonl);
+            existing.last_used_seq = seq;
+        } else {
+            store.head_executables.push(HeadExecutableRecord {
+                target: target.clone(),
+                exe_sha256: exe_sha256.clone(),
+                fingerprint: fingerprint.clone(),
+                gungraun_jsonl: gungraun_jsonl.clone(),
+                last_used_seq: seq,
+            });
+        }
+    }
+    store.enforce_bounds(max_commit_targets, max_sides, max_head_exes);
+    save_store(path, &store)
+}
+
+/// Bumps `last_used_seq` for every matching hit key in `hits` under
+/// `fingerprint` in one atomic save, keeping actively reused entries ahead of
+/// LRU eviction.
+pub(crate) fn touch_used(
+    path: &Path,
+    fingerprint: &HostFingerprint,
+    hits: &CacheHits,
+) -> Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let StoreLoad::Loaded(mut store) = load_store(path) else {
+        return Ok(());
+    };
+    let seq = store.bump_seq();
+    let mut touched = false;
+    for record in &mut store.commit_targets {
+        if record.fingerprint == *fingerprint
+            && hits.commit_targets.iter().any(|(commit, target, pos)| {
+                record.commit == *commit && record.target == *target && record.tree_position == *pos
+            })
+        {
+            record.last_used_seq = seq;
+            touched = true;
+        }
+    }
+    for record in &mut store.commit_sides {
+        if record.fingerprint == *fingerprint
+            && hits
+                .commit_sides
+                .iter()
+                .any(|(commit, pos)| record.commit == *commit && record.tree_position == *pos)
+        {
+            record.last_used_seq = seq;
+            touched = true;
+        }
+    }
+    for record in &mut store.head_executables {
+        if record.fingerprint == *fingerprint
+            && hits
+                .head_executables
+                .iter()
+                .any(|(target, sha)| record.target == *target && record.exe_sha256 == *sha)
+        {
+            record.last_used_seq = seq;
+            touched = true;
+        }
+    }
+    if touched {
+        save_store(path, &store)?;
+    }
+    Ok(())
+}
+
+/// Writes `store` atomically to `path` (via temp file + rename in the same
+/// directory) so concurrent or interrupted runs never observe partial JSON.
+fn save_store(path: &Path, store: &CacheStore) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(store).context("serializing perf cache store")?;
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("moving {} to {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+fn detect_cpu_model() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo")
+        && let Some(model) = cpuinfo.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "model name").then(|| value.trim().to_owned())
+        })
+        && !model.is_empty()
+    {
+        return model;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(brand) = command_stdout("sysctl", &["-n", "machdep.cpu.brand_string"]) {
+        return brand;
+    }
+    std::env::consts::ARCH.to_owned()
+}
+
+fn detect_kernel() -> String {
+    #[cfg(unix)]
+    if let Some(kernel) = command_stdout("uname", &["-sr"]) {
+        return kernel;
+    }
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn detect_rustc_version() -> String {
+    command_stdout("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn detect_valgrind_version() -> String {
+    command_stdout("valgrind", &["--version"]).unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn detect_gungraun_runner_version() -> String {
+    command_stdout("gungraun-runner", &["--version"]).unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn detect_glibc_version() -> String {
+    command_stdout("ldd", &["--version"])
+        .and_then(|text| text.lines().next().map(str::trim).map(str::to_owned))
+        .filter(|line| !line.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn detect_rustflags() -> String {
+    let rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
+    let encoded = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    if encoded.is_empty() {
+        rustflags
+    } else if rustflags.is_empty() {
+        format!("encoded:{encoded}")
+    } else {
+        format!("{rustflags}|encoded:{encoded}")
+    }
+}
+
+fn detect_cargo_profile_bench() -> BTreeMap<String, String> {
+    std::env::vars()
+        .filter(|(key, _)| key.starts_with("CARGO_PROFILE_BENCH_"))
+        .collect()
+}
+
+/// Computes the same 16-hex-char SHA-256 tag of `ci/image/Containerfile` that
+/// `ci/vm/common.sh` uses for `CI_IMAGE`, natively across all OSes.
+pub(crate) fn detect_ci_image_digest(root: &Path) -> String {
+    let containerfile = root.join("ci/image/Containerfile");
+    let Ok(bytes) = std::fs::read(&containerfile) else {
+        return "none".to_owned();
+    };
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("goodfetch-ci:{hex}")
+}
+
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_fingerprint() -> HostFingerprint {
+        HostFingerprint {
+            cpu_model: "AMD EPYC 7763".to_owned(),
+            kernel: "Linux 6.8.0".to_owned(),
+            rustc_version: "rustc 1.99.0".to_owned(),
+            ci_image_digest: "goodfetch-ci:0123456789abcdef".to_owned(),
+            valgrind_version: "valgrind-3.26.0".to_owned(),
+            gungraun_runner_version: "gungraun-runner 0.20.0".to_owned(),
+            glibc_version: "ldd (Ubuntu GLIBC 2.43) 2.43".to_owned(),
+            tmpdir: "/tmp".to_owned(),
+            rustflags: String::new(),
+            cargo_profile_bench: BTreeMap::new(),
+            callgrind_names: String::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_four_field_host_fingerprint_json_deserializes_with_defaults() {
+        let raw = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+        let parsed: HostFingerprint =
+            serde_json::from_str(raw).expect("4-field legacy fingerprint must deserialize");
+        assert_eq!(parsed.cpu_model, "AMD EPYC 7763");
+        assert_eq!(parsed.valgrind_version, "");
+        assert_eq!(parsed.gungraun_runner_version, "");
+        assert_eq!(parsed.glibc_version, "");
+        assert_eq!(parsed.tmpdir, "");
+        assert_eq!(parsed.rustflags, "");
+        assert!(parsed.cargo_profile_bench.is_empty());
+        assert_eq!(parsed.callgrind_names, "");
+    }
+
+    #[rstest::rstest]
+    #[case::cpu_model(|fp: &mut HostFingerprint| fp.cpu_model = "Intel Xeon".to_owned())]
+    #[case::kernel(|fp: &mut HostFingerprint| fp.kernel = "Linux 6.12.0".to_owned())]
+    #[case::rustc_version(|fp: &mut HostFingerprint| fp.rustc_version = "rustc 2.0.0".to_owned())]
+    #[case::ci_image_digest(|fp: &mut HostFingerprint| fp.ci_image_digest = "goodfetch-ci:fedcba9876543210".to_owned())]
+    #[case::valgrind_version(|fp: &mut HostFingerprint| fp.valgrind_version = "valgrind-3.27.0".to_owned())]
+    #[case::gungraun_runner_version(|fp: &mut HostFingerprint| fp.gungraun_runner_version = "gungraun-runner 0.21.0".to_owned())]
+    #[case::glibc_version(|fp: &mut HostFingerprint| fp.glibc_version = "ldd (Ubuntu GLIBC 2.44) 2.44".to_owned())]
+    #[case::tmpdir(|fp: &mut HostFingerprint| fp.tmpdir = "/var/tmp/custom".to_owned())]
+    #[case::rustflags(|fp: &mut HostFingerprint| fp.rustflags = "-C target-cpu=native".to_owned())]
+    #[case::cargo_profile_bench(|fp: &mut HostFingerprint| {
+        fp.cargo_profile_bench
+            .insert("CARGO_PROFILE_BENCH_LTO".to_owned(), "fat".to_owned());
+    })]
+    #[case::callgrind_names(|fp: &mut HostFingerprint| fp.callgrind_names = "1".to_owned())]
+    fn cache_invalidates_on_changed_fingerprint_field(#[case] mutate: fn(&mut HostFingerprint)) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let fp = sample_fingerprint();
+        merge_and_save(
+            &cache_path,
+            "abc123",
+            &fp,
+            BTreeMap::from([(
+                "goodfetch-engine/instructions".to_owned(),
+                "{\"id\":\"bench\"}\n".to_owned(),
+            )]),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut changed = fp;
+        mutate(&mut changed);
+        assert_eq!(
+            lookup(
+                &cache_path,
+                "abc123",
+                &["goodfetch-engine/instructions".to_owned()],
+                &changed,
+            ),
+            Lookup::Miss("host fingerprint mismatch"),
+            "must invalidate on changed fingerprint {changed:?}"
+        );
+    }
+
+    #[test]
+    fn cache_hits_on_exact_match_and_invalidates_on_any_fingerprint_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let fp = sample_fingerprint();
+        merge_and_save(
+            &cache_path,
+            "abc123",
+            &fp,
+            BTreeMap::from([(
+                "goodfetch-engine/instructions".to_owned(),
+                "{\"id\":\"bench\"}\n".to_owned(),
+            )]),
+            BTreeSet::from(["goodfetch-new/bench".to_owned()]),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let hit = lookup(
+            &cache_path,
+            "abc123",
+            &[
+                "goodfetch-engine/instructions".to_owned(),
+                "goodfetch-new/bench".to_owned(),
+            ],
+            &fp,
+        );
+        assert!(matches!(hit, Lookup::Hit(_)), "{hit:?}");
+
+        merge_and_save(
+            &cache_path,
+            "abc123",
+            &fp,
+            BTreeMap::from([(
+                "goodfetch-frontier/heap".to_owned(),
+                "{\"id\":\"heap\"}\n".to_owned(),
+            )]),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            lookup(
+                &cache_path,
+                "abc123",
+                &[
+                    "goodfetch-engine/instructions".to_owned(),
+                    "goodfetch-frontier/heap".to_owned(),
+                ],
+                &fp,
+            ),
+            Lookup::Hit(_)
+        ));
+
+        assert_eq!(
+            lookup(
+                &cache_path,
+                "def456",
+                &["goodfetch-engine/instructions".to_owned()],
+                &fp,
+            ),
+            Lookup::Miss("pinned reference commit changed")
+        );
+        assert_eq!(
+            lookup(
+                &cache_path,
+                "abc123",
+                &["goodfetch-engine/unmeasured".to_owned()],
+                &fp,
+            ),
+            Lookup::Miss("requested targets not all present in cache")
+        );
+    }
+
+    #[test]
+    fn multi_entry_store_isolates_positions_and_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let fp = sample_fingerprint();
+
+        for (commit, pos, payload) in [
+            (
+                "commit-a",
+                TreePosition::Reference,
+                "{\"side\":\"ref-a\"}\n",
+            ),
+            ("commit-a", TreePosition::Base, "{\"side\":\"base-a\"}\n"),
+            ("commit-b", TreePosition::Base, "{\"side\":\"base-b\"}\n"),
+        ] {
+            merge_and_save_commit_side(
+                &cache_path,
+                commit,
+                pos,
+                &fp,
+                BTreeMap::from([(
+                    "goodfetch-engine/instructions".to_owned(),
+                    payload.to_owned(),
+                )]),
+                BTreeSet::new(),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            lookup_commit_target(
+                &cache_path,
+                "commit-a",
+                "goodfetch-engine/instructions",
+                TreePosition::Reference,
+                &fp,
+            )
+            .as_deref(),
+            Some("{\"side\":\"ref-a\"}\n")
+        );
+        assert_eq!(
+            lookup_commit_target(
+                &cache_path,
+                "commit-a",
+                "goodfetch-engine/instructions",
+                TreePosition::Base,
+                &fp,
+            )
+            .as_deref(),
+            Some("{\"side\":\"base-a\"}\n")
+        );
+        assert_eq!(
+            lookup_commit_target(
+                &cache_path,
+                "commit-b",
+                "goodfetch-engine/instructions",
+                TreePosition::Base,
+                &fp,
+            )
+            .as_deref(),
+            Some("{\"side\":\"base-b\"}\n")
+        );
+        assert_eq!(
+            lookup_commit_target(
+                &cache_path,
+                "commit-a",
+                "goodfetch-engine/instructions",
+                TreePosition::Head,
+                &fp,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_entry_store_evicts_oldest_entries_past_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounded_path = dir.path().join("bounded.json");
+        let fp = sample_fingerprint();
+        for i in 0..4 {
+            merge_and_save_commit_side_bounded(
+                &bounded_path,
+                &format!("commit-{i}"),
+                TreePosition::Base,
+                &fp,
+                BTreeMap::from([(
+                    "goodfetch-engine/instructions".to_owned(),
+                    format!("{{\"i\":{i}}}\n"),
+                )]),
+                BTreeSet::new(),
+                None,
+                None,
+                2,
+                2,
+                2,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            lookup_commit_target(
+                &bounded_path,
+                "commit-0",
+                "goodfetch-engine/instructions",
+                TreePosition::Base,
+                &fp,
+            ),
+            None,
+            "oldest entry must be evicted"
+        );
+        assert_eq!(
+            lookup_commit_target(
+                &bounded_path,
+                "commit-3",
+                "goodfetch-engine/instructions",
+                TreePosition::Base,
+                &fp,
+            )
+            .as_deref(),
+            Some("{\"i\":3}\n"),
+            "newest entry must remain"
+        );
+    }
+
+    #[test]
+    fn touch_used_preserves_hit_entry_past_eviction_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounded_path = dir.path().join("bounded-lru.json");
+        let fp = sample_fingerprint();
+        let target = "goodfetch-engine/instructions";
+        let seed = |commit: &str, pos: TreePosition, payload: &str| {
+            merge_and_save_commit_side_bounded(
+                &bounded_path,
+                commit,
+                pos,
+                &fp,
+                BTreeMap::from([(target.to_owned(), payload.to_owned())]),
+                BTreeSet::new(),
+                None,
+                None,
+                2,
+                2,
+                2,
+            )
+            .unwrap();
+        };
+
+        seed(
+            "commit-ref",
+            TreePosition::Reference,
+            "{\"side\":\"ref\"}\n",
+        );
+        seed("commit-old", TreePosition::Base, "{\"side\":\"old\"}\n");
+
+        // Touch commit-ref as a cache hit before inserting commit-new past the bound of 2.
+        touch_used(
+            &bounded_path,
+            &fp,
+            &CacheHits {
+                commit_targets: vec![(
+                    "commit-ref".to_owned(),
+                    target.to_owned(),
+                    TreePosition::Reference,
+                )],
+                commit_sides: vec![("commit-ref".to_owned(), TreePosition::Reference)],
+                head_executables: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        seed("commit-new", TreePosition::Base, "{\"side\":\"new\"}\n");
+
+        assert!(
+            matches!(
+                lookup(&bounded_path, "commit-ref", &[target.to_owned()], &fp),
+                Lookup::Hit(_)
+            ),
+            "touched pinned reference must survive LRU eviction"
+        );
+        assert_eq!(
+            lookup_commit_target(&bounded_path, "commit-old", target, TreePosition::Base, &fp),
+            None,
+            "untouched older base entry must be evicted instead"
+        );
+        assert_eq!(
+            lookup_commit_target(&bounded_path, "commit-new", target, TreePosition::Base, &fp)
+                .as_deref(),
+            Some("{\"side\":\"new\"}\n")
+        );
+    }
+
+    #[test]
+    fn head_executable_sha256_cache_hits_and_invalidates_on_hash_or_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let bin_a = dir.path().join("bench-a");
+        let bin_b = dir.path().join("bench-b");
+        std::fs::write(&bin_a, b"binary-bytes-v1").unwrap();
+        std::fs::write(&bin_b, b"binary-bytes-v2").unwrap();
+        let hash_a = sha256_file(&bin_a).unwrap();
+        let hash_b = sha256_file(&bin_b).unwrap();
+        assert_ne!(hash_a, hash_b);
+
+        let fp = sample_fingerprint();
+        save_head_executables(
+            &cache_path,
+            &fp,
+            &[(
+                "goodfetch-frontier/instructions".to_owned(),
+                hash_a.clone(),
+                "{\"id\":\"head-v1\"}\n".to_owned(),
+            )],
+        )
+        .unwrap();
+
+        assert_eq!(
+            lookup_head_executable(&cache_path, "goodfetch-frontier/instructions", &hash_a, &fp)
+                .as_deref(),
+            Some("{\"id\":\"head-v1\"}\n")
+        );
+        assert_eq!(
+            lookup_head_executable(&cache_path, "goodfetch-frontier/instructions", &hash_b, &fp),
+            None
+        );
+        let changed_fp = HostFingerprint {
+            callgrind_names: "1".to_owned(),
+            ..fp
+        };
+        assert_eq!(
+            lookup_head_executable(
+                &cache_path,
+                "goodfetch-frontier/instructions",
+                &hash_a,
+                &changed_fp,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn schema_v2_file_upgrades_cleanly_as_schema_version_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let fp = sample_fingerprint();
+        std::fs::write(
+            &cache_path,
+            r#"{"schema_version":2,"commit":"abc123","fingerprint":{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:0123456789abcdef"},"gungraun_by_target":{}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lookup(
+                &cache_path,
+                "abc123",
+                &["goodfetch-engine/instructions".to_owned()],
+                &fp,
+            ),
+            Lookup::Miss("cache schema version mismatch")
+        );
+    }
+}

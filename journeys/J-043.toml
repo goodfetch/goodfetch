@@ -14,6 +14,7 @@ Collie browser Session."""
 area = 4
 product = "collie"
 status = "active"
+smoke = true
 covers = ["story:4-80", "story:4-81", "row:SC-10"]
 
 [proving_ground]

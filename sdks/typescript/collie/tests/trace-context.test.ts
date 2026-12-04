@@ -87,7 +87,7 @@ afterAll(() => {
   context.disable();
 });
 
-describe("the program's Trace context on the Scripted engine", () => {
+describe("the program's Trace context on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "a call in the program's span carries its Trace context, and one outside it none, on the Attached engine",
     { tags: ["client_case/trace-context", "attached", "story:11-138"] },

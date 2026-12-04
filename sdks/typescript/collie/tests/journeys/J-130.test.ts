@@ -42,7 +42,7 @@ function cookieHeaderFor(
 
 test(
   "J-130@sdk-typescript",
-  { tags: ["J-130", "sdk-typescript", "story:11-92"] },
+  { tags: ["hermetic", "J-130", "sdk-typescript", "story:11-92"] },
   journey(async (run) => {
     const provingGround = run.provingGround;
     if (provingGround === undefined) {

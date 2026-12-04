@@ -112,7 +112,7 @@ fn hello_for_a_model() -> Value {
         .message()
 }
 
-/// Covers: story:5-88, setting:proxy.server, setting:proxy.password, error:setting_locked
+/// Covers: story:5-88, setting:proxy.server, setting:proxy.password, error:setting_locked, story:8-93
 #[test]
 fn a_client_acting_for_a_model_sets_no_proxy_on_a_run_or_a_session() {
     let env = TestEnv::new();
@@ -232,6 +232,27 @@ fn started_through(
     })
 }
 
+/// Like [`started_through`], with `site_preferences.read_robots_txt_for_navigation`
+/// enabled so navigation starts the engine's robots.txt read (#2448).
+fn started_through_reading_robots_txt(
+    env: &TestEnv,
+    cache: &std::path::Path,
+    proving_ground: &ProvingGround,
+    run_id: &str,
+    proxy: Value,
+    password: &str,
+) -> Attached {
+    let mut settings = serde_json::Map::new();
+    settings.insert("proxy".to_owned(), proxy);
+    settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "read_robots_txt_for_navigation": true }),
+    );
+    crate::page::started_with(env, cache, proving_ground, run_id, &settings, |command| {
+        command.env(PASSWORD_VARIABLE, password);
+    })
+}
+
 /// How a failing proxy is met.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
@@ -265,7 +286,7 @@ fn a_failing_proxy_raises_a_proxy_error_never_navigation_failed(
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     // The wrong password the proxy refuses with its 407, a canary the
     // engine reads from its environment through the `env:` Secret provider.
     let mut canaries = Canaries::new(env.seed());
@@ -332,7 +353,7 @@ fn headless_shell_proxy_auth_failures_raise_proxy_auth_failed(#[case] failing: F
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let mut canaries = Canaries::new(env.seed());
     let wrong = canaries.plant(SecretKind::ProxyPassword).value().to_owned();
     let (username, password) = match failing {
@@ -428,7 +449,7 @@ fn a_failing_socks5_proxy_raises_a_proxy_error_on_an_http_navigation(
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let mut canaries = Canaries::new(env.seed());
     let wrong = canaries.plant(SecretKind::ProxyPassword).value().to_owned();
     let (name, username, password) = match failing {
@@ -841,7 +862,7 @@ fn the_credentials_of_a_socks5_proxy_reach_it_through_the_sessions_loopback_rela
         let name = proving_ground
             .description()
             .resolve
-            .iter()
+            .into_iter()
             .find_map(|(host, mapped)| (mapped == ip).then_some(host))
             .unwrap();
         proxy["server"] = json!(format!("{scheme}://{name}:{port}"));
@@ -940,7 +961,7 @@ fn list_configuration(
     servers: &[Listed<'_>],
     price: Option<&str>,
 ) -> String {
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let servers: Vec<String> = servers
         .iter()
         .map(|listed| {
@@ -1232,7 +1253,7 @@ fn a_page_load_is_relayed_once_its_icon_and_the_engines_robots_txt_read_ended(
     assert_eq!(page_load_relayed(&observations), relayed, "{observations}");
 }
 
-/// Covers: story:8-92, setting:proxy.providers, operation:run.usage
+/// Covers: story:8-92, setting:proxy.providers, operation:run.usage, story:3-157
 #[cfg(unix)]
 #[test]
 fn a_sessions_proxy_bytes_count_by_proxy_kind_at_the_providers_price() {
@@ -1252,7 +1273,10 @@ fn a_sessions_proxy_bytes_count_by_proxy_kind_at_the_providers_price() {
         &proving_ground,
         "counted",
         &configuration,
-        &json!({ "proxy": { "provider": "list", "kind": "isp" } }),
+        &json!({
+            "proxy": { "provider": "list", "kind": "isp" },
+            "site_preferences": { "read_robots_txt_for_navigation": true },
+        }),
         &[],
     );
 
@@ -1719,7 +1743,8 @@ fn the_robots_txt_read_and_page_request_each_send_one_request_through_the_sessio
     let cache = browser_cache(&env).unwrap();
     let proxy = proxy_settings(&proving_ground, "http", "open", None);
     let run_id = "engine-pages";
-    let mut engine = started_through(&env, &cache, &proving_ground, run_id, proxy, "");
+    let mut engine =
+        started_through_reading_robots_txt(&env, &cache, &proving_ground, run_id, proxy, "");
     let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": run_id })));
     let document = proving_ground.url("scope.test", "/quiet?mark=read");
     let requested = proving_ground.url("1.incidents.test", "/robots.txt");
@@ -1763,7 +1788,8 @@ fn a_robots_txt_read_overtaken_by_a_page_request_still_sends_its_one_request() {
     });
     let run_id = "overtaken";
     let proxy = json!({ "server": format!("http://{front}") });
-    let mut engine = started_through(&env, &cache, &proving_ground, run_id, proxy, "");
+    let mut engine =
+        started_through_reading_robots_txt(&env, &cache, &proving_ground, run_id, proxy, "");
     let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": run_id })));
     let document = proving_ground.url("scope.test", "/quiet?mark=read");
     let requested = proving_ground.url("1.incidents.test", "/robots.txt");
@@ -1863,7 +1889,7 @@ fn assert_each_sent_one_request(proving_ground: &ProvingGround, (went, sent): (&
 /// proxy account, its `endpoint` the Proving ground's residential proxy,
 /// which reads every provider's sticky username.
 pub(crate) fn adapter_configuration(proving_ground: &ProvingGround, name: &str) -> String {
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     format!(
         "[settings.proxy.providers.{name}]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nendpoint = \"http://{}\"\n",
         credentials.username,
@@ -2412,7 +2438,7 @@ fn a_socks5_list_servers_handshake_and_bytes_are_charged_ahead_and_all_pass() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let credentials = &proving_ground.description().fixtures.proxy_credentials;
+    let credentials = proving_ground.description().fixtures.proxy_credentials;
     let configuration = format!(
         "[settings.proxy.providers.list]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nservers = [{{ server = \"socks5://{}\", kind = \"isp\" }}]\n",
         credentials.username,
@@ -2424,7 +2450,10 @@ fn a_socks5_list_servers_handshake_and_bytes_are_charged_ahead_and_all_pass() {
         &proving_ground,
         "socks-counted",
         &configuration,
-        &json!({ "proxy": { "provider": "list", "kind": "isp" } }),
+        &json!({
+            "proxy": { "provider": "list", "kind": "isp" },
+            "site_preferences": { "read_robots_txt_for_navigation": true },
+        }),
         &[a_bytes_limit()],
     );
 
@@ -2521,7 +2550,13 @@ fn sdk_session_proxy_bypass_http_credentials_and_canary_check() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, 1322).unwrap();
     browser_cache_in_home(&env).unwrap();
-    env.user_configuration(&proving_ground.description().reaching());
+    // ADR 0092: `session.http_credentials` answers only HTTPS challenges; trust
+    // the Proving ground's CA for `statuses.test`.
+    let ca = json!(proving_ground.description().ca.display().to_string());
+    env.user_configuration(&format!(
+        "{}tls.trusted_cas = {{ \"statuses.test\" = [{ca}] }}\n",
+        proving_ground.description().reaching()
+    ));
 
     let proxy_addr = proving_ground.description().fixtures.proxies["residential"].clone();
     let proxy_user = proving_ground
@@ -2552,8 +2587,13 @@ fn sdk_session_proxy_bypass_http_credentials_and_canary_check() {
 
     let proxied_url = proving_ground.url("catalog.test", "/");
     let bypassed_url = proving_ground.url("scope.test", "/storage?mark=rs1322-bypass");
-    let auth_listed_url = proving_ground.url("statuses.test", "/errors/401?case=listed");
-    let auth_unlisted_url = proving_ground.url("statuses.test", "/errors/401?case=unlisted");
+    let auth_listed_url =
+        crate::page::secure(&proving_ground, "statuses.test", "/errors/401?case=listed");
+    let auth_unlisted_url = crate::page::secure(
+        &proving_ground,
+        "statuses.test",
+        "/errors/401?case=unlisted",
+    );
 
     let runtime = real_time_runtime();
     let rendered_errors = runtime.block_on(async {
@@ -2661,7 +2701,9 @@ fn sdk_session_proxy_bypass_http_credentials_and_canary_check() {
     let has_basic_auth = |target: &str| {
         requests
             .every()
-            .filter(|req| req.host == "statuses.test" && req.target == target)
+            .filter(|req| {
+                req.host.split(':').next() == Some("statuses.test") && req.target == target
+            })
             .any(|req| {
                 req.headers.iter().any(|(name, value)| {
                     name.eq_ignore_ascii_case("authorization") && value.starts_with("Basic ")

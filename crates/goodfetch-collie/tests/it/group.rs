@@ -516,7 +516,11 @@ fn a_group_member_feeds_the_lead_daemons_run_index_and_runs_reindex_re_reports()
             .token(&runtime.token),
     );
     assert!(hello.get("result").is_some(), "{hello}");
-    let started = client.call(1, "run.start", &json!({ "run_id": "group-run-1" }));
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "group-run-1", "group_member": "worker" }),
+    );
     assert!(started.get("result").is_some(), "{started}");
     let finished = client.call(2, "run.finish", &json!({ "run_id": "group-run-1" }));
     assert!(finished.get("result").is_some(), "{finished}");
@@ -928,7 +932,7 @@ fn wait_for_explained_setting(env: &TestEnv, key: &str, expected: &Value, layer:
 /// on that Group member, and live `config.user_write` updates on the Lead
 /// Daemon propagate to joined Group members (ADR 0055, issue 243).
 ///
-/// Covers: story:3-93, story:3-107
+/// Covers: story:3-93, story:3-107, setting:browser.executable_path
 #[test]
 fn lead_replicates_policy_and_user_configuration_with_group_member_scope() {
     let lead = bare_home();

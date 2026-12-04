@@ -124,6 +124,7 @@ describe("a test engine", () => {
     "runs a test's code on its connection, and close removes its home",
     {
       tags: [
+        "hermetic",
         "client_case/test-engine-runs-the-code-under-test",
         "attached",
         "story:11-156",
@@ -159,7 +160,7 @@ describe("a test engine", () => {
     },
   );
 
-  describe("beside a Daemon in the caller's home", () => {
+  describe("beside a Daemon in the caller's home", { tags: ["hermetic"] }, () => {
     test.override("withDaemon", true);
 
     test(
@@ -199,7 +200,7 @@ describe("a test engine", () => {
     );
   });
 
-  describe("the kit's sample test", () => {
+  describe("the kit's sample test", { tags: ["hermetic"] }, () => {
     test(
       "passes under Vitest with no plugin of Goodfetch's",
       { tags: ["attached", "story:11-156", "story:11-171"] },
@@ -250,7 +251,7 @@ describe("a test engine", () => {
     );
   });
 
-  describe("on the Proving ground", () => {
+  describe("on the Proving ground", { tags: ["browser"] }, () => {
     test.override("provingGroundSeed", 3398);
 
     describe("with no browser installed", () => {

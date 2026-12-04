@@ -57,6 +57,8 @@ pub struct InstalledFilter {
 pub enum BackendError {
     #[error("WFP operation failed: {0}")]
     Wfp(String),
+    #[error("WFP access denied: {0}")]
+    WfpAccessDenied(String),
     #[error("Job Object operation failed: {0}")]
     Job(String),
     #[error(

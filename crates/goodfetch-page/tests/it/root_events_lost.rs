@@ -2,40 +2,34 @@
 //! on (#3261): no Session is crashed and no crash is charged. What ends
 //! instead is the browser's service: it opens no page any more, so the next
 //! page the Run opens launches another browser, and it closes once its last
-//! page closed. The whole engine runs, on the paused clock, over scripted
-//! browsers' in-memory pipes; the first floods its own events when a page's
-//! call asks it to.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
-)]
+//! page closed. The whole engine runs over [`CertifiedFakeCdp`] on loopback
+//! WebSocket; the first floods its own root events when a page's call asks it
+//! to.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
-use goodfetch_page::{Launcher, ScriptedBrowsers};
-use goodfetch_test_support::runtime;
+use goodfetch_page::Launcher;
+use goodfetch_test_support::{
+    CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, RecordedCdpCommand,
+};
 use serde_json::{Map, Value, json};
-use tokio::io::DuplexStream;
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 
-use crate::session_counts::session::{Client, Page, RUN, Wire, answered, dependencies, engine};
+use crate::session_counts::session::{Client, RUN, dependencies, engine};
 
 /// How many events the browser sends at once with no session, its own: far
 /// past the 4,096 a reader may hold, so the reader of the browser's own
 /// events, which takes a share of them each turn while the connection reads
 /// many more, falls behind.
-const FLOOD: usize = 20_000;
-
-/// The ID of the element whose wait sets the flood off.
-const FLOODS: &str = "flood-the-browser";
+const FLOOD: usize = 40_000;
 
 /// Longer than a lost browser's end takes to be known, so a loss the flood
 /// made would have reached the Session.
-const SETTLED: Duration = Duration::from_secs(5);
+const SETTLED: Duration = Duration::from_millis(500);
 
 /// What the browsers saw of the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,65 +42,15 @@ struct Seen {
     closed_first: bool,
 }
 
-/// The flood, as one write: the events joined by the framing's NUL, the
-/// last one's added on sending.
-fn flood() -> String {
+/// The root-event flood ([`FLOOD`] session-less events) followed by `reply`.
+fn flood_with_reply(reply: Value) -> Vec<Value> {
     let event = json!({
         "method": "Animation.animationCanceled",
         "params": { "id": "animation" },
-    })
-    .to_string();
-    vec![event; FLOOD].join("\0")
-}
-
-/// Plays a browser on `pipe`: answers each command, and when `floods`, sends
-/// the flood before answering the call that sets it off and tells `seen`
-/// when the engine asks it to close.
-async fn play(pipe: DuplexStream, floods: bool, seen: &watch::Sender<Seen>) {
-    let mut wire = Wire::pipe(pipe);
-    let mut page = Page::blank();
-    while let Some(text) = wire.next().await {
-        let command: Value = serde_json::from_str(&text).expect("a command is JSON");
-        let method = command["method"].as_str().expect("it names its method");
-        let params = &command["params"];
-        if floods && !seen.borrow().flooded && text.contains(FLOODS) {
-            seen.send_modify(|seen| seen.flooded = true);
-            if !wire.send(flood()).await {
-                return;
-            }
-        }
-        if floods && method == "Browser.close" {
-            seen.send_modify(|seen| seen.closed_first = true);
-        }
-        let mut answer = match answered(method, params, &mut page) {
-            Ok((result, _)) => json!({ "result": result }),
-            Err(error) => json!({ "error": error }),
-        };
-        answer["id"] = command["id"].clone();
-        if let Some(session) = command.get("sessionId") {
-            answer["sessionId"] = session.clone();
-        }
-        if !wire.send(answer.to_string()).await || method == "Browser.close" {
-            return;
-        }
-    }
-}
-
-/// Plays the first browser the engine launches, which floods, and the
-/// second, if the engine launches one before the program is `done`.
-async fn browsers(mut launched: ScriptedBrowsers, seen: &watch::Sender<Seen>, done: &Notify) {
-    let first = launched.next().await.expect("the engine launches one");
-    let second = async {
-        let pipe = tokio::select! {
-            pipe = launched.next() => pipe,
-            () = done.notified() => None,
-        };
-        if let Some(pipe) = pipe {
-            seen.send_modify(|seen| seen.launched_second = true);
-            play(pipe, false, seen).await;
-        }
-    };
-    tokio::join!(play(first, true, seen), second);
+    });
+    let mut messages = vec![event; FLOOD];
+    messages.push(reply);
+    messages
 }
 
 /// What the program met after the browser flooded its own events.
@@ -121,20 +65,70 @@ struct AfterTheFlood {
     seen: Seen,
 }
 
+/// Starts a pooled [`CertifiedFakeCdp`] server whose first browser floods its
+/// own root events on the first `Input.dispatchMouseEvent` and reports browser
+/// launches/closes on `telling`.
+fn start_flooding_pool(telling: watch::Sender<Seen>) -> CertifiedFakeCdpWs {
+    CertifiedFakeCdpWs::start_factory(move |index| {
+        if index == 0 {
+            let telling = telling.clone();
+            let hook = Box::new(
+                move |cmd: &RecordedCdpCommand, _cdp: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Browser.close" {
+                        telling.send_modify(|seen| seen.closed_first = true);
+                        return CdpPipeAction::Forward;
+                    }
+                    if cmd.method == "Input.dispatchMouseEvent" {
+                        let mut reply = json!({
+                            "id": cmd.id,
+                            "result": {},
+                        });
+                        if let Some(sid) = &cmd.session_id {
+                            reply["sessionId"] = json!(sid);
+                        }
+                        if !telling.borrow().flooded {
+                            telling.send_modify(|seen| seen.flooded = true);
+                            return CdpPipeAction::Respond {
+                                messages: flood_with_reply(reply),
+                                close_transport: false,
+                            };
+                        }
+                        return CdpPipeAction::Respond {
+                            messages: vec![reply],
+                            close_transport: false,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                },
+            );
+            (CertifiedFakeCdp::new(), Some(hook))
+        } else {
+            telling.send_modify(|seen| seen.launched_second = true);
+            (CertifiedFakeCdp::new(), None)
+        }
+    })
+    .expect("CertifiedFakeCdp WebSocket pool starts")
+}
+
 /// Opens a page, has the browser flood its own events, waits for the
 /// engine to settle, then calls on the page, reads the Run's Usage, opens a
 /// page in another Session and closes the first.
 fn after_the_flood() -> AfterTheFlood {
     let home = tempfile::tempdir().expect("the OS gives a temporary folder");
-    let (launcher, scripted) = Launcher::scripted(None);
+    let (telling, mut seen_rx) = watch::channel(Seen::default());
+    let fake = start_flooding_pool(telling);
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
     let engine = engine(Metrics::none(), launcher);
-    let (telling, seen) = watch::channel(Seen::default());
-    let done = Notify::new();
-    runtime().block_on(async {
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    let after = rt.block_on(async {
         let (network, dialer) = transport::in_memory();
         let program = async {
             let mut client = Client::connected(&dialer).await;
-            client.start_run(Map::new()).await;
+            let settings = Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]);
+            client.start_run(settings).await;
             let first = client
                 .call("run.new_session", &json!({ "run_id": RUN }))
                 .await;
@@ -145,18 +139,20 @@ fn after_the_flood() -> AfterTheFlood {
                 )
                 .await;
             let page_id = &opened["page_id"];
-            let waited_for = |selector: &str| {
-                json!({
-                    "locator": { "page_id": page_id, "selector": selector },
-                    "state": "attached",
-                })
-            };
             client
-                .call("locator.wait_for", &waited_for(&format!("#{FLOODS}")))
+                .call(
+                    "page.mouse.move",
+                    &json!({ "page_id": page_id, "x": 10.0, "y": 10.0 }),
+                )
                 .await;
             tokio::time::sleep(SETTLED).await;
-            let waiting = client.start("locator.wait_for", &waited_for("body")).await;
-            let later = client.answer(waiting).await;
+            let later_call = client
+                .start(
+                    "page.mouse.move",
+                    &json!({ "page_id": page_id, "x": 20.0, "y": 20.0 }),
+                )
+                .await;
+            let later = client.answer(later_call).await;
             let usage = client.call("run.usage", &json!({ "run_id": RUN })).await;
             let crashes = usage["other"]
                 .as_array()
@@ -178,9 +174,12 @@ fn after_the_flood() -> AfterTheFlood {
             client
                 .call("page.close", &json!({ "page_id": page_id }))
                 .await;
-            tokio::time::sleep(SETTLED).await;
-            let seen = *seen.borrow();
-            done.notify_one();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                seen_rx.wait_for(|seen| seen.closed_first),
+            )
+            .await;
+            let seen = *seen_rx.borrow();
             client.close().await;
             AfterTheFlood {
                 later,
@@ -190,17 +189,18 @@ fn after_the_flood() -> AfterTheFlood {
             }
         };
         let dependencies = Dependencies {
-            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            clock: Clock::system(),
             ..dependencies(home.path())
         };
-        let (ended, after, ()) = tokio::join!(
+        let (ended, after) = tokio::join!(
             engine.run_attached(Network::InMemory(network), dependencies),
             program,
-            browsers(scripted, &telling, &done),
         );
         ended.expect("the engine got its Connection");
         after
-    })
+    });
+    fake.shutdown();
+    after
 }
 
 /// A launched browser whose reader of its own events fell behind crashes no

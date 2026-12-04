@@ -21,6 +21,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import { TestSupportError } from "./errors.ts";
+import { requireCostTag } from "./cost-tags.ts";
 
 /** One pinned OCI container image from `ci/integrations/images.toml`. */
 export interface PinnedImage {
@@ -427,6 +428,7 @@ async function forceRemoveContainer(engine: ContainerEngine, nameOrId: string): 
 
 /** Imports and executes one n8n workflow offline inside the pinned n8n image (`--network=none`). */
 export async function runN8nWorkflow(options: N8nWorkflowOptions): Promise<N8nWorkflowResult> {
+  requireCostTag("container", "runN8nWorkflow");
   const engine = requireEngine(options.engine);
   const image = options.image ?? readIntegrationImages().n8n.reference;
   requireLocalImage(engine, image);
@@ -493,6 +495,10 @@ export async function runN8nWorkflow(options: N8nWorkflowOptions): Promise<N8nWo
         `${options.customExtensionsDir}:/tmp/n8n-custom:ro`,
       );
     }
+    const outputFilename = `n8n-out-${randomUUID()}.txt`;
+    const outputPath = join(folder, outputFilename);
+    writeFileSync(outputPath, "", "utf8");
+    chmodSync(outputPath, 0o666);
     args.push(
       "-v",
       `${folder}:/tmp/bridge:rw`,
@@ -500,12 +506,18 @@ export async function runN8nWorkflow(options: N8nWorkflowOptions): Promise<N8nWo
       "sh",
       image,
       "-c",
-      `${startupPrefix}${importCredsStep}n8n import:workflow --input=/tmp/bridge/workflow.json && n8n execute --id="$1"`,
+      `${startupPrefix}${importCredsStep}n8n import:workflow --input=/tmp/bridge/workflow.json && n8n execute --id="$1" > /tmp/bridge/${outputFilename}`,
       "--",
       options.workflowId,
     );
     try {
-      return await runCommand(engine, args, options.timeoutMs ?? 120_000);
+      const result = await runCommand(engine, args, options.timeoutMs ?? 120_000);
+      const executeStdout = readFileSync(outputPath, "utf8");
+      return {
+        exitCode: result.exitCode,
+        stdout: `${result.stdout}${executeStdout}`,
+        stderr: result.stderr,
+      };
     } catch (error) {
       await forceRemoveContainer(engine, containerName);
       throw error;
@@ -747,6 +759,7 @@ async function runActivepiecesCodeStep(
 export async function startActivepieces(
   options: ActivepiecesStartOptions = {},
 ): Promise<StartedActivepieces> {
+  requireCostTag("container", "startActivepieces");
   const engine = requireEngine(options.engine);
   const image = options.image ?? readIntegrationImages().activepieces.reference;
   requireLocalImage(engine, image);

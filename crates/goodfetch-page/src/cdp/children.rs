@@ -10,22 +10,13 @@ use goodfetch_cdp::generated::{runtime, target};
 use goodfetch_engine::CallError;
 
 use super::paused::NotTaken;
-use super::{CdpPage, TargetSession};
+use super::{CdpPage, ChildKind, TargetSession};
 
 /// The target type of a frame the browser runs out of process.
 const FRAME: &str = "iframe";
 
 /// The target type of a dedicated worker.
 const WORKER: &str = "worker";
-
-/// What kind of child of a page a target is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChildKind {
-    /// A frame the browser runs out of process.
-    Frame,
-    /// A dedicated worker of the page or of one of its frames.
-    Worker,
-}
 
 /// A child of a page the browser attached the engine to, as it told it.
 pub(crate) struct AttachedChild {
@@ -96,9 +87,11 @@ impl CdpPage {
         !self.page.is_local_cdp()
     }
 
-    /// The session of the page's own target, its first children's parent.
-    pub(crate) fn session(&self) -> &TargetSession {
-        self.page.session()
+    /// The page's own target session and what it tells of its children from
+    /// now.
+    pub(crate) fn main_child_events(&self) -> (TargetSession, ChildEvents) {
+        let (session, events) = self.page.main_events();
+        (session, ChildEvents(events))
     }
 
     /// What `parent`, the page's target or one of its frames', tells of its

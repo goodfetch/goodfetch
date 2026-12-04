@@ -218,7 +218,7 @@ impl Schema<'_> {
     ///
     /// `Sqlite` when SQLite fails, `Format` for a version this engine
     /// cannot read.
-    pub(crate) fn create(&self, connection: &mut Connection) -> Result<(), OpenError> {
+    fn create(&self, connection: &mut Connection) -> Result<(), OpenError> {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(OpenError::Sqlite)?;

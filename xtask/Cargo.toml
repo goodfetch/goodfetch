@@ -65,9 +65,27 @@ rstest.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 
 # Its tests run the Proving ground and both Products' executables through
-# the test tool manifest, so a change to any runs them (TESTING.md, Commands).
+# the test tool manifest and read Collie package READMEs/manifests plus
+# TypeScript test-support's Verdaccio binary, so a change to any runs them
+# (TESTING.md, Commands; #4299).
 [package.metadata.goodfetch]
 runs = ["goodfetch-collie", "goodfetch-foxhound", "goodfetch-proving-ground"]
+reads = [
+  "adapters/collie/ai-sdk",
+  "adapters/collie/langchain",
+  "adapters/collie/mastra",
+  "integrations/collie/activepieces",
+  "integrations/collie/n8n",
+  "sdks/python/collie",
+  "sdks/python/collie-client",
+  "sdks/typescript/collie",
+  "sdks/typescript/collie-client",
+  "test-support/typescript",
+]
+
+[package.metadata.cargo-shear]
+# Included via `include!()` or fixture sources read by integration tests.
+ignored-paths = ["generated/test_facts.rs", "tests/fixtures/**/*.rs"]
 
 [lints]
 workspace = true

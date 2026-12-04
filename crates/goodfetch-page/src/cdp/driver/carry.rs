@@ -21,7 +21,7 @@ use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target, web_authn};
-use goodfetch_cdp::{Failure, SessionId as TargetSession};
+use goodfetch_cdp::{Failure, Refusal, SessionId as TargetSession};
 use goodfetch_cdp::{RawEvent, Subscription};
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -86,7 +86,7 @@ impl Watcher {
 
     /// Closes and drains any capture ask whose send already reserved a permit
     /// before the page's reader ended (issue 2594).
-    pub(crate) async fn close(&mut self) {
+    pub(super) async fn close(&mut self) {
         self.asked.close();
         while let Some(answer) = self.asked.recv().await {
             let _ = answer.send(());
@@ -122,7 +122,7 @@ impl Origins {
     /// handed it so far, so an origin the browser reported before an answer
     /// the caller already holds is listed, however far the reader's task
     /// lagged. A watcher that went has nothing more to add.
-    pub(crate) async fn caught_up(&self) {
+    pub(super) async fn caught_up(&self) {
         let watchers = self.watched().watchers.clone();
         for watcher in watchers {
             let (answer, answered) = oneshot::channel();
@@ -990,37 +990,55 @@ impl PageDriver {
             origin: String,
             items: Vec<(String, String)>,
         }
-        let world = self
-            .browser
-            .send(
-                Some(&self.session),
-                &isolated_world(self.frame.clone()),
-                call,
-            )
-            .await?;
-        let called = match self
-            .browser
-            .try_send(
-                Some(&self.session),
-                &world::call_typed::<_, OriginStorage>(
-                    READ_PAGE_STORAGE,
-                    (),
-                    world.execution_context_id,
-                ),
-            )
-            .await
-        {
-            Ok(called) => called,
-            Err(goodfetch_cdp::Failure::Unreadable { .. }) => return Ok(None),
-            Err(failure) => return Err(self.browser.failed(call, &failure).await),
-        };
-        let Some(parsed) = called.result.value else {
-            return Ok(None);
-        };
-        if !(parsed.origin.starts_with("http://") || parsed.origin.starts_with("https://")) {
-            return Ok(None);
+        let mut last_gone = None;
+        for _ in 0..2 {
+            let (context, _) = self
+                .worlds()
+                .get_or_create_main_guard(&self.frame, || async {
+                    self.browser
+                        .send(
+                            Some(&self.session),
+                            &isolated_world(self.frame.clone()),
+                            call,
+                        )
+                        .await
+                        .map(|world| world.execution_context_id)
+                })
+                .await?;
+            match self
+                .browser
+                .try_send(
+                    Some(&self.session),
+                    &world::call_typed::<_, OriginStorage>(READ_PAGE_STORAGE, (), context),
+                )
+                .await
+            {
+                Ok(called) => {
+                    let Some(parsed) = called.result.value else {
+                        return Ok(None);
+                    };
+                    if !(parsed.origin.starts_with("http://")
+                        || parsed.origin.starts_with("https://"))
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some((parsed.origin, parsed.items)));
+                }
+                Err(Failure::Unreadable { .. }) => return Ok(None),
+                Err(
+                    failure @ Failure::Refused {
+                        refusal: Refusal::ContextGone,
+                        ..
+                    },
+                ) => {
+                    self.worlds().forget_main_guard(&self.frame, context);
+                    last_gone = Some(failure);
+                }
+                Err(failure) => return Err(self.browser.failed(call, &failure).await),
+            }
         }
-        Ok(Some((parsed.origin, parsed.items)))
+        let failure = last_gone.expect("invariant: loop exits only after recording ContextGone");
+        Err(self.browser.failed(call, &failure).await)
     }
 }
 

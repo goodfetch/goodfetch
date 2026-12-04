@@ -880,6 +880,10 @@ _Avoid_: test log, results log
 A goal a person reaches through a Product's public surfaces, written as steps from a starting state to an outcome checked from outside the engine, kept under a stable ID and run on each surface that offers it.
 _Avoid_: scenario, user story, critical user journey, flow, end-to-end test (for the Journey itself)
 
+**Smoke journey**:
+A Journey marked `smoke = true` in the catalog that belongs to the 8-Journey E2E Smoke Core run in the `T2` merge gate (`just journeys --smoke`), verifying CLI, Daemon, real Chromium, egress confinement, Audit log, and SDK wiring across Collie and Foxhound.
+_Avoid_: sanity test, canary journey, quick e2e
+
 **Golden scenario**:
 A complete program for a task developers commonly write, in every SDK language beside the leader's program for the same task, by which the SDK API's shape is judged. Unlike a Journey, it is judged against a competitor's program, not by the Proving ground's oracle.
 _Avoid_: hero scenario, champion scenario, sample, Journey (for a golden scenario)
@@ -915,6 +919,10 @@ _Avoid_: size limit (alone), quota, bloat check
 **Compatibility corpus**:
 The committed files of each contract format: those its current version writes, and one frozen set per released version, which every later engine of that major must read as the release wrote them.
 _Avoid_: golden files, legacy fixtures, test data (for these files)
+
+**Certified stand-in**:
+A shared test-only stand-in (such as `CertifiedFakeCdp`) whose observable protocol semantics are proved by running one parameterized conformance suite identically against both the stand-in and the real pinned dependency, so any behavioral divergence fails the suite.
+_Avoid_: uncertified fake, mock browser, scripted mock
 
 **Scripted engine**:
 A stand-in for the engine used only in tests, which plays one script of protocol messages to a Client and fails on any message it did not expect or any step left unused.

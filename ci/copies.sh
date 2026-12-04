@@ -34,8 +34,13 @@ if [[ ${1:-} == --shrink ]]; then
   shrink=1
   shift
 fi
-scanned=${1:-crates}
-list=${2:-ci/copies.json}
+if (($# == 0)); then
+  scanned=(crates goodfetch-bench)
+  list=ci/copies.json
+else
+  scanned=("$1")
+  list=${2:-ci/copies.json}
+fi
 
 left_out='**/generated/**,**/tests/**,**/benches/**,**/fixtures/**,**/test/**,**/dist/**,**/tests.rs,**/goodfetch-test-support/**,**/goodfetch-conformance/**,**/goodfetch-collie/src/**,**/goodfetch-foxhound/src/**'
 
@@ -50,12 +55,12 @@ trap 'rm -rf "$work"' EXIT
 # One scan: the report marks each copy the list does not hold, and the list's
 # copy in $work becomes the list of what the tree holds now.
 cp "$list" "$work/found.json"
-if ! pnpm exec jscpd "$scanned" --format rust --ignore "$left_out" \
+if ! pnpm exec jscpd "${scanned[@]}" --format rust --ignore "$left_out" \
   --min-lines 15 --min-tokens 100 --fail-on-empty \
   --reporters json --output "$work" \
   --baseline "$work/found.json" --update-baseline > "$work/jscpd.log" 2>&1; then
   cat "$work/jscpd.log" >&2
-  echo "error[copies] jscpd could not scan $scanned" >&2
+  echo "error[copies] jscpd could not scan ${scanned[*]}" >&2
   exit 2
 fi
 
@@ -75,7 +80,7 @@ fi
 
 failed=0
 # A marker whose line above is no comment names no decision.
-unexplained=$({ grep -rl --include='*.rs' 'jscpd:ignore-start' "$scanned" || true; } | sort | while IFS= read -r file; do
+unexplained=$({ grep -rl --include='*.rs' 'jscpd:ignore-start' "${scanned[@]}" || true; } | sort | while IFS= read -r file; do
   awk -v file="$file" '
     /jscpd:ignore-start/ && above !~ /^[[:space:]]*\/\/[[:space:]]*[^[:space:]]/ {
       print "error[copies] " file ":" FNR ": the marker has no comment above it that names the decision"
@@ -86,8 +91,12 @@ if [[ -n $unexplained ]]; then
   echo "$unexplained" >&2
   failed=1
 fi
-unlisted=$(jq -r --arg root "$scanned" '.duplicates[] | select(.isNew)
-  | "error[copies] \($root)/\(.firstFile.name):\(.firstFile.start)-\(.firstFile.end) copies \($root)/\(.secondFile.name):\(.secondFile.start)-\(.secondFile.end) (\(.lines) lines)"' \
+root_prefix=""
+if ((${#scanned[@]} == 1)); then
+  root_prefix="${scanned[0]}/"
+fi
+unlisted=$(jq -r --arg root "$root_prefix" '.duplicates[] | select(.isNew)
+  | "error[copies] \($root)\(.firstFile.name):\(.firstFile.start)-\(.firstFile.end) copies \($root)\(.secondFile.name):\(.secondFile.start)-\(.secondFile.end) (\(.lines) lines)"' \
   "$work/jscpd-report.json")
 if [[ -n $unlisted ]]; then
   echo "$unlisted" >&2

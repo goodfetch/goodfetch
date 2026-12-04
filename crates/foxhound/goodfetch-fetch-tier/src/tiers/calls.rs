@@ -57,7 +57,6 @@
 //! navigation, markup visibility, and `discovered_api` replay live in
 //! their own submodules.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -97,8 +96,10 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use url::Url;
 
-use super::{Served as ServedState, ServedPage};
-use crate::driver::{FetchFailure, Fetched, Hop, fetch};
+use super::http_tier::HttpTier;
+use super::provenance::page_response;
+use super::served::{Served as ServedState, ServedPage};
+use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::redirects;
 use crate::served_calls::{Row, Verdict, verdict};
@@ -260,7 +261,7 @@ fn url_waited(
     };
     match pattern {
         Err(unsupported) => Err(unsupported.into()),
-        Ok(pattern) if pattern.matches(&page.document.url) => Ok(encoded(&Reached {})),
+        Ok(pattern) if pattern.matches(&page.document().url) => Ok(encoded(&Reached {})),
         Ok(_) => Err(tiers.unserved(page_id, operation, true)),
     }
 }
@@ -307,25 +308,17 @@ pub(super) fn body(
     operation: &'static str,
     request_id: &str,
 ) -> Served {
-    if let Some(kept_body) = tiers.replayed_kept_body(page_id, request_id, &page.document.run) {
+    if let Some(kept_body) = tiers.replayed_kept_body(page_id, request_id, &page.document().run) {
         drop(page);
         return Box::pin(async move {
             let stored = kept_body.await?;
             Ok(encoded(&stored))
         });
     }
-    if let Some(body) = page.bodies.get(request_id) {
+    if let Some(body) = page.body(request_id) {
         return ready(Ok(encoded(body)));
     }
-    let own = match &page.own {
-        Some((response, body)) if response.request_id == request_id => Some((
-            Arc::clone(&page.document.run),
-            response.url.clone(),
-            response.request_id.clone(),
-            body.clone(),
-        )),
-        _ => None,
-    };
+    let own = page.own_body_for(request_id);
     // `unserved` and `keep_body` change the page, which this call no longer
     // holds, so that it is changed without a copy.
     drop(page);
@@ -357,28 +350,28 @@ pub(super) fn on_browser(
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let state = tiers.browser_page_state(page_id)?;
-    if let Some(held) = state.not_document {
+    let (held_not_document, kept_responses) = tiers.browser_page_state(page_id)?.into_parts();
+    if let Some(held) = held_not_document {
         if Row::of(operation).is_some_and(Row::reads_document) {
-            return Some(ready(Err(not_document(&held.content_type, operation))));
+            return Some(ready(Err(not_document(held.content_type(), operation))));
         }
         if operation == RESPONSE_BODY.name
             && let Some(asked) = read::<ResponseBodyParams>(params)
-            && asked.request_id == held.request_id
+            && held.matches_request(&asked.request_id)
         {
+            let (run, request_id, body) = held.into_store_parts();
             return Some(Box::pin(async move {
-                let stored = held
-                    .run
+                let stored = run
                     .files
-                    .store_body(held.body.clone())
+                    .store_body(body)
                     .await
-                    .map_err(|error| failed(&held.request_id, &error))?;
+                    .map_err(|error| failed(&request_id, &error))?;
                 Ok(encoded(&stored))
             }));
         }
     }
     if operation == RESPONSE_BODY.name
-        && let Some((kept, run)) = state.kept_responses
+        && let Some((kept, run)) = kept_responses
         && let Some(asked) = read::<ResponseBodyParams>(params)
         && let Some(body) = kept.body(&asked.request_id, &run)
     {
@@ -440,7 +433,7 @@ fn fields_read(page: Arc<ServedPage>, params: &PageReadParams) -> Served {
     let fields = params.fields.clone();
     let page_id = params.page_id.clone();
     Box::pin(async move {
-        let document = Arc::clone(&page.document);
+        let document = Arc::clone(page.document());
         let work = document.run.identity.metrics().counted_work().clone();
         let findings = crate::document::findings(&fields, &work)
             .map_err(|sentence| CallError::protocol(ProtocolFailure::InvalidParams, sentence))?;
@@ -521,9 +514,9 @@ fn waited(
     let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
-        let document = Arc::clone(&page.document);
-        let work = page.document.run.identity.metrics().counted_work().clone();
-        let met = on_tree(&page.document, move |tree| match wait {
+        let document = Arc::clone(page.document());
+        let work = document.run.identity.metrics().counted_work().clone();
+        let met = on_tree(page.document(), move |tree| match wait {
             Wait::Shown(state) => {
                 let shown = shown((tree, &document.html), &selector, &work)?;
                 let met = shown == state || (state == Shown::Hidden && shown == Shown::Absent);
@@ -600,16 +593,16 @@ fn check_served_gate(
     page: &ServedPage,
     operation: &'static str,
 ) -> Option<Served> {
-    if let Some(content_type) = &page.not_document
+    if let Some(content_type) = page.not_document()
         && Row::of(operation).is_some_and(Row::reads_document)
     {
         return Some(ready(Err(not_document(content_type, operation))));
     }
-    if let Some(call) = page.escalated {
+    if let Some(call) = page.escalated() {
         return Some(ready(Err(tiers.unserved(page_id, call, false))));
     }
-    let forced = page.choice.forced.is_some();
-    match verdict(operation, &page.choice.tier, forced) {
+    let forced = page.choice().forced.is_some();
+    match verdict(operation, &page.choice().tier, forced) {
         Some(Verdict::Serve(_)) => None,
         Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
             Some(ready(Err(tiers.unserved(page_id, operation, false))))
@@ -649,11 +642,11 @@ fn answer_light(
     let Some(state) = tiers.light_page_call(page_id, body_request_id) else {
         return LightAnswer::NotLight;
     };
-    if let Some(call) = state.escalated {
+    if let Some(call) = state.escalated() {
         return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, call))));
     }
-    let forced = state.choice.forced.is_some();
-    match verdict(operation, &state.choice.tier, forced) {
+    let forced = state.choice().forced.is_some();
+    match verdict(operation, &state.choice().tier, forced) {
         Some(Verdict::Serve(_)) => {}
         Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
             return LightAnswer::Served(ready(Err(tiers.unserved_light(page_id, operation))));
@@ -663,11 +656,12 @@ fn answer_light(
         let Some(params) = read::<PageRequestParams>(params).cloned() else {
             return LightAnswer::Forward;
         };
+        let (hand_over, http) = state.into_request_parts();
         let tiers = Arc::clone(tiers);
         let page_id = page_id.clone();
         return LightAnswer::Served(Box::pin(async move {
-            let run = Arc::clone(state.hand_over.run());
-            let fetched = sent_with(&run, &state.hand_over, &state.http, &params).await?;
+            let run = Arc::clone(hand_over.run());
+            let fetched = sent_with(&run, &hand_over, &http, &params).await?;
             let request_id = tiers.next_light_request(&page_id)?;
             let stored = run
                 .files
@@ -679,7 +673,7 @@ fn answer_light(
             Ok(encoded(&response))
         }));
     }
-    if let Some(body) = state.stored_body {
+    if let Some(body) = state.into_stored_body() {
         return LightAnswer::Served(ready(Ok(encoded(&body))));
     }
     // Serve every other allowed row (`Read`, `Question`, `StateWait`,
@@ -699,7 +693,7 @@ async fn request(
     page: Arc<ServedPage>,
     params: PageRequestParams,
 ) -> Result<PageResponse, CallError> {
-    let files = page.document.run.files.clone();
+    let files = page.document().run.files.clone();
     let fetched = sent(&page, &params).await?;
     // Its answer changes the page, which would copy it while this call
     // held it.
@@ -720,13 +714,13 @@ async fn request(
 /// whose AI-use signals refuse the Run's Purpose, and `attempt_ended` once
 /// the attempt's lease ended.
 async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, CallError> {
-    sent_with(&page.document.run, &page.hand_over, &page.http, params).await
+    sent_with(&page.document().run, page.hand_over(), page.http(), params).await
 }
 
 async fn sent_with(
     run: &Arc<goodfetch_page::BrowserRun>,
     hand_over: &Arc<HandOver>,
-    http: &super::HttpTier,
+    http: &HttpTier,
     params: &PageRequestParams,
 ) -> Result<Fetched, CallError> {
     let max_redirects = params.max_redirects.unwrap_or(MAX_REDIRECTS);
@@ -806,7 +800,7 @@ async fn send_hop(
     run: &Arc<goodfetch_page::BrowserRun>,
     hand_over: &Arc<HandOver>,
     gate: &Gate,
-    http: &super::HttpTier,
+    http: &HttpTier,
     hop: &Hop,
     has_secrets: bool,
 ) -> Result<Fetched, CallError> {
@@ -837,13 +831,11 @@ async fn send_hop(
     // An Effect or Secret-bearing request a handler sends through
     // `page.request` never goes through a Fetch backend (ADRs 0092, 0104
     // and 0106).
-    let transport = if run.send_window.in_effect() || has_secrets {
-        http.engine_transport()
-    } else {
-        Arc::clone(&http.transport)
-    };
+    let bypass_backend = run.send_window.in_effect() || has_secrets;
     let sent = run.identity.clock().now();
-    let fetched = fetch(transport.as_ref(), hop, &http.bounds, &run.identity.clock()).await;
+    let fetched = http
+        .send_page_request(hop, &run.identity.clock(), bypass_backend)
+        .await;
     drop(permit);
     let fetched = fetched.map_err(FetchFailure::into_error)?;
     hand_over
@@ -955,40 +947,6 @@ async fn answered(
         fetched.headers,
         request_id,
     ))
-}
-
-/// The response from `url` with `status` and `headers`, whose body
-/// `response.body` reads under `request_id`, as a call answers it: its
-/// headers joined by name, as the browser joins them.
-pub(in crate::tiers) fn page_response(
-    url: &Url,
-    status: u16,
-    received: crate::headers::Headers,
-    request_id: String,
-) -> PageResponse {
-    let mut headers = BTreeMap::<String, String>::new();
-    for (name, value) in received {
-        headers
-            .entry(name)
-            .and_modify(|joined| {
-                joined.push_str(", ");
-                joined.push_str(&value);
-            })
-            .or_insert(value);
-    }
-    PageResponse {
-        url: url.to_string(),
-        status,
-        status_text: http::StatusCode::from_u16(status)
-            .ok()
-            .and_then(|status| status.canonical_reason())
-            .unwrap_or_default()
-            .to_owned(),
-        headers,
-        encoding: None,
-        request_id,
-        from_service_worker: false,
-    }
 }
 
 /// `navigation_failed` for a request to `url` that could not be sent.

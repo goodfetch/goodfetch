@@ -12,7 +12,7 @@ import { describe, expect } from "vitest";
 /** The hops the looping navigation followed before the browser's count stopped it. */
 const HOPS = Array.from({ length: 19 }, (_, hop) => `https://shop.test/loop/${hop + 1}`);
 
-describe("A Collie Connection on the Scripted engine", () => {
+describe("A Collie Connection on the Scripted engine", { tags: ["hermetic"] }, () => {
   test(
     "puts what a failed call gathered on its error's details and reads each field's own outcome",
     { tags: ["client_case/partial-results", "attached", "story:11-35"] },

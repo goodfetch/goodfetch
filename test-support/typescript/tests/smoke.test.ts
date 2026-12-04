@@ -89,37 +89,43 @@ function remoteChecks(runtime: string): string {
 }
 
 // The stand-ins are POSIX shell scripts, which Windows cannot spawn.
-describe.skipIf(process.platform === "win32")("the smoke-script runner's run", () => {
-  test("writes a case-log entry per script, runtime and mode, each checking the script's exit, and its Daemon's for a remote-Daemon script", async ({
-    processes,
-    testEnv,
-  }) => {
-    const log = join(testEnv.folder, "case-log.jsonl");
-    const bin = standIns(testEnv.folder);
+describe.skipIf(process.platform === "win32")(
+  "the smoke-script runner's run",
+  { tags: ["hermetic"] },
+  () => {
+    test("writes a case-log entry per script, runtime and mode, each checking the script's exit, and its Daemon's for a remote-Daemon script", async ({
+      processes,
+      testEnv,
+    }) => {
+      const log = join(testEnv.folder, "case-log.jsonl");
+      const bin = standIns(testEnv.folder);
 
-    const exit = await runSmoke(processes, "release-other", bin, log);
+      const exit = await runSmoke(processes, "release-other", bin, log);
 
-    expect(exit).toBe(1);
-    const runtimes = [hostRuntime(), "bun-1", "deno-2"];
-    expect(entries(log)).toEqual(
-      [
-        ...[
-          ["cancel-mid-run", false],
-          ["hello-refused", true],
-        ].flatMap(([id, passed]) =>
-          runtimes.flatMap((runtime) =>
-            ["attached", "daemon"].map(
-              (mode) => `${String(id)} ${runtime} ${mode} ${checks(runtime, passed === true)}`,
+      expect(exit).toBe(1);
+      const runtimes = [hostRuntime(), "bun-1", "deno-2"];
+      expect(entries(log)).toEqual(
+        [
+          ...[
+            ["cancel-mid-run", false],
+            ["hello-refused", true],
+          ].flatMap(([id, passed]) =>
+            runtimes.flatMap((runtime) =>
+              ["attached", "daemon"].map(
+                (mode) => `${String(id)} ${runtime} ${mode} ${checks(runtime, passed === true)}`,
+              ),
             ),
           ),
-        ),
-        ...runtimes.map((runtime) => `credits-released ${runtime} daemon ${remoteChecks(runtime)}`),
-      ].toSorted(),
-    );
-  });
-});
+          ...runtimes.map(
+            (runtime) => `credits-released ${runtime} daemon ${remoteChecks(runtime)}`,
+          ),
+        ].toSorted(),
+      );
+    });
+  },
+);
 
-describe("the smoke-script runner", () => {
+describe("the smoke-script runner", { tags: ["hermetic"] }, () => {
   test("reads each script's declared cases and remote Daemon", () => {
     const scripts = readSmokeScripts(join(FIXTURE, "scripts")).map(
       ({ name, cases, remoteDaemon }) => ({ name, cases, remoteDaemon }),

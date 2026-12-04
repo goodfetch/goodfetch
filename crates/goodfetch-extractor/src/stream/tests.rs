@@ -3,10 +3,6 @@
 //! them, with the same text and the same elements holding them, or
 //! answers nothing; and it answers for the documents whose tree it can
 //! vouch for.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "ADR 0138: a test's own parse, on no page's path"
-)]
 
 use std::fmt::Write as _;
 use std::sync::LazyLock;
@@ -15,46 +11,7 @@ use goodfetch_counted_work::{CountedWork, Row};
 use proptest::prelude::*;
 use rstest::rstest;
 
-use super::{Held, Query, StreamSelector, Streamed, Streaming};
-
-/// What the tree holds of each element `selector` matches in `html`, as a
-/// pass reads it.
-fn on_the_tree(html: &str, selector: &str) -> Vec<Streamed> {
-    let work = CountedWork::default();
-    let document = work.parse_html(Row::PageParses, html);
-    let matcher = work
-        .compile_selector(Row::PageSelectorCompilations, selector)
-        .expect("a selector of the test is CSS");
-    let held = |node: &dom_query::NodeRef<'_>| Held {
-        name: node
-            .node_name()
-            .map(|name| name.to_ascii_lowercase())
-            .unwrap_or_default(),
-        attributes: node
-            .attrs()
-            .iter()
-            .map(|attribute| {
-                (
-                    attribute.name.local.to_string(),
-                    attribute.value.to_string(),
-                )
-            })
-            .collect(),
-    };
-    document
-        .select_matcher(&matcher)
-        .nodes()
-        .iter()
-        .map(|node| Streamed {
-            held: std::iter::once(*node)
-                .chain(node.ancestors_it(None))
-                .filter(dom_query::NodeRef::is_element)
-                .map(|element| held(&element))
-                .collect(),
-            text: node.text().to_string(),
-        })
-        .collect()
-}
+use super::{DIFF_SELECTORS as SELECTORS, Query, StreamSelector, Streamed, Streaming, on_the_tree};
 
 /// What a pass reads of `html` for `selector` alone.
 fn streamed(html: &str, selector: &str) -> Option<Vec<Streamed>> {
@@ -78,19 +35,6 @@ fn page(head: &str, body: &str) -> String {
         "<!doctype html>\n<html lang=en><head><meta charset=utf-8>{head}</head>\n<body>{body}</body></html>\n"
     )
 }
-
-const SELECTORS: [&str; 10] = [
-    "*",
-    "a[href]",
-    "h1",
-    "[aria-controls]",
-    "meta[name]",
-    "body",
-    "li:nth-child(2) a",
-    ".nav a",
-    "a[href^=\"/p\"]",
-    "title",
-];
 
 /// The extractor's own fixtures, its fuzz seeds and the documents whose
 /// tree differs from a stack of start and end tags.
@@ -166,11 +110,16 @@ fn corpus() -> Vec<(String, bool)> {
         refused(page("", "<noscript><a href=/x>x</a></noscript>")),
         refused(page("", "<template><a href=/x>x</a></template>")),
         refused(page("", "<select><option>a<a href=/x>x</a></select>")),
-        // Quirks mode, an implied `<head>` or `<body>`, text in the head.
+        // Quirks mode, an implied `<head>` or `<body>`, text in the head, and
+        // documents ending before `<body>` where EOF implies missing elements.
         refused("<html><head></head><body><a href=/x>x</a></body></html>".to_owned()),
         refused("<!doctype html><a href=/x>x</a>".to_owned()),
         refused("<!doctype html><html><head><title>t</title><body><a href=/x>x</a></body></html>".to_owned()),
         refused("<!doctype html><html><head>text</head><body></body></html>".to_owned()),
+        refused("<!doctype html>\n".to_owned()),
+        refused("<!doctype html><html>".to_owned()),
+        refused("<!doctype html><html><head><title>t</title>".to_owned()),
+        refused("<!doctype html><html><head></head>".to_owned()),
         // An element after `</body>`, and HTML or a link inside SVG.
         refused("<!doctype html><html><head></head><body></body><a href=/x>x</a></html>".to_owned()),
         refused(page("", "<svg><a href=/x>x</a></svg>")),
@@ -290,11 +239,16 @@ fn large_page() -> String {
     )
 }
 
+/// Shared compiled selectors for the chunk and differential tests so proptest
+/// cases reuse one `StreamSelector` set per process instead of recompiling all
+/// 10 selectors on every case.
+static CHUNKS: LazyLock<Chunks> = LazyLock::new(Chunks::new);
+
 /// The large page and what one pass reads of it whole, read once for every
 /// case (#2776).
 static LARGE_PAGE: LazyLock<(String, Option<Vec<Vec<Streamed>>>)> = LazyLock::new(|| {
     let html = large_page();
-    let whole = Chunks::new().read(&html, &[]);
+    let whole = CHUNKS.read(&html, &[]);
     (html, whole)
 });
 
@@ -324,7 +278,7 @@ fn the_large_page_cut_at(cuts: &[prop::sample::Index]) -> Result<(), TestCaseErr
     let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(html.len() + 1)).collect();
     cuts.sort_unstable();
     prop_assert!(whole.is_some());
-    prop_assert_eq!(&Chunks::new().read(html, &cuts), whole);
+    prop_assert_eq!(&CHUNKS.read(html, &cuts), whole);
     Ok(())
 }
 
@@ -423,4 +377,250 @@ fn a_selector_lol_html_does_not_read_has_none() {
     let work = CountedWork::default();
     assert!(StreamSelector::of("h1 + p", &work).is_none());
     assert!(StreamSelector::of("a[href]", &work).is_some());
+}
+
+// Replay all committed seeds and past crashers for the streaming HTML
+// differential fuzz target (ADR 0067; spec #4191 / #4228).
+goodfetch_test_support::fuzz_replay!(crate::fuzz_stream_differential, "fuzz/stream_differential");
+
+/// Safe text fragments mixing ASCII, multi-byte UTF-8, character references,
+/// and CRLF for well-formed HTML5 differential generation.
+fn utf8_text_atom() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec![
+        "alpha",
+        "Café",
+        "漢字",
+        "🦀",
+        "naïve—end",
+        "Fish &amp; chips",
+        "&quot;ü&quot;",
+        "&#x41;",
+        "line1\r\nline2",
+        "  spaced\ttext ",
+    ])
+}
+
+/// Generates well-formed HTML5 body blocks that `Streaming` must vouch for,
+/// exercising headings, links, nav lists, controls, pre/textarea, scripts,
+/// comments, and tables with multi-byte UTF-8 and character references.
+fn well_formed_block() -> impl Strategy<Value = String> {
+    prop_oneof![
+        utf8_text_atom().prop_map(|t| format!("<h1>{t}</h1>")),
+        (0_u8..16, utf8_text_atom()).prop_map(|(i, t)| format!(
+            "<div class=\"nav\"><ul><li><a href=\"/p/{i}\">{t}</a></li><li><a href=\"/p/{i}/next\" aria-controls=\"p{i}\">More {t}</a></li></ul></div>"
+        )),
+        (utf8_text_atom(), utf8_text_atom()).prop_map(|(a, b)| format!(
+            "<section><p>{a}</p><!-- </p> {b} --><pre>\n{b}\n</pre></section>"
+        )),
+        utf8_text_atom().prop_map(|t| format!(
+            "<table><tbody><tr><td><a href=\"/p/cell\">{t}</a></td></tr></tbody></table>"
+        )),
+        utf8_text_atom().prop_map(|t| format!(
+            "<textarea>\n</a> {t}</textarea><script>var x = '</div>';</script>"
+        )),
+        (0_u8..8, utf8_text_atom()).prop_map(|(i, t)| format!(
+            "<button aria-controls=\"panel-{i}\">{t}</button><a HREF=\"/p/u/{i}\" href=\"/dup\" title=\"&quot;x&quot;\">{t}</a>"
+        )),
+    ]
+}
+
+/// Generates a well-formed HTML5 page guaranteed to contain at least one `h1`
+/// and one `a[href="/p/..."]` so streaming differential checks are non-vacuous.
+fn well_formed_html_strategy() -> impl Strategy<Value = String> {
+    (
+        prop::sample::select(vec!["", " ", "\n\t \r\x0C"]),
+        prop::sample::select(vec!["<!doctype html>", "<!DOCTYPE HTML>"]),
+        utf8_text_atom(),
+        utf8_text_atom(),
+        prop::collection::vec(well_formed_block(), 1..6),
+    )
+        .prop_map(|(ws, doctype, title, lead, blocks)| {
+            let body = blocks.concat();
+            format!(
+                "{ws}{doctype}\n<html lang=en><head><meta charset=utf-8><meta name=\"robots\" content=\"index\"><title>{title}</title></head><body><h1>{lead}</h1><div class=nav><ul><li><a href=\"/p/root\">{lead}</a></li><li><a href=\"/p/second\">{title}</a></li></ul></div>{body}</body></html>"
+            )
+        })
+}
+
+/// Adversarial HTML5 fragments mixing well-formed elements, unclosed tags,
+/// fostered tables, rawtext/rcdata, foreign elements, stray end tags,
+/// character references in attributes, multi-byte UTF-8, and NUL bytes.
+fn adversarial_fragment() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec![
+        "<a href=\"/p/ok\">ok 🦀</a>",
+        "<h1>Head 漢字</h1>",
+        "<p>unclosed<p>second",
+        "<ul><li>a<li><a href=/p/x>b</a></ul>",
+        "<a href=/1>outer<a href=/2>inner</a>",
+        "<table><tr><td>implied tbody</td></tr></table>",
+        "<table><a href=/p/foster>foster</a><tbody></tbody></table>",
+        "<noscript><a href=/p/ns>ns</a></noscript>",
+        "<template><a href=/p/tpl>tpl</a></template>",
+        "<select><option>a<a href=/p/sel>s</a></select>",
+        "<svg viewBox=\"0 0 1 1\"><title>svg</title><path d=\"M0\"/></svg>",
+        "<svg><p>breakout</p></svg>",
+        "<math><mi>x</mi></math>",
+        "<xmp><a href=/p/xmp>raw</a></xmp>",
+        "<iframe><a href=/p/if>raw</a></iframe>",
+        "<plaintext><a href=/p/pt>plain",
+        "<style>.a { content: '</div>'; }</style>",
+        "<script>var s = '</a>';</script>",
+        "<pre>\r\nline</pre>",
+        "<textarea>\n</p></textarea>",
+        "<div/><a href=/p/self>after</a>",
+        "<br></br>",
+        "</span>",
+        "</p>",
+        "<b><p>a</b>b</p>",
+        "<a href=/p/aa><b>x</a>y</b>",
+        "<noembed><a href=/p/ne>ne</a></noembed>",
+        "<noframes><a href=/p/nf>nf</a></noframes>",
+        "<listing>\nline</listing>",
+        "<iframe src=\"/x\"><a href=/p/if2>raw</a></iframe>",
+        "<ul class=\"nav&#32;x\"><li><a href=/p/ent>ent</a></li></ul>",
+        "<a href=\"/p/nul\">\0</a>",
+        "<!-- </p> </a> -->",
+        "Café 漢字 🦀 &amp; &copy &#x41;",
+    ])
+}
+
+/// Generates adversarial HTML5 documents with optional doctypes and wrappers.
+fn adversarial_html_strategy() -> impl Strategy<Value = String> {
+    (0_u8..4, prop::collection::vec(adversarial_fragment(), 1..8)).prop_map(|(wrapper, frags)| {
+        let inner = frags.concat();
+        match wrapper {
+            0 => page("<title>Adv</title>", &inner),
+            1 => format!("<!doctype html><html><head></head><body>{inner}</body></html>"),
+            2 => format!("<html><head></head><body>{inner}</body></html>"),
+            _ => inner,
+        }
+    })
+}
+
+/// Checks one document against `on_the_tree` and arbitrary byte-level chunk cuts.
+fn verify_differential_with_cuts(
+    html: &str,
+    cut_indices: &[prop::sample::Index],
+    must_stream_non_empty: bool,
+) -> Result<(bool, bool), TestCaseError> {
+    let chunks = &*CHUNKS;
+    let mut cuts: Vec<usize> = cut_indices
+        .iter()
+        .map(|cut| cut.index(html.len() + 1))
+        .collect();
+    cuts.sort_unstable();
+
+    let whole = chunks.read(html, &[]);
+    let chunked = chunks.read(html, &cuts);
+    prop_assert_eq!(
+        &chunked,
+        &whole,
+        "chunk cuts {:?} diverged on {:?}",
+        cuts,
+        html
+    );
+
+    if let Some(results) = whole {
+        let mut saw_non_empty = false;
+        for (at, (&selector, streamed_matches)) in SELECTORS.iter().zip(&results).enumerate() {
+            let mut expected = on_the_tree(html, selector);
+            if at % 2 == 1 {
+                expected.truncate(1);
+            }
+            prop_assert_eq!(
+                streamed_matches,
+                &expected,
+                "selector `{}` (first={}) diverged on {:?}",
+                selector,
+                at % 2 == 1,
+                html
+            );
+            if !streamed_matches.is_empty() {
+                saw_non_empty = true;
+            }
+        }
+        if must_stream_non_empty {
+            // Index 1 is `a[href]` and index 2 is `h1`.
+            prop_assert!(
+                !results[1].is_empty() && !results[2].is_empty(),
+                "well-formed differential test must produce non-vacuous matches on {:?}",
+                html
+            );
+        }
+        Ok((true, saw_non_empty))
+    } else {
+        prop_assert!(
+            !must_stream_non_empty,
+            "well-formed HTML5 page was unexpectedly refused by Streaming: {:?}",
+            html
+        );
+        Ok((false, false))
+    }
+}
+
+proptest! {
+    #![proptest_config(goodfetch_test_support::proptest_config())]
+
+    /// Arbitrary well-formed HTML5 documents cut at arbitrary byte boundaries
+    /// (including mid-UTF-8, mid-tag, and mid-entity) stream non-vacuously and
+    /// match the parsed html5ever DOM tree on every selector (#4228).
+    #[test]
+    fn arbitrary_well_formed_html_streams_non_vacuously_and_matches_tree(
+        html in well_formed_html_strategy(),
+        cuts in prop::collection::vec(any::<prop::sample::Index>(), 1..24),
+    ) {
+        let (streamed, non_empty) = verify_differential_with_cuts(&html, &cuts, true)?;
+        prop_assert!(streamed && non_empty);
+    }
+
+    /// Arbitrary malformed and adversarial HTML5 inputs cut at arbitrary byte
+    /// boundaries are chunk-invariant and either match the parsed html5ever DOM
+    /// tree on every selector or refuse cleanly (#4228).
+    #[test]
+    fn arbitrary_adversarial_html_matches_tree_or_refuses_and_is_chunk_invariant(
+        html in adversarial_html_strategy(),
+        cuts in prop::collection::vec(any::<prop::sample::Index>(), 1..24),
+    ) {
+        let _ = verify_differential_with_cuts(&html, &cuts, false)?;
+    }
+}
+
+/// Non-vacuity proof: seeded samples from the adversarial generator exercise
+/// BOTH accepted non-empty streaming matches AND clean refusals (#4228).
+#[test]
+fn adversarial_differential_generator_exercises_both_accepted_and_refused_paths() {
+    use proptest::strategy::ValueTree as _;
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let strategy = (
+        adversarial_html_strategy(),
+        prop::collection::vec(any::<prop::sample::Index>(), 1..16),
+    );
+    let mut accepted_non_empty = 0_usize;
+    let mut refused = 0_usize;
+    for _ in 0..128 {
+        let (html, cuts) = strategy
+            .new_tree(&mut runner)
+            .expect("adversarial strategy generates a value")
+            .current();
+        let (streamed, non_empty) = verify_differential_with_cuts(&html, &cuts, false)
+            .expect("adversarial sample matches tree or refuses cleanly");
+        if streamed && non_empty {
+            accepted_non_empty += 1;
+        } else if !streamed {
+            refused += 1;
+        }
+    }
+    assert!(
+        accepted_non_empty > 0,
+        "adversarial differential generator never exercised accepted non-empty streaming"
+    );
+    assert!(
+        refused > 0,
+        "adversarial differential generator never exercised streaming refusal"
+    );
 }

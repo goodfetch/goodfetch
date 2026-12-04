@@ -92,8 +92,16 @@ impl CdpPage {
     ///
     /// When the frame or its document went.
     pub(crate) async fn guard_world(&self, frame: &str) -> Result<i64, NotTaken> {
-        self.isolated_world((self.page.session(), frame), GUARD_WORLD)
-            .await
+        let made = self
+            .page
+            .command(&page::CreateIsolatedWorldParams {
+                frame_id: frame.to_owned(),
+                world_name: Some(GUARD_WORLD.to_owned()),
+                grant_univeral_access: None,
+                content_security_policy: None,
+            })
+            .await?;
+        Ok(made.execution_context_id)
     }
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
@@ -116,10 +124,31 @@ impl CdpPage {
             .page
             .command(&world::call_typed::<_, R>(function, argument, context))
             .await?;
-        Ok(match called.exception_details {
-            Some(thrown) => Err(Thrown(thrown.text)),
-            None => Ok(called.result.value),
-        })
+        Ok(typed_call_outcome(called))
+    }
+
+    /// As [`Self::call_in_world`], targeting `session` (the page's main target
+    /// or an attached child-frame OOPIF target).
+    ///
+    /// # Errors
+    ///
+    /// When the world's document went, `session`'s target went, or the answer
+    /// does not decode as `R`.
+    pub(crate) async fn call_in_world_on<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        session: &super::TargetSession,
+        context: i64,
+        function: &str,
+        argument: &A,
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
+        let called = self
+            .page
+            .command_on(
+                session,
+                &world::call_typed::<_, R>(function, argument, context),
+            )
+            .await?;
+        Ok(typed_call_outcome(called))
     }
 
     /// Evaluates the guard helper bundle `expression` once in `context`
@@ -137,6 +166,23 @@ impl CdpPage {
         let outcome = self
             .page
             .command(&world::evaluate_handle(expression, context))
+            .await?;
+        Ok(match outcome.exception_details {
+            Some(thrown) => Err(Thrown(thrown.text)),
+            None => Ok(outcome.result.object_id),
+        })
+    }
+
+    /// As [`Self::install_guard_bundle`], targeting `session`.
+    pub(crate) async fn install_guard_bundle_on(
+        &self,
+        session: &super::TargetSession,
+        context: i64,
+        expression: &str,
+    ) -> Result<Result<Option<String>, Thrown>, NotTaken> {
+        let outcome = self
+            .page
+            .command_on(session, &world::evaluate_handle(expression, context))
             .await?;
         Ok(match outcome.exception_details {
             Some(thrown) => Err(Thrown(thrown.text)),
@@ -168,15 +214,31 @@ impl CdpPage {
                 await_promise,
             ))
             .await?;
-        Ok(match called.exception_details {
-            Some(thrown) => Err(Thrown(thrown.text)),
-            None => Ok(called.result.value),
-        })
+        Ok(typed_call_outcome(called))
+    }
+
+    /// As [`Self::call_on_handle`], targeting `session`.
+    pub(crate) async fn call_on_handle_on<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        session: &super::TargetSession,
+        object_id: &str,
+        function: &str,
+        argument: &A,
+        await_promise: bool,
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
+        let called = self
+            .page
+            .command_on(
+                session,
+                &world::call_handle_typed::<_, R>(object_id, function, argument, await_promise),
+            )
+            .await?;
+        Ok(typed_call_outcome(called))
     }
 
     /// Invokes the zero-argument `function` on the kept remote-object handle
-    /// `object_id`, decoding its value straight into `R` from the CDP frame's
-    /// bytes, or answering what it threw.
+    /// `object_id` on the page's own target, decoding its value straight into
+    /// `R` from the CDP frame's bytes, or answering what it threw.
     ///
     /// # Errors
     ///
@@ -196,10 +258,32 @@ impl CdpPage {
                 await_promise,
             ))
             .await?;
-        Ok(match called.exception_details {
-            Some(thrown) => Err(Thrown(thrown.text)),
-            None => Ok(called.result.value),
-        })
+        Ok(typed_call_outcome(called))
+    }
+
+    /// Invokes the zero-argument `function` on the kept remote-object handle
+    /// `object_id` on `session`, decoding its value straight into `R` from the
+    /// CDP frame's bytes, or answering what it threw.
+    ///
+    /// # Errors
+    ///
+    /// When the handle's document went, the handle is stale, `session`'s target
+    /// went, or the answer does not decode as `R`.
+    pub(crate) async fn call_on_handle_no_args_on<R: DeserializeOwned>(
+        &self,
+        session: &super::TargetSession,
+        object_id: &str,
+        function: &str,
+        await_promise: bool,
+    ) -> Result<Result<Option<R>, Thrown>, NotTaken> {
+        let called = self
+            .page
+            .command_on(
+                session,
+                &world::call_handle_no_args_typed::<R>(object_id, function, await_promise),
+            )
+            .await?;
+        Ok(typed_call_outcome(called))
     }
 
     /// Makes the page functions' world in the main frame's current
@@ -352,5 +436,12 @@ impl CdpPage {
             )
             .await
             .map(drop)
+    }
+}
+
+fn typed_call_outcome<R>(called: world::TypedCallReturns<R>) -> Result<Option<R>, Thrown> {
+    match called.exception_details {
+        Some(thrown) => Err(Thrown(thrown.text)),
+        None => Ok(called.result.value),
     }
 }

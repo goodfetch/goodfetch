@@ -32,7 +32,7 @@ function traces(folder: string): string[] {
     .map((path) => path.split(sep).join("/"));
 }
 
-describe("the Playwright configuration", () => {
+describe("the Playwright configuration", { tags: ["browser"] }, () => {
   test("keeps a failed test's trace beside the JUnit file, and a passing test's none", async ({
     processes,
   }) => {

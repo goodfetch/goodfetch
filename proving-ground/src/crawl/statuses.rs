@@ -46,6 +46,12 @@ pub(super) struct State {
     loops: Counts,
 }
 
+impl State {
+    pub(super) fn reset(&self) {
+        self.loops.reset();
+    }
+}
+
 fn article_id(number: u64) -> String {
     format!("A-{number:04}")
 }

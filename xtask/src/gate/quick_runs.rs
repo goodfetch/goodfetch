@@ -27,8 +27,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 
-use super::plan::{GateRun, Layer, Outcome, past_max_age, short};
-use super::{Status, host, lint};
+use super::plan::{GateRun, Layer, Outcome, Status, past_max_age, short};
+use super::{host, lint};
 use crate::environment::Environment;
 use crate::{git, github, output};
 
@@ -37,6 +37,13 @@ const FILE: &str = "quick-runs";
 
 /// The unit of `just quick all`, which reads no base.
 const ALL: &str = "just-quick-all";
+
+/// `just quick` records strictly `pass` or `fail` (never `waived`, `E7`).
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum QuickStatus {
+    Pass,
+    Fail,
+}
 
 /// `xtask gate quick`'s commands.
 #[derive(clap::Subcommand)]
@@ -60,7 +67,7 @@ pub(crate) enum Command {
         #[arg(long, value_enum)]
         by: Layer,
         #[arg(long, value_enum)]
-        status: Status,
+        status: QuickStatus,
     },
 }
 
@@ -163,18 +170,27 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 unit: found.unit,
                 head: git::commit(root, &key.head)?,
                 outcome: Outcome {
-                    green: status == Status::Pass,
+                    status: match status {
+                        QuickStatus::Pass => Status::Pass,
+                        QuickStatus::Fail => Status::Fail,
+                    },
                     origin: String::new(),
                     tree: found.tree,
                     at: key.now,
                     by,
                     earned_on: None,
+                    content_key: None,
+                    scoped_from: None,
                 },
             };
             output::append(&records.join(FILE), &line(&run))?;
             output::line(&format!(
                 "`just quick` recorded its {} run on tree {} by {} in {}.",
-                if run.outcome.green { "green" } else { "red" },
+                if run.outcome.status.is_pass() {
+                    "green"
+                } else {
+                    "red"
+                },
                 short(&run.outcome.tree),
                 by.name(),
                 records.join(FILE).display(),
@@ -244,7 +260,7 @@ fn held<'a>(
                 short(&key.tree)
             )
         })?;
-    if !latest.outcome.green {
+    if !latest.outcome.status.is_pass() {
         return Err(format!(
             "its latest run on tree {}, by {} on {}, was red",
             short(&key.tree),
@@ -267,7 +283,11 @@ fn line(run: &QuickRun) -> String {
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         run.host,
         run.unit,
-        if run.outcome.green { "pass" } else { "fail" },
+        if run.outcome.status.is_pass() {
+            "pass"
+        } else {
+            "fail"
+        },
         run.head,
         run.outcome.tree,
         run.outcome.at,
@@ -285,9 +305,9 @@ fn parse(text: &str) -> Result<Vec<QuickRun>> {
                     "a run's line is `<host>\\t<unit>\\t<status>\\t<head>\\t<tree>\\t<time>\\t<layer>`, not {line:?}"
                 );
             };
-            let green = match *status {
-                "pass" => true,
-                "fail" => false,
+            let status = match *status {
+                "pass" => Status::Pass,
+                "fail" => Status::Fail,
                 other => bail!("the status of {unit} is pass or fail, not {other}"),
             };
             Ok(QuickRun {
@@ -295,7 +315,7 @@ fn parse(text: &str) -> Result<Vec<QuickRun>> {
                 unit: (*unit).to_owned(),
                 head: (*head).to_owned(),
                 outcome: Outcome {
-                    green,
+                    status,
                     origin: (*head).to_owned(),
                     tree: (*tree).to_owned(),
                     at: at
@@ -304,6 +324,8 @@ fn parse(text: &str) -> Result<Vec<QuickRun>> {
                     by: Layer::from_name(by)
                         .with_context(|| format!("{unit} names no layer the gate knows: {by:?}"))?,
                     earned_on: None,
+                    content_key: None,
+                    scoped_from: None,
                 },
             })
         })
@@ -331,6 +353,7 @@ pub(crate) fn as_gate_runs(runs: Vec<QuickRun>) -> Vec<GateRun> {
             host: run.host,
             units: BTreeMap::from([(run.unit, run.outcome)]),
             earned: BTreeMap::new(),
+            closed: true,
         })
         .collect()
 }
@@ -338,7 +361,7 @@ pub(crate) fn as_gate_runs(runs: Vec<QuickRun>) -> Vec<GateRun> {
 #[cfg(test)]
 mod tests {
     use super::{Key, QuickRun, held, line, parse};
-    use crate::gate::plan::{Layer, MAX_AGE, Outcome};
+    use crate::gate::plan::{Layer, MAX_AGE, Outcome, Status};
 
     const AT: u64 = 1_800_000_000;
 
@@ -348,12 +371,14 @@ mod tests {
             unit: unit.to_owned(),
             head: "head".to_owned(),
             outcome: Outcome {
-                green,
+                status: if green { Status::Pass } else { Status::Fail },
                 origin: "head".to_owned(),
                 tree: "tree".to_owned(),
                 at,
                 by,
                 earned_on: None,
+                content_key: None,
+                scoped_from: None,
             },
         }
     }
@@ -413,5 +438,7 @@ mod tests {
         assert_eq!(parse(&line(&written)).unwrap(), [written]);
         assert!(parse("host\tjust-quick-all\tpass\thead\ttree\tnoon\tquick\n").is_err());
         assert!(parse("host\tjust-quick-all\tpass\n").is_err());
+        // quick-runs stays strictly pass/fail and refuses `waived` (`E7`).
+        assert!(parse("host\tjust-quick-all\twaived\thead\ttree\t1800000000\tquick\n").is_err());
     }
 }

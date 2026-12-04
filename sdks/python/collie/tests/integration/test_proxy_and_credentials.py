@@ -16,6 +16,7 @@ TypeScript's `proxy-and-credentials.test.ts` is its twin (issue 1322).
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -249,16 +250,24 @@ class TestProxyAndCredentialsOnProvingGround:
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Verify proxy+bypass, Basic auth domains, empty domains, and zero leaks."""
+        home = env.get("GOODFETCH_HOME")
+        assert home is not None, "GOODFETCH_HOME must be set"
+        # ADR 0092: `session.http_credentials` answers only HTTPS challenges; trust
+        # the Proving ground's CA for `statuses.test`.
+        config_path = Path(home) / "0.0" / "configuration.toml"
+        ca = json.dumps(str(proving_ground.ca))
+        with config_path.open("a", encoding="utf-8") as handle:
+            handle.write(f'\ntls.trusted_cas."statuses.test" = [{ca}]\n')
+
         proxy_addr = proving_ground.fixtures.proxies["residential"]
         proxy_user = proving_ground.fixtures.proxy_credentials.username
         proxy_pass = proving_ground.fixtures.proxy_credentials.password
 
+        port = proving_ground.address.rpartition(":")[2]
         proxied_url = proving_ground.url("catalog.test", "/")
         bypassed_url = proving_ground.url("scope.test", "/storage?mark=py1322")
-        auth_listed_url = proving_ground.url("statuses.test", "/errors/401?case=listed")
-        auth_unlisted_url = proving_ground.url(
-            "statuses.test", "/errors/401?case=unlisted"
-        )
+        auth_listed_url = f"https://statuses.test:{port}/errors/401?case=listed"
+        auth_unlisted_url = f"https://statuses.test:{port}/errors/401?case=unlisted"
 
         collie_env = {
             **env,
@@ -353,7 +362,8 @@ class TestProxyAndCredentialsOnProvingGround:
 
         def _has_basic_auth(target: str) -> bool:
             for req in requests:
-                if req.get("host") == "statuses.test" and req.get("target") == target:
+                host = str(req.get("host", "")).split(":", 1)[0]
+                if host == "statuses.test" and req.get("target") == target:
                     headers = cast("Sequence[Sequence[str]]", req.get("headers", ()))
                     if any(
                         name.lower() == "authorization" and value.startswith("Basic ")

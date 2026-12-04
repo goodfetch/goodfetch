@@ -14,7 +14,7 @@ import { describe, expect, vi } from "vitest";
 /** The token both scripts' `hello` carries. */
 const TOKEN = "remote-daemon-token";
 
-describe("a Connection to a remote Daemon whose link drops", () => {
+describe("a Connection to a remote Daemon whose link drops", { tags: ["hermetic"] }, () => {
   test(
     "reaches the Daemon again and resubscribes after the last event it read, so its listener loses none",
     { tags: ["story:11-6"] },

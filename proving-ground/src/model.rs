@@ -223,6 +223,11 @@ impl FakeModel {
         }
     }
 
+    /// Clears recorded model calls for a fresh attempt.
+    pub(crate) fn reset(&self) {
+        self.calls.lock().clear();
+    }
+
     /// The calls answered so far, as JSON: `{"calls": […]}`.
     pub(crate) fn document(&self) -> Vec<u8> {
         serde_json::to_vec(&json!({ "calls": &*self.calls.lock() }))

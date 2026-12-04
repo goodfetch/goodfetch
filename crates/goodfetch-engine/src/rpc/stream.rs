@@ -76,10 +76,10 @@ async fn subscribe(
                     .await?;
                 let mut pending = std::collections::VecDeque::new();
                 loop {
-                    let credits = stream.credits.spend(MAX_BATCH).await;
+                    let credits = stream.spend(MAX_BATCH).await;
                     if pending.is_empty() {
                         let Some(batch) = rx.recv().await else {
-                            stream.credits.refund(credits);
+                            stream.refund(credits);
                             return Ok(SubscriptionEnded::default());
                         };
                         pending.extend(batch);
@@ -92,7 +92,7 @@ async fn subscribe(
                         record_event(&ev.event);
                         out.push(ev);
                     }
-                    stream.credits.refund(credits.saturating_sub(out.len()));
+                    stream.refund(credits.saturating_sub(out.len()));
                     if out.is_empty() {
                         continue;
                     }
@@ -120,11 +120,11 @@ async fn subscribe(
         return Ok(SubscriptionEnded::default());
     };
     loop {
-        let credits = stream.credits.spend(MAX_BATCH).await;
+        let credits = stream.spend(MAX_BATCH).await;
         let Some(events) = subscription.next(credits).await else {
             return Ok(SubscriptionEnded::default());
         };
-        stream.credits.refund(credits.saturating_sub(events.len()));
+        stream.refund(credits.saturating_sub(events.len()));
         if !send_events(stream, events).await {
             return Ok(SubscriptionEnded::default());
         }

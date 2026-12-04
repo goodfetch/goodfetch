@@ -41,6 +41,7 @@ target=x86_64-pc-windows-msvc
 
 if [[ "${1:-}" == in-container ]]; then
   shift
+  trap 'sccache --stop-server >/dev/null 2>&1 || true' EXIT
   packages=(--workspace)
   [[ $# -eq 0 ]] || packages=()
   for package in "$@"; do packages+=(-p "$package"); done
@@ -114,6 +115,11 @@ common=$(git rev-parse --path-format=absolute --git-common-dir)
 environment=(--env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0='*'
   --env CARGO_TARGET_DIR=/var/tmp/target --env CARGO_INCREMENTAL=0 --env "GOODFETCH_WINE_SKIPS=$wine_skips")
 [[ -z "${CARGO_BUILD_JOBS:-}" ]] || environment+=(--env "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
+# shellcheck source=ci/windows/sccache-env.sh
+source "$root/ci/windows/sccache-env.sh"
+while IFS= read -r -d '' sccache_arg; do
+  environment+=("$sccache_arg")
+done < <(windows_sccache_container_args "$root")
 # Windows' copies of the pinned Toxiproxy and Claude Code, which tests under
 # Wine start, fetched beside this machine's (`just fetch`) and read through
 # Wine's drive path; they test nothing, so their fetch may retry (ADR 0064).

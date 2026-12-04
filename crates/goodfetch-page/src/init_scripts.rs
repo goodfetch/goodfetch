@@ -157,22 +157,29 @@ impl InitScripts {
     ) -> impl Future<Output = Result<Registered, CallError>> + Send + use<> {
         let (answer, answered) = oneshot::channel::<Result<Registered, CallError>>();
         let (scripts, page_id) = (self.clone(), page_id.clone());
+        let stopping = self.shared.run.owner().child_token();
         self.shared.run.spawn(async move {
-            let registered = async {
-                let script = scripts
-                    .shared
-                    .cdp
-                    .add_init_script(source.clone(), PAGE_ADD_INIT_SCRIPT.name)
-                    .await?;
-                // The page's out-of-process iframes take it too.
-                let key = scripts.add(script, source, &page_id).await;
-                Ok::<_, CallError>(Registered {
-                    scripts,
-                    key,
-                    page_id,
-                })
-            }
-            .await;
+            let registered = tokio::select! {
+                biased;
+                () = stopping.cancelled() => {
+                    drop(pending);
+                    return;
+                }
+                registered = async {
+                    let script = scripts
+                        .shared
+                        .cdp
+                        .add_init_script(source.clone(), PAGE_ADD_INIT_SCRIPT.name)
+                        .await?;
+                    // The page's out-of-process iframes take it too.
+                    let key = scripts.add(script, source, &page_id).await;
+                    Ok::<_, CallError>(Registered {
+                        scripts,
+                        key,
+                        page_id,
+                    })
+                } => registered,
+            };
             drop(answer.send(registered));
             drop(pending);
         });
@@ -198,8 +205,13 @@ impl InitScripts {
         }
         let leaving = self.begin();
         let scripts = self.clone();
+        let stopping = self.shared.run.owner().child_token();
         self.shared.run.spawn(async move {
-            join_all(earlier.into_values().map(|live| scripts.removed(live))).await;
+            tokio::select! {
+                biased;
+                () = stopping.cancelled() => {}
+                _ = join_all(earlier.into_values().map(|live| scripts.removed(live))) => {}
+            }
             drop(leaving);
         });
     }

@@ -17,12 +17,11 @@
 //! - pytest: pytest-repeat's `--count`, with the tests' node IDs (a
 //!   parameterized case's, one per run).
 //!
-//! The stress run stops at the end of its first red iteration (ADR 0064's
-//! amendment of 2026-10-28): with `--until-red`, nextest's commands run one
-//! iteration each (`--stress-count=1`), and the recipe runs them `count`
-//! times, stopping after a red one. nextest itself has no such stop: its
-//! `--max-fail` ends a stress run in the middle of the iteration that
-//! reaches it.
+//! The stress run stops on failure (ADR 0064's amendments of 2026-10-28 and
+//! 2026-12-02, `#4368`): with `--until-red`, nextest runs all `count`
+//! iterations natively in one command (`--fail-fast --stress-count=<count>`)
+//! instead of looping serial single-iteration invocations, and the recipe
+//! skips any remaining batch or runner once a command goes red.
 //!
 //! A runner's command runs in batches when its arguments would pass the
 //! operating system's limits ([`Limits`]): each batch has the same counts
@@ -42,7 +41,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use crate::environment::Environment;
 use crate::output;
 use crate::quarantine;
-use crate::runners::{self, Runner, TestId, alternation};
+use crate::runners::{self, Runner, TestId};
 
 /// The tests to repeat: the given ones, or the oldest quarantined ones.
 pub(crate) enum Selection {
@@ -68,7 +67,7 @@ impl Limits {
     /// process's environment, whose variables take `environment` bytes. The
     /// other halves cover the command's own words and the variables that
     /// Cargo, pnpm and uv add before the runner starts.
-    fn of_host(environment: usize) -> Result<Self> {
+    pub(crate) fn of_host(environment: usize) -> Result<Self> {
         let output = Command::new("getconf")
             .arg("ARG_MAX")
             .output()
@@ -91,21 +90,19 @@ impl Limits {
 
 /// The bytes `argument` takes in the area `execve` copies: its text, its
 /// terminating NUL and its pointer.
-fn footprint(argument: &str) -> usize {
+pub(crate) fn footprint(argument: &str) -> usize {
     argument.len() + 1 + size_of::<usize>()
 }
 
 /// How a runner's arguments select its tests.
-enum Selecting<'a> {
+enum Selecting {
     /// Patterns, each `before`, the tests' alternatives joined by
-    /// `separator`, then `after`; a test runs when it matches one. A command
-    /// takes at most `per_command` of them (nextest takes several
-    /// filtersets, Vitest and Playwright one pattern).
+    /// `separator`, then `after`; a test runs when it matches one (nextest
+    /// takes several filtersets per command).
     Patterns {
-        before: &'a str,
+        before: &'static str,
         separator: &'static str,
         after: &'static str,
-        per_command: Option<usize>,
     },
     /// Each alternative is an argument (pytest's node IDs).
     Each,
@@ -148,33 +145,28 @@ fn patterns(
 fn batches(
     fixed: &[String],
     alternatives: Vec<String>,
-    selecting: &Selecting<'_>,
+    selecting: &Selecting,
     limits: Limits,
 ) -> Result<Vec<Vec<String>>> {
     let base: usize = fixed.iter().map(|argument| footprint(argument)).sum();
-    let (selecting_arguments, per_command) = match *selecting {
-        Selecting::Each => (alternatives, None),
+    let selecting_arguments = match *selecting {
+        Selecting::Each => alternatives,
         Selecting::Patterns {
             before,
             separator,
             after,
-            per_command,
         } => {
             let room = limits
                 .argument
                 .min(limits.command.saturating_sub(base + 1 + size_of::<usize>()));
-            (
-                patterns(alternatives, (before, separator, after), room)?,
-                per_command,
-            )
+            patterns(alternatives, (before, separator, after), room)?
         }
     };
     let mut commands = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut size = base;
     for argument in selecting_arguments {
-        let full = per_command.is_some_and(|most| current.len() == most);
-        if !current.is_empty() && (full || size + footprint(&argument) > limits.command) {
+        if !current.is_empty() && size + footprint(&argument) > limits.command {
             commands.push([fixed, &current].concat());
             current.clear();
             size = base;
@@ -191,14 +183,41 @@ fn batches(
     Ok(commands)
 }
 
-/// How nextest's commands run a count's iterations.
+/// Commands for a runner that takes one pattern flag (`flag_prefix<pattern>`)
+/// per command, with each pattern assembled within `limits`.
+fn single_pattern_commands(
+    fixed: &[String],
+    flag_prefix: &str,
+    limits: Limits,
+    build: impl FnOnce(usize) -> Result<Vec<String>>,
+) -> Result<Vec<Vec<String>>> {
+    let base: usize = fixed.iter().map(|argument| footprint(argument)).sum();
+    let room = limits
+        .argument
+        .min(limits.command.saturating_sub(base + 1 + size_of::<usize>()));
+    let pattern_room = room.saturating_sub(flag_prefix.len());
+    let patterns = build(pattern_room)?;
+    let mut commands = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let argument = format!("{flag_prefix}{pattern}");
+        if base + footprint(&argument) > limits.command {
+            bail!("`{argument}` alone passes what one command's arguments may take");
+        }
+        let mut command = fixed.to_vec();
+        command.push(argument);
+        commands.push(command);
+    }
+    Ok(commands)
+}
+
+/// How nextest handles failures during a repeated run.
 #[derive(Clone, Copy)]
 pub(crate) enum Iterations {
-    /// All in one command, `--stress-count=<count>`.
+    /// Run every iteration regardless of failure: `--no-fail-fast --stress-count=<count>`.
     InOneCommand,
-    /// One a command, `--stress-count=1`, for the recipe to run `count`
-    /// times and stop at the end of the first red one (the stress run's).
-    OneACommand,
+    /// Stop scheduling new iterations on the first failure while still running
+    /// all `count` iterations natively in one invocation: `--fail-fast --stress-count=<count>`.
+    UntilRed,
 }
 
 /// Each runner's commands, by its name, in the order they run: each
@@ -232,83 +251,81 @@ pub(crate) fn arguments(
             .map(|(_, test)| test)
             .collect()
     };
-    let (playwright_before, playwright_after) = runners::PLAYWRIGHT_AROUND;
-    let playwright_before = format!("--grep={playwright_before}");
-    let runners: [(&'static str, Vec<String>, Vec<String>, Selecting<'_>); 4] = [
-        (
-            "nextest",
-            nextest_fixed(&of(Runner::Nextest), count, iterations, lazyfs)?,
-            of(Runner::Nextest)
-                .iter()
-                .map(|test| {
-                    format!(
-                        "(binary_id(={}) & test(={}))",
-                        test.nextest_binary(),
-                        test.nextest_name()
-                    )
-                })
-                .collect(),
-            Selecting::Patterns {
+    let mut commands = BTreeMap::new();
+
+    let nextest_tests = of(Runner::Nextest);
+    let nextest_commands = if nextest_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = nextest_fixed(&nextest_tests, count, iterations, lazyfs)?;
+        let alternatives = nextest_tests
+            .iter()
+            .map(|test| {
+                format!(
+                    "(binary_id(={}) & test(={}))",
+                    test.nextest_binary(),
+                    test.nextest_name()
+                )
+            })
+            .collect();
+        batches(
+            &fixed,
+            alternatives,
+            &Selecting::Patterns {
                 before: "--filterset=",
                 separator: " | ",
                 after: "",
-                per_command: None,
             },
-        ),
-        (
-            "vitest",
-            vec![format!("--repeats={}", count.get() - 1)],
-            of(Runner::Vitest)
-                .iter()
-                .map(|test| alternation(std::iter::once(test.as_str().to_owned())))
-                .collect(),
-            Selecting::Patterns {
-                before: "--testNamePattern=^(?:",
-                separator: "|",
-                after: ")$",
-                per_command: Some(1),
-            },
-        ),
-        (
-            "playwright",
-            vec![format!("--repeat-each={count}")],
-            of(Runner::Playwright)
-                .iter()
-                .map(|test| runners::playwright_alternative(test))
-                .collect(),
-            Selecting::Patterns {
-                before: &playwright_before,
-                separator: "|",
-                after: playwright_after,
-                per_command: Some(1),
-            },
-        ),
-        (
-            "pytest",
-            vec![format!("--count={count}")],
-            of(Runner::Pytest)
-                .iter()
-                .flat_map(|test| pytest_node_ids(test.as_str(), count))
-                .collect(),
-            Selecting::Each,
-        ),
-    ];
+            limits,
+        )
+        .context("dividing nextest's tests into commands")?
+    };
+    commands.insert("nextest", nextest_commands);
 
-    let mut commands = BTreeMap::new();
-    for (runner, fixed, alternatives, selecting) in runners {
-        let runner_commands = if alternatives.is_empty() {
-            Vec::new()
-        } else {
-            batches(&fixed, alternatives, &selecting, limits)
-                .with_context(|| format!("dividing {runner}'s tests into commands"))?
-        };
-        commands.insert(runner, runner_commands);
-    }
+    let vitest_tests = of(Runner::Vitest);
+    let vitest_commands = if vitest_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = vec![format!("--repeats={}", count.get() - 1)];
+        single_pattern_commands(&fixed, "--testNamePattern=", limits, |max_bytes| {
+            runners::vitest_patterns_within(&vitest_tests, max_bytes)
+        })
+        .context("dividing vitest's tests into commands")?
+    };
+    commands.insert("vitest", vitest_commands);
+
+    let playwright_tests = of(Runner::Playwright);
+    let playwright_commands = if playwright_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = vec![format!("--repeat-each={count}")];
+        single_pattern_commands(&fixed, "--grep=", limits, |max_bytes| {
+            runners::playwright_patterns_within(&playwright_tests, max_bytes)
+        })
+        .context("dividing playwright's tests into commands")?
+    };
+    commands.insert("playwright", playwright_commands);
+
+    let pytest_tests = of(Runner::Pytest);
+    let pytest_commands = if pytest_tests.is_empty() {
+        Vec::new()
+    } else {
+        let fixed = vec![format!("--count={count}")];
+        let alternatives = pytest_tests
+            .iter()
+            .flat_map(|test| pytest_node_ids(test.as_str(), count))
+            .collect();
+        batches(&fixed, alternatives, &Selecting::Each, limits)
+            .context("dividing pytest's tests into commands")?
+    };
+    commands.insert("pytest", pytest_commands);
+
     Ok(commands)
 }
 
 /// nextest's arguments besides its filtersets for `tests`, which run
-/// `count` times in one command or once a command (`iterations`): with
+/// `count` times natively in one command (`--stress-count=<count>`) with
+/// `--no-fail-fast` or `--fail-fast` (`iterations`): with
 /// `--ignore-default-filter` when they hold a LazyFS power cut (`lazyfs::`),
 /// which the profiles' default filter leaves out (ADR 0060), and a failure
 /// instead when the host has no LazyFS build (`lazyfs`).
@@ -318,7 +335,11 @@ fn nextest_fixed(
     iterations: Iterations,
     lazyfs: bool,
 ) -> Result<Vec<String>> {
-    let mut fixed = vec!["--no-fail-fast".to_owned()];
+    let fail_mode = match iterations {
+        Iterations::InOneCommand => "--no-fail-fast",
+        Iterations::UntilRed => "--fail-fast",
+    };
+    let mut fixed = vec![fail_mode.to_owned()];
     if let Some(power_cut) = tests
         .iter()
         .find(|test| test.nextest_name().starts_with("lazyfs::"))
@@ -331,10 +352,6 @@ fn nextest_fixed(
         }
         fixed.push("--ignore-default-filter".to_owned());
     }
-    let count = match iterations {
-        Iterations::InOneCommand => count,
-        Iterations::OneACommand => NonZeroU32::MIN,
-    };
     fixed.push(format!("--stress-count={count}"));
     Ok(fixed)
 }
@@ -364,8 +381,8 @@ fn pytest_node_ids(id: &str, count: NonZeroU32) -> Vec<String> {
 pub(crate) struct Arguments {
     #[arg(long)]
     count: NonZeroU32,
-    /// nextest's commands run one iteration each, for the recipe to run
-    /// `count` times and stop at the end of the first red one.
+    /// nextest's commands use `--fail-fast --stress-count=<count>`, and the
+    /// recipe stops after any red batch or runner.
     #[arg(long)]
     until_red: bool,
     /// A test, as `<runner>=<test ID>` (the quarantine list's IDs).
@@ -415,7 +432,7 @@ pub(crate) fn run(arguments: Arguments, environment: &Environment) -> Result<Exi
         selection,
         arguments.count,
         if arguments.until_red {
-            Iterations::OneACommand
+            Iterations::UntilRed
         } else {
             Iterations::InOneCommand
         },

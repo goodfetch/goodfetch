@@ -63,8 +63,8 @@ Decided in [ADR 0071](../adr/0071-performance-budgets-are-counted-per-change-and
 
 ### Counts as snapshots
 
-- **Protocol counts are snapshots:** for each named scenario of a surface, the requests sent, the answers and events received, and their bytes after the shared redactions. Rust against the real binary in `tests/it`; TypeScript and Python against the Scripted engine of ADR 0069 in unit tests.
-- **MCP scenarios snapshot the bytes of `tools/list` and of each tool result.**
+- **Protocol counts are snapshots:** for each named scenario of a surface, the requests sent and the answers and events received. Against the real binary in Rust `tests/it`, wire bytes are held under ceilings; TypeScript and Python unit tests against the Scripted engine of ADR 0069 also snapshot exact bytes after the shared redactions.
+- **MCP scenarios hold the bytes of `tools/list` and of each tool result under ceilings** in Rust binary tests (and snapshot exact bytes in Scripted-engine unit tests).
   _Why:_ for an agent, bytes are context.
 - **The Python SDK snapshots the modules `import goodfetch` loads.**
 - **A changed count is reviewed as a change of expected behaviour**, like every snapshot.

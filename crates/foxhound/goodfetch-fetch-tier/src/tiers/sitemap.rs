@@ -11,9 +11,9 @@ use goodfetch_page::page_value::Permit;
 use goodfetch_protocol::foxhound::crawl::{RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE};
 use url::Url;
 
-use super::HttpTier;
+use super::http_tier::HttpTier;
 use crate::chain::{Gating, HopGate, Skip, Stop, follow};
-use crate::driver::{FetchFailure, Hop, fetch};
+use crate::driver::{FetchFailure, Hop};
 use crate::gate::{ConditionalRevisit, HandOver};
 
 /// Response headers of a syndication source fetch relevant to revisit
@@ -204,12 +204,13 @@ impl HttpTier {
             body: Some(Bytes::from(form_body)),
             read: false,
         };
-        let answer = fetch(self.transport.as_ref(), &hop, &self.bounds, clock)
-            .await
-            .map_err(|error| WebSubSubscribeError::Transport {
-                hub_origin: hub_origin.clone(),
-                code: error.error().code().to_owned(),
-            })?;
+        let answer =
+            self.fetch_hop(&hop, clock)
+                .await
+                .map_err(|error| WebSubSubscribeError::Transport {
+                    hub_origin: hub_origin.clone(),
+                    code: error.error().code().to_owned(),
+                })?;
         if (200..300).contains(&answer.status) {
             Ok(())
         } else {
@@ -241,10 +242,10 @@ impl HttpTier {
         }
         let fetched = match follow(
             hop,
-            &self.following,
+            self.following(),
             &gate,
             (&clock, run.owner(), run.metrics().counted_work()),
-            |hop| async move { fetch(self.transport.as_ref(), &hop, &self.bounds, &clock).await },
+            |hop| async move { self.fetch_hop(&hop, &clock).await },
         )
         .await
         {

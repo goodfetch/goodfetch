@@ -122,11 +122,13 @@ describe("docs-samples TypeScript runner", () => {
       runner: "vitest",
       product: "collie",
       count: selected.length,
+      run_id: "gate-test-run",
     });
     expect(JSON.parse(readFileSync(countPath, "utf8"))).toEqual({
       runner: "vitest",
       product: "collie",
       count: 1,
+      run_id: "gate-test-run",
     });
 
     // Mutate expected output so the sample fails when output changes.
@@ -181,7 +183,11 @@ describe("docs-samples TypeScript runner", () => {
     const afterJunit = existsSync(junitPath) ? readFileSync(junitPath, "utf8") : undefined;
     const afterCaseLog = existsSync(caseLogPath) ? readFileSync(caseLogPath, "utf8") : undefined;
     expect(afterJunit).toBe(beforeJunit);
-    expect(afterCaseLog).toBe(beforeCaseLog);
+    // Sibling Vitest workers may concurrently append entries to the shared
+    // outer case log during a parallel suite run, so verify the inner snippet
+    // neither truncated/overwrote the outer log nor wrote its own test into it.
+    expect((afterCaseLog ?? "").startsWith(beforeCaseLog ?? "")).toBe(true);
+    expect(afterCaseLog ?? "").not.toContain("runs a real vitest assertion");
 
     // Mutated assertion must actually fail (never vacuously exit 0).
     writeFileSync(

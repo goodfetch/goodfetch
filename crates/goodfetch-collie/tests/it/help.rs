@@ -41,3 +41,32 @@ fn the_executable_prints_the_help_its_command_line_renders(#[case] path: &[&str]
         (Some(0), rendered(path).as_str())
     );
 }
+
+/// Covers: story:11-218
+#[test]
+fn the_cli_omits_cookies_storage_page_lend_and_effect_commands() {
+    let root = command(Product::Collie, OwnCommands::COLLIE);
+    let top_names: Vec<&str> = root
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect();
+    assert!(!top_names.contains(&"cookies"), "{top_names:?}");
+    assert!(!top_names.contains(&"storage"), "{top_names:?}");
+
+    let page = root
+        .find_subcommand("page")
+        .expect("page subcommand exists");
+    let page_subs: Vec<&str> = page
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect();
+    assert!(!page_subs.contains(&"lend"), "{page_subs:?}");
+    assert!(root.find_subcommand("effect").is_none());
+
+    let env = TestEnv::new();
+    let output = goodfetch_test_support::command(&env, COLLIE)
+        .arg("cookies")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}

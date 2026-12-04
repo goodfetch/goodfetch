@@ -9,9 +9,14 @@
 // a Run opened by its Run ID closes without stopping it either. The last two
 // tests send the tags past their bounds that no script may send, to an
 // Attached engine and to the Daemon of Collie's executable of the same commit.
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+
 import { Collie } from "@goodfetch/collie";
 import {
+  REPLAY_WARC,
   failure,
+  replayWarcScript,
   scriptedEngineEnv,
   startRecordingLogger,
   startScriptedDaemon,
@@ -35,7 +40,7 @@ function startLines(resumed: string, ended: string): unknown[] {
   ];
 }
 
-describe("A handler-less start on the Scripted engine as a Daemon", () => {
+describe("A handler-less start on the Scripted engine as a Daemon", { tags: ["hermetic"] }, () => {
   test(
     "starts a Recipe's run and each code-free target kind with every option, logs a resume and an ended Run, and leaves each detached Run running",
     {
@@ -48,12 +53,14 @@ describe("A handler-less start on the Scripted engine as a Daemon", () => {
       ],
     },
     async ({ testEnv, processes, clientCase }) => {
-      const daemon = await startScriptedDaemon(
+      const replayPath = path.resolve(path.join(testEnv.folder, "shop.warc"));
+      writeFileSync(replayPath, REPLAY_WARC);
+      const scriptPath = replayWarcScript(
         testEnv,
-        processes,
         "run/detached-starts-from-a-daemon.json",
-        "socket",
+        replayPath,
       );
+      const daemon = await startScriptedDaemon(testEnv, processes, scriptPath, "socket");
       const { logger, logged } = startRecordingLogger();
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon", logger });
@@ -62,7 +69,7 @@ describe("A handler-less start on the Scripted engine as a Daemon", () => {
         tags: ["nightly", "prices"],
         limits: { requests: 500 },
         settings: { timeout: { wait: 5_000 } },
-        recording: { mode: "replay", path: "recordings/shop.warc" },
+        recording: { mode: "replay", path: replayPath },
         timeout: 3_600_000,
         detached: true,
       });
@@ -138,68 +145,75 @@ describe("A handler-less start on the Scripted engine as a Daemon", () => {
   );
 });
 
-describe("A handler-less start on the Scripted engine as the Attached engine", () => {
-  test(
-    "sends every option but detached, aborts its Run on close, and logs a resume and an ended Run",
-    {
-      tags: [
-        "client_case/handlerless-starts",
-        "attached",
-        "story:11-131",
-        "operation:recipe.start",
-        "operation:catalog_run.start",
-      ],
-    },
-    async ({ testEnv, clientCase }) => {
-      const env = scriptedEngineEnv(testEnv, "collie", "run/handlerless-starts.json");
-      const { logger, logged, stderr } = startRecordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
-      const collie = await Collie.connect({ env, logger });
+describe(
+  "A handler-less start on the Scripted engine as the Attached engine",
+  { tags: ["hermetic"] },
+  () => {
+    test(
+      "sends every option but detached, aborts its Run on close, and logs a resume and an ended Run",
+      {
+        tags: [
+          "client_case/handlerless-starts",
+          "attached",
+          "story:11-131",
+          "operation:recipe.start",
+          "operation:catalog_run.start",
+        ],
+      },
+      async ({ testEnv, clientCase }) => {
+        const replayPath = path.resolve(path.join(testEnv.folder, "shop.warc"));
+        writeFileSync(replayPath, REPLAY_WARC);
+        const scriptPath = replayWarcScript(testEnv, "run/handlerless-starts.json", replayPath);
+        const env = scriptedEngineEnv(testEnv, "collie", scriptPath);
+        const { logger, logged, stderr } = startRecordingLogger();
+        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+        const collie = await Collie.connect({ env, logger });
 
-      const begun = await collie.startRecipe("shop-prices", {
-        runId: "nightly-prices",
-        tags: ["nightly", "prices"],
-        limits: { requests: 500 },
-        settings: { timeout: { wait: 5_000 } },
-        recording: { mode: "replay", path: "recordings/shop.warc" },
-        timeout: 3_600_000,
-      });
-      await begun.close();
-      const resumed = await collie.startRecipe("shop-prices", { runId: "nightly-prices" });
-      await resumed.finish();
-      const ended = await collie.startCatalogRun(
-        {
-          kind: "extract",
-          url: "https://shop.example/products",
-          schema: { type: "object", properties: { productName: { type: "string" } } },
-        },
-        { runId: "extract-products" },
-      );
-      const view = await collie.openRun("checkout-replay");
-      await view.close();
-      await collie.close();
+        const begun = await collie.startRecipe("shop-prices", {
+          runId: "nightly-prices",
+          tags: ["nightly", "prices"],
+          limits: { requests: 500 },
+          settings: { timeout: { wait: 5_000 } },
+          recording: { mode: "replay", path: replayPath },
+          timeout: 3_600_000,
+        });
+        await begun.close();
+        const resumed = await collie.startRecipe("shop-prices", { runId: "nightly-prices" });
+        await resumed.finish();
+        const ended = await collie.startCatalogRun(
+          {
+            kind: "extract",
+            url: "https://shop.example/products",
+            schema: { type: "object", properties: { productName: { type: "string" } } },
+          },
+          { runId: "extract-products" },
+        );
+        const view = await collie.openRun("checkout-replay");
+        await view.close();
+        await collie.close();
 
-      await clientCase.check("each start answers its Run as the engine started it", () =>
-        expect([begun, resumed, ended].map((run) => [run.id(), run.startedAs()])).toEqual([
-          ["nightly-prices", "new"],
-          ["nightly-prices", "resumed"],
-          ["extract-products", "ended"],
-        ]),
-      );
-      await clientCase.check(
-        "the resume is logged at info, the ended Run at warning, through the host's logger",
-        () => expect(logged).toEqual(startLines("nightly-prices", "extract-products")),
-      );
-      await clientCase.check("openRun opens a view by its Run ID with no message", () =>
-        expect(view.id()).toBe("checkout-replay"),
-      );
-      await clientCase.check(
-        "the script played to its end, its Run aborted on close, so its engine wrote no failure",
-        () => expect(stderr).toEqual([]),
-      );
-    },
-  );
-});
+        await clientCase.check("each start answers its Run as the engine started it", () =>
+          expect([begun, resumed, ended].map((run) => [run.id(), run.startedAs()])).toEqual([
+            ["nightly-prices", "new"],
+            ["nightly-prices", "resumed"],
+            ["extract-products", "ended"],
+          ]),
+        );
+        await clientCase.check(
+          "the resume is logged at info, the ended Run at warning, through the host's logger",
+          () => expect(logged).toEqual(startLines("nightly-prices", "extract-products")),
+        );
+        await clientCase.check("openRun opens a view by its Run ID with no message", () =>
+          expect(view.id()).toBe("checkout-replay"),
+        );
+        await clientCase.check(
+          "the script played to its end, its Run aborted on close, so its engine wrote no failure",
+          () => expect(stderr).toEqual([]),
+        );
+      },
+    );
+  },
+);
 
 /** What the engine `engine` names answers starts with too many tags, a tag too long, and tags at their bounds. */
 async function refusedTags(
@@ -226,7 +240,7 @@ const REFUSED = {
   unbuilt: { code: "run_target_unbuilt", operation: "catalog_run.start", target: "plan_replay" },
 };
 
-describe("A handler-less start on the engine of the same commit", () => {
+describe("A handler-less start on the engine of the same commit", { tags: ["hermetic"] }, () => {
   test.override("withDaemon", true);
 
   test(

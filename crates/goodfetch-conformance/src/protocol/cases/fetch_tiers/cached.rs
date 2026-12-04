@@ -24,7 +24,7 @@ use goodfetch_protocol::page::PAGE_FORMATS;
 use goodfetch_protocol::run::RUN_FINISH;
 
 /// The Response cache's host.
-pub(crate) const HOST: &str = "cache.test";
+pub(crate) use super::super::CACHE_HOST as HOST;
 
 /// When the host's stale pages were last modified.
 const LAST_MODIFIED: &str = "Thu, 01 Jan 2026 00:00:00 GMT";

@@ -24,6 +24,7 @@ use anyhow::{Context as _, Result};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens as _;
 use serde::Deserialize;
+use syn::visit::{self, Visit};
 
 use crate::check::Finding;
 use crate::rust_source::{cfg_test_exactly, item_attributes, parse};
@@ -31,11 +32,16 @@ use crate::rust_source::{cfg_test_exactly, item_attributes, parse};
 /// The protocol JSON of the Goodfetch Chromium's build.
 const PROTOCOL: &str = "chromium/protocol.json";
 
+/// Fallback pinned Chromium protocol JSON from which `goodfetch-cdp` generates
+/// its bindings when `chromium/protocol.json` has not been committed yet.
+const PINNED_CDP_PROTOCOL: &str = "crates/goodfetch-cdp/protocol.json";
+
 /// The generated bindings, one file per CDP domain.
 const BINDINGS: &str = "crates/goodfetch-cdp/src/generated";
 
-/// The driver's source.
-const DRIVER: &str = "crates/goodfetch-page/src";
+/// The driver's source roots scanned for CDP bindings, `send_raw` calls, and
+/// raw CDP event references.
+const DRIVER_ROOTS: [&str; 2] = ["crates/goodfetch-page/src", "crates/goodfetch-cdp/src"];
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -128,25 +134,59 @@ struct Use {
     by_type: bool,
 }
 
+/// One raw `send_raw` call site discovered in driver source.
+#[derive(Debug, Default)]
+struct RawCall {
+    /// Files invoking `send_raw` with this CDP method.
+    files: BTreeSet<String>,
+    /// Top-level JSON parameter keys passed in `json!({ ... })` literals.
+    params: BTreeSet<String>,
+}
+
+/// One raw CDP event reference discovered in driver source.
+#[derive(Debug, Default)]
+struct RawRef {
+    /// Files referencing this CDP method/event name.
+    files: BTreeSet<String>,
+}
+
+/// All CDP uses discovered across the driver sources.
+#[derive(Default)]
+struct DriverUses {
+    typed: BTreeMap<Key, Use>,
+    raw_calls: BTreeMap<String, RawCall>,
+    raw_refs: BTreeMap<String, RawRef>,
+}
+
 pub(crate) fn run(command: &Command, root: &Path) -> Result<Vec<Finding>> {
     let Command::Check = command;
-    let path = root.join(PROTOCOL);
-    if !path.exists() {
+    let (protocol_label, path) = if root.join(PROTOCOL).exists() {
+        (PROTOCOL, root.join(PROTOCOL))
+    } else if root.join(PINNED_CDP_PROTOCOL).exists() {
+        (PINNED_CDP_PROTOCOL, root.join(PINNED_CDP_PROTOCOL))
+    } else {
         return Ok(Vec::new());
-    }
+    };
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let protocol: Protocol =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     let bindings = Bindings::read(&root.join(BINDINGS))?;
     let uses = driver_uses(root, &bindings)?;
-    Ok(findings(&protocol, &bindings, &uses))
+    Ok(findings(&protocol, protocol_label, &bindings, &uses))
 }
 
-fn findings(protocol: &Protocol, bindings: &Bindings, uses: &BTreeMap<Key, Use>) -> Vec<Finding> {
+fn findings(
+    protocol: &Protocol,
+    protocol_label: &str,
+    bindings: &Bindings,
+    uses: &DriverUses,
+) -> Vec<Finding> {
     let mut commands = BTreeMap::new();
     let mut events = BTreeMap::new();
+    let mut domains = BTreeSet::new();
     for domain in &protocol.domains {
+        domains.insert(domain.name.as_str());
         for (members, into) in [
             (&domain.commands, &mut commands),
             (&domain.events, &mut events),
@@ -164,17 +204,12 @@ fn findings(protocol: &Protocol, bindings: &Bindings, uses: &BTreeMap<Key, Use>)
     }
 
     let mut findings = BTreeMap::new();
-    for (key, used) in uses {
+    for (key, used) in &uses.typed {
         let Some(binding) = bindings.bindings.get(key) else {
             continue;
         };
         let method = binding.method();
-        let files = used
-            .files
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let files = join_files(&used.files);
         let (kind, wire) = match binding {
             Binding::Command { .. } => ("method-missing", commands.get(method)),
             Binding::Event { .. } => ("event-missing", events.get(method)),
@@ -182,7 +217,7 @@ fn findings(protocol: &Protocol, bindings: &Bindings, uses: &BTreeMap<Key, Use>)
         let Some(wire) = wire else {
             findings.insert(
                 (kind, method.to_owned()),
-                format!("the driver uses it ({files}), but `{PROTOCOL}` has no such method"),
+                format!("the driver uses it ({files}), but `{protocol_label}` has no such method"),
             );
             continue;
         };
@@ -211,15 +246,89 @@ fn findings(protocol: &Protocol, bindings: &Bindings, uses: &BTreeMap<Key, Use>)
             if !known.contains(name) {
                 findings.insert(
                     ("parameter-missing", format!("{method} {name}")),
-                    format!("the driver needs it ({files}), but `{PROTOCOL}` does not list it"),
+                    format!(
+                        "the driver needs it ({files}), but `{protocol_label}` does not list it"
+                    ),
                 );
             }
         }
     }
+
+    check_raw_uses(
+        protocol_label,
+        &commands,
+        &events,
+        &domains,
+        uses,
+        &mut findings,
+    );
+
     findings
         .into_iter()
         .map(|((kind, subject), message)| Finding::new(kind, subject, message))
         .collect()
+}
+
+fn check_raw_uses(
+    protocol_label: &str,
+    commands: &BTreeMap<String, Wire>,
+    events: &BTreeMap<String, Wire>,
+    domains: &BTreeSet<&str>,
+    uses: &DriverUses,
+    findings: &mut BTreeMap<(&'static str, String), String>,
+) {
+    for (method, raw) in &uses.raw_calls {
+        let files = join_files(&raw.files);
+        let Some(wire) = commands.get(method) else {
+            findings.insert(
+                ("method-missing", method.clone()),
+                format!(
+                    "`send_raw` invokes it ({files}), but `{protocol_label}` has no such command"
+                ),
+            );
+            continue;
+        };
+        for key in &raw.params {
+            if !wire.parameters.contains(key) {
+                findings.insert(
+                    ("parameter-missing", format!("{method} {key}")),
+                    format!(
+                        "`send_raw` passes parameter `{key}` ({files}), but `{protocol_label}` does not list it on `{method}`"
+                    ),
+                );
+            }
+        }
+    }
+
+    for (name, raw) in &uses.raw_refs {
+        if uses.raw_calls.contains_key(name) {
+            continue;
+        }
+        let Some((domain, _)) = name.split_once('.') else {
+            continue;
+        };
+        if !domains.contains(domain) {
+            continue;
+        }
+        if commands.contains_key(name) || events.contains_key(name) {
+            continue;
+        }
+        let files = join_files(&raw.files);
+        findings.insert(
+            ("event-missing", name.clone()),
+            format!(
+                "the driver references `{name}` ({files}), but `{protocol_label}` has no such command or event"
+            ),
+        );
+    }
+}
+
+fn join_files(files: &BTreeSet<String>) -> String {
+    files
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn names(parameters: &[Parameter]) -> BTreeSet<String> {
@@ -373,50 +482,241 @@ struct Names {
     globs: BTreeSet<String>,
 }
 
-fn driver_uses(root: &Path, bindings: &Bindings) -> Result<BTreeMap<Key, Use>> {
-    let mut uses: BTreeMap<Key, Use> = BTreeMap::new();
-    let folder = root.join(DRIVER);
-    if !folder.exists() {
-        return Ok(uses);
-    }
+fn driver_uses(root: &Path, bindings: &Bindings) -> Result<DriverUses> {
+    let mut uses = DriverUses::default();
     let by_method: BTreeMap<&str, &Key> = bindings
         .bindings
         .iter()
         .map(|(key, binding)| (binding.method(), key))
         .collect();
-    for path in rust_files(&folder)? {
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        if relative
-            .components()
-            .any(|component| component.as_os_str() == "tests")
-            || path.file_name().is_some_and(|name| name == "tests.rs")
-        {
+    for driver_root in DRIVER_ROOTS {
+        let folder = root.join(driver_root);
+        if !folder.exists() {
             continue;
         }
-        let file_name = relative.to_string_lossy().replace('\\', "/");
-        let file = parse(&path)?;
-        let items = driver_items(&file.items);
-        let mut names = Names::default();
-        for item in &items {
-            if let syn::Item::Use(item) = item {
-                import(&item.tree, &mut Vec::new(), &mut names);
+        for path in rust_files(&folder)? {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            if relative.components().any(|component| {
+                component.as_os_str() == "tests" || component.as_os_str() == "generated"
+            }) || path.file_name().is_some_and(|name| name == "tests.rs")
+            {
+                continue;
             }
-        }
-        let mut scan = Scan {
-            names: &names,
-            bindings,
-            by_method: &by_method,
-            file: &file_name,
-            uses: &mut uses,
-        };
-        for item in items
-            .iter()
-            .filter(|item| !matches!(item, syn::Item::Use(_)))
-        {
-            scan.tokens(item.to_token_stream());
+            let file_name = relative.to_string_lossy().replace('\\', "/");
+            let file = parse(&path)?;
+            let items = driver_items(&file.items);
+            let mut names = Names::default();
+            let mut string_consts = BTreeMap::new();
+            for item in &items {
+                match item {
+                    syn::Item::Use(item) => import(&item.tree, &mut Vec::new(), &mut names),
+                    syn::Item::Const(constant) => {
+                        if let Some(value) = expr_str_literal(&constant.expr, &BTreeMap::new()) {
+                            string_consts.insert(constant.ident.to_string(), value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut scan = Scan {
+                names: &names,
+                bindings,
+                by_method: &by_method,
+                file: &file_name,
+                uses: &mut uses.typed,
+            };
+            let mut raw_visitor = RawCdpVisitor {
+                file: &file_name,
+                consts: &string_consts,
+                raw_calls: &mut uses.raw_calls,
+                raw_refs: &mut uses.raw_refs,
+            };
+            for item in items
+                .iter()
+                .filter(|item| !matches!(item, syn::Item::Use(_)))
+            {
+                scan.tokens(item.to_token_stream());
+                raw_visitor.visit_item(item);
+            }
         }
     }
     Ok(uses)
+}
+
+struct RawCdpVisitor<'a> {
+    file: &'a str,
+    consts: &'a BTreeMap<String, String>,
+    raw_calls: &'a mut BTreeMap<String, RawCall>,
+    raw_refs: &'a mut BTreeMap<String, RawRef>,
+}
+
+impl<'ast> Visit<'ast> for RawCdpVisitor<'_> {
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "send_raw" || call.method == "send_raw_cdp" {
+            self.record_send_raw(call);
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        self.record_raw_ref(&lit.value());
+        visit::visit_lit_str(self, lit);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.record_macro_refs(mac.tokens.clone());
+        visit::visit_macro(self, mac);
+    }
+}
+
+impl RawCdpVisitor<'_> {
+    fn record_raw_ref(&mut self, value: &str) {
+        if looks_like_cdp_name(value) {
+            self.raw_refs
+                .entry(value.to_owned())
+                .or_default()
+                .files
+                .insert(self.file.to_owned());
+        }
+    }
+
+    fn record_macro_refs(&mut self, tokens: proc_macro2::TokenStream) {
+        for tree in tokens {
+            match tree {
+                proc_macro2::TokenTree::Group(group) => self.record_macro_refs(group.stream()),
+                proc_macro2::TokenTree::Literal(literal) => {
+                    if let syn::Lit::Str(text) = syn::Lit::new(literal) {
+                        self.record_raw_ref(&text.value());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_send_raw(&mut self, call: &syn::ExprMethodCall) {
+        let args: Vec<&syn::Expr> = call.args.iter().collect();
+        let Some((method_name, params_expr)) = extract_send_raw_args(&args, self.consts) else {
+            return;
+        };
+        let entry = self.raw_calls.entry(method_name).or_default();
+        entry.files.insert(self.file.to_owned());
+        if let Some(params) = params_expr {
+            entry.params.extend(extract_json_object_keys(params));
+        }
+    }
+}
+
+fn extract_send_raw_args<'a>(
+    args: &[&'a syn::Expr],
+    consts: &BTreeMap<String, String>,
+) -> Option<(String, Option<&'a syn::Expr>)> {
+    // Connection::send_raw(method, session, params, timeout) (or 3-arg fixture variant)
+    if let Some(first) = args.first()
+        && let Some(method) = expr_str_literal(first, consts)
+    {
+        return Some((method, args.get(2).copied()));
+    }
+    // BrowserDriver::send_raw(session, method, params, call)
+    if let Some(second) = args.get(1)
+        && let Some(method) = expr_str_literal(second, consts)
+    {
+        return Some((method, args.get(2).copied()));
+    }
+    None
+}
+
+fn expr_str_literal(expr: &syn::Expr, consts: &BTreeMap<String, String>) -> Option<String> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => Some(text.value()),
+        syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+            let ident = path.path.segments[0].ident.to_string();
+            consts.get(&ident).cloned()
+        }
+        syn::Expr::MethodCall(call)
+            if matches!(
+                call.method.to_string().as_str(),
+                "to_owned" | "to_string" | "into"
+            ) =>
+        {
+            expr_str_literal(&call.receiver, consts)
+        }
+        syn::Expr::Call(call) if call.args.len() == 1 => {
+            if let syn::Expr::Path(path) = &*call.func
+                && let Some(last) = path.path.segments.last()
+                && matches!(
+                    last.ident.to_string().as_str(),
+                    "Borrowed" | "Owned" | "from" | "Some"
+                )
+            {
+                return expr_str_literal(&call.args[0], consts);
+            }
+            None
+        }
+        syn::Expr::Group(group) => expr_str_literal(&group.expr, consts),
+        syn::Expr::Paren(paren) => expr_str_literal(&paren.expr, consts),
+        _ => None,
+    }
+}
+
+fn extract_json_object_keys(expr: &syn::Expr) -> BTreeSet<String> {
+    let syn::Expr::Macro(mac) = expr else {
+        return BTreeSet::new();
+    };
+    let is_json = mac
+        .mac
+        .path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "json");
+    if !is_json {
+        return BTreeSet::new();
+    }
+    let mut iter = mac.mac.tokens.clone().into_iter();
+    let Some(TokenTree::Group(group)) = iter.next() else {
+        return BTreeSet::new();
+    };
+    if group.delimiter() != Delimiter::Brace || iter.next().is_some() {
+        return BTreeSet::new();
+    }
+    top_level_json_keys(group.stream())
+}
+
+fn top_level_json_keys(body: TokenStream) -> BTreeSet<String> {
+    let tokens: Vec<TokenTree> = body.into_iter().collect();
+    let mut keys = BTreeSet::new();
+    for part in tokens.split(|token| matches!(token, TokenTree::Punct(p) if p.as_char() == ',')) {
+        if let [TokenTree::Literal(key_lit), TokenTree::Punct(colon), ..] = part
+            && colon.as_char() == ':'
+            && let syn::Lit::Str(text) = syn::Lit::new(key_lit.clone())
+        {
+            keys.insert(text.value());
+        }
+    }
+    keys
+}
+
+/// Whether `text` has the exact shape of a CDP `Domain.member` name
+/// (`PascalCaseDomain.camelCaseMember`, ASCII alphanumeric only).
+fn looks_like_cdp_name(text: &str) -> bool {
+    let Some((domain, member)) = text.split_once('.') else {
+        return false;
+    };
+    !domain.is_empty()
+        && !member.is_empty()
+        && domain
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase())
+        && domain.bytes().all(|b| b.is_ascii_alphanumeric())
+        && member
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase())
+        && member.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// The file's items that are not test code, inline modules' items included.
@@ -618,4 +918,61 @@ fn rust_files(folder: &Path) -> Result<Vec<std::path::PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_protocol() -> Protocol {
+        serde_json::from_str(
+            r#"{
+                "domains": [
+                    {
+                        "domain": "Page",
+                        "commands": [
+                            { "name": "navigate", "parameters": [{ "name": "url" }] }
+                        ],
+                        "events": [
+                            { "name": "frameNavigated" }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .expect("sample protocol parses")
+    }
+
+    #[test]
+    fn unit_send_raw_unknown_method_and_param_produce_findings() {
+        let mut uses = DriverUses::default();
+        uses.raw_calls.insert(
+            "Page.nonExistent".to_owned(),
+            RawCall {
+                files: BTreeSet::from(["src/driver.rs".to_owned()]),
+                params: BTreeSet::new(),
+            },
+        );
+        uses.raw_calls.insert(
+            "Page.navigate".to_owned(),
+            RawCall {
+                files: BTreeSet::from(["src/driver.rs".to_owned()]),
+                params: BTreeSet::from(["url".to_owned(), "unknownKey".to_owned()]),
+            },
+        );
+        let found = findings(
+            &sample_protocol(),
+            PINNED_CDP_PROTOCOL,
+            &Bindings::default(),
+            &uses,
+        );
+        let pairs: Vec<(&str, &str)> = found.iter().map(|f| (f.kind, f.subject.as_str())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("method-missing", "Page.nonExistent"),
+                ("parameter-missing", "Page.navigate unknownKey"),
+            ]
+        );
+    }
 }

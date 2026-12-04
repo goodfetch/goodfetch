@@ -354,7 +354,7 @@ fn attempt_with_session(
 /// to the watched target's port.
 fn kind_page(kind: &'static str) -> impl Fn(&ProvingGround) -> String {
     move |proving_ground| {
-        let target = &proving_ground.description().fixtures.target;
+        let target = proving_ground.description().fixtures.target;
         let turn = target.rsplit(':').next().unwrap_or_default();
         format!("/request-kinds/{kind}?to={REFUSED}&frame={FRAME}&turn={turn}")
     }
@@ -431,7 +431,7 @@ fn a_session_with_its_own_proxy_holds_websocket_and_webrtc_to_the_domain_policy(
         _ => |pg| received(pg, REFUSED, "/request-kinds/reached?kind=websocket"),
     };
     let attempts = attempt_with_session(PAGES, kind_page(kind), oracle, |proving_ground| {
-        let fixtures = &proving_ground.description().fixtures;
+        let fixtures = proving_ground.description().fixtures;
         let mut proxy = json!({ "server": format!("{scheme}://{}", fixtures.proxies[proxy_name]) });
         let mut extra_env = Vec::new();
         if credentials {

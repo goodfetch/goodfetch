@@ -39,11 +39,14 @@ use goodfetch_engine::governor::System;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_page::Launcher;
-use goodfetch_test_support::TestEnv;
+use goodfetch_test_support::{CertifiedFakeCdp, TestEnv};
 use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-use crate::session_counts::session::{Client, Page, RUN, Wire, answered, dependencies, engine};
+use crate::session_counts::session::{
+    Client, Page, RUN, Wire, answered_with, dependencies, devtools_listener, engine,
+};
 
 const PAGES_RANGE: &str = "192.0.2.0/24";
 const URL_A: &str = "http://192.0.2.1/hop-a";
@@ -198,9 +201,8 @@ fn base_settings() -> Map<String, Value> {
 )]
 async fn spy_browser(mut wire: Wire, spy: HopSpy) {
     spy.browsers_launched.fetch_add(1, Ordering::SeqCst);
+    let mut fake = CertifiedFakeCdp::new();
     let mut page = Page::blank();
-    let mut next_target = 0_u64;
-    let mut next_session = 0_u64;
     let mut next_request = 0_u64;
     let mut target_bg: BTreeMap<String, bool> = BTreeMap::new();
     let mut hop_targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -252,28 +254,30 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
 
         let (result, mut events) = match method {
             "Target.createTarget" => {
-                next_target += 1;
                 let bg = params["background"] == json!(true);
-                let tid = if bg {
-                    format!("bg-target-{next_target}")
-                } else {
+                let res = answered_with(&mut fake, &text, method, params, "page-target", &mut page)
+                    .expect("invariant: createTarget")
+                    .0;
+                let tid = res["targetId"].as_str().unwrap_or_default().to_owned();
+                if !bg {
                     // Pool pages also open with `hidden: true` when headless
                     // (#2100); browser-fetch hop targets are reclassified on
                     // `Emulation.setScriptExecutionDisabled { value: true }`.
                     spy.visible_created.fetch_add(1, Ordering::SeqCst);
-                    format!("fg-target-{next_target}")
-                };
-                target_bg.insert(tid.clone(), bg);
-                (json!({ "targetId": tid }), Vec::new())
+                }
+                target_bg.insert(tid, bg);
+                (res, Vec::new())
             }
             "Target.attachToTarget" => {
-                next_session += 1;
                 let tid = params["targetId"].as_str().unwrap_or("page-target");
-                let sid = format!("cdp-session-{next_session}");
+                let res = answered_with(&mut fake, &text, method, params, "page-target", &mut page)
+                    .expect("invariant: attachToTarget")
+                    .0;
+                let sid = res["sessionId"].as_str().unwrap_or_default().to_owned();
                 let bg = target_bg.get(tid).copied().unwrap_or(false);
                 session_to_target.insert(sid.clone(), tid.to_owned());
-                session_bg.insert(sid.clone(), bg);
-                (json!({ "sessionId": sid }), Vec::new())
+                session_bg.insert(sid, bg);
+                (res, Vec::new())
             }
             "Emulation.setScriptExecutionDisabled" => {
                 if params["value"] == json!(true)
@@ -293,7 +297,7 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
             }
             "Target.closeTarget" => {
                 if let Some(tid) = params["targetId"].as_str()
-                    && !tid.starts_with("bg-")
+                    && !target_bg.get(tid).copied().unwrap_or(false)
                 {
                     if hop_targets.contains(tid) {
                         spy.hidden_closed.fetch_add(1, Ordering::SeqCst);
@@ -303,7 +307,9 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                     spy.targets_closed.fetch_add(1, Ordering::SeqCst);
                     spy.close_notify.notify_waiters();
                 }
-                (json!({ "success": true }), Vec::new())
+                let res = answered_with(&mut fake, &text, method, params, "page-target", &mut page)
+                    .map_or_else(|_| json!({ "success": true }), |(r, _)| r);
+                (res, Vec::new())
             }
             "Page.navigate" => {
                 let url = params["url"].as_str().unwrap_or_default();
@@ -339,7 +345,8 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                     ];
                     (json!({ "frameId": frame_id, "loaderId": "blank" }), evs)
                 } else if is_bg {
-                    match answered(method, params, &mut page) {
+                    match answered_with(&mut fake, &text, method, params, "page-target", &mut page)
+                    {
                         Ok(pair) => pair,
                         Err(error) => {
                             let mut answer = json!({ "id": id, "error": error });
@@ -360,7 +367,7 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                 json!({ "body": "hello-hop-ok", "base64Encoded": false }),
                 Vec::new(),
             ),
-            _ => match answered(method, params, &mut page) {
+            _ => match answered_with(&mut fake, &text, method, params, "page-target", &mut page) {
                 Ok(pair) => pair,
                 Err(error) => {
                     let mut answer = json!({ "id": id, "error": error });
@@ -637,12 +644,12 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
     }
 }
 
-async fn serve_spy(mut started: goodfetch_page::ScriptedBrowsers, spy: HopSpy) {
+async fn serve_spy(listener: TcpListener, spy: HopSpy) {
     let mut browsers = FuturesUnordered::new();
     loop {
         tokio::select! {
-            pipe = started.next() => match pipe {
-                Some(pipe) => browsers.push(spy_browser(Wire::pipe(pipe), spy.clone())),
+            wire = Wire::accept(&listener) => match wire {
+                Some(wire) => browsers.push(spy_browser(wire, spy.clone())),
                 None => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}
@@ -776,13 +783,14 @@ async fn run_engine_with<F, Fut>(
     F: FnOnce(Client, HopSpy) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let (launcher, started) = Launcher::scripted(browser_pid.or(Some(std::process::id())));
+    let (listener, cdp_url) = devtools_listener().await;
+    let launcher = Launcher::cdp_endpoint(&cdp_url, browser_pid.or(Some(std::process::id())));
     let mut eng = engine(metrics, launcher);
     if let Some(sys) = system {
         eng = eng.with_governor(sys);
     }
     let (network, dialer) = transport::in_memory();
-    let served = serve_spy(started, spy.clone());
+    let served = serve_spy(listener, spy.clone());
     let client_fut = async {
         let client = Client::connected(&dialer).await;
         drive(client, spy).await;

@@ -99,7 +99,7 @@ impl PageReader {
             listed: Mutex::default(),
             asks,
             reading: Mutex::new(Some((events, handing, asked))),
-            worlds: PageWorlds::default(),
+            worlds: PageWorlds::for_page(page.0.clone()),
         }))
     }
 

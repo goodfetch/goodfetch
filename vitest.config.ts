@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { CaseLogReporter, clientCaseTags, readClientCases } from "@goodfetch/test-support/case-log";
 import { readFeatureIds } from "@goodfetch/test-support/features";
 import { browserCommands } from "@goodfetch/test-support/vitest-browser/commands";
+import { resolveVitestWorkers } from "@goodfetch/test-support/runner-grants";
 import { VITEST_VISUAL_TESTS, visualConfig } from "@goodfetch/test-support/visual-config";
 import { playwright } from "@vitest/browser-playwright";
 import {
@@ -96,11 +97,32 @@ const featureTags = readFeatureIds(import.meta.dirname).map((name) => ({ name })
 // from Vitest's listing.
 const caseList = join(import.meta.dirname, "conformance", "clients", "cases.toml");
 const caseTags = clientCaseTags(readClientCases(caseList));
+// Every non-unit Vitest test carries exactly one cost tag (`hermetic`,
+// `browser`, `container`, or `registry`), checked at lint time by
+// `xtask test-tiers` and enforced at runtime by test-support helpers (spec #4339 / N6).
+const costTags = [
+  { name: "hermetic" },
+  { name: "browser" },
+  { name: "container" },
+  { name: "registry" },
+];
 
 // `just coverage` (ADR 0072; TESTING.md, Code coverage) names the folder its
 // reports go to: Vitest's `v8` provider then measures every project, in Node
 // and in Browser Mode, with no threshold.
 const coverageFolder = process.env["GOODFETCH_COVERAGE"];
+
+// `t2-suite` excludes non-smoke journeys (covered by `smoke-journeys` in T2,
+// full in T3), full `docs-samples` runners (covered by `docs-samples-changed`
+// in T2, full in T3), and path-gated `conformance/mcp` when untouched (`A4`,
+// `B4`, `B7`; mirrored in `xtask/src/gate/inventory.rs`).
+const t2IntegrationExcludes: string[] = [];
+if (process.env["GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS"] === "1") {
+  t2IntegrationExcludes.push("**/tests/journeys/**", "**/tests/docs-samples.test.ts");
+}
+if (process.env["GOODFETCH_T2_SKIP_MCP_CONFORMANCE"] === "1") {
+  t2IntegrationExcludes.push("conformance/mcp/**");
+}
 
 const config: ViteUserConfig = defineConfig({
   test: {
@@ -116,9 +138,10 @@ const config: ViteUserConfig = defineConfig({
             exclude: [...outside, "**/generated/**"],
           },
         }),
-    // Bound per-run worker fan-out on shared multi-slot hosts (defaults to
-    // availableParallelism() - 1 = 31 Node workers on a 32-thread host).
-    maxWorkers: process.env["CI"] ? 8 : 4,
+    // Honor explicit budget-derived worker grants inside a gate
+    // (`GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS`, #4329) while keeping
+    // bounded local defaults outside a gate.
+    maxWorkers: resolveVitestWorkers(process.env),
     // Every project extends this, so none collects a file outside the
     // sources, such as another checkout's tests under `.claude/worktrees/`.
     exclude: outside,
@@ -132,7 +155,7 @@ const config: ViteUserConfig = defineConfig({
     },
     detectAsyncLeaks: process.env["GOODFETCH_DETECT_ASYNC_LEAKS"] === "1",
     passWithNoTests: true,
-    tags: [...journeyTags, ...surfaceTags, ...featureTags, ...caseTags],
+    tags: [...journeyTags, ...surfaceTags, ...featureTags, ...caseTags, ...costTags],
     strictTags: true,
     // Attachments, a failed browser test's screenshot among them, go beside
     // the JUnit files, never into the source tree.
@@ -160,7 +183,7 @@ const config: ViteUserConfig = defineConfig({
         test: {
           name: "integration",
           include: ["**/tests/**/*.test.ts"],
-          exclude: [...outside, visualTests, installTests],
+          exclude: [...outside, visualTests, installTests, ...t2IntegrationExcludes],
           testTimeout: 300_000,
         },
       },

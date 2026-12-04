@@ -28,7 +28,7 @@ const CHECK_FAIL_RECOVER =
 
 test(
   "J-060@adapter-ai-sdk",
-  { tags: ["J-060", "adapter-ai-sdk"] },
+  { tags: ["browser", "J-060", "adapter-ai-sdk"] },
   journey(
     async (run) => {
       const provingGround = run.provingGround;
@@ -52,11 +52,12 @@ test(
         });
 
         await run.step(STEP_READ_EFFECT, async () => {
-          if (tools === undefined) {
+          if (collie === undefined || tools === undefined) {
             throw new TypeError("tools not initialized");
           }
           let pageId = "";
           let turn = 0;
+          let clickResult: { type: string; value: unknown } | undefined;
           const model = new MockLanguageModelV4({
             doGenerate: async ({ prompt }) => {
               turn += 1;
@@ -105,6 +106,7 @@ test(
                   locator: { page_id: pageId, selector: "#target" },
                 });
               }
+              clickResult = lastResult;
               return textResponse("read-and-effect-ok");
             },
           });
@@ -113,6 +115,13 @@ test(
             tools,
             prompt: "Read the product page fields and click #target once on the interactive page.",
             stopWhen: stepCountIs(12),
+          });
+          expect(clickResult).toMatchObject({ type: "json" });
+          // `actionability/1` posts its click Effect asynchronously via `fetch('/effects')`
+          // and writes `#done` only after the Proving ground records the Effect and answers.
+          // Wait for `#done` before `STEP_FAIL_RECOVER` runs `run_finish` and closes the browser.
+          await collie.call("locator.wait_for", {
+            locator: { page_id: pageId, selector: "#done:not(:empty)" },
           });
         });
 

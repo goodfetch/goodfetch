@@ -192,7 +192,12 @@ fn lost_login(connection: &mut Connection, site: &Site, checks: &mut Checks) -> 
         );
         return Ok(());
     };
-    let settings = json!({ "session": { "page_check": portal_check() } });
+    let settings = json!({
+        "session": {
+            "page_check": portal_check(),
+            "recovery": { "human_pause": false },
+        },
+    });
     start_run(connection, site, run_id, &settings, checks)?;
     let Some(page) = new_page(connection, run_id, checks)? else {
         return finish_run(connection, run_id);
@@ -282,7 +287,13 @@ fn each_form(connection: &mut Connection, site: &Site, checks: &mut Checks) -> R
             json!({ "kind": "text", "text": "Catalog" }),
         ),
     ];
-    start_run(connection, site, run_id, &json!({}), checks)?;
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "session": { "recovery": { "human_pause": false } } }),
+        checks,
+    )?;
     for (form, login_page, expected_page) in forms {
         let settings = json!({
             "session": { "page_check": { "login_page": login_page, "expected_page": expected_page } },
@@ -371,7 +382,13 @@ fn built_in(
         );
         return Ok(());
     };
-    start_run(connection, site, run_id, &json!({}), checks)?;
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "session": { "recovery": { "human_pause": false } } }),
+        checks,
+    )?;
     let Some(page) = new_page(connection, run_id, checks)? else {
         return finish_run(connection, run_id);
     };
@@ -542,7 +559,13 @@ fn fresh_session(
         );
         return Ok(());
     };
-    start_run(connection, site, run_id, &json!({}), checks)?;
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "session": { "recovery": { "human_pause": false } } }),
+        checks,
+    )?;
     let Some(page) = new_page(connection, run_id, checks)? else {
         return finish_run(connection, run_id);
     };

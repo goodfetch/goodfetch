@@ -73,11 +73,6 @@ impl<F: StoreFile> KeptStore<F> {
         }
     }
 
-    /// The store's file.
-    pub(crate) fn file(&self) -> &F {
-        &self.file
-    }
-
     /// Starts the writer actor now if it is not running, so later writes on a
     /// Shared path pay no actor start (ADR 0140).
     pub(crate) fn start(&self) {
@@ -117,7 +112,6 @@ impl<F: StoreFile> KeptStore<F> {
     {
         let (file, reader) = (Arc::clone(&self.file), Arc::clone(&self.reader));
         self.writer
-            .owner()
             .blocking(move || {
                 let mut kept = reader.lock();
                 match missing {

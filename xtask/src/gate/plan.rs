@@ -1,14 +1,20 @@
+//! Size: one concern, the pure incremental gate planner (inputs, `Touched`,
+//! `Head`, `Action`, coverage, and reuse judgment), with no I/O or CLI parsing.
+//!
 //! The incremental gate's choice (ADR 0135): for each step of `just
 //! pre-merge all`, whether this run reruns it in full, reruns it over some
 //! packages only, or reuses the green result that a gate run on an ancestor
 //! head recorded. The choice reads what `xtask affected` selects for the
 //! change since the head each green result was produced on, never a guess.
+//!
+//! Size: one cohesive concern — the incremental gate's reuse and narrowing
+//! rules over prior gate runs, touched inputs, and earned stress passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::steps::{self, Form, Owner, Reach, Step};
 use crate::affected::{Job, RepoPath, Selection};
-use crate::products;
+use crate::{gate_narrowed, products};
 
 /// The paths whose change reruns every step in full, but those [`NARROWED`]
 /// names: the gate's own commands and scripts, the tools' versions and
@@ -52,7 +58,7 @@ pub(crate) struct Narrowed {
     path: &'static str,
     pub(crate) steps: &'static [Step],
     /// The member whose tests it is.
-    member: Option<&'static str>,
+    pub(super) member: Option<&'static str>,
 }
 
 const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
@@ -63,6 +69,52 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
     }
 }
 
+/// Every gate step that is not [`Reach::Always`]: used for `ci/just/gate.just`,
+/// which holds the bootstrap orchestration recipes reached by every gate step.
+const ALL_REUSABLE_STEPS: [Step; 32] = [
+    Step::CrossCompile,
+    Step::Lint,
+    Step::LintDocuments,
+    Step::FeatureCombinations,
+    Step::SemverChecks,
+    Step::DeslopPlease,
+    Step::FuzzCheck,
+    Step::Proofs,
+    Step::Msrv,
+    Step::Quick,
+    Step::CountsFast,
+    Step::JourneysTasks,
+    Step::FeaturesTests,
+    Step::CodegenTests,
+    Step::Perf,
+    Step::Counts,
+    Step::Linux,
+    Step::Visual,
+    Step::Tlc,
+    Step::Miri,
+    Step::Loom,
+    Step::Simulation,
+    Step::DocsSiteBuild,
+    Step::DocsSiteLinks,
+    Step::DocsSiteAxe,
+    Step::DocsSamplesChanged,
+    Step::PreMerge,
+    Step::T2Suite,
+    Step::Stress,
+    Step::SmokeJourneys,
+    Step::Kennel,
+    Step::Windows,
+];
+
+/// Shared [`Narrowed`] record returned for any path in
+/// [`gate_narrowed::ZERO_STEP_NARROWED`]: zero mapped steps, no mapped member,
+/// verified by Guard v2 across all gate forms.
+const ZERO_STEP_ENTRY: Narrowed = Narrowed {
+    path: "",
+    steps: &[],
+    member: None,
+};
+
 /// The paths of the gate's inputs that reach less than every step; the first
 /// that holds a path names it. Any other path of the inputs reruns every step.
 /// So a new file directly in `ci/` reruns every step until it is named here,
@@ -72,7 +124,11 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 /// recipe or script names such a file with a root-relative path. A step that
 /// reads one any other way, by a sibling's relative path or from xtask's code,
 /// is out of the guard's sight, so naming a folder here rests on what it holds.
-const NARROWED: [Narrowed; 44] = [
+/// Paths reached by zero gate steps (`ci/just/dev.just`, `ci/just/release.just`,
+/// and non-gate helper scripts) live canonically in
+/// [`gate_narrowed::ZERO_STEP_NARROWED`] so `xtask affected` and the planner
+/// share one Guard-v2-verified source of truth.
+const NARROWED: [Narrowed; 53] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -80,14 +136,145 @@ const NARROWED: [Narrowed; 44] = [
         steps: &[Step::Linux],
         member: Some(XTASK),
     },
+    // `xtask/modules.toml`: read by `xtask modules` inside `just lint`
+    // (`Step::Lint`) and by `xtask` tests (including Linux-only `xtask`
+    // tests under `Step::Linux`).
+    Narrowed {
+        path: "xtask/modules.toml",
+        steps: &[Step::Lint, Step::Linux],
+        member: Some(XTASK),
+    },
+    // Helper scripts executed directly by xtask tests (`xtask/src/gate/tests.rs`,
+    // `xtask/tests/it/mutants.rs`).
+    Narrowed {
+        path: "ci/mutants.sh",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/t3-run.sh",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/fuzz-nightly.sh",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/fuzz-user.sh",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/preserved-target-dirs.txt",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/private-fuzz",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/scorecard.toml",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/live-checks.toml",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    Narrowed {
+        path: "ci/pypi-quota.toml",
+        steps: &[Step::Linux],
+        member: Some(XTASK),
+    },
+    // Reader-audited policy/allowlist data files (`R6`, spec #4342 / #4348):
+    // - `ci/egress/endpoints.toml`: read locally by `xtask egress check`
+    //   inside `just lint` (`Step::Lint`) and by `xtask/tests/it/plugin_index_workflows.rs`
+    //   (`xtask` tests, including Linux-only `xtask` tests under `Step::Linux`).
+    //   Hosted workflow egress scripts (`ci/egress/egress.sh`, `ci/egress/windows.ps1`)
+    //   run only in hosted CI workflows.
+    Narrowed {
+        path: "ci/egress/endpoints.toml",
+        steps: &[Step::Lint, Step::Linux],
+        member: Some(XTASK),
+    },
+    // - `ci/deslop-please.allow`: read locally only by `ci/deslop-please.sh`
+    //   (`Step::DeslopPlease`, `Reach::Tree`) and guarded by the always-run
+    //   `Step::FloorGuard` (`TESTING.md`, Floor), with no test reader.
+    read_by("ci/deslop-please.allow", &[Step::DeslopPlease]),
+    read_by("ci/deslop-please.sh", &[Step::DeslopPlease]),
+    read_by("ci/live", &[Step::Lint, Step::LintDocuments]),
+    // Literally imported domain recipe files (`R4`, owner decision `P18`,
+    // #4347): `ci/just/dev.just` and `ci/just/release.just` live in
+    // `gate_narrowed::ZERO_STEP_NARROWED` (zero gate steps).
+    read_by(
+        "ci/just/lint.just",
+        &[
+            Step::Lint,
+            Step::LintDocuments,
+            Step::FeatureCombinations,
+            Step::SemverChecks,
+            Step::DeslopPlease,
+            Step::FuzzCheck,
+            Step::Proofs,
+            Step::JourneysTasks,
+            Step::FeaturesTests,
+        ],
+    ),
+    read_by(
+        "ci/just/test.just",
+        &[
+            Step::Quick,
+            Step::PreMerge,
+            Step::T2Suite,
+            Step::Stress,
+            Step::SmokeJourneys,
+            Step::CodegenTests,
+            Step::Linux,
+            Step::Visual,
+            Step::Windows,
+            Step::CrossCompile,
+            Step::Msrv,
+            Step::Kennel,
+            Step::DocsSiteBuild,
+            Step::DocsSiteLinks,
+            Step::DocsSiteAxe,
+            Step::DocsSamplesChanged,
+            Step::JourneysTasks,
+        ],
+    ),
+    read_by(
+        "ci/just/formal.just",
+        &[Step::Tlc, Step::Miri, Step::Loom, Step::Simulation],
+    ),
+    read_by(
+        "ci/just/perf.just",
+        &[Step::Perf, Step::Counts, Step::CountsFast],
+    ),
+    read_by("ci/just/gate.just", &ALL_REUSABLE_STEPS),
     // What one step of those a run on another tree may reuse runs or reads.
-    read_by("ci/perf.sh", &[Step::Perf, Step::Counts]),
+    read_by("ci/perf.sh", &[Step::Perf, Step::Counts, Step::CountsFast]),
     read_by("ci/perf-reference.toml", &[Step::Perf]),
+    read_by(
+        "ci/quality-register.toml",
+        &[Step::Perf, Step::Counts, Step::CountsFast],
+    ),
     read_by("ci/linux.sh", &[Step::Linux]),
-    // ci/vm/common.sh, which ci/perf.sh and ci/linux.sh source, reads the pin.
+    // ci/vm/common.sh, which ci/perf.sh and ci/linux.sh source, reads the pin,
+    // and docs-site-axe hashes it into its audit config key.
     read_by(
         "ci/visual/image.toml",
-        &[Step::Perf, Step::Counts, Step::Linux, Step::Visual],
+        &[
+            Step::Perf,
+            Step::Counts,
+            Step::Linux,
+            Step::Visual,
+            Step::DocsSiteAxe,
+        ],
     ),
     read_by("ci/visual", &[Step::Visual]),
     read_by("ci/vm/visual.sh", &[Step::Visual]),
@@ -112,7 +299,10 @@ const NARROWED: [Narrowed; 44] = [
     read_by("ci/gitleaks.toml", &[]),
     read_by("ci/commit-leaks.sh", &[]),
     read_by("ci/commit-messages.toml", &[]),
-    read_by("ci/known-failures.toml", &[]),
+    read_by(
+        "ci/known-failures.toml",
+        &[Step::T2Suite, Step::SmokeJourneys],
+    ),
     read_by("ci/audit.sh", &[]),
     read_by("ci/advisories.toml", &[]),
     read_by("ci/feature-combinations.sh", &[]),
@@ -124,27 +314,152 @@ const NARROWED: [Narrowed; 44] = [
     read_by("ci/workspace-hack.sh", &[]),
     read_by("ci/repository-files.sh", &[]),
     read_by("ci/keep-going.sh", &[]),
-    // What no gate step runs.
-    read_by("ci/coverage.sh", &[]),
-    read_by("ci/mutants.sh", &[]),
-    read_by("ci/mutants-typescript.sh", &[]),
-    read_by("ci/asan.sh", &[]),
-    read_by("ci/gate-backstop.sh", &[]),
-    read_by("ci/gate-backstop.state", &[]),
-    read_by("ci/test-health", &[]),
-    read_by("ci/merge-cap.sh", &[]),
-    read_by("ci/backstop-green.sh", &[]),
-    read_by("ci/quick.sh", &[]),
-    read_by("ci/results", &[]),
+    read_by("ci/lint.sh", &[]),
     read_by("ci/release", &[]),
-    read_by("ci/stop-format.sh", &[]),
-    read_by("ci/v8-corruption.sh", &[]),
-    read_by("ci/junit-summary.sh", &[]),
+    read_by("ci/test-health", &[]),
+    read_by(
+        "ci/gate-build-env.sh",
+        &[
+            Step::Quick,
+            Step::PreMerge,
+            Step::T2Suite,
+            Step::CrossCompile,
+            Step::Perf,
+            Step::Counts,
+            Step::CountsFast,
+            Step::Stress,
+            Step::SmokeJourneys,
+            Step::CodegenTests,
+            Step::Kennel,
+            Step::Msrv,
+            Step::Simulation,
+            Step::Linux,
+            Step::Windows,
+            Step::Visual,
+            Step::Miri,
+            Step::Loom,
+        ],
+    ),
 ];
+
+/// Tracked `ci/` files and folders that intentionally remain global gate inputs
+/// (not narrowed in [`NARROWED`] or [`gate_narrowed::ZERO_STEP_NARROWED`]),
+/// causing full gate invalidation when modified. Every tracked path under `ci/`
+/// must be classified here or in the narrowing maps; enforced by
+/// `gate::tests::every_tracked_ci_file_is_classified_in_narrowing_or_global_map`
+/// (`H5`, Spec H-C).
+#[cfg(test)]
+pub(crate) const GLOBAL_CI_FILES: &[&str] = &[
+    "ci/alpine",
+    "ci/apparmor",
+    "ci/azurite",
+    "ci/batch-check.sh",
+    "ci/change-base.sh",
+    "ci/chrome-for-testing-fetch.sh",
+    "ci/claude-code-fetch.sh",
+    "ci/clippy-excluded.sh",
+    "ci/compiler-cache",
+    "ci/compiler-cache.sh",
+    "ci/compiler-launcher.sh",
+    "ci/copies.json",
+    "ci/copies.sh",
+    "ci/doctest-env.sh",
+    "ci/doctest-run.sh",
+    "ci/egress/egress.sh",
+    "ci/egress/host.sh",
+    "ci/egress/under-deny.sh",
+    "ci/egress/windows.ps1",
+    "ci/evidence-manifest.sh",
+    "ci/fake-gcs",
+    "ci/fetch-assets.sh",
+    "ci/ftp",
+    "ci/gate-host.sh",
+    "ci/gate-plan.sh",
+    "ci/gate-records.sh",
+    "ci/gate-variables.sh",
+    "ci/gate-worktree.sh",
+    "ci/host",
+    "ci/hosted",
+    "ci/hosted-records.sh",
+    "ci/image",
+    "ci/insta-nextest-wrapper.sh",
+    "ci/integration-accounts.sh",
+    "ci/integrations",
+    "ci/junit-context.sh",
+    "ci/leaks.sh",
+    "ci/lightpanda-fetch.sh",
+    "ci/local-models-fetch.sh",
+    "ci/lychee-fetch.sh",
+    "ci/mariadb",
+    "ci/merge-pr.sh",
+    "ci/musl",
+    "ci/nextest-skips.sh",
+    "ci/object-storage",
+    "ci/order-arguments.sh",
+    "ci/order-seed.sh",
+    "ci/os-services.sh",
+    "ci/output-value.sh",
+    "ci/pgo",
+    "ci/postgres",
+    "ci/pre-merge.sh",
+    "ci/pypiserver",
+    "ci/quick-nextest.sh",
+    "ci/quick-targets.sh",
+    "ci/registry",
+    "ci/results",
+    "ci/runner",
+    "ci/runtimes.toml",
+    "ci/rustfs",
+    "ci/sanitizer-toolchain.toml",
+    "ci/secrets.toml",
+    "ci/sftp",
+    "ci/source-build",
+    "ci/target-stamp.sh",
+    "ci/tool-versions.sh",
+    "ci/tool.sh",
+    "ci/toxiproxy-fetch.sh",
+    "ci/v8",
+    "ci/valkey",
+    "ci/vm/common.sh",
+    "ci/vm/exec.sh",
+    "ci/vm/in-container.sh",
+    "ci/vm/lima.yaml",
+    "ci/vm/rosetta-trial.sh",
+    "ci/vm/start.sh",
+    "ci/vm/stop.sh",
+];
+
+/// Whether `path` is explicitly classified as a global `ci/` gate input in
+/// [`GLOBAL_CI_FILES`].
+#[cfg(test)]
+pub(crate) fn is_global_ci_file(path: &RepoPath) -> bool {
+    GLOBAL_CI_FILES.iter().any(|entry| path.is_in(entry))
+}
 
 /// What the map says of `path`.
 pub(crate) fn narrowed(path: &RepoPath) -> Option<&'static Narrowed> {
-    NARROWED.iter().find(|entry| path.is_in(entry.path))
+    NARROWED
+        .iter()
+        .find(|entry| path.is_in(entry.path))
+        .or_else(|| gate_narrowed::is_zero_step(path.as_str()).then_some(&ZERO_STEP_ENTRY))
+}
+
+/// Whether `path` lies inside [`GATE_INPUTS`] (regardless of [`NARROWED`]).
+pub(crate) fn is_gate_input_path(path: &RepoPath) -> bool {
+    GATE_INPUTS.iter().any(|input| path.is_in(input))
+}
+
+/// Narrowed CI, domain recipe, and allowlist paths reaching `(step, member)`
+/// according to [`NARROWED`] (canonical source of truth shared with `shadow`).
+pub(crate) fn narrowed_paths_for(step: Step, member: Option<&str>) -> Vec<&'static str> {
+    NARROWED
+        .iter()
+        .filter(|entry| {
+            entry.steps.contains(&step)
+                || (step.per_member() && member.is_some_and(|name| entry.member == Some(name)))
+        })
+        .map(|entry| entry.path)
+        .collect()
 }
 
 /// The first changed path that is one of the gate's inputs and reruns every
@@ -208,10 +523,19 @@ impl Touched {
         let named = || paths.iter().filter_map(narrowed);
         Self {
             gate_input: gate_input(paths).map(|path| path.as_str().to_owned()),
-            jobs: [Job::PreMerge, Job::Perf, Job::Visual, Job::Tlc, Job::Kennel]
-                .into_iter()
-                .filter(|job| selection.selects(*job))
-                .collect(),
+            jobs: [
+                Job::PreMerge,
+                Job::Perf,
+                Job::Visual,
+                Job::Docs,
+                Job::Tlc,
+                Job::Miri,
+                Job::Loom,
+                Job::Kennel,
+            ]
+            .into_iter()
+            .filter(|job| selection.selects(*job))
+            .collect(),
             steps: named()
                 .flat_map(|entry| entry.steps.iter().copied())
                 .collect(),
@@ -282,11 +606,41 @@ impl Layer {
     }
 }
 
+/// The recorded verdict of one gate unit (`E7`, ADR 0135 `P1`/`P2`; `R3`, `P19`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Status {
+    Pass,
+    Fail,
+    Waived,
+    /// Unit intentionally omitted by a gate form, covered by another step,
+    /// left to another layer, or not reached (`R3`, owner decision `P19`).
+    NotRun,
+}
+
+impl Status {
+    pub(crate) const fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
+    }
+
+    pub(crate) const fn is_not_run(self) -> bool {
+        matches!(self, Self::NotRun)
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Waived => "waived",
+            Self::NotRun => "not-run",
+        }
+    }
+}
+
 /// A recorded result of one unit: a whole step, or a step's tests of one
 /// member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Outcome {
-    pub(crate) green: bool,
+    pub(crate) status: Status,
     /// The head the unit ran on, and its tree.
     pub(crate) origin: String,
     pub(crate) tree: String,
@@ -299,6 +653,12 @@ pub(crate) struct Outcome {
     /// [`EarnedPasses`]. The result rests on a run this head never saw, so the
     /// backstop stresses it again.
     pub(crate) earned_on: Option<String>,
+    /// Whole-site SHA-256 content key for content-keyed `docs-site-axe` units
+    /// (`N3`, `#4340`), validated against `docs-axe.tsv` before merge.
+    pub(crate) content_key: Option<String>,
+    /// Signed ancestor commit backing a scoped `cross-compile` or `lint` pass
+    /// (`SC1`, spec `#4360` / `#4364`), validated by `xtask gate verify`.
+    pub(crate) scoped_from: Option<String>,
 }
 
 /// The clean passes a member's selected tests have toward their counts, from
@@ -320,7 +680,8 @@ pub(crate) struct EarnedPasses {
 }
 
 /// What one gate run recorded: its head, the base its steps compared with,
-/// and each unit's result, run there or carried from an earlier run.
+/// each unit's result (run there, carried from an earlier run, or explicitly
+/// marked `not-run`), and whether the run concluded cleanly (`closed`, `R3` / `P19`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GateRun {
     pub(crate) head: String,
@@ -330,6 +691,9 @@ pub(crate) struct GateRun {
     pub(crate) units: BTreeMap<String, Outcome>,
     /// The clean passes of the members its stress run left short, by member.
     pub(crate) earned: BTreeMap<String, EarnedPasses>,
+    /// Whether the signed run-closed marker (`closed\tcomplete`) was recorded
+    /// at the normal conclusion of this gate run (`R3`, owner decision `P19`).
+    pub(crate) closed: bool,
 }
 
 /// A unit's key: the step's name, then `:<member>` for a step that runs
@@ -373,6 +737,11 @@ pub(crate) struct Head<'a> {
     /// units run again whatever ran them (`release::differing`). Empty on
     /// the other layers.
     pub(crate) release_differs: &'a BTreeMap<String, String>,
+    /// Whether the change since `base` selects `Job::Docs` (`N5`, spec `#4339`
+    /// / `#4344`): in `Form::Docs` and `Form::Quick`, docs-site verification
+    /// steps (`Reach::Job(Job::Docs)`) run only when true and are cleanly
+    /// marked [`Action::NotReached`] on non-site Markdown or R&D-only changes.
+    pub(crate) change_selects_docs: bool,
 }
 
 /// The CI image the head's tree pins, and the repository whose pull
@@ -452,6 +821,32 @@ pub(crate) enum Action {
     /// Runs nothing: a hosted run went red on a unit of it on this tree, so
     /// the gate is red (ADR 0064), and the unit is never run again beside it.
     Red { why: String },
+    /// Runs nothing and records nothing: conditional on `Reach::Job(Job::Docs)`
+    /// in `Form::Docs` / `Form::Quick`, and the change since `base` does not
+    /// select `Job::Docs` (`N5`, spec `#4339` / `#4344`).
+    NotReached { why: String },
+}
+
+/// Conditional fast path for non-site changes in `Form::Docs` and `Form::Quick`
+/// (`N5`, spec `#4339` / `#4344`): when `base..head` does not select
+/// `Job::Docs`, docs-site verification steps (`Reach::Job(Job::Docs)`) are
+/// skipped cleanly without recording false reusable passes.
+pub(crate) fn not_reached_in_form(step: Step, head: &Head<'_>) -> Option<Planned> {
+    if matches!(head.form, Form::Docs | Form::Quick)
+        && matches!(step.reach(), Reach::Job(Job::Docs))
+        && !head.change_selects_docs
+    {
+        return Some(carrying_nothing(
+            step,
+            Action::NotReached {
+                why: format!(
+                    "the change since {} does not select the docs job",
+                    short(head.base)
+                ),
+            },
+        ));
+    }
+    None
 }
 
 /// The plan of a step another step's units cover where `form` runs those,
@@ -464,6 +859,7 @@ pub(crate) fn covered(step: Step, form: Form) -> Option<Planned> {
             action: Action::Covered { by },
             carried: BTreeMap::new(),
             earned: BTreeMap::new(),
+            scope: None,
         })
 }
 
@@ -487,6 +883,40 @@ pub(crate) fn left_why(owner: Owner, by: Layer) -> String {
     )
 }
 
+/// Fail-closed scoping attached to a planned `cross-compile` or `lint`
+/// `Action::Run` step (`SC1`, spec `#4360` / `#4364`), backed by a signed,
+/// unexpired, closed, same-host ancestor green record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepScope {
+    pub(crate) ancestor: String,
+    pub(crate) ancestor_at: u64,
+    pub(crate) kind: StepScopeKind,
+}
+
+/// Step-specific scoped invocation parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StepScopeKind {
+    CrossCompile {
+        packages: BTreeSet<String>,
+        features: Vec<String>,
+        skip_benches_examples: bool,
+    },
+    Lint {
+        /// `Some(crates)` scopes `clippy` to `-p <crates>` (empty set =>
+        /// `--skip-clippy`); `None` runs full `cargo clippy --workspace`.
+        clippy_crates: Option<BTreeSet<String>>,
+        clippy_features: Vec<String>,
+        skip_clippy_excluded: bool,
+        skip_codegen: bool,
+        skip_compat: bool,
+    },
+}
+
+/// Whether `commit` is a full 40-character hexadecimal Git object ID.
+pub(crate) fn is_valid_commit_sha(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Planned {
     pub(crate) step: Step,
@@ -495,15 +925,29 @@ pub(crate) struct Planned {
     pub(crate) carried: BTreeMap<String, Outcome>,
     /// The members it reruns that keep their clean passes, by member.
     pub(crate) earned: BTreeMap<String, EarnedPasses>,
+    /// Optional fail-closed scope for `cross-compile` or `lint` in `T1`/`T2`.
+    pub(crate) scope: Option<StepScope>,
 }
 
-/// The earlier runs a plan reads: the nearest local run on an ancestor
-/// (`previous`, `None` with the reason `no_previous` when there is none or a
-/// full run is asked for), then the accepted hosted runs on the head or its
-/// ancestors, nearest first (`hosted`), whose units count for the hosted-owned
-/// steps alone, under the head's [`Pin`].
+/// One entry in the ordered local ancestor chain (`R3`, owner decision `P19`),
+/// inspected from nearest commit to oldest independently for each unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalAncestor {
+    /// A signature-valid local ancestor record.
+    Record(GateRun),
+    /// An unreadable (corrupt, malformed, or invalidly signed) local record
+    /// that stops the per-unit walk immediately (fail closed).
+    Unreadable { head: String, why: String },
+}
+
+/// The earlier runs a plan reads: an ordered chain of same-host local ancestor
+/// records (`previous`, empty with `no_previous` when there is none or a full
+/// run is asked for, or containing an [`LocalAncestor::Unreadable`] fail-closed
+/// barrier), then the accepted hosted runs on the head or its ancestors,
+/// nearest first (`hosted`), whose units count for the hosted-owned steps
+/// alone, under the head's [`Pin`].
 pub(crate) struct Earlier<'a> {
-    pub(crate) previous: Option<&'a GateRun>,
+    pub(crate) previous: &'a [LocalAncestor],
     pub(crate) no_previous: &'a str,
     pub(crate) hosted: &'a [GateRun],
 }
@@ -540,8 +984,12 @@ pub(crate) fn plan(
                         by: Layer::Release,
                     },
                 )
+            } else if let Some(not_reached) = not_reached_in_form(step, head) {
+                not_reached
             } else if step.covered_by() == Some(Step::PreMerge) {
                 plan_covered(step, (head, earlier, touched), &pre_merge, &in_hand)
+            } else if let Some(planned_covered) = covered(step, head.form) {
+                planned_covered
             } else {
                 plan_step(step, head, earlier, touched, &BTreeSet::new())
             }
@@ -595,11 +1043,30 @@ fn plan_covered(
         );
     }
     let all_held = !head.members.is_empty() && head.members.iter().all(|m| in_hand.contains(m));
-    let covered_here = if step.per_member() {
-        all_held
-    } else {
+    let covered_here = if step == Step::CodegenTests {
         // xtask's Pre-merge unit runs its codegen tests.
         in_hand.contains(XTASK)
+    } else if matches!(step.reach(), Reach::Job(job) if !steps::runs_in(Step::PreMerge, head.form) && {
+        let base_ok = !step.reads_the_base()
+            || (!pre_merge.carried.is_empty()
+                && pre_merge.carried.iter().all(|(unit_key, outcome)| {
+                    carried_base_matches(earlier, unit_key, outcome, head.base)
+                }));
+        let job_untouched = !pre_merge.carried.is_empty()
+            && pre_merge.carried.values().all(|outcome| {
+                touched
+                    .get(&outcome.origin)
+                    .is_some_and(|since| !since.jobs.contains(&job))
+            });
+        !(base_ok && job_untouched)
+    }) {
+        // When PreMerge is not running in this form (e.g. Form::Docs or
+        // Form::Quick), an earlier carried PreMerge pass only covers a
+        // Reach::Job step if that job did not change since its origin and the
+        // change base did not move (`N5`, #4344).
+        false
+    } else {
+        all_held
     };
     if covered_here {
         return carrying_nothing(step, Action::Covered { by: Step::PreMerge });
@@ -649,12 +1116,12 @@ fn plan_step(
                 },
                 carried: BTreeMap::from([(unit(step, None), outcome)]),
                 earned: BTreeMap::new(),
+                scope: None,
             },
             Err(Unreused::Red(why)) => carrying_nothing(step, Action::Red { why }),
             Err(Unreused::Rerun(why)) => carrying_nothing(step, Action::Run { why }),
         };
     }
-    let previous = earlier.previous;
     let mut rerun = BTreeSet::new();
     let mut reasons = Vec::new();
     let mut red = Vec::new();
@@ -675,9 +1142,7 @@ fn plan_step(
                 if !reasons.contains(&why) {
                     reasons.push(why);
                 }
-                if let Some(passes) =
-                    previous.and_then(|previous| kept_passes(step, member, head, previous, touched))
-                {
+                if let Some(passes) = kept_passes_chain(step, member, head, earlier, touched) {
                     earned.insert(member.clone(), passes);
                 }
             }
@@ -719,6 +1184,7 @@ fn plan_step(
         action,
         carried,
         earned,
+        scope: None,
     }
 }
 
@@ -729,12 +1195,165 @@ fn carrying_nothing(step: Step, action: Action) -> Planned {
         action,
         carried: BTreeMap::new(),
         earned: BTreeMap::new(),
+        scope: None,
     }
 }
 
-/// The earlier result one unit takes: the local run's, then, for a
-/// hosted-owned step, the hosted runs' in their order, a red one ending the
-/// search.
+/// Resolves the nearest valid, closed, unexpired, same-host signed ancestor
+/// green record backing a scoped `cross-compile` or `lint` run (`SC1`, spec
+/// `#4360` / `#4364`).
+///
+/// Returns `Some((ancestor_origin, ancestor_at))` ONLY when:
+/// - `step` is `Step::CrossCompile` or `Step::Lint`;
+/// - `head.form` is `Form::Quick` (`T1`) or `Form::T2`, and `head.layer` is
+///   neither `Layer::Release` nor `Layer::Hosted`;
+/// - walking `earlier.previous` past closed same-host `not-run` entries
+///   reaches a closed, same-host, unexpired `Status::Pass` for `step` whose
+///   origin differs from `head_commit` and whose `touched` entry has no
+///   `gate_input` change and does not mark `step` directly touched;
+/// - failing closed (`None`) on any unreadable, unclosed, host-mismatched,
+///   expired, failed, waived, missing, or base-moved record.
+pub(crate) fn scoped_ancestor(
+    step: Step,
+    head_commit: &str,
+    head: &Head<'_>,
+    earlier: &Earlier<'_>,
+    touched: &BTreeMap<String, Touched>,
+) -> Option<(String, u64)> {
+    if !matches!(step, Step::CrossCompile | Step::Lint) {
+        return None;
+    }
+    if !matches!(head.form, Form::Quick | Form::T2)
+        || matches!(head.layer, Layer::Release | Layer::Hosted)
+    {
+        return None;
+    }
+    let unit_key = unit(step, None);
+    for ancestor in earlier.previous {
+        let LocalAncestor::Record(run) = ancestor else {
+            return None;
+        };
+        if run.host != head.host || !run.closed {
+            return None;
+        }
+        match run.units.get(&unit_key) {
+            Some(outcome) if outcome.status.is_not_run() => {}
+            Some(outcome) if outcome.status.is_pass() => {
+                if outcome.by == Layer::Hosted {
+                    return None;
+                }
+                if outcome.origin == head_commit || !is_valid_commit_sha(&outcome.origin) {
+                    return None;
+                }
+                if past_max_age(head.now, outcome.at) {
+                    return None;
+                }
+                if step.reads_the_base() && run.base != head.base {
+                    return None;
+                }
+                if !local_record_backs_scoped_origin(&outcome.origin, &unit_key, head, earlier) {
+                    return None;
+                }
+                let since = touched.get(&outcome.origin)?;
+                if since.gate_input.is_some() || since.steps.contains(&step) {
+                    return None;
+                }
+                return Some((outcome.origin.clone(), outcome.at));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Checks that `origin` (and any transitive carried `origin` or `scoped_from`
+/// ancestor) resolves to a closed, same-host local ancestor record in
+/// `earlier.previous` whose `unit_key` passed locally (`by != Layer::Hosted`)
+/// within `MAX_AGE`.
+fn local_record_backs_scoped_origin(
+    origin: &str,
+    unit_key: &str,
+    head: &Head<'_>,
+    earlier: &Earlier<'_>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![origin];
+    while let Some(commit) = pending.pop() {
+        if !visited.insert(commit) {
+            return false;
+        }
+        let Some(rec) = earlier.previous.iter().find_map(|ancestor| match ancestor {
+            LocalAncestor::Record(run) if run.head == commit => Some(run),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if rec.host != head.host || !rec.closed {
+            return false;
+        }
+        let Some(ancestor_outcome) = rec.units.get(unit_key) else {
+            return false;
+        };
+        if !ancestor_outcome.status.is_pass()
+            || ancestor_outcome.by == Layer::Hosted
+            || past_max_age(head.now, ancestor_outcome.at)
+            || !is_valid_commit_sha(&ancestor_outcome.origin)
+        {
+            return false;
+        }
+        if ancestor_outcome.origin != commit {
+            pending.push(&ancestor_outcome.origin);
+        }
+        if let Some(prev) = ancestor_outcome.scoped_from.as_deref() {
+            if !is_valid_commit_sha(prev) {
+                return false;
+            }
+            pending.push(prev);
+        }
+    }
+    true
+}
+
+/// Checks whether the ancestor record (local closed or hosted) that supplied a
+/// carried unit outcome had `base == head_base`.
+fn carried_base_matches(
+    earlier: &Earlier<'_>,
+    unit_key: &str,
+    outcome: &Outcome,
+    head_base: &str,
+) -> bool {
+    for ancestor in earlier.previous {
+        match ancestor {
+            LocalAncestor::Unreadable { .. } => break,
+            LocalAncestor::Record(run) => {
+                if !run.closed {
+                    break;
+                }
+                if run.units.get(unit_key) == Some(outcome) {
+                    return run.base == head_base;
+                }
+                if run
+                    .units
+                    .get(unit_key)
+                    .is_none_or(|o| !o.status.is_not_run())
+                {
+                    break;
+                }
+            }
+        }
+    }
+    earlier
+        .hosted
+        .iter()
+        .find(|run| run.units.get(unit_key) == Some(outcome))
+        .is_some_and(|run| run.base == head_base)
+}
+
+/// The earlier result one unit takes: the ordered same-host local ancestor
+/// chain (walking past closed records carrying explicit `not-run`, failing
+/// closed on any `fail`, `waived`, unreadable, unclosed, or absent-row record;
+/// `R3` / `P19`), then, for a hosted-owned step, the hosted runs' in their
+/// order, a red one ending the search.
 fn judge_unit(
     step: Step,
     member: Option<&str>,
@@ -746,12 +1365,9 @@ fn judge_unit(
     if let Some(why) = member.and_then(|member| head.release_differs.get(member)) {
         return Err(Unreused::Rerun(why.clone()));
     }
-    let mut reasons = vec![match earlier.previous {
-        None => earlier.no_previous.to_owned(),
-        Some(previous) => match judge(step, member, head, (previous, Rule::SameHost), touched) {
-            Ok(outcome) => return Ok(outcome),
-            Err(Unreused::Rerun(why) | Unreused::Red(why)) => why,
-        },
+    let mut reasons = vec![match judge_local(step, member, head, earlier, touched) {
+        Ok(outcome) => return Ok(outcome),
+        Err(Unreused::Rerun(why) | Unreused::Red(why)) => why,
     }];
     if owner == Owner::Hosted {
         for run in earlier.hosted {
@@ -764,6 +1380,72 @@ fn judge_unit(
     }
     reasons.dedup();
     Err(Unreused::Rerun(reasons.join("; ")))
+}
+
+/// Walks the ordered local ancestor chain from nearest to oldest for a single
+/// unit (`R3`, owner decision `P19`):
+/// - Stops immediately (fail closed) on any unreadable or unclosed record;
+/// - Walks past a nearer record ONLY when it is signature-valid, explicitly
+///   closed, matches `head.host`, and carries an explicit `not-run` row for
+///   this unit;
+/// - Stops immediately on `pass` (judged by `still_holds`), `fail`, `waived`,
+///   or an absent row.
+fn judge_local(
+    step: Step,
+    member: Option<&str>,
+    head: &Head<'_>,
+    earlier: &Earlier<'_>,
+    touched: &BTreeMap<String, Touched>,
+) -> Result<Outcome, Unreused> {
+    if earlier.previous.is_empty() {
+        return Err(Unreused::Rerun(earlier.no_previous.to_owned()));
+    }
+    if matches!(step.reach(), Reach::Always) {
+        return Err(Unreused::Rerun("every run reruns it".to_owned()));
+    }
+    if step == Step::DocsSiteAxe && (head.form == Form::All || head.layer == Layer::Release) {
+        return Err(Unreused::Rerun(
+            "T3 full gates and Release-suite runs always bypass cached accessibility verdicts"
+                .to_owned(),
+        ));
+    }
+    let unit_key = unit(step, member);
+    for ancestor in earlier.previous {
+        let run = match ancestor {
+            LocalAncestor::Unreadable { head: rec_head, .. } => {
+                return Err(Unreused::Rerun(format!(
+                    "the record of {} is unreadable",
+                    short(rec_head)
+                )));
+            }
+            LocalAncestor::Record(run) => run,
+        };
+        if run.host != head.host {
+            return Err(Unreused::Rerun(format!(
+                "the host or its tools changed since the run on {}",
+                short(&run.head)
+            )));
+        }
+        if !run.closed {
+            return Err(Unreused::Rerun(format!(
+                "the record of {} is unclosed",
+                short(&run.head)
+            )));
+        }
+        match run.units.get(&unit_key) {
+            Some(outcome) if outcome.status.is_not_run() => {}
+            Some(_) => return judge(step, member, head, (run, Rule::SameHost), touched),
+            None => {
+                return Err(Unreused::Rerun(format!(
+                    "no result in the run on {}",
+                    short(&run.head)
+                )));
+            }
+        }
+    }
+    Err(Unreused::Rerun(
+        "not run in any closed ancestor record on this host".to_owned(),
+    ))
 }
 
 /// What an earlier run's host must match for its results to count.
@@ -787,6 +1469,15 @@ fn judge(
     if matches!(step.reach(), Reach::Always) {
         return rerun("every run reruns it".to_owned());
     }
+    // Forced full gates (`full` clears `previous`), `T3` (`Form::All`), and
+    // Release-suite runs always audit docs accessibility fresh (ADR 0135 /
+    // ADR 0073, spec #4339 / #4340).
+    if step == Step::DocsSiteAxe && (head.form == Form::All || head.layer == Layer::Release) {
+        return rerun(
+            "T3 full gates and Release-suite runs always bypass cached accessibility verdicts"
+                .to_owned(),
+        );
+    }
     if rule == Rule::Pinned {
         let on = short(&previous.head);
         match hosted_pin(&previous.host) {
@@ -805,14 +1496,25 @@ fn judge(
     let Some(outcome) = previous.units.get(&unit(step, member)) else {
         return rerun(format!("no result in the run on {}", short(&previous.head)));
     };
+    if outcome.scoped_from.is_some()
+        && (!matches!(head.form, Form::Quick | Form::T2)
+            || matches!(head.layer, Layer::Release | Layer::Hosted))
+    {
+        return rerun("only T1 (quick) and T2 local gates may reuse a scoped pass".to_owned());
+    }
     let origin = short(&outcome.origin);
-    if !outcome.green {
-        // A hosted unit red on this very tree is the gate's verdict: running
-        // it again here could only hide a flaky test (ADR 0064).
-        if rule == Rule::Pinned && outcome.tree == head.tree {
-            return Err(Unreused::Red(format!("red in the hosted run on {origin}")));
+    match outcome.status {
+        Status::Pass => {}
+        Status::Waived => return rerun(format!("waived on {origin}")),
+        Status::NotRun => return rerun(format!("not run on {origin}")),
+        Status::Fail => {
+            // A hosted unit red on this very tree is the gate's verdict: running
+            // it again here could only hide a flaky test (ADR 0064).
+            if rule == Rule::Pinned && outcome.tree == head.tree {
+                return Err(Unreused::Red(format!("red in the hosted run on {origin}")));
+            }
+            return rerun(format!("red on {origin}"));
         }
-        return rerun(format!("red on {origin}"));
     }
     // The Release suite's verdict is on the tree it tests: a green result
     // on another holds for the merge gate by what the change reaches, never
@@ -824,8 +1526,14 @@ fn judge(
     }
     // These runners order a member's tests by the seed the tree under test
     // gives (`ci/order-seed.sh`): a result on another tree ran in another
-    // order, so it is not this tree's verdict.
+    // order, so it is not this tree's verdict. Under owner decision `P12`
+    // (`N7`, spec #4342 / #4345), `Form::T2` (outside Release) scopes
+    // tree-seeded ordering to affected members so untouched non-Rust members
+    // carry valid signed ancestor passes, while `T3` (`Form::All`), `Batch`,
+    // `Changed`, `Quick`, `Preflight`, and `Layer::Release` retain full
+    // cross-tree order invalidation across every shuffled member.
     if step.orders_by_the_head()
+        && (head.form != Form::T2 || head.layer == Layer::Release)
         && member.is_some_and(|member| head.shuffled.contains(member))
         && outcome.tree != head.tree
     {
@@ -844,11 +1552,47 @@ fn judge(
         touched,
     )
     .map_err(Unreused::Rerun)?;
-    // Lint alone reads more than the tree and the host.
-    if matches!(step, Step::Lint) {
+    // Lint and lint-documents read more than the tree and the host (register
+    // expiry date; lint also reads quarantine issues).
+    if matches!(step, Step::Lint | Step::LintDocuments) {
         head.lint.hold().map_err(Unreused::Rerun)?;
     }
     Ok(outcome.clone())
+}
+
+/// Walks the local ancestor chain for earned passes of `member`, walking past
+/// closed records carrying explicit `not-run` for `step:member` and failing
+/// closed on any unreadable, unclosed, or non-`not-run` record (`R3` / `P19`).
+fn kept_passes_chain(
+    step: Step,
+    member: &str,
+    head: &Head<'_>,
+    earlier: &Earlier<'_>,
+    touched: &BTreeMap<String, Touched>,
+) -> Option<EarnedPasses> {
+    if !step.counts_passes() || head.shuffled.contains(member) {
+        return None;
+    }
+    let unit_key = unit(step, Some(member));
+    for ancestor in earlier.previous {
+        let LocalAncestor::Record(run) = ancestor else {
+            return None;
+        };
+        if run.host != head.host || !run.closed {
+            return None;
+        }
+        if let Some(passes) = kept_passes(step, member, head, run, touched) {
+            return Some(passes);
+        }
+        if run
+            .units
+            .get(&unit_key)
+            .is_none_or(|outcome| !outcome.status.is_not_run())
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// The clean passes of `member` this run may count, when `step` counts passes.
@@ -909,6 +1653,9 @@ fn still_holds(
         return Err(format!("{input} changed since {origin}"));
     }
     let reached = touched.steps.contains(&step)
+        || (step == Step::DocsSiteAxe
+            && (touched.members.contains("test-support/typescript")
+                || touched.members.contains("website")))
         || match step.reach() {
             Reach::Always => true,
             // Judged by its tree, in `judge`.
@@ -918,7 +1665,13 @@ fn still_holds(
             Reach::Members => member.is_some_and(|member| {
                 touched.members.contains(member)
                     || touched.evidence.contains_key(member)
-                    || (member == UNOWNED && !touched.members.is_empty())
+                    || (member == UNOWNED
+                        && if head.form == Form::T2 && head.layer != Layer::Release {
+                            touched.jobs.contains(&Job::Docs)
+                                || touched.members.iter().any(|m| head.shuffled.contains(m))
+                        } else {
+                            !touched.members.is_empty()
+                        })
             }),
         };
     if reached {

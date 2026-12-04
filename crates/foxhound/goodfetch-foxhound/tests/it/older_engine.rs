@@ -354,6 +354,8 @@ fn pinned_certificates(listed: &Value) -> Vec<[&Value; 2]> {
 
 /// The older engine's commands read each store of the home the current
 /// Foxhound wrote, its Runs use it, and Foxhound's own entries stay.
+///
+/// Covers: story:3-144
 #[rstest]
 #[case::an_older_collie(Older::collie())]
 #[case::an_older_foxhound(Older::foxhound())]

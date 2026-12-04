@@ -11,14 +11,14 @@ name = "goodfetch-protocol-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
+workspace = "../../../fuzz"
 
 [package.metadata]
 cargo-fuzz = true
 
-[workspace]
-
 [dependencies]
 goodfetch-protocol = { path = ".." }
+goodfetch-fuzz-union = { path = "../../../fuzz/union" }
 libfuzzer-sys = "0.4.10"
 
 [[bin]]

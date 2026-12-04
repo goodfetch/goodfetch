@@ -725,7 +725,7 @@ fn read_sitemap(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
         [&id],
     )?;
     goodfetch_dataset::acknowledge_sink(connection, "books", "warehouse", 1)?;
-    goodfetch_frontier::stamp_unseen_visited(connection, 1_767_603_600_000)?;
+    goodfetch_frontier::VisitedStore::new(connection).stamp_unseen(1_767_603_600_000)?;
     let missing = SitemapSeed {
         sitemap: "https://maps.test/missing.xml".to_owned(),
         rules: seed.rules.clone(),

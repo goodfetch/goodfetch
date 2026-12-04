@@ -106,7 +106,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     let mut shards = Vec::new();
     for path in &arguments.junit {
         let text = read(path)?;
-        let tests = junit::test_cases("nextest", &text)
+        let tests = junit::test_case_outcomes("nextest", &text)
             .with_context(|| format!("reading the JUnit file {}", path.display()))?
             .into_iter()
             .map(|case| case.test)

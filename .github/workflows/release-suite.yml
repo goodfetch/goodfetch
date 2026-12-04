@@ -666,11 +666,72 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      # Reclaim disk headroom on `windows-2025` by pruning large preinstalled
+      # SDKs/caches that the Windows Release cell never uses (matching Linux's
+      # `ci/host/free-disk.sh`), preventing ENOSPC during workspace builds
+      # (e.g. `liblibduckdb_sys`, #4387).
+      - name: Free the runner's disk
+        shell: pwsh
+        run: |
+          Write-Output "Before:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
+          $tools = if ($env:AGENT_TOOLSDIRECTORY) { $env:AGENT_TOOLSDIRECTORY } else { 'C:\hostedtoolcache\windows' }
+          $unused = @(
+            'C:\Android',
+            'C:\ghcup',
+            'C:\cabal',
+            'C:\Program Files\dotnet',
+            'C:\Strawberry',
+            'C:\Program Files\R',
+            'C:\selenium',
+            'C:\Program Files\Microsoft SDKs\Azure',
+            'C:\Program Files (x86)\Microsoft SDKs\Azure',
+            (Join-Path $tools 'CodeQL'),
+            (Join-Path $tools 'Boost'),
+            (Join-Path $tools 'go'),
+            (Join-Path $tools 'PyPy'),
+            (Join-Path $tools 'Ruby')
+          )
+          foreach ($path in $unused) {
+            if (Test-Path -LiteralPath $path) {
+              Write-Output "Removing $path"
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-ChildItem -Path 'C:\' -Filter 'rtools*' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Output "Removing $($_.FullName)"
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Output "After:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
       - name: Install the toolchains, tools and runtimes
         uses: ./.github/actions/host-tools
         with:
           target: x86_64-pc-windows-msvc
           runtimes: release-other
+      # `host-tools` junctions `target` to a 40 GB Dev Drive VHDX on D:. When
+      # C: has more free headroom after disk reclaim than the Dev Drive, point
+      # `target` to C:\goodfetch-target so `ci-test` + `ci` + `liblibduckdb_sys`
+      # never hit ENOSPC (mirroring Linux's `ci/host/free-disk.sh`).
+      - name: Ensure build target has enough disk headroom
+        shell: pwsh
+        run: |
+          $cFree = (Get-PSDrive -Name C).Free
+          $devFree = 0
+          if ($env:DEV_DRIVE) {
+            $devName = $env:DEV_DRIVE.TrimEnd(':', '\')
+            $devDrive = Get-PSDrive -Name $devName -ErrorAction SilentlyContinue
+            if ($devDrive) { $devFree = $devDrive.Free }
+          }
+          Write-Output ("Free space: C={0:N1} GiB, DevDrive={1:N1} GiB" -f ($cFree / 1GB), ($devFree / 1GB))
+          if ($cFree -gt $devFree) {
+            $cTarget = New-Item -ItemType Directory -Force -Path 'C:\goodfetch-target'
+            if (Test-Path -LiteralPath 'target') {
+              cmd /c rmdir target
+            }
+            New-Item -ItemType Junction -Path 'target' -Target $cTarget.FullName | Out-Null
+            Write-Output "Repointed target junction to $($cTarget.FullName) for larger disk headroom."
+          }
       - name: Restore the build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

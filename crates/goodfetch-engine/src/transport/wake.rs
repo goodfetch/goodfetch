@@ -11,7 +11,7 @@ use std::path::Path;
 const LONGEST_WAKE: u64 = 4096;
 
 /// A wake endpoint's listener.
-pub struct WakeListener(Listening);
+pub(crate) struct WakeListener(Listening);
 
 #[cfg(unix)]
 #[expect(
@@ -45,7 +45,7 @@ struct Listening {
 ///
 /// When the OS refuses the socket or the pipe.
 #[cfg(unix)]
-pub fn listen_wakes(place: &Path) -> io::Result<(WakeListener, String)> {
+pub(crate) fn listen_wakes(place: &Path) -> io::Result<(WakeListener, String)> {
     let listener = super::bind_private_unix(place)?;
     let endpoint = place.to_str().map(str::to_owned).ok_or_else(|| {
         io::Error::new(
@@ -66,7 +66,7 @@ pub fn listen_wakes(place: &Path) -> io::Result<(WakeListener, String)> {
 ///
 /// When the OS refuses the pipe.
 #[cfg(windows)]
-pub fn listen_wakes(place: &Path) -> io::Result<(WakeListener, String)> {
+pub(crate) fn listen_wakes(place: &Path) -> io::Result<(WakeListener, String)> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let folder = place
         .parent()
@@ -102,7 +102,7 @@ impl WakeListener {
     /// Dropping the future loses at most the wake it was reading; its
     /// waiter is woken again by the next Permit given back, or by its own
     /// deadline.
-    pub async fn accept(&mut self) -> io::Result<Vec<u8>> {
+    pub(crate) async fn accept(&mut self) -> io::Result<Vec<u8>> {
         use tokio::io::AsyncReadExt as _;
         let mut message = Vec::new();
         #[cfg(unix)]
@@ -137,7 +137,7 @@ impl WakeListener {
 ///
 /// Dropping the future sends at most a partial message, which the listener
 /// reads as no wake.
-pub async fn wake(endpoint: &str, message: &[u8]) -> io::Result<()> {
+pub(crate) async fn wake(endpoint: &str, message: &[u8]) -> io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     #[cfg(unix)]
     {
@@ -158,7 +158,7 @@ pub async fn wake(endpoint: &str, message: &[u8]) -> io::Result<()> {
 }
 
 /// Whether a wake's failure says nothing listens at its endpoint any more.
-pub fn is_gone(error: &io::Error) -> bool {
+pub(crate) fn is_gone(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused

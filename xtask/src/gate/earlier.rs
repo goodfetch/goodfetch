@@ -10,73 +10,191 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-use super::plan::{GateRun, Head, Layer};
-use super::runs::{self, Key};
+use super::plan::{GateRun, Head, Layer, LocalAncestor, unit};
+use super::runs::{self, Key, RecordKey};
+use super::steps::Step;
 use crate::{git, output};
 
-/// The nearest run a plan reads, and the nearer records it passed over.
-struct Nearest {
-    record: Option<GateRun>,
-    /// Each nearer record of another host fingerprint, by its head, with
-    /// the layers that ran its results.
-    other_hosts: Vec<(String, Vec<Layer>)>,
+/// A nearer record of another host fingerprint that the planner passed over.
+pub(super) struct OtherHost {
+    pub(super) key: RecordKey,
+    pub(super) host: String,
+    pub(super) layers: Vec<Layer>,
 }
 
-/// The record of the nearest run on `head` or one of its ancestors, the
-/// fewest commits away, among those of this `host`: every layer of every
-/// worktree records into the one folder (ADR 0135's amendment of
-/// 2026-11-22), and a result of another host fingerprint is never reused, so
-/// a nearer record of another host would leave the plan nothing to reuse.
-/// With no record of this host, the nearest record of any, whose plan then
-/// says the host changed since it.
-fn nearest(root: &Path, records: &Path, head: &str, host: &str, key: &Key) -> Result<Nearest> {
+/// The ordered same-host ancestor chain a plan reads, and the nearer records
+/// of other host fingerprints it passed over (`R3`, owner decision `P19`).
+struct AncestorChain {
+    chain: Vec<LocalAncestor>,
+    nearest_key: Option<RecordKey>,
+    /// Each nearer record of another host fingerprint passed over before the
+    /// first same-host record, with its fingerprint and layers.
+    other_hosts: Vec<OtherHost>,
+}
+
+/// Walks recorded ancestors of `head` from nearest to oldest, collecting an
+/// ordered same-host-fingerprint chain (`R3`, owner decision `P19`):
+/// - Logs and skips records belonging to other host fingerprints (recording
+///   those nearer than the first same-host record in `other_hosts`);
+/// - Stops immediately (fail closed) and appends a [`LocalAncestor::Unreadable`]
+///   barrier upon encountering any unreadable, malformed, or invalidly signed
+///   record belonging to this host's tag or a legacy single-head slot;
+/// - With no same-host record and no unreadable barrier, returns the single
+///   nearest record of any host so the plan reports that the host changed.
+fn ancestor_chain(
+    root: &Path,
+    records: &Path,
+    head: &str,
+    host: &str,
+    key: &Key,
+) -> Result<AncestorChain> {
+    let this_tag = runs::host_tag(host);
     let mut other_hosts = Vec::new();
-    let mut nearest_of_any = None;
-    for candidate in recorded_ancestors(root, records, head)? {
-        let record = match runs::read(records, &candidate, key) {
-            Ok(record) => record,
-            Err(error) => {
-                output::error(&format!(
-                    "Gate: ignoring the record of {candidate}: {error:#}"
-                ));
+    let mut nearest_of_any: Option<(RecordKey, GateRun)> = None;
+    let mut chain: Vec<LocalAncestor> = Vec::new();
+    let mut nearest_key: Option<RecordKey> = None;
+    let ancestors = recorded_ancestors(root, records, head)?;
+    let mut idx = 0;
+    while idx < ancestors.len() {
+        let current_distance = ancestors[idx].0;
+        let mut same_distance_matches: Vec<(RecordKey, GateRun)> = Vec::new();
+        let mut same_distance_others: Vec<OtherHost> = Vec::new();
+        let mut same_distance_unreadable: Option<(RecordKey, String)> = None;
+        while idx < ancestors.len() && ancestors[idx].0 == current_distance {
+            let candidate = &ancestors[idx].1;
+            idx += 1;
+            let record = match runs::read_keyed(records, candidate, key) {
+                Ok(record) => record,
+                Err(error) => {
+                    output::error(&format!(
+                        "Gate: ignoring the record of {}: {error:#}",
+                        candidate.stem()
+                    ));
+                    let could_be_this_host = candidate
+                        .host_tag
+                        .as_deref()
+                        .is_none_or(|tag| tag == this_tag);
+                    if could_be_this_host && same_distance_unreadable.is_none() {
+                        same_distance_unreadable = Some((candidate.clone(), format!("{error:#}")));
+                    }
+                    continue;
+                }
+            };
+            if record.host == host {
+                same_distance_matches.push((candidate.clone(), record));
                 continue;
             }
-        };
-        if record.host == host {
-            return Ok(Nearest {
-                record: Some(record),
+            same_distance_others.push(OtherHost {
+                key: candidate.clone(),
+                host: record.host.clone(),
+                layers: other_host_layers(&record),
+            });
+            if nearest_of_any.is_none() {
+                nearest_of_any = Some((candidate.clone(), record));
+            }
+        }
+        if let Some((rk, why)) = same_distance_unreadable {
+            if nearest_key.is_none() {
+                nearest_key = Some(rk.clone());
+            }
+            chain.push(LocalAncestor::Unreadable { head: rk.head, why });
+            return Ok(AncestorChain {
+                chain,
+                nearest_key,
                 other_hosts,
             });
         }
-        let mut layers: Vec<Layer> = Vec::new();
+        if !same_distance_matches.is_empty() {
+            for (rk, record) in same_distance_matches {
+                let closed = record.closed;
+                if nearest_key.is_none() {
+                    nearest_key = Some(rk);
+                }
+                chain.push(LocalAncestor::Record(record));
+                if !closed {
+                    // An unclosed same-host record stops the walk for every unit;
+                    // no older record can ever be reached past it.
+                    return Ok(AncestorChain {
+                        chain,
+                        nearest_key,
+                        other_hosts,
+                    });
+                }
+            }
+        }
+        if chain.is_empty() {
+            other_hosts.extend(same_distance_others);
+        }
+    }
+    if chain.is_empty()
+        && let Some((rk, record)) = nearest_of_any
+    {
+        return Ok(AncestorChain {
+            chain: vec![LocalAncestor::Record(record)],
+            nearest_key: Some(rk),
+            other_hosts: Vec::new(),
+        });
+    }
+    Ok(AncestorChain {
+        chain,
+        nearest_key,
+        other_hosts,
+    })
+}
+
+/// Layers recorded by a run belonging to another host fingerprint, preferring
+/// executed units over `not-run` rows when any executed unit is present.
+fn other_host_layers(record: &GateRun) -> Vec<Layer> {
+    let mut layers = Vec::new();
+    for outcome in record.units.values() {
+        if !outcome.status.is_not_run() && !layers.contains(&outcome.by) {
+            layers.push(outcome.by);
+        }
+    }
+    if layers.is_empty() {
         for outcome in record.units.values() {
             if !layers.contains(&outcome.by) {
                 layers.push(outcome.by);
             }
         }
-        other_hosts.push((candidate, layers));
-        nearest_of_any.get_or_insert(record);
     }
-    Ok(Nearest {
-        record: nearest_of_any,
-        other_hosts: Vec::new(),
-    })
+    layers
 }
 
-/// The earlier run a plan reads.
+/// The earlier runs a plan reads.
 pub(super) struct Previous {
-    pub(super) record: Option<GateRun>,
-    /// Why there is none, when there is none.
+    pub(super) chain: Vec<LocalAncestor>,
+    pub(super) nearest_key: Option<RecordKey>,
+    /// Why there is none, when `chain` is empty.
     pub(super) why_none: String,
     /// The nearer records passed over, of another host fingerprint, with
-    /// their layers.
-    pub(super) other_hosts: Vec<(String, Vec<Layer>)>,
+    /// their record keys, fingerprints, and layers.
+    pub(super) other_hosts: Vec<OtherHost>,
 }
 
-/// The earlier run a plan on `head` reads, or why it reads none: none for a
+impl Previous {
+    /// The nearest readable ancestor record, if the chain starts with one.
+    pub(super) fn nearest_record(&self) -> Option<&GateRun> {
+        match self.chain.first() {
+            Some(LocalAncestor::Record(run)) => Some(run),
+            _ => None,
+        }
+    }
+
+    /// Valid closed same-host records in `chain` up to any unreadable or
+    /// unclosed barrier, for computing `touched_by_origin`.
+    pub(super) fn reachable_runs(&self) -> impl Iterator<Item = &GateRun> {
+        self.chain.iter().map_while(|entry| match entry {
+            LocalAncestor::Record(run) if run.closed => Some(run),
+            _ => None,
+        })
+    }
+}
+
+/// The earlier runs a plan on `head` reads, or why it reads none: none for a
 /// `full` run, the `assumed` green run for a dry run that names one, else
-/// the nearest recorded run on the head or an ancestor, this host's before a
-/// nearer one of another host.
+/// the ordered chain of same-host recorded runs on the head or its ancestors
+/// (nearest first, stopping on any unreadable or unclosed record).
 pub(super) fn previous(
     root: &Path,
     records: &Path,
@@ -87,7 +205,8 @@ pub(super) fn previous(
     assumed: Option<&str>,
 ) -> Result<Previous> {
     let none = |why: &str| Previous {
-        record: None,
+        chain: Vec::new(),
+        nearest_key: None,
         why_none: why.to_owned(),
         other_hosts: Vec::new(),
     };
@@ -96,22 +215,28 @@ pub(super) fn previous(
     }
     if let Some(assumed) = assumed {
         let assumed = git::commit(root, assumed)?;
+        let assumed_key = RecordKey::for_host(&assumed, gated.host);
         return Ok(Previous {
-            record: Some(super::assumed_green(root, &assumed, gated)?),
+            chain: vec![LocalAncestor::Record(super::assumed_green(
+                root, &assumed, gated,
+            )?)],
+            nearest_key: Some(assumed_key),
             ..none("")
         });
     }
-    let Nearest {
-        record,
+    let AncestorChain {
+        chain,
+        nearest_key,
         other_hosts,
-    } = nearest(root, records, head, gated.host, key)?;
+    } = ancestor_chain(root, records, head, gated.host, key)?;
     Ok(Previous {
-        why_none: if record.is_some() {
-            String::new()
-        } else {
+        why_none: if chain.is_empty() {
             "no earlier gate run on this head or an ancestor".to_owned()
+        } else {
+            String::new()
         },
-        record,
+        chain,
+        nearest_key,
         other_hosts,
     })
 }
@@ -165,11 +290,13 @@ fn hosted_files(folder: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
                 .with_context(|| format!("reading {}", folder.display()))?
                 .path();
             if path.is_dir() {
-                folders.push(path);
+                if path.file_name().is_some_and(|name| name != "hosts") {
+                    folders.push(path);
+                }
             } else if path.extension().is_some_and(|extension| extension == "tsv")
-                && let Some(head) = path.file_stem().and_then(|stem| stem.to_str())
+                && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
             {
-                files.push((head.to_owned(), path));
+                files.push((RecordKey::from_stem(stem).head, path));
             }
         }
     }
@@ -203,15 +330,82 @@ fn distance(root: &Path, candidate: &str, tip: &str) -> Result<Option<u64>> {
     ))
 }
 
-/// The heads with a record that are `tip` or one of its ancestors, the fewest
-/// commits from it first.
-fn recorded_ancestors(root: &Path, records: &Path, tip: &str) -> Result<Vec<String>> {
+/// Every ledger slot whose head is `tip` or one of its ancestors, the fewest
+/// commits from `tip` first.
+fn recorded_ancestors(root: &Path, records: &Path, tip: &str) -> Result<Vec<(u64, RecordKey)>> {
     let mut ancestors = Vec::new();
-    for candidate in runs::heads(records)? {
-        if let Some(distance) = distance(root, &candidate, tip)? {
-            ancestors.push((distance, candidate));
+    let mut distances: std::collections::BTreeMap<String, Option<u64>> =
+        std::collections::BTreeMap::new();
+    for candidate in runs::keys(records)? {
+        let dist = if let Some(cached) = distances.get(&candidate.head) {
+            *cached
+        } else {
+            let computed = distance(root, &candidate.head, tip)?;
+            distances.insert(candidate.head.clone(), computed);
+            computed
+        };
+        if let Some(d) = dist {
+            ancestors.push((d, candidate));
         }
     }
     ancestors.sort();
-    Ok(ancestors.into_iter().map(|(_, head)| head).collect())
+    Ok(ancestors)
+}
+/// What `xtask perf` compares its head with: the head of the last full/T3 gate
+/// whose `perf` step passed (so regressions merged through `quick` gates cannot
+/// slip past), or the change's base and why (amended ADR 0071, #4161).
+pub(super) enum PerfBase {
+    /// The nearest recorded ancestor of `base` whose `perf` step passed, when
+    /// newer `quick` merges landed on `base` since that checkpoint.
+    LastGreenPerf(String),
+    /// The change's base is the run's own head.
+    RunOnTheBase,
+    /// The change's base itself already has a green `perf` record.
+    BaseAlreadyGreen,
+    /// No recorded ancestor on `base`'s history has a green `perf` step.
+    NoPerfRecorded,
+}
+
+impl PerfBase {
+    /// The head that replaces the change's base for `xtask perf`, when walkback
+    /// reaches an earlier checkpoint.
+    pub(super) fn last_green_perf(&self) -> Option<&str> {
+        match self {
+            Self::LastGreenPerf(head) => Some(head),
+            Self::RunOnTheBase | Self::BaseAlreadyGreen | Self::NoPerfRecorded => None,
+        }
+    }
+}
+
+/// Walks back from `base` through signed gate records in `records` to find the
+/// nearest ancestor whose `perf` step passed (amended ADR 0071, #4161).
+pub(super) fn perf_base(
+    root: &Path,
+    records: &Path,
+    head: &str,
+    base: &str,
+    key: &Key,
+) -> Result<PerfBase> {
+    if head == base {
+        return Ok(PerfBase::RunOnTheBase);
+    }
+    let Some((_, last_green_key)) = recorded_ancestors(root, records, base)?
+        .into_iter()
+        .find(|(_, candidate)| perf_passed(records, candidate, key))
+    else {
+        return Ok(PerfBase::NoPerfRecorded);
+    };
+    if last_green_key.head == base {
+        return Ok(PerfBase::BaseAlreadyGreen);
+    }
+    Ok(PerfBase::LastGreenPerf(last_green_key.head))
+}
+
+fn perf_passed(records: &Path, id: &RecordKey, key: &Key) -> bool {
+    let Ok(run) = runs::read_keyed(records, id, key) else {
+        return false;
+    };
+    run.units
+        .get(&unit(Step::Perf, None))
+        .is_some_and(|outcome| outcome.status.is_pass())
 }

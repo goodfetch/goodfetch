@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use goodfetch_protocol::page::functions::{Declared, LocatorScrollCollectParams};
+use goodfetch_protocol::page::functions::{Declared, ListEnded, LocatorScrollCollectParams};
 use rstest::rstest;
 use serde_json::json;
 
@@ -27,8 +27,9 @@ fn a_key_seen_again_keeps_its_first_row() {
     let second = kept.keep(read(&["b", "c", "d"]), 100);
 
     assert_eq!((first, second), (3, 1));
+    assert_eq!(kept.observed(), "4 rows kept, the last key `d`");
     assert_eq!(
-        kept.rows,
+        kept.finish(ListEnded::EndOfList, None).rows,
         vec![
             json!({ "name": "a" }),
             json!({ "name": "b" }),
@@ -36,7 +37,6 @@ fn a_key_seen_again_keeps_its_first_row() {
             json!({ "name": "d" }),
         ]
     );
-    assert_eq!(kept.observed(), "4 rows kept, the last key `d`");
 }
 
 /// It keeps no more than `max_rows`, even when one step reads more.
@@ -46,9 +46,9 @@ fn it_keeps_no_more_than_max_rows() {
 
     kept.keep(read(&["a", "b", "c", "d"]), 3);
 
-    assert_eq!(kept.rows.len(), 3);
     assert!(kept.full(3));
     assert_eq!(kept.observed(), "3 rows kept, the last key `c`");
+    assert_eq!(kept.finish(ListEnded::MaxRows, None).rows.len(), 3);
 }
 
 /// Nothing kept says so.

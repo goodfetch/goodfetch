@@ -14,6 +14,7 @@ mod admission;
 mod budget;
 mod bundle;
 mod ceilings;
+mod checkpoint_series;
 mod compare;
 mod drift;
 mod figure;
@@ -23,6 +24,7 @@ mod measure;
 mod protocol;
 mod pull_request;
 mod reference;
+mod reference_cache;
 mod table;
 
 use std::fmt::Write as _;
@@ -56,6 +58,29 @@ pub(crate) use reference::PIN_FILE as REFERENCE_FILE;
 /// The file that holds the absolute ceilings, relative to the repository.
 pub(crate) const BUDGET_FILE: &str = "xtask/src/perf/budget.rs";
 
+/// Companion workspace package selected alongside every `--profile bench`
+/// build in `xtask counts` and `xtask perf` (example builds in `Bench` /
+/// `BenchCallgrindNames` and gungraun `cargo bench` targets) so Cargo resolver
+/// 3 unifies features identically across all of them and `sccache` serves the
+/// second compile (#3411).
+///
+/// `goodfetch-dev-workspace-hack` unifies every registry crate except the
+/// vendored `reqwest` fork (excluded in `.config/hakari.toml` so
+/// `cargo fmt --all` does not traverse `vendor/reqwest`). Selecting
+/// `goodfetch-crawl` (which depends on `goodfetch-fetch-tier` -> `reqwest`
+/// with `http2` and `rustls-no-provider`, and declares no `counts` example or
+/// `instructions`/`heap` bench of its own) unifies `reqwest` and its
+/// transitive dependents (`rmcp`, `goodfetch-dev-workspace-hack`,
+/// `goodfetch-test-support`) with zero extra compiled targets and zero
+/// changes to `goodfetch-engine`'s library features.
+pub(crate) const BENCH_FEATURE_UNIFIER_PACKAGE: &str = "goodfetch-crawl";
+
+/// Manifest path of [`BENCH_FEATURE_UNIFIER_PACKAGE`] relative to the workspace
+/// root, used by `xtask perf` to include the unifier only in workspaces that
+/// contain it.
+pub(crate) const BENCH_FEATURE_UNIFIER_MANIFEST: &str =
+    "crates/foxhound/goodfetch-crawl/Cargo.toml";
+
 /// The crates whose benchmarks an absolute ceiling reads, so a change to the
 /// ceilings selects their bench targets (`xtask affected`).
 pub(crate) fn ceilinged_crates() -> std::collections::BTreeSet<&'static str> {
@@ -76,10 +101,21 @@ pub(crate) enum Command {
         /// pull-request tier, the group's base in the merge queue.
         #[arg(long)]
         base: String,
-        /// `<crate>/<bench target>`s, separated by spaces, as `xtask
-        /// affected` prints them in `bench-targets`.
+        /// `<crate>/<bench target>`s, separated by spaces or commas, as
+        /// `xtask affected` prints them in `bench-targets`.
         #[arg(long, default_value = "")]
         bench_targets: String,
+        /// Optional gate records directory for `perf.base` walkback to the
+        /// last green full/T3 commit (amended ADR 0071).
+        #[arg(long)]
+        records: Option<PathBuf>,
+        /// Optional path to the strictly host-local drift-reference cache JSON
+        /// (defaults to `<target_dir>/perf-reference-cache.json`).
+        #[arg(long)]
+        reference_cache: Option<PathBuf>,
+        /// Optional host fingerprint JSON override (for deterministic tests).
+        #[arg(long, hide = true)]
+        host_fingerprint: Option<String>,
     },
     /// Under the deny: measures the base's bench targets at once, then the
     /// head's, as `build` planned, then compares them like `compare`, saving
@@ -91,6 +127,12 @@ pub(crate) enum Command {
         /// The job's summary page (`GITHUB_STEP_SUMMARY`).
         #[arg(long)]
         summary: Option<PathBuf>,
+        /// Optional path to the strictly host-local drift-reference cache JSON.
+        #[arg(long)]
+        reference_cache: Option<PathBuf>,
+        /// Optional host fingerprint JSON override (for deterministic tests).
+        #[arg(long, hide = true)]
+        host_fingerprint: Option<String>,
     },
     /// Holds the measured figures to their thresholds over the base's and to
     /// their ceilings, and writes the table.
@@ -120,19 +162,58 @@ pub(crate) enum Command {
         #[command(flatten)]
         github: github::Arguments,
     },
+    /// Appends one manual or milestone `main` checkpoint to the strictly local
+    /// JSONL checkpoint series (amended ADR 0071, zero crons).
+    Checkpoint {
+        /// Whether this checkpoint is `manual` or `milestone`.
+        #[arg(long, value_enum, default_value_t = checkpoint_series::CheckpointKind::Manual)]
+        kind: checkpoint_series::CheckpointKind,
+        /// Commit SHA recorded for the checkpoint (defaults to `HEAD`).
+        #[arg(long)]
+        commit: Option<String>,
+        /// Optional `perf-figures.json` produced by `xtask perf run` to ingest.
+        #[arg(long)]
+        figures: Option<PathBuf>,
+        /// Explicit `<metric_id>=<value>` pairs to record (repeatable).
+        #[arg(long = "metric", value_name = "ID=VALUE")]
+        metrics: Vec<String>,
+        /// Optional path to the append-only local checkpoint JSONL series
+        /// (defaults to `<target_dir>/perf-checkpoints.jsonl`).
+        #[arg(long)]
+        series: Option<PathBuf>,
+    },
+    /// Runs a read-only E-Divisive change-point scan over the local checkpoint
+    /// series (active once at least 15 checkpoints exist) and reports any
+    /// detected step change along with its introducing commit.
+    DriftScan {
+        /// Optional path to the append-only local checkpoint JSONL series
+        /// (defaults to `<target_dir>/perf-checkpoints.jsonl`).
+        #[arg(long)]
+        series: Option<PathBuf>,
+        /// Significance threshold for the permutation test (default 0.05).
+        #[arg(long, default_value_t = checkpoint_series::DEFAULT_ALPHA)]
+        alpha: f64,
+        /// Permutation count for the E-Divisive test (default 499).
+        #[arg(long, default_value_t = checkpoint_series::DEFAULT_PERMUTATIONS)]
+        permutations: usize,
+        /// Emit the scan report as JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// What `compare` reads, each path relative to the workspace.
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("reports").required(true).multiple(true).args(["gungraun", "size_head", "protocol_head"])))]
 pub(crate) struct Reports {
-    /// gungraun's JSON summaries of the head, run with `--baseline=base`
-    /// (repeatable).
+    /// gungraun's JSON summaries of the head (repeatable); joined with
+    /// `--gungraun-base` in `xtask` when given, or read standalone with legacy
+    /// `--baseline=base` `old` values when `--gungraun-base` is omitted.
     #[arg(long)]
     gungraun: Vec<PathBuf>,
-    /// gungraun's JSON summaries of the base, run with
-    /// `--save-baseline=base` (repeatable): a ceiling whose benchmark the
-    /// base measured fails when the head has no figure for it.
+    /// gungraun's JSON summaries of the base (repeatable): joined with
+    /// `--gungraun` on `(benchmark_id, figure)` (amended ADR 0071), and a
+    /// ceiling whose benchmark the base measured fails when the head lacks it.
     #[arg(long)]
     gungraun_base: Vec<PathBuf>,
     /// size-limit's `--json` report of the base.
@@ -182,36 +263,41 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::Build {
             base,
             bench_targets,
+            records,
+            reference_cache,
+            host_fingerprint,
         } => {
-            let targets: Vec<String> = bench_targets
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect();
-            measure::build(cargo, root, &base, &targets)?;
+            let targets = parse_bench_targets(&bench_targets);
+            let fingerprint = host_fingerprint
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            let records = records.map(|path| environment.path(&path));
+            let reference_cache = reference_cache.map(|path| environment.path(&path));
+            let options = measure::BuildOptions {
+                base: &base,
+                targets: &targets,
+                records: records.as_deref(),
+                reference_cache: reference_cache.as_deref(),
+                fingerprint,
+            };
+            measure::build(cargo, root, &options)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run {
             pull_request,
             summary,
-        } => {
-            let measured = measure::run(cargo, root)?;
-            let reports = Reports {
-                gungraun: vec![measured.head],
-                gungraun_base: vec![measured.base],
-                size_base: measured.size_base,
-                size_head: measured.size_head,
-                protocol_base: measured.protocol_base,
-                protocol_head: measured.protocol_head,
-                admission: measured.admission,
-                reference_gungraun: measured.reference.into_iter().collect(),
-                reference_size: measured.size_reference,
-                reference_protocol: measured.protocol_reference,
-                pull_request,
-                summary,
-                save: Some(PathBuf::from("target/junit").join(figures::FILE_NAME)),
-            };
-            compare(root, &reports)
-        }
+            reference_cache,
+            host_fingerprint,
+        } => run_measured(
+            cargo,
+            root,
+            environment,
+            pull_request,
+            summary,
+            reference_cache,
+            host_fingerprint.as_deref(),
+        ),
         Command::Compare(reports) => compare(root, &reports),
         Command::PullRequest {
             number,
@@ -235,16 +321,179 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             &github.repository,
             &root.join(store),
         ),
+        Command::Checkpoint {
+            kind,
+            commit,
+            figures,
+            metrics,
+            series,
+        } => record_checkpoint(
+            cargo,
+            root,
+            environment,
+            kind,
+            commit,
+            figures,
+            &metrics,
+            series,
+        ),
+        Command::DriftScan {
+            series,
+            alpha,
+            permutations,
+            json,
+        } => run_drift_scan(cargo, root, environment, series, alpha, permutations, json),
     }
+}
+
+fn run_measured(
+    cargo: &std::ffi::OsStr,
+    root: &Path,
+    environment: &Environment,
+    pull_request: Option<PathBuf>,
+    summary: Option<PathBuf>,
+    reference_cache: Option<PathBuf>,
+    host_fingerprint: Option<&str>,
+) -> Result<ExitCode> {
+    let fingerprint = host_fingerprint.map(serde_json::from_str).transpose()?;
+    let reference_cache = reference_cache.map(|path| environment.path(&path));
+    let measured = measure::run(
+        cargo,
+        root,
+        &measure::RunOptions {
+            reference_cache: reference_cache.as_deref(),
+            fingerprint,
+        },
+    )?;
+    let reports = Reports {
+        gungraun: vec![measured.head],
+        gungraun_base: vec![measured.base],
+        size_base: measured.size_base,
+        size_head: measured.size_head,
+        protocol_base: measured.protocol_base,
+        protocol_head: measured.protocol_head,
+        admission: measured.admission,
+        reference_gungraun: measured.reference.into_iter().collect(),
+        reference_size: measured.size_reference,
+        reference_protocol: measured.protocol_reference,
+        pull_request,
+        summary,
+        save: Some(PathBuf::from("target/junit").join(figures::FILE_NAME)),
+    };
+    compare(root, &reports)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI dispatch helper for `xtask perf checkpoint`"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
+)]
+fn record_checkpoint(
+    cargo: &std::ffi::OsStr,
+    root: &Path,
+    environment: &Environment,
+    kind: checkpoint_series::CheckpointKind,
+    commit: Option<String>,
+    figures_path: Option<PathBuf>,
+    explicit_metrics: &[String],
+    series: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let commit = match commit {
+        Some(sha) => sha,
+        None => crate::git::commit(root, "HEAD")?,
+    };
+    let mut metrics = std::collections::BTreeMap::new();
+    if let Some(path) = figures_path {
+        let bytes = std::fs::read(environment.path(&path))?;
+        let parsed = figures::parse(&bytes)?;
+        for recorded in parsed.figures {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "benchmark metric values fit comfortably within f64 precision for drift scanning"
+            )]
+            metrics.insert(recorded.id(), recorded.value as f64);
+        }
+    }
+    for entry in explicit_metrics {
+        let Some((id, raw)) = entry.split_once('=') else {
+            anyhow::bail!("--metric `{entry}` must be `<id>=<value>`");
+        };
+        let value: f64 = raw
+            .parse()
+            .map_err(|error| anyhow::anyhow!("parsing metric `{id}` value `{raw}`: {error}"))?;
+        metrics.insert(id.to_owned(), value);
+    }
+    if metrics.is_empty() {
+        anyhow::bail!("provide --figures <path> or at least one --metric <id>=<value>");
+    }
+    let series_path = resolve_series_path(cargo, root, environment, series)?;
+    let fingerprint = reference_cache::HostFingerprint::detect(root);
+    let checkpoint = checkpoint_series::new_checkpoint(commit.clone(), kind, fingerprint, metrics);
+    checkpoint_series::append(&series_path, &checkpoint)?;
+    output::line(&format!(
+        "perf checkpoint: appended {} ({} metric(s)) to {}",
+        &commit[..commit.len().min(9)],
+        checkpoint.metrics.len(),
+        series_path.display()
+    ));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_drift_scan(
+    cargo: &std::ffi::OsStr,
+    root: &Path,
+    environment: &Environment,
+    series: Option<PathBuf>,
+    alpha: f64,
+    permutations: usize,
+    json: bool,
+) -> Result<ExitCode> {
+    if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+        anyhow::bail!("--alpha must be a finite number in (0, 1], got {alpha}");
+    }
+    if permutations == 0 {
+        anyhow::bail!("--permutations must be at least 1");
+    }
+    let series_path = resolve_series_path(cargo, root, environment, series)?;
+    let checkpoints = checkpoint_series::read_all(&series_path)?;
+    let report = checkpoint_series::scan(&checkpoints, alpha, permutations);
+    if json {
+        output::line(&serde_json::to_string_pretty(&report)?);
+    } else {
+        output::line(checkpoint_series::render_report(&report).trim_end());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_series_path(
+    cargo: &std::ffi::OsStr,
+    root: &Path,
+    environment: &Environment,
+    series: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(path) = series {
+        return Ok(environment.path(&path));
+    }
+    let target_dir = crate::metadata::target_directory(cargo, root)?;
+    Ok(checkpoint_series::default_path(&target_dir))
 }
 
 fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     let joined =
         |paths: &[PathBuf]| -> Vec<PathBuf> { paths.iter().map(|path| root.join(path)).collect() };
-    let mut measured = gungraun::read(&joined(&reports.gungraun))?;
+    let head_paths = joined(&reports.gungraun);
+    let base_paths = joined(&reports.gungraun_base);
+    let mut measured = if base_paths.is_empty() {
+        gungraun::read(&head_paths)?
+    } else {
+        gungraun::read_joined(&base_paths, &head_paths)?
+    };
     // What the base measured, so a ceiling whose benchmark or entry the head
     // lost still fails.
-    let mut base_measured = gungraun::benchmarks(&joined(&reports.gungraun_base))?;
+    let mut base_measured = gungraun::benchmarks(&base_paths)?;
     if let Some(head) = &reports.size_head {
         let base = reports.size_base.as_ref().map(|path| root.join(path));
         if let Some(base) = &base {
@@ -358,5 +607,41 @@ fn finding(row: &Row, gating: Gating) -> Option<Finding> {
         | Verdict::Improved
         | Verdict::New
         | Verdict::Accepted => None,
+    }
+}
+
+/// Splits `--bench-targets` on whitespace or commas, dropping empty segments.
+fn parse_bench_targets(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bench_targets;
+
+    #[test]
+    fn parse_bench_targets_splits_whitespace_and_commas() {
+        assert_eq!(
+            parse_bench_targets("goodfetch-collie/startup goodfetch-dataset/heap"),
+            vec!["goodfetch-collie/startup", "goodfetch-dataset/heap"]
+        );
+        assert_eq!(
+            parse_bench_targets(
+                "goodfetch-collie/startup,goodfetch-dataset/heap,goodfetch-page/instructions"
+            ),
+            vec![
+                "goodfetch-collie/startup",
+                "goodfetch-dataset/heap",
+                "goodfetch-page/instructions",
+            ]
+        );
+        assert_eq!(
+            parse_bench_targets("  goodfetch-collie/startup,  goodfetch-dataset/heap , "),
+            vec!["goodfetch-collie/startup", "goodfetch-dataset/heap"]
+        );
+        assert_eq!(parse_bench_targets("  ,  "), Vec::<String>::new());
     }
 }

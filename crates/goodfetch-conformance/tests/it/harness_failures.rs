@@ -518,3 +518,196 @@ fn a_user_configuration_the_case_cannot_write_is_left_in_place_and_no_agent_runs
         "an Agent's Run started on the old configuration"
     );
 }
+
+/// Writes one JSON-RPC result reply line to `stream`.
+fn write_reply(stream: &mut std::net::TcpStream, id: &Value, result: &Value) {
+    let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    writeln!(stream, "{response}").unwrap();
+    stream.flush().unwrap();
+}
+
+/// Emits one `page.download` event batch on `stream` for `sub_id`.
+fn write_download_event(stream: &mut std::net::TcpStream, sub_id: &Value, url: &str) {
+    let event = json!({
+        "jsonrpc": "2.0",
+        "method": "$/events",
+        "params": {
+            "id": sub_id,
+            "events": [{
+                "position": 1,
+                "event": "page.download",
+                "data": {
+                    "page_id": "page-1",
+                    "url": url,
+                    "suggested_filename": "report.pdf"
+                }
+            }]
+        }
+    });
+    writeln!(stream, "{event}").unwrap();
+    stream.flush().unwrap();
+}
+
+/// Serves one JSON-RPC Daemon connection that answers `page.goto` to
+/// `/files/report.pdf` with `{ response: null }` and emits `page.download`
+/// asynchronously 150 ms later only if `events.subscribe` is still open.
+fn serve_delayed_download_daemon(listener: &TcpListener) {
+    let Ok((mut stream, _)) = listener.accept() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut subscription_id: Option<Value> = None;
+    let mut document_url = String::new();
+    let mut pending_download: Option<String> = None;
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let _ = stream.set_read_timeout(None);
+                if let (Some(sub_id), Some(url)) =
+                    (subscription_id.as_ref(), pending_download.take())
+                {
+                    write_download_event(&mut stream, sub_id, &url);
+                }
+                continue;
+            }
+            Err(_) => break,
+        }
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        let method = msg["method"].as_str().unwrap_or("");
+        let id = msg.get("id").cloned();
+        match method {
+            "hello" => write_reply(
+                &mut stream,
+                id.as_ref().unwrap(),
+                &json!({
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.0.0",
+                    "engine_instance": "0123456789abcdef"
+                }),
+            ),
+            "run.new_page" => write_reply(
+                &mut stream,
+                id.as_ref().unwrap(),
+                &json!({ "page_id": "page-1", "session_id": "session-1" }),
+            ),
+            "events.subscribe" => subscription_id = id,
+            "$/credit" => {}
+            "$/cancel" => {
+                let cancelled = msg["params"]["id"].clone();
+                if subscription_id.as_ref() == Some(&cancelled) {
+                    // A premature cancel drops the subscription before any pending
+                    // `page.download` can be forwarded.
+                    pending_download = None;
+                    let _ = stream.set_read_timeout(None);
+                    subscription_id = None;
+                }
+                write_reply(&mut stream, &cancelled, &json!({}));
+            }
+            "page.goto" => {
+                let url = msg["params"]["url"].as_str().unwrap_or("").to_owned();
+                if url.ends_with("/files/report.pdf") {
+                    write_reply(
+                        &mut stream,
+                        id.as_ref().unwrap(),
+                        &json!({ "response": null }),
+                    );
+                    pending_download = Some(url);
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_millis(150)))
+                        .unwrap();
+                } else {
+                    document_url.clone_from(&url);
+                    write_reply(
+                        &mut stream,
+                        id.as_ref().unwrap(),
+                        &ok_navigated(&url, "req-1"),
+                    );
+                }
+            }
+            "page.reload" => write_reply(
+                &mut stream,
+                id.as_ref().unwrap(),
+                &ok_navigated(&document_url, "req-2"),
+            ),
+            _ => {
+                if let Some(id) = id {
+                    write_reply(&mut stream, &id, &json!({}));
+                }
+            }
+        }
+    }
+}
+
+fn ok_navigated(url: &str, request_id: &str) -> Value {
+    json!({
+        "response": {
+            "url": url,
+            "status": 200,
+            "status_text": "OK",
+            "headers": {},
+            "request_id": request_id,
+            "from_service_worker": false
+        }
+    })
+}
+
+/// The `navigation.downloads` conformance case must wait for the asynchronous
+/// `page.download` event before cancelling its `events.subscribe` call: through
+/// a Browser host under CPU contention, `page.goto` can answer `{ response:
+/// null }` before the remote event bridge forwards `page.download`.
+#[test]
+fn a_file_navigation_waits_for_an_asynchronous_download_event_before_cancelling_its_subscription() {
+    let env = TestEnv::new();
+    let copy = LocalCopy::start(&env, env.seed()).unwrap();
+    let proving_ground = ProvingGround::local(&copy.address().to_string());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let runtime = goodfetch_protocol::daemon::DaemonRuntimeFile {
+        endpoint: goodfetch_protocol::daemon::DaemonEndpoint::Tcp(address),
+        token: goodfetch_protocol::daemon::DaemonToken::new("stand-in-token"),
+        version: goodfetch_protocol::connection::ProductVersion::parse("0.0.0").unwrap(),
+        pid: std::process::id(),
+    };
+    let runtime_line = serde_json::to_string(&runtime).unwrap();
+
+    let executable = env.folder().join("stand-in-download-daemon");
+    std::fs::write(
+        &executable,
+        format!("#!/bin/sh\nprintf '%s\\n' '{runtime_line}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let server = std::thread::spawn(move || serve_delayed_download_daemon(&listener));
+
+    let mut environment = env.env().clone();
+    environment.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+    let target = EngineTarget {
+        executable,
+        mode: EngineMode::Daemon,
+        environment,
+        folder: env.folder().to_path_buf(),
+    };
+    let suite = ProtocolSuite::page()
+        .with_capabilities(&["navigation.downloads"])
+        .unwrap();
+    let document = run_protocol_suite(&suite, &target, &proving_ground).unwrap();
+    server.join().unwrap();
+
+    let (outcome, failed) = failed_checks(
+        &document,
+        "a-goto-to-a-file-emits-download-and-answers-no-response",
+    );
+    assert_eq!(outcome, CaseOutcome::Passed, "{failed:?}");
+}

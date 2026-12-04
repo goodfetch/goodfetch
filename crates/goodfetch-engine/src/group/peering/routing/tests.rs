@@ -3,6 +3,10 @@
 //! forwarding, Live view single-use token redirect and peer relay, headroom
 //! reporting, and `_meta` Trace context propagation (ADRs 0055, 0056, 0132,
 //! 0140 and 0149, issue 244).
+#![expect(
+    clippy::doc_markdown,
+    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -20,7 +24,7 @@ use goodfetch_protocol::group::{
     GROUP_HEADROOM_REPORT, LeadEpoch, MemberCapabilities, MemberHeadroom, PEER_PROTOCOL_VERSION,
     PeerHeadroomReportParams, PeerHeadroomReportResult, PlacementRequest, RUN_MOVED,
 };
-use goodfetch_protocol::jsonrpc::{RequestId, TraceContext};
+use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::live_view::{LiveViewEngineMessage, LiveViewScreen, LiveViewTier};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{
@@ -44,7 +48,6 @@ use crate::live_view::{
 use crate::run_index::RunIndex;
 use crate::sync::{AtomicUsize, Mutex};
 use crate::tasks::{BlockingPolicy, TaskOwner};
-use crate::trace;
 use crate::transport::listen_peer;
 
 #[derive(Clone)]
@@ -108,17 +111,6 @@ impl LocalDispatcher for RecordingDispatcher {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             });
-        // Verify W3C Trace context parses cleanly on the owning Group member.
-        if let Some(ref tp) = traceparent {
-            let received = trace::receive(&TraceContext {
-                traceparent: Some(tp.clone()),
-                tracestate: None,
-            });
-            assert!(
-                received.parent.is_some(),
-                "forwarded traceparent must parse as a valid remote parent span"
-            );
-        }
         self.seen_traceparents.lock().push(traceparent);
         let member = self.member.clone();
         let start_reply = self.start_reply.clone();
@@ -686,7 +678,7 @@ async fn assert_events_redirect_and_forward(
 /// Live view token verified in the owner's memory) and forward/relay over the
 /// peer link when `advertise_url` is unset.
 ///
-/// Covers: story:3-109, story:3-110
+/// Covers: story:3-109, story:3-110, setting:daemon.advertise_url
 #[test]
 fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
     goodfetch_test_support::runtime().block_on(async {

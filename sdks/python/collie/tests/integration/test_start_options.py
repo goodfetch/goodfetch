@@ -15,6 +15,7 @@ Rust client crate's `start_options.rs` are its twins.
 
 from collections.abc import Mapping
 from datetime import timedelta
+from pathlib import Path
 
 import anyio
 import pytest
@@ -29,9 +30,11 @@ from goodfetch_collie import (
     SettingsLayer,
 )
 from goodfetch_test_support import (
+    REPLAY_WARC,
     ClientCaseRecord,
     TestEnv,
     Way,
+    replay_warc_script,
     scripted_engine_client_methods,
     scripted_engine_env,
     three_ways,
@@ -79,36 +82,41 @@ async def test_a_start_sends_every_option_and_a_cancelled_one_sends_cancel(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Every option and a null timeout are sent; a zero timeout is not."""
-    env = scripted_engine_env(test_env, product, SCRIPT)
+    replay_path = (test_env.folder / f"{way.value}-nightly.warc").resolve()
+    replay_path.write_bytes(REPLAY_WARC)
+    script = replay_warc_script(test_env, SCRIPT, replay_path)
+    env = scripted_engine_env(test_env, product, script)
     collie = await open_collie(way, env)
-    resumed = await collie.start(
-        run_id="nightly",
-        settings={"timeout": {"wait": timedelta(seconds=5)}},
-        timeout=timedelta(hours=1),
-        plan="plans/nightly.json",
-        recording=Recording(mode=RecordingMode.replay, path="recordings/nightly.warc"),
-        accept_plugin_change=["shop-prices"],
-    )
-    await resumed.close()
-    ended = await collie.start(run_id="done", timeout=None)
-    await ended.close()
-    zero = await failure(collie.start(run_id="never", timeout=timedelta(0)))
+    try:
+        resumed = await collie.start(
+            run_id="nightly",
+            settings={"timeout": {"wait": timedelta(seconds=5)}},
+            timeout=timedelta(hours=1),
+            plan="plans/nightly.json",
+            recording=Recording(mode=RecordingMode.replay, path=str(replay_path)),
+            accept_plugin_change=["shop-prices"],
+        )
+        await resumed.close()
+        ended = await collie.start(run_id="done", timeout=None)
+        await ended.close()
+        zero = await failure(collie.start(run_id="never", timeout=timedelta(0)))
 
-    propagated = False
+        propagated = False
 
-    async def slow_start() -> None:
-        nonlocal propagated
-        try:
-            await collie.start(run_id="slow")
-        except anyio.get_cancelled_exc_class():
-            propagated = True
-            raise
+        async def slow_start() -> None:
+            nonlocal propagated
+            try:
+                await collie.start(run_id="slow")
+            except anyio.get_cancelled_exc_class():
+                propagated = True
+                raise
 
-    async with anyio.create_task_group() as starts:
-        starts.start_soon(slow_start)
-        await until_scripted_engine_read(test_env.home, "run.start", 3)
-        starts.cancel_scope.cancel()
-    await collie.close()
+        async with anyio.create_task_group() as starts:
+            starts.start_soon(slow_start)
+            await until_scripted_engine_read(test_env.home, "run.start", 3)
+            starts.cancel_scope.cancel()
+    finally:
+        await collie.close()
 
     with client_case.check("each start answers its Run as the engine started it"):
         assert [resumed.started_as, ended.started_as] == ["resumed", "ended"]
@@ -137,7 +145,10 @@ async def test_a_start_sends_every_option_and_a_cancelled_one_sends_cancel(
 @pytest.mark.parametrize("with_daemon", [True])
 @three_ways
 async def test_a_start_timeout_stops_the_run_and_other_inputs_conflict(
-    way: Way, env: Mapping[str, str], client_case: ClientCaseRecord
+    way: Way,
+    env: Mapping[str, str],
+    client_case: ClientCaseRecord,
+    tmp_path: Path,
 ) -> None:
     """The Daemon of the same commit stops, resumes and refuses as the options say."""
     collie = await open_collie(way, env, engine="daemon")
@@ -147,10 +158,11 @@ async def test_a_start_timeout_stops_the_run_and_other_inputs_conflict(
     await resumed.finish()
     zero = await failure(collie.start(timeout=timedelta(0)))
 
+    recording_path = tmp_path / "recordings" / "a.warc"
     first = await collie.start(
         run_id="planned",
         plan="plans/a.json",
-        recording=Recording(mode=RecordingMode.record, path="recordings/a.warc"),
+        recording=Recording(mode=RecordingMode.record, path=str(recording_path)),
         accept_plugin_change=["shop-prices"],
         timeout=None,
     )

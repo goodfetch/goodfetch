@@ -68,7 +68,7 @@ fn started_asking(
 /// no bound, is refused at its start with `setting_locked` naming the cap;
 /// one asking for fewer starts (positive control).
 ///
-/// Covers: story:6-314, setting:crawl.max_requests, error:setting_locked, operation:crawl.start
+/// Covers: story:6-314, setting:crawl.max_requests, error:setting_locked, operation:crawl.start, story:3-88
 #[test]
 fn a_cap_on_crawl_max_requests_refuses_a_crawl_asking_for_more() {
     let env = TestEnv::new();

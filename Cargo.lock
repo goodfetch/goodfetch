@@ -2801,14 +2801,53 @@ dependencies = [
 name = "goodfetch-bench"
 version = "0.0.0"
 dependencies = [
+ "brotli 9.0.0",
+ "brotli-decompressor 6.0.1",
+ "bytes",
+ "chacha20 0.10.2",
+ "clap",
+ "encoding_rs",
+ "flate2",
+ "futures-util",
+ "goodfetch-cdp",
+ "goodfetch-clean-up-rules",
+ "goodfetch-collie",
+ "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
+ "goodfetch-encoding",
+ "goodfetch-engine",
+ "goodfetch-extractor",
+ "goodfetch-fetch-tier",
+ "goodfetch-foxhound",
+ "goodfetch-frontier",
+ "goodfetch-mcp",
+ "goodfetch-page",
+ "goodfetch-protocol",
+ "goodfetch-runtime",
+ "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
+ "proptest",
+ "rcgen",
+ "rstest",
+ "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "toml 1.1.8+spec-1.1.0",
+ "url",
  "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]
@@ -3458,6 +3497,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 0.2.38",
+ "loom",
  "proptest",
  "psl",
  "quick-xml 0.41.0",
@@ -4041,6 +4081,7 @@ dependencies = [
  "goodfetch-workspace-hack",
  "proptest",
  "proptest-state-machine",
+ "rusqlite",
  "serde",
  "tokio",
  "tracing",
@@ -4154,6 +4195,7 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "rusqlite",
  "serde_json",
 ]
 
@@ -6896,9 +6938,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"

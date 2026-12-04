@@ -36,10 +36,10 @@ pub(crate) fn check(records: &Path, hosted: Option<&Path>, key: &runs::Key) -> R
             .with_context(|| format!("reading the hosted records in {}", folder.display()))?,
         None => Vec::new(),
     };
-    for head in runs::heads(records)? {
+    for id in runs::keys(records)? {
         read.push(
-            runs::read(records, &head, key)
-                .with_context(|| format!("reading the gate's record of {}", short(&head)))?,
+            runs::read_keyed(records, &id, key)
+                .with_context(|| format!("reading the gate's record of {}", short(&id.head)))?,
         );
     }
     read.extend(quick_runs::as_gate_runs(quick_runs::read(records)?));
@@ -74,7 +74,10 @@ pub(super) fn duplicates(records: &[GateRun]) -> Vec<Finding> {
     let mut ran: BTreeMap<(&str, &str), Vec<Ran<'_>>> = BTreeMap::new();
     for record in records {
         for (unit, outcome) in &record.units {
-            if outcome.origin != record.head || !judged_by_the_tree(unit) {
+            if outcome.status.is_not_run()
+                || outcome.origin != record.head
+                || !judged_by_the_tree(unit)
+            {
                 continue;
             }
             let runs = ran
@@ -98,11 +101,13 @@ pub(super) fn duplicates(records: &[GateRun]) -> Vec<Finding> {
     for ((unit, tree), mut runs) in ran {
         runs.sort_by_key(|run| run.outcome.at);
         for (index, run) in runs.iter().enumerate() {
-            let read = runs[..index]
-                .iter()
-                .rev()
-                .find(|earlier| run.reads(unit, earlier));
-            if let Some(green) = read.filter(|earlier| earlier.outcome.green)
+            let read = runs[..index].iter().rev().find(|earlier| {
+                run.reads(unit, earlier)
+                    // A full unscoped run after a scoped T1/T2 run on the same
+                    // tree (for instance when T3 or Release runs) is not a duplicate.
+                    && !(run.outcome.scoped_from.is_none() && earlier.outcome.scoped_from.is_some())
+            });
+            if let Some(green) = read.filter(|earlier| earlier.outcome.status.is_pass())
                 && !past_max_age(run.outcome.at, green.outcome.at)
             {
                 findings.push(Finding::new(
@@ -162,12 +167,18 @@ mod tests {
         reused: &[(&str, &str)],
     ) -> GateRun {
         let outcome = |origin: &str, green| Outcome {
-            green,
+            status: if green {
+                crate::gate::Status::Pass
+            } else {
+                crate::gate::Status::Fail
+            },
             origin: origin.to_owned(),
             tree: TREE.to_owned(),
             at,
             by,
             earned_on: None,
+            content_key: None,
+            scoped_from: None,
         };
         let mut units: BTreeMap<String, Outcome> = ran
             .iter()
@@ -184,6 +195,7 @@ mod tests {
             host: host.to_owned(),
             units,
             earned: BTreeMap::new(),
+            closed: true,
         }
     }
 
@@ -412,5 +424,33 @@ mod tests {
         ];
 
         assert_eq!(found(&records), NONE);
+    }
+
+    #[test]
+    fn check_ignores_docs_axe_ledger_tsv_in_records_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path();
+        let key = super::runs::Key::new(vec![0x42; 32]);
+        let head = "a".repeat(40);
+        let run = run(&head, "host", AT, Layer::Merge, &[("lint", true)], &[]);
+        let id = super::runs::RecordKey::legacy(&head);
+        std::fs::write(
+            super::runs::file_for(records, &id),
+            super::runs::render(&run, &key),
+        )
+        .unwrap();
+        // A signed docs-axe.tsv ledger in the same records directory must not
+        // be misread as a commit head record by `runs::keys` or `duplicates::check`.
+        std::fs::write(
+            records.join("docs-axe.tsv"),
+            "site\tdeadbeef\t1000\thost\tsig\n",
+        )
+        .unwrap();
+
+        assert_eq!(super::runs::keys(records).unwrap(), vec![id]);
+        assert_eq!(
+            super::check(records, None, &key).unwrap(),
+            super::ExitCode::SUCCESS
+        );
     }
 }

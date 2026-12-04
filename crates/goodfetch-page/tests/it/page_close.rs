@@ -18,10 +18,14 @@ use futures_util::stream::FuturesUnordered;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_page::Launcher;
+use goodfetch_test_support::CertifiedFakeCdp;
 use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-use crate::session_counts::session::{Client, Page, RUN, Wire, answered, dependencies, engine};
+use crate::session_counts::session::{
+    Client, Page, RUN, Wire, answered_with, dependencies, devtools_listener, engine,
+};
 
 const PAGES_RANGE: &str = "192.0.2.0/24";
 const FIRST_PAGE: &str = "http://pages.test/a";
@@ -56,9 +60,9 @@ impl CloseGate {
     }
 }
 
-fn navigation_events(session_id: &str, url: &str, request_id: &str) -> Vec<Value> {
+fn navigation_events(session_id: &str, frame_id: &str, url: &str, request_id: &str) -> Vec<Value> {
     let frame = json!({
-        "id": FRAME,
+        "id": frame_id,
         "loaderId": url,
         "url": url,
         "domainAndRegistry": "",
@@ -73,7 +77,7 @@ fn navigation_events(session_id: &str, url: &str, request_id: &str) -> Vec<Value
         json!({
             "method": "Page.lifecycleEvent",
             "sessionId": session_id,
-            "params": { "frameId": FRAME, "loaderId": url, "name": name, "timestamp": 0.0 },
+            "params": { "frameId": frame_id, "loaderId": url, "name": name, "timestamp": 0.0 },
         })
     };
     vec![
@@ -97,7 +101,7 @@ fn navigation_events(session_id: &str, url: &str, request_id: &str) -> Vec<Value
                 "initiator": { "type": "other" },
                 "redirectHasExtraInfo": false,
                 "type": "Document",
-                "frameId": FRAME,
+                "frameId": frame_id,
             },
         }),
         json!({
@@ -121,7 +125,7 @@ fn navigation_events(session_id: &str, url: &str, request_id: &str) -> Vec<Value
                     "securityState": "neutral",
                 },
                 "hasExtraInfo": false,
-                "frameId": FRAME,
+                "frameId": frame_id,
             },
         }),
         json!({
@@ -148,6 +152,7 @@ fn navigation_events(session_id: &str, url: &str, request_id: &str) -> Vec<Value
     reason = "scripted CDP browser mock for detached Target.closeTarget gating"
 )]
 async fn gated_browser(mut wire: Wire, gate: CloseGate) {
+    let mut fake = CertifiedFakeCdp::new();
     let mut page = Page::blank();
     let mut attached: BTreeMap<u64, String> = BTreeMap::new();
     let mut background_next = false;
@@ -181,16 +186,16 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
         if method == "Target.createTarget" {
             let is_bg = params["background"] == json!(true);
             background_next = is_bg;
-            let target_id = if is_bg {
-                "bg-target".to_owned()
+            let res = answered_with(&mut fake, &line, method, params, FRAME, &mut page)
+                .expect("invariant: createTarget")
+                .0;
+            let target_id = res["targetId"].as_str().unwrap_or_default().to_owned();
+            if is_bg {
+                background_targets.insert(target_id);
             } else {
                 page = Page::blank();
-                FRAME.to_owned()
-            };
-            if is_bg {
-                background_targets.insert(target_id.clone());
             }
-            let answer = json!({ "id": id, "result": { "targetId": target_id } });
+            let answer = json!({ "id": id, "result": res });
             if !wire.send(answer.to_string()).await {
                 return;
             }
@@ -198,12 +203,14 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
         }
 
         if method == "Target.attachToTarget" {
-            let num = attached.len() + 1;
-            let sid = format!("page-session-{num}");
-            let id_num = id.as_u64().unwrap_or(num as u64);
-            attached.insert(id_num, sid.clone());
+            let res = answered_with(&mut fake, &line, method, params, FRAME, &mut page)
+                .expect("invariant: attachToTarget")
+                .0;
+            let sid = res["sessionId"].as_str().unwrap_or_default().to_owned();
+            let id_num = id.as_u64().unwrap_or(attached.len() as u64 + 1);
+            attached.insert(id_num, sid);
             let _ = background_next;
-            let answer = json!({ "id": id, "result": { "sessionId": sid } });
+            let answer = json!({ "id": id, "result": res });
             if !wire.send(answer.to_string()).await {
                 return;
             }
@@ -212,36 +219,43 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
 
         if method == "Target.closeTarget" {
             let target_id = params["targetId"].as_str().unwrap_or_default();
+            let res = answered_with(&mut fake, &line, method, params, FRAME, &mut page)
+                .map_or_else(|_| json!({ "success": true }), |(r, _)| r);
             if !background_targets.contains(target_id) {
                 gate.seen.store(true, Ordering::SeqCst);
                 gate.arrived.notify_waiters();
                 if !gate.released.load(Ordering::SeqCst) {
-                    held_closes.push((id, json!({ "success": true })));
+                    held_closes.push((id, res));
                     continue;
                 }
             }
-            let answer = json!({ "id": id, "result": { "success": true } });
+            let answer = json!({ "id": id, "result": res });
             if !wire.send(answer.to_string()).await {
                 return;
             }
             continue;
         }
 
-        let (result, mut events) = match answered(method, params, &mut page) {
-            Ok(ok) => ok,
-            Err(err) => {
-                let mut answer = json!({ "id": id, "error": err });
-                if let Some(session) = message.get("sessionId") {
-                    answer["sessionId"] = session.clone();
-                }
-                if !wire.send(answer.to_string()).await {
-                    return;
-                }
-                continue;
-            }
-        };
-        let mut answer = json!({ "id": id, "result": result });
         let session_id = message.get("sessionId").and_then(Value::as_str);
+        let frame_id = session_id
+            .and_then(|sid| fake.frame_id_for_session(sid))
+            .unwrap_or(FRAME)
+            .to_owned();
+        let (result, mut events) =
+            match answered_with(&mut fake, &line, method, params, &frame_id, &mut page) {
+                Ok(ok) => ok,
+                Err(err) => {
+                    let mut answer = json!({ "id": id, "error": err });
+                    if let Some(session) = message.get("sessionId") {
+                        answer["sessionId"] = session.clone();
+                    }
+                    if !wire.send(answer.to_string()).await {
+                        return;
+                    }
+                    continue;
+                }
+            };
+        let mut answer = json!({ "id": id, "result": result });
         if let Some(session) = session_id {
             answer["sessionId"] = json!(session);
         }
@@ -265,7 +279,7 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
                             "initialPriority": "VeryHigh",
                             "referrerPolicy": "strict-origin-when-cross-origin",
                         },
-                        "frameId": FRAME,
+                        "frameId": frame_id,
                         "resourceType": "Document",
                         "networkId": req_id,
                     },
@@ -276,7 +290,7 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
             && let Some(req_id) = params["requestId"].as_str()
             && let Some(url) = paused_urls.remove(req_id)
         {
-            events.extend(navigation_events(session, &url, req_id));
+            events.extend(navigation_events(session, &frame_id, &url, req_id));
         }
 
         if !wire.send(answer.to_string()).await {
@@ -298,12 +312,12 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
     }
 }
 
-async fn serve_launched(mut started: goodfetch_page::ScriptedBrowsers, gate: CloseGate) {
+async fn serve_launched(listener: TcpListener, gate: CloseGate) {
     let mut browsers = FuturesUnordered::new();
     loop {
         tokio::select! {
-            pipe = started.next() => match pipe {
-                Some(pipe) => browsers.push(gated_browser(Wire::pipe(pipe), gate.clone())),
+            wire = Wire::accept(&listener) => match wire {
+                Some(wire) => browsers.push(gated_browser(wire, gate.clone())),
                 None => break,
             },
             Some(()) = browsers.next(), if !browsers.is_empty() => {}
@@ -319,16 +333,17 @@ fn closing_a_crawl_page_returns_before_close_target_is_answered_and_retirement_w
         "egress".to_owned(),
         json!({ "private_ranges": [PAGES_RANGE] }),
     )]);
-    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(Metrics::none(), launcher);
     let gate = CloseGate::default();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("invariant: runtime starts");
     runtime.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let engine = engine(Metrics::none(), launcher);
         let (network, dialer) = transport::in_memory();
-        let served = serve_launched(started, gate.clone());
+        let served = serve_launched(listener, gate.clone());
         let client_gate = gate.clone();
         let client = async {
             let mut client = Client::connected(&dialer).await;
@@ -407,16 +422,17 @@ fn run_end_waits_for_detached_page_close() {
         "egress".to_owned(),
         json!({ "private_ranges": [PAGES_RANGE] }),
     )]);
-    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(Metrics::none(), launcher);
     let gate = CloseGate::default();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("invariant: runtime starts");
     runtime.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let engine = engine(Metrics::none(), launcher);
         let (network, dialer) = transport::in_memory();
-        let served = serve_launched(started, gate.clone());
+        let served = serve_launched(listener, gate.clone());
         let client_gate = gate.clone();
         let client = async {
             let mut client = Client::connected(&dialer).await;
@@ -494,16 +510,17 @@ fn detached_close_rejects_on_route_and_dialog_before_close_target_answers() {
         "egress".to_owned(),
         json!({ "private_ranges": [PAGES_RANGE] }),
     )]);
-    let (launcher, started) = Launcher::scripted(Some(std::process::id()));
-    let engine = engine(Metrics::none(), launcher);
     let gate = CloseGate::default();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("invariant: runtime starts");
     runtime.block_on(async {
+        let (listener, cdp_url) = devtools_listener().await;
+        let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
+        let engine = engine(Metrics::none(), launcher);
         let (network, dialer) = transport::in_memory();
-        let served = serve_launched(started, gate.clone());
+        let served = serve_launched(listener, gate.clone());
         let client_gate = gate.clone();
         let client = async {
             let mut client = Client::connected(&dialer).await;

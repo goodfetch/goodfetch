@@ -14,8 +14,10 @@ stays verifiable (ADRs 0016 and 0102)."""
 area = 4
 product = "collie"
 status = "active"
+smoke = true
 covers = [
   "row:compliance-security-privacy",
+  "story:4-56",
   "story:4-69",
   "story:4-70",
   "story:4-71",
@@ -54,3 +56,6 @@ text = "The second run's entries are chained"
 
 [[expect]]
 text = "`audit verify` reports the exported log and the Audit log itself intact"
+
+[[expect]]
+text = "The resolved key-encryption key never appears in stderr, the Run report, the Audit log or run files on disk"

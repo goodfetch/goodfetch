@@ -147,7 +147,7 @@ impl LiveRun {
                         "protocol_version": "0.1",
                         "surface": "rust",
                         "needs": "collie",
-                        "product_version": "1.4.0",
+                        "product_version": env!("CARGO_PKG_VERSION"),
                     }),
                 )
                 .await;
@@ -249,7 +249,7 @@ async fn hold_run(
             detached: false,
         })
         .await
-        .map_err(goodfetch_engine::run::start_error)?;
+        .unwrap_or_else(|error| panic!("invariant: LiveRun::start failed: {error:?}"));
     let Started::New(run) = started else {
         panic!("the Run began before");
     };
@@ -269,7 +269,7 @@ async fn hold_run(
 fn engine(holding: Arc<Mutex<Option<Holding>>>) -> Engine {
     let identity = Identity {
         product: Product::Collie,
-        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
         channel: Channel::CratesIo,
     };
     let composition = Composition::default()

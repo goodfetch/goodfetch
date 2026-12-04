@@ -76,7 +76,7 @@ impl Sheets {
     /// `identity`, whose sender runs as a task of the Run's until the
     /// sheets go.
     pub(crate) fn new(driver: &PageDriver, identity: &RunIdentity) -> Self {
-        let page = (driver.session().clone(), driver.main_frame().clone());
+        let page = driver.main_document_key();
         let documents = Arc::new(Mutex::new(Documents::default()));
         let (changes, mut queued) = mpsc::channel::<Queued>(QUEUED);
         let mut sender = Sender {
@@ -94,7 +94,11 @@ impl Sheets {
                         None => break,
                     },
                 };
-                let outcome = sender.apply(change).await;
+                let outcome = tokio::select! {
+                    biased;
+                    () = live.cancelled() => break,
+                    outcome = sender.apply(change) => outcome,
+                };
                 // A caller that went waits for no outcome.
                 let _ = sent.send(outcome);
             }
@@ -108,9 +112,15 @@ impl Sheets {
         }
     }
 
-    /// `session`'s `DOM` and `CSS` domains are on already.
-    pub(crate) fn styled(&self, session: &TargetSession) {
-        self.documents().styled(session);
+    /// The page's own target's `DOM` and `CSS` domains are on already.
+    pub(crate) fn styled_main(&self) {
+        self.documents().styled(&self.page.0);
+    }
+
+    /// `frame` of the page's own target committed the document of `loader`,
+    /// which starts with an empty sheet.
+    pub(crate) fn navigated_in_page(&self, frame: &FrameId, loader: &str) {
+        self.documents().navigated(&self.page.0, frame, loader);
     }
 
     /// `frame` of `session` committed the document of `loader`, which starts
@@ -158,6 +168,36 @@ impl Sheets {
             order,
         })
         .await
+    }
+
+    /// Sets `part` of the sheet of `frame`'s document on the page's own target
+    /// to `text`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set`].
+    pub(crate) async fn set_in_page(
+        &self,
+        frame: &FrameId,
+        part: Part,
+        text: String,
+        order: Option<u64>,
+    ) -> Result<(), NotTaken> {
+        self.set((&self.page.0, frame), part, text, order).await
+    }
+
+    /// Starts live hiding in the sheet of `frame`'s document on the page's own
+    /// target; with `loader`, only in the document of that load.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set`].
+    pub(crate) async fn release_in_page(
+        &self,
+        frame: &FrameId,
+        loader: Option<&str>,
+    ) -> Result<(), NotTaken> {
+        self.release(&self.page.0, frame, loader).await
     }
 
     /// Starts live hiding in the sheet of `frame`'s document on `session`,

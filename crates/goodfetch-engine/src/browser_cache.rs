@@ -414,7 +414,7 @@ impl BrowserCache {
                 }
                 Present::Missing => {}
             }
-            if let Some(layer) = fetching.offline {
+            if let Err(layer) = fetching.check_online() {
                 return Err(self.offline(artifact, pinned_by, layer));
             }
             let Some(archive_digest) = artifact.archive_digest else {

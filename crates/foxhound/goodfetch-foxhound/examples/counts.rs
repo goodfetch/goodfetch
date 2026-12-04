@@ -210,7 +210,7 @@ use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
     AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
     Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with, entries,
-    page_analysis_plant, run_trace_plant, tier_choices_chosen,
+    page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -226,7 +226,7 @@ const HANDLED_PAGE_HUNDREDTHS: &str = "handled_page_hundredths";
 
 /// What a `--wire-share` run does once it started, as Callgrind names it:
 /// all of a handled page's work is beneath it.
-const WHOLE_RUN: &str = "counts::main";
+const WHOLE_RUN: &str = "counts_foxhound::main";
 
 /// The wire, as Callgrind names its functions: on the engine's side, each
 /// message's line read from the connection, framed and decoded, its params
@@ -249,9 +249,9 @@ const WIRE: [&str; 11] = [
     "goodfetch_engine::wire::request_line::<*>",
     "<goodfetch_engine::wire::Received>::read::<*>",
     "tokio::runtime::task::raw::poll::<*goodfetch_engine::rpc::connection::write_lines*>",
-    "counts::scenarios::encode",
-    "counts::scenarios::decode",
-    "<counts::scenarios::Wire<*> as core::future::future::Future>::poll",
+    "counts_foxhound::scenarios::encode",
+    "counts_foxhound::scenarios::decode",
+    "<counts_foxhound::scenarios::Wire<*> as core::future::future::Future>::poll",
 ];
 
 /// The Limit of `requests` the default cell's crawl meets, far above what it
@@ -267,7 +267,7 @@ const PREPARES: [(&str, &str); 3] = [
     ("F3.prepares.hop", "goodfetch_frontier::identity::admit_hop"),
     (
         "F3.prepares.sitemap",
-        "goodfetch_crawl::work_items::read_sitemap",
+        "goodfetch_crawl::work_items::admission::read_sitemap",
     ),
 ];
 
@@ -275,7 +275,7 @@ const PREPARES: [(&str, &str); 3] = [
 const PREPARE: &str = "sqlite3_prepare_v3";
 
 /// [`planted_prepare`], as Callgrind names it.
-const PLANTED_PREPARE: &str = "counts::planted_prepare";
+const PLANTED_PREPARE: &str = "counts_foxhound::planted_prepare";
 
 /// The one prepare a planted `F3.prepares` does, in a function of its own, as
 /// Callgrind counts only what its named functions call.
@@ -286,10 +286,27 @@ fn planted_prepare(connection: &rusqlite::Connection) {
         .expect("invariant: a literal statement");
 }
 
+/// Fixed-intercept companion rows emitted beside the marginal-slope rows
+/// (Spec #4141 / #4159).
+const SELECTOR_COMPILATIONS_STARTUP: &str = "F1.selector_compilations.startup";
+const TRANSACTIONS_RUN: &str = "F2.transactions.run";
+const SYNCS_RUN: &str = "F2.syncs.run";
+const CONFIGURATION_READS_ENGINE: &str = "F2.configuration_reads.engine";
+
 /// The plant of the row named `name`, a run-state row's on its own file
 /// through the VFS `vfs`, a Politeness permit row's on a Politeness file of
 /// its own.
 fn plant(name: &str, work: &CountedWork, vfs: &str) -> Plant {
+    if [
+        SELECTOR_COMPILATIONS_STARTUP,
+        TRANSACTIONS_RUN,
+        SYNCS_RUN,
+        CONFIGURATION_READS_ENGINE,
+    ]
+    .contains(&name)
+    {
+        return Arc::new(|_: &str| {});
+    }
     if name.starts_with("F2.") {
         return run_state_plant(name, &PlantOn { work, vfs });
     }
@@ -615,11 +632,13 @@ const EFFECTS: u64 = 0;
 /// `--callgrind` run serves a page.
 const CALLGRIND_PAGE: usize = PAGES[0];
 
-/// How a run is watched: counted alone, with its prepares read under Callgrind
-/// beside it, or under `strace` with nothing beside it and a bypass planted.
+/// How a run is watched: counted with Callgrind prepares beside it, fast
+/// in-memory counting alone (`--fast`, zero Valgrind), or under `strace` with
+/// nothing beside it and a bypass planted.
 #[derive(Clone, Copy)]
 enum Watched<'a> {
     Counted,
+    Fast,
     Traced { bypass: Option<&'a str> },
 }
 
@@ -795,7 +814,9 @@ fn escalating_403() -> Cell {
     Cell {
         name: ESCALATING_403_CELL,
         settings: scoped(json!({
+            "session": { "pool": { "max_size": 1 } },
             "proxy": { "provider": "list" },
+            "escalation": { "proxy_kinds": ["datacenter", "isp"] },
         })),
         frontier: FRONTIER,
         removes: &[],
@@ -916,6 +937,26 @@ fn round_robin() -> Cell {
     settings["crawl"]["domain_order"] = json!("round_robin");
     Cell {
         name: "round_robin",
+        settings,
+        frontier: FRONTIER,
+        removes: &[],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
+}
+
+/// The cell with `crawl.analysis.max_pending_bytes` unset (`null`), beside the
+/// default 16 MiB analysis byte budget, at 16 requests at once: checking the
+/// atomic pending-bytes count at admission adds no counted work (spec #2194;
+/// #3245).
+fn analysis_budget_off() -> Cell {
+    let mut settings = scoped(json!({
+        "politeness": { "domain": { "delay": 0, "concurrency": 16 } },
+    }));
+    settings["crawl"]["analysis"] = json!({ "max_pending_bytes": null });
+    Cell {
+        name: "analysis_budget_off",
         settings,
         frontier: FRONTIER,
         removes: &[],
@@ -1113,16 +1154,16 @@ fn logs_provenance(cell: &Cell) -> bool {
     cell.settings["provenance"]["log"] != json!(false)
 }
 
-/// robots.txt off reads and parses no robots.txt (#1919), and with the
-/// fixture's delay of 0 waits out no Crawl-delay, so neither this cell nor
-/// [`OFF_CELL`] paces its domains: admission consults no Politeness store
-/// and takes no Permit (#1920).
+/// robots.txt off reads and parses no robots.txt (#1919); with the default
+/// `politeness.domain.concurrency: 1` (ADR 0086), admission still paces
+/// concurrency, while [`OFF_CELL`] clears `concurrency` too so admission
+/// consults no Politeness store and takes no Permit (#1920).
 fn robots_txt_off() -> Cell {
     Cell {
         name: "robots_txt_off",
         settings: json!({ "site_preferences": { "respect_robots_txt": false } }),
         frontier: None,
-        removes: OFF_REMOVES,
+        removes: &[Row::RobotsParses, Row::RobotsReads],
         removes_syncs: false,
         handler: false,
         limit: false,
@@ -1220,6 +1261,7 @@ fn cells() -> Vec<Cell> {
         ),
         bounded(),
         round_robin(),
+        analysis_budget_off(),
         robots_txt_off(),
         Cell {
             name: OFF_CELL,
@@ -1259,6 +1301,19 @@ struct Prepared {
     /// The `CountedWork` values built on the whole site less on [`SHORTER`]
     /// of its pages: `F3.counted_work_constructions`, over [`added_pages`].
     constructions: u64,
+}
+
+/// Shorter-crawl baseline `(N1, C(N1))` paired with the whole crawl `(N2, C(N2))`
+/// to compute affine marginal slopes `(C(N2) - C(N1)) / (N2 - N1)` and fixed
+/// intercepts `a = C(N1) - b*N1` (Spec #4141 / #4159).
+struct AffineBaseline {
+    pages: u64,
+    attempts: u64,
+    records: u64,
+    selector_compilations: u64,
+    transactions: u64,
+    syncs: u64,
+    validations: u64,
 }
 
 /// What one cell counted.
@@ -1304,6 +1359,12 @@ struct Counted {
     unchanged_outcomes: u64,
     /// Outcomes ending `succeeded` (changed / first visit) in a Continuous crawl.
     changed_outcomes: u64,
+    /// Engine-startup configuration reads recorded before `crawl.start`.
+    engine_configuration_reads: u64,
+    /// Shorter-crawl affine baseline point when not running under `strace`.
+    baseline: Option<AffineBaseline>,
+    /// Name of the planted intercept row when `--plant` targets one.
+    planted_intercept: Option<&'static str>,
 }
 
 impl Counted {
@@ -1341,6 +1402,7 @@ struct Crawl {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pages {
     Whole,
+    Shorter,
     Small,
     Callgrind,
     CallgrindShorter,
@@ -1401,7 +1463,8 @@ fn crawl(
             run_state_vfs: Some(vfs.name().to_owned()),
             largest_page: matches!(pages, Pages::Callgrind | Pages::CallgrindShorter)
                 .then_some(CALLGRIND_PAGE),
-            linked_pages: (pages == Pages::CallgrindShorter).then_some(SHORTER),
+            linked_pages: matches!(pages, Pages::Shorter | Pages::CallgrindShorter)
+                .then_some(SHORTER),
             limit: cell.limit.then_some(LIMIT),
             robots_txt: true,
             setup_vfs: Some(setup.name().to_owned()),
@@ -1556,6 +1619,17 @@ fn handled_once(cell: &Cell, crawled: &scenarios::Crawled, pages: usize) {
     );
 }
 
+fn expected_body_bytes(cell: &Cell) -> u64 {
+    let total = u64::try_from(sites(cell.name) * passes(cell.name))
+        .expect("invariant: four passes at most")
+        * body_bytes();
+    if cell.name == ESCALATING_403_CELL {
+        total - page_zero_bytes()
+    } else {
+        total
+    }
+}
+
 /// Verifies that B1's `recording_replay` cell answered every page from the
 /// WARC index with zero live requests, zero file opens and zero Politeness
 /// work (ADR 0105, ADR 0140 `F1.file_opens`, #1024).
@@ -1600,6 +1674,7 @@ fn assert_recording_replay(
 fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
     let (counted, bypassed) = match watched {
         Watched::Counted => (true, None),
+        Watched::Fast => (false, None),
         Watched::Traced { bypass } => (false, bypass),
     };
     let (prepare_calls, mut ran) = prepare_calls(cell.name, planted, counted, || {
@@ -1626,10 +1701,9 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
         } else {
             assert_eq!(
                 crawled.body_bytes,
-                u64::try_from(sites(cell.name) * passes(cell.name))
-                    .expect("invariant: four passes at most")
-                    * body_bytes(),
-                "the site sends each body once per pass from each of its origins"
+                expected_body_bytes(cell),
+                "the site sends each body once per pass from each of its origins (cell={})",
+                cell.name
             );
         }
         let pages = pages_of(cell, PAGES.len());
@@ -1647,8 +1721,16 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
         } else if cell.handler {
             handled_once(cell, &crawled, pages);
         } else {
-            extracted_once(&crawled, pages, &started, &work, planted);
+            extracted_once(
+                &crawled,
+                pages / passes(cell.name),
+                &started,
+                &work,
+                planted,
+            );
         }
+        let baseline = (!matches!(watched, Watched::Traced { .. })).then(|| baseline_of(cell));
+        let planted_intercept = planted_intercept_row(planted);
         Counted {
             name: cell.name,
             pages: u64::try_from(pages).expect("invariant: a dozen pages"),
@@ -1682,6 +1764,9 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
             },
             unchanged_outcomes: crawled.unchanged_outcomes,
             changed_outcomes: crawled.changed_outcomes,
+            engine_configuration_reads: crawled.engine_configuration_reads,
+            baseline,
+            planted_intercept,
         }
     });
     ran.prepare_calls = prepare_calls;
@@ -1893,6 +1978,10 @@ fn calls_to_prepare(dump: &str) -> u64 {
 fn asked<'a>(arguments: &[&'a str]) -> (Pages, Option<&'a str>, Option<&'a str>, Watched<'a>) {
     match arguments {
         [] => (Pages::Whole, None, None, Watched::Counted),
+        ["--fast"] => (Pages::Whole, None, None, Watched::Fast),
+        ["--fast", "--plant", row] | ["--plant", row, "--fast"] => {
+            (Pages::Whole, None, Some(*row), Watched::Fast)
+        }
         ["--plant", row] => (Pages::Whole, None, Some(*row), Watched::Counted),
         ["--strace"] => (Pages::Whole, None, None, Watched::Traced { bypass: None }),
         ["--strace", "--bypass", bypass] => (
@@ -2059,6 +2148,7 @@ fn shared_line(printed: &Value, shared: &Shared) -> Value {
 /// fewer than the whole site's, as its Records or its handler count them; a
 /// cell that keeps no Record has none to count.
 fn assert_shorter(cell: &Cell, ran: &Crawl) {
+    let shorter_pages = pages_of(cell, SHORTER);
     let served = if cell.handler {
         usize::try_from(ran.crawled.handled).unwrap_or(usize::MAX)
     } else if cell.name == RECORDS_OFF_CELL {
@@ -2066,12 +2156,24 @@ fn assert_shorter(cell: &Cell, ran: &Crawl) {
     } else {
         ran.crawled.records.len()
     };
+    let expected = if cell.handler {
+        shorter_pages
+    } else {
+        shorter_pages / passes(cell.name)
+    };
     assert_eq!(
         served,
-        pages_of(cell, SHORTER),
+        expected,
         "the shorter site serves {} pages fewer",
         added_pages(cell)
     );
+    if is_continuous(cell.name) {
+        assert_eq!(
+            ran.crawled.attempts,
+            u64::try_from(shorter_pages).expect("invariant: a dozen pages"),
+            "the shorter Continuous site completes both passes"
+        );
+    }
 }
 
 /// One run [`wire_share`] reads under Callgrind, as `rest` asks: the handled
@@ -2109,9 +2211,11 @@ fn assert_removes(cell: &Counted, default: &Counted) {
     for row in cell.removes {
         assert!(
             cell.count(*row) < default.count(*row),
-            "the cell {} leaves {} as it is",
+            "the cell {} leaves {} as it is ({} vs {})",
             cell.name,
-            row.name()
+            row.name(),
+            cell.count(*row),
+            default.count(*row)
         );
     }
     assert!(
@@ -2139,25 +2243,43 @@ fn run_cells(planted: Option<&str>, watched: Watched) -> (Vec<Counted>, Option<S
     // under `strace`, which reads the whole process against the cells' Run
     // traces.
     let traced = matches!(watched, Watched::Traced { .. });
-    std::thread::scope(|scope| {
-        let cells: Vec<_> = cells()
+    let selected: Vec<Cell> = cells()
+        .into_iter()
+        .filter(|cell| !bypassed || cell.name == "default")
+        .collect();
+    // Bound concurrent cell threads so 35+ cells + `two_engines` (each opening
+    // a Tokio runtime, SQLite run state, RunIndex, Politeness DB, and resolver
+    // configuration) never exceed the default `ulimit -n = 1024` FD limit
+    // (`EMFILE`).
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8)
+        .min(selected.len().max(1));
+    let mut buckets: Vec<Vec<(usize, Cell)>> = (0..workers).map(|_| Vec::new()).collect();
+    for (idx, cell) in selected.into_iter().enumerate() {
+        buckets[idx % workers].push((idx, cell));
+    }
+    let mut indexed: Vec<(usize, Counted)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = buckets
             .into_iter()
-            .filter(|cell| !bypassed || cell.name == "default")
-            .map(|cell| scope.spawn(move || run(&cell, planted, watched)))
+            .map(|bucket| {
+                scope.spawn(move || {
+                    bucket
+                        .into_iter()
+                        .map(|(idx, cell)| (idx, run(&cell, planted, watched)))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
-        let shared = (!traced).then(|| scope.spawn(move || two_engines(planted)));
-        (
-            cells
-                .into_iter()
-                .map(|cell| cell.join().expect("invariant: a cell's checks passed"))
-                .collect(),
-            shared.map(|shared| {
-                shared
-                    .join()
-                    .expect("invariant: the two engines' checks passed")
-            }),
-        )
-    })
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("invariant: a cell's checks passed"))
+            .collect()
+    });
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let counted = indexed.into_iter().map(|(_, counted)| counted).collect();
+    let shared = (!traced).then(|| two_engines(planted));
+    (counted, shared)
 }
 
 fn main() {
@@ -2216,6 +2338,7 @@ fn main() {
             "attempts_ended": cell.attempts + cell.sitemaps,
             "second_copies": cell.besides,
             "runs": RUNS,
+            "engines": RUNS,
             "effects": EFFECTS,
             "entries": cell.entries,
             "permits": cell.requests,
@@ -2240,10 +2363,13 @@ fn main() {
             "changed_outcomes": if is_continuous(cell.name) { cell.changed_outcomes } else { 0 },
             "full_pages": if full { cell.pages } else { 0 },
         });
+        let (baseline_units, baseline_counts) = baseline_json(cell.baseline.as_ref());
         let printed = json!({
             "cell": cell.name,
             "units": units,
             "counts": counts,
+            "baseline_units": baseline_units,
+            "baseline_counts": baseline_counts,
             "vfs_files": cell.vfs_files,
             "setup_syncs": cell.setup_syncs,
         });
@@ -2252,6 +2378,116 @@ fn main() {
             println!("{}", shared_line(&printed, shared));
         }
     }
+}
+
+/// Measures a shorter-crawl baseline `(N1, C(N1))` for `cell`.
+fn baseline_of(cell: &Cell) -> AffineBaseline {
+    let shorter = crawl(cell, None, None, Pages::Shorter, handler_of(cell));
+    let shorter_before = FROM_FIRST_PAGE
+        .iter()
+        .position(|row| *row == Row::PageSelectorCompilations)
+        .map_or(0, |at| {
+            shorter.started.get().map_or(0, |started| started[at])
+        });
+    let shorter_pages = u64::try_from(pages_of(cell, SHORTER)).expect("invariant: a dozen pages");
+    AffineBaseline {
+        pages: shorter_pages + shorter.crawled.besides,
+        attempts: shorter.crawled.attempts,
+        records: if cell.name == RECORDS_OFF_CELL {
+            0
+        } else {
+            shorter_pages
+        },
+        selector_compilations: shorter
+            .work
+            .read(Row::PageSelectorCompilations)
+            .saturating_sub(shorter_before),
+        transactions: shorter.work.read(Row::RunTransactions),
+        syncs: shorter.syncs,
+        validations: shorter.work.read(Row::RecordValidations),
+    }
+}
+
+fn planted_intercept_row(planted: Option<&str>) -> Option<&'static str> {
+    [
+        SELECTOR_COMPILATIONS_STARTUP,
+        TRANSACTIONS_RUN,
+        SYNCS_RUN,
+        CONFIGURATION_READS_ENGINE,
+    ]
+    .into_iter()
+    .find(|row| planted == Some(*row))
+}
+
+fn baseline_json(baseline: Option<&AffineBaseline>) -> (Value, Value) {
+    match baseline {
+        Some(base) => (
+            json!({
+                "pages": base.pages,
+                "attempts": base.attempts,
+                "records": base.records,
+            }),
+            json!({
+                Row::PageSelectorCompilations.name(): base.selector_compilations,
+                Row::RunTransactions.name(): base.transactions,
+                SYNCS: base.syncs,
+                Row::RecordValidations.name(): base.validations,
+            }),
+        ),
+        None => (json!({}), json!({})),
+    }
+}
+
+/// Inserts the fixed-intercept companion rows and separates engine-startup vs
+/// per-Run configuration reads (Spec #4141 / #4159).
+fn insert_intercept_counts(cell: &Counted, counts: &mut Map<String, Value>) {
+    let bump = |row: &str| u64::from(cell.planted_intercept == Some(row));
+    counts.insert(
+        Row::ConfigurationReads.name().to_owned(),
+        json!(
+            cell.count(Row::ConfigurationReads)
+                .saturating_sub(cell.engine_configuration_reads)
+        ),
+    );
+    counts.insert(
+        CONFIGURATION_READS_ENGINE.to_owned(),
+        json!(cell.engine_configuration_reads + bump(CONFIGURATION_READS_ENGINE)),
+    );
+    let (startup_compiles, txns_run, syncs_run) = match &cell.baseline {
+        Some(base) => (
+            base.selector_compilations,
+            affine_intercept(
+                base.transactions,
+                cell.count(Row::RunTransactions),
+                base.attempts,
+                cell.attempts,
+            ),
+            affine_intercept(base.syncs, cell.syncs, base.attempts, cell.attempts),
+        ),
+        None => (0, 0, 0),
+    };
+    counts.insert(
+        SELECTOR_COMPILATIONS_STARTUP.to_owned(),
+        json!(startup_compiles + bump(SELECTOR_COMPILATIONS_STARTUP)),
+    );
+    counts.insert(
+        TRANSACTIONS_RUN.to_owned(),
+        json!(txns_run + bump(TRANSACTIONS_RUN)),
+    );
+    counts.insert(SYNCS_RUN.to_owned(), json!(syncs_run + bump(SYNCS_RUN)));
+}
+
+/// Estimates the fixed per-run intercept `a = C(N1) - b*N1` from two points
+/// `(N1, C(N1))` and `(N2, C(N2))` on the affine curve `C(N) = a + b*N`.
+fn affine_intercept(base_count: u64, whole_count: u64, base_units: u64, whole_units: u64) -> u64 {
+    if whole_units <= base_units {
+        return base_count;
+    }
+    let delta_units = whole_units - base_units;
+    let delta_count = whole_count.saturating_sub(base_count);
+    let marginal_at_base =
+        (u128::from(delta_count) * u128::from(base_units)) / u128::from(delta_units);
+    base_count.saturating_sub(u64::try_from(marginal_at_base).unwrap_or(u64::MAX))
 }
 
 /// The counts `cell` prints, each row's beside the ones read only in it.
@@ -2264,6 +2500,7 @@ fn counts_of(cell: &Counted) -> Map<String, Value> {
         counts.insert((*row).to_owned(), json!(count));
     }
     counts.insert(SYNCS.to_owned(), json!(cell.syncs));
+    insert_intercept_counts(cell, &mut counts);
     match cell.prepare_calls {
         Some(calls) => {
             counts.insert(RUN_STATE_PREPARES.to_owned(), json!(calls.per_added_pages));

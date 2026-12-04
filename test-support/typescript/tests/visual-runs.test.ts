@@ -125,7 +125,7 @@ function filesEndingWith(folder: string, suffix: string): string[] {
   );
 }
 
-describe("the visual project", () => {
+describe("the visual project", { tags: ["browser"] }, () => {
   test("screenshots a page with a blinking caret and an animation identically twice", async ({
     processes,
   }) => {

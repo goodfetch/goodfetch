@@ -603,6 +603,7 @@ allow_attributes_without_reason = "deny"
 clone_on_ref_ptr = "deny"
 exit = "deny"
 iter_over_hash_type = "deny"
+mod_module_files = "deny"
 undocumented_unsafe_blocks = "deny"
 unused_result_ok = "deny"
 
@@ -805,6 +806,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.quick-xml]
 opt-level = 3
 
 [profile.dev.package.jsonschema]

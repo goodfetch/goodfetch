@@ -9,7 +9,7 @@ import { describe, expect } from "vitest";
 import { test, startTestEnv } from "@goodfetch/test-support";
 import { hello } from "./daemon-hello.ts";
 
-describe("daemon", () => {
+describe("daemon", { tags: ["hermetic"] }, () => {
   test.override("withDaemon", true);
 
   test("is Collie's Daemon, reached through its socket with its token", async ({ daemon }) => {
@@ -33,7 +33,7 @@ describe("daemon", () => {
   });
 });
 
-describe("daemon of a test that needs Foxhound", () => {
+describe("daemon of a test that needs Foxhound", { tags: ["hermetic"] }, () => {
   test.override({ withDaemon: true, product: "foxhound" });
 
   test("is run by Foxhound's executable", async ({ daemon }) => {
@@ -57,7 +57,7 @@ const HTTP_RPC_BASE_HEADERS = {
   "Goodfetch-Form": "catalog",
 };
 
-describe("daemon with HTTP listener", () => {
+describe("daemon with HTTP listener", { tags: ["hermetic"] }, () => {
   test.override({ withDaemon: true, withHttpListener: true });
 
   test("answers daemon.status over HTTP with its Bearer token", async ({ daemon }) => {
@@ -97,7 +97,7 @@ describe("daemon with HTTP listener", () => {
   });
 });
 
-describe("httpListener without daemon", () => {
+describe("httpListener without daemon", { tags: ["hermetic"] }, () => {
   test("fails goodfetch-test-env start with start_failed", async ({ processes, toolManifest }) => {
     await expect(
       startTestEnv({

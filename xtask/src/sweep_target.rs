@@ -30,8 +30,8 @@
 //! are never followed, and a `stress-base` folder, the stress run's base
 //! build (`just stress`), is never entered, nor is a folder `--leave` names:
 //! a profile that a run reads less often than the sweep's window gets a
-//! sweep of its own, with the profile's folder as its target (the backstop's
-//! worktree, `ci/gate-backstop.sh`).
+//! sweep of its own, with the profile's folder as its target (such as the
+//! `gate-backstop` worktree).
 //!
 //! `--free-gb` sweeps by free space instead, for the slots' build folders on
 //! a shared host: while the file system of a target has less than that many
@@ -77,8 +77,9 @@ const STRESS_BASE: &str = "stress-base";
 const RELATIME_LAG: Duration = Duration::from_hours(24);
 
 /// How deep under the target folder a profile folder is looked for: a
-/// target triple's (`<triple>/<profile>`), the MSRV's (`msrv/<profile>`) and
-/// a fixture build's (`tmp/<fixture>/target/<profile>`).
+/// target triple's (`<triple>/<profile>`), the MSRV's (`msrv/<profile>`),
+/// the Windows check build folder's (`windows-check/<triple>/<profile>`),
+/// and a fixture build's (`tmp/<fixture>/target/<profile>`).
 const MAX_DEPTH: usize = 4;
 
 #[derive(clap::Args)]
@@ -292,6 +293,19 @@ pub(crate) fn sweep_to_line(
     leave: &[String],
     dry_run: bool,
 ) -> Result<Vec<(Swept, Option<u64>)>> {
+    sweep_to_line_with_free(targets, line, since, leave, dry_run, free_bytes)
+}
+
+/// Like [`sweep_to_line`], with an injected free-space reader so callers such
+/// as `gate::target_pool` can test low-disk multi-slot sweeping deterministically.
+pub(crate) fn sweep_to_line_with_free(
+    targets: &[PathBuf],
+    line: u64,
+    since: SystemTime,
+    leave: &[String],
+    dry_run: bool,
+    read_free_bytes: impl Fn(&Path) -> Result<u64>,
+) -> Result<Vec<(Swept, Option<u64>)>> {
     let mut swept: Vec<Swept> = targets.iter().map(|_| Swept::default()).collect();
     let mut held = Vec::new();
     let mut candidates = Vec::new();
@@ -306,7 +320,7 @@ pub(crate) fn sweep_to_line(
         }
         records_access_times(target)?;
         devices.push(Some(device(target)?));
-        start.push(free_bytes(target)?);
+        start.push(read_free_bytes(target)?);
         let mut profiles = Vec::new();
         find_profiles(target, 0, leave, &mut profiles)?;
         for profile in profiles {
@@ -323,7 +337,7 @@ pub(crate) fn sweep_to_line(
     // with plus what it would have removed on the same file system.
     let free_now = |target: usize, swept: &[Swept]| -> Result<u64> {
         if !dry_run {
-            return free_bytes(&targets[target]);
+            return read_free_bytes(&targets[target]);
         }
         let would = (0..targets.len())
             .filter(|other| devices[*other] == devices[target])
@@ -480,7 +494,7 @@ fn rearm(fingerprint: &Fingerprint) -> Result<()> {
 
 /// The device of the file system holding `folder`.
 #[cfg(unix)]
-fn device(folder: &Path) -> Result<u64> {
+pub(crate) fn device(folder: &Path) -> Result<u64> {
     use std::os::unix::fs::MetadataExt as _;
 
     Ok(std::fs::metadata(folder)
@@ -489,7 +503,7 @@ fn device(folder: &Path) -> Result<u64> {
 }
 
 #[cfg(not(unix))]
-fn device(_folder: &Path) -> Result<u64> {
+pub(crate) fn device(_folder: &Path) -> Result<u64> {
     bail!("--free-gb reads a file system's free space, which only a Unix host gives here")
 }
 
@@ -500,7 +514,7 @@ fn device(_folder: &Path) -> Result<u64> {
     unsafe_code,
     reason = "Unix gives a file system's free space only through `statvfs`"
 )]
-fn free_bytes(folder: &Path) -> Result<u64> {
+pub(crate) fn free_bytes(folder: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt as _;
 
     let path = std::ffi::CString::new(folder.as_os_str().as_bytes())
@@ -518,7 +532,7 @@ fn free_bytes(folder: &Path) -> Result<u64> {
 }
 
 #[cfg(not(unix))]
-fn free_bytes(_folder: &Path) -> Result<u64> {
+pub(crate) fn free_bytes(_folder: &Path) -> Result<u64> {
     bail!("--free-gb reads a file system's free space, which only a Unix host gives here")
 }
 

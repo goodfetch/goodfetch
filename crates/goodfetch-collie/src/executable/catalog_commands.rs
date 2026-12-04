@@ -1083,9 +1083,15 @@ impl Call {
         self.operation
     }
 
-    /// The params its command line gave.
-    pub fn params(&self) -> &Map<String, Value> {
-        &self.params
+    /// The params its command line gave, as a JSON object value.
+    pub fn params_value(&self) -> Value {
+        Value::Object(self.params.clone())
+    }
+
+    /// The string parameter `name` its command line gave, if present and a
+    /// string.
+    pub fn param_str(&self, name: &str) -> Option<&str> {
+        self.params.get(name).and_then(Value::as_str)
     }
 
     /// Whether `--json` was given.

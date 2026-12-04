@@ -16,7 +16,7 @@ import { BlockList, isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { HOME_VARIABLE, homeOf } from "./engine-choice.ts";
+import { HOME_VARIABLE, homeOf, lineOf } from "./engine-choice.ts";
 import { RunNotFoundError, ValueInvalidError } from "./generated/errors.ts";
 import type { Settings } from "./generated/settings.ts";
 import { BROWSERS_PATH_VARIABLE, browserCache } from "./installed-executables.ts";
@@ -194,12 +194,6 @@ export async function removeHome(home: string): Promise<void> {
   await rm(home, { recursive: true, force: true });
 }
 
-/** The per-major folder name for `version` (ADR 0030): `0.y` for `0.y.z`, else `major`. */
-function perMajorLine(version: string): string {
-  const [major = "0", minor = "0"] = version.split(".");
-  return major === "0" ? `0.${minor}` : major;
-}
-
 /** A row read from `effect_journal` during `TestEngine.reconcile`. */
 interface EffectJournalRow {
   readonly entry: number;
@@ -231,7 +225,7 @@ export async function reconcileRunEffect(
   key: string,
   answer: ReconciliationAnswer,
 ): Promise<void> {
-  const runFile = join(home, perMajorLine(engineVersion), "runs", runId, "run.sqlite");
+  const runFile = join(home, lineOf(engineVersion), "runs", runId, "run.sqlite");
   try {
     await access(runFile);
   } catch {

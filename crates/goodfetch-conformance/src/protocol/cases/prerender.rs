@@ -201,6 +201,9 @@ fn verify_page_check(
                 "session": {
                     "page_check": {
                         "login_page": { "kind": "css", "selector": "#arrived" }
+                    },
+                    "recovery": {
+                        "human_pause": false
                     }
                 }
             }

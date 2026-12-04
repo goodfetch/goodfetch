@@ -42,10 +42,13 @@ function signStandardWebhookV1(
   secret: string,
   id: string,
   timestamp: number,
-  body: string,
+  body: string | Uint8Array,
 ): string {
   const key = Buffer.from(secret.slice("whsec_".length), "base64");
-  const digest = createHmac("sha256", key).update(`${id}.${timestamp}.${body}`).digest("base64");
+  const digest = createHmac("sha256", key)
+    .update(`${id}.${timestamp}.`)
+    .update(body)
+    .digest("base64");
   return `v1,${digest}`;
 }
 
@@ -372,8 +375,18 @@ describe("@goodfetch/foxhound-integrations-core", () => {
           { at: new Date(signedAt * 1000) },
         ),
       ).rejects.toThrow("timestamp");
+      const invalidUtf8 = new Uint8Array([0xff, 0xfe]);
       await expect(
-        verifyRecordsAvailableDelivery(new Uint8Array([0xff, 0xfe]), headers, fakeSecret, {
+        verifyRecordsAvailableDelivery(invalidUtf8, headers, fakeSecret, {
+          at: new Date(signedAt * 1000),
+        }),
+      ).rejects.toThrow("signature");
+      const signedInvalidUtf8Headers = {
+        ...headers,
+        "webhook-signature": signStandardWebhookV1(fakeSecret, id, signedAt, invalidUtf8),
+      };
+      await expect(
+        verifyRecordsAvailableDelivery(invalidUtf8, signedInvalidUtf8Headers, fakeSecret, {
           at: new Date(signedAt * 1000),
         }),
       ).rejects.toThrow("UTF-8");

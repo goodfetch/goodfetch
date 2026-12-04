@@ -11,6 +11,7 @@ use futures_util::Stream;
 use goodfetch_collie_client::{
     Answer, BoxError, Call, ClientConnection, Error, EventStream, HandlerCall, Reply, Run,
 };
+use goodfetch_protocol::foxhound::error_code;
 use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::frontier::Enqueued;
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
@@ -22,9 +23,7 @@ use super::export::ExportDataset;
 use super::outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 use super::records::{Reach, ReadRecords, ReadRejectedRecords};
 use super::seeds::{AddSeed, AddSeeds};
-use super::{
-    CrawlContext, CrawlId, Dataset, Delivered, Forget, Seed, answer, delivered, params_unread, sent,
-};
+use super::{CrawlContext, CrawlId, Dataset, Forget, Seed, delivered, params_unread, sent};
 use crate::crawl_requests::CrawlRequests;
 use crate::sync::Mutex;
 
@@ -641,12 +640,12 @@ impl Reading {
             self.crawl,
             &self.declared,
         ) {
-            Ok(Delivered { attempt, payload }) => Ok(CrawlCall {
+            Ok(delivered) => Ok(CrawlCall {
                 call,
-                context: CrawlContext::new(attempt, payload),
+                context: delivered.into_json_context(),
             }),
             Err(error) => {
-                sent(answer(call, None, Err(Box::new(params_unread(&error)))));
+                sent(call.fail(Box::new(params_unread(&error)), error_code::HANDLER_FAILED));
                 Err(params_unread(&error))
             }
         }
@@ -682,6 +681,6 @@ impl CrawlCall {
     ///
     /// `closed` once the connection has ended.
     pub fn finish(self, result: Result<(), BoxError>) -> Result<(), Error> {
-        answer(self.call, self.context.attempt.ending(), result)
+        self.context.answer(self.call, result)
     }
 }

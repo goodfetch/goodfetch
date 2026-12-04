@@ -665,7 +665,7 @@ fn fetch_oci_bundle(
     let _ = validate_sha256_digest(digest)?;
     let base = format!("{}://{}", oci_ref.scheme, oci_ref.registry);
     let repository = oci_ref.repository;
-    let agent: Agent = Agent::config_builder()
+    let agent: Agent = crate::http::config_builder(crate::http::HttpTimeouts::DEFAULT)
         .http_status_as_error(false)
         .max_redirects(0)
         .user_agent("goodfetch-xtask (https://github.com/goodfetch/goodfetch)")

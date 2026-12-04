@@ -205,6 +205,11 @@ struct Session {
 }
 
 impl Logins {
+    /// Clears all open login sessions for a fresh attempt.
+    pub(crate) fn reset(&self) {
+        *self.0.lock() = Sessions::default();
+    }
+
     /// Opens a session for an account and returns its token.
     fn open(&self, seed: u64, account: u64) -> String {
         let mut sessions = self.0.lock();

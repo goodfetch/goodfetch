@@ -61,7 +61,7 @@ impl OwnCall for Erase {
     ) -> ExitCode {
         let asked = ERASE
             .person_present(call.json(), human)
-            .and_then(|()| ERASE.ask(&question(call.params()), Some(WARNING), human));
+            .and_then(|()| ERASE.ask(&question(call), Some(WARNING), human));
         match asked {
             Ok(true) => {}
             Ok(false) => {
@@ -72,7 +72,7 @@ impl OwnCall for Erase {
         }
         let command_call = CommandCall {
             method: call.operation().name,
-            params: Value::Object(call.params().clone()),
+            params: call.params_value(),
             cancellable: call.operation().cancellable,
             follower: None,
             pager: None,
@@ -97,10 +97,7 @@ impl OwnCall for Erase {
 const WARNING: &str = "Erasing deletes every matching Record, Baseline row, Checkpoint field, kept Export and Response cache entry of the run, and cannot be undone.";
 
 /// The question the prompt asks: which run.
-fn question(params: &Map<String, Value>) -> String {
-    let run_id = params
-        .get("run_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+fn question(call: &Call) -> String {
+    let run_id = call.param_str("run_id").unwrap_or_default();
     format!("Erase matching data from the run `{run_id}`?")
 }

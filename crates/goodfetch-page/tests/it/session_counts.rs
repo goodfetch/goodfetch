@@ -1,4 +1,4 @@
-//! B2 (ADR 0140): a Session against the scripted browser counts each CDP
+//! B2 (ADR 0140): a Session against [`CertifiedFakeCdp`] counts each CDP
 //! command's work, each intercepted request's and each guarded action's, and
 //! a plant of one extra unit shows in the count. Its figures against the
 //! register's limits are `xtask counts`', and `--prove` runs the plant
@@ -23,7 +23,8 @@ use rstest::rstest;
 use serde_json::{Map, Value, json};
 
 use session::{
-    Armed, Browsers, Counted, READ_ROWS, RUN, Viewer, counted, counting, identified, page_check,
+    Armed, Browsers, Counted, GATE_REFUSED_PAGE, READ_ROWS, RUN, Viewer, counted, counting,
+    identified, page_check, proxied, two_proxied_runs_on_one_engine,
 };
 
 fn run(planted: Option<Row>) -> Counted {
@@ -176,14 +177,14 @@ fn each_event_visits_one_reader_of_the_connection_with_a_route_and_a_listener_on
     assert_eq!(work.read(Row::CdpEventVisits), events);
 }
 
-/// On each of the two documents with actions, a click, two fills sent at
+/// On each of the three documents with actions, a click, two fills sent at
 /// once and a press each wait for one check, which sends one command on the
 /// document's kept guard bundle handle (`objectId`) and sends no script
 /// source (`C3.script_sends == 0`, #1893). The guard bundle is evaluated
-/// once per document (three times across the three documents), and neither
-/// `check.js`, `disarm.js`, nor `set_value.js` is sent again. Each kind's
-/// commands: the click checks, moves, presses and releases the pointer and
-/// disarms; each fill checks and inserts its text, the second in its turn
+/// once per document (four times across the four non-blocked documents), and
+/// neither `check.js`, `disarm.js`, nor `set_value.js` is sent again. Each
+/// kind's commands: the click checks, moves, presses and releases the pointer
+/// and disarms; each fill checks and inserts its text, the second in its turn
 /// after the first, which costs it no command more; the press checks, sends
 /// its key down and up, and waits for the renderer.
 #[test]
@@ -193,9 +194,9 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
 
     assert_eq!(
         counted.attempts,
-        BTreeMap::from([("click", 2), ("fill", 4), ("press", 2)])
+        BTreeMap::from([("click", 3), ("fill", 6), ("press", 3)])
     );
-    assert_eq!(checks, 8);
+    assert_eq!(checks, 12);
     assert_eq!(counted.count(Row::ActionScriptSends), 0);
     assert_eq!(counted.count(Row::ActionCheckCommands), checks);
     assert_eq!(counted.guard_installs, counted.documents);
@@ -207,16 +208,17 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
             Row::ActionPressCommands,
         ]
         .map(|row| counted.count(row)),
-        [10, 8, 8]
+        [15, 12, 12]
     );
     // Each attempt asks its Page's owner for its turn, once.
-    assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 8);
+    assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 12);
 }
 
 /// A page with no `page.on` listener formats no page event even when every
 /// network, WebSocket, lifecycle, console, and uncaught-exception event fires;
-/// a page with a `page.on("request")` listener formats only its 18 request
-/// events across the 3 pages (`C1.page_events_no_listener`, ADR 0140, #2374).
+/// a page with a `page.on("request")` listener formats only its 36 request
+/// events across the 6 navigations (`C1.page_events_no_listener`, ADR 0140,
+/// #2374).
 /// Covers: story:5-48
 #[test]
 fn a_session_with_no_listener_formats_no_page_events_and_a_listener_counts_only_its_own() {
@@ -233,7 +235,7 @@ fn a_session_with_no_listener_formats_no_page_events_and_a_listener_counts_only_
         Map::new(),
         None,
     );
-    assert_eq!(listened.requests, 18);
+    assert_eq!(listened.requests, 36);
     assert_eq!(
         listened.work.read(Row::PageEventsNoListener),
         listened.requests
@@ -318,12 +320,12 @@ fn a_planted_encode_adds_one_a_command() {
 /// making no world once the document's world was made, once its Page's owner
 /// answered its one ask (ADR 0146): every command sent while the program read
 /// is a read's, and four reads (two locator waits and two isolated evaluates)
-/// ran in each of the three documents.
+/// ran in each of the four non-blocked documents.
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
 
-    assert_eq!((counted.reads, counted.documents), (12, 3));
+    assert_eq!((counted.reads, counted.documents), (16, 4));
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
         [counted.reads, 0, 0, counted.reads]
@@ -340,8 +342,8 @@ fn each_read_counts_its_commands_its_world_and_its_ask() {
 fn isolated_evaluate_creates_one_world_and_installs_walker_once_per_document() {
     let counted = run(None);
 
-    assert_eq!(counted.documents, 3);
-    assert_eq!(counted.isolated_evaluates, 9);
+    assert_eq!(counted.documents, 4);
+    assert_eq!(counted.isolated_evaluates, 12);
     assert_eq!(counted.isolated_world_creations, counted.documents);
     assert_eq!(counted.walker_installs, counted.documents);
     assert_eq!(counted.walker_source_sends, counted.walker_installs);
@@ -350,12 +352,12 @@ fn isolated_evaluate_creates_one_world_and_installs_walker_once_per_document() {
 /// A formats read serializes the page with two commands, `DOM.getDocument`
 /// and `DOM.getOuterHTML`, each counted on its row (ADR 0140): every command
 /// sent while the program read formats is the serialization's, one in each of
-/// the three documents.
+/// the four non-blocked documents.
 #[test]
 fn each_serialization_counts_its_two_commands() {
     let counted = run(None);
 
-    assert_eq!(counted.serializations, 3);
+    assert_eq!(counted.serializations, 4);
     assert_eq!(
         (
             counted.count(Row::PageSerializationCommands),
@@ -367,14 +369,14 @@ fn each_serialization_counts_its_two_commands() {
 
 /// A `page.read` sends one command, its call in the kept isolated world,
 /// whatever number of fields it holds (ADR 0147): the program reads one
-/// field and twenty in each of the three documents, and C2's
+/// field and twenty in each of the four non-blocked documents, and C2's
 /// `read_commands` counts every command the browser read meanwhile.
 #[test]
 fn a_fields_read_sends_the_same_one_command_at_one_field_and_at_twenty() {
     let counted = run(None);
 
-    assert_eq!(counted.field_reads, 6);
-    assert_eq!(counted.field_rows, BTreeMap::from([(1, 3), (20, 3)]));
+    assert_eq!(counted.field_reads, 8);
+    assert_eq!(counted.field_rows, BTreeMap::from([(1, 4), (20, 4)]));
     assert_eq!(counted.field_read_commands, counted.field_rows);
     assert_eq!(
         counted.count(Row::PageFieldReadCommands),
@@ -448,10 +450,12 @@ fn a_planted_unit_adds_one_a_command_to_an_actions_row(#[case] row: Row) {
 
 /// Every request the page sends passes the interception (C5): each pause and
 /// each answer to it is a `Fetch` message, as is the page's `Fetch.enable`;
-/// each request leaving is matched once against the Filter lists, which are
-/// on by default; no pause waits for anything, so the page's reader answers
-/// each one with no task started, and each refusal sends one entry to the
-/// Run trace's writer, which opens no file for it; nothing is compiled.
+/// each request leaving while Filter lists are on (5 of the 6 navigations, the
+/// 6th being ADR 0047's blocking-off retry of the challenge page) is matched
+/// once against the Filter lists; no pause waits for anything, so the page's
+/// reader answers each one with no task started, and each refusal sends one
+/// entry to the Run trace's writer, which opens no file for it; nothing is
+/// compiled.
 #[test]
 fn a_session_counts_each_intercepted_requests_work() {
     let Counted {
@@ -464,7 +468,7 @@ fn a_session_counts_each_intercepted_requests_work() {
     } = run(None);
 
     assert!(
-        refused == 6 && fulfilled == 3 && requests > refused && paused > requests,
+        refused == 11 && fulfilled == 5 && requests > refused && paused > requests,
         "{requests} requests, {paused} pauses, {refused} refused, {fulfilled} stand-ins"
     );
     assert_eq!(
@@ -479,7 +483,16 @@ fn a_session_counts_each_intercepted_requests_work() {
             Row::InterceptedCompilations,
         ]
         .map(|row| work.read(row)),
-        [2 * paused + 1, paused, paused, requests, 0, refused, 0, 0]
+        [
+            2 * paused + 1,
+            paused,
+            paused,
+            requests - 6,
+            0,
+            refused,
+            0,
+            0
+        ]
     );
 }
 
@@ -509,12 +522,13 @@ fn a_clean_relayed_pool_session_primes_auth_once_and_pauses_nothing() {
         fulfilled,
         sessions_opened,
         pages_opened,
+        blocks_found,
         work,
         ..
     } = run_in(Browsers::Pool, settings, None);
 
-    assert_eq!((sessions_opened, pages_opened), (1, 1));
-    assert_eq!((requests, paused, refused, fulfilled), (18, 0, 0, 0));
+    assert_eq!((sessions_opened, pages_opened, blocks_found), (1, 1, 1));
+    assert_eq!((requests, paused, refused, fulfilled), (30, 0, 0, 0));
     assert_eq!(
         [
             Row::InterceptedFetchMessages,
@@ -553,7 +567,7 @@ fn a_session_with_block_resources_blocks_its_images_with_no_compilations_or_spaw
         ..
     } = run_with(settings, None);
 
-    assert_eq!((refused, fulfilled), (9, 3));
+    assert_eq!((refused, fulfilled), (17, 5));
     assert_eq!(
         [
             Row::InterceptedFetchMessages,
@@ -566,7 +580,16 @@ fn a_session_with_block_resources_blocks_its_images_with_no_compilations_or_spaw
             Row::InterceptedCompilations,
         ]
         .map(|row| work.read(row)),
-        [2 * paused + 1, paused, paused, requests, 0, refused, 0, 0]
+        [
+            2 * paused + 1,
+            paused,
+            paused,
+            requests - 6,
+            0,
+            refused,
+            0,
+            0
+        ]
     );
 }
 
@@ -595,7 +618,7 @@ fn an_all_off_session_counts_no_filter_list_matches_or_stand_ins() {
         ..
     } = run_with(settings, None);
 
-    assert_eq!((refused, fulfilled), (3, 0));
+    assert_eq!((refused, fulfilled), (5, 0));
     assert_eq!(
         [
             Row::InterceptedFetchMessages,
@@ -630,7 +653,7 @@ fn an_identified_session_signs_each_request_with_one_answer_and_nothing_compiled
     } = run_in(Browsers::Pool, identified(), None);
 
     assert!(
-        requests > 0 && continued > 0 && fulfilled == 3,
+        requests > 0 && continued > 0 && fulfilled == 5,
         "requests={requests} continued={continued} fulfilled={fulfilled}"
     );
     assert_eq!(
@@ -657,6 +680,7 @@ fn an_identified_session_signs_each_request_with_one_answer_and_nothing_compiled
 #[case::answers(Row::InterceptedAnswers)]
 #[case::compilations(Row::InterceptedCompilations)]
 #[case::entries(Row::InterceptedEntries)]
+#[case::observed_body_reads(Row::ObservedBodyReads)]
 fn a_planted_unit_adds_one_to_an_intercepted_requests_row_a_command(#[case] row: Row) {
     let unplanted = run(None).work.read(row);
 
@@ -665,27 +689,77 @@ fn a_planted_unit_adds_one_to_an_intercepted_requests_row_a_command(#[case] row:
     assert_eq!(work.read(row), unplanted + commands, "{}", row.name());
 }
 
+/// B2's navigations include a challenge page that finds a `BlockCause::Challenge`
+/// through `recovery`'s one composed detection read on Borrowed (with and
+/// without Filter lists and Page check) and Pool sessions, keeping
+/// `C4.detection_reads <= 2` and `C4.compilations == 0` on a real Block-cause
+/// navigation (ADR 0140's C4, #849, #3241).
+#[test]
+fn b2_navigations_include_a_challenge_page_that_finds_a_block_cause_within_c4_limits() {
+    let default = run(None);
+    assert_eq!(default.blocks_found, 1);
+    assert_eq!(default.navigations, 6);
+    assert_eq!(judged(&default.work), [2 * default.navigations, 0, 0, 8]);
+
+    let lists_off = run_with(
+        Map::from_iter([
+            (
+                "filter_lists".to_owned(),
+                json!({
+                    "ads": false,
+                    "trackers": false,
+                    "annoyances": false,
+                    "first_party_scripts": false,
+                }),
+            ),
+            ("browser".to_owned(), json!({ "block_resources": [] })),
+        ]),
+        None,
+    );
+    assert_eq!(lists_off.blocks_found, 1);
+    assert_eq!(lists_off.navigations, 5);
+    assert_eq!(
+        judged(&lists_off.work),
+        [2 * lists_off.navigations, 0, 0, 5]
+    );
+
+    let checked_settings = match page_check() {
+        Value::Object(settings) => settings,
+        other => panic!("settings are an object, not {other}"),
+    };
+    let checked = run_with(checked_settings, None);
+    assert_eq!(checked.blocks_found, 1);
+    assert_eq!(checked.navigations, 6);
+    assert_eq!(judged(&checked.work), [2 * checked.navigations, 0, 0, 2]);
+
+    let pool = run_in(Browsers::Pool, Map::new(), None);
+    assert_eq!(pool.blocks_found, 1);
+    assert_eq!(pool.navigations, 6);
+    assert_eq!(judged(&pool.work), [2 * pool.navigations, 0, 0, 8]);
+}
+
 /// With no Page check, each navigation runs at most two detection reads:
 /// the Consent prompt runner's start per document, and one composed read
 /// covering Block markers, the built-in detector, Consent first-pass
 /// detection, and `document.characterSet` (ADR 0140's C4, #3239). It
 /// compiles nothing, and the built-in detector writes one Provenance entry;
-/// the Consent page's prompt writes one more.
+/// the Consent page's prompt and the challenge page's blocking-off retry write
+/// one more each.
 #[test]
 fn each_navigation_counts_its_judgements_reads_and_entries() {
     let Counted {
         navigations, work, ..
     } = run(None);
 
-    assert_eq!(navigations, 3);
-    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations + 1]);
+    assert_eq!(navigations, 6);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations + 2]);
 }
 
 /// A Page check runs inside the same composed read in place of the built-in
 /// detector, and its URL matchers compile once when its Session opens, so
 /// each navigation compiles nothing (`C4.compilations == 0`, ADR 0140,
 /// #3240); the built-in detector writes no entry then, so only the prompt's
-/// is left.
+/// and the challenge page's blocking-off retry entries are left.
 #[test]
 fn a_page_check_reads_in_the_detectors_place_and_compiles_once_at_session_open() {
     let settings = match page_check() {
@@ -697,7 +771,7 @@ fn a_page_check_reads_in_the_detectors_place_and_compiles_once_at_session_open()
         navigations, work, ..
     } = run_with(settings, None);
 
-    assert_eq!(judged(&work), [2 * navigations, 0, 0, 1]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, 2]);
 }
 
 /// A Page check with a regex URL matcher compiles once when its Session
@@ -718,11 +792,12 @@ fn a_regex_page_check_compiles_once_at_session_open() {
         navigations, work, ..
     } = run_with(settings, None);
 
-    assert_eq!(judged(&work), [2 * navigations, 0, 0, 1]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, 2]);
 }
 
 /// A navigation reads `document.characterSet` inside its composed detection
-/// read with no separate `Runtime.evaluate` call (ADR 0140's C4, #3239).
+/// read with no separate `Runtime.evaluate` call, covering both UTF-8 pages
+/// and B2's `Shift_JIS` page (ADR 0140's C4, #699, #3239, #3241).
 #[test]
 fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -730,6 +805,7 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
 
     let Counted {
         navigations,
+        documents,
         encodings,
         guard_installs,
         ..
@@ -740,11 +816,17 @@ fn a_navigation_reads_document_encoding_without_runtime_evaluate() {
         None,
     );
 
-    assert_eq!(navigations, 3);
-    assert_eq!(guard_installs, navigations);
+    assert_eq!(navigations, 6);
+    assert_eq!(documents, 4);
+    assert_eq!(guard_installs, documents);
     assert_eq!(
         encodings,
-        vec![Some("UTF-8".to_owned()); usize::try_from(navigations).unwrap_or(0)]
+        vec![
+            Some("UTF-8".to_owned()),
+            Some("UTF-8".to_owned()),
+            Some("Shift_JIS".to_owned()),
+            Some("UTF-8".to_owned()),
+        ]
     );
     let methods = logged_methods(home.path()).expect("the command log was written");
     let evaluates = methods
@@ -778,7 +860,7 @@ fn each_navigation_creates_at_most_one_guard_world_across_consent_and_detection(
         None,
     );
 
-    assert_eq!(navigations, 3);
+    assert_eq!(navigations, 6);
     let methods = logged_methods(home.path()).expect("the command log was written");
     let total_world_creations = u64::try_from(
         methods
@@ -818,7 +900,7 @@ fn consent_handling_detect_starts_and_looks_while_off_makes_no_start_or_read() {
     let detect_methods = logged_methods(detect_home.path()).expect("detect command log");
     assert_eq!(
         judged(&detect.work),
-        [2 * detect.navigations, 0, 0, detect.navigations + 1]
+        [2 * detect.navigations, 0, 0, detect.navigations + 2]
     );
     assert!(
         detect_methods
@@ -839,7 +921,10 @@ fn consent_handling_detect_starts_and_looks_while_off_makes_no_start_or_read() {
         None,
     );
     let off_methods = logged_methods(off_home.path()).expect("off command log");
-    assert_eq!(judged(&off.work), [off.navigations, 0, 0, off.navigations]);
+    assert_eq!(
+        judged(&off.work),
+        [off.navigations, 0, 0, off.navigations + 1]
+    );
     assert!(
         !off_methods
             .iter()
@@ -862,10 +947,11 @@ fn a_planted_unit_adds_one_to_a_navigation_row_a_command(#[case] row: Row) {
     assert_eq!(work.read(row), unplanted + commands, "{}", row.name());
 }
 
-/// In the browser pool (C7), the three pages run in one Session of the pool
-/// with page reuse on (`spare_page: live`), reusing one target across all three
-/// requests: memory is judged on governor samples, so opening a page walks no
-/// browser processes.
+/// In the browser pool (C7), the five pages run in one Session of the pool
+/// with page reuse on (`spare_page: live`), reusing one target across all five
+/// requests (the 4 non-blocked pages released back to the Session and the
+/// blocked challenge page closed on error): memory is judged on governor
+/// samples, so opening a page walks no browser processes.
 #[test]
 fn a_pool_page_walks_no_browsers_memory_when_opening() {
     let Counted {
@@ -883,7 +969,7 @@ fn a_pool_page_walks_no_browsers_memory_when_opening() {
             work.read(Row::RunnerRegistrations),
             work.read(Row::PageReleaseCommands),
         ),
-        (1, 3, 0, 1, 0)
+        (1, 4, 0, 1, 0)
     );
 }
 
@@ -912,11 +998,11 @@ fn a_borrowed_pages_opening_counts_each_command_it_awaits() {
 
 /// A pool page of the headless browser takes its window's identity too
 /// (`Emulation.setUserAgentOverride`), one command more; with page reuse on,
-/// all three pages share one target (13 opening commands, 1 runner
-/// registration, 0 release commands); with reuse off, each opens its own
-/// target (3 * 13 opening commands, 3 runner registrations); with
-/// `spare_page: blank`, each release sends one `Page.navigate("about:blank")`
-/// (`C7.release_commands` = 3 over 3 releases).
+/// all five pages share one target (13 opening commands, 1 runner
+/// registration, 0 release commands over 4 releases); with reuse off, each
+/// opens its own target (5 * 13 opening commands, 5 runner registrations);
+/// with `spare_page: blank`, each release sends one
+/// `Page.navigate("about:blank")` (`C7.release_commands` = 4 over 4 releases).
 #[test]
 fn a_pool_pages_opening_counts_its_windows_identity_too() {
     let reused = run_in(Browsers::Pool, Map::new(), None);
@@ -928,7 +1014,7 @@ fn a_pool_pages_opening_counts_its_windows_identity_too() {
             reused.work.read(Row::RunnerRegistrations),
             reused.work.read(Row::PageReleaseCommands),
         ),
-        (1, 3, 13, 1, 0)
+        (1, 4, 13, 1, 0)
     );
 
     let hops = run_in(Browsers::PoolHops, Map::new(), None);
@@ -944,7 +1030,7 @@ fn a_pool_pages_opening_counts_its_windows_identity_too() {
             hops.count(Row::HopCommands),
             hops.count(Row::HopPauses),
         ),
-        (1, 3, 2, 13, 1, 0, 0, 8, 4)
+        (1, 4, 4, 13, 1, 0, 0, 16, 8)
     );
 
     let off = run_in(Browsers::PoolReuseOff, Map::new(), None);
@@ -956,7 +1042,7 @@ fn a_pool_pages_opening_counts_its_windows_identity_too() {
             off.work.read(Row::RunnerRegistrations),
             off.work.read(Row::PageReleaseCommands),
         ),
-        (3, 3, 3 * 13, 3, 0)
+        (5, 4, 5 * 13, 5, 0)
     );
 
     let blank = run_in(Browsers::PoolSpareBlank, Map::new(), None);
@@ -968,7 +1054,7 @@ fn a_pool_pages_opening_counts_its_windows_identity_too() {
             blank.work.read(Row::RunnerRegistrations),
             blank.work.read(Row::PageReleaseCommands),
         ),
-        (1, 3, 13, 1, 3)
+        (1, 4, 13, 1, 4)
     );
 }
 
@@ -1043,19 +1129,19 @@ fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_ever
     assert_eq!((launches, work.read(Row::CacheDigests)), (1, 1));
 }
 
-/// Foxhound browser-tier pool pages open hidden (`Target.createTarget` with
-/// `hidden: true`) when headless and non-stealth so Chromium skips
-/// `/favicon.ico` fetches, while headful, stealth, and interactive Borrowed
-/// pages stay visible (#2100).
+/// Foxhound browser-tier pool pages open visible (`Target.createTarget` without
+/// `hidden: true`) across headless, headful, stealth, identified, and
+/// interactive Borrowed modes so `window.innerHeight` and `IntersectionObserver`
+/// remain functional; `/favicon.ico` suppression happens in the interception
+/// pipeline instead (#2100).
 #[rstest]
-#[case::pool_headless_standard(Browsers::Pool, Map::new(), 1, 1)]
-#[case::pool_headless_reuse_off(Browsers::PoolReuseOff, Map::new(), 3, 3)]
-#[case::pool_headless_identified(Browsers::Pool, session::identified(), 1, 1)]
+#[case::pool_headless_standard(Browsers::Pool, Map::new(), 1)]
+#[case::pool_headless_reuse_off(Browsers::PoolReuseOff, Map::new(), 5)]
+#[case::pool_headless_identified(Browsers::Pool, session::identified(), 1)]
 #[case::pool_headful(
     Browsers::Pool,
     Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]),
-    1,
-    0
+    1
 )]
 #[case::pool_stealth_headless(
     Browsers::Pool,
@@ -1070,25 +1156,20 @@ fn pool_launch_counts_zero_cache_digests_with_matching_record_and_one_under_ever
         ),
         ("egress".to_owned(), json!({ "offline": true })),
     ]),
-    1,
-    0
+    1
 )]
-#[case::interactive_borrowed(Browsers::Borrowed, Map::new(), 1, 0)]
-fn pool_pages_open_hidden_when_headless_non_stealth_and_visible_otherwise(
+#[case::interactive_borrowed(Browsers::Borrowed, Map::new(), 1)]
+fn pool_pages_open_visible_across_modes(
     #[case] browsers: Browsers,
     #[case] settings: Map<String, Value>,
     #[case] expected_pages: u64,
-    #[case] expected_hidden: u64,
 ) {
     let Counted {
         pages_opened,
         hidden_pages,
         ..
     } = run_in(browsers, settings, None);
-    assert_eq!(
-        (pages_opened, hidden_pages),
-        (expected_pages, expected_hidden)
-    );
+    assert_eq!((pages_opened, hidden_pages), (expected_pages, 0));
 }
 
 /// A plant adds one browser context per command the browser reads.
@@ -1146,7 +1227,7 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionHumanInputCommands,
         ]
         .map(|row| counted.count(row)),
-        [10, 8, 8, 0]
+        [15, 12, 12, 0]
     );
 }
 
@@ -1181,13 +1262,13 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
             Row::ActionPressCommands,
         ]
         .map(|row| counted.count(row)),
-        [0, 0, 8]
+        [0, 0, 12]
     );
     let human = counted.count(Row::ActionHumanInputCommands);
-    // Two clicks (<= 100 moves + press/release + check + disarm each) and
-    // two 5-char fills (<= 3 keystrokes * 2 events + check + verify each).
+    // Three clicks (<= 100 moves + press/release + check + disarm each) and
+    // six 5-char fills (<= 3 keystrokes * 2 events + check + verify each).
     assert!(
-        human > 14 && human <= 2 * 105 + 2 * 36,
+        human > 21 && human <= 3 * 105 + 6 * 36,
         "unexpected human-like input C3.commands count: {human}"
     );
     #[expect(
@@ -1241,6 +1322,9 @@ fn browser_block_classification_off_makes_no_block_detection_reads() {
         None,
     );
 
+    assert_eq!(pool_on.blocks_found, 1);
+    assert_eq!(pool_off.blocks_found, 0);
+    assert_eq!(borrowed_off.blocks_found, 0);
     assert_eq!(
         pool_on.work.read(Row::NavigationDetectionReads),
         pool_on.navigations
@@ -1276,7 +1360,7 @@ fn cache_off_does_no_cache_work_and_keeps_c5_figures() {
         ..
     } = run(None);
 
-    assert_eq!((refused, fulfilled, cache_fulfilled), (6, 3, 0));
+    assert_eq!((refused, fulfilled, cache_fulfilled), (11, 5, 0));
     assert_eq!(
         [
             Row::CacheLookups,
@@ -1300,10 +1384,10 @@ fn cache_off_does_no_cache_work_and_keeps_c5_figures() {
 
 /// Under `cache.mode: revalidate`, B2's cacheable subresource is stored once
 /// on the first page and answered from the Response cache with one
-/// `Fetch.fulfillRequest` on each later page, with zero spawns (`C5.spawns`),
-/// zero refusal file opens (`C5.file_opens`), zero compilations, one lookup
-/// per consulted request (`C5.cache_lookups`) and one body-file open per hit
-/// (`C5.cache_file_opens`) (ADR 0140, #796).
+/// `Fetch.fulfillRequest` on each later navigation, with zero spawns
+/// (`C5.spawns`), zero refusal file opens (`C5.file_opens`), zero compilations,
+/// one lookup per consulted request (`C5.cache_lookups`) and one body-file
+/// open per hit (`C5.cache_file_opens`) (ADR 0140, #796).
 ///
 /// Covers: story:6-41, setting:cache.mode
 #[test]
@@ -1319,8 +1403,9 @@ fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
         ..
     } = run_with(settings, None);
 
-    // Three pages: 3 stand-ins + 2 cache hits on the cached subresource (pages 2 and 3).
-    assert_eq!((refused, fulfilled, cache_fulfilled), (6, 5, 2));
+    // Six navigations (5 pages + 1 challenge retry with lists off): 5 stand-ins
+    // + 5 cache hits on the cached subresource (navigations 2 through 6).
+    assert_eq!((refused, fulfilled, cache_fulfilled), (11, 10, 5));
     assert_eq!(
         [
             Row::InterceptedSpawns,
@@ -1337,14 +1422,553 @@ fn a_cached_subresource_hit_fulfills_once_with_no_spawns_or_extra_opens() {
             0,      // C5.file_opens: zero files opened per refused request
             0,      // C5.compilations: zero compilations per paused request
             paused, // C5.answers: 1 CDP answer per pause (1 Fetch.fulfillRequest per hit)
-            6, // C5.cache_lookups: 0 before index exists on page 1, 1 per consulted request on pages 2-3
-            2, // C5.cache_file_opens: 1 body-file open per cache hit, 0 per miss
-            2, // C5.cache_body_writes: bodies dir + 1 body file for the 1 stored response
+            17, // C5.cache_lookups: 0 before index exists on page 1, 3 per lists-on nav (4) + 5 on lists-off retry
+            5,  // C5.cache_file_opens: 1 body-file open per cache hit, 0 per miss
+            2,  // C5.cache_body_writes: bodies dir + 1 body file for the 1 stored response
         ]
     );
     assert!(
         work.read(Row::InterceptedFetchMessages) * 2 <= requests * 7,
         "C5.fetch_messages_no_rule exceeded register figure 3.5: {} over {requests}",
         work.read(Row::InterceptedFetchMessages)
+    );
+}
+
+/// With a page route armed on B2's allowed image request, the scripted Client
+/// answers each `route.handle` with `route.fulfill`: the browser receives
+/// `Fetch.fulfillRequest` for every routed request, `C5.answers` counts each
+/// routed request's answer (1 per pause), `C5.fetch_messages_no_rule` counts
+/// each routed request's pause and answer (`2 * paused + 1`), `C5.spawns`,
+/// `C5.compilations` and `C5.file_opens` stay zero, and `C5.matches` skips the
+/// routed requests settled before Filter lists (ADR 0140's C5, #2064).
+///
+/// Covers: operation:page.route, operation:route.fulfill
+#[test]
+fn a_page_route_fulfills_its_request_and_counts_on_c5_answers_and_fetch_messages() {
+    let _env = goodfetch_test_support::TestEnv::new();
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let Counted {
+        navigations,
+        requests,
+        paused,
+        refused,
+        continued,
+        fulfilled,
+        route_fulfilled,
+        routed_handled,
+        work,
+        ..
+    } = counted(
+        (Browsers::Borrowed, Armed::RouteAndListener, Viewer::Off),
+        home.path(),
+        metrics,
+        Map::new(),
+        None,
+    );
+
+    assert_eq!(navigations, 6);
+    assert_eq!((requests, paused, refused), (36, 42, 11));
+    assert_eq!(
+        (route_fulfilled, routed_handled),
+        (navigations, navigations)
+    );
+    // 5 Filter-list stand-ins + 6 route-fulfilled allowed-image requests.
+    assert_eq!(fulfilled, 5 + route_fulfilled);
+    assert_eq!(continued, 14);
+    assert_eq!(
+        [
+            Row::InterceptedFetchMessages,
+            Row::InterceptedAnswers,
+            Row::InterceptedMatches,
+            Row::InterceptedSpawns,
+            Row::InterceptedEntries,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+        ]
+        .map(|row| work.read(row)),
+        [2 * paused + 1, paused, requests - 6 - 5, 0, refused, 0, 0]
+    );
+}
+
+/// On the routed Borrowed cell (`Armed::RouteAndListener`), planting one extra
+/// unit of `C5.answers` or `C5.fetch_messages_no_rule` per command adds one
+/// per command over the routed baseline (#2064).
+#[rstest]
+#[case::answers(Row::InterceptedAnswers)]
+#[case::fetch_messages(Row::InterceptedFetchMessages)]
+fn a_planted_unit_on_the_routed_cell_adds_one_a_command(#[case] row: Row) {
+    let unplanted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Borrowed, Armed::RouteAndListener, Viewer::Off),
+        unplanted_home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(metrics.counted_work(), row));
+    let planted = counted(
+        (Browsers::Borrowed, Armed::RouteAndListener, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        Map::new(),
+        plant,
+    );
+
+    assert_eq!(planted.route_fulfilled, unplanted.route_fulfilled);
+    assert_eq!(
+        planted.work.read(row),
+        unplanted.work.read(row) + planted.commands,
+        "{}",
+        row.name()
+    );
+}
+
+/// On the service-worker cell (`Armed::ServiceWorker`), the worker's own
+/// requests (allowed, egress-refused, and Filter-list-blocked) pass the
+/// interception pipeline and the Run trace's one writer with zero spawns, zero
+/// file opens, zero compilations, zero off-kind formatting, and one CDP answer
+/// per pause (ADRs 0121 and 0140, #2375).
+///
+/// Covers: setting:browser.service_workers
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads the Run trace request log once its engine ended"
+)]
+#[test]
+fn a_service_workers_requests_pass_interception_and_run_trace_within_c5_and_e5_limits() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let Counted {
+        requests,
+        paused,
+        refused,
+        worker_attached,
+        worker_closed,
+        worker_requests,
+        worker_fetch_messages,
+        work,
+        ..
+    } = counted(
+        (Browsers::Borrowed, Armed::ServiceWorker, Viewer::Off),
+        home.path(),
+        metrics,
+        Map::new(),
+        None,
+    );
+
+    assert_eq!((worker_attached, worker_closed, worker_requests), (1, 0, 3));
+    assert_eq!(worker_fetch_messages, 7);
+    assert_eq!((requests, paused, refused), (39, 45, 13));
+    assert_eq!(
+        [
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::InterceptedAnswers,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| work.read(row)),
+        [0, 0, 0, paused, 0, 0, 0]
+    );
+    let trace = std::fs::read_to_string(
+        HomeLayout::of(home.path()).run_trace(RUN, goodfetch_protocol::home::RUN_TRACE_REQUESTS),
+    )
+    .expect("Run trace request log was written");
+    let worker_entries: Vec<Value> = trace
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["event"] == json!("service_worker.request"))
+        .collect();
+    assert_eq!(worker_entries.len(), 3, "{worker_entries:?}");
+}
+
+/// With `browser.service_workers: block` on a clean relayed pool Session, the
+/// blocked service worker is closed before running, emits zero requests and
+/// zero `Fetch` messages (`C5.fetch_messages_no_rule == 0`), and planting a
+/// unit of `C5.fetch_messages_no_rule` adds one per command (ADRs 0121 and
+/// 0140, #2375).
+///
+/// Covers: setting:browser.service_workers
+#[test]
+fn a_blocked_service_worker_costs_zero_fetch_messages_and_a_plant_fails_it() {
+    let settings = Map::from_iter([
+        (
+            "filter_lists".to_owned(),
+            json!({
+                "ads": false,
+                "trackers": false,
+                "annoyances": false,
+                "first_party_scripts": false,
+            }),
+        ),
+        (
+            "browser".to_owned(),
+            json!({ "block_resources": [], "service_workers": "block" }),
+        ),
+    ]);
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Pool, Armed::ServiceWorker, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        settings.clone(),
+        None,
+    );
+
+    assert_eq!(
+        (
+            unplanted.worker_attached,
+            unplanted.worker_closed,
+            unplanted.worker_requests,
+            unplanted.worker_fetch_messages,
+        ),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(
+        [
+            Row::InterceptedFetchMessages,
+            Row::InterceptedPausesAtDefaults,
+            Row::InterceptedAnswers,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| unplanted.work.read(row)),
+        [0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(
+        metrics.counted_work(),
+        Row::InterceptedFetchMessages,
+    ));
+    let planted = counted(
+        (Browsers::Pool, Armed::ServiceWorker, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        settings,
+        plant,
+    );
+    assert_eq!(
+        planted.work.read(Row::InterceptedFetchMessages),
+        planted.commands
+    );
+}
+
+/// On the proxied pool cell (`Armed::Proxied`, `proxy.server` + credentials +
+/// `politeness.proxy.concurrency`), every document hop takes a proxy Permit
+/// through Politeness, answers its 407 `Fetch.authRequired` through the
+/// interception pipeline's one handler, judges each document response's
+/// `Proxy-Status` header in place without adding a task, file, or CDP command,
+/// and holds `C5.spawns`, `C5.file_opens`, `E6.transactions`, and per-permit
+/// `E6.opens` to zero (ADRs 0053, 0088, 0140, and 0142, #2376).
+///
+/// Covers: setting:proxy.server, setting:politeness.proxy.concurrency
+#[test]
+fn a_proxied_session_answers_407_and_holds_interception_and_proxy_permits_to_their_rows() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let Counted {
+        navigations,
+        requests,
+        paused,
+        refused,
+        blocks_found,
+        proxy_auth_challenges,
+        proxy_auth_answered,
+        proxy_permit_opens,
+        work,
+        ..
+    } = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        proxied(true),
+        None,
+    );
+
+    assert_eq!(navigations, 6);
+    assert_eq!((proxy_auth_challenges, proxy_auth_answered), (6, 6));
+    // Pool Sessions enforce egress via `EgressRelay`, so CDP `Fetch.failRequest`
+    // refuses the 5 Filter-list-blocked scripts across the 5 lists-on navigations.
+    assert_eq!((requests, paused, refused, blocks_found), (36, 48, 5, 1));
+    assert_eq!(proxy_permit_opens, 0);
+    assert_eq!(
+        [
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::InterceptedAnswers,
+            Row::InterceptedEntries,
+            Row::PolitenessTransactions,
+            Row::PolitenessOpens,
+            Row::PolitenessDelegations,
+            Row::PolitenessDelegationTransactions,
+        ]
+        .map(|row| work.read(row)),
+        [0, 0, 0, paused, refused, 0, 1, 1, 1]
+    );
+}
+
+/// A proxied pool Session with no `politeness.proxy.*` limit and no learned
+/// ceiling counts no Politeness work per hop beyond ADR 0142's contract (0
+/// `E6.transactions`, 0 per-permit `E6.opens`, 1 Delegation), and under
+/// `politeness.sharing: "run"` opens no Politeness file and uses 2 in-memory
+/// actor round trips per proxy Permit (1 `take` + 1 `give_back`, within ADR
+/// 0142's `<= 2` `F3.politeness_read_round_trips` cap; #2376).
+///
+/// Covers: setting:proxy.server, setting:politeness.sharing
+#[test]
+fn a_proxied_session_with_no_proxy_limit_or_run_sharing_keeps_politeness_within_contract() {
+    let unlimited_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unlimited = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        unlimited_home.path(),
+        Metrics::none(),
+        proxied(false),
+        None,
+    );
+    assert_eq!(
+        (
+            unlimited.proxy_auth_challenges,
+            unlimited.proxy_auth_answered,
+            unlimited.proxy_permit_opens,
+        ),
+        (6, 6, 0)
+    );
+    assert_eq!(
+        [
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::PolitenessTransactions,
+            Row::PolitenessOpens,
+            Row::PolitenessDelegations,
+            Row::PolitenessDelegationTransactions,
+        ]
+        .map(|row| unlimited.work.read(row)),
+        [0, 0, 0, 1, 1, 1]
+    );
+
+    let private_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let mut private_settings = proxied(false);
+    private_settings.insert("politeness".to_owned(), json!({ "sharing": "run" }));
+    let private = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        private_home.path(),
+        Metrics::none(),
+        private_settings,
+        None,
+    );
+    // Under `politeness.sharing: "run"`, each proxy Permit does 0 file opens,
+    // 0 SQLite transactions, and 2 in-memory actor round trips (1 take + 1
+    // give_back).
+    assert_eq!(
+        [
+            Row::PolitenessTransactions,
+            Row::PolitenessOpens,
+            Row::PolitenessDelegations,
+            Row::PolitenessDelegationTransactions,
+            Row::PolitenessReadRoundTrips,
+        ]
+        .map(|row| private.work.read(row)),
+        [0, 0, 0, 0, 2 * private.navigations]
+    );
+}
+
+/// Two proxied Runs on one engine sharing the same proxy key share the
+/// engine's one Delegation in memory with zero `E6.transactions` and a single
+/// `E6.opens` (ADR 0142, #2376).
+///
+/// Covers: setting:proxy.server, setting:politeness.proxy.concurrency
+#[test]
+fn two_proxied_runs_on_one_engine_share_one_delegation_with_zero_transactions() {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let (auth_answered, transactions, opens, delegations) =
+        two_proxied_runs_on_one_engine(home.path(), Metrics::none());
+
+    assert_eq!(auth_answered, 4);
+    assert_eq!((transactions, opens, delegations), (0, 1, 1));
+}
+
+/// On the proxied pool cell (`Armed::Proxied`), planting one extra unit of
+/// `C5.spawns`, `C5.file_opens`, `C5.answers`, `E6.transactions`, or
+/// `E6.opens` per command adds one per command over the unplanted baseline
+/// (#2376).
+#[rstest]
+#[case::spawns(Row::InterceptedSpawns)]
+#[case::file_opens(Row::InterceptedFileOpens)]
+#[case::answers(Row::InterceptedAnswers)]
+#[case::politeness_transactions(Row::PolitenessTransactions)]
+#[case::politeness_opens(Row::PolitenessOpens)]
+fn a_planted_unit_on_the_proxied_cell_adds_one_a_command(#[case] row: Row) {
+    let unplanted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        unplanted_home.path(),
+        Metrics::none(),
+        proxied(true),
+        None,
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(metrics.counted_work(), row));
+    let planted = counted(
+        (Browsers::Pool, Armed::Proxied, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        proxied(true),
+        plant,
+    );
+
+    assert_eq!(planted.proxy_auth_answered, unplanted.proxy_auth_answered);
+    assert_eq!(
+        planted.work.read(row),
+        unplanted.work.read(row) + planted.commands,
+        "{}",
+        row.name()
+    );
+}
+
+/// On the gated-observer pool cell (`Armed::GatedObserver`), the page's
+/// `RecordingGate` refuses one navigation at step 6, records it in the Run
+/// trace through `run_trace`'s one writer, runs in-memory lease checks before
+/// commands reach CDP, reads each observed document's body once on
+/// `C5.observed_body_reads`, and holds C1/C4/C5/E5 to their register figures;
+/// a pool Session with no observer reads zero bodies (ADR 0140, #2381).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads the Run trace request log once its engine ended"
+)]
+#[test]
+fn a_gated_observer_session_refuses_one_navigation_records_it_and_reads_observed_bodies_within_limits()
+ {
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let Counted {
+        navigations,
+        refused,
+        blocks_found,
+        gate_refused,
+        lease_checks,
+        observed_responses,
+        browser_body_reads,
+        work,
+        ..
+    } = counted(
+        (Browsers::Pool, Armed::GatedObserver, Viewer::Off),
+        home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+
+    assert_eq!(
+        (gate_refused, observed_responses, browser_body_reads),
+        (1, 4, 4)
+    );
+    assert!(lease_checks > 0, "expected in-memory lease checks");
+    assert_eq!((navigations, blocks_found), (6, 1));
+    assert_eq!(
+        [
+            Row::CdpFileOpens,
+            Row::CdpLogSendsOff,
+            Row::NavigationDetectionReads,
+            Row::InterceptedSpawns,
+            Row::InterceptedFileOpens,
+            Row::InterceptedCompilations,
+            Row::InterceptedEntries,
+            Row::ObservedBodyReads,
+            Row::RunTraceFileOpens,
+            Row::RunTraceSpawns,
+            Row::RunTraceFormattingOff,
+        ]
+        .map(|row| work.read(row)),
+        [
+            0,
+            0,
+            2 * navigations,
+            0,
+            0,
+            0,
+            refused,
+            observed_responses,
+            0,
+            0,
+            0,
+        ]
+    );
+    let trace = std::fs::read_to_string(
+        HomeLayout::of(home.path()).run_trace(RUN, goodfetch_protocol::home::RUN_TRACE_REQUESTS),
+    )
+    .expect("Run trace request log was written");
+    let refused_entries: Vec<Value> = trace
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry["event"] == json!("page.request_failed")
+                && entry["data"]["url"] == json!(GATE_REFUSED_PAGE)
+        })
+        .collect();
+    assert_eq!(refused_entries.len(), 1, "{refused_entries:?}");
+    assert_eq!(
+        refused_entries[0]["data"]["failure"]["error"]["code"],
+        json!("site_preferences_refused")
+    );
+    assert_eq!(
+        refused_entries[0]["data"]["failure"]["error"]["reason"],
+        json!("robots_txt")
+    );
+
+    // Without an observer, zero response bodies are read.
+    let plain = run_in(Browsers::Pool, Map::new(), None);
+    assert_eq!(
+        (
+            plain.gate_refused,
+            plain.lease_checks,
+            plain.observed_responses,
+            plain.browser_body_reads,
+            plain.work.read(Row::ObservedBodyReads),
+        ),
+        (0, 0, 0, 0, 0)
+    );
+}
+
+/// On the gated-observer cell (`Armed::GatedObserver`), planting one extra unit
+/// of `C5.observed_body_reads` per command adds one per command over the
+/// unplanted baseline (#2381).
+#[test]
+fn a_planted_unit_on_observed_body_reads_adds_one_a_command() {
+    let unplanted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let unplanted = counted(
+        (Browsers::Pool, Armed::GatedObserver, Viewer::Off),
+        unplanted_home.path(),
+        Metrics::none(),
+        Map::new(),
+        None,
+    );
+
+    let planted_home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let plant = Some(counting(metrics.counted_work(), Row::ObservedBodyReads));
+    let planted = counted(
+        (Browsers::Pool, Armed::GatedObserver, Viewer::Off),
+        planted_home.path(),
+        metrics,
+        Map::new(),
+        plant,
+    );
+
+    assert_eq!(planted.observed_responses, unplanted.observed_responses);
+    assert_eq!(
+        planted.work.read(Row::ObservedBodyReads),
+        unplanted.work.read(Row::ObservedBodyReads) + planted.commands
     );
 }

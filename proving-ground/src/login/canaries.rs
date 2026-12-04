@@ -199,6 +199,11 @@ pub(crate) fn serves(host: &str) -> bool {
 }
 
 impl Canaries {
+    /// Clears all planted canaries for a fresh attempt.
+    pub(crate) fn reset(&self) {
+        self.0.lock().clear();
+    }
+
     /// Plants a canary of `plant`'s kind and answers it as JSON.
     pub(crate) fn plant(&self, seed: u64, plant: &Plant) -> Reply {
         let mut canaries = self.0.lock();

@@ -100,9 +100,8 @@ pub fn fencing<R: Serialize + Clone>(
     log: &ObservationLog<R>,
     class: GuaranteeClass,
 ) -> Result<(), Violation<R>> {
-    let records = log.records();
-    let delivery = Delivery::read(records);
-    let violation = |kind, positions| violation(records, kind, positions);
+    let delivery = Delivery::read(log);
+    let violation = |kind, positions| violation(log, kind, positions);
     let mut first_copy: BTreeMap<&str, usize> = BTreeMap::new();
     for shown in &delivery.visible {
         let sources: Vec<&Written<'_>> = delivery
@@ -242,7 +241,7 @@ struct Shown<'a> {
 }
 
 impl<'a> Delivery<'a> {
-    fn read<R>(records: &'a [Record<R>]) -> Self {
+    fn read<R: Serialize>(log: &'a ObservationLog<R>) -> Self {
         let mut delivery = Self {
             written: Vec::new(),
             committed: Vec::new(),
@@ -250,7 +249,7 @@ impl<'a> Delivery<'a> {
             greatest_fence: None,
         };
         let mut current: Option<(usize, Epoch)> = None;
-        for (position, record) in records.iter().enumerate() {
+        for (position, record) in log.iter().enumerate() {
             match &record.operation {
                 Operation::Fence { epoch } => {
                     if current.is_none_or(|(_, current)| *epoch > current) {
@@ -297,9 +296,8 @@ pub fn limits<R: Serialize + Clone>(
     log: &ObservationLog<R>,
     allowed_loss: u64,
 ) -> Result<(), Violation<R>> {
-    let records = log.records();
     let mut scopes: BTreeMap<&str, Scope> = BTreeMap::new();
-    for (position, record) in records.iter().enumerate() {
+    for (position, record) in log.iter().enumerate() {
         let scope = match &record.operation {
             Operation::Limit { scope, usage } => {
                 let entry = scopes.entry(scope).or_default();
@@ -321,7 +319,7 @@ pub fn limits<R: Serialize + Clone>(
                 entry.positions.push(position);
                 let Some(left) = entry.reserved.checked_sub(*reserved) else {
                     return Err(violation(
-                        records,
+                        log,
                         ViolationKind::OverSettled,
                         entry.positions.clone(),
                     ));
@@ -338,7 +336,7 @@ pub fn limits<R: Serialize + Clone>(
         if scope.charged.saturating_add(scope.reserved) > limit.saturating_add(allowed_loss) {
             let mut positions = scope.positions.clone();
             positions.push(limit_position);
-            return Err(violation(records, ViolationKind::LimitExceeded, positions));
+            return Err(violation(log, ViolationKind::LimitExceeded, positions));
         }
     }
     Ok(())
@@ -348,23 +346,22 @@ pub fn limits<R: Serialize + Clone>(
 /// one lead epoch, none acts under an epoch below one another host already
 /// acted under, and a Schedule fires once for each occurrence.
 pub fn one_lead<R: Serialize + Clone>(log: &ObservationLog<R>) -> Result<(), Violation<R>> {
-    let records = log.records();
-    let violation = |kind, positions| Err(violation(records, kind, positions));
+    let violation = |kind, positions| Err(violation(log, kind, positions));
     // The first record of each lead epoch, and of each Schedule occurrence.
-    let mut leads: BTreeMap<Epoch, usize> = BTreeMap::new();
+    let mut leads: BTreeMap<Epoch, (usize, &str)> = BTreeMap::new();
     let mut fired: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-    for (position, record) in records.iter().enumerate() {
+    for (position, record) in log.iter().enumerate() {
         match &record.operation {
             Operation::Lead { epoch } => {
-                let first = *leads.entry(*epoch).or_insert(position);
-                if records[first].host != record.host {
+                let (first, first_host) = *leads.entry(*epoch).or_insert((position, &record.host));
+                if first_host != record.host {
                     return violation(ViolationKind::TwoLeads, vec![first, position]);
                 }
                 let newest = leads
                     .range((Bound::Excluded(*epoch), Bound::Unbounded))
                     .next_back();
-                if let Some((_, &newest)) = newest
-                    && records[newest].host != record.host
+                if let Some((_, &(newest, newest_host))) = newest
+                    && newest_host != record.host
                 {
                     return violation(ViolationKind::StaleLead, vec![newest, position]);
                 }
@@ -389,8 +386,7 @@ pub fn one_lead<R: Serialize + Clone>(log: &ObservationLog<R>) -> Result<(), Vio
 /// log's end, and a domain a Partition admitted is held by it alone until it
 /// hands it off, its URLs leaving its Frontier with it.
 pub fn partitions<R: Serialize + Clone>(log: &ObservationLog<R>) -> Result<(), Violation<R>> {
-    let records = log.records();
-    let violation = |kind, positions| Err(violation(records, kind, positions));
+    let violation = |kind, positions| Err(violation(log, kind, positions));
     // Each URL's first discovery, in log order.
     let mut discovered: Vec<(usize, &str)> = Vec::new();
     // The Frontier each URL is in: the record that put it there, its
@@ -398,7 +394,7 @@ pub fn partitions<R: Serialize + Clone>(log: &ObservationLog<R>) -> Result<(), V
     let mut frontiers: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
     // The Partition holding each domain, and the admission it began with.
     let mut held: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
-    for (position, record) in records.iter().enumerate() {
+    for (position, record) in log.iter().enumerate() {
         match &record.operation {
             Operation::Discovered { url } => {
                 if discovered.iter().all(|(_, known)| known != url) {
@@ -456,13 +452,12 @@ pub fn audit_chain<R: Serialize + Clone>(
     log: &ObservationLog<R>,
     verify: impl Fn(&[&str]) -> bool,
 ) -> Result<(), Violation<R>> {
-    let records = log.records();
-    let violation = |kind, positions| Err(violation(records, kind, positions));
+    let violation = |kind, positions| Err(violation(log, kind, positions));
     let mut links: Vec<Link<'_>> = Vec::new();
     // The link of each hash.
     let mut by_hash: BTreeMap<&str, usize> = BTreeMap::new();
     let mut merged: BTreeSet<usize> = BTreeSet::new();
-    for (position, record) in records.iter().enumerate() {
+    for (position, record) in log.iter().enumerate() {
         let Operation::Audit {
             hash,
             previous,
@@ -551,10 +546,9 @@ pub fn liveness<R: Serialize + Clone>(
     after: u64,
     within: u64,
 ) -> Result<(), Violation<R>> {
-    let records = log.records();
     // Each run's last start, and the first finish or checkpoint after it.
     let mut runs: BTreeMap<&str, (usize, Option<usize>)> = BTreeMap::new();
-    for (position, record) in records.iter().enumerate() {
+    for (position, record) in log.iter().enumerate() {
         match &record.operation {
             Operation::Started { run } => {
                 runs.insert(run, (position, None));
@@ -570,25 +564,31 @@ pub fn liveness<R: Serialize + Clone>(
     let mut runs: Vec<(usize, Option<usize>)> = runs.into_values().collect();
     runs.sort_unstable();
     for (start, settled) in runs {
-        let bound = records[start]
-            .at
+        let bound = log
+            .get(start)
+            .and_then(|record| record.at)
             .map_or(after, |at| at.max(after))
             .saturating_add(within);
         let shown = match settled {
             None => vec![start],
-            Some(settled) if records[settled].at.is_some_and(|at| at > bound) => {
+            Some(settled)
+                if log
+                    .get(settled)
+                    .and_then(|record| record.at)
+                    .is_some_and(|at| at > bound) =>
+            {
                 vec![start, settled]
             }
             Some(_) => continue,
         };
-        return Err(violation(records, ViolationKind::ProgressMissing, shown));
+        return Err(violation(log, ViolationKind::ProgressMissing, shown));
     }
     Ok(())
 }
 
 /// A violation shown by the records at these positions, put in log order.
-fn violation<R: Clone>(
-    records: &[Record<R>],
+fn violation<R: Serialize + Clone>(
+    log: &ObservationLog<R>,
     kind: ViolationKind,
     mut positions: Vec<usize>,
 ) -> Violation<R> {
@@ -597,7 +597,11 @@ fn violation<R: Clone>(
         kind,
         records: positions
             .into_iter()
-            .map(|position| records[position].clone())
+            .map(|position| {
+                log.get(position)
+                    .expect("invariant: violation position came from log iteration")
+                    .clone()
+            })
             .collect(),
     }
 }

@@ -61,6 +61,8 @@ disallowed-methods = [
   { path = "web_bot_auth::message_signatures::MessageSigner::generate_signature_headers_content", reason = "it dates the signature by the wall clock itself: only an `identified` Session's signer calls it (ADRs 0045 and 0059)", allow-invalid = true },
   { path = "ulid::Ulid::new", reason = "make IDs through the Clock and Entropy handles (ADR 0059)", allow-invalid = true },
   { path = "goodfetch_engine::clock::Clock::paused", reason = "the Clock's test version is for tests and bench targets (ADR 0059)", allow-invalid = true },
+  { path = "goodfetch_engine::clock::Clock::paused_with_jump", reason = "the Clock's test version is for tests and bench targets (ADRs 0059 and 0060)", allow-invalid = true },
+  { path = "goodfetch_engine::clock::WallClockControl::new", reason = "wall-clock jump control is for tests and simulations (ADR 0060)", allow-invalid = true },
   { path = "goodfetch_engine::entropy::Entropy::seeded", reason = "the Entropy's test version is for tests and bench targets (ADR 0059)", allow-invalid = true },
   { path = "std::env::var", reason = "only main reads the environment (ADR 0059)" },
   { path = "std::env::var_os", reason = "only main reads the environment (ADR 0059)" },

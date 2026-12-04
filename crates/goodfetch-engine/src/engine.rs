@@ -38,7 +38,7 @@ use crate::controls::Controls;
 use crate::daemon::{self, DaemonEnd, DaemonOptions};
 use crate::endpoint::Refusals;
 use crate::engine_context::{
-    EngineContext, Host, Stores, ToTheDaemon, has_display, host_lang, host_zone, os_user, places,
+    EngineContext, Host, HostZone, Stores, ToTheDaemon, has_display, host_lang, os_user, places,
 };
 use crate::entropy::Entropy;
 use crate::events::{Events, EventsOptions};
@@ -64,9 +64,11 @@ use crate::runs::{
 };
 use crate::sandbox_probe::{self, SandboxProbe};
 use crate::secrets::{self, Carried, DriverSlot, Keychain, ProviderFactory, Secrets};
-use crate::settings::{HostDefaults, HostSearch, Settings, SettingsFiles, get_or_default};
+use crate::settings::{
+    HostDefaults, HostSearch, Resolved, Settings, SettingsFiles, get_or_default,
+};
 use crate::signed_set::TrustRoot;
-use crate::tasks::{BlockingPolicy, OwnerKind, TaskOwner};
+use crate::tasks::{BlockingPolicy, BlockingThreads, OwnerKind, TaskOwner};
 use crate::transition::{
     self,
     engine::{EngineEvent, EngineState},
@@ -323,9 +325,17 @@ impl Engine {
         self
     }
 
-    /// The slot its Secret references' driver fills once it built it.
-    pub fn driver_slot(&self) -> &DriverSlot {
-        &self.driver_slot
+    /// An OTLP collector configured from `settings`, presenting any client
+    /// certificate configured for its host once this engine fills its secret
+    /// driver slot (issue 1648).
+    pub fn otlp_collector(
+        &self,
+        settings: &Resolved,
+        clock: Clock,
+        blocking: BlockingThreads,
+    ) -> crate::otlp::Collector {
+        crate::otlp::Collector::of(settings, clock, blocking)
+            .with_client_certificates(settings, self.driver_slot.clone())
     }
 
     /// The same, its event stream's buffers sized by `options`.
@@ -794,7 +804,7 @@ impl Engine {
         let instance = EngineInstance::new(format!("{:016x}", dependencies.entropy.next_u64()));
         let events = Events::start(
             self.events,
-            instance,
+            instance.clone(),
             owner,
             self.metrics.counted_work().clone(),
         );
@@ -848,6 +858,7 @@ impl Engine {
             forwarder,
             dependencies,
             install,
+            instance,
             events.clone(),
             governor,
             owner,
@@ -869,6 +880,7 @@ impl Engine {
         forwarder: Arc<ToOwner>,
         dependencies: Dependencies,
         install: Option<InstallDatabase>,
+        instance: EngineInstance,
         events: Events,
         governor: Governor,
         owner: &TaskOwner,
@@ -906,6 +918,7 @@ impl Engine {
                 politeness: dependencies.politeness,
                 politeness_tables: self.politeness_tables.clone(),
                 entropy: dependencies.entropy,
+                instance,
                 events,
                 metrics: self.metrics.clone(),
                 governor,
@@ -1033,7 +1046,7 @@ impl Engine {
             sandbox_probe,
             Host {
                 person: os_user(&dependencies.environment),
-                zone: host_zone(&dependencies.environment),
+                zone: HostZone::from_environment(&dependencies.environment),
                 lang: host_lang(&dependencies.environment),
                 display: has_display(&dependencies.environment),
                 entropy: dependencies.entropy.stream(HANDLERS_STREAM),

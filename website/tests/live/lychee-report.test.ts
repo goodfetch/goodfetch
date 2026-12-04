@@ -10,7 +10,7 @@ function failure(url: string, text: string, code?: number) {
   return { url, status: code === undefined ? { text } : { text, code } };
 }
 
-describe("sortFailures", () => {
+describe("sortFailures", { tags: ["hermetic"] }, () => {
   it("counts a link the other side answers as missing as broken", () => {
     const sorted = sortFailures(
       report({

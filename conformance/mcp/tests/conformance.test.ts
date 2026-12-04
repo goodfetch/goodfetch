@@ -9,6 +9,7 @@ import path from "node:path";
 import { test, toolPath } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 import { REPO_ROOT } from "../src/matrix-runner.ts";
+import { isFullMcpMatrix } from "./client-matrix-helpers.ts";
 
 const RUN_CONFORMANCE = path.join(REPO_ROOT, "conformance/mcp/run-conformance.mjs");
 
@@ -53,7 +54,7 @@ function buildFixtureServerIfMissing(colliePath: string): string {
   return sibling;
 }
 
-describe("MCP conformance runner (#414)", () => {
+describe("MCP conformance runner (#414)", { tags: ["hermetic"] }, () => {
   test("rejects unknown MCP revision with exit code 2", async () => {
     const res = await runNodeScript(["1999-01-01"]);
     expect(res.code).toBe(2);
@@ -103,17 +104,19 @@ rl.on("close", () => {
   test(
     "passes MCP conformance on Collie and the fixture server on Linux",
     { tags: ["story:11-233"] },
-    async ({ testEnv }) => {
+    async ({ testEnv, skip }) => {
       if (process.platform !== "linux") {
-        return;
+        skip("MCP conformance server tests run on Linux only");
       }
       const collieBin = toolPath(testEnv.tools, "collie");
       const fixtureBin = buildFixtureServerIfMissing(collieBin);
       const target = fs.existsSync(fixtureBin) ? "both" : "collie";
       // Pre-merge runs the newest revision (and its extensions at 2026-07-28);
-      // Release (and direct runs) run every supported revision (ADR 0070, #1369).
+      // Release, T3 (`GOODFETCH_MCP_MATRIX_FULL=1`), and direct runs run every
+      // supported revision (ADR 0070, #1369).
+      const fullMatrix = isFullMcpMatrix();
       const revisionArgs =
-        process.env["GOODFETCH_TEST_SUITE"] === "pre-merge" ? ["2026-07-28"] : [];
+        !fullMatrix && process.env["GOODFETCH_TEST_SUITE"] === "pre-merge" ? ["2026-07-28"] : [];
       const res = await runNodeScript([
         ...revisionArgs,
         "--target",

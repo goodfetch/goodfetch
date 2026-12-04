@@ -22,15 +22,6 @@ dev = [
   # `v2a` vectors with (ADR 0017); the standard library has none.
   "cryptography>=50.0.2",
   "datamodel-code-generator==0.86.0",
-  "goodfetch-bench-browser-use",
-  "goodfetch-bench-changedetection",
-  "goodfetch-bench-crawl4ai",
-  "goodfetch-bench-crawlee-py",
-  "goodfetch-bench-py-common",
-  "goodfetch-bench-scrapegraphai",
-  "goodfetch-bench-scrapling",
-  "goodfetch-bench-scrapy",
-  "goodfetch-bench-skyvern",
   "goodfetch-collie",
   "goodfetch-collie-client",
   "goodfetch-foxhound",
@@ -82,15 +73,6 @@ default-groups = ["dev", "langchain"]
 members = [
   "adapters/collie/langchain",
   "adapters/foxhound/langchain",
-  "bench/adapters/browser-use",
-  "bench/adapters/changedetection",
-  "bench/adapters/crawl4ai",
-  "bench/adapters/crawlee-py",
-  "bench/adapters/py-common",
-  "bench/adapters/scrapegraphai",
-  "bench/adapters/scrapling",
-  "bench/adapters/scrapy",
-  "bench/adapters/skyvern",
   "conformance/mcp/python",
   "integrations/foxhound/airbyte",
   "sdks/python/collie",
@@ -104,15 +86,6 @@ members = [
 
 [tool.uv.sources]
 connection-library = { workspace = true }
-goodfetch-bench-browser-use = { workspace = true }
-goodfetch-bench-changedetection = { workspace = true }
-goodfetch-bench-crawl4ai = { workspace = true }
-goodfetch-bench-crawlee-py = { workspace = true }
-goodfetch-bench-py-common = { workspace = true }
-goodfetch-bench-scrapegraphai = { workspace = true }
-goodfetch-bench-scrapling = { workspace = true }
-goodfetch-bench-scrapy = { workspace = true }
-goodfetch-bench-skyvern = { workspace = true }
 goodfetch-collie = { workspace = true }
 goodfetch-collie-client = { workspace = true }
 goodfetch-collie-langchain = { workspace = true }
@@ -145,7 +118,7 @@ addopts = [
 junit_logging = "out-err"
 junit_log_passing_tests = false
 # pytest-timeout: killed at 5 min above the Quick suite; `just test quick`
-# passes `--timeout=60`.
+# passes `--timeout=15` (recalibrated under cgroup v2 isolation, #4207).
 timeout = "300"
 # Replaces pytest's default list, so hidden folders (other worktrees under
 # `.claude/`) and fixture folders (samples xtask runs on purpose) are named.
@@ -155,6 +128,13 @@ pythonpath = ["sdks/python/collie/tests/programs"]
 # A starter (`starters`) is a new project's template, whose test runs in the
 # project `init` writes, from its own folder, never in this workspace.
 norecursedirs = [".*", "rnd", "ci", "fixtures", "node_modules", "starters", "target"]
+# Silence expected ExperimentalWarning noise from generated SDK members
+# (ADR 0030); tests explicitly asserting warnings with `pytest.warns` remain
+# unaffected (`warnings.catch_warnings(record=True)` inherits `ignore` unless
+# `warnings.simplefilter("always")` is called).
+filterwarnings = [
+  "ignore::goodfetch_collie_client.markers.ExperimentalWarning",
+]
 
 [tool.ruff]
 extend-exclude = ["rnd", "ci/proofs", "**/generated", "**/fixtures"]
@@ -190,9 +170,9 @@ convention = "google"
 "pytest.MonkeyPatch".msg = "Patches globals (ADR 0062); pass the value through an option instead."
 "_pytest.monkeypatch".msg = "Patches globals (ADR 0062); pass the value through an option instead."
 
-# Scrapy's side of `just compare` (xtask/compare-scrapy) has its own
-# environment, outside the workspace's, so neither type checker can resolve
-# its imports; ruff still checks it, as Spider's side is left to rustc.
+# External competitor Python adapters (`goodfetch-bench/competitors/*`) keep
+# their own environments outside the workspace, so neither type checker can
+# resolve their third-party imports; ruff still checks them.
 [tool.pyright]
 typeCheckingMode = "strict"
 # A `# pyright: ignore[rule]` whose rule no longer fires, or a
@@ -202,12 +182,12 @@ reportUnnecessaryTypeIgnoreComment = "error"
 # As pytest's `pythonpath`: the folder of programs both an SDK's unit and
 # integration tests run.
 extraPaths = ["sdks/python/collie/tests/programs"]
-exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "xtask/compare-scrapy", "bench/adapters/*/runtime", "adapters/foxhound/llamaindex/src", "adapters/foxhound/llamaindex/tests/_runner.py", "integrations/foxhound/airbyte/runtime"]
+exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "goodfetch-bench/competitors", "goodfetch-bench/scaffolds", "adapters/foxhound/llamaindex/src", "adapters/foxhound/llamaindex/tests/_runner.py", "integrations/foxhound/airbyte/runtime"]
 
 [tool.mypy]
 strict = true
 enable_error_code = ["deprecated"]
-exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/", "^bench/adapters/[^/]+/runtime/", "^adapters/foxhound/llamaindex/src/", "^adapters/foxhound/llamaindex/tests/_runner\\.py$", "^integrations/foxhound/airbyte/runtime/"]
+exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^goodfetch-bench/competitors/", "^goodfetch-bench/scaffolds/", "^adapters/foxhound/llamaindex/src/", "^adapters/foxhound/llamaindex/tests/_runner\\.py$", "^integrations/foxhound/airbyte/runtime/"]
 
 [[tool.mypy.overrides]]
 module = ["yaml"]

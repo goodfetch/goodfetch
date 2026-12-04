@@ -23,15 +23,18 @@
 //!   size, on `realistic.localhost`: see [`realistic`].
 //! - The article site, for the extraction scenario, on `article.localhost`:
 //!   see [`article`].
+//! - The extraction corpus, five families of templates for scoring
+//!   extraction quality, on `corpus.localhost`: see [`corpus`].
 //!
 //! No task names them, and none declares a Feature.
 
 mod article;
+mod corpus;
 mod realistic;
 
 use super::scale::{Links, site_place, tree_page};
 use super::{Page, Visit, document};
-use crate::interface::ArticleAnswers;
+use crate::interface::{ArticleAnswers, CorpusAnswers};
 
 pub(super) const FAMILY: &str = "comparison";
 
@@ -87,6 +90,7 @@ pub(super) fn serves(host: &str) -> bool {
     host == RENDERED_HOST
         || host == realistic::HOST
         || host == article::HOST
+        || host == corpus::HOST
         || polite_domain(host).is_some()
 }
 
@@ -96,12 +100,19 @@ pub(super) fn article_answers(seed: u64, size: &str) -> Option<ArticleAnswers> {
     article::answers(seed, size)
 }
 
+/// The right answer of each of the first `pages` pages of each family of
+/// the extraction corpus: see [`corpus::answers`].
+pub(super) fn corpus_answers(seed: u64, pages: &str) -> Option<CorpusAnswers> {
+    corpus::answers(seed, pages)
+}
+
 /// Every host name of the family.
 pub(super) fn hosts() -> impl Iterator<Item = String> {
     (1..=DOMAINS).map(polite_host).chain([
         RENDERED_HOST.to_owned(),
         realistic::HOST.to_owned(),
         article::HOST.to_owned(),
+        corpus::HOST.to_owned(),
     ])
 }
 
@@ -112,6 +123,9 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
     }
     if request.host == article::HOST {
         return article::respond(visit.seed, request.path);
+    }
+    if request.host == corpus::HOST {
+        return corpus::respond(visit.seed, request.path);
     }
     let rest = request.path.strip_prefix("/sites/");
     if request.host == RENDERED_HOST {

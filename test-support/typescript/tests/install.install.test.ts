@@ -48,7 +48,7 @@ const test = base
     return folder;
   });
 
-describe.each(MANAGERS)("installPacked with %s", (manager) => {
+describe.each(MANAGERS)("installPacked with %s", { tags: ["registry"] }, (manager) => {
   test("installs both Products in one project, and both executables run", async ({
     registry,
     folder,
@@ -117,7 +117,7 @@ describe.each(MANAGERS)("installPacked with %s", (manager) => {
   });
 });
 
-describe("installPacked with npm's --omit=optional", () => {
+describe("installPacked with npm's --omit=optional", { tags: ["registry"] }, () => {
   test("fails at first use with Goodfetch's error", async ({ registry, folder, processes }) => {
     const project = await installPacked({
       manager: "npm",

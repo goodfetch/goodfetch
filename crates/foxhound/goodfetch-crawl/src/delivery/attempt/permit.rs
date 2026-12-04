@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use goodfetch_engine::admission::{PermitAnswer, Wakes};
 use goodfetch_engine::lease::PermitWait;
 use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
+use goodfetch_protocol::governor::WorkKind;
 
 use super::super::failure::unsent;
 use super::{Answer, AttemptFailure, On};
@@ -48,7 +49,10 @@ impl On<'_> {
         if asked.set(()).is_err() {
             return None;
         }
-        let (clock, leased, lease) = (self.run.browser.identity.clock(), self.leased, self.lease);
+        // Release any held HTTP governor admission before awaiting Politeness
+        // so every task obeys the global lock order (Politeness -> WorkKind::Http).
+        let released = self.hand_over.fetch_admission.give_back();
+        let (clock, leased, lease) = (self.run.identity().clock(), self.leased, self.lease);
         let (id, key) = (&leased.waiting.id, &leased.waiting.key);
         let mut waiting: Option<PermitWait> = None;
         loop {
@@ -60,6 +64,10 @@ impl On<'_> {
             let (until, wakes) = match answer {
                 Ok(PermitAnswer::Granted(send_at)) => {
                     self.hand_over.reserved_send.reserve(send_at);
+                    drop(waiting);
+                    if released {
+                        return self.reacquire_fetch_admission().await;
+                    }
                     return None;
                 }
                 Ok(PermitAnswer::Refused(until)) => {
@@ -85,6 +93,23 @@ impl On<'_> {
                 () = woken(wakes, key) => {}
             }
         }
+    }
+
+    /// Re-acquires a `WorkKind::Http` governor admission after releasing it
+    /// during `before_request` Hooks or Politeness permit waits, obeying the
+    /// global Politeness -> `WorkKind::Http` order.
+    pub(super) async fn reacquire_fetch_admission(&self) -> Option<Answer> {
+        let _waiting = self
+            .hand_over
+            .lease
+            .permit_wait(&self.leased.crawl_request.url);
+        let permit = tokio::select! {
+            biased;
+            _ = self.lease.ended() => return Some(Answer::LeaseEnded),
+            permit = self.run.governor().share().admit(WorkKind::Http) => permit,
+        };
+        self.hand_over.fetch_admission.replace(permit);
+        None
     }
 }
 

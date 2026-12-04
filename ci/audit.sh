@@ -35,17 +35,24 @@ rustsec_folder=advisory-db-3157b0e258782691
 # and skipped in the scans `each` starts, which it fetched for.
 fetch() {
   [[ ${GOODFETCH_ADVISORIES_FETCHED:-} == 1 ]] && return 0
+  local -a xtask_cmd
+  if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN} ]]; then
+    xtask_cmd=("$GOODFETCH_XTASK_BIN")
+  else
+    xtask_cmd=(cargo run --locked --quiet --bin xtask --)
+  fi
   (cd "$repository" &&
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      cargo run --quiet --bin xtask -- advisories fetch)
+      "${xtask_cmd[@]}" advisories fetch)
 }
 
 # OSV-Scanner over one lockfile, offline, with OSV's pinned database of
 # `ecosystem`, laid out where OSV-Scanner 2.7 reads its offline databases
 # (`<cache folder>/osv-scalibr/<ecosystem>/all.zip`). It exits non-zero on
 # any advisory, and on a database it cannot find. It reads an
-# `osv-scanner.toml` beside the lockfile, where a side of `just compare`
-# (xtask/compare-scrapy) keeps its own advisory exceptions.
+# `osv-scanner.toml` beside the lockfile, where an external competitor
+# adapter (e.g. `goodfetch-bench/competitors/scrapy`) keeps its own
+# advisory exceptions.
 osv() {
   local ecosystem=$1 lockfile=$2
   local cache="$advisories/osv-scanner"
@@ -69,9 +76,21 @@ osv_database() {
 # ci/tool.sh as a recipe line would run it, after one fetch of the snapshot.
 # Every scan runs to its end; their reports print in the listed order, and
 # the run fails when one did, naming each that did.
+#
+# To eliminate 300s cargo-deny advisory-db lock contention (`H12e`, Spec H-C),
+# all `rust` items run sequentially inside one background subshell while
+# `npm`/`python` scans run concurrently. OSV lockfiles without a sibling
+# `osv-scanner.toml` are batched into one `osv-scanner scan source --offline
+# -L ...` invocation; any lockfile with a sibling `osv-scanner.toml` (e.g.
+# `goodfetch-bench/competitors/scrapy`) runs in its own invocation so its
+# exceptions stay scoped to that lockfile.
 each() {
-  local item ecosystem target tool i status failures=()
-  local pids=() items=()
+  local item ecosystem target lockfile i idx status failures=()
+  local r_pos r_idx r_target r_status b_status batch_printed=0
+  local rust_subshell_status=0 osv_batch_subshell_status=0
+  local items=() item_kinds=() rust_indices=() rust_targets=()
+  local osv_batch_lockfiles=() osv_batch_args=()
+  local pids=() pid_kinds=() pid_indices=()
   [[ $# -gt 0 ]] || { echo "error: each needs at least one ecosystem" >&2; return 2; }
   fetch
   osv_database npm
@@ -80,22 +99,126 @@ each() {
   each_scratch=$(mktemp -d)
   trap 'rm -rf "$each_scratch"' EXIT
   for item in "$@"; do
+    idx=${#items[@]}
     ecosystem=${item%%=*}
     target=
     [[ $item == *=* ]] && target=${item#*=}
-    tool=osv-scanner
-    [[ $ecosystem == rust ]] && tool=cargo-audit
-    GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" "$tool" "$0" "$ecosystem" ${target:+"$target"} \
-      >"$each_scratch/${#items[@]}.log" 2>&1 &
-    pids+=("$!")
     items+=("$ecosystem${target:+ $target}")
+    case "$ecosystem" in
+      rust)
+        item_kinds+=("rust")
+        rust_indices+=("$idx")
+        rust_targets+=("$target")
+        ;;
+      npm | python)
+        if [[ -n $target ]]; then
+          lockfile=$target
+        elif [[ $ecosystem == npm ]]; then
+          lockfile="$repository/pnpm-lock.yaml"
+        else
+          lockfile="$repository/uv.lock"
+        fi
+        if [[ -f "$(dirname "$lockfile")/osv-scanner.toml" ]]; then
+          item_kinds+=("single")
+          GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$0" "$ecosystem" "$lockfile" \
+            >"$each_scratch/$idx.log" 2>&1 &
+          pids+=("$!")
+          pid_kinds+=("single")
+          pid_indices+=("$idx")
+        else
+          item_kinds+=("osv-batch")
+          osv_batch_lockfiles+=("$lockfile")
+        fi
+        ;;
+      *)
+        item_kinds+=("single")
+        GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$0" "$ecosystem" ${target:+"$target"} \
+          >"$each_scratch/$idx.log" 2>&1 &
+        pids+=("$!")
+        pid_kinds+=("single")
+        pid_indices+=("$idx")
+        ;;
+    esac
   done
-  for i in "${!items[@]}"; do
+
+  if [[ ${#rust_indices[@]} -gt 0 ]]; then
+    (
+      for r_pos in "${!rust_indices[@]}"; do
+        r_idx=${rust_indices[r_pos]}
+        r_target=${rust_targets[r_pos]}
+        r_status=0
+        GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" cargo-audit "$0" rust ${r_target:+"$r_target"} \
+          >"$each_scratch/$r_idx.log" 2>&1 || r_status=$?
+        printf '%s\n' "$r_status" >"$each_scratch/$r_idx.status"
+      done
+    ) &
+    pids+=("$!")
+    pid_kinds+=("rust-serial")
+    pid_indices+=("")
+  fi
+
+  if [[ ${#osv_batch_lockfiles[@]} -gt 0 ]]; then
+    for lockfile in "${osv_batch_lockfiles[@]}"; do
+      osv_batch_args+=(-L "$lockfile")
+    done
+    (
+      b_status=0
+      OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY="$advisories/osv-scanner" \
+        "$repository/ci/tool.sh" osv-scanner osv-scanner scan source --offline "${osv_batch_args[@]}" \
+        >"$each_scratch/osv-batch.log" 2>&1 || b_status=$?
+      printf '%s\n' "$b_status" >"$each_scratch/osv-batch.status"
+    ) &
+    pids+=("$!")
+    pid_kinds+=("osv-batch")
+    pid_indices+=("")
+  fi
+
+  for i in "${!pids[@]}"; do
     status=0
     wait "${pids[i]}" || status=$?
-    echo "== audit ${items[i]}"
-    cat "$each_scratch/$i.log"
-    [[ $status -eq 0 ]] || failures+=("${items[i]} (exit $status)")
+    case "${pid_kinds[i]}" in
+      single)
+        printf '%s\n' "$status" >"$each_scratch/${pid_indices[i]}.status"
+        ;;
+      rust-serial)
+        rust_subshell_status=$status
+        ;;
+      osv-batch)
+        osv_batch_subshell_status=$status
+        ;;
+    esac
+  done
+
+  for i in "${!items[@]}"; do
+    case "${item_kinds[i]}" in
+      single | rust)
+        echo "== audit ${items[i]}"
+        [[ ! -f "$each_scratch/$i.log" ]] || cat "$each_scratch/$i.log"
+        if [[ -f "$each_scratch/$i.status" ]]; then
+          status=$(cat "$each_scratch/$i.status")
+        elif [[ ${item_kinds[i]} == rust && $rust_subshell_status -ne 0 ]]; then
+          status=$rust_subshell_status
+        else
+          status=1
+        fi
+        [[ $status -eq 0 ]] || failures+=("${items[i]} (exit $status)")
+        ;;
+      osv-batch)
+        if [[ $batch_printed -eq 0 && ${#osv_batch_lockfiles[@]} -gt 0 ]]; then
+          batch_printed=1
+          echo "== audit osv-batch (${#osv_batch_lockfiles[@]} lockfiles)"
+          [[ ! -f "$each_scratch/osv-batch.log" ]] || cat "$each_scratch/osv-batch.log"
+          if [[ -f "$each_scratch/osv-batch.status" ]]; then
+            status=$(cat "$each_scratch/osv-batch.status")
+          elif [[ $osv_batch_subshell_status -ne 0 ]]; then
+            status=$osv_batch_subshell_status
+          else
+            status=1
+          fi
+          [[ $status -eq 0 ]] || failures+=("osv-batch (exit $status)")
+        fi
+        ;;
+    esac
   done
   if [[ ${#failures[@]} -gt 0 ]]; then
     printf 'error: the audit of %s failed\n' "${failures[@]}" >&2
@@ -103,11 +226,29 @@ each() {
   fi
 }
 
+# Declaratively expands external competitor lockfiles from
+# `goodfetch-bench/competitors/*/competitor.toml` into `ecosystem=path` items.
+discover_competitor_targets() {
+  local dir
+  for dir in "$repository"/goodfetch-bench/competitors/*; do
+    [[ -f "$dir/competitor.toml" ]] || continue
+    if [[ -f "$dir/Cargo.toml" && -f "$dir/Cargo.lock" ]]; then printf 'rust=%s\n' "$dir/Cargo.toml"; fi
+    if [[ -f "$dir/pnpm-lock.yaml" ]]; then printf 'npm=%s\n' "$dir/pnpm-lock.yaml"; fi
+    if [[ -f "$dir/uv.lock" ]]; then printf 'python=%s\n' "$dir/uv.lock"; fi
+  done
+}
+
 mode=pinned
 case ${1:-} in
   each)
     shift
     each "$@"
+    exit
+    ;;
+  all-with-competitors)
+    shift
+    mapfile -t comp_targets < <(discover_competitor_targets)
+    each "$@" "${comp_targets[@]}"
     exit
     ;;
   live)
@@ -123,8 +264,8 @@ case "$mode-$ecosystem" in
     manifest=${target:-$repository/Cargo.toml}
     folder=$(cd "$(dirname "$manifest")" && pwd)
     lockfile="$folder/Cargo.lock"
-    # A lockfile outside the workspace, such as Spider's side of `just
-    # compare-spider` (xtask/compare-spider), keeps its own advisory
+    # A lockfile outside the workspace, such as Spider's competitor adapter
+    # (`goodfetch-bench/competitors/spider`), keeps its own advisory
     # exceptions beside it when it has any: a deny.toml of its own and a
     # .cargo/audit.toml, which cargo-audit reads from its working folder, so
     # they never reach the workspace's.

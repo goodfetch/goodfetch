@@ -1,0 +1,45 @@
+name = "scaffold-http"
+display_name = "HTTP Server Scaffold"
+ecosystem = "http"
+tier = "scaffold"
+version = "1.0.0"
+lockfile = "stdlib"
+license = "MIT OR Apache-2.0"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["python3", "{dir}/adapter.py"]
+windows = ["python", "{dir}/adapter.py"]
+
+[profiles.base_matched]
+allocator = "cpython"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Demonstrates an isolated loopback HTTP-service competitor with clean shutdown."
+
+[profiles.peak_matched]
+allocator = "cpython"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Demonstrates an isolated loopback HTTP-service competitor with clean shutdown."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Minimal HTTP-service scaffold does not bundle a browser runtime."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Minimal HTTP-service scaffold does not drive a browser."

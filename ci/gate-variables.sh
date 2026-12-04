@@ -9,4 +9,7 @@
 # worktree relative to it, as the justfile's RUSTC_WRAPPER (issue 3791).
 set -euo pipefail
 
-env | grep -E '^(CI|GOODFETCH_[A-Z0-9_]+|NEXTEST_[A-Z0-9_]+|CARGO_[A-Z0-9_]+|RUST[A-Z0-9_]*|UV_[A-Z0-9_]+|NODE_[A-Z0-9_]+)=' | LC_ALL=C sort || true
+env |
+  grep -E '^(CI|GOODFETCH_[A-Z0-9_]+|NEXTEST_[A-Z0-9_]+|CARGO_[A-Z0-9_]+|RUST[A-Z0-9_]*|UV_[A-Z0-9_]+|NODE_[A-Z0-9_]+)=' |
+  grep -Ev '^(GOODFETCH_GATE_RUNTIME_[A-Z0-9_]+|GOODFETCH_GATE_TARGET_[A-Z0-9_]+|GOODFETCH_WINDOWS_SCCACHE(_[A-Z0-9_]+)?|GOODFETCH_GATE_NO_RESUME)=' |
+  LC_ALL=C sort || true

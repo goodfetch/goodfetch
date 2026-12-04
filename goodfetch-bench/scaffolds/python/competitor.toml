@@ -1,0 +1,45 @@
+name = "scaffold-python"
+display_name = "Python Scaffold"
+ecosystem = "python"
+tier = "scaffold"
+version = "1.0.0"
+lockfile = "stdlib"
+license = "MIT OR Apache-2.0"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["python3", "{dir}/adapter.py"]
+windows = ["python", "{dir}/adapter.py"]
+
+[profiles.base_matched]
+allocator = "cpython"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Pure Python stdlib HTTP/1.1 scaffold with zero third-party dependencies."
+
+[profiles.peak_matched]
+allocator = "cpython"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Pure Python stdlib HTTP/1.1 scaffold with zero third-party dependencies."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Minimal Python HTTP scaffold does not include a headless JavaScript engine."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Minimal Python HTTP scaffold does not drive a browser."

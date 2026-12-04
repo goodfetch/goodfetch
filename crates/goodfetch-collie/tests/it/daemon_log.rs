@@ -176,6 +176,32 @@ fn at_the_default_level_a_thousand_requests_write_no_line_per_request() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn parse_jsonl(written: &str) -> Vec<Value> {
+    written
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_log_settle(log: &Path) {
+    use std::time::{Duration, Instant};
+
+    let settle_start = Instant::now();
+    let settle_cap = settle_start + Duration::from_secs(5);
+    let mut last_len = std::fs::metadata(log).map_or(0, |meta| meta.len());
+    let mut stable_since = settle_start;
+    while stable_since.elapsed() < Duration::from_millis(500) && Instant::now() < settle_cap {
+        std::thread::sleep(Duration::from_millis(50));
+        let len = std::fs::metadata(log).map_or(last_len, |meta| meta.len());
+        if len != last_len {
+            last_len = len;
+            stable_since = Instant::now();
+        }
+    }
+}
+
 /// On a full filesystem the Daemon keeps serving, its log lines dropped and
 /// counted, and once space returns the next line written says how many were
 /// dropped. The log folder is a tmpfs of its own.
@@ -191,7 +217,7 @@ fn at_the_default_level_a_thousand_requests_write_no_line_per_request() {
 #[cfg(target_os = "linux")]
 #[test]
 fn on_a_full_filesystem_the_daemon_keeps_serving_and_then_says_how_many_lines_it_dropped() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use goodfetch_test_support::{fill_filesystem, free_filesystem, inside_mount, tmpfs_mounted};
 
@@ -207,14 +233,29 @@ fn on_a_full_filesystem_the_daemon_keeps_serving_and_then_says_how_many_lines_it
     let endpoint = daemon.serving();
     let pid = daemon.process.child().id();
     let mut client = opened(&env, &endpoint);
+    let log = inside_mount(pid, &logs.join(daemon_log("")));
     client.call(1, "engine.info", &json!({}));
+    let warmup_deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&log).is_ok_and(|written| {
+        parse_jsonl(&written)
+            .iter()
+            .any(|line| line["span"]["jsonrpc.request.id"] == "1")
+    }) {
+        assert!(
+            Instant::now() < warmup_deadline,
+            "request 1 was never flushed to {}",
+            log.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
     let filler = fill_filesystem(pid, &logs, 0);
     let served: Vec<Value> = (2..=21)
         .map(|id| client.call(id, "engine.info", &json!({}))["result"]["product"].clone())
         .collect();
-    // Nothing outside the log writer's thread says when it took the lines the
-    // full disk refused: what it counted shows only on a line written later.
-    std::thread::sleep(Duration::from_millis(500));
+    // Wait until the log file size settles so even under high host load the
+    // writer fills any remaining partial page and hits ENOSPC before freeing.
+    wait_for_log_settle(&log);
     free_filesystem(&filler);
     client.call(22, "engine.info", &json!({}));
     // Each `engine.info` request logs two lines at `trace`: the dispatch's
@@ -233,17 +274,17 @@ fn on_a_full_filesystem_the_daemon_keeps_serving_and_then_says_how_many_lines_it
             .sum::<u64>();
         u64::try_from(told).unwrap() + dropped >= 2 * 22
     };
-    let parsed = |written: &str| -> Vec<Value> {
-        written
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect()
-    };
-    let log = inside_mount(pid, &logs.join(daemon_log("")));
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let written = loop {
         let written = std::fs::read_to_string(&log).unwrap();
-        if every_request_told(&parsed(&written)) || std::time::Instant::now() >= deadline {
+        let lines = parse_jsonl(&written);
+        // Wait for both the total count AND request 22's own line to flush;
+        // otherwise a dropped count >= 44 from requests 2..=21 can satisfy
+        // `every_request_told` before request 22 reaches disk under load.
+        let flushed_after_space = lines
+            .iter()
+            .any(|line| line["span"]["jsonrpc.request.id"] == "22");
+        if (every_request_told(&lines) && flushed_after_space) || Instant::now() >= deadline {
             break written;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -251,7 +292,7 @@ fn on_a_full_filesystem_the_daemon_keeps_serving_and_then_says_how_many_lines_it
     drop(client);
     let exited = daemon.terminate();
 
-    let lines = parsed(&written);
+    let lines = parse_jsonl(&written);
     let dropped: Vec<u64> = lines
         .iter()
         .filter_map(|line| line["fields"]["dropped"].as_u64())

@@ -221,9 +221,29 @@ impl Shares {
         self.state().kinds.each_ref().map(|kind| kind.in_use)
     }
 
-    /// The browsers the Runs' pools launched.
-    pub(crate) fn browsers(&self) -> &Browsers {
-        &self.browsers
+    /// Sheds browsers when memory pressure is critical, returning their PIDs.
+    pub(crate) fn shed_browsers_at_critical(&self) -> Vec<u32> {
+        self.browsers.shed_at_critical()
+    }
+
+    /// The tracked browser `(id, pid)` pairs for the sampler's next footprint read.
+    pub(crate) fn browser_processes(&self) -> Vec<(u64, u32)> {
+        self.browsers.processes()
+    }
+
+    /// Records the latest measured browser memory footprints.
+    pub(crate) fn measured_browsers(&self, footprints: &[(u64, u64)]) {
+        self.browsers.measured(footprints);
+    }
+
+    /// Registers a browser process for `run`.
+    fn join_browser(&self, run: u64, process: u32) -> GovernedBrowser {
+        self.browsers.join(run, process)
+    }
+
+    /// The last-resort weight of `run`'s browsers.
+    fn browser_weight(&self, run: u64) -> Weight {
+        self.browsers.weight(run)
     }
 
     /// A sample found the governor at `level` from `source`.
@@ -614,7 +634,7 @@ impl RunShare {
     /// joins the governor, which counts it in the Run's weight and sheds it
     /// at critical (ADR 0040).
     pub fn browser(&self, process: u32) -> GovernedBrowser {
-        self.shares.browsers.join(self.run, process)
+        self.shares.join_browser(self.run, process)
     }
 
     /// The level the governor found at each sample, which changes at every
@@ -634,7 +654,7 @@ impl RunShare {
     /// What the last resort weighs of the Run: its browsers' memory at the
     /// governor's last sample, and whether a person holds one of its pages.
     pub fn weight(&self) -> Weight {
-        self.shares.browsers.weight(self.run)
+        self.shares.browser_weight(self.run)
     }
 }
 

@@ -373,3 +373,43 @@ mod pid_one {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn daemon_health_reports_draining_while_foreground_daemon_drains_on_sigterm() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let grace = [("GOODFETCH_DAEMON_DRAIN_GRACE", "10000")];
+
+    let mut daemon = Foreground::start(&env, COLLIE, &grace);
+    let endpoint = daemon.serving();
+    let mut client = opened(&env, &endpoint);
+    let started = client.call(1, "run.start", &json!({ "run_id": "draining" }));
+    assert!(started.get("result").is_some(), "{started}");
+
+    daemon.signal();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_draining = false;
+    let mut seq = 2;
+    while std::time::Instant::now() < deadline {
+        let health = client.call(seq, "daemon.health", &json!({}));
+        seq += 1;
+        if health["result"]["unready"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|r| r == "draining"))
+        {
+            saw_draining = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let _ = client.call(seq, "run.finish", &json!({ "run_id": "draining" }));
+    drop(client);
+    assert!(daemon.exited());
+    assert!(
+        saw_draining,
+        "expected daemon.health unready to include draining"
+    );
+}

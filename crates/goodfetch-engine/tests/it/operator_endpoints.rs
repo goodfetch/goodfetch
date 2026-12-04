@@ -445,3 +445,393 @@ fn an_endpoint_takes_its_own_trusted_authority() {
         "{exported:?}"
     );
 }
+
+/// Hermetic M1 core story & setting integration tests.
+mod m1_stories {
+    use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+    use std::time::{Duration, SystemTime};
+
+    use goodfetch_engine::age_notice::AgeNotice;
+    use goodfetch_engine::egress::{AddressClass, classify, classify_socket};
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::settings::{Layers, Policy, Recipe, SettingsError, Values, resolve};
+    use goodfetch_engine::{Channel, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::recipe::{RECIPE_MANIFEST_VERSION, RecipeEntry, RecipeManifest};
+    use goodfetch_protocol::routing::{RunStart, Starter, Target, product_for_run};
+    use goodfetch_protocol::settings::{Exposure, SettingsLayer};
+    use goodfetch_test_support::TestEnv;
+    use jiff::civil::{Date, date};
+    use serde_json::{Map, Value, json};
+
+    fn table(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => panic!("settings are a table"),
+        }
+    }
+
+    fn values(layer: SettingsLayer, value: Value) -> Values {
+        Values::read(layer, &table(value), Product::Foxhound).unwrap()
+    }
+
+    /// Covers: story:4-9
+    #[test]
+    fn egress_classifies_ipv4_embedded_ipv6_forms_and_zone_ids_as_private() {
+        let embedded_private: [&str; 4] = [
+            "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::1",
+            // Teredo embedding 127.0.0.1 (inverted bits: 80.ff.ff.fe -> 80ff:fffe).
+            "2001:0000:4136:e378:8000:63bf:80ff:fffe",
+        ];
+        for raw in embedded_private {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert_ne!(
+                classify(ip),
+                AddressClass::Global,
+                "expected {raw} to classify as non-global"
+            );
+        }
+        let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 80, 0, 2));
+        assert_ne!(classify_socket(scoped), AddressClass::Global);
+
+        // Positive control: globally reachable public IPv4.
+        assert_eq!(
+            classify("93.184.215.14".parse().unwrap()),
+            AddressClass::Global
+        );
+    }
+
+    /// Covers: story:3-87
+    #[test]
+    fn recipe_locks_declared_settings_and_enforces_exposed_bounds() {
+        let make_recipe = |settings: Value, expose: &[(&str, Exposure)]| {
+            Recipe::read(
+                &RecipeManifest {
+                    version: RECIPE_MANIFEST_VERSION,
+                    name: "listings".to_owned(),
+                    product: Product::Collie,
+                    entry: RecipeEntry::Steps("listings.steps.json".to_owned()),
+                    runtime: None,
+                    settings: table(settings),
+                    expose: expose
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                        .collect(),
+                },
+                Product::Foxhound,
+            )
+            .unwrap()
+        };
+
+        // Declared setting without expose is locked against Run overrides.
+        let locked_layers = Layers {
+            recipe: Some(make_recipe(
+                json!({ "timeout": { "navigation": 4_000 } }),
+                &[],
+            )),
+            run: values(
+                SettingsLayer::Run,
+                json!({ "timeout": { "navigation": 5_000 } }),
+            ),
+            ..Layers::default()
+        };
+        assert_eq!(
+            resolve(&locked_layers, Product::Foxhound, Product::Foxhound)
+                .unwrap_err()
+                .code(),
+            "setting_locked"
+        );
+
+        // Exposed setting with bounds accepts values within [1_000, 10_000] and refuses outside.
+        let bounds = Exposure {
+            minimum: Some(1_000),
+            maximum: Some(10_000),
+            one_of: Vec::new(),
+        };
+        let within_layers = Layers {
+            recipe: Some(make_recipe(
+                json!({ "timeout": { "navigation": 4_000 } }),
+                &[("timeout.navigation", bounds.clone())],
+            )),
+            run: values(
+                SettingsLayer::Run,
+                json!({ "timeout": { "navigation": 7_500 } }),
+            ),
+            ..Layers::default()
+        };
+        assert!(resolve(&within_layers, Product::Foxhound, Product::Foxhound).is_ok());
+
+        let outside_layers = Layers {
+            recipe: Some(make_recipe(
+                json!({ "timeout": { "navigation": 4_000 } }),
+                &[("timeout.navigation", bounds)],
+            )),
+            run: values(
+                SettingsLayer::Run,
+                json!({ "timeout": { "navigation": 20_000 } }),
+            ),
+            ..Layers::default()
+        };
+        assert_eq!(
+            resolve(&outside_layers, Product::Foxhound, Product::Foxhound)
+                .unwrap_err()
+                .code(),
+            "setting_locked"
+        );
+    }
+
+    /// Covers: story:3-143, story:14-18
+    #[test]
+    fn product_routing_and_recipe_boundaries_separate_collie_and_foxhound() {
+        let foxhound_manifest = RecipeManifest {
+            version: RECIPE_MANIFEST_VERSION,
+            name: "catalog-crawl".to_owned(),
+            product: Product::Foxhound,
+            entry: RecipeEntry::Crawl("catalog.crawl.json".to_owned()),
+            runtime: None,
+            settings: Map::new(),
+            expose: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            Recipe::read(&foxhound_manifest, Product::Collie),
+            Err(SettingsError::NotInProduct {
+                key: "catalog-crawl".to_owned(),
+                needs: Product::Foxhound,
+            })
+        );
+
+        let crawl_on_collie = Layers {
+            run: values(
+                SettingsLayer::Run,
+                json!({ "crawl": { "retry": { "max": 5 } } }),
+            ),
+            ..Layers::default()
+        };
+        assert_eq!(
+            resolve(&crawl_on_collie, Product::Foxhound, Product::Collie)
+                .unwrap_err()
+                .code(),
+            "setting_not_applicable"
+        );
+
+        let empty_target = Target {
+            operations: &[],
+            setting_keys: &[],
+            plugin_kinds: &[],
+            hook_stages: &[],
+            shared_type_values: &[],
+        };
+        assert_eq!(
+            product_for_run(&RunStart {
+                known_run: None,
+                starter: Starter::Client {
+                    needs: Product::Collie
+                },
+                recipe: Some(Product::Foxhound),
+                target: empty_target,
+            }),
+            Product::Foxhound
+        );
+        assert_eq!(
+            product_for_run(&RunStart {
+                known_run: None,
+                starter: Starter::Client {
+                    needs: Product::Collie
+                },
+                recipe: None,
+                target: empty_target,
+            }),
+            Product::Collie
+        );
+        assert_eq!(
+            product_for_run(&RunStart {
+                known_run: None,
+                starter: Starter::Schedule,
+                recipe: Some(Product::Collie),
+                target: empty_target,
+            }),
+            Product::Collie
+        );
+    }
+
+    /// Covers: story:3-97
+    #[test]
+    fn age_notice_fires_once_per_day_past_three_months_and_honours_opt_out() {
+        let at = |day: Date| {
+            SystemTime::from(
+                day.at(12, 0, 0, 0)
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .unwrap()
+                    .timestamp(),
+            )
+        };
+        let env = TestEnv::new();
+        let home = Home::new(env.folder().join("age-home"));
+        let id = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let notice = AgeNotice::new(&home, id.clone());
+
+        // Within 3 months: no notice.
+        assert_eq!(
+            notice.due(date(2026, 6, 1), at(date(2026, 7, 1))).unwrap(),
+            None
+        );
+
+        // Past 3 months: fires once per day, suppressed on second call same day, fires next day.
+        let today = at(date(2026, 10, 21));
+        assert!(notice.due(date(2026, 6, 1), today).unwrap().is_some());
+        assert_eq!(
+            notice
+                .due(date(2026, 6, 1), today + Duration::from_hours(1))
+                .unwrap(),
+            None
+        );
+        assert!(
+            notice
+                .due(date(2026, 6, 1), today + Duration::from_hours(24))
+                .unwrap()
+                .is_some()
+        );
+
+        // Opt-out via `version.age_notice = false` in user configuration.
+        let opt_out_home = Home::new(env.folder().join("opt-out-home"));
+        let major = opt_out_home.root().join("1");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test writes user configuration fixture outside any async worker"
+        )]
+        {
+            std::fs::create_dir_all(&major).unwrap();
+            std::fs::write(
+                major.join("configuration.toml"),
+                "version = \"0.1\"\n\n[settings.version]\nage_notice = false\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            AgeNotice::new(&opt_out_home, id)
+                .due(date(2026, 6, 1), today)
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Covers: setting:egress.recipe_private_ranges, setting:delivery.write_ids_and_epochs, setting:delivery.report_guarantee_class
+    #[test]
+    fn recipe_private_ranges_and_delivery_settings_resolve_through_layers() {
+        let recipe = Recipe::read(
+            &RecipeManifest {
+                version: RECIPE_MANIFEST_VERSION,
+                name: "local-crawl".to_owned(),
+                product: Product::Foxhound,
+                entry: RecipeEntry::Crawl("local.crawl.json".to_owned()),
+                runtime: None,
+                settings: table(json!({ "egress": { "private_ranges": ["127.0.0.1/32"] } })),
+                expose: std::collections::BTreeMap::new(),
+            },
+            Product::Foxhound,
+        )
+        .unwrap();
+
+        // Without operator policy `egress.recipe_private_ranges = true`, recipe private ranges are refused.
+        let denied = Layers {
+            recipe: Some(recipe.clone()),
+            ..Layers::default()
+        };
+        assert_eq!(
+            resolve(&denied, Product::Foxhound, Product::Foxhound)
+                .unwrap_err()
+                .code(),
+            "setting_locked"
+        );
+
+        // With `egress.recipe_private_ranges = true` in OperatorPolicy, recipe private ranges resolve,
+        // and the two delivery honesty guarantees hold true by default and refuse any override.
+        let allowed = Layers {
+            operator_policy: Policy {
+                settings: values(
+                    SettingsLayer::OperatorPolicy,
+                    json!({ "egress": { "recipe_private_ranges": true } }),
+                ),
+                ..Policy::default()
+            },
+            recipe: Some(recipe),
+            ..Layers::default()
+        };
+        let resolved = resolve(&allowed, Product::Foxhound, Product::Foxhound).unwrap();
+        let key = |name| goodfetch_engine::settings::setting(name).unwrap();
+        assert_eq!(
+            resolved.value(key("egress.recipe_private_ranges")),
+            &json!(true)
+        );
+        assert_eq!(
+            resolved.value(key("delivery.write_ids_and_epochs")),
+            &json!(true)
+        );
+        assert_eq!(
+            resolved.value(key("delivery.report_guarantee_class")),
+            &json!(true)
+        );
+        for guarantee in ["write_ids_and_epochs", "report_guarantee_class"] {
+            let override_layers = Layers {
+                run: values(
+                    SettingsLayer::Run,
+                    json!({ "delivery": { guarantee: false } }),
+                ),
+                ..Layers::default()
+            };
+            assert_eq!(
+                resolve(&override_layers, Product::Foxhound, Product::Foxhound)
+                    .unwrap_err()
+                    .code(),
+                "setting_locked"
+            );
+        }
+    }
+
+    /// Covers: story:3-94
+    #[test]
+    fn older_major_operator_policy_is_refused_naming_upgrade_files() {
+        use goodfetch_engine::settings::SettingsFiles;
+
+        let env = TestEnv::new();
+        let older = env.home().join("2");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test writes older-major operator policy fixture outside any async worker"
+        )]
+        {
+            std::fs::create_dir_all(&older).unwrap();
+            std::fs::write(
+                older.join("operator-policy.toml"),
+                "version = \"0.1\"\n\n[lock.timeout]\nnavigation = 1000\n",
+            )
+            .unwrap();
+        }
+        let home = Home::new(env.home().to_owned());
+        let files = SettingsFiles::of(&home, &ProductVersion::parse("3.0.0").unwrap());
+        let err = files.load(Product::Collie).unwrap_err();
+        assert!(
+            matches!(err, SettingsError::OlderMajorPolicy { ref major, ref current, .. } if major == "2" && current == "3"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("upgrade-files"), "{err}");
+
+        // Once major 3 has its own copy, loading succeeds.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test writes current-major operator policy fixture outside any async worker"
+        )]
+        {
+            std::fs::create_dir_all(home.root().join("3")).unwrap();
+            std::fs::copy(older.join("operator-policy.toml"), files.operator_policy()).unwrap();
+        }
+        assert!(files.load(Product::Collie).is_ok());
+    }
+}

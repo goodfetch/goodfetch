@@ -651,3 +651,166 @@ fn config_explain_names_the_access_mode_a_stealth_item_yields_to(
         "{human}"
     );
 }
+
+/// Covers: story:3-74
+#[test]
+fn an_unknown_must_understand_limit_refuses_runs_with_limit_not_understood() {
+    use goodfetch_engine::ledger::Ledger;
+    use goodfetch_protocol::run::{LimitScope, LimitSetter};
+    use goodfetch_protocol::usage::Limit;
+
+    let env = TestEnv::new();
+    Ledger::at(env.home().join("usage-ledger.sqlite"), None)
+        .add_limit(
+            &Limit {
+                scope: LimitScope {
+                    kind: "galaxy".to_owned(),
+                    id: "milky-way".to_owned(),
+                },
+                usage_kind: "requests".to_owned(),
+                currency: None,
+                period: None,
+                amount: 10,
+                must_understand: true,
+                set_by: LimitSetter::Person,
+            },
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .unwrap();
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let reply = engine.ask(1, "run.start", &json!({ "run_id": "refused" }));
+    let _ = engine.finish();
+
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("limit_not_understood"),
+        "{reply}"
+    );
+}
+
+/// Covers: story:3-77
+#[test]
+fn a_managed_operator_policy_install_limit_is_written_on_start() {
+    let env = TestEnv::new();
+    let layout = HomeLayout::of(env.home());
+    fs::create_dir_all(layout.per_major()).unwrap();
+    fs::write(
+        layout.operator_policy(),
+        "version = \"0.1\"\n\n[managed]\ninstall_limits = [{ usage_kind = \"requests\", amount = 40 }]\n",
+    )
+    .unwrap();
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let listed = engine.ask(1, "usage.list", &json!({}));
+    let _ = engine.finish();
+
+    let install = &listed["result"]["limits"][0];
+    assert_eq!(
+        (&install["limit"]["amount"], &install["limit"]["set_by"]),
+        (&json!(40), &json!("managed_policy")),
+        "{listed}"
+    );
+}
+
+/// Covers: story:12-95, story:12-96, story:12-98
+#[test]
+fn kennel_config_writes_enforce_locks_digests_audit_and_run_policy_version() {
+    use goodfetch_protocol::connection::Surface;
+    use goodfetch_test_client::Hello;
+
+    let env = TestEnv::new();
+    let layout = HomeLayout::of(env.home());
+    fs::create_dir_all(layout.per_major()).unwrap();
+    fs::write(
+        layout.operator_policy(),
+        "version = \"0.1\"\n\n[cap.timeout]\nrun = 900000\n",
+    )
+    .unwrap();
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Kennel)
+            .message(),
+    );
+    let _ = engine.next();
+
+    let read = engine.ask(1, "config.policy_read", &json!({}));
+    let initial_digest = read["result"]["digest"].clone();
+    assert!(initial_digest.is_string(), "{read}");
+
+    // Start and finish a Run under the initial policy; report carries policy_version.
+    engine.ask(2, "run.start", &json!({ "run_id": "before-edit" }));
+    let before_report = engine.ask(3, "run.finish", &json!({ "run_id": "before-edit" }));
+    assert_eq!(before_report["result"]["policy_version"], initial_digest);
+
+    // Policy write with matching digest updates atomically and returns a diff + new digest.
+    let written = engine.ask(
+        4,
+        "config.policy_write",
+        &json!({
+            "digest": initial_digest,
+            "changes": [
+                { "table": "lock", "key": "timeout.navigation", "value": 10_000 },
+                { "table": "cap", "key": "timeout.run", "value": 600_000 },
+            ],
+        }),
+    );
+    let new_digest = written["result"]["digest"].clone();
+    assert_ne!(new_digest, initial_digest, "{written}");
+    assert_eq!(written["result"]["diff"].as_array().unwrap().len(), 2);
+
+    // Stale digest is refused with policy_conflict.
+    let conflict = engine.ask(
+        5,
+        "config.policy_write",
+        &json!({
+            "digest": initial_digest,
+            "changes": [{ "table": "cap", "key": "timeout.run", "value": 300_000 }],
+        }),
+    );
+    assert_eq!(
+        conflict["error"]["data"]["code"],
+        json!("policy_conflict"),
+        "{conflict}"
+    );
+
+    // User write succeeds for unlocked key and is refused with setting_locked for locked key.
+    let user_ok = engine.ask(
+        6,
+        "config.user_write",
+        &json!({ "changes": [{ "key": "timeout.first_byte", "value": 12_000 }] }),
+    );
+    assert!(user_ok.get("result").is_some(), "{user_ok}");
+    let user_locked = engine.ask(
+        7,
+        "config.user_write",
+        &json!({ "changes": [{ "key": "timeout.navigation", "value": 25_000 }] }),
+    );
+    assert_eq!(
+        user_locked["error"]["data"]["code"],
+        json!("setting_locked"),
+        "{user_locked}"
+    );
+
+    // A new Run started after the policy edit carries the updated policy_version.
+    engine.ask(8, "run.start", &json!({ "run_id": "after-edit" }));
+    let after_report = engine.ask(9, "run.finish", &json!({ "run_id": "after-edit" }));
+    assert_eq!(after_report["result"]["policy_version"], new_digest);
+
+    // Audit log recorded the policy write.
+    let audit = engine.ask(10, "audit.export", &json!({}));
+    let has_policy_write = audit["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["kind"] == json!("operator_policy_written"));
+    assert!(has_policy_write, "{audit}");
+
+    let _ = engine.finish();
+}

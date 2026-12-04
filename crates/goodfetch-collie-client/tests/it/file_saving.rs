@@ -738,3 +738,17 @@ fn every_hostile_export_name_in_the_path_table_is_refused_with_path_not_writable
     saving.finish().unwrap();
     assert_eq!(std::fs::read(&safe).unwrap(), b"a,b\n1,2\n");
 }
+
+#[test]
+fn max_listener_queue_zero_is_refused_with_setting_invalid() {
+    use goodfetch_collie_client::{ErrorCode, ListenerQueue};
+    use goodfetch_protocol::settings::SettingInvalidDetails;
+
+    let error = ListenerQueue::new(0).unwrap_err();
+    let details = error.details::<SettingInvalidDetails>().unwrap();
+    assert_eq!(
+        (error.code(), details.key.as_str()),
+        (ErrorCode::SETTING_INVALID, "max_listener_queue")
+    );
+    assert_eq!(ListenerQueue::new(16).unwrap().get(), 16);
+}

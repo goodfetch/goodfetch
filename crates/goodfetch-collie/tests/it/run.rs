@@ -324,3 +324,161 @@ fn a_collie_run_leaves_the_politeness_files_domain_limits_untouched() {
         )
     );
 }
+
+/// Covers: story:12-13
+#[test]
+fn run_list_keeps_missing_and_erased_rows() {
+    let env = TestEnv::new();
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    for (id, run_id) in [(1, "kept"), (2, "missing")] {
+        engine.ask(id, "run.start", &json!({ "run_id": run_id }));
+        engine.ask(id + 10, "run.finish", &json!({ "run_id": run_id }));
+    }
+    let _ = engine.finish();
+
+    // Remove the run folder on disk so `missing` has no files left while its index row stays.
+    std::fs::remove_dir_all(HomeLayout::of(env.home()).run_folder("missing")).unwrap();
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let listed = engine.ask(1, "run.list", &json!({}));
+    let _ = engine.finish();
+
+    let ids: Vec<&str> = listed["result"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["run_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"kept"), "{listed}");
+    assert!(ids.contains(&"missing"), "{listed}");
+}
+
+/// Covers: story:4-66
+#[test]
+fn checkpoint_resumes_on_another_home_only_with_run_state_key_reference() {
+    use goodfetch_test_support::{Canaries, MESSAGE_DEADLINE, SecretKind};
+
+    let (first, second) = (TestEnv::new(), TestEnv::new());
+    let mut canaries = Canaries::new(first.seed());
+    let kek = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let checkpoint = first.folder().join("moved.sqlite");
+
+    first.user_configuration("run_state.key_reference = \"env:GF_TEST_CP_KEY\"\n");
+    let mut engine = Attached::start_with(&first, COLLIE, MESSAGE_DEADLINE, |command| {
+        command.env("GF_TEST_CP_KEY", &kek);
+    });
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(1, "run.start", &json!({ "run_id": "sealed" }));
+    assert!(started.get("result").is_some(), "{started}");
+    let cp = engine.ask(
+        2,
+        "run.checkpoint",
+        &json!({ "run_id": "sealed", "path": checkpoint.display().to_string() }),
+    );
+    assert!(cp.get("result").is_some(), "{cp}");
+    engine.ask(3, "run.finish", &json!({ "run_id": "sealed" }));
+    let _ = engine.finish();
+
+    let copied = second.folder().join("moved.sqlite");
+    std::fs::copy(&checkpoint, &copied).unwrap();
+
+    // Without the key reference, resuming on another home is refused.
+    let mut no_key = Attached::start(&second, COLLIE);
+    no_key.send(&hello(Product::Collie));
+    let _ = no_key.next();
+    let refused = no_key.ask(
+        1,
+        "run.resume",
+        &json!({ "run_id": "moved", "checkpoint": copied.display().to_string() }),
+    );
+    let _ = no_key.finish();
+    assert!(
+        matches!(
+            refused["error"]["data"]["code"].as_str(),
+            Some("secret_unavailable" | "run_key_mismatch")
+        ),
+        "expected secret_unavailable or run_key_mismatch: {refused}"
+    );
+
+    // With the same key via `run_state.key_reference`, resuming succeeds.
+    second.user_configuration("run_state.key_reference = \"env:GF_TEST_CP_KEY\"\n");
+    let mut with_key = Attached::start_with(&second, COLLIE, MESSAGE_DEADLINE, |command| {
+        command.env("GF_TEST_CP_KEY", &kek);
+    });
+    with_key.send(&hello(Product::Collie));
+    let _ = with_key.next();
+    let resumed = with_key.ask(
+        1,
+        "run.resume",
+        &json!({ "run_id": "moved", "checkpoint": copied.display().to_string() }),
+    );
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    with_key.ask(2, "run.finish", &json!({ "run_id": "moved" }));
+    let _ = with_key.finish();
+}
+
+/// Covers: story:6-20, story:6-22
+#[test]
+fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
+    use goodfetch_protocol::download::DownloadId;
+    use goodfetch_protocol::run::RunId;
+
+    let env = TestEnv::new();
+    let mut engine = Attached::start(&env, COLLIE);
+    let _ = start_and_finish(&mut engine, "dl-run");
+    let _ = engine.finish();
+
+    // Store a download file in the Run's folder (`files/<sha256>`) and its `run_files` row.
+    const BYTES: &[u8] = b"hello";
+    const SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    let layout = HomeLayout::of(env.home());
+    let files_dir = layout.run_folder("dl-run").join("files");
+    std::fs::create_dir_all(&files_dir).unwrap();
+    let stored = files_dir.join(SHA256);
+    std::fs::write(&stored, BYTES).unwrap();
+    Connection::open(layout.run_file("dl-run"))
+        .unwrap()
+        .execute(
+            "INSERT INTO run_files (position, kind, name, sha256, size) VALUES (1, 'download', 'report.csv', ?1, ?2)",
+            rusqlite::params![SHA256, BYTES.len() as i64],
+        )
+        .unwrap();
+
+    let download_id = DownloadId::of(&RunId::parse("dl-run").unwrap(), 1);
+    let saved_path = env.folder().join("saved-report.csv");
+    let after_discard_path = env.folder().join("after-discard.csv");
+
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let saved = engine.ask(
+        1,
+        "download.save_as",
+        &json!({ "download_id": download_id, "path": saved_path.display().to_string() }),
+    );
+    assert!(saved.get("result").is_some(), "{saved}");
+    assert_eq!(std::fs::read(&saved_path).unwrap(), BYTES);
+
+    let discarded = engine.ask(2, "run.discard", &json!({ "run_id": "dl-run" }));
+    assert!(discarded.get("result").is_some(), "{discarded}");
+    assert!(!stored.exists(), "discarded run download must be removed");
+
+    let after = engine.ask(
+        3,
+        "download.save_as",
+        &json!({ "download_id": download_id, "path": after_discard_path.display().to_string() }),
+    );
+    let _ = engine.finish();
+
+    assert_eq!(
+        after["error"]["data"]["code"],
+        json!("run_not_found"),
+        "{after}"
+    );
+    assert!(!after_discard_path.exists());
+}

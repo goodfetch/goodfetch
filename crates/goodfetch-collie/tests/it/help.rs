@@ -41,3 +41,35 @@ fn the_executable_prints_the_help_its_command_line_renders(#[case] path: &[&str]
         (Some(0), rendered(path).as_str())
     );
 }
+
+/// Covers: story:11-218
+#[test]
+fn the_cli_omits_cookies_storage_page_lend_and_effect_commands() {
+    let root = command(Product::Collie, OwnCommands::COLLIE);
+    let top_names: Vec<&str> = root
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect();
+    assert!(!top_names.contains(&"cookies"), "{top_names:?}");
+    assert!(!top_names.contains(&"storage"), "{top_names:?}");
+
+    if let Some(page) = root.find_subcommand("page") {
+        let page_subs: Vec<&str> = page
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .collect();
+        assert!(!page_subs.contains(&"lend"), "{page_subs:?}");
+    }
+    if let Some(effect) = root.find_subcommand("effect") {
+        let effect_subs: Vec<&str> = effect
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .collect();
+        assert!(!effect_subs.contains(&"open"), "{effect_subs:?}");
+        assert!(!effect_subs.contains(&"close"), "{effect_subs:?}");
+    }
+
+    let env = TestEnv::new();
+    let output = cli(&env, COLLIE).args(["cookies"]).run().unwrap();
+    assert_eq!(output.exit, Some(2), "{output}");
+}

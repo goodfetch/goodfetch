@@ -166,3 +166,49 @@ fn an_operator_policy_that_locks_a_switch_refuses_a_run_that_switches_it_off(
         "{refused} {started}"
     );
 }
+
+/// Covers: story:4-76
+#[test]
+fn with_security_redaction_off_secrets_remain_masked_in_call_returns() {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_test_client::{Attached, hello};
+    use goodfetch_test_support::{Canaries, MESSAGE_DEADLINE, SecretKind};
+
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let secret = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    env.user_configuration(
+        "security.redaction = false\nrun_state.key_reference = \"env:GF_TEST_REDACT_KEY\"\n",
+    );
+
+    let mut engine = Attached::start_with(&env, COLLIE, MESSAGE_DEADLINE, |command| {
+        command.env("GF_TEST_REDACT_KEY", &secret);
+    });
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(1, "run.start", &json!({ "run_id": "unredacted" }));
+    assert!(started.get("result").is_some(), "{started}");
+    let echoed = engine.ask(
+        2,
+        "sample.echo",
+        &json!({ "run_id": "unredacted", "message": format!("token={secret}") }),
+    );
+    let finished = engine.ask(3, "run.finish", &json!({ "run_id": "unredacted" }));
+    let _ = engine.finish();
+
+    let echoed_text = serde_json::to_string(&echoed).unwrap();
+    assert!(
+        !echoed_text.contains(&secret),
+        "secret must stay masked in call returns even when security.redaction = false: {echoed}"
+    );
+    let weakened_keys: Vec<&str> = finished["result"]["weakened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["key"].as_str())
+        .collect();
+    assert!(
+        weakened_keys.contains(&"security.redaction"),
+        "expected security.redaction in weakened: {finished}"
+    );
+}

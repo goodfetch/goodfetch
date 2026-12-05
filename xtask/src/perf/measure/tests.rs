@@ -597,20 +597,24 @@ fn cargo_bench_includes_feature_unifier_when_present_in_workspace() {
     );
 }
 
+fn init_temp_repo(repo: &Path) -> String {
+    std::fs::create_dir_all(repo).expect("invariant: create repo dir");
+    git::text(repo, &["init", "--quiet"]).expect("invariant: git init");
+    git::text(repo, &["config", "user.name", "Test"]).expect("invariant: git config name");
+    git::text(repo, &["config", "user.email", "test@example.com"])
+        .expect("invariant: git config email");
+    git::text(repo, &["config", "commit.gpgsign", "false"]).expect("invariant: git config gpgsign");
+    std::fs::write(repo.join("README.md"), "hello\n").expect("invariant: write README");
+    git::text(repo, &["add", "README.md"]).expect("invariant: git add");
+    git::text(repo, &["commit", "--quiet", "-m", "initial"]).expect("invariant: git commit");
+    git::commit(repo, "HEAD").expect("invariant: resolve HEAD")
+}
+
 #[test]
 fn move_tree_recovers_from_dangling_gitdir_pointer() {
     let temp = tempfile::tempdir().expect("invariant: tempdir");
     let repo = temp.path().join("repo");
-    std::fs::create_dir_all(&repo).expect("invariant: create repo dir");
-
-    git::text(&repo, &["init", "--quiet"]).expect("invariant: git init");
-    git::text(&repo, &["config", "user.name", "Test"]).expect("invariant: git config name");
-    git::text(&repo, &["config", "user.email", "test@example.com"])
-        .expect("invariant: git config email");
-    std::fs::write(repo.join("README.md"), "hello\n").expect("invariant: write README");
-    git::text(&repo, &["add", "README.md"]).expect("invariant: git add");
-    git::text(&repo, &["commit", "--quiet", "-m", "initial"]).expect("invariant: git commit");
-    let head = git::commit(&repo, "HEAD").expect("invariant: resolve HEAD");
+    let head = init_temp_repo(&repo);
 
     let tree = repo.join("target/perf-base-tree");
     std::fs::create_dir_all(&tree).expect("invariant: create stale tree dir");
@@ -645,4 +649,31 @@ fn move_tree_recovers_from_dangling_gitdir_pointer() {
     remove_reference_tree(&repo)
         .expect("remove_reference_tree must self-heal a dangling gitdir pointer");
     assert!(!ref_tree.exists());
+}
+
+#[test]
+fn move_tree_rejects_empty_git_dir_without_detaching_parent_repo() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let repo = temp.path().join("repo");
+    let head = init_temp_repo(&repo);
+    let parent_branch_before = git::text(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .expect("invariant: parent repo starts on a branch");
+
+    let tree = repo.join("target/perf-base-tree");
+    std::fs::create_dir_all(tree.join(".git")).expect("invariant: create empty .git dir");
+    std::fs::write(tree.join("stale.txt"), "leftover\n").expect("invariant: write stale file");
+
+    assert!(
+        !has_valid_worktree(&tree),
+        "empty .git directory must not pass has_valid_worktree via parent repo walk-up"
+    );
+    move_tree(&repo, &tree, &head)
+        .expect("move_tree must replace stale tree containing empty .git dir");
+    assert!(has_valid_worktree(&tree));
+    assert!(is_clean_tree_at(&tree, &head));
+    assert!(!tree.join("stale.txt").exists());
+
+    let parent_branch_after = git::text(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .expect("parent repo HEAD must remain attached to its branch");
+    assert_eq!(parent_branch_after.trim(), parent_branch_before.trim());
 }

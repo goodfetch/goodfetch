@@ -43,7 +43,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{base_console, child_cargo, gate_key, git, metadata, output};
@@ -758,12 +758,46 @@ fn resolve_head_target(
     unique_name_to_target.get(bench_name).and_then(Clone::clone)
 }
 
-/// Returns `true` when `tree` is a valid Git worktree whose `.git` pointer
-/// resolves cleanly to a live worktree admin directory.
+/// Returns `true` when `tree` is a valid linked Git worktree whose `.git`
+/// file resolves cleanly to `tree` itself (never walking up to a parent repo).
 fn has_valid_worktree(tree: &Path) -> bool {
-    tree.join(".git").exists()
-        && git::text(tree, &["rev-parse", "--is-inside-work-tree"])
-            .is_ok_and(|out| out.trim() == "true")
+    if !tree.join(".git").is_file() {
+        return false;
+    }
+    let Ok(expected) = std::fs::canonicalize(tree) else {
+        return false;
+    };
+    let Ok(toplevel) = git::text(tree, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    std::fs::canonicalize(toplevel.trim()).is_ok_and(|actual| actual == expected)
+}
+
+/// Removes a stale non-worktree directory, file, or symlink under `root/target`.
+fn remove_stale_tree(root: &Path, tree: &Path, label: &str) -> Result<()> {
+    let target_root = root.join("target");
+    ensure!(
+        tree.starts_with(&target_root),
+        "refusing to remove stale {label} `{}` outside `{}`",
+        tree.display(),
+        target_root.display()
+    );
+    match std::fs::symlink_metadata(tree) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                std::fs::remove_dir_all(tree)
+                    .with_context(|| format!("removing stale {label} `{}`", tree.display()))?;
+            } else {
+                std::fs::remove_file(tree)
+                    .with_context(|| format!("removing stale {label} `{}`", tree.display()))?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("inspecting stale {label} `{}`", tree.display()))
+        }
+    }
 }
 
 /// Moves the kept worktree at `tree` to `commit`, leaving none of an
@@ -772,10 +806,7 @@ fn has_valid_worktree(tree: &Path) -> bool {
 /// worktree whose `.git/worktrees/<name>` metadata was pruned).
 fn move_tree(root: &Path, tree: &Path, commit: &str) -> Result<()> {
     if !has_valid_worktree(tree) {
-        if tree.exists() {
-            std::fs::remove_dir_all(tree)
-                .with_context(|| format!("removing stale perf worktree `{}`", tree.display()))?;
-        }
+        remove_stale_tree(root, tree, "perf worktree")?;
         return check_out(root, tree, commit);
     }
     git::text(
@@ -2300,23 +2331,14 @@ fn bench_targets(cargo: &OsStr, root: &Path) -> Result<BTreeSet<String>> {
 /// every other unlocked worktree, whose folders it cannot see.
 fn remove_reference_tree(root: &Path) -> Result<()> {
     let tree = reference_tree(root);
-    if !tree.exists() {
-        return Ok(());
-    }
     if has_valid_worktree(&tree) {
         git::text(
             root,
             &["worktree", "remove", "--force", &tree.to_string_lossy()],
         )?;
-    } else {
-        std::fs::remove_dir_all(&tree).with_context(|| {
-            format!(
-                "removing stale perf reference worktree `{}`",
-                tree.display()
-            )
-        })?;
+        return Ok(());
     }
-    Ok(())
+    remove_stale_tree(root, &tree, "perf reference worktree")
 }
 
 fn cargo_command(cargo: &OsStr, folder: &Path, target_directory: &Path) -> Command {

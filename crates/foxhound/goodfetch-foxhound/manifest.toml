@@ -405,6 +405,26 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "StartCrawl"
+member = "timeout"
+entry = "none"
+reason = "Bounds how long the Run may last, as `timeout.run` for this Run, sent in whole milliseconds, rounded up, and bounds a Run it resumes on a fresh clock (ADRs 0080 and 0102); a zero duration is refused before anything is sent."
+only = "TypeScript's `startCrawl` and Python's `start_crawl` take it as `timeout`."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "StartCrawl"
+member = "no_timeout"
+entry = "none"
+reason = "Lets the Run last as long as it takes, whatever `timeout.run` says, as `Start::no_timeout` does."
+only = "TypeScript's `startCrawl` takes `timeout: null` and Python's `start_crawl` takes `timeout=None`."
+words = ["no", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "StartCrawl"
 member = "recording"
 entry = "none"
 reason = "Sets the Response recording the crawl replays or records, sent with `crawl.start` (ADR 0105)."
@@ -1914,6 +1934,26 @@ entry = "none"
 reason = "Sets the Run's own Limits, as `crate::StartCrawl::limits` does."
 only = "TypeScript's `startCrawl` takes them as its options' `limits`."
 words = ["limits"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::StartCrawl"
+member = "timeout"
+entry = "none"
+reason = "Bounds how long the Run may last, as `crate::StartCrawl::timeout` does."
+only = "TypeScript's `startCrawl` and Python's `start_crawl` take it as `timeout`."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::StartCrawl"
+member = "no_timeout"
+entry = "none"
+reason = "Lets the Run last as long as it takes, as `crate::StartCrawl::no_timeout` does."
+only = "TypeScript's `startCrawl` takes `timeout: null` and Python's `start_crawl` takes `timeout=None`."
+words = ["no", "timeout"]
 form = "read"
 
 [[member]]

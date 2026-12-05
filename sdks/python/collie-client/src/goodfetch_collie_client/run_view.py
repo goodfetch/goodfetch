@@ -152,6 +152,7 @@ class AsyncRunView:
         self._key_value_store = AsyncKeyValueStoreView(AsyncKeyValueStore(store_host))
 
     def _ensure_open(self, operation: str) -> None:
+        self._connection.ensure_owner(operation)
         if self._closed:
             fix = "Open a new RunView with `open_run()` and make the call on it."
             raise ClosedError(
@@ -285,6 +286,7 @@ class AsyncRunView:
 
     async def close(self) -> None:
         """Closes the view; idempotent. Frees only the view: the Run goes on."""
+        self._connection.ensure_owner()
         self._closed = True
 
     async def __aenter__(self) -> Self:

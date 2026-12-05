@@ -29,6 +29,9 @@ pub(super) const SEED: u64 = 1467;
 /// The task the oracle judges the Records of.
 pub(super) const TASK: &str = "catalog/1";
 
+/// The single-product catalog task (`catalog/2`).
+pub(super) const PRODUCT_TASK: &str = "catalog/2";
+
 /// One product, as the listing page gives it, the price without its
 /// currency sign.
 #[derive(Debug, Serialize)]
@@ -36,6 +39,14 @@ pub(super) struct Product {
     id: String,
     name: String,
     price: String,
+}
+
+/// A single-product page's fields (`catalog/2`).
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct ProductPage {
+    pub(super) id: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) price: Option<String>,
 }
 
 /// A listing page's fields, as the catalog program reads them.
@@ -92,6 +103,30 @@ fn css(selector: &str) -> ValueField {
         matched: None,
         transform: FieldTransform::Text,
     }
+}
+
+/// The fields of a `catalog/2` single-product page.
+pub(super) fn product_fields() -> BTreeMap<String, PageField> {
+    BTreeMap::from([
+        (
+            "id".to_owned(),
+            PageField::Value(ValueField {
+                attribute: Some("data-id".to_owned()),
+                ..css("article.product")
+            }),
+        ),
+        (
+            "name".to_owned(),
+            PageField::Value(css("article.product h1.name")),
+        ),
+        (
+            "price".to_owned(),
+            PageField::Value(ValueField {
+                attribute: Some("data-price".to_owned()),
+                ..css("article.product span.price")
+            }),
+        ),
+    ])
 }
 
 /// The fields of a listing page: each product's ID, name and price, and

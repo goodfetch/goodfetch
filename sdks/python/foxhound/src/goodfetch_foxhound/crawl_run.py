@@ -1998,6 +1998,7 @@ class CrawlRuns:
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None,
         recording: Recording | None = None,
         detached: bool,
@@ -2023,6 +2024,7 @@ class CrawlRuns:
             checkpoint=checkpoint,
             tags=tags,
             limits=limits,
+            timeout=timeout,
             settings=settings,
             recording=recording,
             detached=detached,
@@ -2039,6 +2041,7 @@ class CrawlRuns:
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None,
         recording: Recording | None = None,
         detached: bool,
@@ -2071,6 +2074,7 @@ class CrawlRuns:
             checkpoint=checkpoint,
             tags=tags,
             limits=limits,
+            timeout=timeout,
             settings=settings,
             recording=recording,
             detached=detached,
@@ -2088,6 +2092,7 @@ class CrawlRuns:
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None,
         recording: Recording | None = None,
         detached: bool,
@@ -2097,10 +2102,11 @@ class CrawlRuns:
 
         Raises:
             SettingInvalidError: A `limits` amount the SDK cannot turn
-                exactly, or `workers < 1`; nothing is sent.
+                exactly, an invalid `timeout`, or `workers < 1`; nothing is sent.
             CrawlNotImportableError: `workers > 1` on a Crawl not defined at
                 module level; nothing is sent.
         """
+        self._connection.ensure_owner("crawl.start")
         handler_crawl = (
             None if isinstance(crawl, CrawlDeclaration | CrawlExtraction) else crawl
         )
@@ -2128,6 +2134,8 @@ class CrawlRuns:
         run_limits = limit_list(limits)
         if run_limits:
             fields["limits"] = run_limits
+        if not isinstance(timeout, NotGiven):
+            fields["timeout"] = timeout_of(timeout, "timeout.run")
         if settings is not None:
             fields["settings"] = settings_on_wire(settings)
         if recording is not None:

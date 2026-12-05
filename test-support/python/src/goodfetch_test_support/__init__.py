@@ -37,6 +37,11 @@ from goodfetch_test_support.environment import (
     scripted_engine_record,
     until_scripted_engine_read,
 )
+from goodfetch_test_support.fork import (
+    FORK_DEADLINE_SECONDS,
+    FORK_FIX,
+    run_in_forked_child,
+)
 from goodfetch_test_support.journey import (
     EngineVersionUnreported,
     FinishedJourneyRun,
@@ -114,6 +119,8 @@ from goodfetch_test_support.webhook_signatures import (
 from goodfetch_test_support.workspace import WORKSPACE
 
 __all__ = [
+    "FORK_DEADLINE_SECONDS",
+    "FORK_FIX",
     "REPLAY_WARC",
     "WORKSPACE",
     "AirbyteIntegrationJourneyContext",
@@ -192,6 +199,7 @@ __all__ = [
     "redact",
     "replay_warc_script",
     "run_airbyte_integration_journey",
+    "run_in_forked_child",
     "run_python_adapter_journey",
     "scripted_engine_client_methods",
     "scripted_engine_env",

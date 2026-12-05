@@ -1511,6 +1511,21 @@ fn resolve_lane_expansion_grant(
             && remaining_set.contains(n.name.as_str())
     });
 
+    let grant = |cpus: CpuSet, timeout_s: u64, expanded: bool, constrained: Option<usize>| {
+        ResolvedNodeGrant {
+            cores: cpus.len(),
+            cpus,
+            timeout_s,
+            kill_after_s: spec.kill_after_s,
+            fuzz_target_seconds: None,
+            fuzz_allow_single_round: false,
+            expanded,
+            folded: false,
+            constrained_cpus: constrained,
+            memory_high,
+        }
+    };
+
     match spec.lane {
         Lane::T => {
             if !lane_m_core_active {
@@ -1519,49 +1534,26 @@ fn resolve_lane_expansion_grant(
                 } else {
                     spec.base_timeout_s
                 };
-                return ResolvedNodeGrant {
-                    cpus: split.universe.clone(),
-                    cores: host_cpus,
-                    timeout_s: expanded_timeout,
-                    kill_after_s: spec.kill_after_s,
-                    fuzz_target_seconds: None,
-                    fuzz_allow_single_round: false,
-                    expanded: true,
-                    folded: false,
+                return grant(
+                    split.universe.clone(),
+                    expanded_timeout,
+                    true,
                     constrained_cpus,
-                    memory_high,
-                };
+                );
             }
             if let Some(narrowed) = perf_narrowed_cpus
                 && remaining_set.contains("perf")
                 && let Some(expanded_t) = narrowed.complement_in(&split.universe)
                 && expanded_t.len() > split.lane_t.len()
             {
-                return ResolvedNodeGrant {
-                    cores: expanded_t.len(),
-                    cpus: expanded_t,
-                    timeout_s: spec.scaled_timeout_s,
-                    kill_after_s: spec.kill_after_s,
-                    fuzz_target_seconds: None,
-                    fuzz_allow_single_round: false,
-                    expanded: true,
-                    folded: false,
-                    constrained_cpus,
-                    memory_high,
-                };
+                return grant(expanded_t, spec.scaled_timeout_s, true, constrained_cpus);
             }
-            ResolvedNodeGrant {
-                cpus: spec.planned_cpus.clone(),
-                cores: spec.planned_cpus.len(),
-                timeout_s: spec.scaled_timeout_s,
-                kill_after_s: spec.kill_after_s,
-                fuzz_target_seconds: None,
-                fuzz_allow_single_round: false,
-                expanded: false,
-                folded: false,
+            grant(
+                spec.planned_cpus.clone(),
+                spec.scaled_timeout_s,
+                false,
                 constrained_cpus,
-                memory_high,
-            }
+            )
         }
         Lane::M => {
             if !lane_t_active {
@@ -1570,31 +1562,14 @@ fn resolve_lane_expansion_grant(
                 } else {
                     scale_lane_m_timeout_seconds(spec.base_timeout_s, host_cpus)
                 };
-                return ResolvedNodeGrant {
-                    cpus: split.universe.clone(),
-                    cores: host_cpus,
-                    timeout_s: expanded_timeout,
-                    kill_after_s: spec.kill_after_s,
-                    fuzz_target_seconds: None,
-                    fuzz_allow_single_round: false,
-                    expanded: true,
-                    folded: false,
-                    constrained_cpus: None,
-                    memory_high,
-                };
+                return grant(split.universe.clone(), expanded_timeout, true, None);
             }
-            ResolvedNodeGrant {
-                cpus: spec.planned_cpus.clone(),
-                cores: spec.planned_cpus.len(),
-                timeout_s: spec.scaled_timeout_s,
-                kill_after_s: spec.kill_after_s,
-                fuzz_target_seconds: None,
-                fuzz_allow_single_round: false,
-                expanded: false,
-                folded: false,
-                constrained_cpus: None,
-                memory_high,
-            }
+            grant(
+                spec.planned_cpus.clone(),
+                spec.scaled_timeout_s,
+                false,
+                None,
+            )
         }
         Lane::Exclusive => unreachable!("handled above"),
     }

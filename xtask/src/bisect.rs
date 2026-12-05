@@ -378,6 +378,71 @@ pub(crate) fn run_from_junit(
     Ok(ExitCode::SUCCESS)
 }
 
+fn not_reproduced_report(
+    runner: Runner,
+    test: &TestId,
+    count: u32,
+    passed: u32,
+    failed: u32,
+) -> TriageReport {
+    TriageReport {
+        runner: runner.name().to_owned(),
+        test_id: test.to_string(),
+        outcome: TriageOutcome::NotReproduced,
+        count,
+        passed,
+        failed,
+        bisect_skipped: true,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: None,
+        bad_commit: None,
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: None,
+        bisect_steps: 0,
+        note: Some(format!(
+            "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and quarantine skipped"
+        )),
+    }
+}
+
+fn flaky_report(
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    count: u32,
+    passed: u32,
+    failed: u32,
+    environment: &Environment,
+) -> Result<TriageReport> {
+    let quarantine_cmd = format!(
+        "just quarantine-triage {} {:?} <flaky-test-issue-number> --evidence \"{passed}/{count} passed, {failed}/{count} failed\" --write",
+        arguments.runner.name(),
+        test.as_str()
+    );
+    let flaky_issue_action = maybe_file_flaky_issue(arguments, test, passed, failed, environment)?;
+    Ok(TriageReport {
+        runner: arguments.runner.name().to_owned(),
+        test_id: test.to_string(),
+        outcome: TriageOutcome::Flaky,
+        count,
+        passed,
+        failed,
+        bisect_skipped: true,
+        flaky_issue_action,
+        quarantine_command: Some(quarantine_cmd),
+        good_commit: None,
+        bad_commit: None,
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: None,
+        bisect_steps: 0,
+        note: Some("classified as flaky on 5x targeted replay; bisect skipped".to_owned()),
+    })
+}
+
 fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Result<TriageReport> {
     let root = environment.root.as_path();
     let test = TestId::parse(arguments.runner, &arguments.test_id)?;
@@ -390,55 +455,16 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
     let (passed, failed) =
         run_flake_filter(arguments, &test, root, environment, phase_env.as_ref())?;
     if passed == count {
-        return Ok(TriageReport {
-            runner: arguments.runner.name().to_owned(),
-            test_id: test.to_string(),
-            outcome: TriageOutcome::NotReproduced,
+        return Ok(not_reproduced_report(
+            arguments.runner,
+            &test,
             count,
             passed,
             failed,
-            bisect_skipped: true,
-            flaky_issue_action: None,
-            quarantine_command: None,
-            good_commit: None,
-            bad_commit: None,
-            culprit_commit: None,
-            culprit_subject: None,
-            introducing_pr: None,
-            mandatory_action: None,
-            bisect_steps: 0,
-            note: Some(format!(
-                "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and quarantine skipped"
-            )),
-        });
+        ));
     }
     if passed > 0 {
-        let quarantine_cmd = format!(
-            "just quarantine-triage {} {:?} <flaky-test-issue-number> --evidence \"{passed}/{count} passed, {failed}/{count} failed\" --write",
-            arguments.runner.name(),
-            test.as_str()
-        );
-        let flaky_issue_action =
-            maybe_file_flaky_issue(arguments, &test, passed, failed, environment)?;
-        return Ok(TriageReport {
-            runner: arguments.runner.name().to_owned(),
-            test_id: test.to_string(),
-            outcome: TriageOutcome::Flaky,
-            count,
-            passed,
-            failed,
-            bisect_skipped: true,
-            flaky_issue_action,
-            quarantine_command: Some(quarantine_cmd),
-            good_commit: None,
-            bad_commit: None,
-            culprit_commit: None,
-            culprit_subject: None,
-            introducing_pr: None,
-            mandatory_action: None,
-            bisect_steps: 0,
-            note: Some("classified as flaky on 5x targeted replay; bisect skipped".to_owned()),
-        });
+        return flaky_report(arguments, &test, count, passed, failed, environment);
     }
 
     let bad_commit = git::commit(root, &arguments.bad)?;

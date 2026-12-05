@@ -384,7 +384,11 @@ pub(super) fn parse_user_scope_unit_from_proc_cgroup(text: &str) -> Option<Strin
         return None;
     }
     let leaf = path.rsplit('/').find(|seg| !seg.is_empty())?;
-    if !leaf.ends_with(".scope") || leaf.chars().any(char::is_whitespace) {
+    if !Path::new(leaf)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("scope"))
+        || leaf.chars().any(char::is_whitespace)
+    {
         return None;
     }
     Some(leaf.to_owned())
@@ -398,8 +402,7 @@ fn detect_parent_user_scope_unit() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let proc_cg = std::env::var_os("GATE_PROC_CGROUP")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/proc/self/cgroup"));
+            .map_or_else(|| PathBuf::from("/proc/self/cgroup"), PathBuf::from);
         let text = std::fs::read_to_string(&proc_cg).ok()?;
         let unit = parse_user_scope_unit_from_proc_cgroup(&text)?;
         is_scope_active(&unit).then_some(unit)
@@ -423,8 +426,7 @@ fn scope_lingering_pids(unit: &str) -> Vec<u32> {
         return Vec::new();
     }
     let cg_root = std::env::var_os("GATE_CGROUP_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+        .map_or_else(|| PathBuf::from("/sys/fs/cgroup"), PathBuf::from);
     let cg_procs = cg_root
         .join(rel.trim_start_matches('/'))
         .join("cgroup.procs");
@@ -1067,13 +1069,12 @@ impl SystemdPhaseRunner {
         cmd: &mut Command,
         spec: &T3NodeSpec,
         grant: &ResolvedNodeGrant,
-        unit_name: Option<String>,
+        unit_name: Option<&str>,
         log_file: &Path,
         on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
     ) -> Result<i32, FatalGateError> {
         let grace = self.active.grace_for(spec);
         if spec.name == "perf" {
-            let narrow_unit = unit_name.clone();
             spawn_and_tee_perf(
                 cmd,
                 log_file,
@@ -1082,7 +1083,7 @@ impl SystemdPhaseRunner {
                 grace,
                 &self.active,
                 || {
-                    let narrowed = Self::narrow_perf_scope(narrow_unit.as_deref(), grant);
+                    let narrowed = Self::narrow_perf_scope(unit_name, grant);
                     on_perf_tail(narrowed);
                 },
             )
@@ -1112,8 +1113,14 @@ impl PhaseRunner for SystemdPhaseRunner {
 
         let (mut cmd, unit_name) =
             self.build_command(request, spec, grant, &defer_file, &meta_file);
-        let raw_exit_status =
-            self.spawn_phase_process(&mut cmd, spec, grant, unit_name, &log_file, on_perf_tail)?;
+        let raw_exit_status = self.spawn_phase_process(
+            &mut cmd,
+            spec,
+            grant,
+            unit_name.as_deref(),
+            &log_file,
+            on_perf_tail,
+        )?;
 
         let interrupted = self.active.is_terminating() || self.stop_signal().is_some();
         if spec.name == "heavy-stress" {
@@ -1265,7 +1272,7 @@ fn spawn_logged(
     cmd: &mut Command,
     log_file: &Path,
     phase: &str,
-    unit_name: Option<String>,
+    unit_name: Option<&str>,
     grace: Duration,
     active: &ActiveNodeRegistry,
 ) -> Result<i32, FatalGateError> {
@@ -1290,10 +1297,10 @@ fn spawn_logged(
         message: format!("spawning T3 phase {phase}: {err}"),
     })?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
-    active.register(phase, pgid, unit_name.clone(), grace);
+    active.register(phase, pgid, unit_name.map(str::to_owned), grace);
     let status = wait_child(&mut child, phase)?;
     active.unregister(phase);
-    if let Some(ref unit) = unit_name {
+    if let Some(unit) = unit_name {
         reap_lingering_scope_after_exit(phase, unit);
     }
     Ok(status)
@@ -1363,7 +1370,7 @@ fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
     cmd: &mut Command,
     log_file: &Path,
     phase: &str,
-    unit_name: Option<String>,
+    unit_name: Option<&str>,
     grace: Duration,
     active: &ActiveNodeRegistry,
     on_marker: F,
@@ -1387,7 +1394,7 @@ fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
         message: format!("spawning T3 phase {phase}: {err}"),
     })?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
-    active.register(phase, pgid, unit_name.clone(), grace);
+    active.register(phase, pgid, unit_name.map(str::to_owned), grace);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1416,7 +1423,7 @@ fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
         });
         let waited = wait_child(&mut child, phase);
         active.unregister(phase);
-        if let Some(ref unit) = unit_name {
+        if let Some(unit) = unit_name {
             reap_lingering_scope_after_exit(phase, unit);
         }
         drain_tee_threads(handles, &done, spawned, active.is_terminating());

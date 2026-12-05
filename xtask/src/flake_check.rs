@@ -274,6 +274,7 @@ impl PhaseEnv {
 /// Returns whether Linux rootless `systemd-run --user --scope` is available
 /// for wrapping targeted triage replays.
 pub(crate) fn linux_systemd_scope_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
     if !cfg!(target_os = "linux") {
         return false;
     }
@@ -284,7 +285,6 @@ pub(crate) fn linux_systemd_scope_available() -> bool {
     {
         return false;
     }
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         Command::new("systemd-run")
             .args(["--user", "--scope", "--quiet", "--", "true"])

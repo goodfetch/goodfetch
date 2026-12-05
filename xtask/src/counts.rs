@@ -1908,6 +1908,76 @@ fn concurrent_cargo_build_jobs(environment: &Environment) -> Option<usize> {
     parallel_cargo_build_jobs(env_jobs.as_deref(), environment.gate_cores, available)
 }
 
+type BuiltExecutables = Vec<(&'static str, PathBuf)>;
+
+fn build_valgrind_and_bench_targets(
+    valgrind_example_families: &[&'static Family],
+    bench_families: &[&'static Family],
+    environment: &Environment,
+) -> Result<(BuiltExecutables, BuiltExecutables)> {
+    let has_valgrind_examples = !valgrind_example_families.is_empty();
+    let has_bench_batch = !bench_families.is_empty();
+    match (has_valgrind_examples, has_bench_batch) {
+        (true, true) => {
+            let callgrind_names_dir =
+                crate::metadata::target_directory(&environment.cargo, &environment.root)?
+                    .join(CALLGRIND_NAMES_FOLDER);
+            if let Some(per_build_jobs) = concurrent_cargo_build_jobs(environment) {
+                run_parallel_builds(
+                    |cancel| {
+                        build_valgrind_examples(
+                            valgrind_example_families,
+                            &callgrind_names_dir,
+                            Some(per_build_jobs),
+                            environment,
+                            cancel,
+                        )
+                    },
+                    |cancel| {
+                        build_bench_batch(bench_families, Some(per_build_jobs), environment, cancel)
+                    },
+                )
+            } else {
+                let never_cancel = AtomicBool::new(false);
+                let bench_built =
+                    build_bench_batch(bench_families, None, environment, &never_cancel)?;
+                let valgrind_built = build_valgrind_examples(
+                    valgrind_example_families,
+                    &callgrind_names_dir,
+                    None,
+                    environment,
+                    &never_cancel,
+                )?;
+                Ok((valgrind_built, bench_built))
+            }
+        }
+        (true, false) => {
+            let callgrind_names_dir =
+                crate::metadata::target_directory(&environment.cargo, &environment.root)?
+                    .join(CALLGRIND_NAMES_FOLDER);
+            let never_cancel = AtomicBool::new(false);
+            Ok((
+                build_valgrind_examples(
+                    valgrind_example_families,
+                    &callgrind_names_dir,
+                    None,
+                    environment,
+                    &never_cancel,
+                )?,
+                Vec::new(),
+            ))
+        }
+        (false, true) => {
+            let never_cancel = AtomicBool::new(false);
+            Ok((
+                Vec::new(),
+                build_bench_batch(bench_families, None, environment, &never_cancel)?,
+            ))
+        }
+        (false, false) => Ok((Vec::new(), Vec::new())),
+    }
+}
+
 fn run_selected_rows(
     rows: &[&Row],
     not_run_yet: &[&NotRunYet],
@@ -2556,72 +2626,11 @@ impl Arguments {
                 executable,
             );
         }
-        let has_valgrind_examples = !plan.valgrind_example_families.is_empty();
-        let has_bench_batch = !plan.bench_families.is_empty();
-        let (valgrind_built, bench_built) = match (has_valgrind_examples, has_bench_batch) {
-            (true, true) => {
-                let callgrind_names_dir =
-                    crate::metadata::target_directory(&environment.cargo, &environment.root)?
-                        .join(CALLGRIND_NAMES_FOLDER);
-                if let Some(per_build_jobs) = concurrent_cargo_build_jobs(environment) {
-                    run_parallel_builds(
-                        |cancel| {
-                            build_valgrind_examples(
-                                &plan.valgrind_example_families,
-                                &callgrind_names_dir,
-                                Some(per_build_jobs),
-                                environment,
-                                cancel,
-                            )
-                        },
-                        |cancel| {
-                            build_bench_batch(
-                                &plan.bench_families,
-                                Some(per_build_jobs),
-                                environment,
-                                cancel,
-                            )
-                        },
-                    )?
-                } else {
-                    let never_cancel = AtomicBool::new(false);
-                    let bench_built =
-                        build_bench_batch(&plan.bench_families, None, environment, &never_cancel)?;
-                    let valgrind_built = build_valgrind_examples(
-                        &plan.valgrind_example_families,
-                        &callgrind_names_dir,
-                        None,
-                        environment,
-                        &never_cancel,
-                    )?;
-                    (valgrind_built, bench_built)
-                }
-            }
-            (true, false) => {
-                let callgrind_names_dir =
-                    crate::metadata::target_directory(&environment.cargo, &environment.root)?
-                        .join(CALLGRIND_NAMES_FOLDER);
-                let never_cancel = AtomicBool::new(false);
-                (
-                    build_valgrind_examples(
-                        &plan.valgrind_example_families,
-                        &callgrind_names_dir,
-                        None,
-                        environment,
-                        &never_cancel,
-                    )?,
-                    Vec::new(),
-                )
-            }
-            (false, true) => {
-                let never_cancel = AtomicBool::new(false);
-                (
-                    Vec::new(),
-                    build_bench_batch(&plan.bench_families, None, environment, &never_cancel)?,
-                )
-            }
-            (false, false) => (Vec::new(), Vec::new()),
-        };
+        let (valgrind_built, bench_built) = build_valgrind_and_bench_targets(
+            &plan.valgrind_example_families,
+            &plan.bench_families,
+            environment,
+        )?;
         for (family_name, executable) in valgrind_built {
             executables.insert(
                 ExecutableKey {

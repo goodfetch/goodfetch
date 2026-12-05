@@ -1168,6 +1168,10 @@ fn fuzz_repository_with_targets(targets: &[&str]) -> Workspace {
 /// `GOODFETCH_FUZZ_TARGET_SECONDS` overrides `share` directly; and 33 targets
 /// on 4 cores stays at `lanes=4, rounds=9, share=400`.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fuzz-nightly scheduling matrix across 32/24/16/8 core tiers"
+)]
 fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_target_seconds_override()
  {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2941,6 +2945,10 @@ fn cli_stage_all_overrides_exported_goodfetch_fuzz_stage_on_reexec() {
 /// rejects top-level symlinks under `$shared_target_root`, and keeps
 /// `$shared_target_root` traverse-only (`u:goodfetch-fuzz:x`).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fuzz-nightly ACL fixture setup and symlink-rejection assertions"
+)]
 fn stale_shared_target_rotation_clears_restricted_subtrees_as_fuzz_user_and_rejects_symlinks() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 

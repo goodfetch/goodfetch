@@ -1592,6 +1592,10 @@ fn constrained_t3_exports_docs_axe_separate_to_avoid_duplicating_ts_python_axe_s
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end systemd-run/systemctl fixture setup and lifecycle assertions"
+)]
 fn post_phase_scope_reaping_and_parent_bindsto_lifecycle() {
     let fx = setup_scheduler_fixture();
     let systemd_log = fx.root.join("systemd-run.log");
@@ -1689,13 +1693,13 @@ fn post_phase_scope_reaping_and_parent_bindsto_lifecycle() {
         "expected BindsTo/After parent user scope, got:\n{sd_txt}"
     );
 
-    let sc_txt = std::fs::read_to_string(&systemctl_log).unwrap();
+    let systemctl_txt = std::fs::read_to_string(&systemctl_log).unwrap();
     assert!(
-        sc_txt.lines().any(|l| {
+        systemctl_txt.lines().any(|l| {
             l.starts_with("--user kill -s KILL --kill-who=all ")
                 && l.ends_with("-constrained-shuffled.scope")
         }),
-        "expected lingering constrained-shuffled scope to be killed post-exit, got:\n{sc_txt}"
+        "expected lingering constrained-shuffled scope to be killed post-exit, got:\n{systemctl_txt}"
     );
     assert!(
         stderr.contains("still active after exit") && stderr.contains("424242,424243"),

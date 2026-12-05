@@ -11,7 +11,7 @@ from typing import Any, Literal, Self, overload
 from pydantic import BaseModel
 
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost, AsyncListener, Listener, NotGiven, Subscription, not_given, timeout_of
+from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost, AsyncListener, AsyncOpenedEvents, AsyncOpens, Listener, NotGiven, OpenedEvents, Opens, Subscription, not_given, timeout_of
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry, warn_experimental
 from goodfetch_collie_client.raw_call import AsyncHandle, Handle
 from goodfetch_collie_client.response import AsyncResponse, Response
@@ -287,6 +287,55 @@ class AsyncSession(AsyncHandle):
         await self.close()
 
 
+_WEB_SOCKET_EVENTS: dict[str, tuple[str, type[BaseModel]]] = {
+    "close": ("web_socket.close", models.WebSocketClosed),
+    "framereceived": ("web_socket.frame_received", models.WebSocketFrame),
+    "framesent": ("web_socket.frame_sent", models.WebSocketFrame),
+}
+"""Each event a `WebSocket` listens to with `on`, under Playwright's name (ADR 0081): its name as the engine names it, and the model of what its listener gets."""
+
+
+class AsyncWebSocket:
+    """What a `AsyncPage`'s `websocket` listener gets (ADR 0081). The page opened a WebSocket, whose frames and close follow as `web_socket.frame_sent`, `web_socket.frame_received` and `web_socket.close`. Sent, with those, on each `page.on` call that listens to `web_socket`.
+
+    Its own events come on the `AsyncPage`'s `on` call that opened it, until that call ends.
+    """
+
+    def __init__(self, payload: models.PageWebSocket, events: AsyncOpenedEvents) -> None:
+        """Takes the opening payload and its own events; a program never constructs one."""
+        self._payload = payload
+        self._events = events
+
+    @property
+    def url(self) -> str:
+        """Its URL."""
+        return self._payload.url
+
+    @property
+    def web_socket_id(self) -> str:
+        """The browser's ID for the socket, which its events name."""
+        return self._payload.web_socket_id
+
+    @overload
+    def on(self, event: Literal["close"], listener: AsyncListener[models.WebSocketClosed]) -> Subscription: ...
+
+    @overload
+    def on(self, event: Literal["framereceived", "framesent"], listener: AsyncListener[models.WebSocketFrame]) -> Subscription: ...
+
+    def on(self, event: str, listener: AsyncListener[Any]) -> Subscription:
+        """Registers `listener` for one of its own events (ADR 0081), which it gets one at a time, in order, each awaited before the next, until the `Subscription` returned closes or the call that opened it ends; one that throws is removed, and the next call on the `AsyncPage` raises `listener_failed`.
+
+        Its events, under Playwright's names (ADR 0081):
+
+        - `close`: A page's WebSocket closed.
+        - `framereceived`: A page's WebSocket received a message frame: its text, or a binary frame's bytes in Base64.
+        - `framesent`: A page's WebSocket sent a message frame: its text, or a binary frame's bytes in Base64.
+        """
+        listened, payload = _WEB_SOCKET_EVENTS[event]
+        warn_entry(listened, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
+        return self._events.listen(listened, payload, listener)
+
+
 _PAGE_EVENTS: dict[str, tuple[str, type[BaseModel]]] = {
     "console": ("console", models.ConsoleMessage),
     "pageerror": ("page_error", models.WebError),
@@ -302,6 +351,12 @@ _PAGE_EVENTS: dict[str, tuple[str, type[BaseModel]]] = {
     "popup": ("popup", models.PagePopup),
 }
 """Each event `page.on` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model of what its listener gets."""
+
+
+_ASYNC_PAGE_EVENTS_OPENS: dict[str, AsyncOpens[Any, Any]] = {
+    "websocket": AsyncOpens("web_socket", "web_socket_id", AsyncWebSocket),
+}
+"""Each event of `page.on` that opens a value in `AsyncPage`, and the namespace and ID its own events name it by (ADR 0081)."""
 
 
 class AsyncPageKeyboard:
@@ -771,7 +826,7 @@ class AsyncPage(AsyncHandle):
     def on(self, event: Literal["response"], listener: AsyncListener[models.PageExchange]) -> Subscription: ...
 
     @overload
-    def on(self, event: Literal["websocket"], listener: AsyncListener[models.PageWebSocket]) -> Subscription: ...
+    def on(self, event: Literal["websocket"], listener: AsyncListener[AsyncWebSocket]) -> Subscription: ...
 
     @overload
     def on(self, event: Literal["load", "domcontentloaded", "crash", "close"], listener: AsyncListener[models.PageFired]) -> Subscription: ...
@@ -802,7 +857,7 @@ class AsyncPage(AsyncHandle):
         warn_experimental("page.on")
         listened, payload = _PAGE_EVENTS[event]
         warn_entry(f"page.{listened}", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
-        return self._host.listen("page.on", models.PageOnParams(page_id=self._host.id, event=models.PageEventName(listened)), f"page.{listened}", payload, listener)
+        return self._host.listen("page.on", models.PageOnParams(page_id=self._host.id, event=models.PageEventName(listened)), f"page.{listened}", payload, listener, _ASYNC_PAGE_EVENTS_OPENS.get(event))
 
     def locator(self, selector: str) -> AsyncLocator:
         """A locator (ADR 0085): what an action looks for on a page, resolved
@@ -1269,6 +1324,53 @@ class Session(Handle):
     def __exit__(self, *_: object) -> None:
         """Closes it."""
         self.close()
+
+
+class WebSocket:
+    """What a `Page`'s `websocket` listener gets (ADR 0081). The page opened a WebSocket, whose frames and close follow as `web_socket.frame_sent`, `web_socket.frame_received` and `web_socket.close`. Sent, with those, on each `page.on` call that listens to `web_socket`.
+
+    Its own events come on the `Page`'s `on` call that opened it, until that call ends.
+    """
+
+    def __init__(self, payload: models.PageWebSocket, events: OpenedEvents) -> None:
+        """Takes the opening payload and its own events; a program never constructs one."""
+        self._payload = payload
+        self._events = events
+
+    @property
+    def url(self) -> str:
+        """Its URL."""
+        return self._payload.url
+
+    @property
+    def web_socket_id(self) -> str:
+        """The browser's ID for the socket, which its events name."""
+        return self._payload.web_socket_id
+
+    @overload
+    def on(self, event: Literal["close"], listener: Listener[models.WebSocketClosed]) -> Subscription: ...
+
+    @overload
+    def on(self, event: Literal["framereceived", "framesent"], listener: Listener[models.WebSocketFrame]) -> Subscription: ...
+
+    def on(self, event: str, listener: Listener[Any]) -> Subscription:
+        """Registers `listener` for one of its own events (ADR 0081), which it gets one at a time, in order, each awaited before the next, until the `Subscription` returned closes or the call that opened it ends; one that throws is removed, and the next call on the `Page` raises `listener_failed`.
+
+        Its events, under Playwright's names (ADR 0081):
+
+        - `close`: A page's WebSocket closed.
+        - `framereceived`: A page's WebSocket received a message frame: its text, or a binary frame's bytes in Base64.
+        - `framesent`: A page's WebSocket sent a message frame: its text, or a binary frame's bytes in Base64.
+        """
+        listened, payload = _WEB_SOCKET_EVENTS[event]
+        warn_entry(listened, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
+        return self._events.listen(listened, payload, listener)
+
+
+_PAGE_EVENTS_OPENS: dict[str, Opens[Any, Any]] = {
+    "websocket": Opens("web_socket", "web_socket_id", WebSocket),
+}
+"""Each event of `page.on` that opens a value in `Page`, and the namespace and ID its own events name it by (ADR 0081)."""
 
 
 class PageKeyboard:
@@ -1738,7 +1840,7 @@ class Page(Handle):
     def on(self, event: Literal["response"], listener: Listener[models.PageExchange]) -> Subscription: ...
 
     @overload
-    def on(self, event: Literal["websocket"], listener: Listener[models.PageWebSocket]) -> Subscription: ...
+    def on(self, event: Literal["websocket"], listener: Listener[WebSocket]) -> Subscription: ...
 
     @overload
     def on(self, event: Literal["load", "domcontentloaded", "crash", "close"], listener: Listener[models.PageFired]) -> Subscription: ...
@@ -1769,7 +1871,7 @@ class Page(Handle):
         warn_experimental("page.on")
         listened, payload = _PAGE_EVENTS[event]
         warn_entry(f"page.{listened}", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)
-        return self._host.listen("page.on", models.PageOnParams(page_id=self._host.id, event=models.PageEventName(listened)), f"page.{listened}", payload, listener)
+        return self._host.listen("page.on", models.PageOnParams(page_id=self._host.id, event=models.PageEventName(listened)), f"page.{listened}", payload, listener, _PAGE_EVENTS_OPENS.get(event))
 
     def locator(self, selector: str) -> Locator:
         """A locator (ADR 0085): what an action looks for on a page, resolved

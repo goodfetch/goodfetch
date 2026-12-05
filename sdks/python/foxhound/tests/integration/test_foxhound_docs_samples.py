@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from goodfetch_test_support import WORKSPACE
 from goodfetch_test_support.docs_samples import (
     DocsSample,
     active_docs_samples_run_id,
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.xdist_group("docs-samples-foxhound")
 
-REPO_ROOT = Path(__file__).resolve().parents[5]
+REPO_ROOT = WORKSPACE
 MANIFEST_DIR = REPO_ROOT / "target" / "docs-samples"
 MANIFEST_PATH = MANIFEST_DIR / "manifest.json"
 SAMPLES_FILTER = read_samples_filter_from_env()

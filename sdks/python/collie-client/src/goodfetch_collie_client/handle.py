@@ -12,8 +12,19 @@ twin.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, final
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Generic,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    final,
+)
 
 from .generated.errors import SettingInvalidError
 from .generated.models import RunOrigin, SettingLimit, SettingsLayer
@@ -30,9 +41,13 @@ if TYPE_CHECKING:
 __all__ = [
     "AsyncHandleHost",
     "AsyncListener",
+    "AsyncOpenedEvents",
+    "AsyncOpens",
     "HandleHost",
     "Listener",
     "NotGiven",
+    "OpenedEvents",
+    "Opens",
     "Subscription",
     "not_given",
     "timeout_of",
@@ -42,6 +57,7 @@ _Id = TypeVar("_Id", covariant=True)
 _ChildId = TypeVar("_ChildId")
 _Payload = TypeVar("_Payload")
 _Model = TypeVar("_Model", bound="BaseModel")
+_Value = TypeVar("_Value")
 
 AsyncListener: TypeAlias = Callable[[_Payload], Awaitable[None] | None]
 """A listener of the async API: it gets each event's payload, one at a time.
@@ -82,6 +98,67 @@ class Subscription:
     def __exit__(self, *_: object) -> None:
         """Removes the listener."""
         self.close()
+
+
+class AsyncOpenedEvents(Protocol):
+    """What registers the listeners of an opened value's own events (ADR 0081)."""
+
+    def listen(
+        self,
+        event: str,
+        payload: type[_Model],
+        listener: AsyncListener[_Model],
+    ) -> Subscription:
+        """Registers `listener` for `event`, one of the value's own events.
+
+        As the engine names it, until the `Subscription` returned closes or the
+        call that opened the value ends.
+        """
+        ...
+
+
+class OpenedEvents(Protocol):
+    """What registers the sync listeners of an opened value's own events (ADR 0081)."""
+
+    def listen(
+        self,
+        event: str,
+        payload: type[_Model],
+        listener: Listener[_Model],
+    ) -> Subscription:
+        """Registers `listener` for `event`, as `AsyncOpenedEvents.listen` does."""
+        ...
+
+
+@final
+@dataclass(frozen=True)
+class AsyncOpens(Generic[_Model, _Value]):
+    """A value an async listener's event opens (ADR 0081).
+
+    Such as the WebSocket of a page's `websocket`: the call that listens to
+    that event also carries the value's own events, named
+    `<namespace>.<event>`, each naming it by `id`.
+    """
+
+    namespace: str
+    """The namespace of its own events, such as `web_socket`."""
+    id: str
+    """The field of each event, and of the opening payload, that names it."""
+    build: Callable[[_Model, AsyncOpenedEvents], _Value]
+    """Builds it from the opening payload and what registers its own events."""
+
+
+@final
+@dataclass(frozen=True)
+class Opens(Generic[_Model, _Value]):
+    """A value a sync listener's event opens (ADR 0081), twin of `AsyncOpens`."""
+
+    namespace: str
+    """The namespace of its own events, such as `web_socket`."""
+    id: str
+    """The field of each event, and of the opening payload, that names it."""
+    build: Callable[[_Model, OpenedEvents], _Value]
+    """Builds it from the opening payload and what registers its own events."""
 
 
 @final
@@ -207,12 +284,15 @@ class AsyncHandleHost(Protocol[_Id]):
         params: BaseModel,
         event: str,
         payload: type[_Model],
-        listener: AsyncListener[_Model],
+        listener: AsyncListener[Any],
+        opens: AsyncOpens[Any, Any] | None = None,
     ) -> Subscription:
         """Sends the listener's call `operation`; `listener` gets `event`'s payloads.
 
         The call is sent in the order the program called, with no await of
-        the program's: `on` is a plain method in both APIs (ADR 0081).
+        the program's: `on` is a plain method in both APIs (ADR 0081). With
+        `opens`, `event` opens a value whose own events the call also carries,
+        and `listener` gets that value in place of the payload.
         """
         ...
 
@@ -282,7 +362,8 @@ class HandleHost(Protocol[_Id]):
         params: BaseModel,
         event: str,
         payload: type[_Model],
-        listener: Listener[_Model],
+        listener: Listener[Any],
+        opens: Opens[Any, Any] | None = None,
     ) -> Subscription:
         """Sends the listener's call, as `AsyncHandleHost.listen` does."""
         ...

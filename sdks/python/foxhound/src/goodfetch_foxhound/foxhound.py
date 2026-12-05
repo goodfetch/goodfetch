@@ -477,7 +477,7 @@ class AsyncFoxhound(AsyncConnection):
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
-            recording: Response recording to replay or record (ADR 0105).
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 
@@ -948,7 +948,7 @@ class Foxhound(Connection):
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
-            recording: Response recording to replay or record (ADR 0105).
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 

@@ -159,6 +159,9 @@ pub(crate) struct Request<'a> {
     /// The Secret placeholders its header values and JSON body hold, whose
     /// values step 7 adds at each hop (ADR 0092).
     pub(crate) placeholders: Option<&'a Placeholders>,
+    /// Optional page response observer to notify of completed `page.request`
+    /// hops (e.g. Foxhound WARC capture under `warc.content: all`).
+    pub(crate) observer: Option<&'a crate::page_value::Observer>,
 }
 
 /// How a request's body is read, once its response arrived.
@@ -344,6 +347,7 @@ impl PendingBody {
                 );
                 record_hop(
                     self.caching.as_ref(),
+                    None,
                     &mut self.recording_request,
                     self.response.status,
                     raw_headers,
@@ -362,6 +366,7 @@ impl PendingBody {
                 if cut_after_sent_on(&error) {
                     record_hop(
                         self.caching.as_ref(),
+                        None,
                         &mut self.recording_request,
                         self.response.status,
                         raw_headers,
@@ -1280,14 +1285,15 @@ impl<'a> Load<'a> {
         }
     }
 
-    /// Captures the outgoing request for `mode: "record"` before it is sent on.
+    /// Captures the outgoing request for `mode: "record"` or the page's
+    /// response observer before it is sent on.
     fn capture_outgoing_request(
         &mut self,
         paused: &PausedRequest,
         navigation: &Navigation,
         command: &ContinueRequest,
     ) {
-        if self.sender.caching().is_some_and(|c| c.recording())
+        if (self.sender.caching().is_some_and(|c| c.recording()) || self.request.observer.is_some())
             && let Ok(parsed_url) = url::Url::parse(&navigation.url)
         {
             let headers = replay_headers(paused, command);
@@ -1301,7 +1307,8 @@ impl<'a> Load<'a> {
         }
     }
 
-    /// Records one completed or cut hop when the Run runs in `mode: "record"`.
+    /// Records one completed or cut hop when the Run runs in `mode: "record"`
+    /// or when a page response observer is attached.
     async fn record_hop(
         &mut self,
         status: u16,
@@ -1311,6 +1318,7 @@ impl<'a> Load<'a> {
     ) {
         record_hop(
             self.sender.caching(),
+            self.request.observer,
             &mut self.recording_request,
             status,
             headers,
@@ -1440,9 +1448,11 @@ fn within_limits(
         .map_err(|exceeded| exceeded.error())
 }
 
-/// Records one completed or cut hop when `caching` is in `mode: "record"`.
+/// Records one completed or cut hop when `caching` is in `mode: "record"` or
+/// when `observer` is attached.
 async fn record_hop(
     caching: Option<&Arc<Caching>>,
+    observer: Option<&crate::page_value::Observer>,
     recording_request: &mut Option<CacheRequest>,
     status: u16,
     headers: Vec<(String, String)>,
@@ -1452,9 +1462,10 @@ async fn record_hop(
     let Some(request) = recording_request.take() else {
         return;
     };
-    let Some(caching) = caching.filter(|c| c.recording()) else {
+    let caching_records = caching.filter(|c| c.recording());
+    if caching_records.is_none() && observer.is_none() {
         return;
-    };
+    }
     let headers = if truncated {
         headers
     } else {
@@ -1466,14 +1477,15 @@ async fn record_hop(
             })
             .collect()
     };
-    caching
-        .record(
-            request,
-            ResponseHead { status, headers },
-            Bytes::copy_from_slice(body),
-            truncated,
-        )
-        .await;
+    let head = ResponseHead { status, headers };
+    if let Some(observer) = observer {
+        observer.on_page_request(&request, &head, body, truncated);
+    }
+    if let Some(caching) = caching_records {
+        caching
+            .record(request, head, Bytes::copy_from_slice(body), truncated)
+            .await;
+    }
 }
 
 /// Logs a command for a paused request that went before it reached it.

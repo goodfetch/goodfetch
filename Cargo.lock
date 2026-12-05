@@ -3581,7 +3581,6 @@ dependencies = [
  "gungraun",
  "insta",
  "jiff 0.2.38",
- "libc",
  "mimalloc",
  "parquet",
  "pulldown-cmark",

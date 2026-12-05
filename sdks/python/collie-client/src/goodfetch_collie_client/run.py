@@ -1154,7 +1154,7 @@ class AsyncRun(AsyncRunMembers):
         """
         self._connection.ensure_owner("run.abort")
         warn_entry("run.abort", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        await self._closing.run(self._close, shield=True)
+        await self._closing.run(self._close)
         self._scope.raise_failures_within(None)
 
     async def _close(self) -> None:
@@ -1191,8 +1191,9 @@ class AsyncRun(AsyncRunMembers):
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        """Closes the Run."""
-        await self.close()
+        """Closes the Run, shielded so exiting on cancellation still aborts it."""
+        with anyio.CancelScope(shield=True):
+            await self.close()
 
 
 def explain_params(

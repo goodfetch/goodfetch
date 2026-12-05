@@ -78,6 +78,7 @@ describe(
         const giveUp = new AbortController();
         const givenUp = new Error("the program gave the start up");
         const slow = failure(collie.start({ runId: "slow", signal: giveUp.signal }));
+        // oxlint-disable-next-line vitest/no-restricted-vi-methods -- the Scripted engine is another process writing record.jsonl, with no in-process event.
         await vi.waitFor(
           () => {
             expect(

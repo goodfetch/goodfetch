@@ -724,6 +724,7 @@ describe(
 
       // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const connecting = failure(Collie.connect({ env, signal: aborting.signal }));
+      // oxlint-disable-next-line no-restricted-properties -- another process writes the pid file, with no in-process event.
       await expect.poll(() => existsSync(pidFile)).toBe(true);
       aborting.abort(reason);
       const error = await connecting;

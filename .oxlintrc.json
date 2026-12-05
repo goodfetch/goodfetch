@@ -25,7 +25,8 @@
         "mockObject": "Mocks owned code (ADR 0062); test through the interface with a local stand-in.",
         "spyOn": "Mocks owned code (ADR 0062); test through the interface with a local stand-in.",
         "stubGlobal": "Patches a global (ADR 0062); pass the value through an option instead.",
-        "stubEnv": "Patches the environment (ADR 0062); pass the environment map through an option instead."
+        "stubEnv": "Patches the environment (ADR 0062); pass the environment map through an option instead.",
+        "waitFor": "Polls in-process state (docs/testing/flaky-tests-and-live-checks.md); await the stand-in's signal instead, or disable with why no signal exists."
       }
     ],
     "vitest/no-standalone-expect": [
@@ -43,13 +44,77 @@
   },
   "overrides": [
     {
-      "files": [
-        "**/*.spec.ts",
-        "**/*.test.ts",
-        "**/*.test.tsx",
-        "**/tests/**/*.ts",
-        "**/tests/**/*.tsx"
-      ],
+      "files": ["**/*.test.ts", "**/*.test.tsx", "**/tests/**/*.ts", "**/tests/**/*.tsx"],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "property": "newContext",
+            "message": "Makes a context of its own, or an API request context (ADR 0068); take the context or request fixture of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "browser",
+            "property": "newPage",
+            "message": "Makes a context of its own (ADR 0068); take the page fixture, or call context.newPage()."
+          },
+          {
+            "property": "launchPersistentContext",
+            "message": "Makes a browser and context of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "property": "launch",
+            "message": "Starts a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright. A Node socket uses net.createConnection."
+          },
+          {
+            "property": "connectOverCDP",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "property": "waitForTimeout",
+            "message": "Sleeps (ADR 0068); wait with a web-first assertion or expect.poll."
+          },
+          {
+            "object": "Object",
+            "property": "defineProperty",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "object": "Object",
+            "property": "defineProperties",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "object": "Reflect",
+            "property": "defineProperty",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "property": "addCookies",
+            "message": "Writes a cookie the page did not set (ADR 0068); a test starts with no cookie."
+          },
+          {
+            "property": "setStorageState",
+            "message": "Writes cookies and storage the page did not set (ADR 0068); a test starts with none."
+          },
+          {
+            "object": "document",
+            "property": "cookie",
+            "message": "Touches a cookie in the page (ADR 0068); a test starts with no cookie."
+          },
+          {
+            "object": "expect",
+            "property": "poll",
+            "message": "Polls in-process state (docs/testing/flaky-tests-and-live-checks.md); await the stand-in's signal instead, or disable with why no signal exists."
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/*.spec.ts"],
       "rules": {
         "no-restricted-properties": [
           "error",
@@ -120,6 +185,7 @@
     "ci/proofs/**",
     "crates/goodfetch-clean-up-rules/stand-ins/**",
     "crates/goodfetch-clean-up-rules/consent/autoconsent/**",
-    "xtask/tests/fixtures/codegen-forms/forms.types.ts"
+    "xtask/tests/fixtures/codegen-forms/forms.types.ts",
+    "xtask/tests/fixtures/no-retry/src/sample.test.ts"
   ]
 }

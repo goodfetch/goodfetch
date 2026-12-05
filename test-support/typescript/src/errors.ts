@@ -111,6 +111,8 @@ export type TestSupportErrorCode =
   | "nothing_to_answer"
   /** A Scripted engine's script drops its Client where no other Client connects: only `goodfetch-scripted-engine`'s `websocket` mode takes one (ADR 0069). */
   | "drop_unsupported"
+  /** A Scripted engine's in-process play ended before `until()`'s predicate held (ADR 0069). */
+  | "play_ended"
   /** A Journey file cannot be read (ADR 0063). */
   | "journey_unreadable"
   /** A Journey file is not TOML, or fails `journeys/journey.schema.json` (ADR 0063). */

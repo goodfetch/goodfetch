@@ -23,6 +23,7 @@ const READ_DEADLINE_MS = 10_000;
  * `method`; it signals nothing, so the wait polls its record.
  */
 async function untilRead(home: string, method: string, count: number): Promise<void> {
+  // oxlint-disable-next-line vitest/no-restricted-vi-methods -- the Scripted engine is another process writing record.jsonl, with no in-process event.
   await vi.waitFor(
     () => {
       expect(scriptedEngineClientMethods(home).filter((read) => read === method)).toHaveLength(

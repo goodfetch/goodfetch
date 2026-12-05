@@ -398,6 +398,9 @@ pub(crate) enum Command {
     /// and passed in Phases 1–2 JUnit XMLs and validates Client conformance
     /// case logs.
     VerifyConformance(super::t3_verify::VerifyConformanceArguments),
+    /// Plans or executes the `T3` phase DAG (`serial`, `lanes`, or `lanes-fold`
+    /// with `PR-E` `fuzz-run` fold; ADR 0135 / ADR 0067, spec W2-D).
+    Schedule(super::t3_sched::ScheduleArguments),
 }
 
 /// Loads `T3State` from `path`, returning an empty default state when absent.
@@ -574,6 +577,9 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::VerifyConformance(args) => {
             return super::t3_verify::run_verify_conformance(&args, environment);
+        }
+        Command::Schedule(args) => {
+            return super::t3_sched::run_schedule(&args, environment);
         }
     }
     Ok(ExitCode::SUCCESS)

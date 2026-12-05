@@ -785,6 +785,7 @@ impl Sessions {
         }
         match page.life.end(&Ending::Closed(ClosedValue::Page))? {
             PageEffect::Close => {
+                page.owner.events().flush_observer().await;
                 page.driver.close().await;
                 // The close the engine sent is confirmed (P29).
                 let effect = page.life.end(&Ending::Destroyed)?;

@@ -24,7 +24,7 @@ import {
   recordingLogger,
   test,
 } from "@goodfetch/test-support";
-import { describe, expect, vi } from "vitest";
+import { describe, expect } from "vitest";
 import type { Collie } from "./collie.ts";
 import { connectOver } from "./testing.ts";
 
@@ -38,21 +38,52 @@ async function collieOn(
   return { collie, played };
 }
 
-/** A listener that throws on its first message, and whether it did. */
+/** A recorder for listener outputs with a signal once `count` items have arrived. */
+interface Recorder<T> {
+  readonly items: T[];
+  push(item: T): void;
+  at(count: number): Promise<void>;
+}
+
+function recorder<T>(): Recorder<T> {
+  const items: T[] = [];
+  const waiting: { readonly count: number; readonly resolve: () => void }[] = [];
+  return {
+    items,
+    push: (item) => {
+      items.push(item);
+      for (let index = waiting.length - 1; index >= 0; index -= 1) {
+        const waiter = waiting[index];
+        if (waiter !== undefined && items.length >= waiter.count) {
+          waiting.splice(index, 1);
+          waiter.resolve();
+        }
+      }
+    },
+    at: (count) => {
+      if (items.length >= count) return Promise.resolve();
+      return new Promise((resolve) => {
+        waiting.push({ count, resolve });
+      });
+    },
+  };
+}
+
+/** A listener that throws on its first message, and a signal that settles when it does. */
 function throwing(): {
   readonly listener: (message: ConsoleMessage) => void;
   readonly bug: Error;
-  threw(): boolean;
+  readonly threw: Promise<void>;
 } {
   const bug = new Error("the listener's bug");
-  let threw = false;
+  const { promise: threw, resolve: onThrew } = Promise.withResolvers<void>();
   return {
     bug,
+    threw,
     listener: () => {
-      threw = true;
+      onThrew();
       throw bug;
     },
-    threw: () => threw,
   };
 }
 
@@ -64,16 +95,15 @@ describe("a page's listeners", () => {
       const { collie, played } = await collieOn("page/listened.json");
       const run = await collie.start();
       const page = await run.newPage();
-      const texts: string[] = [];
+      const texts = recorder<string>();
 
       const consoleSubscription = page.on("console", (message) => {
         texts.push(message.text);
       });
       {
         using errors = page.on("pageerror", () => {});
-        await vi.waitFor(() => {
-          expect(texts).toEqual(["first", "second"]);
-        });
+        await texts.at(2);
+        expect(texts.items).toEqual(["first", "second"]);
         consoleSubscription.close();
         expect(errors).toBeDefined();
       }
@@ -114,9 +144,7 @@ describe("a page's listeners", () => {
       const failing = throwing();
 
       page.on("console", failing.listener);
-      await vi.waitFor(() => {
-        expect(failing.threw()).toBe(true);
-      });
+      await failing.threw;
       const refused = await failure(page.evaluate("1"));
       await page.close();
       await run.finish();
@@ -142,9 +170,7 @@ describe("a page's listeners", () => {
       const failing = throwing();
 
       page.on("console", failing.listener);
-      await vi.waitFor(() => {
-        expect(failing.threw()).toBe(true);
-      });
+      await failing.threw;
       const closing = await failure(page.close());
       const after = await failure(page.evaluate("1"));
       await page.close();
@@ -167,9 +193,7 @@ describe("a page's listeners", () => {
       const failing = throwing();
 
       page.on("console", failing.listener);
-      await vi.waitFor(() => {
-        expect(failing.threw()).toBe(true);
-      });
+      await failing.threw;
       const closing = await failure(run.close());
       await run.close();
       await collie.close();
@@ -189,15 +213,14 @@ describe("a page's listeners", () => {
       await run.newPage();
       const attempt = new AbortController();
       const page = pageOf(run, "page-1", "session-1", attempt.signal);
-      const texts: string[] = [];
+      const texts = recorder<string>();
 
       page.on("console", (message) => {
         texts.push(message.text);
       });
       page.on("pageerror", () => {});
-      await vi.waitFor(() => {
-        expect(texts).toEqual(["first", "second"]);
-      });
+      await texts.at(2);
+      expect(texts.items).toEqual(["first", "second"]);
       attempt.abort(new ClosedError("the attempt ended", {}));
       await run.finish();
       await collie.close();
@@ -212,8 +235,8 @@ describe("a page's listeners", () => {
 function listenToWebSockets(
   page: Page,
   received: (frame: WebSocketFrame) => void = () => {},
-): { readonly heard: string[]; readonly subscription: Subscription } {
-  const heard: string[] = [];
+): { readonly heard: Recorder<string>; readonly subscription: Subscription } {
+  const heard = recorder<string>();
   const subscription = page.on("websocket", (webSocket) => {
     const name = webSocket.url.slice(-1);
     heard.push(`${name} opened`);
@@ -253,14 +276,12 @@ describe("a page's WebSockets", () => {
       const page = await run.newPage();
 
       const { heard, subscription } = listenToWebSockets(page);
-      await vi.waitFor(() => {
-        expect(heard).toHaveLength(HEARD.length);
-      });
+      await heard.at(HEARD.length);
       subscription.close();
       await run.finish();
       await collie.close();
 
-      expect(heard).toEqual(HEARD);
+      expect(heard.items).toEqual(HEARD);
       expect(played.done()).toEqual({ kind: "finished" });
     },
   );
@@ -281,15 +302,13 @@ describe("a page's WebSockets", () => {
       });
       // The listener that threw on `b1` was removed, so `b2` reaches no one.
       const kept = HEARD.filter((line) => line !== "b received b2");
-      await vi.waitFor(() => {
-        expect(heard).toHaveLength(kept.length);
-      });
+      await heard.at(kept.length);
       const refused = await failure(page.evaluate("1"));
       subscription.close();
       await run.finish();
       await collie.close();
 
-      expect(heard).toEqual(kept);
+      expect(heard.items).toEqual(kept);
       expect(refused).toMatchObject({
         code: "listener_failed",
         details: { event: "web_socket.frame_received" },
@@ -308,15 +327,13 @@ describe("a Session's listeners", () => {
       const { collie, played } = await collieOn("page/session-listened.json");
       const run = await collie.start();
       const session = await run.newSession();
-      const pages: Page[] = [];
+      const pages = recorder<Page>();
 
       const subscription = session.on("page", (page) => {
         pages.push(page);
       });
-      await vi.waitFor(() => {
-        expect(pages).toHaveLength(1);
-      });
-      const [page] = pages;
+      await pages.at(1);
+      const [page] = pages.items;
       const value = await page?.evaluate("() => 1");
       subscription.close();
       await run.finish();
@@ -352,7 +369,7 @@ describe("a Session's listeners", () => {
     { tags: ["story:11-63", "error:listener_events_lost"] },
     async () => {
       const played = playScript("page/session-listener-lost-events.json");
-      const errors: { readonly message: string; readonly fields: unknown }[] = [];
+      const errors = recorder<{ readonly message: string; readonly fields: unknown }>();
       const logger: Logger = {
         level: "off",
         debug: () => {},
@@ -371,7 +388,7 @@ describe("a Session's listeners", () => {
       const otherSession = await run.newSession();
       const { promise: stalled, resolve: release } = Promise.withResolvers<void>();
       const stalledPages: Page[] = [];
-      const otherPages: Page[] = [];
+      const otherPages = recorder<Page>();
 
       stalledSession.on("page", async (page) => {
         stalledPages.push(page);
@@ -380,20 +397,16 @@ describe("a Session's listeners", () => {
       const other = otherSession.on("page", (page) => {
         otherPages.push(page);
       });
-      await vi.waitFor(() => {
-        expect(otherPages).toHaveLength(1);
-      });
+      await otherPages.at(1);
       expect(stalledPages).toHaveLength(1);
       release();
-      await vi.waitFor(() => {
-        expect(errors).toHaveLength(1);
-      });
+      await errors.at(1);
       other.close();
       await run.finish();
       await collie.close();
 
       expect(stalledPages).toHaveLength(2);
-      expect(errors[0]?.fields).toMatchObject({
+      expect(errors.items[0]?.fields).toMatchObject({
         event: "session.page",
         error: { code: "listener_events_lost", details: { event: "session.page", lost: 14 } },
       });
@@ -409,15 +422,13 @@ describe("a Session's listeners", () => {
       const run = await collie.start();
       const session = await run.newSession();
       const bug = new Error("the listener's bug");
-      let threw = false;
+      const { promise: threw, resolve: onThrew } = Promise.withResolvers<void>();
 
       session.on("page", () => {
-        threw = true;
+        onThrew();
         throw bug;
       });
-      await vi.waitFor(() => {
-        expect(threw).toBe(true);
-      });
+      await threw;
       const refused = await failure(session.pages());
       await session.close();
       await run.finish();

@@ -92,8 +92,8 @@ fn open_crash_db(vfs: &CrashVfs, db_path: &str, init: bool) -> Connection {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags_and_vfs(db_path, flags, vfs.name())
         .expect("open crash VFS database");
-    conn.execute_batch("PRAGMA journal_mode = WAL;")
-        .expect("enable WAL on crash VFS");
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")
+        .expect("enable WAL and FULL sync on crash VFS");
     if init {
         for stmt in TABLES.statements {
             conn.execute_batch(stmt).expect("create warc_files table");
@@ -256,7 +256,12 @@ proptest! {
                     let touched = runtime
                         .block_on(trace.warc_append(vec![exchange]))
                         .expect("warc_append succeeds");
-                    let sync_mode = if synced { "FULL" } else { "OFF" };
+                    // In WAL mode, synchronous = NORMAL leaves commits unsynced for
+                    // power-cut rollback without damaging the database (matching
+                    // RunState's BatchSync::Never); synchronous = OFF can corrupt
+                    // main-DB pages on a power cut and is only valid with RunState's
+                    // unclean-file discard mark.
+                    let sync_mode = if synced { "FULL" } else { "NORMAL" };
                     conn.execute_batch(&format!("PRAGMA synchronous = {sync_mode};"))
                         .expect("set synchronous mode");
                     let tx = conn.transaction().expect("begin tx");
@@ -300,9 +305,11 @@ proptest! {
                     dirty_warc = true;
                 }
                 Step::CrashAndResume(kind) => {
+                    // Crash the VFS before dropping the open connection so SQLite
+                    // cannot run a clean-close WAL checkpoint before the crash.
+                    let _ = vfs.crash(kind);
                     drop(trace);
                     drop(conn);
-                    let _ = vfs.crash(kind);
                     conn = after_crash(&vfs, db_path)
                         .expect("SQLite on CrashVfs must pass integrity_check after crash");
                     // Ensure table exists if an unsynced power cut rolled back before table creation synced.
@@ -326,9 +333,9 @@ proptest! {
         }
 
         // Final crash-and-resume check at the end of every generated sequence.
+        let _ = vfs.crash(CrashKind::Process);
         drop(trace);
         drop(conn);
-        let _ = vfs.crash(CrashKind::Process);
         conn = after_crash(&vfs, db_path).expect("final integrity_check after crash");
         for stmt in TABLES.statements {
             conn.execute_batch(stmt).expect("ensure warc_files table");

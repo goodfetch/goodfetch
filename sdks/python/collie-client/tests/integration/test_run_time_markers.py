@@ -56,7 +56,7 @@ from goodfetch_collie_client.generated.handles import Page, Session
 class Host:
     id = "page-1"
 
-    def listen(self, operation, params, event, payload, listener):
+    def listen(self, operation, params, event, payload, listener, opens=None):
         return None
 
 

@@ -3,11 +3,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use crate::git;
 use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
 use super::{
-    PoolJob, PoolSide, admission_filter, cargo_bench, cargo_bench_batches,
-    measure_at_once_with_workers, run_pool, size_limit, target_priority, target_tokens,
+    PoolJob, PoolSide, admission_filter, cargo_bench, cargo_bench_batches, has_valid_worktree,
+    is_clean_tree_at, measure_at_once_with_workers, move_tree, reference_tree,
+    remove_reference_tree, run_pool, size_limit, target_priority, target_tokens,
     verify_shadow_diff,
 };
 
@@ -593,4 +595,85 @@ fn cargo_bench_includes_feature_unifier_when_present_in_workspace() {
         vec!["goodfetch-frontier".to_owned()],
         "minimal workspace without {BENCH_FEATURE_UNIFIER_MANIFEST} must omit unifier: {minimal_args:?}"
     );
+}
+
+fn init_temp_repo(repo: &Path) -> String {
+    std::fs::create_dir_all(repo).expect("invariant: create repo dir");
+    git::text(repo, &["init", "--quiet"]).expect("invariant: git init");
+    git::text(repo, &["config", "user.name", "Test"]).expect("invariant: git config name");
+    git::text(repo, &["config", "user.email", "test@example.com"])
+        .expect("invariant: git config email");
+    git::text(repo, &["config", "commit.gpgsign", "false"]).expect("invariant: git config gpgsign");
+    std::fs::write(repo.join("README.md"), "hello\n").expect("invariant: write README");
+    git::text(repo, &["add", "README.md"]).expect("invariant: git add");
+    git::text(repo, &["commit", "--quiet", "-m", "initial"]).expect("invariant: git commit");
+    git::commit(repo, "HEAD").expect("invariant: resolve HEAD")
+}
+
+#[test]
+fn move_tree_recovers_from_dangling_gitdir_pointer() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let repo = temp.path().join("repo");
+    let head = init_temp_repo(&repo);
+
+    let tree = repo.join("target/perf-base-tree");
+    std::fs::create_dir_all(&tree).expect("invariant: create stale tree dir");
+    std::fs::write(
+        tree.join(".git"),
+        "gitdir: /nonexistent/goodfetch/.git/worktrees/perf-base-tree\n",
+    )
+    .expect("invariant: write dangling gitfile");
+    std::fs::write(tree.join("stale.txt"), "leftover\n").expect("invariant: write stale file");
+
+    assert!(
+        !has_valid_worktree(&tree),
+        "dangling gitdir pointer must not be treated as a valid worktree"
+    );
+    move_tree(&repo, &tree, &head).expect("move_tree must self-heal a dangling gitdir pointer");
+    assert!(has_valid_worktree(&tree));
+    assert!(is_clean_tree_at(&tree, &head));
+    assert!(!tree.join("stale.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(tree.join("README.md")).expect("invariant: read README"),
+        "hello\n"
+    );
+
+    // Reference tree removal must also self-heal a dangling gitfile.
+    let ref_tree = reference_tree(&repo);
+    std::fs::create_dir_all(&ref_tree).expect("invariant: create stale ref tree");
+    std::fs::write(
+        ref_tree.join(".git"),
+        "gitdir: /nonexistent/goodfetch/.git/worktrees/perf-reference-tree\n",
+    )
+    .expect("invariant: write dangling ref gitfile");
+    remove_reference_tree(&repo)
+        .expect("remove_reference_tree must self-heal a dangling gitdir pointer");
+    assert!(!ref_tree.exists());
+}
+
+#[test]
+fn move_tree_rejects_empty_git_dir_without_detaching_parent_repo() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let repo = temp.path().join("repo");
+    let head = init_temp_repo(&repo);
+    let parent_branch_before = git::text(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .expect("invariant: parent repo starts on a branch");
+
+    let tree = repo.join("target/perf-base-tree");
+    std::fs::create_dir_all(tree.join(".git")).expect("invariant: create empty .git dir");
+    std::fs::write(tree.join("stale.txt"), "leftover\n").expect("invariant: write stale file");
+
+    assert!(
+        !has_valid_worktree(&tree),
+        "empty .git directory must not pass has_valid_worktree via parent repo walk-up"
+    );
+    move_tree(&repo, &tree, &head)
+        .expect("move_tree must replace stale tree containing empty .git dir");
+    assert!(has_valid_worktree(&tree));
+    assert!(is_clean_tree_at(&tree, &head));
+    assert!(!tree.join("stale.txt").exists());
+
+    let parent_branch_after = git::text(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .expect("parent repo HEAD must remain attached to its branch");
+    assert_eq!(parent_branch_after.trim(), parent_branch_before.trim());
 }

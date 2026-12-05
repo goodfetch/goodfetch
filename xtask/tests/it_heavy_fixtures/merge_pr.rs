@@ -219,6 +219,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
              mkdir -p target/gate-evidence/001-quick && echo '<testsuites/>' >target/gate-evidence/001-quick/nextest.xml\n\
              printf '{{\"schema_version\":1,\"invocation_id\":\"001-quick\",\"step\":\"quick\",\"exit_status\":3,\"runners\":[{{\"runner\":\"nextest\",\"exit_status\":3,\"junit_paths\":[\"nextest.xml\"]}}],\"non_test_failures\":[]}}\\n' >target/gate-evidence/001-quick/manifest.json\n\
              mkdir -p target/steps/quick && echo 'a lint failed' >target/steps/quick/lint.log\n\
+             if [ -s \"{failing}\" ]; then cat \"{failing}\"; fi\n\
              echo 'a test failed'; exit 3\n\
            fi\n\
          fi\n\
@@ -2577,6 +2578,62 @@ fn merge_gate_writes_structured_failure_summary_on_red_gate() {
             && summary.contains("failing_tests:")
             && summary.contains("=== gate log (last 40 lines) ==="),
         "unexpected structured failure summary:\n{summary}"
+    );
+}
+
+#[test]
+fn merge_gate_summary_extracts_padded_nextest_counters_stress_retries_and_statuses() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(
+        stand_in.join("failing"),
+        concat!(
+            "     TIMEOUT [ 180.004s] ( 2742/13004) goodfetch-collie executable::daemon::tests::stop_retries\n",
+            "        FAIL [   1.234s] [ 1/12] (    1/21728) goodfetch-engine::it stress::concurrent_leases\n",
+            "  TRY 2 FAIL [   0.512s] (   12/100) goodfetch-page::it cdp::session_retry\n",
+            "   LEAK-FAIL [   0.900s] (  100/100) goodfetch-crawl warc::tests::leaked_child\n",
+            "        PASS [   0.010s] ( 2743/13004) goodfetch-engine::it should_not_appear\n",
+        ),
+    )
+    .unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(3), "{}{}", run.stdout, run.stderr);
+    let logs_dir = workspace.path().join(".git/goodfetch-gate-logs");
+    let summaries: Vec<PathBuf> = std::fs::read_dir(&logs_dir)
+        .expect("gate logs dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".summary.txt"))
+        .collect();
+    assert_eq!(summaries.len(), 1);
+    let summary = std::fs::read_to_string(&summaries[0]).expect("read summary");
+    let failing_section = summary
+        .split_once("failing_tests:\n")
+        .and_then(|(_, rest)| rest.split_once("\n\n==="))
+        .map_or_else(
+            || panic!("missing failing_tests section in summary:\n{summary}"),
+            |(section, _)| section,
+        );
+    for expected in [
+        "  - goodfetch-collie executable::daemon::tests::stop_retries",
+        "  - goodfetch-engine::it stress::concurrent_leases",
+        "  - goodfetch-page::it cdp::session_retry",
+        "  - goodfetch-crawl warc::tests::leaked_child",
+    ] {
+        assert!(
+            failing_section.contains(expected),
+            "expected `{expected}` in failing_tests section:\n{failing_section}"
+        );
+    }
+    assert!(
+        !failing_section.contains("should_not_appear"),
+        "PASS line must not appear in failing_tests:\n{failing_section}"
     );
 }
 

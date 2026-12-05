@@ -1,6 +1,8 @@
 # The test quarantine list (ADR 0064; TESTING.md, A flaky test found after
 # merge). Reviewed like code. Each flaky test found after merge gets one entry,
-# the same day, and leaves only through a fix that passes 200 runs. Every suite
+# the same day, and leaves only through a fix that passes its stratified exit
+# runs (50 lightweight / 20 heavy; ADR 0064 amended 2026-12-02 in #4368,
+# `xtask/src/stress.rs`). Every suite
 # command skips the listed tests (`xtask quarantine exclude`), the Quick suite
 # checks every entry (`xtask quarantine check`), and `xtask release` refuses
 # while any entry is left.

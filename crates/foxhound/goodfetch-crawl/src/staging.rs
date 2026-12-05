@@ -364,6 +364,18 @@ impl Staged {
     pub(crate) fn records(self) -> Checked {
         self.records
     }
+
+    /// The staged Records held in this attempt's staging, read without
+    /// committing (used by `crawl.run_handler`, ADR 0105).
+    pub(crate) fn pushed_records(&self) -> &[PushedRecord] {
+        self.records.records()
+    }
+
+    /// The staged Key-value store writes held in this attempt's staging, read
+    /// without committing (used by `crawl.run_handler`, ADR 0105).
+    pub(crate) fn staged_writes(&self) -> &[StagedWrite] {
+        &self.writes
+    }
 }
 
 impl std::fmt::Debug for Staging {

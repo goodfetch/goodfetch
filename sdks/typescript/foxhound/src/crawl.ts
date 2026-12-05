@@ -915,6 +915,7 @@ let datasetNamed: (crawl: Crawl, name: string) => Dataset<object, unknown> | und
 let declaredIn: (crawl: Crawl, label: Label<object | undefined>) => string;
 let checkStartable: (crawl: Crawl, seeds: readonly Seed[]) => void;
 let labelNamed: (crawl: Crawl, name: string) => Label<object | undefined> | undefined;
+let datasetsIn: (crawl: Crawl) => ReadonlyMap<string, Dataset<object, unknown>>;
 
 /**
  * A crawl's declaration (ADR 0093): its Labels, the handler of each, its
@@ -930,10 +931,12 @@ export class Crawl {
     declaredIn = (crawl, label) => crawl.#declared(label).label.name;
     checkStartable = (crawl, seeds) => crawl.#checkStartable(seeds);
     labelNamed = (crawl, name) => crawl.#labels.get(name)?.label;
+    datasetsIn = (crawl) => crawl.#datasetHandles;
   }
 
   readonly #labels = new Map<string, Declared>();
   readonly #datasets = new Map<string, DeclaredDataset>();
+  readonly #datasetHandles = new Map<string, Dataset<object, unknown>>();
   readonly #hooks: DeclaredHook[] = [];
 
   /**
@@ -1009,6 +1012,7 @@ export class Crawl {
         ...(options.key === undefined ? {} : { key: [...options.key] }),
       },
     });
+    this.#datasetHandles.set(name, dataset);
     return dataset;
   }
 
@@ -1385,6 +1389,79 @@ export async function readHookRecord(
   return isPlainObject(parsed.value)
     ? { ...undeclaredFields(dataset, schema, value), ...parsed.value }
     : parsed.value;
+}
+
+/**
+ * Validates that `label` belongs to `crawl` and has an attached handler, and
+ * returns the wire Label/Dataset maps and declared Dataset handles for
+ * `crawl.run_handler` (ADR 0105).
+ */
+export function runHandlerDeclaration(
+  crawl: Crawl,
+  label: Label<object | undefined>,
+): {
+  readonly labelName: string;
+  readonly labels: Readonly<Record<string, LabelDeclaration>>;
+  readonly datasets: Readonly<Record<string, DatasetDeclaration>>;
+  readonly datasetHandles: ReadonlyMap<string, Dataset<object, unknown>>;
+} {
+  const labelName = declaredIn(crawl, label);
+  if (handlerIn(crawl, labelName) === undefined) {
+    throw new LabelUnhandledError(`the Crawl attaches no handler to the Label ${labelName}`, {
+      fix: "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
+      details: { label: labelName },
+    });
+  }
+  const declared = declarationOf(crawl);
+  const datasets: Record<string, DatasetDeclaration> = {};
+  for (const dataset of declared.datasets ?? []) {
+    datasets[dataset.name] = dataset;
+  }
+  return {
+    labelName,
+    labels: declared.labels ?? {},
+    datasets,
+    datasetHandles: datasetsIn(crawl),
+  };
+}
+
+/** Whether `label` declares a Payload schema. */
+export function hasPayloadSchema(label: Label<object | undefined>): boolean {
+  return payloadSchemas.has(label);
+}
+
+/**
+ * Parses a staged Record returned by `crawl.run_handler` through `dataset`'s
+ * typed schema, keeping undeclared top-level fields (ADR 0103 and 0105).
+ */
+export async function parseStagedRecord<I extends object, O>(
+  dataset: Dataset<I, O>,
+  raw: unknown,
+  index: number,
+): Promise<O> {
+  const schema = recordSchemas.get(dataset);
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a Dataset with no schema returns Records as pushed JSON.
+  if (schema === undefined) return raw as O;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- staged Records are JSON objects.
+  const parsed = await parse(schema, raw as JSONObject);
+  if ("issues" in parsed) throw recordUnreadable(dataset.name, index + 1, parsed.issues);
+  const value =
+    isPlainObject(parsed.value) && isPlainObject(raw)
+      ? { ...undeclaredFields(dataset, schema, raw), ...parsed.value }
+      : parsed.value;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- parsed by the Dataset's own schema into `O`.
+  return value as O;
+}
+
+/** Builds a `dataset_unknown` error when a Dataset does not belong to `crawl`. */
+export function datasetUnknown(
+  dataset: Dataset<object, unknown>,
+  declared: readonly string[],
+): DatasetUnknownError {
+  return new DatasetUnknownError(`the Crawl does not declare the Dataset ${dataset.name}`, {
+    fix: "Use a Dataset declared on the same Crawl passed to `runHandler`.",
+    details: { dataset: dataset.name, declared: [...declared] },
+  });
 }
 
 /**

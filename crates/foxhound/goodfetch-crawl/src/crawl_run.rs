@@ -170,7 +170,7 @@ impl CrawlRun {
     /// The record of the Run whose `parts` the registry handed the crawl
     /// in `context`, delivering to the Sinks of `sinks` its `settings`
     /// name, which [`CrawlRun::started`] starts.
-    fn of(
+    pub(crate) fn of(
         parts: &RunParts,
         context: &CallContext,
         (sinks, settings): (Sinks, &Resolved),
@@ -517,6 +517,37 @@ impl CrawlRun {
             hand_over,
             pinned,
             context,
+        )
+    }
+
+    /// Serves a saved document on `tiers` for this Run (used by
+    /// `crawl.run_handler`, ADR 0105).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors FetchTiers::serve_saved while keeping BrowserRun encapsulated"
+    )]
+    pub(crate) fn serve_saved<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        tier: &'a HttpTier,
+        choice: &'a TierChoice,
+        hand_over: &'a Arc<HandOver>,
+        url: goodfetch_frontier::Url,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: bytes::Bytes,
+        origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    ) -> impl Future<Output = Result<PageId, goodfetch_fetch_tier::Stop>> + 'a {
+        tiers.serve_saved(
+            tier,
+            &self.browser,
+            choice,
+            hand_over,
+            url,
+            status,
+            headers,
+            body,
+            origin,
         )
     }
 

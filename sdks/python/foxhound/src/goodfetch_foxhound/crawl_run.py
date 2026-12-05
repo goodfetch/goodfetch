@@ -52,15 +52,19 @@ from goodfetch_collie_client.generated.handles import (
 )
 from goodfetch_collie_client.generated.models import (
     KeyValueStoreAttempt,
+    Lifecycle,
     NewSessionPageParams,
     PageAttempt,
     PageId,
     PageResponse,
+    Product,
+    RecordingMode,
     RunFinishParams,
     RunParams,
     RunStarted,
     RunStopParams,
     SessionId,
+    StartedAs,
 )
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
@@ -122,6 +126,8 @@ from goodfetch_foxhound.generated.models import (
     CrawlRequestHandleParams,
     CrawlRequestOutcome,
     CrawlRequestOutcomes,
+    CrawlRunHandlerParams,
+    CrawlRunHandlerResult,
     CrawlRunProgress,
     CrawlRunReport,
     CrawlStartParams,
@@ -165,13 +171,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
 
     from goodfetch_collie_client.connection import ClientConnection
-    from goodfetch_collie_client.generated.models import (
-        KeyValueStoreAttempt,
-        PageId,
-        Recording,
-        RunId,
-        SessionId,
-    )
+    from goodfetch_collie_client.generated.models import Recording, RunId
     from goodfetch_collie_client.handle import (
         AsyncHandleHost,
         AsyncListener,
@@ -284,13 +284,17 @@ class AsyncCrawlRun(AsyncRun):
         *,
         seeds: list[Enqueued] | None = None,
         detached: bool = False,
+        record_path: str | None = None,
+        hold: bool = True,
     ) -> None:
         """Takes its Connection, its start's answer, its crawl and the crawls' Runs.
 
         A code-free crawl has no crawl of the program's, and a `detached`
         start's Run outlives its program (ADR 0102).
         """
-        super().__init__(connection, started, detached=detached)
+        super().__init__(
+            connection, started, detached=detached, record_path=record_path
+        )
         self._client = connection
         self._crawl = crawl
         self._crawls = crawls
@@ -298,7 +302,8 @@ class AsyncCrawlRun(AsyncRun):
         self._attempts: set[_Attempt] = set()
         self._workers: WorkerPool | None = None
         self._stopping = False
-        crawls.hold(self, self._handle, self._handle_hook)
+        if hold:
+            crawls.hold(self, self._handle, self._handle_hook)
 
     def seeds(self) -> list[Enqueued]:
         """Each seed's original answer in order, with no round trip (ADR 0102).
@@ -2298,10 +2303,32 @@ class CrawlRuns:
         self._connection = connection
         self._runs: dict[str, tuple[AsyncCrawlRun, _Handle, _HandleHook]] = {}
         self._starting: set[anyio.Event] = set()
+        self._pending_run_handlers: dict[
+            str, tuple[AsyncCrawl | Crawl, PrivateLoop | None]
+        ] = {}
+        self._next_run_handler_id = 0
         self._reading: tuple[anyio.CancelScope, anyio.Event] | None = None
         """What stops the read its crawls' Runs hold, and when it stopped."""
         connection.serve("crawl_request.handle", self._served)
         connection.serve("crawl_hook.handle", self._served_hook)
+
+    async def run_handler(
+        self,
+        crawl: AsyncCrawl | Crawl,
+        params: CrawlRunHandlerParams,
+        *,
+        loop: PrivateLoop | None = None,
+    ) -> CrawlRunHandlerResult:
+        """Runs one ephemeral `crawl.run_handler` attempt on this Connection."""
+        self._next_run_handler_id += 1
+        request_id = f"run-handler-{self._next_run_handler_id}"
+        wire_params = params.model_copy(update={"request_id": request_id})
+        self._pending_run_handlers[request_id] = (crawl, loop)
+        try:
+            operations = AsyncFoxhoundOperations(self._connection)
+            return await operations.crawl_run_handler(wire_params)
+        finally:
+            self._pending_run_handlers.pop(request_id, None)
 
     async def start(
         self,
@@ -2372,8 +2399,10 @@ class CrawlRuns:
             None if isinstance(crawl, CrawlDeclaration | CrawlExtraction) else crawl
         )
 
-        def opened(started: RunStarted, seeds: list[Enqueued]) -> AsyncCrawlRun:
-            run = self._opened(served, detached, started, seeds)
+        def opened(
+            started: RunStarted, seeds: list[Enqueued], record_path: str | None
+        ) -> AsyncCrawlRun:
+            run = self._opened(served, detached, started, seeds, record_path)
             threaded.append(CrawlRun(loop, run))
             return run
 
@@ -2395,7 +2424,7 @@ class CrawlRuns:
     async def _start(
         self,
         crawl: AsyncCrawl | Crawl | CodeFreeCrawl,
-        opened: Callable[[RunStarted, list[Enqueued]], AsyncCrawlRun],
+        opened: Callable[[RunStarted, list[Enqueued], str | None], AsyncCrawlRun],
         *,
         seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None,
@@ -2444,8 +2473,19 @@ class CrawlRuns:
             fields["limits"] = run_limits
         if settings is not None:
             fields["settings"] = settings_on_wire(settings)
-        if recording is not None:
-            fields["recording"] = recording
+        prepared_recording, recording_bytes = await self._connection.prepare_recording(
+            recording
+        )
+        if prepared_recording is not None:
+            fields["recording"] = prepared_recording
+        if recording_bytes is not None:
+            fields["recording_bytes"] = recording_bytes
+        record_path = (
+            prepared_recording.path
+            if prepared_recording is not None
+            and prepared_recording.mode == RecordingMode.record
+            else None
+        )
         # The start carries the project file `connect()` read (ADR 0083).
         project = self._connection.project
         if project is not None:
@@ -2478,7 +2518,7 @@ class CrawlRuns:
             run = await self._connection.start_run(
                 "crawl.start",
                 start_crawl,
-                lambda started: opened(started, started_seeds),
+                lambda started: opened(started, started_seeds, record_path),
             )
         except BaseException:
             if pool is not None:
@@ -2533,9 +2573,16 @@ class CrawlRuns:
         detached: bool,
         started: RunStarted,
         seeds: list[Enqueued],
+        record_path: str | None = None,
     ) -> AsyncCrawlRun:
         return AsyncCrawlRun(
-            self._connection, started, crawl, self, seeds=seeds, detached=detached
+            self._connection,
+            started,
+            crawl,
+            self,
+            seeds=seeds,
+            detached=detached,
+            record_path=record_path,
         )
 
     async def _read(self, scope: anyio.CancelScope, ended: anyio.Event) -> None:
@@ -2584,6 +2631,31 @@ class CrawlRuns:
             RunNotFoundError: No crawl started on this Connection runs it.
         """
         request = result_of(CrawlRequestHandleParams, params)
+        pending = self._pending_run_handlers.pop(request.crawl_request.id, None)
+        if pending is not None:
+            crawl, loop = pending
+            started = RunStarted(
+                run_id=request.run_id,
+                started_as=StartedAs.new,
+                lifecycle=Lifecycle.running,
+                needs=Product.foxhound,
+            )
+            ephemeral = AsyncCrawlRun(
+                self._connection,
+                started,
+                crawl,
+                self,
+                seeds=[],
+                detached=True,
+                hold=False,
+            )
+            # Keep a reference to the sync CrawlRun wrapper while the
+            # handler runs so `_threaded[ephemeral]` stays alive.
+            sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
+            try:
+                return await ephemeral._handle(request, attempt)  # pyright: ignore[reportPrivateUsage]
+            finally:
+                del sync_wrapper
         run_id = request.run_id.root
         if run_id not in self._runs:
             # Its start's answer may not be read yet.

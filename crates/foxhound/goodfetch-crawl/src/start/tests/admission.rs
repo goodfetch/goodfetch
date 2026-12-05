@@ -1543,3 +1543,165 @@ fn a_replaying_crawl_reads_robots_txt_sitemaps_and_redirects_at_zero_delay() {
         "missing robots.txt must be listed as a miss while reading as no rules: {finished}"
     );
 }
+
+/// `crawl.start` opens replay bytes sent over the wire (`recording_bytes`,
+/// ADR 0105) once per Run without reading the engine's disk, supports empty
+/// `recording_bytes` for `TestEngine`'s default empty replay, reports
+/// `recorded_from`/`recorded_to`/`written_by`/`misses`, and refuses invalid
+/// Base64 with `recording_invalid`.
+#[test]
+fn crawl_start_replays_inline_recording_bytes_and_empty_replay_without_reading_disk() {
+    let env = TestEnv::new();
+    let warc = concat!(
+        "WARC/1.1\r\n",
+        "WARC-Type: warcinfo\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000011>\r\n",
+        "WARC-Date: 2020-01-05T09:00:00Z\r\n",
+        "Content-Type: application/warc-fields\r\n",
+        "Content-Length: 23\r\n\r\n",
+        "software: goodfetch/0.1\r\n\r\n",
+        "WARC/1.1\r\n",
+        "WARC-Type: response\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000012>\r\n",
+        "WARC-Date: 2020-01-05T09:00:01Z\r\n",
+        "WARC-Target-URI: https://inline.test/items?id=1\r\n",
+        "Content-Type: application/http; msgtype=response\r\n",
+        "Content-Length: 53\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>ok</p>\r\n\r\n",
+    );
+    let encoded = data_encoding::BASE64.encode(warc.as_bytes());
+
+    let (inline_finished, inline_outcomes, empty_finished, bad_start) = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| run_inline_replay_cases(client, &encoded).await,
+    );
+
+    let recording = &inline_finished["result"]["recording"];
+    assert_eq!(recording["mode"], json!("replay"));
+    assert_eq!(recording["file"], json!("/nonexistent/in-memory.warc"));
+    assert_eq!(recording["responses_used"], json!(1));
+    assert_eq!(recording["recorded_from"], json!("2020-01-05T09:00:01Z"));
+    assert_eq!(recording["recorded_to"], json!("2020-01-05T09:00:01Z"));
+    assert_eq!(recording["written_by"], json!("goodfetch/0.1"));
+    assert!(
+        recording["misses"]
+            .as_array()
+            .is_some_and(|misses| misses.contains(&json!("GET https://inline.test/items?id=2"))),
+        "missing URL must appear in recording.misses: {inline_finished}"
+    );
+
+    let outcomes = inline_outcomes["result"]["outcomes"].as_array().unwrap();
+    let missing_outcome = outcomes
+        .iter()
+        .find(|item| item["request"]["url"] == json!("https://inline.test/items?id=2"))
+        .expect("missing outcome");
+    assert_eq!(missing_outcome["kind"], json!("failed"));
+    assert_eq!(
+        missing_outcome["error"]["code"],
+        json!("response_not_recorded")
+    );
+    assert_eq!(missing_outcome["error"]["details"]["method"], json!("GET"));
+    assert_eq!(
+        missing_outcome["error"]["details"]["url"],
+        json!("https://inline.test/items?id=2")
+    );
+    assert_eq!(
+        missing_outcome["error"]["details"]["nearest"],
+        json!(["https://inline.test/items?id=1"])
+    );
+
+    assert_eq!(empty_finished["result"]["requests"]["failed"], json!(1));
+    assert!(
+        empty_finished["result"]["recording"]["misses"]
+            .as_array()
+            .is_some_and(|misses| misses.contains(&json!("GET https://any-site.test/page"))),
+        "empty replay must record miss for any site: {empty_finished}"
+    );
+    assert_eq!(
+        bad_start["error"]["data"]["code"],
+        json!("recording_invalid"),
+        "invalid Base64 must fail with recording_invalid: {bad_start}"
+    );
+}
+
+async fn run_inline_replay_cases(
+    client: &mut super::Client,
+    encoded: &str,
+) -> (Value, Value, Value, Value) {
+    let started = client
+        .call(
+            "crawl.start",
+            json!({
+                "run_id": "replay-inline-bytes",
+                "seeds": [
+                    seed("https://inline.test/items?id=1"),
+                    seed("https://inline.test/items?id=2"),
+                ],
+                "labels": { "page": {} },
+                "recording": { "mode": "replay", "path": "/nonexistent/in-memory.warc" },
+                "recording_bytes": encoded,
+            }),
+            &mut |_| Reply::Silent,
+        )
+        .await;
+    assert!(
+        started["result"].is_object(),
+        "crawl.start with recording_bytes failed: {started}"
+    );
+    let mut handler = |params: &Value| Reply::Records(vec![json!({ "page": page_of(params) })]);
+    let inline_finished = client
+        .call(
+            "run.finish",
+            json!({ "run_id": "replay-inline-bytes" }),
+            &mut handler,
+        )
+        .await;
+    let inline_outcomes = client
+        .call(
+            "run.outcomes",
+            json!({ "run_id": "replay-inline-bytes" }),
+            &mut |_| Reply::Silent,
+        )
+        .await;
+
+    let empty_started = client
+        .call(
+            "crawl.start",
+            json!({
+                "run_id": "replay-empty-bytes",
+                "seeds": [seed("https://any-site.test/page")],
+                "labels": { "page": {} },
+                "recording": { "mode": "replay", "path": "" },
+                "recording_bytes": "",
+            }),
+            &mut |_| Reply::Silent,
+        )
+        .await;
+    assert!(
+        empty_started["result"].is_object(),
+        "crawl.start with empty recording_bytes failed: {empty_started}"
+    );
+    let empty_finished = client
+        .call(
+            "run.finish",
+            json!({ "run_id": "replay-empty-bytes" }),
+            &mut handler,
+        )
+        .await;
+
+    let bad_start = client
+        .call(
+            "crawl.start",
+            json!({
+                "run_id": "replay-bad-base64",
+                "seeds": [seed("https://inline.test/items/1")],
+                "labels": { "page": {} },
+                "recording": { "mode": "replay", "path": "broken.warc" },
+                "recording_bytes": "!!!not-base64!!!",
+            }),
+            &mut |_| Reply::Silent,
+        )
+        .await;
+
+    (inline_finished, inline_outcomes, empty_finished, bad_start)
+}

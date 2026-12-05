@@ -416,6 +416,12 @@ pub struct CrawlStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub recording: Option<crate::run::Recording>,
+    /// The Response recording's bytes in Base64, when the SDK read the file on
+    /// the program's machine for `mode: "replay"` (ADR 0105); empty string for
+    /// a test engine's empty replay recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recording_bytes: Option<String>,
     /// Whether the Run outlives the Connection that started it (ADR 0102),
     /// as a Recipe's run does: only a code-free crawl with no Hook, started
     /// on a Daemon, detaches, and any other such start fails with

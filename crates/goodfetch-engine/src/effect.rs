@@ -64,7 +64,8 @@ use crate::run::{run_error, state_unavailable, unwritten};
 use crate::run_identity::RunIdentity;
 use crate::run_state::{RunState, RunStateError, Syncing};
 use crate::runs::{
-    ActiveEffects, ExternalDriverGuard, ExternalDrivers, RunError, RunParts, SendWindow,
+    ActiveEffects, ExternalDriverGuard, ExternalDrivers, ObservedEffect, ObservedEffectState,
+    RunError, RunParts, SendWindow,
 };
 use crate::settings::{RunSettings, get_or_default};
 use crate::staging::{AttemptWrites, Unstaged};
@@ -121,6 +122,9 @@ struct Book {
     /// Live count of `bodies.len()`, read in memory by the Response cache
     /// stage without locking `book` or touching run state (ADR 0140).
     active: ActiveEffects,
+    /// Optional per-declaration log enabled by `crawl.run_handler` (ADRs 0105
+    /// and 0106). `None` on normal Runs so they allocate nothing.
+    recorded: Option<Vec<ObservedEffect>>,
 }
 
 impl Book {
@@ -129,6 +133,13 @@ impl Book {
             bodies: Vec::new(),
             answered: Vec::new(),
             active,
+            recorded: None,
+        }
+    }
+
+    fn record_observed(&mut self, effect: ObservedEffect) {
+        if let Some(recorded) = &mut self.recorded {
+            recorded.push(effect);
         }
     }
 
@@ -146,6 +157,7 @@ impl Book {
     /// Whether it holds nothing a live caller needs.
     fn idle(&self) -> bool {
         self.bodies.is_empty()
+            && self.recorded.is_none()
             && self
                 .answered
                 .iter()
@@ -482,26 +494,7 @@ impl Effects {
         let mut book = run_shelf
             .free_key(identity, requested_namespace, &key, &owner, context)
             .await?;
-        let request = match &owner.attempt {
-            Some(attempt) => {
-                let request = attempt
-                    .writes
-                    .begin_effect(&attempt.id.crawl_request_id, attempt.id.lease_epoch)
-                    .map_err(unstaged)?;
-                if request.id.is_empty() || request.id != attempt.id.crawl_request_id {
-                    owner.end_effect();
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!(
-                            "attempt staging returned crawl request `{}` for attempt `{}`",
-                            request.id, attempt.id.crawl_request_id
-                        ),
-                    ));
-                }
-                Some(request)
-            }
-            None => None,
-        };
+        let request = begin_attempt_effect(&owner)?;
         let namespace = request
             .as_ref()
             .map_or("", |request| request.id.as_str())
@@ -542,7 +535,10 @@ impl Effects {
                     idempotency_key,
                 });
             }
-            Ok(other) => journal_answer(other, &key),
+            Ok(other) => {
+                record_declared_observed(&mut book, &key, &other);
+                journal_answer(other, &key)
+            }
             Err(error) => Err(error),
         };
         owner.end_effect();
@@ -591,49 +587,13 @@ impl Effects {
         );
         let (event, output, oversized) = ended(outcome, limit);
         let body = book.remove_body(at);
-        let judged = match apply(body.state(), event) {
-            Ok(Next::To(EffectState::Done)) => {
-                let performed_at = identity.point_in_time();
-                let masks = run.keys.secrets().mask().masks();
-                let output = output.map(|output| masks.json(&output, Scope::Kept));
-                state
-                    .write(move |connection| {
-                        done(connection, number, output.as_deref(), performed_at)
-                    })
-                    .await
-                    .map(|()| EffectClosed::Done { performed_at })
-                    .map_err(|error| unwritten(identity, &error, context))
-            }
-            Ok(Next::Dropped) => {
-                let sent = body.sent.is_some();
-                state
-                    .write_deferred(move |connection| drop_entry(connection, number))
-                    .await
-                    .map_err(|error| unwritten(identity, &error, context))
-                    .and_then(|()| match oversized {
-                        Some(size) if !sent => Err(output_invalid(&body.key, size, limit)),
-                        Some(_) | None => Ok(EffectClosed::Dropped { sent }),
-                    })
-            }
-            Ok(Next::To(EffectState::Uncertain)) => {
-                let (effect, reason) = body.uncertain(&entry, event);
-                state
-                    .write(move |connection| turn_uncertain(connection, number, reason))
-                    .await
-                    .map(|()| EffectClosed::Uncertain {
-                        effect: Box::new(effect),
-                        cause: oversized.map(|_| EFFECT_OUTPUT_INVALID.name.to_owned()),
-                    })
-                    .map_err(|error| unwritten(identity, &error, context))
-            }
-            Ok(next @ (Next::To(_) | Next::Unchanged)) => Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!(
-                    "the Effect journal judged the body of `{entry}` as {next:?}, which no close makes"
-                ),
-            )),
-            Err(refused) => Err(refusal(refused)),
-        };
+        let (judged, observed_on_close) = judge_close(
+            &run, &entry, number, &body, event, output, oversized, limit, context,
+        )
+        .await;
+        if let Some(observed) = observed_on_close {
+            book.record_observed(observed);
+        }
         body.owner.end_effect();
         if matches!(judged, Ok(EffectClosed::Done { .. })) {
             let namespace = body.namespace().to_owned();
@@ -729,10 +689,29 @@ impl Effects {
         {
             tracing::warn!(%error, run_id = %run.id(), "the Effects still running at the Run's end were not judged: their next declaration judges them");
         }
-        let cut = run_shelf.book.lock().await.judged(&entries);
+        let mut book = run_shelf.book.lock().await;
+        let cut = book.judged(&entries);
         for body in &cut {
+            if body.sent.is_some() && !body.repeatable {
+                book.record_observed(ObservedEffect {
+                    key: body.key.clone(),
+                    state: ObservedEffectState::Uncertain,
+                    sent: true,
+                    output: None,
+                    reason: Some(UncertainReason::Interrupted.as_str().to_owned()),
+                });
+            } else {
+                book.record_observed(ObservedEffect {
+                    key: body.key.clone(),
+                    state: ObservedEffectState::NotPerformed,
+                    sent: body.sent.is_some(),
+                    output: None,
+                    reason: None,
+                });
+            }
             body.owner.end_effect();
         }
+        drop(book);
         run_shelf.judged.notify_waiters();
     }
 
@@ -889,6 +868,48 @@ impl SendWindow for Effects {
             Ok(guard)
         })
     }
+
+    fn record_effects<'a>(
+        &'a self,
+        run: &'a RunIdentity,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner())).await;
+            let mut book = run_shelf.book.lock().await;
+            book.recorded = Some(Vec::new());
+        })
+    }
+
+    fn take_recorded_effects<'a>(
+        &'a self,
+        run: &'a RunIdentity,
+        state: &'a RunState,
+    ) -> Pin<Box<dyn Future<Output = Vec<ObservedEffect>> + Send + 'a>> {
+        Box::pin(async move {
+            self.settle_run((run, state), Some(run.clock().now())).await;
+            let Some(run_shelf) = self.shelf_of(run.id()).await else {
+                return Vec::new();
+            };
+            run_shelf
+                .book
+                .lock()
+                .await
+                .recorded
+                .take()
+                .unwrap_or_default()
+        })
+    }
+
+    fn clear_recorded_effects<'a>(
+        &'a self,
+        run: &'a RunId,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(run_shelf) = self.shelf_of(run).await {
+                run_shelf.book.lock().await.recorded = None;
+            }
+        })
+    }
 }
 
 /// The operations `effect.open` and `effect.close`, on `effects`.
@@ -1032,6 +1053,169 @@ async fn declared(
         })
         .await
         .map_err(|error| unwritten(run, &error, context))
+}
+
+fn begin_attempt_effect(owner: &Owner) -> Result<Option<CrawlRequestRef>, CallError> {
+    let Some(attempt) = &owner.attempt else {
+        return Ok(None);
+    };
+    let request = attempt
+        .writes
+        .begin_effect(&attempt.id.crawl_request_id, attempt.id.lease_epoch)
+        .map_err(unstaged)?;
+    if request.id.is_empty() || request.id != attempt.id.crawl_request_id {
+        owner.end_effect();
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!(
+                "attempt staging returned crawl request `{}` for attempt `{}`",
+                request.id, attempt.id.crawl_request_id
+            ),
+        ));
+    }
+    Ok(Some(request))
+}
+
+fn record_declared_observed(book: &mut Book, key: &str, declared: &Declared) {
+    let observed = match declared {
+        Declared::Journal { output, .. } => ObservedEffect {
+            key: key.to_owned(),
+            state: ObservedEffectState::Journal,
+            sent: false,
+            output: output
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+            reason: None,
+        },
+        Declared::Reconciled { .. } => ObservedEffect {
+            key: key.to_owned(),
+            state: ObservedEffectState::Reconciled,
+            sent: false,
+            output: None,
+            reason: None,
+        },
+        Declared::Uncertain(uncertain) => ObservedEffect {
+            key: key.to_owned(),
+            state: ObservedEffectState::Uncertain,
+            sent: false,
+            output: None,
+            reason: Some(uncertain.reason.clone()),
+        },
+        Declared::Perform { .. } | Declared::Refused(_) => return,
+    };
+    book.record_observed(observed);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper splitting effect.close state-transition judgment"
+)]
+async fn judge_close(
+    run: &RunParts,
+    entry: &str,
+    number: i64,
+    body: &Body,
+    event: EffectEvent,
+    output: Option<Value>,
+    oversized: Option<u64>,
+    limit: u64,
+    context: &CallContext,
+) -> (Result<EffectClosed, CallError>, Option<ObservedEffect>) {
+    let (identity, state) = (&run.identity, &run.state);
+    match apply(body.state(), event) {
+        Ok(Next::To(EffectState::Done)) => {
+            let performed_at = identity.point_in_time();
+            let masks = run.keys.secrets().mask().masks();
+            let output = output.map(|output| masks.json(&output, Scope::Kept));
+            let observed_output = output
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let wrote = state
+                .write(move |connection| done(connection, number, output.as_deref(), performed_at))
+                .await
+                .map(|()| EffectClosed::Done { performed_at })
+                .map_err(|error| unwritten(identity, &error, context));
+            let observed = wrote.is_ok().then(|| {
+                observed_closed(
+                    &body.key,
+                    ObservedEffectState::Performed,
+                    body.sent.is_some(),
+                    observed_output,
+                    None,
+                )
+            });
+            (wrote, observed)
+        }
+        Ok(Next::Dropped) => {
+            let sent = body.sent.is_some();
+            let dropped = state
+                .write_deferred(move |connection| drop_entry(connection, number))
+                .await
+                .map_err(|error| unwritten(identity, &error, context));
+            let observed = dropped.is_ok().then(|| {
+                observed_closed(
+                    &body.key,
+                    ObservedEffectState::NotPerformed,
+                    sent,
+                    None,
+                    None,
+                )
+            });
+            let judged = dropped.and_then(|()| match oversized {
+                Some(size) if !sent => Err(output_invalid(&body.key, size, limit)),
+                Some(_) | None => Ok(EffectClosed::Dropped { sent }),
+            });
+            (judged, observed)
+        }
+        Ok(Next::To(EffectState::Uncertain)) => {
+            let (effect, reason) = body.uncertain(entry, event);
+            let reason_text = effect.reason.clone();
+            let wrote = state
+                .write(move |connection| turn_uncertain(connection, number, reason))
+                .await
+                .map(|()| EffectClosed::Uncertain {
+                    effect: Box::new(effect),
+                    cause: oversized.map(|_| EFFECT_OUTPUT_INVALID.name.to_owned()),
+                })
+                .map_err(|error| unwritten(identity, &error, context));
+            let observed = wrote.is_ok().then(|| {
+                observed_closed(
+                    &body.key,
+                    ObservedEffectState::Uncertain,
+                    true,
+                    None,
+                    Some(reason_text),
+                )
+            });
+            (wrote, observed)
+        }
+        Ok(next @ (Next::To(_) | Next::Unchanged)) => (
+            Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "the Effect journal judged the body of `{entry}` as {next:?}, which no close makes"
+                ),
+            )),
+            None,
+        ),
+        Err(refused) => (Err(refusal(refused)), None),
+    }
+}
+
+fn observed_closed(
+    key: &str,
+    state: ObservedEffectState,
+    sent: bool,
+    output: Option<Value>,
+    reason: Option<String>,
+) -> ObservedEffect {
+    ObservedEffect {
+        key: key.to_owned(),
+        state,
+        sent,
+        output,
+        reason,
+    }
 }
 
 /// The answer to a declaration of `key` the journal answers itself.

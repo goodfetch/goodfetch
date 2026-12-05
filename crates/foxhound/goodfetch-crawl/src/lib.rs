@@ -41,6 +41,7 @@ mod push;
 mod redeclare;
 mod report;
 mod retry;
+mod run_handler;
 mod run_state;
 mod seeding;
 mod servable;

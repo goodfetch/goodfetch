@@ -3114,3 +3114,56 @@ journey = false
 not_journey = "part"
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1111
+title = "As a developer testing a crawl, I want Foxhound's `TestEngine` and `runHandler` to run one Label's handler on a saved document (inline or file) in Vitest, `node:test`, pytest with AnyIO, `unittest` and `cargo test`, returning staged Records parsed by their Dataset schema, enqueues, seeds, Key-value store writes, Effects and Usage even when the attempt ends early, so that I can unit-test crawl handlers offline in my own test runner (ADRs 0069, 0105; P31)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1112
+title = "As a developer testing a crawl, I want `runHandler` to return every typed `ended` kind (`returned`, `skipped`, `retry_requested`, `escalated`, `blocked`, `failed`, and an unknown kind kept as received) and throw `response_not_recorded`, `payload_invalid`, `label_unknown`, `label_unhandled` or `setting_invalid` when it cannot run the handler, so that attempt endings are assertions and invalid test setups fail clearly (ADRs 0079, 0093, 0105; K07, P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1113
+title = "As a developer testing a crawl, I want Foxhound's `TestEngine.start()` to run in a temporary Goodfetch home that closes its connection and removes its home on `await using`, `async with`, `with`, `close()` or scope end, so that tests leave no processes or files behind (ADRs 0069, 0105; P31)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1115
+title = "As a developer, I want `startCrawl(crawl, { seeds, recording: { mode: \"replay\", path } })` on the test engine to answer every request from the recording, with an empty recording when none is named, a request it lacks failing `response_not_recorded` with method, URL and the nearest recorded URLs, and the report's `recording.misses` empty on success, so that a test that would reach the network fails saying which address (ADR 0105; P55)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1116
+title = "As a developer, I want a replay to take no Politeness slot, delay or backoff, and the report's `recording` to give `recordedFrom`, `recordedTo` and the writing engine, age reported and never a failure, a refresh being a reviewed `record` Run, so that tests are fast and a stale recording is visible (ADRs 0086, 0105; K07)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1117
+title = "As a developer, I want a test engine to have no Model provider unless I register one, a model call failing `model_not_configured`, `settings: { plan: { frozen: true } }` to fail a missing step with `plan_step_missing`, and the Scripted model's `scriptedExtraction(data)` to answer an extraction, so that no test calls a real model (ADRs 0091, 0105; P03)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"

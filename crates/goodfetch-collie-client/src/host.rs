@@ -167,6 +167,17 @@ impl<Id> Host<Id> {
             call.on_settled(Box::new(move |outcome| {
                 Box::pin(async move { run.save_recording_on_end(outcome).await })
             }))
+        } else if self.value.is_none() && method == "run.report" {
+            let run = Arc::clone(&self.run);
+            call.on_settled(Box::new(move |outcome| {
+                Box::pin(async move {
+                    if outcome.is_ok() {
+                        run.save_recording_on_end(outcome).await
+                    } else {
+                        outcome
+                    }
+                })
+            }))
         } else {
             call
         }

@@ -176,6 +176,7 @@ use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuc
 use goodfetch_protocol::foxhound::progress::{HELD_DOMAINS, InFlightPhase, InFlightRequest};
 
 mod attempt;
+pub(crate) use attempt::status_failure;
 mod document_answer;
 mod failure;
 mod merged;
@@ -186,9 +187,10 @@ mod politeness;
 mod watch;
 mod websub;
 
+pub(crate) use attempt::run_hand_over;
 use attempt::{
     Answer, Attempt, Escalating, Handling, Lessons, Tiering, TransportSession, effect,
-    handler_lease, leased_count, run_hand_over,
+    handler_lease, leased_count,
 };
 use merged::merged;
 use pages::{Pages, Start};
@@ -1836,7 +1838,11 @@ pub(crate) async fn resume(
             parts
         }
     };
-    let egress = resumed_domain_policy(settings.resolved(), run.identity().id());
+    let replaying = context
+        .engine()
+        .recordings()
+        .is_replaying(run.identity().id());
+    let egress = resumed_domain_policy(settings.resolved(), run.identity().id(), replaying);
     let invariants = invariants.with_partition_router(crawls.router(run.identity().id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
     let code_free = CodeFree::of(code_free, &crawls, &tiers, run.identity());

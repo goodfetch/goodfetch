@@ -97,7 +97,7 @@ use crate::invariants::Invariants;
 use crate::labels;
 use crate::outcomes;
 use crate::partition::{MembershipWriter, PartitionRouter, PartitionStartOptions};
-use crate::policy::domain_policy;
+use crate::policy::crawl_domain_policy;
 use crate::push;
 use crate::redeclare::Redeclared;
 use crate::retry;
@@ -578,6 +578,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let sinks = runtime.sinks;
     let starting = tiers.clone();
     let serving = crawls.clone();
+    let run_handler_crawls = crawls.clone();
     let enqueuing = crawls.clone();
     let pushing = crawls.clone();
     let retrying = crawls.clone();
@@ -612,6 +613,10 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))
+        .with_handler(crate::run_handler::handler(
+            run_handler_crawls,
+            tiers.clone(),
+        ))
         .with_handler(enqueue::handler(enqueuing, tiers.clone()))
         .with_handler(push::handler(pushing))
         .with_handler(read_links)
@@ -890,7 +895,6 @@ async fn start_with_options(
         avoid_trap_links.clone(),
     )?
     .with_partition_router(unpacked.router.clone());
-    let egress = domain_policy(settings.resolved())?;
     let existing_seeds = schema_unchanged(
         &context,
         run_id.as_ref(),
@@ -903,7 +907,14 @@ async fn start_with_options(
     let seeds: Vec<Seed> = override_seeds.unwrap_or_else(|| params.seeds.iter().cloned().collect());
     let record_path = record_output_path(params.recording.as_ref());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
-    let replayed = open_replay(params.recording.as_ref(), settings.resolved(), &context).await?;
+    let replayed = open_replay(
+        params.recording.as_ref(),
+        params.recording_bytes.as_deref(),
+        settings.resolved(),
+        &context,
+    )
+    .await?;
+    let egress = crawl_domain_policy(settings.resolved(), replayed.is_some())?;
     let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
     let crawl = CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone());
     let hooks = params.hooks;
@@ -1060,8 +1071,12 @@ fn check_label_session_settings(
     Ok(())
 }
 
+/// Opens a replay Response recording from `recording_bytes` (Base64) or
+/// `recording_path` on disk, mapping invalid Base64 to `recording_invalid`
+/// and preserving `recording_path` even for 0-byte recordings (ADR 0105).
 async fn open_replay(
     recording: Option<&goodfetch_protocol::run::Recording>,
+    recording_bytes: Option<&str>,
     settings: &goodfetch_engine::settings::Resolved,
     context: &CallContext,
 ) -> Result<Option<goodfetch_engine::response_recording::Replayed>, CallError> {
@@ -1070,9 +1085,7 @@ async fn open_replay(
     else {
         return Ok(None);
     };
-    context
-        .engine()
-        .open_replay(&recording.path, settings)
+    crate::policy::open_replay_bytes_or_path(&recording.path, recording_bytes, settings, context)
         .await
         .map(Some)
 }

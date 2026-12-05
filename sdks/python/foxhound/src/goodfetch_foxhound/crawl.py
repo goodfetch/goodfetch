@@ -3701,3 +3701,95 @@ def read_record(dataset: Dataset[R], record: DatasetRecord[Any]) -> DatasetRecor
             },
         ) from None
     return cast("DatasetRecord[R]", record.model_copy(update={"value": value}))
+
+
+def run_handler_declaration(
+    crawl: AsyncCrawl | Crawl,
+    label: Label[Any],
+) -> tuple[
+    str,
+    dict[str, LabelDeclaration],
+    dict[str, DatasetDeclaration],
+    dict[str, Dataset[Any]],
+]:
+    """Validates `label` on `crawl` and returns wire maps for `crawl.run_handler`.
+
+    Raises:
+        LabelUnknownError: `label` does not belong to `crawl`.
+        LabelUnhandledError: `label` has no handler attached on `crawl`.
+    """
+    state = _crawls[crawl]
+    declared = state.declared(label)
+    if declared.handler is None:
+        raise LabelUnhandledError(
+            f"the Crawl attaches no handler to the Label {label.name}",
+            fix="Attach one with `@crawl.handle(label)`, or stop declaring the Label.",
+            details={"label": label.name},
+        )
+    labels, dataset_list = crawl_declaration(crawl)
+    datasets = {dataset.name: dataset for dataset in dataset_list}
+    return label.name, labels, datasets, dict(state.dataset_handles)
+
+
+def encode_handler_payload(
+    label: Label[Any],
+    label_name: str,
+    payload: object,
+) -> object:
+    """Encodes `payload` for `crawl.run_handler` against `label`'s codec.
+
+    Raises:
+        PayloadInvalidError: Passing a payload for a Label with none, omitting
+            a required payload, or passing a value rejected by the Label's schema.
+    """
+    codec = _payload_codecs.get(label)
+    if codec is None:
+        if payload is None:
+            return None
+        raise PayloadInvalidError(
+            f"The Label `{label_name}` declares no Payload, so passing a payload "
+            "is invalid.",
+            fix="Omit `payload` when calling `run_handler` for a Label without a "
+            "payload schema.",
+            details={"label": label_name, "issues": []},
+        )
+    encoded = _payload_field(label, payload)
+    return encoded.get("payload")
+
+
+def parse_staged_record(dataset: Dataset[R], raw: JSONValue, index: int) -> R:
+    """Parses one staged Record from `crawl.run_handler` through `dataset`'s schema.
+
+    Raises:
+        RecordInvalidError: The Dataset's schema rejects the staged Record.
+    """
+    codec = _record_codecs.get(dataset)
+    if codec is None:
+        return cast("R", raw)
+    try:
+        return cast("R", codec.decode(raw, keep_unknown=True))
+    except SchemaRejectedError as rejected:
+        issues = [(issue.path, issue.message) for issue in rejected.issues]
+        named = ", ".join(
+            f"{path or 'its root'}: {message}" for path, message in issues
+        )
+        raise RecordInvalidError(
+            f"the Dataset {dataset.name}'s staged Record {index} does not parse: "
+            + named,
+            fix="Match the Dataset's schema to the Records the handler pushes.",
+            details={
+                "dataset": dataset.name,
+                "records": [_invalid(index, issues).model_dump(mode="json")],
+            },
+        ) from None
+
+
+def dataset_unknown_error(
+    dataset: Dataset[Any], declared: Sequence[str]
+) -> DatasetUnknownError:
+    """Builds `DatasetUnknownError` when `dataset` does not belong to the crawl."""
+    return DatasetUnknownError(
+        f"the Crawl does not declare the Dataset {dataset.name}",
+        fix="Use a Dataset declared on the same Crawl passed to `run_handler`.",
+        details={"dataset": dataset.name, "declared": list(declared)},
+    )

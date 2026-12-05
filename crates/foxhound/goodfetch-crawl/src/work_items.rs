@@ -792,7 +792,7 @@ pub(crate) fn claim(connection: &Connection, claims: &[Claiming]) -> rusqlite::R
     Ok(unclaimed)
 }
 
-/// Parses a leased work-item row from the standard 15-column projection.
+/// Parses a leased work-item row from the standard 16-column projection.
 fn parse_leased_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Leased> {
     Ok(Leased {
         crawl_request: CrawlRequest {

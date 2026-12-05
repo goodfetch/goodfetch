@@ -449,6 +449,15 @@ class _AsyncHost(Generic[_Id]):
             self.run.state = "ended"
         if save_on_end is not None:
             await save_on_end()
+        elif (
+            self._value is None
+            and operation == "run.report"
+            and _says_ended(result)
+            and self.run.save_recording_on_end is not None
+        ):
+            save_on_report = self.run.save_recording_on_end
+            self.run.save_recording_on_end = None
+            await save_on_report()
         return result
 
     def read(

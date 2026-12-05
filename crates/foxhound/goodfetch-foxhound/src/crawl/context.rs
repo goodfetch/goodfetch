@@ -54,22 +54,6 @@ fn retry_requested(message: &str) -> Error {
     )
 }
 
-/// The `attempt_ended` of a call on an attempt that already ended.
-fn attempt_ended(attempt: &Attempt, reason: &'static str) -> Error {
-    Error::of_sdk(
-        &ATTEMPT_ENDED,
-        &format!(
-            "the attempt {} of the crawl request `{}` already ended ({reason})",
-            attempt.data.params.attempt, attempt.data.params.crawl_request.id
-        ),
-        "Make the call before the handler skips, retries or returns.",
-        &json!({
-            "crawl_request_id": &attempt.data.params.crawl_request.id,
-            "reason": reason,
-        }),
-    )
-}
-
 /// How a handler ended its attempt itself, which the serve answers
 /// whatever the handler then returned.
 #[derive(Clone, Debug)]
@@ -217,6 +201,22 @@ impl Attempt {
         }
     }
 
+    /// The `attempt_ended` of a call on an attempt that already ended.
+    fn ended_error(&self, reason: &'static str) -> Error {
+        Error::of_sdk(
+            &ATTEMPT_ENDED,
+            &format!(
+                "the attempt {} of the crawl request `{}` already ended ({reason})",
+                self.data.params.attempt, self.data.params.crawl_request.id
+            ),
+            "Make the call before the handler skips, retries or returns.",
+            &json!({
+                "crawl_request_id": &self.data.params.crawl_request.id,
+                "reason": reason,
+            }),
+        )
+    }
+
     /// How the handler ended the attempt itself, if it did.
     fn ending(&self) -> Option<Ending> {
         match self.ended.lock().as_ref() {
@@ -269,8 +269,8 @@ impl Attempt {
         let mut ended = self.ended.lock();
         let error = match (&*ended, &ending) {
             (None, Ending::RetryRequested(message)) => retry_requested(message),
-            (None, Ending::Skipped(_)) => attempt_ended(self, "skipped"),
-            (Some(existing), _) => attempt_ended(self, existing.reason()),
+            (None, Ending::Skipped(_)) => self.ended_error("skipped"),
+            (Some(existing), _) => self.ended_error(existing.reason()),
         };
         ended.get_or_insert(AttemptState::Explicit(ending));
         Box::new(error)
@@ -279,7 +279,7 @@ impl Attempt {
     /// `attempt_ended` once the attempt ended.
     fn ensure_running(&self) -> Result<(), Error> {
         match self.ended.lock().as_ref() {
-            Some(state) => Err(attempt_ended(self, state.reason())),
+            Some(state) => Err(self.ended_error(state.reason())),
             None => Ok(()),
         }
     }

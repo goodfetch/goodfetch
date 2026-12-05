@@ -5,20 +5,20 @@ expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap(
 {
   "collie": {
     "agent": {
-      "tool_count": 33,
-      "tools_list_bytes": 101362
+      "tool_count": 34,
+      "tools_list_bytes": 102270
     },
     "browser": {
-      "tool_count": 33,
-      "tools_list_bytes": 101362
+      "tool_count": 34,
+      "tools_list_bytes": 102270
     },
     "code": {
       "tool_count": 0,
       "tools_list_bytes": 36
     },
     "full": {
-      "tool_count": 86,
-      "tools_list_bytes": 228633
+      "tool_count": 87,
+      "tools_list_bytes": 229541
     },
     "run": {
       "tool_count": 22,
@@ -27,20 +27,20 @@ expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap(
   },
   "foxhound": {
     "agent": {
-      "tool_count": 33,
-      "tools_list_bytes": 101362
+      "tool_count": 34,
+      "tools_list_bytes": 102270
     },
     "browser": {
-      "tool_count": 33,
-      "tools_list_bytes": 101362
+      "tool_count": 34,
+      "tools_list_bytes": 102270
     },
     "code": {
       "tool_count": 0,
       "tools_list_bytes": 36
     },
     "full": {
-      "tool_count": 106,
-      "tools_list_bytes": 333630
+      "tool_count": 107,
+      "tools_list_bytes": 335074
     },
     "run": {
       "tool_count": 22,

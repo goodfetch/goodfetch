@@ -21,13 +21,93 @@ export type AbortedDiscoveryRequest = {
   url: string;
 };
 /**
- * The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
- * Group member.
+ * How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105).
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "AutoPartitions".
+ * via the `definition` "AttemptEnd".
  */
-export type AutoPartitions = "auto";
+export type AttemptEnd =
+  | {
+      kind: "returned";
+    }
+  | {
+      kind: "skipped";
+      /**
+       * The handler's own message, if any.
+       */
+      message?: string | null;
+      /**
+       * Why it was skipped.
+       */
+      reason: SkipReason;
+    }
+  | {
+      kind: "retry_requested";
+      /**
+       * The handler's own message, if any.
+       */
+      message?: string | null;
+    }
+  | {
+      /**
+       * The call name that triggered escalation (e.g. `screenshot`).
+       */
+      call: string;
+      kind: "escalated";
+    }
+  | {
+      /**
+       * Why the site refused it.
+       */
+      cause: BlockCause;
+      kind: "blocked";
+    }
+  | {
+      /**
+       * The failure details.
+       */
+      error: AttemptEndError;
+      kind: "failed";
+    }
+  | {
+      kind: "unknown";
+      /**
+       * The tag the engine sent.
+       */
+      tag: string;
+      [k: string]: unknown;
+    };
+/**
+ * Why a crawl request was skipped (ADRs 0079, 0093, 0107 and 0119).
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `out_of_scope`: A redirect left the crawl's scope.
+ * - `domain_policy`: A redirect or a Hook's rewrite reached a host the domain policy refuses.
+ * - `duplicate`: A URL rule merged it with a request already admitted.
+ * - `robots_txt`: The site's robots.txt refuses it.
+ * - `crawl_delay`: The site's Crawl-delay could not be kept.
+ * - `use_signals`: An AI-use signal refuses the Run's Purpose.
+ * - `hook`: A before-request Hook skipped it.
+ * - `handler`: Its handler skipped it.
+ * - `model_allowance`: The Run's Model allowance was reached.
+ * - `content_type`: Its response's content type is not one its Label takes.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SkipReason".
+ */
+export type SkipReason =
+  | "out_of_scope"
+  | "domain_policy"
+  | "duplicate"
+  | "robots_txt"
+  | "crawl_delay"
+  | "use_signals"
+  | "hook"
+  | "handler"
+  | "model_allowance"
+  | "content_type"
+  | (string & {});
 /**
  * Why a site refused a page (ADR 0035), on the wire as written.
  *
@@ -53,6 +133,14 @@ export type BlockCause =
   | "payment_required"
   | "consent_required"
   | (string & {});
+/**
+ * The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
+ * Group member.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "AutoPartitions".
+ */
+export type AutoPartitions = "auto";
 /**
  * A tier that fetches a crawl request's document (ADR 0020), from the
  * cheapest up.
@@ -328,36 +416,175 @@ export type NotAddedReason =
  */
 export type NothingCommitted = "none_pushed" | "none_kept" | "records_off";
 /**
- * Why a crawl request was skipped (ADRs 0079, 0093, 0107 and 0119).
- *
- * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
- *
- * - `out_of_scope`: A redirect left the crawl's scope.
- * - `domain_policy`: A redirect or a Hook's rewrite reached a host the domain policy refuses.
- * - `duplicate`: A URL rule merged it with a request already admitted.
- * - `robots_txt`: The site's robots.txt refuses it.
- * - `crawl_delay`: The site's Crawl-delay could not be kept.
- * - `use_signals`: An AI-use signal refuses the Run's Purpose.
- * - `hook`: A before-request Hook skipped it.
- * - `handler`: Its handler skipped it.
- * - `model_allowance`: The Run's Model allowance was reached.
- * - `content_type`: Its response's content type is not one its Label takes.
+ * A prior Effect journal answer seeded before a `crawl.run_handler` attempt
+ * runs (ADRs 0105 and 0106).
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "SkipReason".
+ * via the `definition` "PriorEffectAnswer".
  */
-export type SkipReason =
-  | "out_of_scope"
-  | "domain_policy"
-  | "duplicate"
-  | "robots_txt"
-  | "crawl_delay"
-  | "use_signals"
-  | "hook"
-  | "handler"
-  | "model_allowance"
-  | "content_type"
-  | (string & {});
+export type PriorEffectAnswer =
+  | {
+      kind: "journal";
+      /**
+       * The committed JSON output.
+       */
+      output: {
+        [k: string]: unknown;
+      };
+    }
+  | {
+      kind: "reconciled";
+    }
+  | {
+      kind: "uncertain";
+      /**
+       * Why it is uncertain (`failed_after_send`, `interrupted`, or
+       * `journal_incomplete`).
+       */
+      reason: string;
+    };
+/**
+ * One enqueue or `enqueueLinks` entry recorded during a `crawl.run_handler`
+ * attempt (ADR 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StagedEnqueue".
+ */
+export type StagedEnqueue = {
+  /**
+   * Target Label name, when given.
+   */
+  label?: string | null;
+  /**
+   * HTTP method when specified (e.g. `POST`).
+   */
+  method?: string | null;
+  /**
+   * Target Payload JSON value, when given.
+   */
+  payload?: {
+    [k: string]: unknown;
+  };
+} & StagedEnqueue1;
+export type StagedEnqueue1 =
+  | {
+      /**
+       * The crawl request's ID within the Run.
+       */
+      id: string;
+      kind: "added";
+      /**
+       * Its URL as parsed and resolved, the URL its handler receives.
+       */
+      url: string;
+    }
+  | {
+      kind: "not_added";
+      /**
+       * Why.
+       */
+      reason: NotAddedReason;
+      /**
+       * Its `href`, as written.
+       */
+      url: string;
+    }
+  | {
+      kind: "no_link";
+    }
+  | {
+      kind: "skipped_by_payload";
+      /**
+       * Its `href`, as written.
+       */
+      url: string;
+    };
+/**
+ * One Key-value store write staged during a `crawl.run_handler` attempt
+ * (ADR 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StagedKeyValueWrite".
+ */
+export type StagedKeyValueWrite =
+  | {
+      /**
+       * The key.
+       */
+      key: string;
+      kind: "set";
+      /**
+       * The JSON value written.
+       */
+      value: {
+        [k: string]: unknown;
+      };
+    }
+  | {
+      /**
+       * Base64-encoded bytes.
+       */
+      contentBase64: string;
+      /**
+       * Its content type.
+       */
+      contentType: string;
+      /**
+       * The key.
+       */
+      key: string;
+      kind: "set_bytes";
+    }
+  | {
+      /**
+       * The key.
+       */
+      key: string;
+      kind: "delete";
+    };
+/**
+ * One live seed (`addSeed` / `addSeeds`) recorded during a `crawl.run_handler`
+ * attempt (ADR 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "StagedSeed".
+ */
+export type StagedSeed = {
+  /**
+   * Target Label name, when given.
+   */
+  label?: string | null;
+  /**
+   * Target Payload JSON value, when given.
+   */
+  payload?: {
+    [k: string]: unknown;
+  };
+} & StagedSeed1;
+export type StagedSeed1 =
+  | {
+      /**
+       * The crawl request's ID within the Run.
+       */
+      id: string;
+      kind: "added";
+      /**
+       * Its URL as the WHATWG URL Standard parsed it, resolved against
+       * its base: the URL its handler receives.
+       */
+      url: string;
+    }
+  | {
+      kind: "not_added";
+      /**
+       * Why.
+       */
+      reason: NotAddedReason;
+      /**
+       * Its URL as it was given.
+       */
+      url: string;
+    };
 /**
  * Where a request in flight is.
  *
@@ -780,6 +1007,65 @@ export type SinkProbeOutcome =
  */
 export interface FoxhoundTypes {
   [k: string]: unknown;
+}
+/**
+ * One declared Effect observed during a `crawl.run_handler` attempt
+ * (ADRs 0105 and 0106).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "AttemptEffect".
+ */
+export interface AttemptEffect {
+  /**
+   * The Effect key.
+   */
+  key: string;
+  /**
+   * Its committed output, when `performed` or `journal`.
+   */
+  output?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Its uncertainty reason, when `uncertain`.
+   */
+  reason?: string | null;
+  /**
+   * Whether the Effect's body sent anything.
+   */
+  sent?: boolean;
+  /**
+   * How the declaration was answered (`performed`, `journal`, `reconciled`,
+   * `uncertain`, or `not_performed`).
+   */
+  state: string;
+}
+/**
+ * The error carried by [`AttemptEnd::Failed`] (ADR 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "AttemptEndError".
+ */
+export interface AttemptEndError {
+  /**
+   * The Error code (`handler_failed`, `response_not_ok`,
+   * `response_unavailable`, `browser_required`, `record_invalid`, etc.).
+   */
+  code: string;
+  /**
+   * The error's typed details map.
+   */
+  details?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The human-readable error message.
+   */
+  message: string;
+  /**
+   * Whether the error is retryable.
+   */
+  retryable?: boolean;
 }
 /**
  * What `attempt_ended` details: why the attempt ended (ADR 0093).
@@ -2084,6 +2370,188 @@ export interface CrawlRequestPushParams {
  */
 export interface CrawlRequestPushed {}
 /**
+ * What `crawl.run_handler` takes (ADR 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlRunHandlerParams".
+ */
+export interface CrawlRunHandlerParams {
+  /**
+   * Which attempt number this is (1 by default).
+   */
+  attempt?: number | null;
+  /**
+   * The crawl's declared Datasets, by name.
+   */
+  datasets?: {
+    [k: string]: DatasetDeclaration;
+  };
+  /**
+   * Request depth (0 by default).
+   */
+  depth?: number | null;
+  /**
+   * Prior Effect answers by Effect key (ADR 0106).
+   */
+  effects?: {
+    [k: string]: PriorEffectAnswer;
+  };
+  /**
+   * The target Label whose handler runs.
+   */
+  label: string;
+  /**
+   * The crawl's declared Labels, by name.
+   */
+  labels?: {
+    [k: string]: LabelDeclaration;
+  };
+  /**
+   * The request Payload, required when the Label declares a payload schema
+   * and forbidden when it does not.
+   */
+  payload?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Optional Response recording replayed for any further requests the
+   * handler makes, and for the document when `response` is absent.
+   */
+  recording?: Recording | null;
+  /**
+   * Base64 bytes of `recording` read on the program's machine (or empty
+   * string for an empty replay recording).
+   */
+  recordingBytes?: string | null;
+  /**
+   * Client-supplied correlation ID echoed in `crawl_request.id` on the
+   * `crawl_request.handle` request, so concurrent `crawl.run_handler` calls
+   * on one Connection route strictly to their own handler (ADR 0105).
+   */
+  requestId?: string | null;
+  /**
+   * Inline saved document response; when absent, the document is looked up
+   * in `recording`.
+   */
+  response?: SavedResponse | null;
+  /**
+   * Optional Run settings layered beneath Label settings.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The fetch tier to serve the document on (`http` by default, or the
+   * Label's forced `fetch.tier`).
+   */
+  tier?: FetchTier | null;
+  /**
+   * The request URL.
+   */
+  url: string;
+}
+/**
+ * One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
+ * and the settings its requests take over the Run's.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "LabelDeclaration".
+ */
+export interface LabelDeclaration {
+  /**
+   * The JSON Schema its requests' Payloads are checked against, the
+   * side the program's schema parses from; none takes any Payload.
+   */
+  payload?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Its settings, nested by key: those whose scopes include `label`
+   * (ADR 0093), such as `fetch.tier`, `session.page_check`, which judges
+   * its pages in place of the Run's, and `session.source`, which gives
+   * the Label a Session pool of its own; any other key is refused with
+   * `setting_not_applicable`.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * A saved HTTP response handed directly to `crawl.run_handler` (ADR 0105),
+ * shaped like `route.fulfill`: no request leaves the engine.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "SavedResponse".
+ */
+export interface SavedResponse {
+  /**
+   * UTF-8 response body text.
+   */
+  body?: string | null;
+  /**
+   * Base64-encoded raw response body bytes (used for binary or file reads).
+   */
+  bodyBase64?: string | null;
+  /**
+   * Convenience `Content-Type` header value when not already in `headers`.
+   */
+  contentType?: string | null;
+  /**
+   * Response headers as name-value pairs.
+   */
+  headers?: {
+    [k: string]: string;
+  };
+  /**
+   * The HTTP status code; 200 when omitted.
+   */
+  status?: number;
+}
+/**
+ * What `crawl.run_handler` answers (ADR 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlRunHandlerResult".
+ */
+export interface CrawlRunHandlerResult {
+  /**
+   * Every Effect declared during the attempt.
+   */
+  effects?: AttemptEffect[];
+  /**
+   * How the attempt ended.
+   */
+  ended: AttemptEnd;
+  /**
+   * Every enqueue and `enqueueLinks` answer recorded during the attempt.
+   */
+  enqueued?: StagedEnqueue[];
+  /**
+   * Every Key-value store write staged during the attempt.
+   */
+  keyValueWrites?: StagedKeyValueWrite[];
+  /**
+   * Every Record staged by `ctx.push`, grouped by Dataset name, kept even
+   * when the attempt ended early.
+   */
+  records?: {
+    [k: string]: unknown[];
+  };
+  /**
+   * Every live seed (`addSeed` / `addSeeds`) answer recorded during the
+   * attempt.
+   */
+  seeds?: StagedSeed[];
+  /**
+   * The fetch tier the attempt ran on.
+   */
+  tier: FetchTier;
+  /**
+   * Resource and model usage of the attempt's Run.
+   */
+  usage: RunUsage;
+}
+/**
  * A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part
  * no area supplied being absent.
  *
@@ -2997,6 +3465,12 @@ export interface CrawlStartParams {
    */
   recording?: Recording | null;
   /**
+   * The Response recording's bytes in Base64, when the SDK read the file on
+   * the program's machine for `mode: "replay"` (ADR 0105); empty string for
+   * a test engine's empty replay recording.
+   */
+  recordingBytes?: string | null;
+  /**
    * The Run's ID, as `run.start` takes it.
    */
   runId?: string | null;
@@ -3014,32 +3488,6 @@ export interface CrawlStartParams {
    * The Run's opaque tags.
    */
   tags?: Tags;
-}
-/**
- * One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
- * and the settings its requests take over the Run's.
- *
- * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
- * via the `definition` "LabelDeclaration".
- */
-export interface LabelDeclaration {
-  /**
-   * The JSON Schema its requests' Payloads are checked against, the
-   * side the program's schema parses from; none takes any Payload.
-   */
-  payload?: {
-    [k: string]: unknown;
-  };
-  /**
-   * Its settings, nested by key: those whose scopes include `label`
-   * (ADR 0093), such as `fetch.tier`, `session.page_check`, which judges
-   * its pages in place of the Run's, and `session.source`, which gives
-   * the Label a Session pool of its own; any other key is refused with
-   * `setting_not_applicable`.
-   */
-  settings?: {
-    [k: string]: unknown;
-  };
 }
 /**
  * What `crawl.start` answers: the Run it started or reopened, and each

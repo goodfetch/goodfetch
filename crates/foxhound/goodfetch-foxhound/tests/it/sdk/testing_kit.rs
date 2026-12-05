@@ -1,0 +1,1484 @@
+//! Foxhound's testing kit (`TestEngine` and `run_handler`, issue #1501, ADR 0105).
+#![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "integration tests cover related acceptance cases in one shared TestEngine"
+)]
+
+use std::collections::BTreeMap;
+use std::time::{Duration, UNIX_EPOCH};
+
+use goodfetch_foxhound::settings::{Settings, egress, fetch, politeness};
+use goodfetch_foxhound::testing::{
+    AttemptEnd, HandlerInput, SavedResponse, StagedKeyValueWrite, TestEngine, TestEngineOptions,
+};
+use goodfetch_foxhound::{
+    ConnectOptions, Crawl, CrawlContext, DatasetDeclaration, ErrorCode, FetchTier, FieldLocator,
+    FieldTransform, Foxhound, LabelDeclaration, ListField, PageField, Recording, Schema, Seed,
+    SkipReason, ValueField, blocking, error_code, schemars,
+};
+use goodfetch_protocol::foxhound::outcomes::Ending;
+use goodfetch_protocol::result_document::OracleOutcome;
+use goodfetch_protocol::run::Lifecycle;
+use goodfetch_test_support::{
+    ProvingGround, ReceivedRequests, TestEnv, ToolStatus, real_time_runtime,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::catalog::{SEED as CATALOG_SEED, TASK as CATALOG_TASK, catalog, judged, products_json};
+use super::crawl::options as site_connect_options;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+struct Product {
+    id: String,
+    name: String,
+    price: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+struct PagePayload {
+    page: u32,
+}
+
+const CATALOG_HTML: &str = r#"<!doctype html>
+<html>
+  <body>
+    <ul class="products">
+      <li class="product" data-id="sku-1"><a href="/p/1">Alpha</a><span class="price">$12.50</span></li>
+      <li class="product" data-id="sku-2"><a href="/p/2">Beta</a><span class="price">$19.95</span></li>
+    </ul>
+    <a rel="next" href="/catalog?page=2">Next</a>
+  </body>
+</html>"#;
+
+fn test_options(env: &TestEnv) -> TestEngineOptions {
+    let mut opts_env = env.env_os();
+    if let Ok(cache) = goodfetch_test_support::browser_cache(env) {
+        opts_env.insert(
+            std::ffi::OsString::from("GOODFETCH_BROWSERS_PATH"),
+            cache.into_os_string(),
+        );
+    }
+    TestEngineOptions::new().env(opts_env)
+}
+
+/// Covers: story:11-1111, operation:crawl.run_handler
+#[test]
+fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_staged_outputs() {
+    let env = TestEnv::new();
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let fixture_path = fixture_dir.path().join("catalog.html");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync test fixture write before starting the Tokio runtime"
+    )]
+    std::fs::write(&fixture_path, CATALOG_HTML).unwrap();
+
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+
+        let mut crawl = Crawl::new();
+        let listing = crawl.label::<()>("listing").unwrap();
+        let products = crawl
+            .dataset(DatasetDeclaration::<Product>::new("products").schema(&Schema::derived()))
+            .unwrap();
+        let listing_for_handler = listing.clone();
+        let products_for_handler = products.clone();
+        crawl
+            .handle(&listing, move |ctx: CrawlContext<()>| {
+                let listing = listing_for_handler.clone();
+                let products = products_for_handler.clone();
+                async move {
+                    let css_value = |selector: &str, attribute: Option<&str>| ValueField {
+                        locator: FieldLocator::Css {
+                            selector: selector.to_owned(),
+                        },
+                        fallbacks: Vec::new(),
+                        attribute: attribute.map(str::to_owned),
+                        matched: None,
+                        transform: FieldTransform::default(),
+                    };
+                    let fields = BTreeMap::from([
+                        (
+                            "ids".to_owned(),
+                            PageField::List(ListField {
+                                list: css_value("li.product", Some("data-id")),
+                            }),
+                        ),
+                        (
+                            "names".to_owned(),
+                            PageField::List(ListField {
+                                list: css_value("li.product a", None),
+                            }),
+                        ),
+                        (
+                            "prices".to_owned(),
+                            PageField::List(ListField {
+                                list: css_value("li.product span.price", None),
+                            }),
+                        ),
+                        (
+                            "next".to_owned(),
+                            PageField::Value(css_value("a[rel=next]", Some("href"))),
+                        ),
+                    ]);
+                    let read = ctx.page()?.read(fields).await?.into_inner();
+                    let ids = read.values["ids"].as_array().unwrap();
+                    let names = read.values["names"].as_array().unwrap();
+                    let prices = read.values["prices"].as_array().unwrap();
+                    for ((id, name), price) in ids.iter().zip(names).zip(prices) {
+                        ctx.push(
+                            &products,
+                            &Product {
+                                id: id.as_str().unwrap().to_owned(),
+                                name: name.as_str().unwrap().to_owned(),
+                                price: price.as_str().unwrap().trim_start_matches('$').to_owned(),
+                            },
+                        )
+                        .await?;
+                    }
+                    if let Some(next) = read.values["next"].as_str() {
+                        ctx.enqueue(next, &listing, ()).await?;
+                    }
+                    ctx.run()
+                        .add_seed(Seed::new("https://shop.test/featured", &listing, ()))
+                        .await?;
+                    ctx.run()
+                        .key_value_store()
+                        .set("last_url", &json!(ctx.url()))
+                        .await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let inline_result = engine
+            .run_handler(
+                &crawl,
+                &listing,
+                HandlerInput::new("https://shop.test/catalog").response(SavedResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    body: Some(CATALOG_HTML.to_owned()),
+                    body_base64: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(inline_result.ended(), &AttemptEnd::Returned);
+        assert_eq!(inline_result.tier(), &FetchTier::Http);
+        assert_eq!(
+            inline_result.records(&products).unwrap(),
+            vec![
+                Product {
+                    id: "sku-1".to_owned(),
+                    name: "Alpha".to_owned(),
+                    price: "12.50".to_owned(),
+                },
+                Product {
+                    id: "sku-2".to_owned(),
+                    name: "Beta".to_owned(),
+                    price: "19.95".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(inline_result.enqueued().len(), 1);
+        assert_eq!(inline_result.usage().model.counts.calls, 0);
+        assert_eq!(inline_result.seeds().len(), 1);
+        assert_eq!(
+            inline_result.key_value_writes(),
+            &[StagedKeyValueWrite::Set {
+                key: "last_url".to_owned(),
+                value: json!("https://shop.test/catalog"),
+            }]
+        );
+
+        let file_result = engine
+            .run_handler(
+                &crawl,
+                &listing,
+                HandlerInput::new("https://shop.test/catalog").response_file(&fixture_path),
+            )
+            .await
+            .unwrap();
+        assert_eq!(file_result.ended(), &AttemptEnd::Returned);
+        assert_eq!(
+            file_result.records(&products).unwrap(),
+            inline_result.records(&products).unwrap()
+        );
+
+        // Staged Records and KV writes are kept even when the attempt ends early.
+        let mut early_crawl = Crawl::new();
+        let early_label = early_crawl.label::<()>("early").unwrap();
+        let early_ds = early_crawl
+            .dataset(
+                DatasetDeclaration::<Product>::new("early_products").schema(&Schema::derived()),
+            )
+            .unwrap();
+        let early_ds_h = early_ds.clone();
+        let early_label_h = early_label.clone();
+        early_crawl
+            .handle(&early_label, move |ctx: CrawlContext<()>| {
+                let ds = early_ds_h.clone();
+                let label = early_label_h.clone();
+                async move {
+                    ctx.push(
+                        &ds,
+                        &Product {
+                            id: "partial-1".to_owned(),
+                            name: "Kept".to_owned(),
+                            price: "1.00".to_owned(),
+                        },
+                    )
+                    .await?;
+                    ctx.enqueue("https://shop.test/early/next", &label, ())
+                        .await?;
+                    ctx.run()
+                        .add_seed(Seed::new("https://shop.test/early/seed", &label, ()))
+                        .await?;
+                    ctx.run()
+                        .key_value_store()
+                        .set("early_key", &json!({ "ok": true }))
+                        .await?;
+                    Err(ctx.skip("ended early"))
+                }
+            })
+            .unwrap();
+        let early = engine
+            .run_handler(
+                &early_crawl,
+                &early_label,
+                HandlerInput::new("https://shop.test/early").response(SavedResponse {
+                    body: Some("<p>hi</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            early.ended(),
+            AttemptEnd::Skipped {
+                reason: SkipReason::Handler,
+                message: Some(msg),
+            } if msg == "ended early"
+        ));
+        assert_eq!(early.records(&early_ds).unwrap().len(), 1);
+        assert_eq!(early.enqueued().len(), 1);
+        assert_eq!(early.seeds().len(), 1);
+        assert_eq!(
+            early.key_value_writes(),
+            &[StagedKeyValueWrite::Set {
+                key: "early_key".to_owned(),
+                value: json!({ "ok": true }),
+            }]
+        );
+
+        engine.close().await.unwrap();
+    });
+}
+
+/// Covers: story:11-1112
+#[test]
+fn run_handler_produces_every_ended_kind_unknown_round_trip_and_throws_setup_errors() {
+    let env = TestEnv::new();
+
+    // Unknown AttemptEnd kind round-trips as received (ADR 0079).
+    let raw_unknown = json!({ "kind": "future_ending", "extra": 42 });
+    let decoded: AttemptEnd = serde_json::from_value(raw_unknown.clone()).unwrap();
+    assert_eq!(decoded.kind(), "future_ending");
+    let reencoded = serde_json::to_value(&decoded).unwrap();
+    assert_eq!(reencoded, raw_unknown);
+
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let ok_html = SavedResponse {
+            body: Some("<html><body>ok</body></html>".to_owned()),
+            content_type: Some("text/html".to_owned()),
+            ..SavedResponse::default()
+        };
+
+        let mut crawl = Crawl::new();
+        let skipped = crawl.label::<()>("skipped").unwrap();
+        let retried = crawl.label::<()>("retried").unwrap();
+        let escalated = crawl.label::<()>("escalated").unwrap();
+        let forced_http = crawl
+            .label(
+                LabelDeclaration::<()>::new("forced_http")
+                    .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+            )
+            .unwrap();
+        let failing = crawl.label::<()>("failing").unwrap();
+        let unhandled = crawl.label::<()>("unhandled").unwrap();
+        let with_payload = crawl
+            .label(LabelDeclaration::<PagePayload>::new("with_payload").payload(&Schema::derived()))
+            .unwrap();
+
+        crawl
+            .handle(&skipped, |ctx: CrawlContext<()>| async move {
+                Err(ctx.skip("duplicate item"))
+            })
+            .unwrap();
+        crawl
+            .handle(&retried, |ctx: CrawlContext<()>| async move {
+                Err(ctx.retry("try later"))
+            })
+            .unwrap();
+        crawl
+            .handle(&escalated, |ctx: CrawlContext<()>| async move {
+                let _ = ctx.page()?.evaluate("() => 1").await?;
+                Ok(())
+            })
+            .unwrap();
+        crawl
+            .handle(&forced_http, |ctx: CrawlContext<()>| async move {
+                let _ = ctx.page()?.evaluate("() => 1").await?;
+                Ok(())
+            })
+            .unwrap();
+        crawl
+            .handle(&failing, |_ctx: CrawlContext<()>| async move {
+                Err("boom from handler".into())
+            })
+            .unwrap();
+        crawl
+            .handle(&with_payload, |_ctx: CrawlContext<PagePayload>| async move {
+                Ok(())
+            })
+            .unwrap();
+
+        // skipped
+        let res = engine
+            .run_handler(
+                &crawl,
+                &skipped,
+                HandlerInput::new("https://shop.test/s").response(ok_html.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            res.ended(),
+            AttemptEnd::Skipped {
+                reason: SkipReason::Handler,
+                message: Some(msg),
+            } if msg == "duplicate item"
+        ));
+
+        // retry_requested
+        let res = engine
+            .run_handler(
+                &crawl,
+                &retried,
+                HandlerInput::new("https://shop.test/r").response(ok_html.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            res.ended(),
+            AttemptEnd::RetryRequested { message: Some(msg) } if msg == "try later"
+        ));
+
+        // escalated naming evaluate (under default auto tier)
+        let res = engine
+            .run_handler(
+                &crawl,
+                &escalated,
+                HandlerInput::new("https://shop.test/e").response(ok_html.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res.ended(), AttemptEnd::Escalated { call } if call == "evaluate"),
+            "expected escalated evaluate, got {:?}",
+            res.ended()
+        );
+
+        // forced http tier + browser-only call -> failed with browser_required
+        let res = engine
+            .run_handler(
+                &crawl,
+                &forced_http,
+                HandlerInput::new("https://shop.test/fh").response(ok_html.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res.ended(), AttemptEnd::Failed { error } if error.code == error_code::BROWSER_REQUIRED.as_str()),
+            "expected failed browser_required, got {:?}",
+            res.ended()
+        );
+
+        // blocked (403 Cloudflare challenge)
+        let res = engine
+            .run_handler(
+                &crawl,
+                &failing,
+                HandlerInput::new("https://shop.test/cf").response(SavedResponse {
+                    status: 403,
+                    headers: BTreeMap::from([("cf-mitigated".to_owned(), "challenge".to_owned())]),
+                    content_type: Some("text/html".to_owned()),
+                    body: Some("<title>Just a moment...</title>".to_owned()),
+                    body_base64: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res.ended(), AttemptEnd::Blocked { .. }),
+            "expected blocked, got {:?}",
+            res.ended()
+        );
+
+        // failed (handler error)
+        let res = engine
+            .run_handler(
+                &crawl,
+                &failing,
+                HandlerInput::new("https://shop.test/f").response(ok_html.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res.ended(), AttemptEnd::Failed { error } if error.code == error_code::HANDLER_FAILED.as_str() && error.message.contains("boom from handler")),
+            "expected failed handler_failed, got {:?}",
+            res.ended()
+        );
+
+        // failed (status rule 404 -> response_not_ok before handler)
+        let res = engine
+            .run_handler(
+                &crawl,
+                &skipped,
+                HandlerInput::new("https://shop.test/missing").response(SavedResponse {
+                    status: 404,
+                    content_type: Some("text/html".to_owned()),
+                    body: Some("not found".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res.ended(), AttemptEnd::Failed { error } if error.code == error_code::RESPONSE_NOT_OK.as_str()),
+            "expected response_not_ok, got {:?}",
+            res.ended()
+        );
+
+        // Setup error: tier other than forced tier -> setting_invalid naming fetch.tier
+        let err = engine
+            .run_handler(
+                &crawl,
+                &forced_http,
+                HandlerInput::new("https://shop.test/fh")
+                    .tier(FetchTier::Browser)
+                    .response(ok_html.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::SETTING_INVALID);
+        assert_eq!(
+            err.details::<goodfetch_protocol::settings::SettingInvalidDetails>()
+                .unwrap()
+                .key,
+            "fetch.tier"
+        );
+
+        // Setup error: invalid payload failing schema -> payload_invalid
+        let mut bad_payload_crawl = Crawl::new();
+        let strict_schema = Schema::json(json!({
+            "type": "object",
+            "properties": { "page": { "type": "integer" } },
+            "required": ["page"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let strict = bad_payload_crawl
+            .label(LabelDeclaration::<serde_json::Value>::new("strict").payload(&strict_schema))
+            .unwrap();
+        bad_payload_crawl
+            .handle(&strict, |_ctx: CrawlContext<serde_json::Value>| async {
+                Ok(())
+            })
+            .unwrap();
+        let err = engine
+            .run_handler(
+                &bad_payload_crawl,
+                &strict,
+                HandlerInput::new("https://shop.test/s")
+                    .payload(&json!({ "unexpected": true }))
+                    .response(ok_html.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), error_code::PAYLOAD_INVALID);
+
+        // Setup error: missing response and empty recording -> response_not_recorded
+        let err = engine
+            .run_handler(
+                &crawl,
+                &skipped,
+                HandlerInput::new("https://shop.test/unrecorded"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::RESPONSE_NOT_RECORDED);
+
+        // Setup error: unhandled Label -> label_unhandled
+        let err = engine
+            .run_handler(
+                &crawl,
+                &unhandled,
+                HandlerInput::new("https://shop.test/u").response(ok_html.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), error_code::LABEL_UNHANDLED);
+
+        // Setup error: Label from another crawl -> label_unknown
+        let mut other = Crawl::new();
+        let foreign = other.label::<()>("foreign").unwrap();
+        let err = engine
+            .run_handler(
+                &crawl,
+                &foreign,
+                HandlerInput::new("https://shop.test/x").response(ok_html.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), error_code::LABEL_UNKNOWN);
+
+        // Valid payload works
+        let res = engine
+            .run_handler(
+                &crawl,
+                &with_payload,
+                HandlerInput::new("https://shop.test/p")
+                    .payload(&PagePayload { page: 2 })
+                    .response(ok_html),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.ended(), &AttemptEnd::Returned);
+
+        engine.close().await.unwrap();
+    });
+}
+
+/// Covers: story:11-1113
+#[test]
+fn test_engine_closes_connection_and_removes_temporary_home_on_close_and_drop() {
+    let env = TestEnv::new();
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let home = engine.connection().engine().home.clone().unwrap();
+        let kept = engine.connection().clone();
+        assert!(home.exists());
+
+        engine.close().await.unwrap();
+        assert!(!home.exists(), "temporary home should be removed on close");
+        let after = kept.start().await;
+        assert!(matches!(&after, Err(err) if err.code() == ErrorCode::CLOSED));
+
+        // Dropping at scope end also removes the temporary home.
+        let dropped_home = {
+            let scoped = TestEngine::start(test_options(&env)).await.unwrap();
+            let path = scoped.connection().engine().home.clone().unwrap();
+            assert!(path.exists());
+            path
+        };
+        assert!(
+            !dropped_home.exists(),
+            "temporary home should be removed on drop"
+        );
+    });
+}
+
+/// Covers: story:11-1115, story:11-1116, operation:crawl.start
+#[test]
+fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, CATALOG_SEED).unwrap();
+    let start = site.start_url(CATALOG_TASK).unwrap();
+    let recording_dir = tempfile::tempdir().unwrap();
+    let warc_path = recording_dir.path().join("catalog.warc");
+    let warc_str = warc_path.to_string_lossy().into_owned();
+
+    let (live_records, live_elapsed, live_requests) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(site_connect_options(&env, &site))
+            .await
+            .unwrap();
+        let (crawl, listing) = catalog();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &listing, ())])
+            .recording(Recording::record(&warc_str))
+            .settings(Settings::new().set(politeness::domain::DELAY, Duration::from_millis(300)))
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let elapsed = report
+            .report
+            .ended_at
+            .duration_since(report.report.started_at)
+            .unwrap_or_default();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+
+        let mut records = Vec::new();
+        let mut read = run.records(&products_json());
+        while let Some(record) = read.next().await {
+            records.push(record.unwrap().value);
+        }
+        foxhound.close().await.unwrap();
+        let observed = ReceivedRequests::of(&site.observations().unwrap())
+            .every()
+            .count();
+        (records, elapsed, observed)
+    });
+    assert!(live_requests > 0, "live recording must hit Proving Ground");
+    assert_eq!(
+        judged(&site, ToolStatus::Success, &live_records).outcome,
+        OracleOutcome::Verified
+    );
+
+    // Replay the whole crawl offline on TestEngine with a large Politeness delay:
+    // Proving Ground observes zero new requests, Records match identically,
+    // recording.misses is empty, and Politeness delay is bypassed.
+    let (replay_report, replay_records, replay_elapsed) = real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let (crawl, listing) = catalog();
+        let run = engine
+            .connection()
+            .start_crawl(&crawl, [Seed::new(&start, &listing, ())])
+            .recording(Recording::replay(&warc_str))
+            .settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Http)
+                    .set(politeness::domain::DELAY, Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let elapsed = report
+            .report
+            .ended_at
+            .duration_since(report.report.started_at)
+            .unwrap_or_default();
+
+        let mut records = Vec::new();
+        let mut read = run.records(&products_json());
+        while let Some(record) = read.next().await {
+            records.push(record.unwrap().value);
+        }
+        engine.close().await.unwrap();
+        (report, records, elapsed)
+    });
+
+    let after_requests = ReceivedRequests::of(&site.observations().unwrap())
+        .every()
+        .count();
+    assert_eq!(
+        after_requests, live_requests,
+        "Proving Ground must observe zero requests during replay"
+    );
+    assert_eq!(replay_report.report.lifecycle, Lifecycle::Finished);
+    assert_eq!(replay_records, live_records);
+    let rec = replay_report
+        .report
+        .recording
+        .as_ref()
+        .expect("recording report");
+    assert_eq!(rec.mode, "replay");
+    assert!(rec.misses.is_empty(), "expected empty misses: {rec:?}");
+    assert!(rec.responses_used >= 1, "{rec:?}");
+    assert!(rec.recorded_from.is_some(), "{rec:?}");
+    assert!(rec.recorded_to.is_some(), "{rec:?}");
+    assert!(rec.written_by.is_some(), "{rec:?}");
+    assert!(
+        replay_elapsed < live_elapsed && replay_elapsed < Duration::from_secs(2),
+        "replay ({replay_elapsed:?}) must bypass Politeness delay and beat live ({live_elapsed:?})"
+    );
+
+    // Blocking StartCrawl::recording replays the same WARC completely offline.
+    let blocking_foxhound = blocking::Foxhound::connect(
+        ConnectOptions::default()
+            .environment(env.env_os())
+            .settings(
+                Settings::new()
+                    .set(egress::OFFLINE, true)
+                    .set(fetch::TIER, fetch::Tier::Http),
+            ),
+    )
+    .unwrap();
+    let mut blocking_crawl = blocking::Crawl::new();
+    let blocking_listing = blocking_crawl.label::<()>("listing").unwrap();
+    let blocking_urls = blocking_crawl.dataset::<Value>("urls").unwrap();
+    let blocking_urls_h = blocking_urls.clone();
+    blocking_crawl
+        .handle(&blocking_listing, move |ctx: blocking::CrawlContext<()>| {
+            ctx.push(&blocking_urls_h, &json!({ "url": ctx.url() }))?;
+            Ok(())
+        })
+        .unwrap();
+    let blocking_run = blocking_foxhound
+        .start_crawl(&blocking_crawl, [Seed::new(&start, &blocking_listing, ())])
+        .recording(Recording::replay(&warc_str))
+        .send()
+        .unwrap();
+    let blocking_report = blocking_crawl.serve(&blocking_run).unwrap();
+    blocking_foxhound.close().unwrap();
+    assert_eq!(blocking_report.report.lifecycle, Lifecycle::Finished);
+    assert!(
+        blocking_report
+            .report
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.misses.is_empty() && r.responses_used >= 1)
+    );
+    let after_blocking = ReceivedRequests::of(&site.observations().unwrap())
+        .every()
+        .count();
+    assert_eq!(after_blocking, live_requests);
+}
+
+/// Covers: story:11-1115, story:11-1116, operation:crawl.start
+#[test]
+fn test_engine_empty_default_replay_missing_url_nearest_and_old_recording_report() {
+    let env = TestEnv::new();
+    let recording_dir = tempfile::tempdir().unwrap();
+    let old_warc = recording_dir.path().join("old.warc");
+    let warc_body = concat!(
+        "WARC/1.1\r\n",
+        "WARC-Type: warcinfo\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000101>\r\n",
+        "WARC-Date: 2020-01-05T09:00:00Z\r\n",
+        "Content-Type: application/warc-fields\r\n",
+        "Content-Length: 23\r\n\r\n",
+        "software: goodfetch/0.1\r\n\r\n",
+        "WARC/1.1\r\n",
+        "WARC-Type: response\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000102>\r\n",
+        "WARC-Date: 2020-01-05T09:00:01Z\r\n",
+        "WARC-Target-URI: https://shop.test/items?id=1\r\n",
+        "Content-Type: application/http; msgtype=response\r\n",
+        "Content-Length: 53\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>ok</p>\r\n\r\n",
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync test fixture write before starting the Tokio runtime"
+    )]
+    std::fs::write(&old_warc, warc_body).unwrap();
+    let old_warc_str = old_warc.to_string_lossy().into_owned();
+
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>("page").unwrap();
+        let pages = crawl.dataset::<Value>("pages").unwrap();
+        let pages_h = pages.clone();
+        crawl
+            .handle(&page, move |ctx: CrawlContext<()>| {
+                let pages = pages_h.clone();
+                async move {
+                    ctx.push(&pages, &json!({ "url": ctx.url() })).await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        // 1. Default empty replay on TestEngine: no recording named fails any site with response_not_recorded.
+        let empty_run = engine
+            .connection()
+            .start_crawl(
+                &crawl,
+                [Seed::new("https://unreachable.test/page", &page, ())],
+            )
+            .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http))
+            .await
+            .unwrap();
+        let empty_report = crawl.serve(&empty_run).await.unwrap();
+        assert!(
+            empty_report.report.recording.as_ref().is_some_and(|r| r
+                .misses
+                .contains(&"GET https://unreachable.test/page".to_owned())),
+            "{empty_report:?}"
+        );
+        let mut empty_outcomes = Vec::new();
+        let mut stream = empty_run.outcomes();
+        while let Some(item) = stream.next().await {
+            empty_outcomes.push(item.unwrap());
+        }
+        assert_eq!(empty_outcomes.len(), 1);
+        let Ending::Failed { error: empty_err } = &empty_outcomes[0].ending else {
+            panic!("expected failed outcome, got {:?}", empty_outcomes[0]);
+        };
+        assert_eq!(empty_err.code, ErrorCode::RESPONSE_NOT_RECORDED.as_str());
+        assert_eq!(empty_err.details["method"], json!("GET"));
+        assert_eq!(
+            empty_err.details["url"],
+            json!("https://unreachable.test/page")
+        );
+
+        // 2. Old 2020 recording is reported (never failed), and missing URL with same host+path
+        //    different query fails response_not_recorded naming method, url and nearest.
+        let replay_run = engine
+            .connection()
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new("https://shop.test/items?id=1", &page, ()),
+                    Seed::new("https://shop.test/items?id=2", &page, ()),
+                ],
+            )
+            .recording(Recording::replay(&old_warc_str))
+            .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http))
+            .await
+            .unwrap();
+        let replay_report = crawl.serve(&replay_run).await.unwrap();
+        assert_eq!(replay_report.report.lifecycle, Lifecycle::Finished);
+        let rec = replay_report
+            .report
+            .recording
+            .as_ref()
+            .expect("recording report");
+        assert_eq!(rec.responses_used, 1);
+        assert_eq!(rec.written_by.as_deref(), Some("goodfetch/0.1"));
+        // 2020-01-05T09:00:01Z == 1_578_214_801s since UNIX_EPOCH (old recording reported, not failed).
+        let expected_at = UNIX_EPOCH + Duration::from_secs(1_578_214_801);
+        assert_eq!(rec.recorded_from, Some(expected_at));
+        assert_eq!(rec.recorded_to, Some(expected_at));
+        assert!(
+            rec.misses
+                .contains(&"GET https://shop.test/items?id=2".to_owned()),
+            "{rec:?}"
+        );
+
+        let mut outcomes = Vec::new();
+        let mut out_stream = replay_run.outcomes();
+        while let Some(item) = out_stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+        let ok = outcomes
+            .iter()
+            .find(|o| o.request.url == "https://shop.test/items?id=1")
+            .expect("recorded item outcome");
+        assert!(matches!(ok.ending, Ending::Succeeded { .. }), "{ok:?}");
+        let missing = outcomes
+            .iter()
+            .find(|o| o.request.url == "https://shop.test/items?id=2")
+            .expect("missing item outcome");
+        let Ending::Failed { error: err } = &missing.ending else {
+            panic!("expected failed outcome, got {missing:?}");
+        };
+        assert_eq!(err.code, ErrorCode::RESPONSE_NOT_RECORDED.as_str());
+        assert_eq!(err.details["method"], json!("GET"));
+        assert_eq!(err.details["url"], json!("https://shop.test/items?id=2"));
+        assert_eq!(
+            err.details["nearest"],
+            json!(["https://shop.test/items?id=1"])
+        );
+
+        // 3. HandlerInput with `recording` (omitting `response`), `attempt`, and `depth`.
+        let mut meta_crawl = Crawl::new();
+        let meta_label = meta_crawl.label::<()>("meta").unwrap();
+        let meta_out = meta_crawl.dataset::<Value>("meta_out").unwrap();
+        let meta_out_h = meta_out.clone();
+        meta_crawl
+            .handle(&meta_label, move |ctx: CrawlContext<()>| {
+                let ds = meta_out_h.clone();
+                async move {
+                    let fields = BTreeMap::from([(
+                        "text".to_owned(),
+                        PageField::Value(ValueField {
+                            locator: FieldLocator::Css {
+                                selector: "p".to_owned(),
+                            },
+                            fallbacks: Vec::new(),
+                            attribute: None,
+                            matched: None,
+                            transform: FieldTransform::default(),
+                        }),
+                    )]);
+                    let read = ctx.page()?.read(fields).await?.into_inner();
+                    ctx.push(
+                        &ds,
+                        &json!({
+                            "attempt": ctx.attempt(),
+                            "depth": ctx.depth(),
+                            "text": read.values["text"],
+                        }),
+                    )
+                    .await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let meta_res = engine
+            .run_handler(
+                &meta_crawl,
+                &meta_label,
+                HandlerInput::new("https://shop.test/items?id=1")
+                    .recording(&old_warc)
+                    .attempt(3)
+                    .depth(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_res.ended(), &AttemptEnd::Returned);
+        assert_eq!(
+            meta_res.records(&meta_out).unwrap(),
+            vec![json!({ "attempt": 3, "depth": 2, "text": "ok" })]
+        );
+        assert_eq!(meta_res.usage().model.counts.calls, 0);
+
+        engine.close().await.unwrap();
+    });
+}
+
+/// Regression tests for review/disprove findings on `crawl.run_handler`:
+/// concurrent identical `(label, url)` routing, explicit `egress.allowed_domains`
+/// during replay, non-UTF-8 `facts.escalated` under `auto`, cancel/drop cleanup,
+/// browser sequential replay (`Replay::peek`), and browser 403 challenge `Blocked`.
+/// Covers: story:11-1111, story:11-1112, operation:crawl.run_handler
+#[test]
+fn run_handler_regression_checks_concurrency_egress_encoding_cancel_and_browser_replay() {
+    use std::sync::Arc;
+
+    let env = TestEnv::new();
+    let warc_dir = tempfile::tempdir().unwrap();
+    let two_resp_warc = warc_dir.path().join("two-responses.warc");
+    let resp1 =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><p>first</p></body></html>";
+    let resp2 =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><p>second</p></body></html>";
+    let two_resp_bytes = format!(
+        "WARC/1.1\r\n\
+         WARC-Type: response\r\n\
+         WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000401>\r\n\
+         WARC-Date: 2026-01-01T00:00:00Z\r\n\
+         WARC-Target-URI: https://shop.test/seq\r\n\
+         Content-Type: application/http; msgtype=response\r\n\
+         Content-Length: {}\r\n\r\n\
+         {resp1}\r\n\r\n\
+         WARC/1.1\r\n\
+         WARC-Type: response\r\n\
+         WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000402>\r\n\
+         WARC-Date: 2026-01-01T00:00:01Z\r\n\
+         WARC-Target-URI: https://shop.test/seq\r\n\
+         Content-Type: application/http; msgtype=response\r\n\
+         Content-Length: {}\r\n\r\n\
+         {resp2}\r\n\r\n",
+        resp1.len(),
+        resp2.len(),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync test fixture write before starting the Tokio runtime"
+    )]
+    std::fs::write(&two_resp_warc, two_resp_bytes).unwrap();
+
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+
+        // 1. Concurrent run_handler calls with identical (label, url) are routed by request_id.
+        let mut conc_crawl = Crawl::new();
+        let same_label = conc_crawl.label::<()>("same").unwrap();
+        let same_out = conc_crawl.dataset::<Value>("same_out").unwrap();
+        let same_out_h = same_out.clone();
+        conc_crawl
+            .handle(&same_label, move |ctx: CrawlContext<()>| {
+                let ds = same_out_h.clone();
+                async move {
+                    let fields = BTreeMap::from([(
+                        "tag".to_owned(),
+                        PageField::Value(ValueField {
+                            locator: FieldLocator::Css {
+                                selector: "p".to_owned(),
+                            },
+                            fallbacks: Vec::new(),
+                            attribute: None,
+                            matched: None,
+                            transform: FieldTransform::default(),
+                        }),
+                    )]);
+                    let read = ctx.page()?.read(fields).await?.into_inner();
+                    ctx.push(&ds, &json!({ "tag": read.values["tag"] })).await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let (r1, r2) = tokio::join!(
+            engine.run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/same").response(SavedResponse {
+                    body: Some("<p>alpha</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            ),
+            engine.run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/same").response(SavedResponse {
+                    body: Some("<p>beta</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            ),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.ended(), &AttemptEnd::Returned);
+        assert_eq!(r2.ended(), &AttemptEnd::Returned);
+        assert_eq!(
+            r1.records(&same_out).unwrap(),
+            vec![json!({ "tag": "alpha" })]
+        );
+        assert_eq!(
+            r2.records(&same_out).unwrap(),
+            vec![json!({ "tag": "beta" })]
+        );
+
+        // 2. Explicit egress.allowed_domains is respected during replay (both in start_crawl
+        //    and when enqueueing inside run_handler).
+        let egress_run = engine
+            .connection()
+            .start_crawl(
+                &conc_crawl,
+                [Seed::new("https://blocked.example/item", &same_label, ())],
+            )
+            .settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Http)
+                    .set(egress::ALLOWED_DOMAINS, vec!["allowed.example".to_owned()]),
+            )
+            .await
+            .unwrap();
+        let egress_seeds = egress_run.seeds();
+        assert_eq!(egress_seeds.len(), 1);
+        assert!(
+            matches!(
+                &egress_seeds[0],
+                goodfetch_protocol::foxhound::frontier::Enqueued::NotAdded {
+                    reason: goodfetch_protocol::foxhound::frontier::NotAddedReason::DomainPolicy,
+                    ..
+                }
+            ),
+            "expected DomainPolicy refusal during replay, got {:?}",
+            egress_seeds[0]
+        );
+        let _ = conc_crawl.serve(&egress_run).await.unwrap();
+
+        // 3. Non-UTF-8 SavedResponse under fetch.tier: auto escalates with `encoding` before handler.
+        let (called_tx, called_rx) = tokio::sync::watch::channel(false);
+        let mut enc_crawl = Crawl::new();
+        let enc_label = enc_crawl.label::<()>("enc").unwrap();
+        enc_crawl
+            .handle(&enc_label, move |_ctx: CrawlContext<()>| {
+                let tx = called_tx.clone();
+                async move {
+                    let _ = tx.send(true);
+                    Ok(())
+                }
+            })
+            .unwrap();
+        // Non-UTF-8 bytes with no declared charset require guessing and escalate with `encoding`.
+        let enc_res = engine
+            .run_handler(
+                &enc_crawl,
+                &enc_label,
+                HandlerInput::new("https://shop.test/sjis").response(SavedResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    content_type: Some("text/html".to_owned()),
+                    body: None,
+                    body_base64: Some("g2WDWINn".to_owned()),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            enc_res.ended(),
+            &AttemptEnd::Escalated {
+                call: "encoding".to_owned(),
+            }
+        );
+        assert!(
+            !*called_rx.borrow(),
+            "handler must not run when document already escalated on encoding"
+        );
+
+        // 4. Cancelling / dropping a run_handler future mid-flight cleans up cleanly.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_h = Arc::clone(&entered);
+        let mut slow_crawl = Crawl::new();
+        let slow_label = slow_crawl.label::<()>("slow").unwrap();
+        slow_crawl
+            .handle(&slow_label, move |_ctx: CrawlContext<()>| {
+                let entered = Arc::clone(&entered_h);
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        {
+            let fut = engine.run_handler(
+                &slow_crawl,
+                &slow_label,
+                HandlerInput::new("https://shop.test/slow").response(SavedResponse {
+                    body: Some("<p>slow</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("slow handler should not finish"),
+                () = entered.notified() => {}
+            }
+            // Dropping `fut` cancels the in-flight crawl.run_handler.
+        }
+        // Engine remains healthy after cancellation.
+        let after_cancel = engine
+            .run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/after").response(SavedResponse {
+                    body: Some("<p>ok</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_cancel.ended(), &AttemptEnd::Returned);
+        assert_eq!(
+            after_cancel.records(&same_out).unwrap(),
+            vec![json!({ "tag": "ok" })]
+        );
+
+        // 5. Browser sequential replay uses Replay::peek (does not pre-consume response #0).
+        let browser_seq = engine
+            .run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/seq")
+                    .tier(FetchTier::Browser)
+                    .recording(&two_resp_warc),
+            )
+            .await
+            .unwrap();
+        assert_eq!(browser_seq.ended(), &AttemptEnd::Returned);
+        assert_eq!(browser_seq.tier(), &FetchTier::Browser);
+        assert_eq!(
+            browser_seq.records(&same_out).unwrap(),
+            vec![json!({ "tag": "first" })]
+        );
+
+        // 6. Browser tier 403 challenge is classified as AttemptEnd::Blocked.
+        let browser_blocked = engine
+            .run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/cf-browser")
+                    .tier(FetchTier::Browser)
+                    .response(SavedResponse {
+                        status: 403,
+                        headers: BTreeMap::from([(
+                            "cf-mitigated".to_owned(),
+                            "challenge".to_owned(),
+                        )]),
+                        content_type: Some("text/html".to_owned()),
+                        body: Some("<title>Just a moment...</title>".to_owned()),
+                        body_base64: None,
+                    }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(browser_blocked.ended(), AttemptEnd::Blocked { .. }),
+            "expected browser 403 challenge to be Blocked, got {:?}",
+            browser_blocked.ended()
+        );
+
+        engine.close().await.unwrap();
+    });
+}
+
+/// Raw JSON-RPC regression tests for `open_handler_replay` validation,
+/// `AttemptResult.effects` (seeded vs performed, unused omitted, early-end retention),
+/// and `send_noted` error page cleanup.
+/// Covers: operation:crawl.run_handler, operation:effect.open, operation:effect.close
+#[test]
+fn run_handler_raw_rpc_effects_and_open_handler_replay_validation() {
+    let env = TestEnv::new();
+    let mut engine = crate::attached(&env);
+
+    let next_handle = |engine: &mut goodfetch_test_client::Attached| -> Value {
+        loop {
+            let msg = engine.next().expect("expected crawl_request.handle");
+            if msg["method"] == "crawl_request.handle" {
+                return msg;
+            }
+        }
+    };
+    let read_response = |engine: &mut goodfetch_test_client::Attached, id: i64| -> Value {
+        loop {
+            let msg = engine.next().expect("expected JSON-RPC response");
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    };
+
+    // 1. RecordingMode::Record is rejected with recording_invalid.
+    let resp = engine.ask(
+        1,
+        "crawl.run_handler",
+        &json!({
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/rec",
+            "recording": { "mode": "record", "path": "out.warc" },
+        }),
+    );
+    assert_eq!(resp["error"]["data"]["code"], "recording_invalid", "{resp}");
+
+    // 2. Invalid Base64 in recording_bytes is rejected with recording_invalid.
+    let resp = engine.ask(
+        2,
+        "crawl.run_handler",
+        &json!({
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/b64",
+            "recording": { "mode": "replay", "path": "bad.warc" },
+            "recording_bytes": "!!!not-valid-base64!!!",
+        }),
+    );
+    assert_eq!(resp["error"]["data"]["code"], "recording_invalid", "{resp}");
+
+    // 3. 0-byte replay preserves recording.path in response_not_recorded details.
+    let resp = engine.ask(
+        3,
+        "crawl.run_handler",
+        &json!({
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/empty",
+            "recording": { "mode": "replay", "path": "custom-empty.warc" },
+            "recording_bytes": "",
+        }),
+    );
+    assert_eq!(
+        resp["error"]["data"]["code"], "response_not_recorded",
+        "{resp}"
+    );
+    assert_eq!(
+        resp["error"]["data"]["recording"], "custom-empty.warc",
+        "{resp}"
+    );
+
+    // 4. AttemptResult.effects: seeded vs newly performed, uninvoked pre-seeded omitted.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/effects",
+            "request_id": "req-effects-1",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>effects</p>"
+            },
+            "effects": {
+                "seeded_used": { "kind": "journal", "output": { "v": 1 } },
+                "seeded_unused": { "kind": "journal", "output": { "v": 2 } }
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    let handle_id = handle_msg["id"].clone();
+    let run_id = handle_msg["params"]["run_id"].as_str().unwrap().to_owned();
+    let crawl_request_id = handle_msg["params"]["crawl_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let lease_epoch = handle_msg["params"]["lease_epoch"].as_u64().unwrap();
+    let attempt = json!({
+        "crawl_request_id": crawl_request_id,
+        "lease_epoch": lease_epoch,
+    });
+
+    let open_seeded = engine.ask(
+        11,
+        "effect.open",
+        &json!({ "run_id": run_id, "key": "seeded_used", "attempt": attempt }),
+    );
+    assert_eq!(open_seeded["result"]["answer"], "journal", "{open_seeded}");
+
+    let open_fresh = engine.ask(
+        12,
+        "effect.open",
+        &json!({ "run_id": run_id, "key": "fresh", "attempt": attempt }),
+    );
+    assert_eq!(open_fresh["result"]["answer"], "perform", "{open_fresh}");
+    let close_fresh = engine.ask(
+        13,
+        "effect.close",
+        &json!({
+            "run_id": run_id,
+            "entry": open_fresh["result"]["entry"],
+            "outcome": { "ended": "returned", "output": { "done": true } }
+        }),
+    );
+    assert!(close_fresh.get("error").is_none(), "{close_fresh}");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_id,
+        "result": {}
+    }));
+    let res = read_response(&mut engine, 10)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "returned", "{res}");
+    let effects = res["effects"].as_array().expect("effects array");
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    assert!(
+        effects.iter().any(|e| {
+            e["key"] == "seeded_used"
+                && e["state"] == "journal"
+                && e["sent"] == false
+                && e["output"] == json!({ "v": 1 })
+        }),
+        "expected seeded_used as journal, got {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|e| {
+            e["key"] == "fresh"
+                && e["state"] == "performed"
+                && e["sent"] == false
+                && e["output"] == json!({ "done": true })
+        }),
+        "expected fresh as performed, got {effects:?}"
+    );
+    assert!(
+        !effects.iter().any(|e| e["key"] == "seeded_unused"),
+        "uninvoked pre-seeded effect must be omitted, got {effects:?}"
+    );
+
+    // 5. Early-end retention: effect performed before handler answers skipped is kept.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/effects-early",
+            "request_id": "req-effects-2",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>early</p>"
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    let handle_id = handle_msg["id"].clone();
+    let run_id = handle_msg["params"]["run_id"].as_str().unwrap().to_owned();
+    let attempt = json!({
+        "crawl_request_id": handle_msg["params"]["crawl_request"]["id"],
+        "lease_epoch": handle_msg["params"]["lease_epoch"],
+    });
+    let open_early = engine.ask(
+        21,
+        "effect.open",
+        &json!({ "run_id": run_id, "key": "before_skip", "attempt": attempt }),
+    );
+    assert_eq!(open_early["result"]["answer"], "perform", "{open_early}");
+    let close_early = engine.ask(
+        22,
+        "effect.close",
+        &json!({
+            "run_id": run_id,
+            "entry": open_early["result"]["entry"],
+            "outcome": { "ended": "returned", "output": { "kept": 1 } }
+        }),
+    );
+    assert!(close_early.get("error").is_none(), "{close_early}");
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_id,
+        "result": { "skipped": { "message": "early stop" } }
+    }));
+    let res = read_response(&mut engine, 20)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "skipped", "{res}");
+    let effects = res["effects"].as_array().expect("effects array");
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert_eq!(effects[0]["key"], "before_skip");
+    assert_eq!(effects[0]["state"], "performed");
+
+    // 6. Handler RPC error (send_noted error path) closes page and keeps engine healthy.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/err-close",
+            "request_id": "req-err-1",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>err</p>"
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_msg["id"],
+        "error": { "code": -32000, "message": "client handler crashed" }
+    }));
+    let res = read_response(&mut engine, 30)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "failed", "{res}");
+
+    // Follow-up run_handler succeeds cleanly.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/after-err",
+            "request_id": "req-after-err",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>clean</p>"
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_msg["id"],
+        "result": {}
+    }));
+    let res = read_response(&mut engine, 31)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "returned", "{res}");
+}

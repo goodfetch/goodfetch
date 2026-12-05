@@ -148,6 +148,7 @@ fn params(request: &Explain, folder: &Path) -> Result<ConfigExplainParams, Setti
         settings: request.settings.clone(),
         origin: Some(RunOrigin::Flag),
         run_id: None,
+        session_id: None,
     })
 }
 
@@ -185,7 +186,11 @@ fn describe(setting: &ExplainedSetting) -> String {
     if let Some(to) = &setting.yields_to {
         let reason = YIELDING
             .iter()
-            .find(|rule| rule.key.name == setting.key && rule.to.name == to.key)
+            .find(|rule| {
+                rule.key.name == setting.key
+                    && rule.to.name == to.key
+                    && (rule.to_values)(&to.value)
+            })
             .map_or_else(String::new, |rule| format!(": {}", rule.reason));
         origin.push(format!(
             "yields to {} = {} ({}){reason}",

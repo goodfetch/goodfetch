@@ -130,7 +130,7 @@ class AsyncCollieOperations:
         return result_of(CheckpointStreamed, await self._caller.call("checkpoint.stream", params))
 
     async def config_explain(self, params: ConfigExplainParams) -> SettingsExplanation:
-        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when `run_id` names one; and lists the keys only the other Product honours as that Product's."""
+        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's."""
         warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
         return result_of(SettingsExplanation, await self._caller.call("config.explain", params))
 
@@ -1254,7 +1254,7 @@ class CollieOperations:
         return result_of(CheckpointStreamed, self._caller.call("checkpoint.stream", params))
 
     def config_explain(self, params: ConfigExplainParams) -> SettingsExplanation:
-        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when `run_id` names one; and lists the keys only the other Product honours as that Product's."""
+        """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's."""
         warn_deprecated_settings(params.settings, DEPRECATED_SETTINGS)
         return result_of(SettingsExplanation, self._caller.call("config.explain", params))
 

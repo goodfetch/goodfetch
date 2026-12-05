@@ -173,11 +173,8 @@ impl BrowserFamily {
 
 /// Whether a Session opened from `source` borrows a browser the person runs,
 /// which keeps its own identity.
-pub(crate) const fn borrowed(source: Option<&SessionSource>) -> bool {
-    matches!(
-        source,
-        Some(SessionSource::RunningBrowser { .. } | SessionSource::CdpUrl { .. })
-    )
+pub(crate) fn borrowed(source: Option<&SessionSource>) -> bool {
+    source.is_some_and(SessionSource::is_borrowed)
 }
 
 /// Whether `source` carries another browser's identity: an import, or a

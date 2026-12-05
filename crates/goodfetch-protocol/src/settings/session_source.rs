@@ -7,6 +7,7 @@
 //! `capability_unavailable` naming the kind.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -48,8 +49,12 @@ pub enum StateFileFormat {
     SessionExport,
 }
 
+/// Placeholder substituted for raw `cookie_header` secrets in `Debug` output
+/// and settings explanations (STYLE.md; ADRs 0056 and 0092).
+const REDACTED_COOKIE_HEADER: &str = "[REDACTED]";
+
 /// Where a Session's login comes from (ADR 0056): exactly one kind.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionSource {
     /// A Saved identity, by its name.
@@ -160,6 +165,82 @@ pub enum SessionSource {
     },
 }
 
+impl fmt::Debug for SessionSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SavedIdentity { name } => formatter
+                .debug_struct("SavedIdentity")
+                .field("name", name)
+                .finish(),
+            Self::StateFile {
+                path,
+                format,
+                key,
+                domains,
+            } => formatter
+                .debug_struct("StateFile")
+                .field("path", path)
+                .field("format", format)
+                .field("key", key)
+                .field("domains", domains)
+                .finish(),
+            Self::CookieHeader { header: _, domain } => formatter
+                .debug_struct("CookieHeader")
+                .field("header", &REDACTED_COOKIE_HEADER)
+                .field("domain", domain)
+                .finish(),
+            Self::ProfileDirectory {
+                path,
+                browser,
+                chromium_profile,
+                domains,
+            } => formatter
+                .debug_struct("ProfileDirectory")
+                .field("path", path)
+                .field("browser", browser)
+                .field("chromium_profile", chromium_profile)
+                .field("domains", domains)
+                .finish(),
+            Self::InstalledBrowser {
+                browser,
+                chromium_profile,
+                domains,
+                path,
+                executable,
+            } => formatter
+                .debug_struct("InstalledBrowser")
+                .field("browser", browser)
+                .field("chromium_profile", chromium_profile)
+                .field("domains", domains)
+                .field("path", path)
+                .field("executable", executable)
+                .finish(),
+            Self::RunningBrowser {
+                browser,
+                domains,
+                path,
+            } => formatter
+                .debug_struct("RunningBrowser")
+                .field("browser", browser)
+                .field("domains", domains)
+                .field("path", path)
+                .finish(),
+            Self::CdpUrl {
+                url,
+                headers,
+                domains,
+                exclusive,
+            } => formatter
+                .debug_struct("CdpUrl")
+                .field("url", url)
+                .field("headers", headers)
+                .field("domains", domains)
+                .field("exclusive", exclusive)
+                .finish(),
+        }
+    }
+}
+
 impl crate::catalog::SettingJson for SessionSource {
     fn into_setting_json(self) -> serde_json::Value {
         crate::catalog::shape_json(self)
@@ -198,6 +279,20 @@ impl SessionSource {
         Self::kind_carries_an_identity(self.kind())
     }
 
+    /// Whether a `session.source` `kind` borrows a browser the person runs
+    /// (`running_browser` or `cdp_url`), which keeps its own identity,
+    /// window and device settings (ADRs 0056 and 0083).
+    #[must_use]
+    pub fn kind_is_borrowed(kind: &str) -> bool {
+        matches!(kind, "running_browser" | "cdp_url")
+    }
+
+    /// Whether this source borrows a browser the person runs.
+    #[must_use]
+    pub fn is_borrowed(&self) -> bool {
+        Self::kind_is_borrowed(self.kind())
+    }
+
     /// The registrable domains its kind lists in `domains`, as written;
     /// none for a kind without them or a source that leaves them out.
     pub fn domains(&self) -> &[String] {
@@ -210,6 +305,40 @@ impl SessionSource {
             | Self::RunningBrowser { domains, .. } => domains,
             Self::SavedIdentity { .. } | Self::CookieHeader { .. } => &[],
         }
+    }
+
+    /// A copy of this source safe to retain for inspection or show in
+    /// explanations: replaces raw cookie material (`cookie_header`'s
+    /// `header`) with `[REDACTED]` while preserving `kind` and non-secret
+    /// metadata (ADRs 0056 and 0092).
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::CookieHeader { header: _, domain } => Self::CookieHeader {
+                header: REDACTED_COOKIE_HEADER.to_owned(),
+                domain: domain.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Returns a copy of a `session.source` JSON value with any raw
+    /// `cookie_header` `header` replaced by `[REDACTED]` (ADRs 0056 and 0092).
+    #[must_use]
+    pub fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
+        if let Some(object) = value.as_object()
+            && object.get("kind").and_then(serde_json::Value::as_str) == Some("cookie_header")
+        {
+            let mut redacted = object.clone();
+            if redacted.contains_key("header") {
+                redacted.insert(
+                    "header".to_owned(),
+                    serde_json::Value::String(REDACTED_COOKIE_HEADER.to_owned()),
+                );
+            }
+            return serde_json::Value::Object(redacted);
+        }
+        value.clone()
     }
 }
 
@@ -279,3 +408,45 @@ pub const SESSION_SOURCE_SHAPE: ValueShape = ValueShape {
         ]
     },
 };
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::SessionSource;
+
+    const COOKIE_CANARY: &str = "goodfetch-test-cookie-canary-value";
+
+    #[test]
+    fn cookie_header_debug_and_redacted_never_expose_raw_header() {
+        let source = SessionSource::CookieHeader {
+            header: format!("sid={COOKIE_CANARY}"),
+            domain: "example.com".to_owned(),
+        };
+
+        let debug = format!("{source:?}");
+        assert!(!debug.contains(COOKIE_CANARY), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(debug.contains("example.com"), "{debug}");
+
+        let redacted = source.redacted();
+        assert_eq!(
+            redacted,
+            SessionSource::CookieHeader {
+                header: "[REDACTED]".to_owned(),
+                domain: "example.com".to_owned(),
+            }
+        );
+
+        let raw_json = serde_json::to_value(&source).unwrap();
+        let redacted_json = SessionSource::redact_json_value(&raw_json);
+        assert_eq!(
+            redacted_json,
+            json!({
+                "kind": "cookie_header",
+                "header": "[REDACTED]",
+                "domain": "example.com",
+            })
+        );
+    }
+}

@@ -12,14 +12,16 @@ asyncio, async on Trio and through the sync `Collie`. TypeScript's
 `settings.test.ts` is its twin.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 
 import pytest
-from collie_calls import engine_warnings, failure
+from collie_calls import engine_warnings, exit_code, failure
 from goodfetch_collie import (
     AsyncCollie,
+    ClosedError,
     Collie,
+    EngineChoice,
     ExplainedSetting,
     ProgramError,
     RefusedError,
@@ -35,6 +37,7 @@ from goodfetch_test_support import (
     TestEnv,
     Way,
     scripted_engine_env,
+    start_scripted_daemon,
     three_ways,
 )
 from goodfetch_test_support import Product as ToolProduct
@@ -288,3 +291,157 @@ async def test_each_setting_the_engine_refuses_says_how_to_fix_it(
         "the engine read each message as the script expects, so it wrote no failure"
     ):
         assert engine_warnings(caplog) == []
+
+
+SESSION_EXPLAIN_KEYS = [
+    "browser.color_scheme",
+    "browser.headless",
+    "browser.locale",
+    "browser.timezone_id",
+    "session.source",
+    "timeout.wait",
+]
+
+
+def _session_explained(
+    settings: Sequence[ExplainedSetting] | None,
+) -> list[tuple[object, ...]]:
+    return [
+        (
+            each.key,
+            each.value,
+            each.layer,
+            each.origin,
+            each.locked_by,
+            (
+                None
+                if each.yields_to is None
+                else (
+                    each.yields_to.key,
+                    each.yields_to.value,
+                    each.yields_to.layer,
+                    each.yields_to.origin,
+                )
+            ),
+        )
+        for each in settings or []
+    ]
+
+
+async def _play_session_explain(
+    way: Way,
+    env: Mapping[str, str],
+    client_case: ClientCaseRecord,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    engine: EngineChoice = "auto",
+) -> None:
+    connection_settings: Settings = {"timeout": {"wait": timedelta(seconds=3)}}
+    collie = await way.open(
+        lambda: AsyncCollie.connect(
+            engine=engine, env=env, settings=connection_settings
+        ),
+        lambda: Collie.connect(engine=engine, env=env, settings=connection_settings),
+    )
+    run = await collie.start(
+        settings={
+            "browser": {
+                "color_scheme": "light",
+                "locale": "fr-FR",
+                "timezone_id": "Europe/Paris",
+            }
+        }
+    )
+    session = await run.new_session(
+        source={"kind": "state_file", "path": "auth.json"},
+        settings={"browser": {"color_scheme": "dark"}},
+    )
+    explained = await session.explain_settings(SESSION_EXPLAIN_KEYS)
+    await session.close()
+    after_close = await failure(session.explain_settings(SESSION_EXPLAIN_KEYS))
+    await run.finish()
+    await collie.close()
+
+    source = {"kind": "state_file", "path": "auth.json"}
+    yields = ("session.source", source, SettingsLayer.run, "argument")
+    with client_case.check(
+        "Session explain_settings() names its own values over its Run's and "
+        "Connection's, locks, and the identity-fixing setting inherited "
+        "browser.* values yielded to"
+    ):
+        assert _session_explained(explained.settings) == [
+            ("browser.color_scheme", "dark", SettingsLayer.run, "settings", None, None),
+            (
+                "browser.headless",
+                True,
+                SettingsLayer.operator_policy,
+                None,
+                SettingsLayer.operator_policy,
+                None,
+            ),
+            (
+                "browser.locale",
+                "fr-FR",
+                SettingsLayer.run,
+                "settings",
+                None,
+                yields,
+            ),
+            (
+                "browser.timezone_id",
+                "Europe/Paris",
+                SettingsLayer.run,
+                "settings",
+                None,
+                yields,
+            ),
+            ("session.source", source, SettingsLayer.run, "argument", None, None),
+            ("timeout.wait", 3_000, SettingsLayer.run, "settings", None, None),
+        ]
+    with client_case.check(
+        "a closed Session refuses explain_settings() with closed unsent"
+    ):
+        assert isinstance(after_close, ClosedError)
+        assert isinstance(after_close, ProgramError)
+    with client_case.check(
+        "the engine read each message as the script expects, so it wrote no failure"
+    ):
+        assert engine_warnings(caplog) == []
+
+
+@pytest.mark.covers("story:11-74")
+@pytest.mark.client_case(id="session-settings-explained", mode="attached")
+@three_ways
+async def test_session_explain_settings_attached(
+    way: Way,
+    test_env: TestEnv,
+    product: ToolProduct,
+    client_case: ClientCaseRecord,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Session explain_settings() names value, layer, origin, lock and yields_to."""
+    env = scripted_engine_env(
+        test_env, product, "sdk-python/run/session-settings-explained.json"
+    )
+    await _play_session_explain(way, env, client_case, caplog)
+
+
+@pytest.mark.covers("story:11-74")
+@pytest.mark.client_case(id="session-settings-explained", mode="daemon")
+@three_ways
+async def test_session_explain_settings_daemon(
+    way: Way,
+    test_env: TestEnv,
+    client_case: ClientCaseRecord,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Session explain_settings() against a Scripted Daemon."""
+    daemon = start_scripted_daemon(
+        test_env,
+        "sdk-python/run/session-settings-explained-from-a-daemon.json",
+        "socket",
+    )
+    await _play_session_explain(way, test_env.env, client_case, caplog, engine="daemon")
+    code = await exit_code(daemon.wait)
+    with client_case.check("the Daemon played its script through"):
+        assert code == 0

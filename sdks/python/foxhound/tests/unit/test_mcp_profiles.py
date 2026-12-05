@@ -386,7 +386,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 335670,
+                "wire_bytes": 336473,
             },
         }
     )

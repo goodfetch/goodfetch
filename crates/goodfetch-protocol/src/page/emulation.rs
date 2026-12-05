@@ -655,6 +655,38 @@ pub const TIMEZONE_YIELDS_TO_AN_IMPORT: Yielding = Yielding {
     reason: "its Session source fixes the Session's locale and time zone",
 };
 
+fn any(_: &Value) -> bool {
+    true
+}
+
+const fn yields_to_borrowed(key: &'static Setting, when: fn(&Value) -> bool) -> Yielding {
+    Yielding {
+        key,
+        when,
+        to: &SESSION_SOURCE,
+        to_values: super::access_mode::is_borrowed_source,
+        unless: None,
+        reason: "a Borrowed browser keeps its own device and network settings",
+    }
+}
+
+/// Every Session emulation, permission, and throttling setting yields to a
+/// Borrowed browser `session.source` (`cdp_url` or `running_browser`), which
+/// keeps its own device metrics and network conditions (ADR 0083).
+pub const EMULATION_YIELDS_TO_BORROWED: [Yielding; 11] = [
+    yields_to_borrowed(&BROWSER_VIEWPORT, any),
+    yields_to_borrowed(&BROWSER_DEVICE_SCALE_FACTOR, any),
+    yields_to_borrowed(&BROWSER_LOCALE, set),
+    yields_to_borrowed(&BROWSER_TIMEZONE_ID, set),
+    yields_to_borrowed(&BROWSER_COLOR_SCHEME, any),
+    yields_to_borrowed(&BROWSER_JAVA_SCRIPT_ENABLED, any),
+    yields_to_borrowed(&BROWSER_GEOLOCATION, set),
+    yields_to_borrowed(&BROWSER_HAS_TOUCH, any),
+    yields_to_borrowed(&BROWSER_IS_MOBILE, any),
+    yields_to_borrowed(&BROWSER_PERMISSIONS, any),
+    yields_to_borrowed(&NETWORK_THROTTLE, set),
+];
+
 /// The emulation module's catalog entries: its settings.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),

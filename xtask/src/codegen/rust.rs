@@ -403,6 +403,18 @@ struct SubObjectModel {
     members: Vec<MemberModel>,
 }
 
+/// A handle's `explain_settings` member (`config.explain`; ADR 0083, issue
+/// #3082).
+struct ExplainModel {
+    method: String,
+    doc: String,
+    deprecated: Option<String>,
+    warn: Option<String>,
+    params: String,
+    result: String,
+    id_param: String,
+}
+
 /// A handle, resolved against the protocol crate.
 struct HandleModel {
     namespace: &'static str,
@@ -411,6 +423,7 @@ struct HandleModel {
     /// The parameter its ID fills, such as `page_id`.
     param: String,
     members: Vec<MemberModel>,
+    explains: Option<ExplainModel>,
     builders: Vec<BuilderModel>,
     sub_objects: Vec<SubObjectModel>,
     /// Its `events`, when it has a listener.
@@ -466,12 +479,36 @@ impl HandleModel {
                 members: held,
             });
         }
+        let explains = handle
+            .explains
+            .map(|operation| -> Result<ExplainModel> {
+                Ok(ExplainModel {
+                    method: operation.name.clone(),
+                    doc: doc(
+                        &operation.description,
+                        operation.stability,
+                        operation.deprecated.as_ref(),
+                        Some(QUERY_ERRORS),
+                    ),
+                    deprecated: operation.deprecated.as_ref().map(deprecated_attribute),
+                    warn: warning(
+                        &operation.name,
+                        operation.stability,
+                        operation.deprecated.as_ref(),
+                    ),
+                    params: index.type_path(&operation.params.0)?,
+                    result: index.type_path(&operation.result.0)?,
+                    id_param: handle.id.param.clone(),
+                })
+            })
+            .transpose()?;
         Ok(Self {
             namespace: handle.namespace,
             type_name,
             id,
             param: handle.id.param.clone(),
             members,
+            explains,
             builders,
             sub_objects,
             listener: ListenerModel::new(index, handle)?,
@@ -988,6 +1025,9 @@ impl Module {
         for member in &model.members {
             self.member(member);
         }
+        if let Some(explain) = &model.explains {
+            self.explain(explain);
+        }
         if let Some(reads) = &model.reads {
             self.body.push_str(&reads.members(self.twin));
         }
@@ -1001,6 +1041,47 @@ impl Module {
         if let Some(listener) = &model.listener {
             self.body.push_str(&listener.values(self.twin));
         }
+    }
+
+    fn explain(&mut self, explain: &ExplainModel) {
+        let _ = write!(self.body, "\n{}", indent(&explain.doc));
+        if let Some(deprecated) = &explain.deprecated {
+            let _ = write!(self.body, "    {deprecated}");
+            if matches!(self.twin, Twin::Blocking) {
+                self.body.push_str(
+                    "    #[expect(deprecated, reason = \"the twin of a deprecated member calls it\")]\n",
+                );
+            }
+        }
+        let returns = match self.twin {
+            Twin::Async => format!("crate::Query<{}, {}>", explain.result, explain.params),
+            Twin::Blocking => format!(
+                "crate::blocking::Query<{}, {}>",
+                explain.result, explain.params
+            ),
+        };
+        let _ = writeln!(
+            self.body,
+            "    pub fn explain_settings(&self) -> {returns} {{"
+        );
+        match self.twin {
+            Twin::Async => {
+                if let Some(warn) = &explain.warn {
+                    let _ = writeln!(self.body, "        {warn}");
+                }
+                let _ = write!(
+                    self.body,
+                    "        self.host.query(\n            {:?},\n            {} {{\n                {}: Some(self.host.id().0.clone()),\n                ..{}::default()\n            }},\n        )\n",
+                    explain.method, explain.params, explain.id_param, explain.params
+                );
+            }
+            Twin::Blocking => {
+                self.body.push_str(
+                    "        crate::blocking::Query::new(self.inner.explain_settings(), self.inner.host.runtime())\n",
+                );
+            }
+        }
+        self.body.push_str("    }\n");
     }
 
     fn member(&mut self, member: &MemberModel) {

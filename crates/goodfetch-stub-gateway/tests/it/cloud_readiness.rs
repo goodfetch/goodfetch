@@ -142,7 +142,7 @@ fn keep(document: &ResultDocument) {
     .unwrap();
 }
 
-/// Covers: story:14-73
+/// Covers: story:14-73, story:14-21
 #[rstest]
 #[case::at_its_own_address(Reached::Plain)]
 #[case::behind_a_tls_terminator(Reached::BehindTls)]

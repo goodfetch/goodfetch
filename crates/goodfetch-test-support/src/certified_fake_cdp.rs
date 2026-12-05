@@ -379,7 +379,8 @@ impl CertifiedFakeCdp {
             "Browser.setDownloadBehavior"
             | "Browser.setPermission"
             | "Fetch.enable"
-            | "Fetch.disable" => ok_exchange(id, None, json!({})),
+            | "Fetch.disable"
+            | "Storage.setCookies" => ok_exchange(id, None, json!({})),
             "Target.disposeBrowserContext" => self.dispose_browser_context(id, params),
             "Target.createTarget" => self.create_target(id, params),
             "Target.closeTarget" => self.close_target(id, params),

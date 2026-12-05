@@ -242,7 +242,7 @@ fn fetch_github_attestations(builds: &[PublishedBuild]) -> AttestationsFile {
     let token = std::env::var("GH_TOKEN")
         .or_else(|_| std::env::var("GITHUB_TOKEN"))
         .unwrap_or_default();
-    let agent = ureq::Agent::config_builder()
+    let agent = crate::http::config_builder(crate::http::HttpTimeouts::DEFAULT)
         .http_status_as_error(false)
         .build()
         .new_agent();

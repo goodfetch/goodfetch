@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# `just t3-run [--mode quiet-window|disjoint-cores] [--dry-run] [--no-resume]`:
+# `just t3-run [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume]`:
 # Event-driven, zero-cron `T3` full-workspace safety net on CCX53
-# (ADR 0135, spec #4188 / #4213-#4217, D1/D3; spec #4371 / #4377, MR6).
+# (ADR 0135, spec #4188 / #4213-#4217, D1/D3; spec #4371 / #4377, MR6; W2-D / PR-E).
 #
 # Runs with `fail-fast = false` (GOODFETCH_GATE_FAIL_FAST=0) for a complete
 # X-ray across every phase, enforces >= 65 GB free disk and exclusive
@@ -26,6 +26,27 @@
 #     `cgroup v2` (`systemd-run --user --scope`) for functional suites and
 #     fuzzing (excluding metrology workloads `counts --deep`, `xtask perf`,
 #     and isolated `Daemon soak`, which require `--mode quiet-window`).
+#   --fuzz off|replay|quick|deep (default deep): selects `fuzz-32` intensity.
+#     `off` (or `--skip-fuzz`) skips `fuzz-32` with an explicit partial-scope
+#     banner and does not reset fuzz debt; `replay` replays committed seeds and
+#     crashers only (does not reset fuzz debt); `quick` and `deep` run live
+#     libFuzzer rounds (`deep` is required for `x.y.0` releases per ADR 0067).
+#   --skip-fuzz: explicit alias for `--fuzz=off`.
+#   --perf quick|full (default full): `full` runs `just perf --all`; `quick`
+#     runs `just perf` (affected benches + cached `[reference]`).
+#   --schedule serial|lanes|lanes-fold (default serial): selects the phase
+#     scheduler. `serial` runs the legacy strict serial phase order; `lanes`
+#     delegates to `xtask gate t3 schedule` for two disjoint Linux `cgroup v2`
+#     `cpuset` sibling scopes (Lane T functional + Lane M `fuzz-build` /
+#     `counts-deep` / `perf`) followed by exclusive `fuzz-run` -> `junit-scan`;
+#     `lanes-fold` additionally folds `fuzz-run` on `8..C-1` beside
+#     `constrained-shuffled` on `0-7` when `C >= 16` with CPU-second-preserving
+#     duration scaling (ADR 0067 / ADR 0135).
+#   --serial: explicit alias for `--schedule serial`.
+#   --print-plan: prints the resolved deterministic schedule plan via
+#     `xtask gate t3 schedule --print-plan` and exits without running phases.
+#   --run-phase <name>: internal single-phase entry point invoked by
+#     `xtask gate t3 schedule` inside each phase's sibling scope.
 #   --no-resume (or GOODFETCH_GATE_NO_RESUME=1): forces fresh execution of
 #     every phase, bypassing Level 1 cache, Level 2 journal, and
 #     `PhaseCheckpoint` reads/writes.
@@ -34,8 +55,13 @@
 set -euo pipefail
 
 mode="quiet-window"
+schedule="serial"
+fuzz_mode="deep"
+perf_mode="full"
 dry_run=false
 no_resume=false
+print_plan=false
+run_phase_only=""
 records=""
 target_dir="target"
 
@@ -44,7 +70,7 @@ case "${GOODFETCH_GATE_NO_RESUME:-}" in
   *) no_resume=true ;;
 esac
 
-usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--dry-run] [--no-resume] [--records <dir>] [--target-dir <dir>]"
+usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--run-phase <name>] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume] [--records <dir>] [--target-dir <dir>]"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -54,6 +80,50 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mode=*)
       mode=${1#--mode=}
+      shift
+      ;;
+    --schedule)
+      schedule=${2:?$usage}
+      shift 2
+      ;;
+    --schedule=*)
+      schedule=${1#--schedule=}
+      shift
+      ;;
+    --serial)
+      schedule="serial"
+      shift
+      ;;
+    --print-plan)
+      print_plan=true
+      shift
+      ;;
+    --run-phase)
+      run_phase_only=${2:?$usage}
+      shift 2
+      ;;
+    --run-phase=*)
+      run_phase_only=${1#--run-phase=}
+      shift
+      ;;
+    --fuzz)
+      fuzz_mode=${2:?$usage}
+      shift 2
+      ;;
+    --fuzz=*)
+      fuzz_mode=${1#--fuzz=}
+      shift
+      ;;
+    --skip-fuzz)
+      fuzz_mode="off"
+      shift
+      ;;
+    --perf)
+      perf_mode=${2:?$usage}
+      shift 2
+      ;;
+    --perf=*)
+      perf_mode=${1#--perf=}
       shift
       ;;
     --dry-run)
@@ -91,6 +161,35 @@ case "$mode" in
     ;;
 esac
 
+case "$schedule" in
+  serial | lanes | lanes-fold) ;;
+  *)
+    echo "error: --schedule must be \`serial\`, \`lanes\`, or \`lanes-fold\`, not \`$schedule\`" >&2
+    exit 2
+    ;;
+esac
+
+if $print_plan && [[ -n $run_phase_only ]]; then
+  echo "error: --print-plan and --run-phase cannot be combined" >&2
+  exit 2
+fi
+
+case "$fuzz_mode" in
+  off | replay | quick | deep) ;;
+  *)
+    echo "error: --fuzz must be \`off\`, \`replay\`, \`quick\`, or \`deep\`, not \`$fuzz_mode\`" >&2
+    exit 2
+    ;;
+esac
+
+case "$perf_mode" in
+  quick | full) ;;
+  *)
+    echo "error: --perf must be \`quick\` or \`full\`, not \`$perf_mode\`" >&2
+    exit 2
+    ;;
+esac
+
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 cd "$root"
@@ -114,78 +213,43 @@ if [[ -z $records ]]; then
 fi
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || printf '%s\n' "$root/$target_dir")
 
-# 1. Fail closed on < 65 GB free disk (GOODFETCH_GATE_MIN_FREE_GB).
-gate_check_free_disk "$target_dir" "The T3 target/"
+xtask_target_root="${CARGO_TARGET_DIR:-$root/$target_dir}"
+if [[ "$xtask_target_root" != /* ]]; then
+  xtask_target_root="$root/$xtask_target_root"
+fi
 
-# 2. Configure mode-specific resource budget through the unified portable
-# budget contract (`xtask gate host-check --profile t3-<mode>`, with shell
-# bootstrap parity before `xtask` is built) and enter cgroup v2 BEFORE
-# acquiring the quiet-share lock, so `exec systemd-run` never replaces the
-# shell after installing the lock's EXIT trap (preventing leaked `.holder`).
-if [[ -n ${GOODFETCH_T3_CORES:-} ]]; then
-  export GOODFETCH_GATE_CORES="$GOODFETCH_T3_CORES"
-fi
-if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
-  export GOODFETCH_GATE_MEMORY_HIGH_GB="$GOODFETCH_T3_MEMORY_HIGH_GB"
-fi
-gate_compute_budget "t3-$mode"
-if [[ $mode == disjoint-cores ]] && ! $dry_run; then
-  reexec_args=(--mode "$mode" --records "$records" --target-dir "$target_dir")
-  if $no_resume; then
-    reexec_args+=(--no-resume)
+# Non-destructive plan inspection: skips disk checks, locks, artifact cleanup,
+# cgroup re-exec, and startup builds.
+if $print_plan; then
+  if [[ -n ${GOODFETCH_T3_CORES:-} ]]; then
+    export GOODFETCH_GATE_CORES="$GOODFETCH_T3_CORES"
   fi
-  gate_maybe_enter_cgroup "$0" "${reexec_args[@]}"
-fi
-
-# 3. Fail closed if another benchmark or gate holds the shared `quiet share` lock.
-gate_acquire_quiet_share_lock "t3-run:$mode" "$common"
-interrupted=false
-trap 'interrupted=true' INT TERM
-trap 'gate_release_quiet_share_lock' EXIT
-
-commit=$(git rev-parse --verify HEAD)
-last_green=$("$here/t3-debt.sh" last-green --records "$records" || true)
-
-# Build ordered phase list for the selected mode.
-phases=(
-  "nextest-t3"
-  "ts-python"
-  "journeys"
-  "visual-docs"
-  "docker-sinks"
-  "conformance"
-)
-if [[ $mode == quiet-window ]]; then
-  phases+=(
-    "counts-deep"
-    "perf"
-    "daemon-soak"
+  if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
+    export GOODFETCH_GATE_MEMORY_HIGH_GB="$GOODFETCH_T3_MEMORY_HIGH_GB"
+  fi
+  gate_compute_budget "t3-$mode"
+  if [[ -z ${GOODFETCH_XTASK_BIN:-} || ! -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    cargo build --locked --bin xtask
+    GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
+  fi
+  export GOODFETCH_XTASK_BIN
+  plan_args=(
+    gate t3 schedule
+    --mode "$mode"
+    --schedule "$schedule"
+    --fuzz-mode "$fuzz_mode"
+    --perf-mode "$perf_mode"
+    --target-dir "$target_dir"
+    --cpus "$gate_cpus"
+    --print-plan
   )
-fi
-phases+=(
-  "fuzz-32"
-  "swarm-dst-proptest"
-  "heavy-stress"
-  "constrained-shuffled"
-  "junit-scan"
-)
-
-echo "T3 safety net ($mode) at $commit (fail-fast=false, cores=$gate_cores, memory_high=${gate_memory_high_gb}G)"
-if $no_resume; then
-  echo "Resume: disabled (--no-resume)"
-else
-  echo "Resume: enabled (L1+L2 deterministic sub-blocks + same-commit PhaseCheckpoint)"
-fi
-echo "Phases: ${phases[*]}"
-if [[ -n $last_green ]]; then
-  echo "Last green T3: $last_green"
-else
-  echo "Last green T3: none recorded"
-fi
-
-if $dry_run; then
-  echo "T3 dry-run preflight passed."
-  exit 0
+  if [[ -n $records ]]; then
+    plan_args+=(--records "$records")
+  fi
+  if $no_resume; then
+    plan_args+=(--no-resume)
+  fi
+  exec "$GOODFETCH_XTASK_BIN" "${plan_args[@]}"
 fi
 
 just_bin=${JUST:-just}
@@ -193,75 +257,563 @@ results_dir=${GOODFETCH_RESULTS_DIR:-$common/goodfetch-test-results}
 export GOODFETCH_RESULTS_DIR="$results_dir"
 mkdir -p "$results_dir"
 
-xtask_target_root="${CARGO_TARGET_DIR:-$root/$target_dir}"
-if [[ "$xtask_target_root" != /* ]]; then
-  xtask_target_root="$root/$xtask_target_root"
-fi
+t3_active_cmd_pid=""
+t3_install_signal_trap() {
+  trap 'interrupted=true; if [[ -n ${t3_active_cmd_pid:-} ]]; then kill -TERM "$t3_active_cmd_pid" 2>/dev/null || true; fi' INT TERM
+}
 
-# Clean transient JUnit, docs-samples counts, and Phase 1-2 verification
-# artifact folders before Phase 1 so stale XMLs (`nextest-quick.xml`,
-# `nextest-default.xml`, etc.) never contaminate `target/t3-junit/<phase>/`.
-t3_junit_dir="$root/target/t3-junit"
-t3_meta_dir="$root/target/t3-nextest-metadata"
-t3_listings_dir="$root/target/t3-listings"
-rm -rf "$t3_junit_dir" "$t3_meta_dir" "$t3_listings_dir" \
-  "$root/target/nextest" "$root/target/junit" "$root/target/docs-samples-counts" \
-  "$root/target/result-documents" "$root/target/case-logs"
-if [[ "$xtask_target_root" != "$root/target" ]]; then
-  rm -rf "$xtask_target_root/nextest"
-fi
-mkdir -p "$t3_junit_dir" "$root/target/result-documents" "$root/target/case-logs"
-: > "$root/target/case-logs/nextest.jsonl"
-export GOODFETCH_TEST_RESULT_DOCUMENTS="$root/target/result-documents"
-export GOODFETCH_TEST_CASE_LOGS="$root/target/case-logs"
+if [[ -n $run_phase_only ]]; then
+  # Single-phase execution invoked by `xtask gate t3 schedule`: skip global
+  # disk check, cgroup re-exec, quiet-share lock, artifact `rm -rf`, and
+  # startup builds (the parent scheduler already prepared them).
+  interrupted=false
+  active_phase=""
+  t3_install_signal_trap
+  trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base" || true; fi' EXIT
 
-gate_vars=$("$here/gate-variables.sh")
+  commit=${GOODFETCH_GATE_RUNTIME_T3_COMMIT:-$(git rev-parse --verify HEAD)}
+  last_green=${GOODFETCH_GATE_RUNTIME_T3_LAST_GREEN:-}
+  t3_junit_dir=${GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR:-$root/target/t3-junit}
+  t3_meta_dir=${GOODFETCH_GATE_RUNTIME_T3_META_DIR:-$root/target/t3-nextest-metadata}
+  t3_listings_dir="$root/target/t3-listings"
+  t3_logs_dir=${GOODFETCH_GATE_RUNTIME_T3_LOGS_DIR:-$records/t3-logs/$commit}
+  mkdir -p "$t3_junit_dir" "$t3_meta_dir" "$t3_logs_dir" \
+    "$root/target/result-documents" "$root/target/case-logs"
+  export GOODFETCH_TEST_RESULT_DOCUMENTS="${GOODFETCH_TEST_RESULT_DOCUMENTS:-$root/target/result-documents}"
+  export GOODFETCH_TEST_CASE_LOGS="${GOODFETCH_TEST_CASE_LOGS:-$root/target/case-logs}"
+  if [[ -r "$t3_meta_dir/gate-vars.env" ]]; then
+    gate_vars=$(cat "$t3_meta_dir/gate-vars.env")
+  else
+    gate_vars=$("$here/gate-variables.sh")
+  fi
+  if [[ -z ${GOODFETCH_XTASK_BIN:-} || ! -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    cargo build --locked --bin xtask
+    GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
+  fi
+  export GOODFETCH_XTASK_BIN
+  gate_cores=${GOODFETCH_GATE_RUNTIME_T3_CORES:-${GOODFETCH_T3_CORES:-${GOODFETCH_GATE_CORES:-1}}}
+  if [[ $gate_cores =~ ^[1-9][0-9]*$ ]]; then
+    gate_nextest_threads=$gate_cores
+    gate_cargo_jobs=$gate_cores
+    gate_derive_runner_grants "$gate_cores" "${GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB:-64}"
+    gate_export_runner_grants
+  fi
+  t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
+else
+  # 1. Fail closed on < 65 GB free disk (GOODFETCH_GATE_MIN_FREE_GB).
+  gate_check_free_disk "$target_dir" "The T3 target/"
 
-# Build and export `GOODFETCH_XTASK_BIN` once at startup so neither T3 helpers
-# nor nested `just` recipes re-invoke `cargo run --bin xtask`.
-if [[ -z ${GOODFETCH_XTASK_BIN:-} || ! -x ${GOODFETCH_XTASK_BIN:-} ]]; then
-  cargo build --locked --bin xtask
-  GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
+  # 2. Configure mode-specific resource budget through the unified portable
+  # budget contract (`xtask gate host-check --profile t3-<mode>`, with shell
+  # bootstrap parity before `xtask` is built) and enter cgroup v2 BEFORE
+  # acquiring the quiet-share lock, so `exec systemd-run` never replaces the
+  # shell after installing the lock's EXIT trap (preventing leaked `.holder`).
+  if [[ -n ${GOODFETCH_T3_CORES:-} ]]; then
+    export GOODFETCH_GATE_CORES="$GOODFETCH_T3_CORES"
+  fi
+  if [[ -n ${GOODFETCH_T3_MEMORY_HIGH_GB:-} ]]; then
+    export GOODFETCH_GATE_MEMORY_HIGH_GB="$GOODFETCH_T3_MEMORY_HIGH_GB"
+  fi
+  # Capture any caller-supplied ts-python worker overrides BEFORE
+  # `gate_compute_budget` populates `GOODFETCH_GATE_RUNTIME_GRANT_*` defaults.
+  if [[ -z ${GOODFETCH_GATE_RUNTIME_T3_CALLER_CAPTURED:-} ]]; then
+    export GOODFETCH_GATE_RUNTIME_T3_CALLER_CAPTURED=1
+    export GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS:-}"
+    export GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS:-}"
+    export GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS="${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}"
+  fi
+  gate_compute_budget "t3-$mode"
+  if [[ $mode == disjoint-cores ]] && ! $dry_run; then
+    reexec_args=(--mode "$mode" --schedule "$schedule" --fuzz "$fuzz_mode" --perf "$perf_mode" --records "$records" --target-dir "$target_dir")
+    if $no_resume; then
+      reexec_args+=(--no-resume)
+    fi
+    gate_maybe_enter_cgroup "$0" "${reexec_args[@]}"
+  fi
+
+  # 3. Fail closed if another benchmark or gate holds the shared `quiet share` lock.
+  gate_acquire_quiet_share_lock "t3-run:$mode" "$common"
+  interrupted=false
+  active_phase=""
+  t3_install_signal_trap
+  trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base" || true; fi; gate_release_quiet_share_lock' EXIT
+
+  commit=$(git rev-parse --verify HEAD)
+  last_green=$("$here/t3-debt.sh" last-green --records "$records" || true)
+
+  # Build ordered phase list for the selected mode (legacy serial schedule).
+  phases=(
+    "nextest-t3"
+    "ts-python"
+    "journeys"
+    "visual-docs"
+    "docker-sinks"
+    "lazyfs-smoke"
+    "conformance"
+  )
+  if [[ $mode == quiet-window ]]; then
+    phases+=(
+      "counts-deep"
+      "perf"
+      "daemon-soak"
+    )
+  fi
+  phases+=(
+    "fuzz-32"
+    "swarm-dst-proptest"
+    "heavy-stress"
+    "constrained-shuffled"
+    "junit-scan"
+  )
+
+  echo "T3 safety net ($mode) at $commit (fail-fast=false, schedule=$schedule, cores=$gate_cores, memory_high=${gate_memory_high_gb}G)"
+  echo "Scope: fuzz=$fuzz_mode perf=$perf_mode"
+  if $no_resume; then
+    echo "Resume: disabled (--no-resume)"
+  else
+    echo "Resume: enabled (L1+L2 deterministic sub-blocks + same-commit PhaseCheckpoint)"
+  fi
+  if [[ $schedule == serial ]]; then
+    echo "Phases: ${phases[*]}"
+  else
+    echo "Phases: resolved by xtask gate t3 schedule --schedule $schedule (pass --print-plan for details)"
+  fi
+  if [[ -n $last_green ]]; then
+    echo "Last green T3: $last_green"
+  else
+    echo "Last green T3: none recorded"
+  fi
+
+  if $dry_run; then
+    echo "T3 dry-run preflight passed."
+    exit 0
+  fi
+
+  # Clean transient JUnit, docs-samples counts, and Phase 1-2 verification
+  # artifact folders before Phase 1 so stale XMLs (`nextest-quick.xml`,
+  # `nextest-default.xml`, etc.) never contaminate `target/t3-junit/<phase>/`.
+  t3_junit_dir="$root/target/t3-junit"
+  t3_meta_dir="$root/target/t3-nextest-metadata"
+  t3_listings_dir="$root/target/t3-listings"
+  rm -rf "$t3_junit_dir" "$t3_meta_dir" "$t3_listings_dir" \
+    "$root/target/nextest" "$root/target/junit" "$root/target/docs-samples-counts" \
+    "$root/target/result-documents" "$root/target/case-logs"
+  if [[ "$xtask_target_root" != "$root/target" ]]; then
+    rm -rf "$xtask_target_root/nextest"
+  fi
+  mkdir -p "$t3_junit_dir" "$t3_meta_dir" "$root/target/result-documents" "$root/target/case-logs"
+  : > "$root/target/case-logs/nextest.jsonl"
+  export GOODFETCH_TEST_RESULT_DOCUMENTS="$root/target/result-documents"
+  export GOODFETCH_TEST_CASE_LOGS="$root/target/case-logs"
+
+  gate_vars=$("$here/gate-variables.sh")
+
+  # Build and export `GOODFETCH_XTASK_BIN` once at startup so neither T3 helpers
+  # nor nested `just` recipes re-invoke `cargo run --bin xtask`.
+  if [[ -z ${GOODFETCH_XTASK_BIN:-} || ! -x ${GOODFETCH_XTASK_BIN:-} ]]; then
+    cargo build --locked --bin xtask
+    GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
+  fi
+  export GOODFETCH_XTASK_BIN
+
+  t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
+  mkdir -p "$(dirname "$t3_timings_file")"
+  t3_logs_dir="$records/t3-logs/$commit"
+  mkdir -p "$t3_logs_dir"
 fi
-export GOODFETCH_XTASK_BIN
 
 run_xtask() {
   "$GOODFETCH_XTASK_BIN" "$@"
 }
 
-run_just() {
-  "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" "$@"
-}
-
 # shellcheck source=ci/output-value.sh
 source "$here/output-value.sh"
+
+failed_phases=()
+verdict=0
+if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT:-} && ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT} =~ ^[0-9]+$ ]]; then
+  verdict=$GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT
+fi
+nextest_t3_reused=false
+ts_python_reused=false
+if [[ -f "$t3_meta_dir/nextest_t3_reused.flag" ]]; then
+  nextest_t3_reused=true
+fi
+if [[ -f "$t3_meta_dir/ts_python_reused.flag" ]]; then
+  ts_python_reused=true
+fi
+phase_was_reused=false
+phase_was_skipped=false
+timing_phases=()
+timing_durations=()
+timing_codes=()
+timing_reused=()
+timing_skipped=()
+
+# Samples cgroup v2 `memory.stat` anon and file cache counters from `$1`
+# as `<anon> <file>` (`-` when a field is absent). Best-effort; outputs
+# nothing when `$1/memory.stat` is absent or exposes neither counter.
+t3_sample_memory_stat() {
+  local dir=${1:-}
+  [[ -n $dir && -r "$dir/memory.stat" ]] || return 0
+  perl -e '
+    use strict;
+    use warnings;
+    my ($path) = @ARGV;
+    open my $fh, "<", $path or exit 0;
+    my ($anon, $file) = ("-", "-");
+    while (<$fh>) {
+      $anon = $1 if /^anon\s+(\d+)/;
+      $file = $1 if /^file\s+(\d+)/;
+    }
+    close $fh;
+    print "$anon $file\n" if $anon ne "-" || $file ne "-";
+  ' "$dir/memory.stat" 2>/dev/null || true
+}
+
+# Formats before/after `t3_sample_memory_stat` snapshots into one compact
+# JSON object with anon/file cache deltas, or literal `null` when both
+# snapshots are empty. Strictly observational; never fails.
+t3_format_memory_stat() {
+  local before=${1:-} after=${2:-}
+  if [[ -z $before && -z $after ]]; then
+    printf 'null\n'
+    return 0
+  fi
+  perl -e '
+    use strict;
+    use warnings;
+    my ($b_str, $a_str) = @ARGV;
+    sub num_or_null {
+      my ($v) = @_;
+      return (defined $v && $v =~ /^\d+$/) ? $v : "null";
+    }
+    sub snap_json {
+      my ($s) = @_;
+      return "null" unless defined $s && $s ne "";
+      my @v = split /\s+/, $s;
+      return "null" unless @v == 2;
+      return sprintf(qq{{"anon_bytes":%s,"file_bytes":%s}}, num_or_null($v[0]), num_or_null($v[1]));
+    }
+    my @b = ($b_str ne "") ? split(/\s+/, $b_str) : ();
+    my @a = ($a_str ne "") ? split(/\s+/, $a_str) : ();
+    sub signed_delta {
+      my ($idx) = @_;
+      return "null" unless @b == 2 && @a == 2;
+      return "null" unless $b[$idx] =~ /^\d+$/ && $a[$idx] =~ /^\d+$/;
+      return sprintf("%d", $a[$idx] - $b[$idx]);
+    }
+    printf(
+      qq{{"before":%s,"after":%s,"anon_delta_bytes":%s,"file_delta_bytes":%s}\n},
+      snap_json($b_str), snap_json($a_str), signed_delta(0), signed_delta(1)
+    );
+  ' "$before" "$after" 2>/dev/null || printf 'null\n'
+}
+
+# Samples this lane's own cgroup v2 `memory.pressure` `some avg10=<val>`
+# (NEVER system-wide `/proc/pressure/memory`). Outputs nothing when absent.
+t3_sample_lane_psi_avg10() {
+  local dir=${1:-}
+  [[ -n $dir && -r "$dir/memory.pressure" ]] || return 0
+  awk '/^some / { for (i = 2; i <= NF; i++) { if ($i ~ /^avg10=/) { sub(/^avg10=/, "", $i); print $i; exit } } }' "$dir/memory.pressure" 2>/dev/null || true
+}
+
+# Writes per-phase metadata consumed by `xtask gate t3 schedule`
+# (`SystemdPhaseRunner::read_phase_meta_file`).
+write_phase_meta_file() {
+  local reused=$1 skipped=$2 cg_json=${3:-null} mem_json=${4:-null} psi_avg10=${5:-}
+  local meta_file=${GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE:-}
+  [[ -n $meta_file ]] || return 0
+  {
+    printf 'reused=%s\n' "$reused"
+    printf 'skipped=%s\n' "$skipped"
+    printf 'cgroup_json=%s\n' "$cg_json"
+    printf 'memory_stat_json=%s\n' "$mem_json"
+    printf 'lane_psi_avg10=%s\n' "$psi_avg10"
+  } >"$meta_file"
+}
+
+# Appends a perl-escaped JSONL `DeferredRecord::PhaseRecord` line for
+# serialized recording by `xtask gate t3 schedule`'s `StepExecutor::record()`.
+emit_deferred_phase_record() {
+  local phase=$1 exit_status=$2 dest=$3 crates=${4:-} stress_base=${5:-} targets=${6:-}
+  local defer_file=${GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE:-}
+  [[ -n $defer_file ]] || return 0
+  local junit_arg=""
+  if [[ -n $dest && -d $dest ]]; then
+    junit_arg=$dest
+  fi
+  local interrupted_json="false"
+  if $interrupted; then
+    interrupted_json="true"
+  fi
+  perl -e '
+    use strict;
+    use warnings;
+    my ($phase, $exit_status, $interrupted, $junit_dir, $crates, $targets, $stress_base) = @ARGV;
+    sub json_str {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/"/\\"/g;
+      $s =~ s/\x08/\\b/g;
+      $s =~ s/\x0c/\\f/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\t/\\t/g;
+      $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+      return qq{"$s"};
+    }
+    sub opt_str {
+      my ($s) = @_;
+      return (defined $s && $s ne "") ? json_str($s) : "null";
+    }
+    printf(
+      qq{{"kind":"phase-record","phase":%s,"exit_status":%d,"interrupted":%s,"junit_dir":%s,"crates":%s,"targets":%s,"stress_base":%s}\n},
+      json_str($phase),
+      int($exit_status),
+      $interrupted,
+      opt_str($junit_dir),
+      opt_str($crates),
+      opt_str($targets),
+      opt_str($stress_base)
+    );
+  ' "$phase" "$exit_status" "$interrupted_json" "$junit_arg" "$crates" "$targets" "$stress_base" >>"$defer_file"
+}
+
+# Appends a perl-escaped JSONL `DeferredRecord::PhaseCheckpoint` line for
+# serialized recording by `xtask gate t3 schedule`'s `StepExecutor::record()`.
+emit_deferred_phase_checkpoint() {
+  local phase=$1
+  local defer_file=${GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE:-}
+  [[ -n $defer_file ]] || return 0
+  local ck_phase
+  ck_phase=$(checkpoint_name_for_phase "$phase")
+  local dest="$t3_junit_dir/$ck_phase"
+  local junit_arg=""
+  if [[ -d $dest ]]; then
+    junit_arg=$dest
+  fi
+  local extra_env
+  extra_env=$(checkpoint_extra_env "$phase")
+  perl -e '
+    use strict;
+    use warnings;
+    my ($phase, $junit_dir, $extra_env) = @ARGV;
+    sub json_str {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/"/\\"/g;
+      $s =~ s/\x08/\\b/g;
+      $s =~ s/\x0c/\\f/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\t/\\t/g;
+      $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+      return qq{"$s"};
+    }
+    sub opt_str {
+      my ($s) = @_;
+      return (defined $s && $s ne "") ? json_str($s) : "null";
+    }
+    printf(
+      qq{{"kind":"phase-checkpoint","phase":%s,"junit_dir":%s,"extra_env":%s}\n},
+      json_str($phase),
+      opt_str($junit_dir),
+      opt_str($extra_env)
+    );
+  ' "$ck_phase" "$junit_arg" "$extra_env" >>"$defer_file"
+}
+
+append_phase_timing() {
+  local phase=$1 start_utc=$2 end_utc=$3 duration_s=$4 exit_code=$5 reused=$6 skipped=${7:-false}
+  local log_file=${8:-} cgroup_json=${9:-null} memory_stat_json=${10:-null}
+  local log_json="null"
+  if [[ -n $log_file ]]; then
+    log_json=$(perl -e 'use strict; use warnings; my ($s) = @ARGV; $s =~ s/\\/\\\\/g; $s =~ s/"/\\"/g; $s =~ s/\x08/\\b/g; $s =~ s/\x0c/\\f/g; $s =~ s/\n/\\n/g; $s =~ s/\r/\\r/g; $s =~ s/\t/\\t/g; $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge; print qq{"$s"};' "$log_file")
+  fi
+  timing_phases+=("$phase")
+  timing_durations+=("$duration_s")
+  timing_codes+=("$exit_code")
+  timing_reused+=("$reused")
+  timing_skipped+=("$skipped")
+  printf '{"phase":"%s","commit":"%s","start_utc":"%s","end_utc":"%s","duration_s":%s,"exit_code":%s,"reused":%s,"skipped":%s,"log_file":%s,"cgroup":%s,"memory_stat":%s}\n' \
+    "$phase" "$commit" "$start_utc" "$end_utc" "$duration_s" "$exit_code" "$reused" "$skipped" "$log_json" "$cgroup_json" "$memory_stat_json" \
+    >>"$t3_timings_file"
+}
+
+run_startup_step() {
+  local name=$1
+  shift
+  local status=0 started elapsed start_utc end_utc
+  local cg_dir="" cg_before="" cg_after="" cg_json="null"
+  local mem_before="" mem_after="" mem_json="null"
+  local log_file="$t3_logs_dir/$name.log"
+  started=$(date -u +%s)
+  start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  cg_dir=$(gate_resolve_cgroup_dir)
+  cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_before=$(t3_sample_memory_stat "$cg_dir")
+  echo "=== T3 startup $name: started at $start_utc (log: $log_file) ==="
+  "$@" >"$log_file" 2>&1 || status=$?
+  cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_after=$(t3_sample_memory_stat "$cg_dir")
+  cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
+  mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
+  end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  elapsed=$(($(date -u +%s) - started))
+  append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" "$status" false false "$log_file" "$cg_json" "$mem_json"
+  echo "=== T3 startup $name: ended after ${elapsed}s with exit status $status ==="
+  if ((status != 0)); then
+    cat "$log_file" >&2
+    return "$status"
+  fi
+}
 
 # Build workspace test binaries and export nextest metadata once at startup
 # (matching `xtask/src/gate/dag_exec.rs`), so `xtask::it_heavy_fixtures::test_tiers`,
 # `docker-sinks`, `daemon-soak`, `xtask journeys listings`, and `just stress`
 # reuse prebuilt metadata without recompiling.
-run_just _test-nextest-prepare t3 "$t3_meta_dir"
-export GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$t3_meta_dir/binaries-metadata.json"
-export GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$t3_meta_dir/cargo-metadata.json"
-GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE=$(cat "$t3_meta_dir/profile.txt")
-export GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE
-GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE=$(cat "$t3_meta_dir/cargo-profile.txt")
-export GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE
-if [[ -s "$t3_meta_dir/lpt-priority.toml" ]]; then
-  export GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG="$t3_meta_dir/lpt-priority.toml"
+# Export `RUSTUP_TOOLCHAIN` and `CARGO` so direct `cargo-nextest --binaries-metadata`
+# runs (which bypass `cargo`) still give temp-dir fixture tests the pinned toolchain.
+if [[ -z $run_phase_only ]]; then
+  if [[ -z ${RUSTUP_TOOLCHAIN:-} && -f "$root/rust-toolchain.toml" ]]; then
+    t3_toolchain=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml" | head -n 1)
+    if [[ -n $t3_toolchain ]]; then
+      export RUSTUP_TOOLCHAIN="$t3_toolchain"
+    fi
+  fi
+  if [[ -z ${CARGO:-} ]]; then
+    t3_cargo=$(rustup which cargo 2>/dev/null || command -v cargo || true)
+    if [[ -n $t3_cargo ]]; then
+      export CARGO="$t3_cargo"
+    fi
+  fi
+  run_startup_step "_test-nextest-prepare" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" _test-nextest-prepare t3 "$t3_meta_dir"
+  export GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$t3_meta_dir/binaries-metadata.json"
+  export GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$t3_meta_dir/cargo-metadata.json"
+  GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE=$(cat "$t3_meta_dir/profile.txt")
+  export GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE
+  GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE=$(cat "$t3_meta_dir/cargo-profile.txt")
+  export GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE
+  if [[ -s "$t3_meta_dir/lpt-priority.toml" ]]; then
+    export GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG="$t3_meta_dir/lpt-priority.toml"
+  fi
+
+  # Build test executables once for the integration phases (`nextest-t3`,
+  # `ts-python`, `docker-sinks`, `lazyfs-smoke`, `daemon-soak`), matching
+  # `just test pre-merge`. Keep `GOODFETCH_TEST_SUITE=pre-merge` (never `t3`
+  # or `release`) and export `GOODFETCH_MCP_MATRIX_FULL=1` so the full MCP
+  # client-matrix and all 4 protocol revisions run in T3 (`S1`).
+  run_startup_step "_test-tools" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" _test-tools
+  export GOODFETCH_TEST_TOOLS="$root/target/test-tools.json"
+  export GOODFETCH_TEST_TOOLS_PREPARED=1
+  export GOODFETCH_TEST_SUITE=pre-merge
+  export GOODFETCH_MCP_MATRIX_FULL=1
 fi
 
-# Build test executables once for the integration phases (`nextest-t3`,
-# `ts-python`, `docker-sinks`, `daemon-soak`), matching `just test pre-merge`.
-run_just _test-tools
-export GOODFETCH_TEST_TOOLS="$root/target/test-tools.json"
-export GOODFETCH_TEST_TOOLS_PREPARED=1
-export GOODFETCH_TEST_SUITE=pre-merge
+# Per-phase command timeout budgets in seconds (`H13`), overridable by the
+# scheduler's scaled grant (`GOODFETCH_GATE_RUNTIME_T3_TIMEOUT_S`), per phase
+# via `GOODFETCH_T3_TIMEOUT_<PHASE>_S`, or globally via `GOODFETCH_T3_PHASE_TIMEOUT_S`.
+phase_timeout_seconds() {
+  local phase=$1
+  if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_TIMEOUT_S:-} ]]; then
+    printf '%s\n' "$GOODFETCH_GATE_RUNTIME_T3_TIMEOUT_S"
+    return 0
+  fi
+  local env_suffix
+  env_suffix=$(printf '%s' "$phase" | tr '[:lower:]-' '[:upper:]_')
+  local per_var="GOODFETCH_T3_TIMEOUT_${env_suffix}_S"
+  if [[ -n ${!per_var:-} ]]; then
+    printf '%s\n' "${!per_var}"
+    return 0
+  fi
+  if [[ -n ${GOODFETCH_T3_PHASE_TIMEOUT_S:-} ]]; then
+    printf '%s\n' "$GOODFETCH_T3_PHASE_TIMEOUT_S"
+    return 0
+  fi
+  case "$phase" in
+    nextest-t3) printf '2400\n' ;;
+    ts-python) printf '1800\n' ;;
+    journeys | conformance | junit-scan) printf '300\n' ;;
+    visual-docs) printf '1200\n' ;;
+    docker-sinks | swarm-dst-proptest | fuzz-build) printf '1800\n' ;;
+    lazyfs-smoke) printf '600\n' ;;
+    counts-deep) printf '2700\n' ;;
+    perf) printf '6000\n' ;;
+    daemon-soak | heavy-stress) printf '2400\n' ;;
+    constrained-shuffled) printf '4200\n' ;;
+    fuzz-32 | fuzz-run) printf '9000\n' ;;
+    *) printf '1800\n' ;;
+  esac
+}
 
-failed_phases=()
-verdict=0
-nextest_t3_reused=false
-ts_python_reused=false
+# Per-phase `--kill-after` grace window in seconds. `fuzz-32` / `fuzz-build` /
+# `fuzz-run` need > 300s so GitHub issue filing (`ci/fuzz-nightly.sh`, bounded
+# at 300s) can finish cleanly after SIGTERM without leaving an orphaned private
+# fuzzing issue.
+phase_kill_after_seconds() {
+  if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_KILL_AFTER_S:-} ]]; then
+    printf '%s\n' "$GOODFETCH_GATE_RUNTIME_T3_KILL_AFTER_S"
+    return 0
+  fi
+  case "$1" in
+    fuzz-32 | fuzz-build | fuzz-run) printf '360\n' ;;
+    *) printf '30\n' ;;
+  esac
+}
+
+# Runs an external command under GNU `timeout --signal=TERM --kill-after=<n>s`
+# when a positive second budget is given and `timeout` is available (`H13`).
+# Never wraps `dispatch_phase` in a subshell, preserving shell state variables.
+t3_run_cmd() {
+  local budget_s=$1
+  shift
+  local kill_after_s="${T3_CMD_KILL_AFTER_S:-30}"
+  local timeout_bin=""
+  timeout_bin=$(command -v timeout || command -v gtimeout || true)
+  local cmd_pid="" rc=0
+  t3_install_signal_trap
+  if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && [[ -n $timeout_bin ]]; then
+    "$timeout_bin" --signal=TERM --kill-after="${kill_after_s}s" "${budget_s}s" "$@" &
+  else
+    "$@" &
+  fi
+  cmd_pid=$!
+  t3_active_cmd_pid=$cmd_pid
+  if $interrupted; then
+    kill -TERM "$cmd_pid" 2>/dev/null || true
+  fi
+  wait "$cmd_pid" || rc=$?
+  while $interrupted && kill -0 "$cmd_pid" 2>/dev/null; do
+    wait "$cmd_pid" || rc=$?
+  done
+  t3_active_cmd_pid=""
+  return "$rc"
+}
+
+print_phase_summary_table() {
+  local count=${#timing_phases[@]}
+  ((count > 0)) || return 0
+  local total_s=0 i status_label reused_label
+  echo ""
+  echo "=== T3 Phase Summary ($mode @ ${commit:0:10}) ==="
+  printf '%-22s %10s %8s %8s\n' "Phase" "Duration" "Exit" "Reused"
+  printf '%-22s %10s %8s %8s\n' "----------------------" "----------" "--------" "--------"
+  for ((i = 0; i < count; i++)); do
+    total_s=$((total_s + timing_durations[i]))
+    status_label="${timing_codes[$i]}"
+    reused_label="no"
+    if [[ ${timing_skipped[$i]} == true ]]; then
+      status_label="skipped"
+    elif [[ ${timing_reused[$i]} == true ]]; then
+      reused_label="yes"
+    fi
+    printf '%-22s %9ss %8s %8s\n' "${timing_phases[$i]}" "${timing_durations[$i]}" "$status_label" "$reused_label"
+  done
+  printf '%-22s %10s %8s %8s\n' "----------------------" "----------" "--------" "--------"
+  printf '%-22s %9ss %8s %8s\n' "TOTAL" "$total_s" "$verdict" "-"
+  echo "Timings JSONL: $t3_timings_file"
+}
 
 move_nextest_profile_junit() {
   local profile=$1 dest=$2 report
@@ -285,6 +837,54 @@ move_dir_junits() {
   done < <(find "$src_dir" -type f -name '*.xml' | LC_ALL=C sort)
 }
 
+# Persists `target/t3-junit/<phase>/phase-env.json` with the phase's cgroup
+# CPU/memory limits and optional `order_seed` so `triage-from-junit` can replay
+# failures under matching constraints.
+write_phase_env_json() {
+  local phase=$1
+  local dest="$t3_junit_dir/$phase"
+  if [[ $phase == constrained-shuffled && -f $dest/phase-env.json ]]; then
+    return 0
+  fi
+  local allowed_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS:-${GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS:-}}"
+  local mem_high=""
+  local mem_gb="${GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB:-${GOODFETCH_T3_MEMORY_HIGH_GB:-${GOODFETCH_GATE_MEMORY_HIGH_GB:-}}}"
+  if [[ -n $mem_gb ]]; then
+    if [[ $mem_gb =~ ^[0-9]+$ ]]; then
+      mem_high="${mem_gb}G"
+    else
+      mem_high="$mem_gb"
+    fi
+  fi
+  local order_seed="${phase_order_seed:-${GOODFETCH_ORDER_SEED:-}}"
+  if ! [[ $order_seed =~ ^[0-9]+$ ]]; then
+    order_seed=""
+  fi
+  if [[ -z $allowed_cpus && -z $mem_high && -z $order_seed ]]; then
+    return 0
+  fi
+  mkdir -p "$dest"
+  perl -e '
+    use strict;
+    use warnings;
+    my ($cpus, $mem, $seed) = @ARGV;
+    sub json_str {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/"/\\"/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\t/\\t/g;
+      return qq{"$s"};
+    }
+    my @parts;
+    push @parts, "  \"allowed_cpus\": " . json_str($cpus) if defined $cpus && $cpus ne "";
+    push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
+    push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
+    print "{\n" . join(",\n", @parts) . "\n}\n";
+  ' "$allowed_cpus" "$mem_high" "$order_seed" >"$dest/phase-env.json"
+}
+
 # Snapshots ONLY the expected runner/profile JUnit XMLs produced by `<phase>`
 # into `target/t3-junit/<phase>/` and removes the transient originals so later
 # phases never inherit or overwrite earlier JUnit results before `junit-scan`
@@ -300,6 +900,9 @@ snapshot_phase_junit() {
     docker-sinks)
       move_nextest_profile_junit "container" "$dest"
       ;;
+    lazyfs-smoke)
+      move_nextest_profile_junit "ci" "$dest"
+      ;;
     ts-python)
       move_dir_junits "$root/target/junit" "$dest"
       ;;
@@ -308,9 +911,17 @@ snapshot_phase_junit() {
       move_dir_junits "$root/target/junit" "$dest"
       ;;
     swarm-dst-proptest)
+      move_nextest_profile_junit "t3" "$dest"
       move_nextest_profile_junit "quick" "$dest"
       move_nextest_profile_junit "default" "$dest"
       move_nextest_profile_junit "ci" "$dest"
+      for report in "$xtask_target_root"/nextest/simulation-seed-*/junit.xml "$root"/target/nextest/simulation-seed-*/junit.xml; do
+        [[ -f $report ]] || continue
+        profile=$(basename "$(dirname "$report")")
+        mkdir -p "$dest"
+        cp "$report" "$dest/nextest-$profile.xml"
+        rm -f "$report"
+      done
       move_dir_junits "$root/target/junit" "$dest"
       ;;
     heavy-stress)
@@ -327,9 +938,52 @@ snapshot_phase_junit() {
       done
       move_dir_junits "$root/target/junit" "$dest"
       ;;
-    journeys | conformance | counts-deep | perf | fuzz-32 | junit-scan)
+    counts-deep | perf)
+      move_dir_junits "$xtask_target_root/junit/$phase" "$dest"
+      move_dir_junits "$root/target/junit/$phase" "$dest"
+      ;;
+    journeys | conformance | fuzz-32 | fuzz-build | fuzz-run | junit-scan)
       ;;
   esac
+  if [[ $phase != junit-scan ]]; then
+    write_phase_env_json "$phase"
+  fi
+}
+
+# Emits a minimal JUnit XML for metrology phases (`counts-deep`, `perf`) when
+# the phase did not emit its own JUnit report, so `results ingest` records the
+# metrology outcome (#4457).
+emit_metrology_junit_if_missing() {
+  local phase=$1
+  local status=$2
+  case "$phase" in
+    counts-deep | perf) ;;
+    *) return 0 ;;
+  esac
+  local dest="$t3_junit_dir/$phase"
+  if [[ -d $dest ]] && find "$dest" -type f -name '*.xml' -print -quit | grep -q .; then
+    return 0
+  fi
+  mkdir -p "$dest"
+  if ((status == 0)); then
+    cat >"$dest/metrology-$phase.xml" <<EOF
+<testsuites tests="1" failures="0">
+  <testsuite name="t3.metrology" tests="1" failures="0">
+    <testcase classname="t3.metrology" name="$phase" time="0"/>
+  </testsuite>
+</testsuites>
+EOF
+  else
+    cat >"$dest/metrology-$phase.xml" <<EOF
+<testsuites tests="1" failures="1">
+  <testsuite name="t3.metrology" tests="1" failures="1">
+    <testcase classname="t3.metrology" name="$phase" time="0">
+      <failure message="T3 metrology phase $phase exited with status $status"/>
+    </testcase>
+  </testsuite>
+</testsuites>
+EOF
+  fi
 }
 
 # Runs nextest against the prebuilt workspace metadata without invoking Cargo.
@@ -341,6 +995,7 @@ run_prebuilt_nextest() {
   local filter_expr=${2:-}
   local missing_targets=${3:-}
   local allow_no_tests=${4:-false}
+  local ignore_default_filter=${5:-false}
   local nextest_bin="${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}"
   local args=(
     nextest run
@@ -348,6 +1003,9 @@ run_prebuilt_nextest() {
     --cargo-metadata "$GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA"
     -P "$profile"
   )
+  if [[ $ignore_default_filter == true ]]; then
+    args+=(--ignore-default-filter)
+  fi
   if [[ $allow_no_tests == true ]]; then
     args+=(--no-tests=pass)
   fi
@@ -378,12 +1036,25 @@ run_prebuilt_nextest() {
   if [[ -n $combined_filter ]]; then
     args+=(-E "$combined_filter")
   fi
-  "$nextest_bin" "${args[@]}"
+  t3_run_cmd "${T3_CMD_TIMEOUT_S:-0}" "$nextest_bin" "${args[@]}"
+}
+
+# Maps split fuzz phases (`fuzz-build`, `fuzz-run`) onto the single canonical
+# `PhaseCheckpoint` name `fuzz-32` (`phase_checkpoint.rs` contract): checked on
+# both stages and recorded only after a green `fuzz-run` (or legacy `fuzz-32`).
+checkpoint_name_for_phase() {
+  case "$1" in
+    fuzz-build | fuzz-run) printf 'fuzz-32\n' ;;
+    *) printf '%s\n' "$1" ;;
+  esac
 }
 
 is_checkpoint_phase() {
   case "$1" in
-    counts-deep | perf | daemon-soak | fuzz-32 | swarm-dst-proptest | constrained-shuffled)
+    fuzz-32 | fuzz-build | fuzz-run)
+      [[ $fuzz_mode != off ]]
+      ;;
+    counts-deep | perf | daemon-soak | swarm-dst-proptest | constrained-shuffled)
       return 0
       ;;
     *)
@@ -392,16 +1063,61 @@ is_checkpoint_phase() {
   esac
 }
 
+should_record_checkpoint_phase() {
+  case "$1" in
+    fuzz-build) return 1 ;;
+    *) is_checkpoint_phase "$1" ;;
+  esac
+}
+
+checkpoint_extra_env() {
+  local ck_phase
+  ck_phase=$(checkpoint_name_for_phase "$1")
+  case "$ck_phase" in
+    fuzz-32) printf 'GOODFETCH_FUZZ_MODE=%s' "$fuzz_mode" ;;
+    perf) printf 'GOODFETCH_T3_PERF_MODE=%s' "$perf_mode" ;;
+    *) ;;
+  esac
+}
+
+checkpoint_env() {
+  local ck_phase
+  ck_phase=$(checkpoint_name_for_phase "$1")
+  case "$ck_phase" in
+    fuzz-32)
+      if [[ -n $gate_vars ]]; then
+        printf '%s\nGOODFETCH_FUZZ_MODE=%s\n' "$gate_vars" "$fuzz_mode"
+      else
+        printf 'GOODFETCH_FUZZ_MODE=%s\n' "$fuzz_mode"
+      fi
+      ;;
+    perf)
+      if [[ -n $gate_vars ]]; then
+        printf '%s\nGOODFETCH_T3_PERF_MODE=%s\n' "$gate_vars" "$perf_mode"
+      else
+        printf 'GOODFETCH_T3_PERF_MODE=%s\n' "$perf_mode"
+      fi
+      ;;
+    *)
+      printf '%s' "$gate_vars"
+      ;;
+  esac
+}
+
 checkpoint_check() {
   local phase=$1
-  local dest="$t3_junit_dir/$phase"
+  local ck_phase
+  ck_phase=$(checkpoint_name_for_phase "$phase")
+  local dest="$t3_junit_dir/$ck_phase"
+  local ck_env
+  ck_env=$(checkpoint_env "$phase")
   local args=(
     gate phase-checkpoint check
     --records "$records"
     --head "$commit"
     --mode "$mode"
-    --phase "$phase"
-    --environment "$gate_vars"
+    --phase "$ck_phase"
+    --environment "$ck_env"
     --restore-junit "$dest"
   )
   if $no_resume; then
@@ -415,14 +1131,18 @@ checkpoint_check() {
 
 checkpoint_record() {
   local phase=$1
-  local dest="$t3_junit_dir/$phase"
+  local ck_phase
+  ck_phase=$(checkpoint_name_for_phase "$phase")
+  local dest="$t3_junit_dir/$ck_phase"
+  local ck_env
+  ck_env=$(checkpoint_env "$phase")
   local args=(
     gate phase-checkpoint record
     --records "$records"
     --head "$commit"
     --mode "$mode"
-    --phase "$phase"
-    --environment "$gate_vars"
+    --phase "$ck_phase"
+    --environment "$ck_env"
   )
   if [[ -d $dest ]]; then
     args+=(--junit-dir "$dest")
@@ -505,9 +1225,15 @@ t3_phase_record() {
 
 # Records a deterministic T3 phase and surfaces any non-zero exit or
 # `recorded=false` (e.g. DirtyWorktree) clearly on stderr instead of hiding it.
+# When running under `xtask gate t3 schedule`, emits a deferred JSONL record so
+# `StepExecutor::record()` writes `subblocks.tsv` strictly serially.
 record_t3_phase() {
   local phase=$1
   shift
+  if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE:-} ]]; then
+    emit_deferred_phase_record "$phase" "$@"
+    return 0
+  fi
   local rec_out="" rec_rc=0 rec_recorded="" rec_reason=""
   rec_out=$(t3_phase_record "$phase" "$@") || rec_rc=$?
   if ((rec_rc != 0)); then
@@ -549,6 +1275,9 @@ run_nextest_t3() {
   fi
   if [[ $action == reuse ]]; then
     nextest_t3_reused=true
+    mkdir -p "$t3_meta_dir"
+    : >"$t3_meta_dir/nextest_t3_reused.flag"
+    phase_was_reused=true
     echo "=== T3 phase nextest-t3: reused ($reason) ==="
     return 0
   fi
@@ -569,10 +1298,13 @@ run_nextest_t3() {
   fi
   if { [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); } || [[ -n $exclude_expr ]]; then
     nextest_t3_reused=true
+    mkdir -p "$t3_meta_dir"
+    : >"$t3_meta_dir/nextest_t3_reused.flag"
   fi
 
   local status=0
-  run_prebuilt_nextest "t3" "$filter_expr" "$missing_targets" "$allow_no_tests" || status=$?
+  T3_CMD_TIMEOUT_S="$(phase_timeout_seconds "nextest-t3")" \
+    run_prebuilt_nextest "t3" "$filter_expr" "$missing_targets" "$allow_no_tests" || status=$?
   snapshot_phase_junit "nextest-t3"
   record_t3_phase "nextest-t3" "$status" "$dest" "$missing_crates" "" "$missing_targets"
   return "$status"
@@ -589,11 +1321,106 @@ run_ts_python() {
   fi
   if [[ $action == reuse ]]; then
     ts_python_reused=true
+    mkdir -p "$t3_meta_dir"
+    : >"$t3_meta_dir/ts_python_reused.flag"
+    phase_was_reused=true
     echo "=== T3 phase ts-python: reused ($reason) ==="
     return 0
   fi
+
   local status=0
-  run_just test pre-merge --shuffled-all --non-rust-only || status=$?
+  local runner_budget
+  runner_budget=$(phase_timeout_seconds "ts-python")
+
+  # H7-T3: Build docs-site + extract docs samples ONCE before spawning
+  # Vitest, Playwright, and pytest concurrently with partitioned worker grants.
+  t3_run_cmd 600 "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" docs-site-build || status=$?
+  if ((status == 0)); then
+    # Proportional ~5:1.5:1.5 worker split from granted cores `gate_cores`
+    # (at C=24 -> 15 Playwright, 4 Vitest, 5 pytest; at C=32 -> 20 Playwright,
+    # 5 Vitest, 7 pytest; floor >= 1 each, sum <= C when C >= 3), preserving any
+    # explicit `GOODFETCH_GATE_RUNTIME_GRANT_*` overrides from the caller.
+    local pw_workers=$(((gate_cores * 5) / 8))
+    local vt_workers=$((gate_cores / 6))
+    ((pw_workers >= 1)) || pw_workers=1
+    ((vt_workers >= 1)) || vt_workers=1
+    local py_workers=$((gate_cores - pw_workers - vt_workers))
+    ((py_workers >= 1)) || py_workers=1
+    if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS:-} ]]; then
+      pw_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS
+    fi
+    if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS:-} ]]; then
+      vt_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS
+    fi
+    if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS:-} ]]; then
+      py_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS
+    fi
+    echo "T3 ts-python concurrent runners: vitest=$vt_workers playwright=$pw_workers pytest=$py_workers (cores=$gate_cores)"
+
+    local vt_pid pw_pid py_pid vt_rc=0 pw_rc=0 py_rc=0
+    t3_run_cmd "$runner_budget" env \
+      GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
+      "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS=$vt_workers" \
+      "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
+      test pre-merge --shuffled-all --vitest-only &
+    vt_pid=$!
+
+    t3_run_cmd "$runner_budget" env \
+      GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
+      "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS=$pw_workers" \
+      "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
+      test pre-merge --shuffled-all --playwright-only &
+    pw_pid=$!
+
+    t3_run_cmd "$runner_budget" env \
+      GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
+      "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS=$py_workers" \
+      "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
+      test pre-merge --shuffled-all --pytest-only &
+    py_pid=$!
+
+    wait "$vt_pid" || vt_rc=$?
+    wait "$pw_pid" || pw_rc=$?
+    wait "$py_pid" || py_rc=$?
+    if $interrupted; then
+      kill -TERM "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
+      while kill -0 "$vt_pid" 2>/dev/null || kill -0 "$pw_pid" 2>/dev/null || kill -0 "$py_pid" 2>/dev/null; do
+        wait "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
+      done
+    fi
+
+    if ((vt_rc != 0)); then
+      status=$vt_rc
+    elif ((pw_rc != 0)); then
+      status=$pw_rc
+    elif ((py_rc != 0)); then
+      status=$py_rc
+    fi
+
+    if ((vt_rc == 0 && py_rc == 0)) && [[ -f "$root/target/docs-samples/manifest.json" ]]; then
+      local docs_check_args=(docs-samples check)
+      if [[ -f "$root/target/docs-site/language-check.json" ]]; then
+        docs_check_args+=(--language-check "$root/target/docs-site/language-check.json")
+      fi
+      local counts_dir="${GOODFETCH_DOCS_SAMPLES_COUNTS_DIR:-$root/target/docs-samples-counts}"
+      local count_file
+      for count_file in "$counts_dir"/*.json; do
+        if [[ -f $count_file ]]; then
+          docs_check_args+=(--runner-counts "$count_file")
+        fi
+      done
+      docs_check_args+=(--expected-runner vitest --expected-runner pytest)
+      local ds_rc=0
+      t3_run_cmd 300 "$GOODFETCH_XTASK_BIN" "${docs_check_args[@]}" || ds_rc=$?
+      if ((ds_rc != 0 && status == 0)); then
+        status=$ds_rc
+      fi
+    fi
+  fi
+
   snapshot_phase_junit "ts-python"
   record_t3_phase "ts-python" "$status" "$dest"
   return "$status"
@@ -636,7 +1463,7 @@ run_visual_docs() {
   if [[ $v_action == reuse ]]; then
     echo "=== T3 sub-phase visual: reused ($v_reason) ==="
   else
-    run_just visual || vs=$?
+    t3_run_cmd "$(phase_timeout_seconds "visual-docs")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" visual || vs=$?
     snapshot_phase_junit "visual-docs"
     record_t3_phase "visual" "$vs" "$dest"
     if ((vs != 0)); then
@@ -652,11 +1479,14 @@ run_visual_docs() {
   if [[ $l_action == reuse ]]; then
     echo "=== T3 sub-phase lint-docs: reused ($l_reason) ==="
   else
-    run_just lint-documents || ls=$?
+    t3_run_cmd "$(phase_timeout_seconds "visual-docs")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" lint-documents || ls=$?
     record_t3_phase "lint-docs" "$ls" ""
     if ((ls != 0 && s == 0)); then
       s=$ls
     fi
+  fi
+  if [[ $v_action == reuse && $l_action == reuse ]]; then
+    phase_was_reused=true
   fi
   return "$s"
 }
@@ -675,6 +1505,7 @@ run_docker_sinks() {
     echo "warning: T3 docker-sinks resume plan failed; running full workspace fresh" >&2
   fi
   if [[ $action == reuse ]]; then
+    phase_was_reused=true
     echo "=== T3 phase docker-sinks: reused ($reason) ==="
     return 0
   fi
@@ -685,10 +1516,45 @@ run_docker_sinks() {
   fi
 
   local status=0
-  run_prebuilt_nextest "container" "$exclude_expr" "$missing_targets" "$allow_no_tests" || status=$?
+  T3_CMD_TIMEOUT_S="$(phase_timeout_seconds "docker-sinks")" \
+    run_prebuilt_nextest "container" "$exclude_expr" "$missing_targets" "$allow_no_tests" || status=$?
   snapshot_phase_junit "docker-sinks"
   record_t3_phase "docker-sinks" "$status" "$dest" "$missing_crates" "" "$missing_targets"
   return "$status"
+}
+
+# S1: Runs `lazyfs::` power-cut crash-testing smoke when a LazyFS binary and
+# `/dev/fuse` are present on the host, scoping `GOODFETCH_TEST_SUITE=release`
+# strictly to this single command so `Suite::from_env()` passes without
+# expanding any other T3 phase.
+run_lazyfs_smoke() {
+  local lazyfs_bin="${GOODFETCH_LAZYFS:-}"
+  if [[ -z $lazyfs_bin ]]; then
+    local xdg_data=""
+    if [[ -n ${XDG_DATA_HOME:-} ]]; then
+      xdg_data="$XDG_DATA_HOME"
+    elif [[ -n ${HOME:-} ]]; then
+      xdg_data="$HOME/.local/share"
+    fi
+    if [[ -n $xdg_data && -x "$xdg_data/goodfetch/lazyfs/bin/lazyfs" ]]; then
+      lazyfs_bin="$xdg_data/goodfetch/lazyfs/bin/lazyfs"
+    elif [[ -x "$root/target/lazyfs/bin/lazyfs" ]]; then
+      lazyfs_bin="$root/target/lazyfs/bin/lazyfs"
+    fi
+  fi
+  if [[ -z $lazyfs_bin || ! -x $lazyfs_bin || ! -e /dev/fuse ]]; then
+    echo "=== T3 phase lazyfs-smoke: skipped (lazyfs binary or /dev/fuse unavailable) ==="
+    return 0
+  fi
+  if ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
+    echo "=== T3 phase lazyfs-smoke: skipped (fusermount3/fusermount unavailable) ==="
+    return 0
+  fi
+  echo "T3 lazyfs-smoke: running lazyfs:: with GOODFETCH_LAZYFS=$lazyfs_bin"
+  GOODFETCH_LAZYFS="$lazyfs_bin" \
+    GOODFETCH_TEST_SUITE=release \
+    T3_CMD_TIMEOUT_S="$(phase_timeout_seconds "lazyfs-smoke")" \
+    run_prebuilt_nextest "ci" 'kind(test) & test(/^lazyfs::/)' "" false true
 }
 
 run_conformance() {
@@ -724,6 +1590,10 @@ run_conformance() {
   return "$status"
 }
 
+run_counts_deep() {
+  t3_run_cmd "$(phase_timeout_seconds "counts-deep")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" counts --deep
+}
+
 run_perf() {
   local perf_base
   if [[ -n $last_green && $last_green != "$commit" ]]; then
@@ -731,51 +1601,117 @@ run_perf() {
   else
     perf_base=HEAD~1
   fi
-  run_just perf --all "$perf_base"
+  if [[ $perf_mode == quick ]]; then
+    t3_run_cmd "$(phase_timeout_seconds "perf")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" perf "$perf_base"
+  else
+    t3_run_cmd "$(phase_timeout_seconds "perf")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" perf --all "$perf_base"
+  fi
 }
 
 run_daemon_soak() {
-  run_prebuilt_nextest "t3" 'binary_id(goodfetch-foxhound::it) & test(/^soak::/)'
+  T3_CMD_TIMEOUT_S="$(phase_timeout_seconds "daemon-soak")" \
+    run_prebuilt_nextest "t3" 'binary_id(goodfetch-foxhound::it) & test(/^soak::/)'
+}
+
+# Verifies and logs the cgroup placement of a process spawned as `goodfetch-fuzz`
+# via `sudo -n -u`, keeping the `#2564` user boundary intact without leaking
+# secrets or failing on hosts without `sudo -n -u` configured.
+log_fuzz_cgroup_placement() {
+  local stage_label=$1
+  local fuzz_user=${GOODFETCH_FUZZ_USER-goodfetch-fuzz}
+  local self_cg="" fuzz_cg="" cg_status=""
+  if [[ -r /proc/self/cgroup ]]; then
+    self_cg=$(tr '\n' ' ' </proc/self/cgroup | sed 's/[[:space:]]*$//')
+  fi
+  if [[ -n $fuzz_user ]] && [[ $(uname -s) == Linux ]] && command -v sudo >/dev/null 2>&1; then
+    if fuzz_cg=$(sudo -n -u "$fuzz_user" -- cat /proc/self/cgroup 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//'); then
+      if [[ -n $self_cg && $fuzz_cg == "$self_cg" ]]; then
+        cg_status="match"
+      else
+        cg_status="mismatch"
+      fi
+      echo "T3 fuzz cgroup check ($stage_label): user=$fuzz_user status=$cg_status cgroup=${fuzz_cg:-unknown} parent=${self_cg:-unknown}"
+      if [[ $cg_status != match ]]; then
+        echo "warning: T3 fuzz cgroup mismatch ($stage_label): user=$fuzz_user cgroup=${fuzz_cg:-unknown} parent=${self_cg:-unknown}" >&2
+      fi
+    else
+      echo "T3 fuzz cgroup check ($stage_label): user=$fuzz_user probe unavailable (parent=${self_cg:-unknown})"
+    fi
+  elif [[ -n $self_cg ]]; then
+    echo "T3 fuzz cgroup check ($stage_label): user=${fuzz_user:-current-user} cgroup=$self_cg"
+  fi
+}
+
+run_fuzz_stage() {
+  local stage=$1 phase_name=$2
+  if [[ $fuzz_mode == off ]]; then
+    phase_was_skipped=true
+    echo "PARTIAL T3: $phase_name skipped (--fuzz=off / --skip-fuzz)"
+    return 0
+  fi
+  log_fuzz_cgroup_placement "$phase_name"
+  if [[ $stage == all ]]; then
+    T3_CMD_KILL_AFTER_S="$(phase_kill_after_seconds "$phase_name")" \
+      t3_run_cmd "$(phase_timeout_seconds "$phase_name")" env \
+      GOODFETCH_FUZZ_IN_T3=1 \
+      "GOODFETCH_FUZZ_MODE=$fuzz_mode" \
+      "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
+      "GOODFETCH_FUZZ_CORES=${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
+      "$here/fuzz-nightly.sh" "$commit"
+  else
+    T3_CMD_KILL_AFTER_S="$(phase_kill_after_seconds "$phase_name")" \
+      t3_run_cmd "$(phase_timeout_seconds "$phase_name")" env \
+      GOODFETCH_FUZZ_IN_T3=1 \
+      "GOODFETCH_FUZZ_MODE=$fuzz_mode" \
+      "GOODFETCH_FUZZ_STAGE=$stage" \
+      "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
+      "GOODFETCH_FUZZ_CORES=${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
+      "$here/fuzz-nightly.sh" --stage "$stage" "$commit"
+  fi
 }
 
 run_fuzz_32() {
-  GOODFETCH_FUZZ_IN_T3=1 \
-    GOODFETCH_FUZZ_LOG="${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
-    GOODFETCH_FUZZ_CORES="${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
-    "$here/fuzz-nightly.sh" "$commit"
+  run_fuzz_stage "all" "fuzz-32"
+}
+
+run_fuzz_build() {
+  run_fuzz_stage "build" "fuzz-build"
+}
+
+run_fuzz_run() {
+  run_fuzz_stage "run" "fuzz-run"
 }
 
 run_swarm_dst_proptest() {
-  local s=0 raw_hex rotating_seed cases
+  local s=0 raw_hex rotating_seed cases budget
   raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
   rotating_seed=$((0x${raw_hex} & 0x1fffffffffffff))
   ((rotating_seed > 0)) || rotating_seed=1
   cases=${PROPTEST_CASES:-256}
+  budget=$(phase_timeout_seconds "swarm-dst-proptest")
   echo "T3 Swarm DST + extended proptest rotating_seed=$rotating_seed PROPTEST_CASES=$cases"
-  GOODFETCH_SWARM_T3=1 GOODFETCH_SWARM_BASE_SEED="$rotating_seed" run_just simulation || s=$?
-  env -u GOODFETCH_TEST_TOOLS \
-    GOODFETCH_TEST_SUITE=quick \
+  t3_run_cmd "$budget" env \
+    GOODFETCH_SWARM_T3=1 \
+    "GOODFETCH_SWARM_BASE_SEED=$rotating_seed" \
+    "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" simulation || s=$?
+  # H6: Run 100% of workspace `proptest!`, `prop_state_machine!`, and
+  # `proptest_config()` tests (both unit and `tests/it/`) via prebuilt nextest
+  # metadata, skipping ~12,000 non-proptest unit tests and eliminating Cargo.
+  local proptest_filter="" pt_rc=0
+  proptest_filter=$(run_xtask test-tiers --print-filter proptest) || pt_rc=$?
+  if ((pt_rc != 0)); then
+    echo "error: xtask test-tiers --print-filter proptest failed (exit $pt_rc)" >&2
+    ((s != 0)) || s=$pt_rc
+  elif [[ -n $proptest_filter && $proptest_filter != "none()" ]]; then
     PROPTEST_CASES="$cases" \
-    GOODFETCH_PROPTEST_ROTATING=1 \
-    GOODFETCH_TEST_SEED="$rotating_seed" \
-    cargo nextest run --locked -P quick --workspace || s=$?
-  # Also run the 3 `tests/it/` suites that use `proptest_config()`.
-  env -u GOODFETCH_TEST_TOOLS \
-    GOODFETCH_TEST_SUITE=pre-merge \
-    PROPTEST_CASES="$cases" \
-    GOODFETCH_PROPTEST_ROTATING=1 \
-    GOODFETCH_TEST_SEED="$rotating_seed" \
-    cargo nextest run --locked -p goodfetch-identity-profile --test it -E 'test(/^drawing::/)' || s=$?
-  env -u GOODFETCH_TEST_TOOLS \
-    GOODFETCH_TEST_SUITE=pre-merge \
-    PROPTEST_CASES="$cases" \
-    GOODFETCH_PROPTEST_ROTATING=1 \
-    GOODFETCH_TEST_SEED="$rotating_seed" \
-    cargo nextest run --locked -p goodfetch-extractor --test it -E 'test(/^microdata_budget::/)' || s=$?
-  PROPTEST_CASES="$cases" \
-    GOODFETCH_PROPTEST_ROTATING=1 \
-    GOODFETCH_TEST_SEED="$rotating_seed" \
-    cargo nextest run --locked -p goodfetch-collie --test it -E 'test(/^invalid_calls::/)' || s=$?
+      GOODFETCH_PROPTEST_ROTATING=1 \
+      GOODFETCH_TEST_SEED="$rotating_seed" \
+      T3_CMD_TIMEOUT_S="$budget" \
+      run_prebuilt_nextest "t3" "$proptest_filter" "" false true || {
+        local nextest_rc=$?
+        ((s != 0)) || s=$nextest_rc
+      }
+  fi
   return "$s"
 }
 
@@ -792,29 +1728,48 @@ run_heavy_stress() {
     echo "warning: T3 heavy-stress resume plan failed; running fresh" >&2
   fi
   if [[ $action == reuse ]]; then
+    phase_was_reused=true
     echo "=== T3 phase heavy-stress: reused ($reason) ==="
     return 0
   fi
   local status=0
-  GOODFETCH_STRESS_TIER=t3 run_just stress "$base" || status=$?
+  t3_run_cmd "$(phase_timeout_seconds "heavy-stress")" env \
+    GOODFETCH_STRESS_TIER=t3 \
+    "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" stress "$base" || status=$?
+  rm -rf "$xtask_target_root/stress-base" || true
   snapshot_phase_junit "heavy-stress"
   record_t3_phase "heavy-stress" "$status" "$dest" "" "$base"
   return "$status"
 }
 
 run_constrained_shuffled() {
-  "$here/test-health/constrained.sh" --t3
+  local seed="${GOODFETCH_ORDER_SEED:-}"
+  if [[ -z $seed ]]; then
+    local raw_hex
+    raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
+    seed=$((0x${raw_hex} & 0x1fffffffffffff))
+    ((seed > 0)) || seed=1
+  fi
+  phase_order_seed="$seed"
+  t3_run_cmd "$(phase_timeout_seconds "constrained-shuffled")" env \
+    "GOODFETCH_ORDER_SEED=$seed" \
+    "GOODFETCH_PHASE_ENV_PATH=$t3_junit_dir/constrained-shuffled/phase-env.json" \
+    "$here/test-health/constrained.sh" --t3
 }
 
 run_junit_scan() {
   local ingest_status="pass"
-  if ((verdict != 0)); then
+  if ((verdict != 0)) || { [[ -n ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT:-} ]] && [[ ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT} != 0 ]]; }; then
     ingest_status="fail"
   fi
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
+    local ingest_rc=0
     run_xtask results ingest --local \
       --form t3 --tier t3 --status "$ingest_status" \
-      --store "$results_dir" --junit "$t3_junit_dir" || true
+      --store "$results_dir" --junit "$t3_junit_dir" || ingest_rc=$?
+    if ((ingest_rc != 0)); then
+      echo "warning: xtask results ingest failed with exit code $ingest_rc" >&2
+    fi
   fi
   local scan_args=(results scan --store "$results_dir" --summary "$results_dir/t3-health-summary.md")
   if [[ -z ${GITHUB_TOKEN:-}${GH_TOKEN:-} ]]; then
@@ -830,11 +1785,14 @@ dispatch_phase() {
     journeys) run_journeys ;;
     visual-docs) run_visual_docs ;;
     docker-sinks) run_docker_sinks ;;
+    lazyfs-smoke) run_lazyfs_smoke ;;
     conformance) run_conformance ;;
-    counts-deep) run_just counts --deep ;;
+    counts-deep) run_counts_deep ;;
     perf) run_perf ;;
     daemon-soak) run_daemon_soak ;;
     fuzz-32) run_fuzz_32 ;;
+    fuzz-build) run_fuzz_build ;;
+    fuzz-run) run_fuzz_run ;;
     swarm-dst-proptest) run_swarm_dst_proptest ;;
     heavy-stress) run_heavy_stress ;;
     constrained-shuffled) run_constrained_shuffled ;;
@@ -848,9 +1806,15 @@ dispatch_phase() {
 
 run_phase() {
   local name=$1
-  local status=0 started elapsed
+  local status=0 started elapsed start_utc end_utc
+  local cg_dir="" cg_before="" cg_after="" cg_json="null"
+  local mem_before="" mem_after="" mem_json="null"
+  local log_file="$t3_logs_dir/$name.log"
   started=$(date -u +%s)
-  echo "=== T3 phase $name: started at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+  start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  phase_was_reused=false
+  phase_was_skipped=false
+  phase_order_seed=""
 
   if is_checkpoint_phase "$name"; then
     local ck_out="" ck_hit="false" ck_restored="0"
@@ -863,16 +1827,31 @@ run_phase() {
       echo "warning: T3 phase $name checkpoint verification failed; running fresh" >&2
     fi
     if [[ $ck_hit == true ]]; then
+      end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      elapsed=$(($(date -u +%s) - started))
+      append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" 0 true false "" "null" "null"
       echo "=== T3 phase $name: reused same-commit PhaseCheckpoint at $commit (restored_junit_files=$ck_restored) ==="
       return 0
     fi
   fi
 
-  dispatch_phase "$name" || status=$?
+  echo "=== T3 phase $name: started at $start_utc (log: $log_file) ==="
+
+  cg_dir=$(gate_resolve_cgroup_dir)
+  cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_before=$(t3_sample_memory_stat "$cg_dir")
+  active_phase="$name"
+  dispatch_phase "$name" >"$log_file" 2>&1 || status=$?
+  cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_after=$(t3_sample_memory_stat "$cg_dir")
+  cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
+  mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
     snapshot_phase_junit "$name"
+    emit_metrology_junit_if_missing "$name" "$status"
   fi
-  if is_checkpoint_phase "$name" && ((status == 0)) && ! $interrupted && ! $no_resume; then
+  active_phase=""
+  if should_record_checkpoint_phase "$name" && ((status == 0)) && ! $interrupted && ! $no_resume; then
     local ck_rec_out="" ck_rec_rc=0 ck_recorded="" ck_rec_reason=""
     ck_rec_out=$(checkpoint_record "$name") || ck_rec_rc=$?
     if ((ck_rec_rc != 0)); then
@@ -889,9 +1868,14 @@ run_phase() {
     fi
   fi
 
+  end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   elapsed=$(($(date -u +%s) - started))
+  append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" "$status" "$phase_was_reused" "$phase_was_skipped" "$log_file" "$cg_json" "$mem_json"
   echo "=== T3 phase $name: ended after ${elapsed}s with exit status $status ==="
   if ((status != 0)); then
+    if [[ -s $log_file ]]; then
+      cat "$log_file" >&2
+    fi
     failed_phases+=("$name:$status")
     if ((verdict == 0)); then
       verdict=$status
@@ -899,27 +1883,180 @@ run_phase() {
   fi
 }
 
-for phase in "${phases[@]}"; do
-  run_phase "$phase"
+# Executes a single T3 phase for `ci/t3-run.sh --run-phase <name>`, writing
+# stdout/stderr directly for `xtask gate t3 schedule` (preserving live `perf`
+# tail marker teeing), deferring checkpoint/sub-block writes to JSONL, and
+# emitting `GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE`.
+run_single_phase() {
+  local name=$1
+  local status=0
+  local cg_dir="" cg_before="" cg_after="" cg_json="null"
+  local mem_before="" mem_after="" mem_json="null"
+  local lane_psi=""
+  phase_was_reused=false
+  phase_was_skipped=false
+  phase_order_seed=""
+
+  if is_checkpoint_phase "$name"; then
+    local ck_out="" ck_hit="false" ck_restored="0"
+    if ck_out=$(checkpoint_check "$name"); then
+      ck_hit=$(output_value hit "$ck_out")
+      if [[ $ck_hit == true ]]; then
+        ck_restored=$(output_value restored_junit_files "$ck_out")
+      fi
+    else
+      echo "warning: T3 phase $name checkpoint verification failed; running fresh" >&2
+    fi
+    if [[ $ck_hit == true ]]; then
+      echo "=== T3 phase $name: reused same-commit PhaseCheckpoint at $commit (restored_junit_files=$ck_restored) ==="
+      write_phase_meta_file true false "null" "null" ""
+      return 0
+    fi
+  fi
+
+  cg_dir=$(gate_resolve_cgroup_dir)
+  cg_before=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_before=$(t3_sample_memory_stat "$cg_dir")
+  active_phase="$name"
+  dispatch_phase "$name" || status=$?
+  cg_after=$(gate_sample_cgroup_snapshot "$cg_dir")
+  mem_after=$(t3_sample_memory_stat "$cg_dir")
+  lane_psi=$(t3_sample_lane_psi_avg10 "$cg_dir")
+  cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
+  mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
+  if [[ $name != junit-scan ]]; then
+    snapshot_phase_junit "$name"
+    emit_metrology_junit_if_missing "$name" "$status"
+  fi
+  active_phase=""
+
+  if should_record_checkpoint_phase "$name" && ((status == 0)) && ! $interrupted && ! $no_resume; then
+    if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE:-} ]]; then
+      emit_deferred_phase_checkpoint "$name"
+    else
+      local ck_rec_out="" ck_rec_rc=0 ck_recorded="" ck_rec_reason=""
+      ck_rec_out=$(checkpoint_record "$name") || ck_rec_rc=$?
+      if ((ck_rec_rc != 0)); then
+        echo "warning: failed to record PhaseCheckpoint for $name (exit $ck_rec_rc)" >&2
+        [[ -z $ck_rec_out ]] || printf '%s\n' "$ck_rec_out" >&2
+      elif ck_recorded=$(output_value recorded "$ck_rec_out"); then
+        if [[ $ck_recorded != true ]]; then
+          ck_rec_reason=$(output_value reason "$ck_rec_out" 2>/dev/null || printf 'unknown reason')
+          echo "warning: PhaseCheckpoint record skipped for $name (recorded=$ck_recorded): $ck_rec_reason" >&2
+        fi
+      else
+        echo "warning: PhaseCheckpoint record returned unexpected output for $name:" >&2
+        printf '%s\n' "$ck_rec_out" >&2
+      fi
+    fi
+  fi
+
+  write_phase_meta_file "$phase_was_reused" "$phase_was_skipped" "$cg_json" "$mem_json" "$lane_psi"
+  return "$status"
+}
+
+if [[ -n $run_phase_only ]]; then
+  phase_rc=0
+  run_single_phase "$run_phase_only" || phase_rc=$?
+  exit "$phase_rc"
+fi
+
+if [[ $schedule != serial ]]; then
+  mkdir -p "$t3_meta_dir"
+  printf '%s' "$gate_vars" >"$t3_meta_dir/gate-vars.env"
+  sched_args=(
+    gate t3 schedule
+    --mode "$mode"
+    --schedule "$schedule"
+    --fuzz-mode "$fuzz_mode"
+    --perf-mode "$perf_mode"
+    --records "$records"
+    --commit "$commit"
+    --target-dir "$target_dir"
+    --timings-file "$t3_timings_file"
+    --logs-dir "$t3_logs_dir"
+    --junit-dir "$t3_junit_dir"
+    --meta-dir "$t3_meta_dir"
+    --phase-runner "$here/t3-run.sh"
+    --xtask-bin "$GOODFETCH_XTASK_BIN"
+    --gate-vars-file "$t3_meta_dir/gate-vars.env"
+    --cpus "$gate_cpus"
+  )
+  if [[ -n $last_green ]]; then
+    sched_args+=(--last-green "$last_green")
+  fi
+  if $no_resume; then
+    sched_args+=(--no-resume)
+  fi
+  sched_pid=""
+  trap 'interrupted=true; if [[ -n ${sched_pid:-} ]]; then kill -TERM "$sched_pid" 2>/dev/null || true; fi' INT TERM
+  "$GOODFETCH_XTASK_BIN" "${sched_args[@]}" 8>&- &
+  sched_pid=$!
   if $interrupted; then
-    echo "T3 safety net ($mode) interrupted at $commit after phase $phase." >&2
+    kill -TERM "$sched_pid" 2>/dev/null || true
+  fi
+  wait "$sched_pid" || verdict=$?
+  if $interrupted; then
+    while kill -0 "$sched_pid" 2>/dev/null; do
+      wait "$sched_pid" 2>/dev/null || true
+    done
     if ((verdict == 0)); then
       verdict=143
     fi
-    break
   fi
-done
+  sched_pid=""
+else
+  for phase in "${phases[@]}"; do
+    run_phase "$phase"
+    if $interrupted; then
+      echo "T3 safety net ($mode) interrupted at $commit after phase $phase." >&2
+      if ((verdict == 0)); then
+        verdict=143
+      fi
+      break
+    fi
+  done
+
+  print_phase_summary_table
+fi
 
 if ((verdict == 0)); then
-  "$here/t3-debt.sh" record-green "$commit" --mode "$mode" --records "$records" --xtask "$GOODFETCH_XTASK_BIN"
-  echo "T3 safety net ($mode) passed at $commit."
+  scope_notes=()
+  if [[ $fuzz_mode == off ]]; then
+    scope_notes+=("fuzz-32 skipped (--fuzz=off)")
+  elif [[ $fuzz_mode == replay ]]; then
+    scope_notes+=("fuzz-32 replay-only (--fuzz=replay; fuzz debt not reset)")
+  fi
+  if [[ $mode == disjoint-cores ]]; then
+    scope_notes+=("disjoint-cores mode (quiet-window T3 debt not reset)")
+  fi
+  if [[ $mode == quiet-window && $perf_mode == quick ]]; then
+    scope_notes+=("perf quick (--perf=quick)")
+  fi
+  "$here/t3-debt.sh" record-green "$commit" \
+    --mode "$mode" \
+    --fuzz-mode "$fuzz_mode" \
+    --records "$records" \
+    --xtask "$GOODFETCH_XTASK_BIN"
+  if ((${#scope_notes[@]} > 0)); then
+    echo "PARTIAL T3 SCOPE ($mode @ $commit): ${scope_notes[*]}"
+  fi
+  echo "T3 safety net ($mode, schedule=$schedule, fuzz=$fuzz_mode, perf=$perf_mode) passed at $commit."
   exit 0
 fi
 
-echo "T3 safety net ($mode) failed at $commit; failing phases: ${failed_phases[*]}" >&2
+if [[ $schedule == serial ]]; then
+  echo "T3 safety net ($mode) failed at $commit; failing phases: ${failed_phases[*]:-none}" >&2
+else
+  echo "T3 safety net ($mode, schedule=$schedule) failed at $commit (exit $verdict)" >&2
+fi
 if [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO_TRIAGE:-1} != 0 ]]; then
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
-    run_xtask triage-from-junit --junit "$t3_junit_dir" --records "$records" || true
+    triage_rc=0
+    run_xtask triage-from-junit --junit "$t3_junit_dir" --records "$records" || triage_rc=$?
+    if ((triage_rc != 0)); then
+      echo "warning: xtask triage-from-junit failed with exit code $triage_rc" >&2
+    fi
   fi
 fi
 exit "$verdict"

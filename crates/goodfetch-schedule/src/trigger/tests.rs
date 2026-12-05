@@ -86,6 +86,7 @@ fn an_interval_of_zero_is_out_of_range() {
 #[case::nearest_weekday("0 9 15W * *", true, None)]
 #[case::nth_weekday("0 9 * * FRI#3", true, None)]
 #[case::step_expression("*/15 * * * *", false, None)]
+#[case::comma_list("0,30 * * * *", false, None)]
 #[case::macro_daily("@daily", true, None)]
 #[case::macro_hourly("@hourly", false, None)]
 #[case::macro_weekly("@weekly", true, None)]
@@ -360,6 +361,18 @@ fn croner_errors_translate_without_leaking_party_text(
 #[case::illegal_token("0 9 * * FOO", TriggerInvalidReason::UnknownField, 8)]
 #[case::illegal_char_mid_field("0 9,1$ * * *", TriggerInvalidReason::UnknownField, 5)]
 #[case::plus_mid_dow_field("0 9 * * MON+TUE", TriggerInvalidReason::UnknownField, 11)]
+#[case::leading_comma_five_fields_dow(", * * * 3", TriggerInvalidReason::UnknownField, 0)]
+#[case::leading_comma_five_fields_trailing_space(
+    ", * * * * ",
+    TriggerInvalidReason::UnknownField,
+    0
+)]
+#[case::leading_comma_six_fields(",  *  *  * 9 *", TriggerInvalidReason::UnknownField, 0)]
+#[case::leading_comma_before_value(",0 * * * *", TriggerInvalidReason::UnknownField, 0)]
+#[case::trailing_comma("0, * * * *", TriggerInvalidReason::UnknownField, 1)]
+#[case::consecutive_commas("0,,30 * * * *", TriggerInvalidReason::UnknownField, 2)]
+#[case::bare_plus_dow("0 9 * * +", TriggerInvalidReason::UnknownField, 8)]
+#[case::plus_leading_comma_dow("0 9 * * +,1", TriggerInvalidReason::UnknownField, 9)]
 fn malformed_cron_expressions_pinpoint_position_and_reason(
     #[case] expression: &str,
     #[case] expected_reason: TriggerInvalidReason,
@@ -694,4 +707,12 @@ fn min_interval_finds_true_shortest_gap_for_cron(
 
 mod cron_expression_parser {
     goodfetch_test_support::fuzz_replay!(crate::fuzz_cron_expression, "fuzz/cron_expression");
+
+    /// Regression for 139-172s `croner` stalls on leading-comma inputs.
+    #[test]
+    fn leading_comma_slow_units_are_rejected_immediately() {
+        for input in [b", * * * 3".as_slice(), b", * * * * ", b",  *  *  * 9 *"] {
+            crate::fuzz_cron_expression(input);
+        }
+    }
 }

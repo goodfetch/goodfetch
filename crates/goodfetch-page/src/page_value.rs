@@ -1146,6 +1146,20 @@ pub struct ObservedResponse<'a> {
     pub request_id: &'a str,
     /// The URL that answered.
     pub url: &'a str,
+    /// The request's HTTP method (e.g. `GET`, `POST`).
+    pub method: &'a str,
+    /// The request's headers, names in lowercase, as the browser reported them.
+    pub request_headers: &'a [(String, String)],
+    /// The request's decoded body bytes, when it carried one.
+    pub request_body: Option<&'a [u8]>,
+    /// The browser's resource type in lowercase (e.g. `document`, `image`, `font`).
+    pub resource_type: &'a str,
+    /// Whether this response belongs to a main-frame document navigation (or one
+    /// of its redirect hops), as opposed to a subresource or iframe.
+    pub is_main_frame_document: bool,
+    /// Whether the response came from the network rather than a browser cache
+    /// or service worker.
+    pub from_the_network: bool,
     /// The length of its whole body, after any content coding: more than
     /// the observer receives when its byte cap cut it; 0 for a body
     /// unavailable.
@@ -1178,10 +1192,29 @@ pub trait ResponseObserver: Debug + Send + Sync {
     /// What it keeps, read once when its page opens.
     fn kept(&self) -> Kept;
 
+    /// URL patterns kept only for main-frame document responses and their
+    /// redirect hops, read once when its page opens; empty by default.
+    fn kept_documents(&self) -> Vec<UrlPattern> {
+        Vec::new()
+    }
+
     /// Receives `response` and its `body`, cut at [`Kept::byte_cap`]: none
     /// when the browser no longer held it, or it was past the Run's
     /// `network.max_body_size` or `network.max_decompression_ratio`.
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>);
+
+    /// Receives one completed or cut `page.request` hop (including redirect
+    /// hops) sent through `browser_fetch` on this page, with decoded body
+    /// bytes and wire content-encoding/length headers already stripped when
+    /// `!truncated`.
+    fn on_page_request(
+        &self,
+        _request: &goodfetch_engine::response_cache::CacheRequest,
+        _head: &goodfetch_engine::response_cache::ResponseHead,
+        _body: &[u8],
+        _truncated: bool,
+    ) {
+    }
 }
 
 /// A registered [`ResponseObserver`], which every page of its Session
@@ -1200,10 +1233,27 @@ impl Observer {
         self.0.kept()
     }
 
+    /// URL patterns kept only for main-frame document responses and their
+    /// redirect hops, read once when its page opens.
+    pub(crate) fn kept_documents(&self) -> Vec<UrlPattern> {
+        self.0.kept_documents()
+    }
+
     /// Passes it `response` and its `body`, cut at [`Kept::byte_cap`], or
     /// none when it is unavailable.
     pub(crate) fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
         self.0.on_response(response, body);
+    }
+
+    /// Passes it one completed or cut `page.request` hop.
+    pub(crate) fn on_page_request(
+        &self,
+        request: &goodfetch_engine::response_cache::CacheRequest,
+        head: &goodfetch_engine::response_cache::ResponseHead,
+        body: &[u8],
+        truncated: bool,
+    ) {
+        self.0.on_page_request(request, head, body, truncated);
     }
 }
 

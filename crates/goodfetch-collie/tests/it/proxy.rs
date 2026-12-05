@@ -112,7 +112,7 @@ fn hello_for_a_model() -> Value {
         .message()
 }
 
-/// Covers: story:5-88, setting:proxy.server, setting:proxy.password, error:setting_locked
+/// Covers: story:5-88, setting:proxy.server, setting:proxy.password, error:setting_locked, story:8-93
 #[test]
 fn a_client_acting_for_a_model_sets_no_proxy_on_a_run_or_a_session() {
     let env = TestEnv::new();
@@ -1253,7 +1253,7 @@ fn a_page_load_is_relayed_once_its_icon_and_the_engines_robots_txt_read_ended(
     assert_eq!(page_load_relayed(&observations), relayed, "{observations}");
 }
 
-/// Covers: story:8-92, setting:proxy.providers, operation:run.usage
+/// Covers: story:8-92, setting:proxy.providers, operation:run.usage, story:3-157
 #[cfg(unix)]
 #[test]
 fn a_sessions_proxy_bytes_count_by_proxy_kind_at_the_providers_price() {

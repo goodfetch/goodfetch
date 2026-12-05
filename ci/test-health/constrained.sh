@@ -4,16 +4,24 @@
 #   under `sudo systemd-run --scope` at half host CPU and memory with the
 #   caller's `GOODFETCH_ORDER_SEED`, OS services (`DBUS_SESSION_BUS_ADDRESS`,
 #   `XDG_RUNTIME_DIR`), and `GOODFETCH_DETECT_ASYNC_LEAKS=1`.
-# - `--t3 [--dry-run]` mode (local T3 safety net on CCX53): draws a fresh
-#   random 53-bit `GOODFETCH_ORDER_SEED` (unless set), enables Vitest
-#   `detectAsyncLeaks` (`GOODFETCH_DETECT_ASYNC_LEAKS=1`), and runs under a
-#   reduced rootless Linux `cgroup v2` budget (`systemd-run --user --scope`
-#   CPUQuota + MemoryHigh, falling back to reduced explicit thread/job caps
-#   when no user systemd bus is present — zero `sudo` required).
+# - `--t3 [--dry-run] [--slice <slice>] [--allowed-cpus <spec>] [--host-cpus <n>] [--cpus <n>]`
+#   mode (local T3 safety net on CCX53): draws a fresh random 53-bit
+#   `GOODFETCH_ORDER_SEED` (unless set), enables Vitest `detectAsyncLeaks`
+#   (`GOODFETCH_DETECT_ASYNC_LEAKS=1`), and runs under a reduced rootless Linux
+#   `cgroup v2` budget (`systemd-run --user --scope --slice=<slice>` with
+#   `CPUQuota`, `MemoryHigh`, and lane-pinned `AllowedCPUs` when set, falling
+#   back to reduced explicit thread/job caps when no user systemd bus is
+#   present — zero `sudo` required).
+#   Keeps to bash 3.2, which stock macOS runs.
 set -euo pipefail
 
 t3_mode=false
 dry_run=false
+slice="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_SLICE:-goodfetch-gate.slice}"
+allowed_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS:-${GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS:-}}"
+host_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS:-${GOODFETCH_GATE_RUNTIME_LAUNCHER_TOTAL_CPUS:-}}"
+explicit_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_CPUS:-}"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --t3)
@@ -24,12 +32,56 @@ while [[ $# -gt 0 ]]; do
       dry_run=true
       shift
       ;;
+    --slice)
+      slice=${2:?error: --slice requires a systemd slice name}
+      shift 2
+      ;;
+    --slice=*)
+      slice=${1#--slice=}
+      shift
+      ;;
+    --allowed-cpus)
+      allowed_cpus=${2:?error: --allowed-cpus requires a cpuset specification}
+      shift 2
+      ;;
+    --allowed-cpus=*)
+      allowed_cpus=${1#--allowed-cpus=}
+      shift
+      ;;
+    --host-cpus)
+      host_cpus=${2:?error: --host-cpus requires a positive integer}
+      shift 2
+      ;;
+    --host-cpus=*)
+      host_cpus=${1#--host-cpus=}
+      shift
+      ;;
+    --cpus)
+      explicit_cpus=${2:?error: --cpus requires a positive integer}
+      shift 2
+      ;;
+    --cpus=*)
+      explicit_cpus=${1#--cpus=}
+      shift
+      ;;
     *)
       echo "error: unknown option for ci/test-health/constrained.sh: $1" >&2
       exit 2
       ;;
   esac
 done
+
+if [[ -n $host_cpus ]] && ! [[ $host_cpus =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: --host-cpus must be a positive integer, not '$host_cpus'" >&2
+  exit 2
+fi
+if [[ -n $explicit_cpus ]] && ! [[ $explicit_cpus =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: --cpus must be a positive integer, not '$explicit_cpus'" >&2
+  exit 2
+fi
+if [[ -z $slice ]]; then
+  slice="goodfetch-gate.slice"
+fi
 
 cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 if [[ -r /proc/meminfo ]]; then
@@ -48,9 +100,26 @@ if $t3_mode; then
     seed=$((0x${raw_hex} & 0x1fffffffffffff))
     ((seed > 0)) || seed=1
   fi
-  reduced_cpus=$((cpus / 2))
-  ((reduced_cpus >= 2)) || reduced_cpus=2
-  ((reduced_cpus <= 8)) || reduced_cpus=8
+
+  # Guard against double-halving when spawned inside an `AllowedCPUs=0-7` lane
+  # scope (`nproc` returns 8 inside the scope, which would silently halve 8->4):
+  # compute `reduced_cpus` from host total CPUs (`min(8, max(2, base_cpus / 2))`)
+  # unless an explicit `--cpus` / `GOODFETCH_GATE_RUNTIME_CONSTRAINED_CPUS`
+  # override is given.
+  if [[ -n $explicit_cpus ]]; then
+    reduced_cpus=$explicit_cpus
+  else
+    if [[ -n $host_cpus ]]; then
+      base_cpus=$host_cpus
+    elif [[ -n $allowed_cpus ]] && host_all=$(nproc --all 2>/dev/null) && [[ $host_all =~ ^[1-9][0-9]*$ ]]; then
+      base_cpus=$host_all
+    else
+      base_cpus=$cpus
+    fi
+    reduced_cpus=$((base_cpus / 2))
+    ((reduced_cpus >= 2)) || reduced_cpus=2
+    ((reduced_cpus <= 8)) || reduced_cpus=8
+  fi
   reduced_mem_gb=$((memory_kib / 1048576 / 4))
   ((reduced_mem_gb >= 4)) || reduced_mem_gb=4
   ((reduced_mem_gb <= 32)) || reduced_mem_gb=32
@@ -61,29 +130,91 @@ if $t3_mode; then
   export GOODFETCH_TEST_KEEP_GOING=1
   export NEXTEST_TEST_THREADS="$reduced_cpus"
   export CARGO_BUILD_JOBS="$reduced_cpus"
+  export GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS="$reduced_cpus"
+  export GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS="$reduced_cpus"
+  export GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS="$reduced_cpus"
   export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p no:cacheprovider"
-  export CI=true
+  # `ts-python` already checks all 32 static Docusaurus `pages-axe` shards on
+  # Chromium; skip duplicating them inside the 8-core constrained pass.
+  export GOODFETCH_DOCS_AXE_SEPARATE=1
+  if [[ -f target/docs-site/build/sitemap.xml ]]; then
+    export GOODFETCH_DOCS_SITE_PREBUILT=1
+  fi
 
-  echo "T3 constrained/shuffled pass: GOODFETCH_ORDER_SEED=$seed GOODFETCH_DETECT_ASYNC_LEAKS=1 CPUQuota=${cpu_quota}% MemoryHigh=${reduced_mem_gb}G NEXTEST_TEST_THREADS=$reduced_cpus CARGO_BUILD_JOBS=$reduced_cpus"
+  allowed_note=""
+  if [[ -n $allowed_cpus ]]; then
+    allowed_note=" AllowedCPUs=$allowed_cpus"
+  fi
+  echo "T3 constrained/shuffled pass: GOODFETCH_ORDER_SEED=$seed GOODFETCH_DETECT_ASYNC_LEAKS=1 slice=$slice${allowed_note} CPUQuota=${cpu_quota}% MemoryHigh=${reduced_mem_gb}G NEXTEST_TEST_THREADS=$reduced_cpus CARGO_BUILD_JOBS=$reduced_cpus"
 
   if $dry_run; then
     exit 0
   fi
 
-  if [[ $(uname -s) == Linux ]] && command -v systemd-run >/dev/null 2>&1 &&
-    systemd-run --user --scope --quiet \
-      -p "CPUQuota=${cpu_quota}%" \
-      -p "MemoryAccounting=yes" \
-      -p "MemoryHigh=${reduced_mem_gb}G" \
-      -- true 2>/dev/null; then
-    exec systemd-run --user --scope --quiet --same-dir \
-      -p "CPUQuota=${cpu_quota}%" \
-      -p "MemoryAccounting=yes" \
-      -p "MemoryHigh=${reduced_mem_gb}G" \
-      -- just test pre-merge
+  if [[ -n ${GOODFETCH_PHASE_ENV_PATH:-} ]]; then
+    mkdir -p "$(dirname "$GOODFETCH_PHASE_ENV_PATH")"
+    perl -e '
+      use strict;
+      use warnings;
+      my ($cpus, $mem, $quota, $seed) = @ARGV;
+      sub json_str {
+        my ($s) = @_;
+        $s =~ s/\\/\\\\/g;
+        $s =~ s/"/\\"/g;
+        $s =~ s/\n/\\n/g;
+        $s =~ s/\r/\\r/g;
+        $s =~ s/\t/\\t/g;
+        return qq{"$s"};
+      }
+      my @parts;
+      push @parts, "  \"allowed_cpus\": " . json_str($cpus) if defined $cpus && $cpus ne "";
+      push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
+      push @parts, "  \"cpu_quota\": " . json_str($quota) if defined $quota && $quota ne "";
+      push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
+      print "{\n" . join(",\n", @parts) . "\n}\n";
+    ' "$allowed_cpus" "${reduced_mem_gb}G" "${cpu_quota}%" "$seed" >"$GOODFETCH_PHASE_ENV_PATH"
   fi
 
-  exec just test pre-merge
+  just_args=(test pre-merge)
+  if [[ -n ${GOODFETCH_XTASK_BIN:-} ]]; then
+    just_args=(xtask_bin="$GOODFETCH_XTASK_BIN" "${just_args[@]}")
+  fi
+
+  systemd_props=(
+    "--slice=$slice"
+    -p "CPUQuota=${cpu_quota}%"
+    -p "MemoryAccounting=yes"
+    -p "MemoryHigh=${reduced_mem_gb}G"
+  )
+  if [[ -n $allowed_cpus ]]; then
+    systemd_props+=(-p "AllowedCPUs=$allowed_cpus")
+  fi
+
+  if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT:-} && $(uname -s) == Linux ]] &&
+    command -v systemctl >/dev/null 2>&1; then
+    set_props=(
+      "CPUQuota=${cpu_quota}%"
+      "MemoryAccounting=yes"
+      "MemoryHigh=${reduced_mem_gb}G"
+    )
+    if [[ -n $allowed_cpus ]]; then
+      set_props+=("AllowedCPUs=$allowed_cpus")
+    fi
+    if systemctl --user set-property --runtime "$GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT" "${set_props[@]}" 2>/dev/null; then
+      exec just "${just_args[@]}"
+    fi
+  fi
+
+  if [[ $(uname -s) == Linux ]] && command -v systemd-run >/dev/null 2>&1 &&
+    systemd-run --user --scope --quiet \
+      "${systemd_props[@]}" \
+      -- true 2>/dev/null; then
+    exec systemd-run --user --scope --quiet --same-dir \
+      "${systemd_props[@]}" \
+      -- just "${just_args[@]}"
+  fi
+
+  exec just "${just_args[@]}"
 fi
 
 seed=${GOODFETCH_ORDER_SEED:?the workflow draws a fresh order seed}

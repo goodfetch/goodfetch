@@ -106,6 +106,12 @@ rstest.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt"] }
 goodfetch-dev-workspace-hack.workspace = true
 
+# ADR 0140: B2's counts benchmark, uniquely named so all `--profile bench`
+# counts examples compile in one Cargo invocation.
+[[example]]
+name = "counts-page"
+path = "examples/counts.rs"
+
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
 name = "instructions"

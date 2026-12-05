@@ -203,6 +203,88 @@ impl RunMode {
     }
 }
 
+/// Path-gated `T2` selection flags resolved once from `xtask affected`
+/// (`S2a` / `C4`, spec `#4339` / `P1-11`): controls Vitest cost-tier tags,
+/// Playwright gating (`B8`), Pytest attached-Chromium gating (`B3`), MCP
+/// conformance gating (`B7`), and path-gated Rust browser canary + Docker
+/// sinks (`C4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "T2SelectionFlags mirrors Selection's five independent orthogonal T2 predicates"
+)]
+struct T2SelectionFlags {
+    vitest_t2_tags_filter: Option<String>,
+    t2_playwright: bool,
+    pytest_t2_attached: bool,
+    mcp_conformance_t2: bool,
+    t2_docker_sinks: bool,
+    rust_browser_canary: bool,
+}
+
+impl Default for T2SelectionFlags {
+    /// Conservative fail-closed default when outside `Form::T2` or when
+    /// `git merge-base` / `affected::select` is unavailable.
+    fn default() -> Self {
+        Self {
+            vitest_t2_tags_filter: None,
+            t2_playwright: true,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
+            t2_docker_sinks: true,
+            rust_browser_canary: true,
+        }
+    }
+}
+
+impl T2SelectionFlags {
+    fn append_t2_env(&self, runner: Option<Runner>, env: &mut Vec<(String, String)>) {
+        if matches!(runner, None | Some(Runner::Vitest)) {
+            if let Some(filter) = &self.vitest_t2_tags_filter {
+                env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
+            }
+            if !self.mcp_conformance_t2 {
+                env.push((
+                    "GOODFETCH_T2_SKIP_MCP_CONFORMANCE".to_owned(),
+                    "1".to_owned(),
+                ));
+            }
+        }
+        if matches!(runner, None | Some(Runner::Playwright)) && !self.t2_playwright {
+            env.push(("GOODFETCH_T2_SKIP_PLAYWRIGHT".to_owned(), "1".to_owned()));
+        }
+        if matches!(runner, None | Some(Runner::Pytest)) {
+            if !self.pytest_t2_attached {
+                env.push((
+                    "GOODFETCH_T2_SKIP_PYTEST_ATTACHED".to_owned(),
+                    "1".to_owned(),
+                ));
+            }
+            if !self.mcp_conformance_t2 {
+                env.push((
+                    "GOODFETCH_T2_SKIP_MCP_CONFORMANCE".to_owned(),
+                    "1".to_owned(),
+                ));
+            }
+        }
+    }
+
+    fn append_t2_env_static(&self, env: &mut Vec<(&'static str, String)>) {
+        if let Some(filter) = &self.vitest_t2_tags_filter {
+            env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER", filter.clone()));
+        }
+        if !self.t2_playwright {
+            env.push(("GOODFETCH_T2_SKIP_PLAYWRIGHT", "1".to_owned()));
+        }
+        if !self.pytest_t2_attached {
+            env.push(("GOODFETCH_T2_SKIP_PYTEST_ATTACHED", "1".to_owned()));
+        }
+        if !self.mcp_conformance_t2 {
+            env.push(("GOODFETCH_T2_SKIP_MCP_CONFORMANCE", "1".to_owned()));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ProcessStepExecutor {
     root: PathBuf,
@@ -228,7 +310,7 @@ struct ProcessStepExecutor {
     dirty_worktree_halted: Arc<Mutex<Option<String>>>,
     t2_smoke_evidence: Arc<Mutex<Option<String>>>,
     docs_site_build_reused: bool,
-    vitest_t2_tags_filter: Option<String>,
+    t2_flags: T2SelectionFlags,
     stress_tier: Option<String>,
     head_oid: Option<String>,
     subblock: Arc<Mutex<Option<SubblockSession>>>,
@@ -468,10 +550,8 @@ impl ProcessStepExecutor {
             }
         }
         let mut extra_env: Vec<(String, String)> = Vec::new();
-        if step_name == "t2-suite"
-            && let Some(filter) = &self.vitest_t2_tags_filter
-        {
-            extra_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
+        if step_name == "t2-suite" {
+            self.t2_flags.append_t2_env(None, &mut extra_env);
         }
         if matches!(step_name, "t2-suite" | "pre-merge" | "smoke-journeys") {
             let required_profile = match step_name {
@@ -971,8 +1051,12 @@ impl ProcessStepExecutor {
             None,
             log_opt,
         )?;
-        let (status, audit_failed) =
+        let (mut status, audit_failed) =
             self.maybe_run_features_audit(step_name, nextest_status, log_opt)?;
+        let (c4_rc, c4_failed_junits) = self.run_t2_c4_recipes(step_name)?;
+        if c4_rc != 0 && status == 0 {
+            status = c4_rc;
+        }
         let elapsed = start.elapsed().as_secs();
         let ended_epoch = jiff::Timestamp::now().as_second();
         self.emit_line(
@@ -1008,6 +1092,7 @@ impl ProcessStepExecutor {
             audit_failed,
             elapsed,
             docs_site_prebuilt,
+            &c4_failed_junits,
         )
     }
 
@@ -1045,9 +1130,7 @@ impl ProcessStepExecutor {
         }
         if step_name == "t2-suite" {
             env.push(("GOODFETCH_TEST_KEEP_GOING", "1".to_owned()));
-            if let Some(filter) = &self.vitest_t2_tags_filter {
-                env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER", filter.clone()));
-            }
+            self.t2_flags.append_t2_env_static(&mut env);
         }
         env
     }
@@ -1068,6 +1151,7 @@ impl ProcessStepExecutor {
         audit_failed: bool,
         elapsed: u64,
         docs_site_prebuilt: bool,
+        c4_failed_junits: &[&'static str],
     ) -> Result<RawExecutionResult, FatalGateError> {
         let step_evidence_dirs = vec![ev_dir.to_owned()];
         let raw_exit = status;
@@ -1130,7 +1214,7 @@ impl ProcessStepExecutor {
             compile_failed: false,
             inventory_failed: inv_failed,
         };
-        let evidence = suite_record_evidence(
+        let mut evidence = suite_record_evidence(
             &self.root,
             junit_rel,
             record_status,
@@ -1139,6 +1223,12 @@ impl ProcessStepExecutor {
             halt_kind.is_halted(),
             &step_evidence_dirs,
         );
+        if record_status != RecordStatus::Pass && !faults.audit_failed && !faults.inventory_failed {
+            for c4_junit in c4_failed_junits {
+                evidence.push("--junit".to_owned());
+                evidence.push((*c4_junit).to_owned());
+            }
+        }
         Ok(RawExecutionResult {
             raw_exit_status: raw_exit,
             effective_status,
@@ -1271,6 +1361,13 @@ impl ProcessStepExecutor {
                     pytest.push(member.clone());
                 }
             }
+        }
+        if !self.t2_flags.t2_playwright {
+            playwright.clear();
+        }
+        if !self.t2_flags.mcp_conformance_t2 {
+            vitest.retain(|m| m != "conformance/mcp" && !m.starts_with("conformance/mcp/"));
+            pytest.retain(|m| m != "conformance/mcp/python" && !m.starts_with("conformance/mcp/"));
         }
         NonRustScope::Members {
             vitest,
@@ -2665,6 +2762,7 @@ impl ProcessStepExecutor {
             &mut state,
             &mut l1_state,
         )?;
+        self.run_t2_triggered_rust_extras(step_name, &mut state)?;
         self.finalize_chunked_suite(
             request,
             step_name,
@@ -2680,6 +2778,87 @@ impl ProcessStepExecutor {
             cg_dir.as_deref(),
             cg_before,
         )
+    }
+
+    fn run_t2_c4_recipes(
+        &self,
+        step_name: &str,
+    ) -> Result<(i32, Vec<&'static str>), FatalGateError> {
+        if step_name != "t2-suite"
+            || self.form != Form::T2
+            || self.layer == "release"
+            || self.interrupted()
+        {
+            return Ok((0, Vec::new()));
+        }
+        let tools_ready = self.root.join("target/test-tools.json").is_file();
+        let extra_env: &[(&str, &str)] = if tools_ready {
+            &[("GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY", "1")]
+        } else {
+            &[]
+        };
+        let mut c4_rc = 0;
+        let mut failed_junits = Vec::new();
+        for (enabled, recipe, junit_rel) in [
+            (
+                self.t2_flags.rust_browser_canary,
+                "t2-browser-canary",
+                "target/nextest/browser/junit.xml",
+            ),
+            (
+                self.t2_flags.t2_docker_sinks,
+                "t2-docker-sinks",
+                "target/nextest/container/junit.xml",
+            ),
+        ] {
+            if !enabled || self.interrupted() {
+                continue;
+            }
+            let junit_abs = self.root.join(junit_rel);
+            let _ = std::fs::remove_file(&junit_abs);
+            let (rc, _elapsed) =
+                self.run_timed(recipe, None, &[recipe.to_owned()], extra_env, None)?;
+            if rc != 0 {
+                if c4_rc == 0 {
+                    c4_rc = rc;
+                }
+                if rc == 100 && junit_abs.is_file() {
+                    failed_junits.push(junit_rel);
+                } else {
+                    let target = self.root.join("target");
+                    let _ = std::fs::create_dir_all(&target);
+                    if let Ok(mut file) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(target.join("non-junit-failure.txt"))
+                    {
+                        let _ = writeln!(file, "{recipe}:{rc}");
+                    }
+                }
+            }
+        }
+        Ok((c4_rc, failed_junits))
+    }
+
+    fn run_t2_triggered_rust_extras(
+        &self,
+        step_name: &str,
+        state: &mut ChunkedSuiteState,
+    ) -> Result<(), FatalGateError> {
+        if state.halt_kind.is_halted() || (state.suite_compile_failed && self.fail_fast) {
+            return Ok(());
+        }
+        let (c4_rc, failed_junits) = self.run_t2_c4_recipes(step_name)?;
+        if c4_rc != 0 {
+            if state.raw_overall == 0 {
+                state.raw_overall = c4_rc;
+            }
+            if state.overall == 0 {
+                state.overall = c4_rc;
+            }
+        }
+        state.c4_failed_junits.extend(failed_junits);
+        Ok(())
     }
 
     #[expect(
@@ -3038,6 +3217,16 @@ impl ProcessStepExecutor {
             halted,
             ev_dirs_snapshot,
         );
+        if record_status != RecordStatus::Pass
+            && !faults.audit_failed
+            && !faults.compile_failed
+            && !faults.inventory_failed
+        {
+            for c4_junit in &state.c4_failed_junits {
+                evidence.push("--junit".to_owned());
+                evidence.push((*c4_junit).to_owned());
+            }
+        }
         if !l1_state.reused_ts.is_empty() {
             evidence.extend(l1_state.reused_ts.to_record_args());
         }
@@ -4416,6 +4605,7 @@ struct ChunkedSuiteState {
     doctests_failed: bool,
     retried_subblocks: BTreeSet<String>,
     isolated_retry_budget: Arc<AtomicUsize>,
+    c4_failed_junits: Vec<&'static str>,
 }
 
 impl Default for ChunkedSuiteState {
@@ -4431,6 +4621,7 @@ impl Default for ChunkedSuiteState {
             doctests_failed: false,
             retried_subblocks: BTreeSet::new(),
             isolated_retry_budget: Arc::new(AtomicUsize::new(ISOLATED_RETRY_MAX_NEW_FAILURES)),
+            c4_failed_junits: Vec::new(),
         }
     }
 }
@@ -5541,11 +5732,9 @@ impl NonRustSubExecutor {
         let packages = self.scope_packages_for(runner);
         let mut retry_base_env = self.extra_env.clone();
         retry_base_env.extend(request.node.env_overrides.iter().cloned());
-        if runner == Runner::Vitest
-            && let Some(filter) = &self.parent.vitest_t2_tags_filter
-        {
-            retry_base_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
-        }
+        self.parent
+            .t2_flags
+            .append_t2_env(Some(runner), &mut retry_base_env);
         self.maybe_retry_isolated_non_rust(
             request,
             runner,
@@ -5663,11 +5852,10 @@ impl NonRustSubExecutor {
         let mut fresh_pkgs: Vec<Option<String>> = Vec::new();
         let mut base_env = self.extra_env.clone();
         base_env.extend(request.node.env_overrides.iter().cloned());
-        if self.step_name == "t2-suite"
-            && runner == Runner::Vitest
-            && let Some(filter) = &self.parent.vitest_t2_tags_filter
-        {
-            base_env.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
+        if self.step_name == "t2-suite" {
+            self.parent
+                .t2_flags
+                .append_t2_env(Some(runner), &mut base_env);
         }
 
         for (pkg_opt, plan) in plans {
@@ -5836,11 +6024,10 @@ impl StepExecutor for NonRustSubExecutor {
 
         let mut env_owned = self.extra_env.clone();
         env_owned.extend(request.node.env_overrides.iter().cloned());
-        if self.step_name == "t2-suite"
-            && unit == "vitest"
-            && let Some(filter) = &self.parent.vitest_t2_tags_filter
-        {
-            env_owned.push(("GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(), filter.clone()));
+        if self.step_name == "t2-suite" {
+            self.parent
+                .t2_flags
+                .append_t2_env(Runner::from_name(unit), &mut env_owned);
         }
         let ev_dir = (unit != "docs-samples-check").then(|| {
             let dir = self
@@ -8311,26 +8498,37 @@ fn is_clean_git_worktree(root: &Path) -> bool {
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim().is_empty())
 }
 
-fn resolve_vitest_t2_tags_filter(root: &Path) -> Option<String> {
-    let output = Command::new("git")
+fn resolve_t2_selection_flags(root: &Path) -> T2SelectionFlags {
+    let Ok(output) = Command::new("git")
         .args(["merge-base", "origin/main", "HEAD"])
         .current_dir(root)
         .output()
-        .ok()?;
+    else {
+        return T2SelectionFlags::default();
+    };
     if !output.status.success() {
-        return None;
+        return T2SelectionFlags::default();
     }
     let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if merge_base.is_empty() {
-        return None;
+        return T2SelectionFlags::default();
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let range = crate::affected::Range::Commits {
         base: merge_base,
         head: "HEAD".to_owned(),
     };
-    let selection = crate::affected::select(&cargo, root, &range).ok()?;
-    selection.vitest_t2_tags_filter().filter(|f| !f.is_empty())
+    let Ok(selection) = crate::affected::select(&cargo, root, &range) else {
+        return T2SelectionFlags::default();
+    };
+    T2SelectionFlags {
+        vitest_t2_tags_filter: selection.vitest_t2_tags_filter().filter(|f| !f.is_empty()),
+        t2_playwright: selection.runs_playwright_in_t2(),
+        pytest_t2_attached: selection.runs_pytest_attached_in_t2(),
+        mcp_conformance_t2: selection.runs_mcp_conformance_in_t2(),
+        t2_docker_sinks: selection.runs_docker_sinks_in_t2(),
+        rust_browser_canary: selection.runs_rust_browser_canary_in_t2(),
+    }
 }
 
 fn open_subblock_session(
@@ -8339,7 +8537,7 @@ fn open_subblock_session(
     abs_root: &Path,
     run_mode: RunMode,
     plan_header: &PlanHeader,
-    vitest_t2_tags_filter: Option<&str>,
+    t2_flags: &T2SelectionFlags,
 ) -> Result<(crate::environment::GateCacheEnv, Option<SubblockSession>)> {
     let cache_env = crate::environment::GateCacheEnv {
         no_resume: arguments.no_resume || environment.gate_cache.no_resume,
@@ -8368,7 +8566,9 @@ fn open_subblock_session(
         layer: layer_enum,
         policy,
         explicit_order_seed: environment.order_seed.as_deref(),
-        vitest_t2_tags_filter,
+        vitest_t2_tags_filter: t2_flags.vitest_t2_tags_filter.as_deref(),
+        pytest_t2_attached: t2_flags.pytest_t2_attached,
+        mcp_conformance_t2: t2_flags.mcp_conformance_t2,
         docs_samples_expected_products: environment.docs_samples_expected_products.as_deref(),
         ci: environment.ci,
         variables_bytes: environment.variables_bytes,
@@ -8398,7 +8598,7 @@ fn build_process_executor(
     plan_header: &PlanHeader,
     shared_pool: Arc<Mutex<TokenPool>>,
     docs_site_build_reused: bool,
-    vitest_t2_tags_filter: Option<String>,
+    t2_flags: T2SelectionFlags,
 ) -> Result<Arc<ProcessStepExecutor>> {
     let head_oid = crate::git::text(&abs_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .ok()
@@ -8410,7 +8610,7 @@ fn build_process_executor(
         &abs_root,
         run_mode,
         plan_header,
-        vitest_t2_tags_filter.as_deref(),
+        &t2_flags,
     )?;
     Ok(Arc::new(ProcessStepExecutor {
         root: abs_root,
@@ -8436,7 +8636,7 @@ fn build_process_executor(
         dirty_worktree_halted: Arc::new(Mutex::new(None)),
         t2_smoke_evidence: Arc::new(Mutex::new(None)),
         docs_site_build_reused,
-        vitest_t2_tags_filter,
+        t2_flags,
         stress_tier: environment.stress_tier.clone(),
         head_oid,
         subblock: Arc::new(Mutex::new(subblock_session)),
@@ -8480,9 +8680,11 @@ pub(crate) fn run(arguments: &RunArguments, environment: &Environment) -> Result
         .as_ref()
         .and_then(|p| p.optional("docs-site-build.action"))
         == Some("reuse");
-    let vitest_t2_tags_filter = (arguments.form == Form::T2)
-        .then(|| resolve_vitest_t2_tags_filter(root))
-        .flatten();
+    let t2_flags = if arguments.form == Form::T2 {
+        resolve_t2_selection_flags(root)
+    } else {
+        T2SelectionFlags::default()
+    };
     let run_mode = if planning {
         let worktree_guard = plan_header.planned_head != "none" && is_clean_git_worktree(root);
         RunMode::Planned { worktree_guard }
@@ -8508,7 +8710,7 @@ pub(crate) fn run(arguments: &RunArguments, environment: &Environment) -> Result
         &config.plan_header,
         Arc::clone(&shared_pool),
         docs_site_build_reused,
-        vitest_t2_tags_filter,
+        t2_flags,
     ) {
         Ok(executor) => executor,
         Err(err) => {
@@ -8727,6 +8929,65 @@ mod tests {
             !other_env
                 .iter()
                 .any(|(k, _)| k == "GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK")
+        );
+    }
+
+    #[test]
+    fn t2_selection_flags_append_runner_scoped_env() {
+        let flags = T2SelectionFlags {
+            vitest_t2_tags_filter: Some("hermetic".to_owned()),
+            t2_playwright: false,
+            pytest_t2_attached: false,
+            mcp_conformance_t2: false,
+            t2_docker_sinks: false,
+            rust_browser_canary: false,
+        };
+        let mut vitest_env = Vec::new();
+        flags.append_t2_env(Some(Runner::Vitest), &mut vitest_env);
+        assert_eq!(
+            vitest_env,
+            vec![
+                (
+                    "GOODFETCH_VITEST_T2_TAGS_FILTER".to_owned(),
+                    "hermetic".to_owned()
+                ),
+                (
+                    "GOODFETCH_T2_SKIP_MCP_CONFORMANCE".to_owned(),
+                    "1".to_owned()
+                ),
+            ]
+        );
+        let mut playwright_env = Vec::new();
+        flags.append_t2_env(Some(Runner::Playwright), &mut playwright_env);
+        assert_eq!(
+            playwright_env,
+            vec![("GOODFETCH_T2_SKIP_PLAYWRIGHT".to_owned(), "1".to_owned())]
+        );
+        let mut pytest_env = Vec::new();
+        flags.append_t2_env(Some(Runner::Pytest), &mut pytest_env);
+        assert_eq!(
+            pytest_env,
+            vec![
+                (
+                    "GOODFETCH_T2_SKIP_PYTEST_ATTACHED".to_owned(),
+                    "1".to_owned()
+                ),
+                (
+                    "GOODFETCH_T2_SKIP_MCP_CONFORMANCE".to_owned(),
+                    "1".to_owned()
+                ),
+            ]
+        );
+        let default_flags = T2SelectionFlags::default();
+        assert!(
+            default_flags.t2_docker_sinks && default_flags.rust_browser_canary,
+            "conservative default must fail closed for C4 suites"
+        );
+        let mut all_env = Vec::new();
+        default_flags.append_t2_env(None, &mut all_env);
+        assert!(
+            all_env.is_empty(),
+            "conservative default must emit no skip flags: {all_env:?}"
         );
     }
 }

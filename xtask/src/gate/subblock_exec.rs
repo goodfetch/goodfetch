@@ -75,6 +75,8 @@ pub(super) struct SessionParams<'a> {
     pub(super) policy: SubblockCachePolicy,
     pub(super) explicit_order_seed: Option<&'a str>,
     pub(super) vitest_t2_tags_filter: Option<&'a str>,
+    pub(super) pytest_t2_attached: bool,
+    pub(super) mcp_conformance_t2: bool,
     pub(super) docs_samples_expected_products: Option<&'a str>,
     pub(super) ci: bool,
     pub(super) variables_bytes: usize,
@@ -151,6 +153,8 @@ pub(super) struct SubblockSession {
     precomputed: PrecomputedKeyData,
     order_seed: String,
     vitest_t2_tags_filter: Option<String>,
+    pytest_t2_attached: bool,
+    mcp_conformance_t2: bool,
     docs_samples_expected_products: Option<String>,
     ci: bool,
     variables_bytes: usize,
@@ -352,6 +356,8 @@ impl SubblockSession {
             precomputed,
             order_seed,
             vitest_t2_tags_filter: params.vitest_t2_tags_filter.map(str::to_owned),
+            pytest_t2_attached: params.pytest_t2_attached,
+            mcp_conformance_t2: params.mcp_conformance_t2,
             docs_samples_expected_products: params
                 .docs_samples_expected_products
                 .map(str::to_owned),
@@ -444,6 +450,10 @@ impl SubblockSession {
             vitest_t2_tags_filter: (step == "t2-suite" || suite == SubblockSuite::T2)
                 .then(|| self.vitest_t2_tags_filter.clone())
                 .flatten(),
+            pytest_t2_attached: !(step == "t2-suite" || suite == SubblockSuite::T2)
+                || self.pytest_t2_attached,
+            mcp_conformance_t2: !(step == "t2-suite" || suite == SubblockSuite::T2)
+                || self.mcp_conformance_t2,
             docs_samples_expected_products,
             docs_axe_separate: is_website_playwright.then(|| "1".to_owned()),
             docs_links_separate: is_website_playwright.then(|| "1".to_owned()),
@@ -1120,11 +1130,16 @@ impl SubblockSession {
             Vec::new()
         };
         let mut extra_args = Vec::new();
-        if runner == Runner::Vitest
-            && step == "t2-suite"
-            && let Some(filter) = &self.vitest_t2_tags_filter
-        {
-            extra_args.push(format!("--tags-filter={filter}"));
+        let mut combined_env: Vec<(&str, &str)> = extra_env.to_vec();
+        if step == "t2-suite" {
+            let (t2_args, t2_env) = inventory::t2_listing_exclusions(
+                runner,
+                self.vitest_t2_tags_filter.as_deref(),
+                !self.pytest_t2_attached,
+                !self.mcp_conformance_t2,
+            );
+            extra_args.extend(t2_args);
+            combined_env.extend(t2_env);
         }
         let test_suite = if step == "quick" {
             "quick"
@@ -1137,7 +1152,7 @@ impl SubblockSession {
             quick: step == "quick",
             test_suite: Some(test_suite),
             extra_args: &extra_args,
-            extra_env,
+            extra_env: &combined_env,
             ..ListingOptions::default()
         };
         let raw = listing::output_with_cache(

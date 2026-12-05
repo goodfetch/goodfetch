@@ -194,6 +194,26 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
+/// Reads the workspace's pinned `channel = "..."` from `rust-toolchain.toml`
+/// once per test process, so temp-dir fixtures outside the repository still
+/// resolve the pinned toolchain when run under `cargo-nextest --binaries-metadata`.
+fn pinned_toolchain_channel() -> Option<&'static str> {
+    static CHANNEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CHANNEL
+        .get_or_init(|| {
+            let text = std::fs::read_to_string(repo_root().join("rust-toolchain.toml")).ok()?;
+            text.lines().find_map(|line| {
+                let rest = line
+                    .trim()
+                    .strip_prefix("channel")?
+                    .trim()
+                    .strip_prefix('=')?;
+                Some(rest.trim().trim_matches('"').to_owned())
+            })
+        })
+        .as_deref()
+}
+
 /// Copies a tree, each file written anew rather than cloned (as macOS clones
 /// with `std::fs::copy`), so its modification time is the copy's and Cargo
 /// rebuilds a fixture crate whose artifacts another copy left.
@@ -516,6 +536,16 @@ impl Workspace {
             .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)));
         let mut command = Command::new(program);
         command.current_dir(self.path()).env_clear().envs(toolchain);
+        // Under `cargo-nextest --binaries-metadata`, Cargo does not spawn the
+        // test process, so `CARGO` and `RUSTUP_TOOLCHAIN` may be unset.
+        if std::env::var_os("CARGO").is_none() {
+            command.env("CARGO", env!("CARGO"));
+        }
+        if std::env::var_os("RUSTUP_TOOLCHAIN").is_none()
+            && let Some(channel) = pinned_toolchain_channel()
+        {
+            command.env("RUSTUP_TOOLCHAIN", channel);
+        }
         command
     }
 
@@ -580,7 +610,7 @@ impl Workspace {
     /// Runs `cargo <args>` in the workspace, offline and into the target
     /// folder its `xtask` runs build into.
     pub(crate) fn cargo(&self, args: &[&str]) -> Outcome {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
         let output = self
             .command(cargo)
             .args(args)

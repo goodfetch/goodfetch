@@ -1,7 +1,8 @@
 //! gungraun's summaries (format 7, `--output-format=json`): one JSON object
-//! a line, one line per benchmark. A head run with `--baseline=base` holds
-//! each metric's head value as `new` and the base's as `old`; a benchmark
-//! the base lacks has `new` only.
+//! a line, one line per benchmark. Independent base and head runs are joined
+//! in `xtask` via [`read_joined`] on `(benchmark_id, figure)` (amended ADR
+//! 0071), while [`read`] still reads single-side reports (reference, admission,
+//! counts) and legacy `--baseline=base` head summaries carrying `old`.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -98,6 +99,52 @@ pub(crate) fn source(subject: &str) -> Option<Source<'_>> {
         file,
         function,
     })
+}
+
+/// Every gated figure of every benchmark in `head_paths`, joined with the
+/// base's matching `(benchmark_id, figure)` `new` figure from `base_paths`
+/// (amended ADR 0071). Benchmarks the base lacks have `base: None`.
+pub(crate) fn read_joined(
+    base_paths: &[impl AsRef<Path>],
+    head_paths: &[impl AsRef<Path>],
+) -> Result<Vec<Measured>> {
+    let mut base_figures: BTreeMap<(String, Figure), u64> = BTreeMap::new();
+    for summary in summaries(base_paths)? {
+        let subject = benchmark_id(&summary);
+        for profile in &summary.profiles {
+            for (key, figure) in Figure::BENCHMARK {
+                let Some(result) = profile.data.total.metrics.get(key) else {
+                    continue;
+                };
+                let Some(value) = count(result.values.new.as_ref(), &subject, key)? else {
+                    continue;
+                };
+                base_figures.insert((subject.clone(), figure), value);
+            }
+        }
+    }
+    let mut measured = Vec::new();
+    for summary in summaries(head_paths)? {
+        let subject = benchmark_id(&summary);
+        for profile in &summary.profiles {
+            for (key, figure) in Figure::BENCHMARK {
+                let Some(result) = profile.data.total.metrics.get(key) else {
+                    continue;
+                };
+                let Some(head) = count(result.values.new.as_ref(), &subject, key)? else {
+                    continue;
+                };
+                let base = base_figures.get(&(subject.clone(), figure)).copied();
+                measured.push(Measured {
+                    subject: subject.clone(),
+                    figure,
+                    base,
+                    head,
+                });
+            }
+        }
+    }
+    Ok(measured)
 }
 
 /// Every gated figure of every benchmark in the files at `paths`; a figure

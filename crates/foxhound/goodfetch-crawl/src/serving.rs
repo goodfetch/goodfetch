@@ -127,7 +127,7 @@ pub(crate) fn keeps_records(run: &RunIdentity) -> bool {
 /// Whether the crawl `run` indexes the Records it keeps for full-text
 /// search, its `dataset.search.index` (ADR 0138): off, it writes no index
 /// row.
-fn indexes_records(run: &RunIdentity) -> bool {
+pub(crate) fn indexes_records(run: &RunIdentity) -> bool {
     get_or_default(
         run.settings().map(RunSettings::resolved),
         &DATASET_SEARCH_INDEX,

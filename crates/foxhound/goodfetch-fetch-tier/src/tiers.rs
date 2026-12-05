@@ -1859,9 +1859,11 @@ impl HandlerPages for FetchTiers {
 
     /// The response observer of the attempt opening a page: an attempt's own
     /// crawl page ([`PageOpening::Own`]) gets its kept-responses collector
-    /// (ADR 0110) and/or a sample's `discovered_api` capture; a page opened by
-    /// a handler ([`PageOpening::Handler`]) gets only the sample capture (no
-    /// kept-responses observer, ADR 0110); a program's page gets none.
+    /// (ADR 0110), WARC capture observer (ADRs 0105, 0122, 0140 C5) and/or a
+    /// sample's `discovered_api` capture; a page opened by a handler
+    /// ([`PageOpening::Handler`]) gets only the sample capture and
+    /// `warc.content: all` capture (no kept-responses observer, ADR 0110); a
+    /// program's page gets none.
     fn observer(
         &self,
         run: &RunId,
@@ -1872,20 +1874,27 @@ impl HandlerPages for FetchTiers {
             PageOpening::Program => ProgramPages.observer(run, session, opening),
             PageOpening::Handler(attempt) => {
                 let hand_over = self.served.lookup_attempt(run, attempt, false)?;
-                hand_over.capture.clone().map(Observer::new)
+                let warc = hand_over
+                    .warc
+                    .as_ref()
+                    .filter(|warc| {
+                        warc.content == goodfetch_protocol::foxhound::warc::WarcContent::All
+                    })
+                    .cloned();
+                crate::kept_responses::CombinedObserver::compose(
+                    hand_over.capture.clone(),
+                    None,
+                    warc,
+                )
             }
             PageOpening::Own(attempt) => {
                 let hand_over = self.served.lookup_attempt(run, attempt, true)?;
-                let kept = hand_over.kept_responses.clone();
-                let capture = hand_over.capture.clone();
-                match (capture, kept) {
-                    (Some(capture), Some(kept)) => Some(Observer::new(
-                        crate::kept_responses::CombinedObserver::new(capture, kept),
-                    )),
-                    (Some(capture), None) => Some(Observer::new(capture)),
-                    (None, Some(kept)) => Some(Observer::new(kept)),
-                    (None, None) => ProgramPages.observer(run, session, opening),
-                }
+                crate::kept_responses::CombinedObserver::compose(
+                    hand_over.capture.clone(),
+                    hand_over.kept_responses.clone(),
+                    hand_over.warc.clone(),
+                )
+                .or_else(|| ProgramPages.observer(run, session, opening))
             }
         }
     }

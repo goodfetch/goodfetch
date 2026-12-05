@@ -114,7 +114,7 @@ fn answer(inside: &mut Inside<'_>, params: &Value, blocked: &[&str]) -> Value {
 /// site from another address. Growth is `eager`, so each page, drawn while
 /// no other is in flight, opens a Session of its own.
 ///
-/// Covers: story:4-108, row:SA-25, story:4-44
+/// Covers: story:4-108, row:SA-25, story:4-44, story:4-47
 #[test]
 fn a_crawl_reaches_the_site_from_its_sessions_local_addresses() {
     let env = TestEnv::new();

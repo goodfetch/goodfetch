@@ -405,6 +405,9 @@ impl Peering {
             .ledger
             .clone()
             .ok_or_else(|| internal(&"no Usage ledger is wired on this Lead Daemon"))?;
+        if let Some(runs) = &self.services.runs {
+            runs.wait_startup().await;
+        }
         let mutates_limits = matches!(
             action,
             PeerLedgerAction::AddLimit { .. } | PeerLedgerAction::Raise { .. }

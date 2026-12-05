@@ -50,7 +50,7 @@ use crate::telemetry::{TokioMetricsSnapshot, snapshot_counted_work};
 use crate::workloads::{DEV_PATH_PREFIX, dev_url};
 
 const PAGE_BENCH_TARGET: &str = "goodfetch-page/benches/instructions";
-const PAGE_COUNTS_TARGET: &str = "goodfetch-page/examples/counts";
+const PAGE_COUNTS_TARGET: &str = "goodfetch-page/examples/counts-page";
 const PAGE_SESSION_TARGET: &str = "goodfetch-page/benches/session";
 const CDP_TIMEOUT: Duration = Duration::from_secs(5);
 

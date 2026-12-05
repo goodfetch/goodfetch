@@ -186,8 +186,6 @@ fn real_engine(handler_pages: impl HandlerPages + 'static) -> Engine {
 /// Covers: operation:page.new_cdp_session
 /// Covers: operation:cdp_session.send
 /// Covers: operation:cdp_session.close
-/// Covers: operation:cdp_session.on
-/// Covers: event:cdp_session.event
 #[test]
 fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blocks_secrets() {
     let env = TestEnv::new();
@@ -578,11 +576,25 @@ fn cdp_session_frames_are_bound_to_lease_check() {
                 .await;
             assert!(ok.get("result").is_some(), "expected ok while leased: {ok}");
 
+            // Wait for the trace writer actor to flush the first command before
+            // expiring the lease so we observe a settled baseline count.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let count_before = loop {
+                let count = read_cdp_commands(env.home(), RUN)
+                    .iter()
+                    .filter(|m| *m == "Emulation.setCPUThrottlingRate")
+                    .count();
+                if count >= 1 || Instant::now() >= deadline {
+                    break count;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(
+                count_before, 1,
+                "first cdp_session.send command must flush to the CDP trace before lease expiry"
+            );
+
             // Expire the lease: next command fails with attach_ended and never reaches the browser.
-            let count_before = read_cdp_commands(env.home(), RUN)
-                .iter()
-                .filter(|m| *m == "Emulation.setCPUThrottlingRate")
-                .count();
             lease_alive.send_replace(false);
             let ended = rpc
                 .call(
@@ -606,16 +618,16 @@ fn cdp_session_frames_are_bound_to_lease_check() {
                     .is_some_and(|m| m.contains("withheld `cdp_session.send`")),
                 "expected lease.withheld error message, got: {ended}"
             );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
             let count_after = read_cdp_commands(env.home(), RUN)
                 .iter()
                 .filter(|m| *m == "Emulation.setCPUThrottlingRate")
                 .count();
             assert_eq!(
-                count_after, count_before,
+                count_after, 1,
                 "expired lease must not send command to browser"
             );
-
-            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
             rpc.close().await;
         };
         let deps = real_deps(env.home(), &cache, Clock::system());

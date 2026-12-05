@@ -169,7 +169,7 @@ use crate::run_state::{
     Message, Opening, OutcomeWriter, PartitionCommand, PermitAsk, QueuedEnd, Ran, RunState,
     StateError, Stored, Unkeyed, Within,
 };
-use crate::serving::{Crawls, Opened, Server};
+use crate::serving::{self, Crawls, Opened, Server};
 use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
 use crate::tier_race::Raced;
 use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuccessful};
@@ -373,6 +373,7 @@ pub(crate) async fn drive(
         run_kept_responses,
         label_kept_responses,
     };
+    warm_search_index(&run).await;
     warn_all_switched_off(&run, settings.resolved(), &fetching.labels).await;
     arrivals
         .invariants
@@ -404,6 +405,24 @@ pub(crate) async fn drive(
     .await;
     drop(sweep);
     crawls.close(run.identity().id()).await;
+}
+
+/// Pre-warms `record_search`'s lazy FTS5 merge statements on `run`'s writer
+/// connections before delivery starts (ADRs 0138 and 0140, `F2.prepares`).
+async fn warm_search_index(run: &CrawlRun) {
+    if serving::keeps_records(run.identity())
+        && serving::indexes_records(run.identity())
+        && let Err(error) = run
+            .state()
+            .warm_writers(goodfetch_dataset::warm_search_index)
+            .await
+    {
+        tracing::warn!(
+            %error,
+            run_id = %run.identity().id(),
+            "the crawl's full-text search index statements were not prepared as it started"
+        );
+    }
 }
 
 /// Drops any remaining [`FetchTiers`] table entries for a crawl Run when its
@@ -2038,6 +2057,7 @@ impl Fetching<'_> {
         ),
         site_files: Option<&HttpTier>,
         conditional_revisit: Option<ConditionalRevisit>,
+        warc: Option<goodfetch_fetch_tier::WarcCapture>,
     ) -> std::sync::Arc<HandOver> {
         let label = leased.crawl_request.label.as_str();
         let label_overrides = self.labels.hand_over_settings(
@@ -2068,6 +2088,7 @@ impl Fetching<'_> {
                 (!config.is_empty()).then(|| config.clone())
             },
             kept_responses: None,
+            warc,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
             conditional_revisit,
             label_settings: label_overrides.label_settings,
@@ -2380,6 +2401,7 @@ async fn lease_to_servers(
                 (copies, admission.clone(), reserved_send, attempt_bytes),
                 reader.as_ref(),
                 conditional_revisit,
+                tiering.warc().cloned(),
             );
             let fetches = tiering
                 .tier()

@@ -693,18 +693,53 @@ JQ
   fi
 }
 
+# Builds the xtask binary for the given checkout folder so pre-lock filter
+# checks, codegen-input detection, and base-merge codegen do not repeatedly
+# invoke `cargo run --bin xtask` (`H11`, Spec H-C). Never reads ambient
+# `GOODFETCH_XTASK_BIN` (Spec #4301 / #4311) and returns 1 immediately when the
+# checkout has no `xtask/Cargo.toml` (e.g. synthetic test fixtures).
+build_xtask_in() {
+  local dir=$1
+  [[ -f "$dir/xtask/Cargo.toml" ]] || return 1
+  local target_dir="${CARGO_TARGET_DIR:-$dir/target}"
+  (cd "$dir" && cargo build --quiet --locked --bin xtask) 8>&- || return 1
+  local candidate="$target_dir/debug/xtask"
+  if [[ ! -x $candidate && -x "$candidate.exe" ]]; then
+    candidate="$candidate.exe"
+  fi
+  if [[ -x $candidate ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
+}
+
 # Prints the folders `xtask codegen` owns, one a line, as the checkout in the
 # current folder's xtask names them: codegen writes every file in them and
 # removes any other, so they hold its output alone.
 codegen_folders() {
-  cargo run --quiet --locked --bin xtask -- codegen --folders 8>&-
+  local bin="${1:-}"
+  if [[ -n $bin && -x $bin ]]; then
+    "$bin" codegen --folders 8>&-
+  elif bin=$(build_xtask_in "$PWD" 2>/dev/null); then
+    "$bin" codegen --folders 8>&-
+  else
+    cargo run --quiet --locked --bin xtask -- codegen --folders 8>&-
+  fi
 }
 
 # Prints each repository-relative path on stdin that is an input of
 # `xtask codegen`, one a line, as the checkout in the current folder's xtask
 # names them (ADR 0135's note of 2026-11-29).
 codegen_matching_inputs() {
-  cargo run --quiet --locked --bin xtask -- codegen --matching-inputs 8>&-
+  local bin="${1:-}"
+  if [[ -n $bin && -x $bin ]]; then
+    "$bin" codegen --matching-inputs 8>&-
+  elif bin=$(build_xtask_in "$PWD" 2>/dev/null); then
+    "$bin" codegen --matching-inputs 8>&-
+  else
+    cargo run --quiet --locked --bin xtask -- codegen --matching-inputs 8>&-
+  fi
 }
 
 # Prints each of the paths `$1` gives, one a line, that lies in none of the
@@ -822,9 +857,14 @@ read_pull_request() {
 # `origin/main`'s pre-lock check to the merged gate worktree (where it still
 # runs unconditionally with the PR's updated rules).
 pre_lock_filter() {
-  local check failed=() started_filter defer_floor_guard=false
+  local check failed=() started_filter defer_floor_guard=false pre_lock_xtask=""
+  local -a just_args=()
   gate="pre-filter"
   started_filter=$(date -u +%s)
+  pre_lock_xtask=$(build_xtask_in "$PWD" 2>/dev/null || true)
+  if [[ -n $pre_lock_xtask ]]; then
+    just_args=(xtask_bin="$pre_lock_xtask")
+  fi
   if [[ -n $(git diff --name-only "origin/$base...$head" -- xtask/src/floor_guard/) ]]; then
     defer_floor_guard=true
     echo "Pre-lock pre-filter: deferring \`floor-guard\` to the merged gate worktree because pull request #$number modifies \`xtask/src/floor_guard/\`"
@@ -833,7 +873,7 @@ pre_lock_filter() {
     if [[ $check == floor-guard && $defer_floor_guard == true ]]; then
       continue
     fi
-    if ! just "$check" "origin/$base" "$head" 8>&-; then
+    if ! just ${just_args[@]+"${just_args[@]}"} "$check" "origin/$base" "$head" 8>&-; then
       failed+=("$check")
     fi
   done
@@ -964,14 +1004,15 @@ gate_check_free_disk "$gate_disk_probe" "The gate's target/"
 # pre-push hook's checks are the gate's own first steps, so the push skips them.
 merge_the_bases_tip() {
   local merge signed folders outside tree regenerated="" run_codegen=1 codegen_reason="" skip_reason=""
-  local merge_base changed_pr changed_main matching_pr="" matching_main="" detect_ok
+  local merge_base changed_pr changed_main matching_pr="" matching_main="" detect_ok merge_xtask_bin=""
   signed="Signed-off-by: $(git config user.name) <$(git config user.email)>"
   merge=$(git commit-tree "$with_base" -p "$head" -p "origin/$base" \
     -m "Merge branch '$base' into $branch" -m "$signed")
   gate_worktree_checkout "$merge"
+  merge_xtask_bin=$(build_xtask_in "$worktree" 2>/dev/null || true)
   capture_target_pool_telemetry
   if [[ -n $settled ]]; then
-    if ! folders=$(cd "$worktree" && codegen_folders); then
+    if ! folders=$(cd "$worktree" && codegen_folders "$merge_xtask_bin"); then
       echo "error: the merge's \`xtask codegen --folders\` failed, so the gate cannot tell whether pull request #$number's conflict with the tip of $base is only in what codegen writes" >&2
       exit 1
     fi
@@ -988,12 +1029,12 @@ merge_the_bases_tip() {
       changed_main=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..origin/$base"); then
       detect_ok=1
       if [[ -n $changed_pr ]]; then
-        if ! matching_pr=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_pr"); then
+        if ! matching_pr=$(cd "$worktree" && codegen_matching_inputs "$merge_xtask_bin" <<<"$changed_pr"); then
           detect_ok=""
         fi
       fi
       if [[ -n $detect_ok && -n $changed_main ]]; then
-        if ! matching_main=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_main"); then
+        if ! matching_main=$(cd "$worktree" && codegen_matching_inputs "$merge_xtask_bin" <<<"$changed_main"); then
           detect_ok=""
         fi
       fi
@@ -1017,11 +1058,15 @@ merge_the_bases_tip() {
   fi
   if [[ -n $run_codegen ]]; then
     local cg_t0 cg_t1 cg_rc=0
+    local -a codegen_just_args=()
     cg_t0=$(date -u +%s)
     if [[ $codegen_reason == fallback ]]; then
       echo "Could not determine whether the merge touched an input of \`xtask codegen\`: running \`just codegen\` to be safe"
     fi
-    if ! (cd "$worktree" && just codegen) 8>&-; then
+    if [[ -n $merge_xtask_bin ]]; then
+      codegen_just_args=(xtask_bin="$merge_xtask_bin")
+    fi
+    if ! (cd "$worktree" && just ${codegen_just_args[@]+"${codegen_just_args[@]}"} codegen) 8>&-; then
       cg_rc=1
       cg_t1=$(date -u +%s)
       record_timing_event lead_in codegen "$((cg_t1 - cg_t0))" "$cg_rc" "$cg_t0" "$cg_t1"

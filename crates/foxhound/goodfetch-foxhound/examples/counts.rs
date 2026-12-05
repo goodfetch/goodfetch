@@ -226,7 +226,7 @@ const HANDLED_PAGE_HUNDREDTHS: &str = "handled_page_hundredths";
 
 /// What a `--wire-share` run does once it started, as Callgrind names it:
 /// all of a handled page's work is beneath it.
-const WHOLE_RUN: &str = "counts::main";
+const WHOLE_RUN: &str = "counts_foxhound::main";
 
 /// The wire, as Callgrind names its functions: on the engine's side, each
 /// message's line read from the connection, framed and decoded, its params
@@ -249,9 +249,9 @@ const WIRE: [&str; 11] = [
     "goodfetch_engine::wire::request_line::<*>",
     "<goodfetch_engine::wire::Received>::read::<*>",
     "tokio::runtime::task::raw::poll::<*goodfetch_engine::rpc::connection::write_lines*>",
-    "counts::scenarios::encode",
-    "counts::scenarios::decode",
-    "<counts::scenarios::Wire<*> as core::future::future::Future>::poll",
+    "counts_foxhound::scenarios::encode",
+    "counts_foxhound::scenarios::decode",
+    "<counts_foxhound::scenarios::Wire<*> as core::future::future::Future>::poll",
 ];
 
 /// The Limit of `requests` the default cell's crawl meets, far above what it
@@ -275,7 +275,7 @@ const PREPARES: [(&str, &str); 3] = [
 const PREPARE: &str = "sqlite3_prepare_v3";
 
 /// [`planted_prepare`], as Callgrind names it.
-const PLANTED_PREPARE: &str = "counts::planted_prepare";
+const PLANTED_PREPARE: &str = "counts_foxhound::planted_prepare";
 
 /// The one prepare a planted `F3.prepares` does, in a function of its own, as
 /// Callgrind counts only what its named functions call.
@@ -2243,25 +2243,43 @@ fn run_cells(planted: Option<&str>, watched: Watched) -> (Vec<Counted>, Option<S
     // under `strace`, which reads the whole process against the cells' Run
     // traces.
     let traced = matches!(watched, Watched::Traced { .. });
-    std::thread::scope(|scope| {
-        let cells: Vec<_> = cells()
+    let selected: Vec<Cell> = cells()
+        .into_iter()
+        .filter(|cell| !bypassed || cell.name == "default")
+        .collect();
+    // Bound concurrent cell threads so 35+ cells + `two_engines` (each opening
+    // a Tokio runtime, SQLite run state, RunIndex, Politeness DB, and resolver
+    // configuration) never exceed the default `ulimit -n = 1024` FD limit
+    // (`EMFILE`).
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8)
+        .min(selected.len().max(1));
+    let mut buckets: Vec<Vec<(usize, Cell)>> = (0..workers).map(|_| Vec::new()).collect();
+    for (idx, cell) in selected.into_iter().enumerate() {
+        buckets[idx % workers].push((idx, cell));
+    }
+    let mut indexed: Vec<(usize, Counted)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = buckets
             .into_iter()
-            .filter(|cell| !bypassed || cell.name == "default")
-            .map(|cell| scope.spawn(move || run(&cell, planted, watched)))
+            .map(|bucket| {
+                scope.spawn(move || {
+                    bucket
+                        .into_iter()
+                        .map(|(idx, cell)| (idx, run(&cell, planted, watched)))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
-        let shared = (!traced).then(|| scope.spawn(move || two_engines(planted)));
-        (
-            cells
-                .into_iter()
-                .map(|cell| cell.join().expect("invariant: a cell's checks passed"))
-                .collect(),
-            shared.map(|shared| {
-                shared
-                    .join()
-                    .expect("invariant: the two engines' checks passed")
-            }),
-        )
-    })
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("invariant: a cell's checks passed"))
+            .collect()
+    });
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let counted = indexed.into_iter().map(|(_, counted)| counted).collect();
+    let shared = (!traced).then(|| two_engines(planted));
+    (counted, shared)
 }
 
 fn main() {

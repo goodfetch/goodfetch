@@ -24,9 +24,10 @@ use super::host::{
     worktree,
 };
 use super::plan::{
-    Action, Earlier, EarnedPasses, GateRun, Head, Layer, LintReads, LocalAncestor, MAX_AGE,
-    Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, gate_input,
-    hosted_fingerprint, is_gate_input_path, narrowed, plan, scoped_ancestor, unit,
+    Action, Earlier, EarnedPasses, GLOBAL_CI_FILES, GateRun, Head, Layer, LintReads, LocalAncestor,
+    MAX_AGE, Outcome, Pin, Planned, Status, StepScope, StepScopeKind, Touched, UNOWNED, XTASK,
+    gate_input, hosted_fingerprint, is_gate_input_path, is_global_ci_file, narrowed, plan,
+    scoped_ancestor, unit,
 };
 use super::steps::{self, Form, Kind, Owner, Reach, Step, entries};
 use super::{plan_value, render, runs};
@@ -1146,6 +1147,366 @@ fn every_step_a_path_the_map_names_reaches_is_in_the_map() {
             "imported domain file {imported} must be registered in the narrowing map"
         );
     }
+}
+
+/// Exhaustiveness guard (`H5`, Spec H-C): every tracked file under `ci/` must
+/// be explicitly classified in `NARROWED`, `gate_narrowed::ZERO_STEP_NARROWED`,
+/// or `GLOBAL_CI_FILES`, and `GLOBAL_CI_FILES` must not overlap the narrowed
+/// maps. Also verifies `ci/fuzz-nightly.sh` is narrowed to `Step::Linux` and
+/// `XTASK` so `it_release::fuzz_nightly` still runs without busting L1.
+#[test]
+fn every_tracked_ci_file_is_classified_in_narrowing_or_global_map() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "ci/"])
+        .current_dir(root)
+        .output()
+        .expect("git ls-files ci/");
+    assert!(
+        output.status.success(),
+        "git ls-files ci/ failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tracked = String::from_utf8(output.stdout).expect("utf-8 paths");
+
+    let mut unclassified = Vec::new();
+    let mut overlapping = Vec::new();
+    for line in tracked.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let repo_path = RepoPath::new(line);
+        let is_narrowed = narrowed(&repo_path).is_some();
+        let is_global = is_global_ci_file(&repo_path);
+        if !is_narrowed && !is_global {
+            unclassified.push(line.to_owned());
+        }
+        if is_narrowed && is_global {
+            overlapping.push(line.to_owned());
+        }
+    }
+    assert_eq!(
+        unclassified,
+        Vec::<String>::new(),
+        "unclassified ci/ files must be added to NARROWED, ZERO_STEP_NARROWED, or GLOBAL_CI_FILES"
+    );
+
+    for entry in GLOBAL_CI_FILES {
+        if narrowed(&RepoPath::new(*entry)).is_some() {
+            overlapping.push((*entry).to_owned());
+        }
+    }
+    assert_eq!(
+        overlapping,
+        Vec::<String>::new(),
+        "GLOBAL_CI_FILES must be disjoint from NARROWED and ZERO_STEP_NARROWED"
+    );
+
+    let fuzz = narrowed(&RepoPath::new("ci/fuzz-nightly.sh"))
+        .expect("ci/fuzz-nightly.sh must be registered in NARROWED");
+    assert_eq!(fuzz.steps, &[Step::Linux]);
+    assert_eq!(fuzz.member, Some(XTASK));
+}
+
+/// Lint guard (`H11`, Spec H-C): `ci/just/*.just` recipes must use `{{ _xtask }}`
+/// rather than hardcoding `cargo run ... --bin xtask`.
+#[test]
+fn ci_just_recipes_do_not_hardcode_cargo_run_xtask() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let just_dir = root.join("ci/just");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&just_dir).expect("read ci/just") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("just") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read just file");
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.starts_with("echo ") {
+                continue;
+            }
+            if line.contains("cargo run") && line.contains("--bin xtask") {
+                offenders.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert_eq!(
+        offenders,
+        Vec::<String>::new(),
+        "ci/just/*.just must use `{{{{ _xtask }}}}` instead of hardcoding `cargo run ... --bin xtask`"
+    );
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, content).expect("write executable script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod executable script");
+}
+
+/// Behavioral test (`H11`, Spec H-C): `just xtask_bin=<stub> audit` and
+/// `just xtask_bin=<stub> docs-site-build` forward `GOODFETCH_XTASK_BIN`.
+#[cfg(unix)]
+#[test]
+fn audit_and_docs_site_recipes_forward_xtask_bin() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+    std::fs::create_dir_all(temp.path().join("ci")).expect("mkdir ci");
+
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(&stub_xtask, "#!/usr/bin/env bash\nexit 0\n");
+
+    let audit_env_log = temp.path().join("audit-env.log");
+    write_executable(
+        &temp.path().join("ci/audit.sh"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"${{GOODFETCH_XTASK_BIN:-}}\" > \"{}\"\n",
+            audit_env_log.display()
+        ),
+    );
+
+    let pnpm_env_log = temp.path().join("pnpm-env.log");
+    write_executable(
+        &stub_bin.join("pnpm"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"${{GOODFETCH_XTASK_BIN:-}}\" > \"{}\"\n",
+            pnpm_env_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for (recipe, log_path) in [
+        ("audit", &audit_env_log),
+        ("docs-site-build", &pnpm_env_log),
+    ] {
+        let out = std::process::Command::new("just")
+            .args([
+                "--justfile",
+                &root.join("justfile").display().to_string(),
+                "--working-directory",
+                &temp.path().display().to_string(),
+                &format!("xtask_bin={}", stub_xtask.display()),
+                recipe,
+            ])
+            .env("PATH", &path_env)
+            .env_remove("GOODFETCH_XTASK_BIN")
+            .output()
+            .expect("run just recipe");
+        assert!(
+            out.status.success(),
+            "just {recipe} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(log_path)
+                .expect("read forwarded env log")
+                .trim(),
+            stub_xtask.display().to_string(),
+            "just {recipe} must forward xtask_bin as GOODFETCH_XTASK_BIN"
+        );
+    }
+}
+
+/// Behavioral test (`H11`, Spec H-C): `website/package.json`'s `render` script
+/// executes `GOODFETCH_XTASK_BIN` directly without invoking `cargo`.
+#[cfg(unix)]
+#[test]
+fn website_render_script_executes_goodfetch_xtask_bin_without_cargo() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+
+    let xtask_log = temp.path().join("xtask.log");
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            xtask_log.display()
+        ),
+    );
+
+    let cargo_fail_log = temp.path().join("cargo-fail.log");
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 99\n",
+            cargo_fail_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let pkg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("website/package.json"))
+            .expect("read website/package.json"),
+    )
+    .expect("parse website/package.json");
+    let render_script = pkg_json["scripts"]["render"]
+        .as_str()
+        .expect("website/package.json scripts.render");
+    let render_out = std::process::Command::new("sh")
+        .args(["-c", render_script])
+        .current_dir(root.join("website"))
+        .env("PATH", &path_env)
+        .env("GOODFETCH_XTASK_BIN", &stub_xtask)
+        .output()
+        .expect("run website render script");
+    assert!(
+        render_out.status.success(),
+        "website render script failed: {}",
+        String::from_utf8_lossy(&render_out.stderr)
+    );
+    let xtask_calls = std::fs::read_to_string(&xtask_log).expect("read xtask.log");
+    assert_eq!(xtask_calls.trim(), "docs-site render");
+    assert!(
+        !cargo_fail_log.exists(),
+        "website render must not invoke cargo when GOODFETCH_XTASK_BIN is set"
+    );
+}
+
+/// Behavioral test (`H11`, Spec H-C): `just codegen-tests` invokes prebuilt
+/// `cargo-nextest nextest run --binaries-metadata ... --cargo-metadata ...`
+/// when both metadata env vars point to existing files, and falls back to
+/// `cargo nextest run --workspace --test it_heavy_fixtures` (never `-p xtask`)
+/// when unset.
+#[cfg(unix)]
+#[test]
+fn codegen_tests_recipe_uses_prebuilt_nextest_when_metadata_env_set() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stub_bin = temp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub bin");
+
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        "#!/usr/bin/env bash\nif [[ $1 == affected ]]; then echo 'codegen-tests=true'; fi\n",
+    );
+
+    let nextest_log = temp.path().join("cargo-nextest.log");
+    let cargo_log = temp.path().join("cargo.log");
+    write_executable(
+        &stub_bin.join("cargo-nextest"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            nextest_log.display()
+        ),
+    );
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            cargo_log.display()
+        ),
+    );
+
+    let bin_meta = temp.path().join("binaries-metadata.json");
+    let cargo_meta = temp.path().join("cargo-metadata.json");
+    std::fs::write(&bin_meta, "{}").expect("write bin_meta");
+    std::fs::write(&cargo_meta, "{}").expect("write cargo_meta");
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let just_args = [
+        "--justfile".to_owned(),
+        root.join("justfile").display().to_string(),
+        "--working-directory".to_owned(),
+        root.display().to_string(),
+        format!("xtask_bin={}", stub_xtask.display()),
+        "codegen-tests".to_owned(),
+        "--local".to_owned(),
+    ];
+
+    let prebuilt =
+        run_codegen_tests_hermetic(&just_args, &path_env, Some((&bin_meta, &cargo_meta)));
+    assert!(
+        prebuilt.status.success(),
+        "prebuilt codegen-tests failed: {}",
+        String::from_utf8_lossy(&prebuilt.stderr)
+    );
+    let nextest_args = std::fs::read_to_string(&nextest_log).expect("read cargo-nextest.log");
+    assert!(
+        nextest_args.contains("--binaries-metadata")
+            && nextest_args.contains("--cargo-metadata")
+            && nextest_args.contains("binary_id(xtask::it_heavy_fixtures) & test(/^codegen::/)"),
+        "expected prebuilt cargo-nextest invocation, got: {nextest_args}"
+    );
+    let prebuilt_cargo_args = std::fs::read_to_string(&cargo_log).unwrap_or_default();
+    assert!(
+        !prebuilt_cargo_args.contains("nextest"),
+        "cargo nextest must not run with prebuilt meta, got: {prebuilt_cargo_args}"
+    );
+
+    // 2. Fallback path (metadata unset)
+    std::fs::remove_file(&nextest_log).expect("clear nextest log");
+    let _ = std::fs::remove_file(&cargo_log);
+    let fallback = run_codegen_tests_hermetic(&just_args, &path_env, None);
+    assert!(
+        fallback.status.success(),
+        "fallback codegen-tests failed: {}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let cargo_args = std::fs::read_to_string(&cargo_log).expect("read cargo.log");
+    assert!(
+        cargo_args.contains("nextest run --workspace --test it_heavy_fixtures")
+            && !cargo_args.contains("-p xtask"),
+        "fallback must keep --workspace --test it_heavy_fixtures, got: {cargo_args}"
+    );
+    assert!(
+        !nextest_log.exists(),
+        "cargo-nextest must not run when metadata is unset"
+    );
+}
+
+fn run_codegen_tests_hermetic(
+    just_args: &[String],
+    path_env: &str,
+    metadata: Option<(&Path, &Path)>,
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new("just");
+    cmd.args(just_args).env("PATH", path_env);
+    for var in [
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE",
+        "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG",
+        "CI",
+    ] {
+        cmd.env_remove(var);
+    }
+    if let Some((bin_meta, cargo_meta)) = metadata {
+        cmd.env("GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA", bin_meta)
+            .env("GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA", cargo_meta);
+    }
+    cmd.output().expect("run just codegen-tests")
 }
 
 /// Static literal-import modularity guard (`R4`, owner decision `P18`, #4347):
@@ -3189,6 +3550,7 @@ fn t2_form_runs_calibrated_t2_suite_formal_checks_stress_and_smoke_journeys() {
         "tlc",
         "miri",
         "loom",
+        "docs-samples-changed",
         "t2-suite",
         "stress",
         "smoke-journeys",
@@ -4001,27 +4363,33 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
     let state_path = dir.path().join("t3-state.json");
 
     let initial = super::t3::load_state(&state_path).unwrap();
-    let initial_report = super::t3::debt_report(&initial, None, super::t3::DEFAULT_MERGE_THRESHOLD);
+    let initial_report =
+        super::t3::debt_report(&initial, None, None, super::t3::DEFAULT_MERGE_THRESHOLD);
     assert_eq!(initial_report.merges, 0);
+    assert_eq!(initial_report.fuzz_merges, 0);
     assert!(!initial_report.alert);
     assert_eq!(
         initial_report.summary_line(),
-        "0/10 merges since last green T3"
+        "0/10 merges since last green T3 (fuzz: 0 merges since last green fuzz, tier=none)"
     );
 
     for expected in 1..=9 {
         let report =
             super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
         assert_eq!(report.merges, expected);
+        assert_eq!(report.fuzz_merges, expected);
         assert!(!report.alert, "should not alert at {expected}/10");
         assert_eq!(
             report.summary_line(),
-            format!("{expected}/10 merges since last green T3")
+            format!(
+                "{expected}/10 merges since last green T3 (fuzz: {expected} merges since last green fuzz, tier=none)"
+            )
         );
     }
 
     let tenth = super::t3::record_merge(&state_path, super::t3::DEFAULT_MERGE_THRESHOLD).unwrap();
     assert_eq!(tenth.merges, 10);
+    assert_eq!(tenth.fuzz_merges, 10);
     assert!(tenth.alert);
     assert!(
         tenth
@@ -4036,24 +4404,285 @@ fn t3_merge_debt_increments_alerts_at_threshold_and_resets_on_green() {
         tenth.summary_line()
     );
 
-    let reset = super::t3::record_green(
+    // Green T3 with fuzz skipped/replay (`None`) resets T3 merge debt ONLY and
+    // leaves fuzz debt untouched.
+    let partial_reset = super::t3::record_green(
         &state_path,
         "0123456789abcdef0123456789abcdef01234567",
         super::t3_common::T3Mode::QuietWindow,
+        None,
         "2026-11-30T18:00:00Z",
         super::t3::DEFAULT_MERGE_THRESHOLD,
     )
     .unwrap();
-    assert_eq!(reset.merges, 0);
-    assert!(!reset.alert);
-    assert_eq!(reset.summary_line(), "0/10 merges since last green T3");
+    assert_eq!(partial_reset.merges, 0);
+    assert_eq!(partial_reset.fuzz_merges, 10);
+    assert_eq!(partial_reset.last_green_fuzz_tier, None);
+    assert!(!partial_reset.alert);
+    assert_eq!(
+        partial_reset.summary_line(),
+        "0/10 merges since last green T3 (fuzz: 10 merges since last green fuzz, tier=none)"
+    );
+
+    // Green T3 with `FuzzTier::Deep` resets both T3 and fuzz merge debt.
+    let deep_reset = super::t3::record_green(
+        &state_path,
+        "fedcba9876543210fedcba9876543210fedcba98",
+        super::t3_common::T3Mode::QuietWindow,
+        Some(super::t3::FuzzTier::Deep),
+        "2026-11-30T19:00:00Z",
+        super::t3::DEFAULT_MERGE_THRESHOLD,
+    )
+    .unwrap();
+    assert_eq!(deep_reset.merges, 0);
+    assert_eq!(deep_reset.fuzz_merges, 0);
+    assert_eq!(
+        deep_reset.last_green_fuzz_tier,
+        Some(super::t3::FuzzTier::Deep)
+    );
+    assert_eq!(
+        deep_reset.summary_line(),
+        "0/10 merges since last green T3 (fuzz: 0 merges since last green fuzz, tier=deep)"
+    );
 
     let reloaded = super::t3::load_state(&state_path).unwrap();
     assert_eq!(
         reloaded.last_green_commit.as_deref(),
-        Some("0123456789abcdef0123456789abcdef01234567")
+        Some("fedcba9876543210fedcba9876543210fedcba98")
+    );
+    assert_eq!(
+        reloaded.last_green_fuzz_commit.as_deref(),
+        Some("fedcba9876543210fedcba9876543210fedcba98")
+    );
+    assert_eq!(
+        reloaded.last_green_fuzz_tier,
+        Some(super::t3::FuzzTier::Deep)
     );
     assert_eq!(reloaded.merges_since_last_green, 0);
+    assert_eq!(reloaded.merges_since_last_green_fuzz, 0);
+}
+
+#[test]
+fn t3_state_deserializes_legacy_four_field_json_with_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("t3-state.json");
+    std::fs::write(
+        &state_path,
+        r#"{
+  "last_green_commit": "0123456789abcdef0123456789abcdef01234567",
+  "last_green_at": "2026-11-30T18:00:00Z",
+  "merges_since_last_green": 4,
+  "last_mode": "quiet-window"
+}
+"#,
+    )
+    .unwrap();
+    let loaded = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(loaded.merges_since_last_green, 4);
+    assert_eq!(loaded.last_green_fuzz_commit, None);
+    assert_eq!(loaded.last_green_fuzz_at, None);
+    assert_eq!(loaded.last_green_fuzz_tier, None);
+    assert_eq!(loaded.merges_since_last_green_fuzz, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_run_cli_validates_fuzz_and_perf_flags() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-run.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+
+    // Valid flags pass dry-run preflight and report scope.
+    for args in [
+        &["--dry-run", "--skip-fuzz", "--perf=quick"][..],
+        &["--dry-run", "--fuzz=replay", "--perf", "full"][..],
+        &["--dry-run", "--fuzz", "quick", "--perf=full"][..],
+        &["--dry-run", "--fuzz=deep"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(args)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Invalid --fuzz / --perf values exit 2 with clear diagnostics.
+    for bad in [
+        &["--fuzz=bogus"][..],
+        &["--fuzz", "turbo"][..],
+        &["--perf=bogus"][..],
+        &["--perf", "fast"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(bad)
+            .current_dir(repo_root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "bad args {bad:?} should exit 2, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_debt_shell_fallback_rejects_empty_and_invalid_fuzz_mode() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-debt.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let sha = "1111111111111111111111111111111111111111";
+
+    for bad in [
+        &["status", "--fuzz-mode="][..],
+        &["record-green", sha, "--fuzz-mode="][..],
+        &["status", "--fuzz-mode=bogus"][..],
+    ] {
+        let out = Command::new(&script)
+            .args(bad)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_T3_SHELL_ONLY", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {bad:?} should exit 2: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_debt_shell_fallback_matches_rust_fuzz_debt_semantics() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-debt.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let state_path = records.join("t3-state.json");
+
+    let run = |args: &[&str]| {
+        Command::new(&script)
+            .args(args)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(repo_root)
+            .env("GOODFETCH_T3_SHELL_ONLY", "1")
+            .output()
+            .unwrap()
+    };
+
+    // Two merges advance both T3 and fuzz debt counters.
+    assert!(run(&["record-merge"]).status.success());
+    let second_stdout = String::from_utf8_lossy(&run(&["record-merge"]).stdout).into_owned();
+    assert!(
+        second_stdout.contains("2/10 merges since last green T3")
+            && second_stdout.contains("fuzz: 2 merges since last green fuzz, tier=none"),
+        "unexpected record-merge output: {second_stdout}"
+    );
+
+    // `quiet-window` with `--fuzz-mode off` resets T3 merge debt while preserving fuzz debt.
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    assert!(
+        run(&[
+            "record-green",
+            sha1,
+            "--mode",
+            "quiet-window",
+            "--fuzz-mode",
+            "off",
+        ])
+        .status
+        .success()
+    );
+    let state = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(state.last_green_commit.as_deref(), Some(sha1));
+    assert_eq!(state.merges_since_last_green, 0);
+    assert_eq!(state.merges_since_last_green_fuzz, 2);
+    assert_eq!(state.last_green_fuzz_commit, None);
+    assert_eq!(state.last_green_fuzz_tier, None);
+
+    // `disjoint-cores` with `--fuzz-mode=replay` preserves both quiet-window
+    // T3 debt (`last_green_commit` and `merges_since_last_green`) and fuzz debt.
+    assert!(run(&["record-merge"]).status.success());
+    assert!(
+        run(&[
+            "record-green",
+            sha2,
+            "--mode",
+            "disjoint-cores",
+            "--fuzz-mode=replay",
+        ])
+        .status
+        .success()
+    );
+    let state = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(state.last_green_commit.as_deref(), Some(sha1));
+    assert_eq!(state.merges_since_last_green, 1);
+    assert_eq!(state.merges_since_last_green_fuzz, 3);
+    assert_eq!(state.last_green_fuzz_commit, None);
+    assert_eq!(state.last_green_fuzz_tier, None);
+
+    // `quick` and `deep` reset fuzz debt and record their respective tiers.
+    let sha3 = "3333333333333333333333333333333333333333";
+    let sha4 = "4444444444444444444444444444444444444444";
+    for (sha, fuzz_args, expected_tier) in [
+        (
+            sha3,
+            &["--fuzz-mode", "quick"][..],
+            super::t3::FuzzTier::Quick,
+        ),
+        (sha4, &["--fuzz-mode=deep"][..], super::t3::FuzzTier::Deep),
+    ] {
+        assert!(run(&["record-merge"]).status.success());
+        let mut args = vec!["record-green", sha, "--mode", "quiet-window"];
+        args.extend_from_slice(fuzz_args);
+        assert!(run(&args).status.success());
+        let state = super::t3::load_state(&state_path).unwrap();
+        assert_eq!(state.last_green_fuzz_commit.as_deref(), Some(sha));
+        assert_eq!(state.last_green_fuzz_tier, Some(expected_tier));
+        assert_eq!(state.merges_since_last_green, 0);
+        assert_eq!(state.merges_since_last_green_fuzz, 0);
+    }
+
+    let status_stdout = String::from_utf8_lossy(&run(&["status"]).stdout).into_owned();
+    assert!(
+        status_stdout.contains("0/10 merges since last green T3")
+            && status_stdout.contains("fuzz: 0 merges since last green fuzz, tier=deep"),
+        "unexpected status output: {status_stdout}"
+    );
 }
 
 #[cfg(unix)]
@@ -4167,7 +4796,7 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
         BudgetOverrides::default(),
     );
     let expected_quiet_budget = format!(
-        "fail-fast=false, cores={}, memory_high={}G",
+        "fail-fast=false, schedule=serial, cores={}, memory_high={}G",
         expected_quiet.allocated_cpus, expected_quiet.memory_high_gib
     );
     assert!(
@@ -4186,7 +4815,7 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
         BudgetOverrides::default(),
     );
     let expected_budget = format!(
-        "fail-fast=false, cores={}, memory_high={}G",
+        "fail-fast=false, schedule=serial, cores={}, memory_high={}G",
         expected_disjoint.allocated_cpus, expected_disjoint.memory_high_gib
     );
     assert!(
@@ -4253,8 +4882,9 @@ fn docs_and_quick_forms_include_docs_verification_without_duplicating_in_t2_or_a
     assert!(t2_names.contains(&"docs-site-build"));
     assert!(t2_names.contains(&"docs-site-links"));
     assert!(t2_names.contains(&"docs-site-axe"));
-    assert!(!t2_names.contains(&"docs-samples-changed"));
+    assert!(t2_names.contains(&"docs-samples-changed"));
     assert!(!t2_names.contains(&"lint-documents"));
+    assert_eq!(Step::T2Suite.covered_by(), Some(Step::PreMerge));
 
     let all_names: Vec<&str> = entries(Form::All).iter().map(|entry| entry.name).collect();
     assert!(all_names.contains(&"docs-site-build"));
@@ -4385,7 +5015,7 @@ fn t3_preflight_honors_explicit_overrides() {
     let expected_cores = capacity.total_cpus.min(4);
     assert!(
         stdout.contains(&format!(
-            "fail-fast=false, cores={expected_cores}, memory_high=16G"
+            "fail-fast=false, schedule=serial, cores={expected_cores}, memory_high=16G"
         )),
         "expected T3 overrides in:\n{stdout}"
     );

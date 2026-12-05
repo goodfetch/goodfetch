@@ -915,7 +915,7 @@ fn goodfetch_gate_no_resume_is_host_fingerprint_invariant_and_honored_by_journal
 }
 
 fn write_l2_stand_in_cargo(stand_in_bin: &Path) {
-    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let cargo_script = format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -1532,4 +1532,798 @@ fn t2_persistent_single_failure_retries_at_most_once_and_fails_immediately() {
         !fx.records.join("resume-audit.tsv").exists(),
         "persistent red retry (FAIL -> FAIL) must not write resume-audit.tsv"
     );
+}
+
+struct T3HarnessFixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    records: PathBuf,
+    timings: PathBuf,
+    just_log: PathBuf,
+    nextest_log: PathBuf,
+    stand_in_just: PathBuf,
+    stand_in_xtask: PathBuf,
+    stand_in_nextest: PathBuf,
+}
+
+const T3_STAND_IN_XTASK: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  gate)
+    case "${2:-}" in
+      host-check) printf 'cores=4\nmemory_high_gb=8\n' ;;
+      phase-checkpoint)
+        case "${3:-}" in
+          check) printf 'hit=false\n' ;;
+          record) printf 'recorded=true\n' ;;
+        esac
+        ;;
+      t3)
+        case "${3:-}" in
+          phase-plan) printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n' ;;
+          phase-record) printf 'recorded=true\n' ;;
+        esac
+        ;;
+    esac
+    ;;
+  test-tiers)
+    if [[ ${2:-} == --print-filter && ${3:-} == container ]]; then
+      printf 'none()\n'
+    elif [[ ${2:-} == --print-filter && ${3:-} == proptest ]]; then
+      if [[ ${TEST_FAIL_PROPTEST_FILTER:-0} == 1 ]]; then
+        echo "simulated proptest filter failure" >&2
+        exit 2
+      fi
+      printf 'package(=fake-crate) & test(/^prop_/)\n'
+    fi
+    ;;
+esac
+"#;
+
+fn write_t3_stand_ins(
+    stand_in_dir: &Path,
+    just_log: &Path,
+    nextest_log: &Path,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let stand_in_xtask = stand_in_dir.join("xtask");
+    std::fs::write(&stand_in_xtask, T3_STAND_IN_XTASK).unwrap();
+    make_executable(&stand_in_xtask);
+
+    let stand_in_just = stand_in_dir.join("just");
+    std::fs::write(
+        &stand_in_just,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+while [[ ${{1:-}} == *=* ]]; do shift; done
+printf '%s\tsuite=%s\tmcp_full=%s\n' "$*" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{just_log}'
+case "${{1:-}}" in
+  _test-nextest-prepare)
+    meta_dir="$3"
+    mkdir -p "$meta_dir"
+    printf '{{}}\n' > "$meta_dir/binaries-metadata.json"
+    printf '{{}}\n' > "$meta_dir/cargo-metadata.json"
+    printf 't3\n' > "$meta_dir/profile.txt"
+    printf 'test\n' > "$meta_dir/cargo-profile.txt"
+    ;;
+  _test-tools)
+    mkdir -p target
+    printf '{{}}\n' > target/test-tools.json
+    ;;
+esac
+if [[ ${{TEST_MUTATE_CGROUP_ON_TS_PYTHON:-0}} == 1 && -n ${{GOODFETCH_GATE_CGROUP_DIR:-}} && " $* " == *" --vitest-only "* ]]; then
+  printf 'usage_usec 270000\nuser_usec 200000\nsystem_usec 70000\nnr_throttled 1\nthrottled_usec 500\n' > "$GOODFETCH_GATE_CGROUP_DIR/cpu.stat"
+  printf 'anon 62914560\nfile 83886080\nkernel 4096\n' > "$GOODFETCH_GATE_CGROUP_DIR/memory.stat"
+  printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=620\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=12\n' > "$GOODFETCH_GATE_CGROUP_DIR/memory.pressure"
+  printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=1250\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=34\n' > "$GOODFETCH_GATE_CGROUP_DIR/io.pressure"
+fi
+"#,
+            just_log = just_log.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&stand_in_just);
+
+    let stand_in_nextest = stand_in_dir.join("cargo-nextest");
+    std::fs::write(
+        &stand_in_nextest,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+prof=""
+filter=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -P | --profile) prof="$2"; shift 2 ;;
+    -E) filter="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'profile=%s\tfilter=%s\tsuite=%s\tmcp_full=%s\n' \
+  "$prof" "$filter" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{nextest_log}'
+if [[ $prof == t3 && $filter != binary_id\(goodfetch-foxhound::it\)* && $filter != *prop_* ]]; then
+  mkdir -p target/nextest/t3
+  printf '<testsuites tests="1"/>\n' > target/nextest/t3/junit.xml
+  if [[ ${{TEST_HANG_NEXTEST_T3:-0}} == 1 ]]; then
+    sleep 10
+  fi
+fi
+"#,
+            nextest_log = nextest_log.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&stand_in_nextest);
+
+    (stand_in_just, stand_in_xtask, stand_in_nextest)
+}
+
+fn setup_t3_harness_fixture() -> T3HarnessFixture {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let records = root.join("records");
+    let timings = root.join("timings.jsonl");
+    let just_log = root.join("just-calls.log");
+    let nextest_log = root.join("nextest-calls.log");
+    let stand_in_dir = root.join("stand-in");
+    std::fs::create_dir_all(root.join("ci/test-health")).unwrap();
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::create_dir_all(&stand_in_dir).unwrap();
+
+    // Symlink the real `ci/` orchestration scripts so `ci/t3-run.sh` runs verbatim
+    // with `root` pointing to this temp git workspace.
+    for script in [
+        "t3-run.sh",
+        "gate-host.sh",
+        "gate-records.sh",
+        "gate-variables.sh",
+        "output-value.sh",
+        "t3-debt.sh",
+    ] {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            repo_root.join("ci").join(script),
+            root.join("ci").join(script),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(
+            repo_root.join("ci").join(script),
+            root.join("ci").join(script),
+        )
+        .unwrap();
+    }
+
+    let fuzz_sh = root.join("ci/fuzz-nightly.sh");
+    std::fs::write(&fuzz_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    let constrained_sh = root.join("ci/test-health/constrained.sh");
+    std::fs::write(&constrained_sh, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    make_executable(&fuzz_sh);
+    make_executable(&constrained_sh);
+
+    let (stand_in_just, stand_in_xtask, stand_in_nextest) =
+        write_t3_stand_ins(&stand_in_dir, &just_log, &nextest_log);
+
+    for args in [
+        &["init", "--quiet"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test User"],
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "base",
+        ],
+    ] {
+        let status = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    T3HarnessFixture {
+        _dir: dir,
+        root,
+        records,
+        timings,
+        just_log,
+        nextest_log,
+        stand_in_just,
+        stand_in_xtask,
+        stand_in_nextest,
+    }
+}
+
+fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std::process::Output {
+    let _ = std::fs::remove_file(&fx.timings);
+    let _ = std::fs::remove_file(&fx.just_log);
+    let _ = std::fs::remove_file(&fx.nextest_log);
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(&fx.root)
+        .args([
+            "ci/t3-run.sh",
+            "--mode",
+            "quiet-window",
+            "--no-resume",
+            "--records",
+        ])
+        .arg(&fx.records)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_T3_TIMINGS_FILE", &fx.timings)
+        .env("GOODFETCH_XTASK_BIN", &fx.stand_in_xtask)
+        .env("JUST", &fx.stand_in_just)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.stand_in_nextest)
+        .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
+        .env("GOODFETCH_LAZYFS", "");
+    for key in [
+        "GOODFETCH_GATE_IN_CGROUP",
+        "GOODFETCH_GATE_CORES",
+        "GOODFETCH_T3_CORES",
+        "GATE_CGROUP_ROOT",
+        "GATE_PROC_CGROUP",
+    ] {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars() {
+        if key.starts_with("GOODFETCH_GATE_RUNTIME_") {
+            cmd.env_remove(&key);
+        }
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn parse_timings_jsonl(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSONL line"))
+        .collect()
+}
+
+#[test]
+fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() {
+    let fx = setup_t3_harness_fixture();
+
+    // 1. Happy path through the real `ci/t3-run.sh`: verifies summary table,
+    // timings JSONL schema, `GOODFETCH_TEST_SUITE=pre-merge` + `GOODFETCH_MCP_MATRIX_FULL=1`,
+    // `docs-site-build` before concurrent vitest/playwright/pytest, and proptest filter.
+    let out = run_real_t3_script(&fx, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "real ci/t3-run.sh failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("=== T3 Phase Summary (quiet-window @") && stdout.contains("TOTAL"),
+        "{stdout}"
+    );
+
+    let rows = parse_timings_jsonl(&fx.timings);
+    assert_eq!(
+        rows.len(),
+        17,
+        "expected 2 startup entries (_test-nextest-prepare, _test-tools) + 15 quiet-window phases"
+    );
+    assert_eq!(rows[0]["phase"], "_test-nextest-prepare");
+    assert_eq!(rows[1]["phase"], "_test-tools");
+    let commit = rows[0]["commit"].as_str().expect("commit string");
+    for row in &rows {
+        for key in [
+            "phase",
+            "commit",
+            "start_utc",
+            "end_utc",
+            "duration_s",
+            "exit_code",
+            "reused",
+            "log_file",
+            "cgroup",
+            "memory_stat",
+        ] {
+            assert!(row.get(key).is_some(), "missing {key} in {row}");
+        }
+        assert_eq!(row["exit_code"], 0, "unexpected failure in {row}");
+        let phase = row["phase"].as_str().expect("phase string");
+        let expected_log = fx
+            .records
+            .join("t3-logs")
+            .join(commit)
+            .join(format!("{phase}.log"));
+        assert_eq!(
+            row["log_file"].as_str(),
+            Some(expected_log.to_string_lossy().as_ref()),
+            "unexpected log_file for {phase}"
+        );
+        assert!(
+            expected_log.is_file(),
+            "missing per-phase log file {}",
+            expected_log.display()
+        );
+    }
+
+    let snapshotted = fx.root.join("target/t3-junit/nextest-t3/nextest-t3.xml");
+    assert!(snapshotted.is_file(), "missing {}", snapshotted.display());
+
+    let just_calls = std::fs::read_to_string(&fx.just_log).unwrap();
+    let docs_pos = just_calls
+        .find("docs-site-build\t")
+        .expect("docs-site-build must run");
+    for flag in ["--vitest-only", "--playwright-only", "--pytest-only"] {
+        let pos = just_calls
+            .find(flag)
+            .unwrap_or_else(|| panic!("missing {flag} in:\n{just_calls}"));
+        assert!(docs_pos < pos, "docs-site-build must precede {flag}");
+    }
+
+    let nextest_calls = std::fs::read_to_string(&fx.nextest_log).unwrap();
+    assert!(
+        nextest_calls.contains("suite=pre-merge\tmcp_full=1")
+            && nextest_calls.contains("filter=package(=fake-crate) & test(/^prop_/)"),
+        "expected pre-merge suite, MCP full matrix, and proptest filter:\n{nextest_calls}"
+    );
+
+    // 2. Failing `xtask test-tiers --print-filter proptest` must fail `swarm-dst-proptest`.
+    let fail_pt = run_real_t3_script(&fx, &[("TEST_FAIL_PROPTEST_FILTER", "1")]);
+    let fail_pt_err = String::from_utf8_lossy(&fail_pt.stderr);
+    assert!(!fail_pt.status.success());
+    assert!(
+        fail_pt_err.contains("xtask test-tiers --print-filter proptest failed")
+            && fail_pt_err.contains("swarm-dst-proptest:"),
+        "stderr:\n{fail_pt_err}"
+    );
+
+    // 3. Timed-out `nextest-t3` is killed (exit 124) and JUnit XML is preserved.
+    let timeout_out = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_HANG_NEXTEST_T3", "1"),
+            ("GOODFETCH_T3_TIMEOUT_NEXTEST_T3_S", "1"),
+        ],
+    );
+    assert!(!timeout_out.status.success());
+    let timeout_rows = parse_timings_jsonl(&fx.timings);
+    let nextest_row = timeout_rows
+        .iter()
+        .find(|row| row["phase"] == "nextest-t3")
+        .expect("nextest-t3 row");
+    assert_eq!(nextest_row["exit_code"], 124, "got {nextest_row}");
+    assert!(snapshotted.is_file(), "JUnit XML must be preserved");
+}
+
+fn write_fake_cgroup_fixtures(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let cg_dir = root.join("fake-cgroup");
+    std::fs::create_dir_all(&cg_dir).unwrap();
+    std::fs::write(
+        cg_dir.join("cpu.stat"),
+        "usage_usec 120000\nuser_usec 90000\nsystem_usec 30000\nnr_throttled 1\nthrottled_usec 500\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("memory.stat"),
+        "anon 52428800\nfile 104857600\nkernel 4096\n",
+    )
+    .unwrap();
+    std::fs::write(cg_dir.join("memory.current"), "157286400\n").unwrap();
+    std::fs::write(cg_dir.join("memory.peak"), "209715200\n").unwrap();
+    std::fs::write(
+        cg_dir.join("memory.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=420\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=12\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("io.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=900\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=34\n",
+    )
+    .unwrap();
+
+    let cg_root_32 = root.join("fake-cgroup-root-32");
+    std::fs::create_dir_all(&cg_root_32).unwrap();
+    std::fs::write(cg_root_32.join("cpuset.cpus.effective"), "0-31\n").unwrap();
+    let proc_cg_32 = root.join("fake-proc-cgroup-32");
+    std::fs::write(&proc_cg_32, "0::/\n").unwrap();
+    (cg_dir, cg_root_32, proc_cg_32)
+}
+
+fn run_and_find_ts_python(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> serde_json::Value {
+    let out = run_real_t3_script(fx, extra_env);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_timings_jsonl(&fx.timings)
+        .into_iter()
+        .find(|row| row["phase"] == "ts-python")
+        .expect("ts-python row")
+}
+
+#[test]
+fn t3_run_logs_cgroup_and_memory_stat_telemetry_and_proportional_ts_python_workers() {
+    let fx = setup_t3_harness_fixture();
+    let (cg_dir, cg_root_32, proc_cg_32) = write_fake_cgroup_fixtures(&fx.root);
+    let cg_dir_str = cg_dir.to_string_lossy().into_owned();
+    let cg_root_32_str = cg_root_32.to_string_lossy().into_owned();
+    let proc_cg_32_str = proc_cg_32.to_string_lossy().into_owned();
+
+    let ts_row = run_and_find_ts_python(
+        &fx,
+        &[
+            ("GOODFETCH_GATE_CGROUP_DIR", &cg_dir_str),
+            ("GATE_CGROUP_ROOT", &cg_root_32_str),
+            ("GATE_PROC_CGROUP", &proc_cg_32_str),
+            ("GOODFETCH_T3_CORES", "32"),
+            ("TEST_MUTATE_CGROUP_ON_TS_PYTHON", "1"),
+        ],
+    );
+    assert_eq!(ts_row["cgroup"]["memory_peak_bytes"], 209_715_200);
+    assert_eq!(ts_row["cgroup"]["cpu_usage_delta_usec"], 150_000);
+    assert_eq!(ts_row["cgroup"]["memory_pressure_some_delta_usec"], 200);
+    assert_eq!(ts_row["cgroup"]["io_pressure_some_delta_usec"], 350);
+    assert_eq!(ts_row["memory_stat"]["before"]["anon_bytes"], 52_428_800);
+    assert_eq!(ts_row["memory_stat"]["after"]["anon_bytes"], 62_914_560);
+    assert_eq!(ts_row["memory_stat"]["before"]["file_bytes"], 104_857_600);
+    assert_eq!(ts_row["memory_stat"]["after"]["file_bytes"], 83_886_080);
+    assert_eq!(ts_row["memory_stat"]["anon_delta_bytes"], 10_485_760);
+    assert_eq!(ts_row["memory_stat"]["file_delta_bytes"], -20_971_520);
+    let ts_log = std::fs::read_to_string(ts_row["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_log.contains("vitest=5 playwright=20 pytest=7 (cores=32)"),
+        "expected 20/5/7 split at C=32, got:\n{ts_log}"
+    );
+
+    // 24-core Lane T split -> 15/4/5 (pw=15, vt=4, py=5).
+    let ts_24 = run_and_find_ts_python(
+        &fx,
+        &[
+            ("GOODFETCH_GATE_CGROUP_DIR", ""),
+            ("GATE_CGROUP_ROOT", &cg_root_32_str),
+            ("GATE_PROC_CGROUP", &proc_cg_32_str),
+            ("GOODFETCH_T3_CORES", "24"),
+        ],
+    );
+    let ts_24_log = std::fs::read_to_string(ts_24["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_24_log.contains("vitest=4 playwright=15 pytest=5 (cores=24)"),
+        "expected 15/4/5 split at C=24, got:\n{ts_24_log}"
+    );
+
+    // Small core count C=5 -> floor >= 1 each, sum <= C (pw=3, vt=1, py=1).
+    let ts_small = run_and_find_ts_python(
+        &fx,
+        &[
+            ("GOODFETCH_GATE_CGROUP_DIR", ""),
+            ("GATE_CGROUP_ROOT", &cg_root_32_str),
+            ("GATE_PROC_CGROUP", &proc_cg_32_str),
+            ("GOODFETCH_T3_CORES", "5"),
+        ],
+    );
+    assert!(ts_small["cgroup"].is_null());
+    assert!(ts_small["memory_stat"].is_null());
+    let ts_small_log = std::fs::read_to_string(ts_small["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_small_log.contains("vitest=1 playwright=3 pytest=1 (cores=5)"),
+        "expected 3/1/1 split at C=5, got:\n{ts_small_log}"
+    );
+
+    // Explicit GOODFETCH_GATE_RUNTIME_GRANT_* overrides are preserved.
+    let ts_override = run_and_find_ts_python(
+        &fx,
+        &[
+            ("GATE_CGROUP_ROOT", &cg_root_32_str),
+            ("GATE_PROC_CGROUP", &proc_cg_32_str),
+            ("GOODFETCH_T3_CORES", "32"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "12"),
+        ],
+    );
+    let ts_override_log =
+        std::fs::read_to_string(ts_override["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_override_log.contains("vitest=5 playwright=12 pytest=7 (cores=32)"),
+        "expected playwright override=12, got:\n{ts_override_log}"
+    );
+
+    // Caller overrides are also preserved when started inside an existing gate cgroup.
+    let ts_in_cg = run_and_find_ts_python(
+        &fx,
+        &[
+            ("GATE_CGROUP_ROOT", &cg_root_32_str),
+            ("GATE_PROC_CGROUP", &proc_cg_32_str),
+            ("GOODFETCH_GATE_IN_CGROUP", "1"),
+            ("GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES", "32"),
+            ("GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS", "0-31"),
+            ("GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB", "100"),
+            ("GOODFETCH_GATE_RUNTIME_LAUNCHER_SLOT_JOB_BUDGET", "1"),
+            ("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "12"),
+        ],
+    );
+    let ts_in_cg_log = std::fs::read_to_string(ts_in_cg["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_in_cg_log.contains("vitest=5 playwright=12 pytest=7 (cores=32)"),
+        "expected playwright override=12 inside existing gate cgroup, got:\n{ts_in_cg_log}"
+    );
+}
+
+fn assert_t3_runtime_timeout_headroom(base_path: &str) {
+    let fx = setup_t3_harness_fixture();
+    let timeout_bin_dir = fx.root.join("timeout-bin");
+    std::fs::create_dir_all(&timeout_bin_dir).unwrap();
+    let timeout_log = fx.root.join("timeout-calls.log");
+    let stand_in_timeout = timeout_bin_dir.join("timeout");
+    std::fs::write(
+        &stand_in_timeout,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> '{timeout_log}'
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --signal=* | --kill-after=*) shift ;;
+    *s) shift; break ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+"#,
+            timeout_log = timeout_log.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&stand_in_timeout);
+    let timeout_path = format!("{}:{base_path}", timeout_bin_dir.display());
+    let out = run_real_t3_script(&fx, &[("PATH", &timeout_path)]);
+    assert!(
+        out.status.success(),
+        "real ci/t3-run.sh with stand-in timeout failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let timeout_calls = std::fs::read_to_string(&timeout_log).unwrap();
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 6000s") && line.contains(" perf ")),
+        "expected perf phase to invoke timeout with 6000s budget:\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls.lines().any(
+            |line| line.contains("--kill-after=360s 9000s") && line.contains("fuzz-nightly.sh")
+        ),
+        "expected fuzz-32 phase to invoke timeout with --kill-after=360s and 9000s budget:\n{timeout_calls}"
+    );
+}
+
+fn setup_formal_simulation_fixture(
+    repo_root: &Path,
+) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let sim_dir = tempfile::tempdir().unwrap();
+    let sim_root = sim_dir.path();
+    std::fs::create_dir_all(sim_root.join("crates/fake-crate/tests/it/simulation")).unwrap();
+    std::fs::write(
+        sim_root.join("crates/fake-crate/Cargo.toml"),
+        "[package]\nname = \"fake-crate\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(sim_root.join(".config")).unwrap();
+    std::fs::copy(
+        repo_root.join(".config/nextest.toml"),
+        sim_root.join(".config/nextest.toml"),
+    )
+    .unwrap();
+    let formal_path = repo_root.join("ci/just/formal.just");
+    std::fs::write(
+        sim_root.join("justfile"),
+        format!(
+            "test_profile := \"ci\"\n_just_xtask := \"\"\n_xtask := \"true\"\nimport '{}'\n",
+            formal_path.display()
+        ),
+    )
+    .unwrap();
+    let sim_bin = sim_root.join("bin");
+    std::fs::create_dir_all(&sim_bin).unwrap();
+    let fake_cargo = sim_bin.join("cargo");
+    std::fs::write(
+        &fake_cargo,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${{1:-}} == metadata ]]; then
+  printf '{{"packages":[{{"name":"fake-crate","manifest_path":"{manifest}"}}]}}\n'
+elif [[ ${{1:-}} == nextest && ${{2:-}} == list ]]; then
+  printf '{{}}\n'
+fi
+"#,
+            manifest = sim_root.join("crates/fake-crate/Cargo.toml").display()
+        ),
+    )
+    .unwrap();
+    make_executable(&fake_cargo);
+
+    let seeds_log = sim_root.join("seeds.log");
+    let fake_nextest = sim_bin.join("cargo-nextest");
+    std::fs::write(
+        &fake_nextest,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "${{GOODFETCH_TEST_SEED:-}}" >> '{seeds_log}'
+"#,
+            seeds_log = seeds_log.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&fake_nextest);
+    (sim_dir, sim_bin, fake_nextest, seeds_log)
+}
+
+fn assert_formal_simulation_worker_pool(repo_root: &Path, base_path: &str) {
+    let (sim_dir, sim_bin, fake_nextest, seeds_log) = setup_formal_simulation_fixture(repo_root);
+    let sim_root = sim_dir.path();
+    let sim_path = format!("{}:{base_path}", sim_bin.display());
+    let sim_ok = Command::new("just")
+        .current_dir(sim_root)
+        .arg("simulation")
+        .env("PATH", &sim_path)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
+        .env("GOODFETCH_SIMULATION_JOBS", "4")
+        .env_remove("GOODFETCH_SWARM_T3")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        sim_ok.status.success(),
+        "formal.just simulation failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&sim_ok.stdout),
+        String::from_utf8_lossy(&sim_ok.stderr)
+    );
+    let mut ran_seeds: Vec<u32> = std::fs::read_to_string(&seeds_log)
+        .unwrap()
+        .lines()
+        .map(|s| s.parse::<u32>().expect("numeric seed"))
+        .collect();
+    ran_seeds.sort_unstable();
+    assert_eq!(
+        ran_seeds,
+        (1..=16).collect::<Vec<u32>>(),
+        "every seed 1..=16 must execute exactly once"
+    );
+    assert!(
+        !sim_root
+            .join("target/simulation/nextest-metadata/queue")
+            .exists()
+            && !sim_root
+                .join("target/simulation/nextest-metadata/rc")
+                .exists(),
+        "EXIT trap must clean up sim_queue_dir and sim_rc_dir"
+    );
+
+    // Simulate a 0-byte `$sim_rc_dir/3` (seed 4) and verify fail-closed reporting.
+    let mv_bin = sim_root.join("mv-bin");
+    std::fs::create_dir_all(&mv_bin).unwrap();
+    let real_mv = Command::new("sh")
+        .args(["-c", "command -v mv"])
+        .output()
+        .unwrap();
+    let real_mv_path = String::from_utf8(real_mv.stdout).unwrap().trim().to_owned();
+    let fake_mv = mv_bin.join("mv");
+    std::fs::write(
+        &fake_mv,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+last="${{@: -1}}"
+if [[ $last == */rc/3 ]]; then
+  : > "$last"
+  rm -f "${{@: -2:1}}"
+  exit 0
+fi
+exec '{real_mv_path}' "$@"
+"#
+        ),
+    )
+    .unwrap();
+    make_executable(&fake_mv);
+    let _ = std::fs::remove_file(&seeds_log);
+    let sim_empty_rc_path = format!("{}:{}:{base_path}", mv_bin.display(), sim_bin.display());
+    let sim_empty = Command::new("just")
+        .current_dir(sim_root)
+        .arg("simulation")
+        .env("PATH", &sim_empty_rc_path)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
+        .env("GOODFETCH_SIMULATION_JOBS", "4")
+        .env_remove("GOODFETCH_SWARM_T3")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        !sim_empty.status.success(),
+        "0-byte rc file must fail closed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&sim_empty.stdout),
+        String::from_utf8_lossy(&sim_empty.stderr)
+    );
+    let empty_err = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&sim_empty.stdout),
+        String::from_utf8_lossy(&sim_empty.stderr)
+    );
+    assert!(
+        empty_err.contains("seed 4") || empty_err.contains("GOODFETCH_TEST_SEED=4"),
+        "expected seed 4 (slot 3) reported red on empty rc:\n{empty_err}"
+    );
+    assert!(
+        !sim_root
+            .join("target/simulation/nextest-metadata/queue")
+            .exists()
+            && !sim_root
+                .join("target/simulation/nextest-metadata/rc")
+                .exists(),
+        "EXIT trap must clean up sim_queue_dir and sim_rc_dir even on failure"
+    );
+}
+
+#[test]
+fn w2a_inphase_parallelism_and_timeout_headroom_contracts() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+
+    // 1. `.config/nextest.toml`: every `threads-required = "num-test-threads"`
+    // override has the highest priority (100), strictly above the LPT group (90).
+    let nextest_raw = std::fs::read_to_string(repo_root.join(".config/nextest.toml")).unwrap();
+    let parsed: toml::Value = toml::from_str(&nextest_raw).unwrap();
+    let overrides = parsed["profile"]["default"]["overrides"]
+        .as_array()
+        .expect("profile.default.overrides");
+    let mut exclusive_priorities = Vec::new();
+    let mut non_exclusive_priorities = Vec::new();
+    for ov in overrides {
+        let is_exclusive = ov
+            .get("threads-required")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|v| v == "num-test-threads");
+        let prio = ov.get("priority").and_then(toml::Value::as_integer);
+        if is_exclusive {
+            exclusive_priorities.push(prio.expect("exclusive override must set priority"));
+        } else if let Some(p) = prio {
+            non_exclusive_priorities.push(p);
+        }
+    }
+    assert_eq!(
+        exclusive_priorities.len(),
+        4,
+        "expected 4 exclusive num-test-threads overrides"
+    );
+    let min_exclusive = *exclusive_priorities.iter().min().unwrap();
+    let max_non_exclusive = *non_exclusive_priorities.iter().max().unwrap();
+    assert!(
+        min_exclusive > max_non_exclusive,
+        "exclusive priority ({min_exclusive}) must exceed long-pole priority ({max_non_exclusive})"
+    );
+
+    // 2. Bash 3.2 portability negative lint guard (no `wait -n`).
+    let t3_script = std::fs::read_to_string(repo_root.join("ci/t3-run.sh")).unwrap();
+    let formal_just = std::fs::read_to_string(repo_root.join("ci/just/formal.just")).unwrap();
+    assert!(
+        !t3_script.contains("wait -n"),
+        "ci/t3-run.sh must remain bash 3.2 portable (no wait -n)"
+    );
+    assert!(
+        !formal_just.contains("wait -n"),
+        "ci/just/formal.just must remain bash 3.2 portable (no wait -n)"
+    );
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    assert_t3_runtime_timeout_headroom(&base_path);
+    assert_formal_simulation_worker_pool(repo_root, &base_path);
 }

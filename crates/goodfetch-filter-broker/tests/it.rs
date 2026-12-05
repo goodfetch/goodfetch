@@ -825,7 +825,7 @@ fn broker_service_stop_notifies_engines_refuses_new_instances_and_drains_cleanly
 mod windows_release {
     use goodfetch_confinement::attestation::{AttestationSigner, release_signer, sha256_digest};
     use goodfetch_confinement::windows::broker::{BrokerRequest, BrokerResponse, compile_rules};
-    use goodfetch_filter_broker::broker::{FilterBroker, WfpStore as _};
+    use goodfetch_filter_broker::broker::{BackendError, FilterBroker, WfpStore as _};
     use goodfetch_filter_broker::win32::{
         Win32CallerVerifier, Win32EventLog, Win32JobController, Win32WfpStore,
     };
@@ -839,8 +839,12 @@ mod windows_release {
     #[test]
     fn windows_wfp_persistent_filters_survive_broker_crash_reconcile_orphans_and_uninstall_cleanly()
     {
-        let Ok(wfp) = Win32WfpStore::open() else {
-            return;
+        let wfp = match Win32WfpStore::open() {
+            Ok(wfp) => wfp,
+            Err(BackendError::WfpAccessDenied(_)) => return,
+            Err(err) => {
+                panic!("Win32WfpStore::open failed with non-permission error: {err}");
+            }
         };
         let (signer, trust) = AttestationSigner::for_root("win-release-test", [0x33; 32]);
         let current_exe = std::env::current_exe().unwrap();
@@ -860,9 +864,9 @@ mod windows_release {
             trust.clone(),
             release_signer(),
         );
-        if broker.start_and_reconcile_orphans().is_err() {
-            return;
-        }
+        broker
+            .start_and_reconcile_orphans()
+            .expect("WFP orphan reconciliation must succeed once store opened");
         let pid = std::process::id();
         assert!(matches!(
             broker.handle_request(

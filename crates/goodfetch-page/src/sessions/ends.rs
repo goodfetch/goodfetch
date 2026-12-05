@@ -247,12 +247,28 @@ impl Sessions {
                 .session_lost(&open, loss.at.browser(), &loss.lost)
                 .await
             {
-                if let Err(error) = self.session_ended(&open, &session).await {
-                    tracing::warn!(%error, "a Session its browser's quit ended is not recorded closed");
-                }
-                stop_after_its_quit(open);
+                self.session_quit(open, &session).await;
             }
         }
+    }
+
+    /// Ends every remaining page of `open` with its browser's quit before
+    /// recording the Session closed and stopping its owner, so a page whose
+    /// watcher lost the race to `browser_lost` or a sibling page still resolves
+    /// its calls in flight with `BrowserQuit` rather than stalling on `closed`.
+    async fn session_quit(&self, open: Arc<Session>, session: &SessionId) {
+        for (_, page) in open.pages.all() {
+            match page.life.end(&Ending::BrowserQuit) {
+                Ok(effect) => self.page_ended(&open.run, &page.life, effect).await,
+                Err(error) => {
+                    tracing::error!(%error, "a page's end with its browser's quit was refused");
+                }
+            }
+        }
+        if let Err(error) = self.session_ended(&open, session).await {
+            tracing::warn!(%error, "a Session its browser's quit ended is not recorded closed");
+        }
+        stop_after_its_quit(open);
     }
 
     /// Follows the page `page`, of the Session `open`, whatever request it
@@ -354,10 +370,7 @@ impl Sessions {
                 Err(error) => tracing::error!(%error, "a page's end was refused"),
             }
             if quit {
-                if let Err(error) = sessions.session_ended(&open, &session).await {
-                    tracing::warn!(%error, "a Session its browser's quit ended is not recorded closed");
-                }
-                stop_after_its_quit(open);
+                sessions.session_quit(open, &session).await;
             }
         };
         open_owner.spawn(task.instrument(span));

@@ -702,11 +702,13 @@ const fn in_the_docs_form(step: Step) -> bool {
         )
 }
 
-/// The calibrated `T2` merge-gate form (`D2`, spec `#4187` / `#4212`):
-/// `pre-filter`, `cross-compile`, `lint`, `counts-fast`, `journeys-tasks`,
+/// The calibrated `T2` merge-gate form (`D2`, spec `#4187` / `#4212`; Spec S2a
+/// `B7`): `pre-filter`, `cross-compile`, `lint`, `counts-fast`, `journeys-tasks`,
 /// `codegen-tests`, path-triggered formal checks (`tlc`, `miri`, `loom`),
-/// docs-site build/links/axe, affected `t2` suite (hermetic Rust `tests/it/` +
-/// non-Rust TS/Python/conformance/docs), PR-scoped lightweight stress, and the
+/// docs-site build/links/axe and changed `docs-samples` (since `t2-suite`
+/// excludes full `docs-samples` runners), affected `t2` suite (hermetic Rust
+/// `tests/it/`, path-gated non-Rust TS/Python/conformance/docs, and path-gated
+/// Rust browser canary + `docker-sinks`), PR-scoped lightweight stress, and the
 /// 8-Journey E2E Smoke Core.
 const fn in_the_t2_form(step: Step) -> bool {
     step.judges_the_whole_change()
@@ -723,6 +725,7 @@ const fn in_the_t2_form(step: Step) -> bool {
                 | Step::DocsSiteBuild
                 | Step::DocsSiteLinks
                 | Step::DocsSiteAxe
+                | Step::DocsSamplesChanged
                 | Step::T2Suite
                 | Step::Stress
                 | Step::SmokeJourneys

@@ -3,8 +3,8 @@
 //! `run.add_seed` is committed at once and answered as an enqueue is,
 //! bound to its attempt through a handler's context; `run.add_seeds` takes
 //! a stream of seeds under the credits the engine grants, answering each
-//! in order, so a million seeds never sit in the engine's memory; and a
-//! keep-alive crawl with nothing to do takes seeds from both.
+//! in order; and a keep-alive crawl with nothing to do takes seeds from both.
+//! The million-seed streaming memory-bound test lives in `foxhound_heavy`.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use goodfetch_test_client::Attached;
-use goodfetch_test_support::{Suite, TestEnv};
+use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 
 use crate::frontier::{added, crawl, not_added};
@@ -32,7 +32,12 @@ fn start_keep_alive(engine: &mut Attached, run_id: &str, seed: &str) {
 
 /// Starts the keep-alive crawl `run_id` from `seed`, its Run state set by
 /// `run_state`.
-fn start_keep_alive_with(engine: &mut Attached, run_id: &str, seed: &str, run_state: &Value) {
+pub(crate) fn start_keep_alive_with(
+    engine: &mut Attached,
+    run_id: &str,
+    seed: &str,
+    run_state: &Value,
+) {
     let started = engine.call(
         "start",
         "crawl.start",
@@ -431,121 +436,4 @@ fn add_seeds_answers_each_seed_in_order_under_the_credits_it_grants() {
         refused["error"]["data"]["code"], "invalid_params",
         "{refused}"
     );
-}
-
-/// The engine's resident memory in bytes, as `ps` reads it; `None` on
-/// Windows, which has no `ps`.
-fn resident_bytes(env: &TestEnv, pid: u32) -> Option<u64> {
-    if cfg!(windows) {
-        return None;
-    }
-    let output = env
-        .process_command("/bin/ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    let kibibytes: u64 = String::from_utf8(output.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    Some(kibibytes * 1024)
-}
-
-/// A million seeds streamed through `run.add_seeds` (a hundred thousand
-/// outside the Release suite) are each answered in order, while the engine
-/// holds no more than its credits of them: on macOS and Linux, its resident
-/// memory once they are all added is within 64 MiB of what it was after the
-/// first tenth, where buffering the stream would take hundreds.
-///
-/// The Run keeps the seeds it admitted in memory up to its
-/// `run_state.memory.budget`, since a seed list counts against that budget
-/// (ADR 0142), so the crawl runs with a 16 MiB budget: the 64 MiB bound
-/// covers it beside the credits' share, where the default 64 MiB budget
-/// alone would fill the bound.
-///
-/// Covers: story:6-209, operation:run.add_seeds
-#[test]
-fn a_million_seeds_stream_through_add_seeds_with_the_engines_memory_bounded_by_its_credits() {
-    let env = TestEnv::new();
-    let count: u64 = match env.suite() {
-        Suite::Release => 1_000_000,
-        _ => 100_000,
-    };
-    let site = Site::start(&env);
-    let mut engine = site.engine(&env);
-    start_keep_alive_with(
-        &mut engine,
-        "million",
-        &site.url("many.test", "/0"),
-        &json!({ "memory": { "budget": 16 * 1024 * 1024 } }),
-    );
-    let mut unanswered = |_: &Value| None;
-    engine.send(&json!({
-        "jsonrpc": "2.0", "id": STREAM, "method": "run.add_seeds",
-        "params": { "run_id": "million" },
-    }));
-    let mut credits = 0;
-    let mut next = 1;
-    let mut answered = 0;
-    let mut out_of_order = 0;
-    let mut after_a_tenth: Option<Option<u64>> = None;
-    let mut highest: Option<u64> = None;
-    while answered < count {
-        if credits > 0 && next <= count {
-            let batch: Vec<Value> = (next..(next + credits).min(count + 1))
-                .map(|n| seed(&site.url("many.test", &format!("/{}/{n}", n % 64))))
-                .collect();
-            next += batch.len() as u64;
-            credits -= batch.len() as u64;
-            send_seeds(&mut engine, &batch, next > count);
-            continue;
-        }
-        match next_for_stream(&mut engine, &mut unanswered) {
-            Came::Credit(granted) => credits += granted,
-            Came::Answers(answers) => {
-                for answer in answers {
-                    answered += 1;
-                    let n: u64 = answer["url"]
-                        .as_str()
-                        .unwrap()
-                        .rsplit('/')
-                        .next()
-                        .unwrap()
-                        .parse()
-                        .unwrap();
-                    if n != answered || answer["kind"] != "added" {
-                        out_of_order += 1;
-                    }
-                }
-                if after_a_tenth.is_none() && answered >= count / 10 {
-                    after_a_tenth = Some(resident_bytes(&env, engine.pid()));
-                }
-                if answered % 50_000 == 0 {
-                    highest = highest.max(resident_bytes(&env, engine.pid()));
-                }
-            }
-            Came::Reply(reply) => panic!("the stream ended early: {reply}"),
-        }
-    }
-    let reply = next_for_stream(&mut engine, &mut unanswered);
-    highest = highest.max(resident_bytes(&env, engine.pid()));
-    let exited = engine.finished();
-
-    assert_eq!(
-        (out_of_order, exited, reply),
-        (
-            0,
-            true,
-            Came::Reply(
-                json!({ "jsonrpc": "2.0", "id": STREAM, "result": { "added": count, "not_added": 0 } })
-            )
-        )
-    );
-    if let (Some(Some(after_a_tenth)), Some(highest)) = (after_a_tenth, highest) {
-        assert!(
-            highest < after_a_tenth + 64 * 1024 * 1024,
-            "the engine grew from {after_a_tenth} to {highest} bytes"
-        );
-    }
 }

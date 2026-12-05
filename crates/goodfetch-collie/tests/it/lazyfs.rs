@@ -27,6 +27,7 @@ use goodfetch_test_client::{Attached, Hello, hello};
 
 use crate::COLLIE;
 
+/// Covers: story:3-26
 #[test]
 fn a_run_acknowledged_before_a_power_cut_is_intact_and_taken_back_after_it() {
     let env = TestEnv::for_lazyfs();

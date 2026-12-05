@@ -59,6 +59,46 @@ pub(crate) const DEFAULT_MERGE_THRESHOLD: u64 = 10;
 /// State filename stored under the shared gate records folder.
 pub(crate) const STATE_FILE_NAME: &str = "t3-state.json";
 
+/// Fuzzing tier recorded on a green `T3` fuzzing pass (`quick` or `deep`).
+///
+/// Per ADR 0067, `deep` is required before `x.y.0` release promotions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum FuzzTier {
+    Quick,
+    Deep,
+}
+
+impl FuzzTier {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+/// Fuzzing mode passed to `just t3-run --fuzz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum FuzzMode {
+    Off,
+    Replay,
+    Quick,
+    Deep,
+}
+
+impl FuzzMode {
+    /// Returns the recorded [`FuzzTier`] when this mode counts as a green fuzz
+    /// run (`quick` or `deep`). `off` and `replay` never reset fuzz debt.
+    pub(crate) const fn green_tier(self) -> Option<FuzzTier> {
+        match self {
+            Self::Off | Self::Replay => None,
+            Self::Quick => Some(FuzzTier::Quick),
+            Self::Deep => Some(FuzzTier::Deep),
+        }
+    }
+}
+
 /// Persistent `T3` merge-debt state stored beside `goodfetch-gate-runs/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct T3State {
@@ -74,6 +114,19 @@ pub(crate) struct T3State {
     /// Execution mode of the latest green `T3` run (`quiet-window` or `disjoint-cores`).
     #[serde(default)]
     pub(crate) last_mode: Option<String>,
+    /// Commit SHA of the latest green `T3` fuzzing pass (`quick` or `deep`), if any.
+    #[serde(default)]
+    pub(crate) last_green_fuzz_commit: Option<String>,
+    /// UTC timestamp of the latest green `T3` fuzzing pass (`quick` or `deep`), if any.
+    #[serde(default)]
+    pub(crate) last_green_fuzz_at: Option<String>,
+    /// Tier of the latest green `T3` fuzzing pass (`"quick"` or `"deep"`), if any.
+    #[serde(default)]
+    pub(crate) last_green_fuzz_tier: Option<FuzzTier>,
+    /// Number of merges landed since `last_green_fuzz_commit` (reset to 0 only
+    /// when `fuzz-32` passes in `quick` or `deep` mode).
+    #[serde(default)]
+    pub(crate) merges_since_last_green_fuzz: u64,
 }
 
 /// Evaluated merge-debt report printed on every `just merge`.
@@ -83,32 +136,41 @@ pub(crate) struct DebtReport {
     pub(crate) threshold: u64,
     pub(crate) alert: bool,
     pub(crate) last_green_commit: Option<String>,
+    pub(crate) fuzz_merges: u64,
+    pub(crate) last_green_fuzz_commit: Option<String>,
+    pub(crate) last_green_fuzz_tier: Option<FuzzTier>,
 }
 
 impl DebtReport {
-    /// Human-readable status line matching `#4213`'s contract:
-    /// `N/10 merges since last green T3`, with an `ALERT:` suffix once `N >= 10`.
+    /// Human-readable status line matching `#4213`'s contract plus honest fuzz
+    /// debt tracking:
+    /// `N/10 merges since last green T3 (fuzz: M merges since last green fuzz, tier=...)`,
+    /// with an `ALERT:` suffix once `N >= 10`.
     pub(crate) fn summary_line(&self) -> String {
+        let fuzz_tier = self.last_green_fuzz_tier.map_or("none", FuzzTier::as_str);
         if self.alert {
             format!(
-                "{}/{} merges since last green T3 — ALERT: T3 safety net due (run `just t3-run`)",
-                self.merges, self.threshold
+                "{}/{} merges since last green T3 (fuzz: {} merges since last green fuzz, tier={}) — ALERT: T3 safety net due (run `just t3-run`)",
+                self.merges, self.threshold, self.fuzz_merges, fuzz_tier
             )
         } else {
             format!(
-                "{}/{} merges since last green T3",
-                self.merges, self.threshold
+                "{}/{} merges since last green T3 (fuzz: {} merges since last green fuzz, tier={})",
+                self.merges, self.threshold, self.fuzz_merges, fuzz_tier
             )
         }
     }
 
     pub(crate) fn render_kv(&self) -> String {
         format!(
-            "merges={}\nthreshold={}\nalert={}\nlast_green_commit={}\nsummary={}",
+            "merges={}\nthreshold={}\nalert={}\nlast_green_commit={}\nfuzz_merges={}\nlast_green_fuzz_commit={}\nlast_green_fuzz_tier={}\nsummary={}",
             self.merges,
             self.threshold,
             self.alert,
             self.last_green_commit.as_deref().unwrap_or(""),
+            self.fuzz_merges,
+            self.last_green_fuzz_commit.as_deref().unwrap_or(""),
+            self.last_green_fuzz_tier.map_or("", FuzzTier::as_str),
             self.summary_line(),
         )
     }
@@ -293,6 +355,7 @@ pub(crate) enum Command {
         threshold: u64,
     },
     /// Records a green `T3` run at `--commit` and resets merge debt to `0/10`.
+    /// Resets fuzz debt only when `--fuzz-mode` is `quick` or `deep`.
     RecordGreen {
         /// Shared gate records directory (holds `t3-state.json`).
         #[arg(long)]
@@ -303,6 +366,10 @@ pub(crate) enum Command {
         /// Mode under which `T3` ran (`quiet-window` or `disjoint-cores`).
         #[arg(long, value_enum, default_value = "quiet-window")]
         mode: T3Mode,
+        /// Fuzzing mode that ran during this `T3` run (`off`, `replay`,
+        /// `quick`, or `deep`). Only `quick` and `deep` reset fuzz debt.
+        #[arg(long, value_enum)]
+        fuzz_mode: Option<FuzzMode>,
         /// UTC timestamp of completion (defaults to current UTC second).
         #[arg(long)]
         now: Option<String>,
@@ -331,6 +398,9 @@ pub(crate) enum Command {
     /// and passed in Phases 1–2 JUnit XMLs and validates Client conformance
     /// case logs.
     VerifyConformance(super::t3_verify::VerifyConformanceArguments),
+    /// Plans or executes the `T3` phase DAG (`serial`, `lanes`, or `lanes-fold`
+    /// with `PR-E` `fuzz-run` fold; ADR 0135 / ADR 0067, spec W2-D).
+    Schedule(super::t3_sched::ScheduleArguments),
 }
 
 /// Loads `T3State` from `path`, returning an empty default state when absent.
@@ -362,43 +432,67 @@ pub(crate) fn save_state(path: &Path, state: &T3State) -> Result<()> {
     })
 }
 
-/// Computes the merge-debt report from persisted state and an optional git
-/// first-parent commit count since `last_green_commit`.
-pub(crate) fn debt_report(state: &T3State, git_merges: Option<u64>, threshold: u64) -> DebtReport {
+/// Computes the merge-debt report from persisted state and optional git
+/// first-parent commit counts since `last_green_commit` and `last_green_fuzz_commit`.
+pub(crate) fn debt_report(
+    state: &T3State,
+    git_merges: Option<u64>,
+    git_fuzz_merges: Option<u64>,
+    threshold: u64,
+) -> DebtReport {
     let threshold = threshold.max(1);
     let merges = git_merges.unwrap_or(state.merges_since_last_green);
+    let fuzz_merges = git_fuzz_merges.unwrap_or(state.merges_since_last_green_fuzz);
     DebtReport {
         merges,
         threshold,
         alert: merges >= threshold,
         last_green_commit: state.last_green_commit.clone(),
+        fuzz_merges,
+        last_green_fuzz_commit: state.last_green_fuzz_commit.clone(),
+        last_green_fuzz_tier: state.last_green_fuzz_tier,
     }
 }
 
-/// Increments persisted merge debt by 1 and returns the updated report.
+/// Increments persisted merge debt (and fuzz merge debt) by 1 and returns the updated report.
 pub(crate) fn record_merge(state_path: &Path, threshold: u64) -> Result<DebtReport> {
     let mut state = load_state(state_path)?;
     state.merges_since_last_green = state.merges_since_last_green.saturating_add(1);
+    state.merges_since_last_green_fuzz = state.merges_since_last_green_fuzz.saturating_add(1);
     save_state(state_path, &state)?;
-    Ok(debt_report(&state, None, threshold))
+    Ok(debt_report(&state, None, None, threshold))
 }
 
-/// Records a green `T3` run at `commit` and resets merge debt to `0`.
+/// Records a green `T3` run at `commit` and resets merge debt to `0` when
+/// `mode == T3Mode::QuietWindow`.
+///
+/// `T3Mode::DisjointCores` skips metrology (`counts-deep`, `perf`), so it must
+/// NOT reset `quiet-window` `last_green_commit` or `merges_since_last_green`
+/// (#4457). Fuzz debt (`last_green_fuzz_*` and `merges_since_last_green_fuzz`)
+/// is ONLY updated/reset when `fuzz_tier` is `Some(FuzzTier::Quick | FuzzTier::Deep)`.
 pub(crate) fn record_green(
     state_path: &Path,
     commit: &str,
     mode: T3Mode,
+    fuzz_tier: Option<FuzzTier>,
     now: &str,
     threshold: u64,
 ) -> Result<DebtReport> {
-    let state = T3State {
-        last_green_commit: Some(commit.to_owned()),
-        last_green_at: Some(now.to_owned()),
-        merges_since_last_green: 0,
-        last_mode: Some(mode.as_str().to_owned()),
-    };
+    let mut state = load_state(state_path)?;
+    if mode == T3Mode::QuietWindow {
+        state.last_green_commit = Some(commit.to_owned());
+        state.last_green_at = Some(now.to_owned());
+        state.merges_since_last_green = 0;
+        state.last_mode = Some(mode.as_str().to_owned());
+    }
+    if let Some(tier) = fuzz_tier {
+        state.last_green_fuzz_commit = Some(commit.to_owned());
+        state.last_green_fuzz_at = Some(now.to_owned());
+        state.last_green_fuzz_tier = Some(tier);
+        state.merges_since_last_green_fuzz = 0;
+    }
     save_state(state_path, &state)?;
-    Ok(debt_report(&state, None, threshold))
+    Ok(debt_report(&state, None, None, threshold))
 }
 
 fn git_first_parent_merges(root: &Path, since_commit: &str, git_ref: &str) -> Option<u64> {
@@ -442,7 +536,12 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 .as_deref()
                 .zip(git_ref.as_deref())
                 .and_then(|(commit, reference)| git_first_parent_merges(root, commit, reference));
-            let report = debt_report(&state, git_count, threshold);
+            let git_fuzz_count = state
+                .last_green_fuzz_commit
+                .as_deref()
+                .zip(git_ref.as_deref())
+                .and_then(|(commit, reference)| git_first_parent_merges(root, commit, reference));
+            let report = debt_report(&state, git_count, git_fuzz_count, threshold);
             if kv {
                 output::line(&report.render_kv());
             } else {
@@ -458,12 +557,15 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             records,
             commit,
             mode,
+            fuzz_mode,
             now,
             threshold,
         } => {
             let state_path = state_path_in(&environment.path(&records));
             let timestamp = now.unwrap_or_else(utc_now_iso);
-            let report = record_green(&state_path, &commit, mode, &timestamp, threshold)?;
+            let fuzz_tier = fuzz_mode.and_then(FuzzMode::green_tier);
+            let report =
+                record_green(&state_path, &commit, mode, fuzz_tier, &timestamp, threshold)?;
             output::line(&report.summary_line());
         }
         Command::LastGreen { records } => {
@@ -480,6 +582,9 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::VerifyConformance(args) => {
             return super::t3_verify::run_verify_conformance(&args, environment);
+        }
+        Command::Schedule(args) => {
+            return super::t3_sched::run_schedule(&args, environment);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -525,6 +630,8 @@ fn t3_base_spec(kind: SubblockKind, nextest_profile: Option<&str>) -> SubblockSp
         nextest_profile: nextest_profile.map(str::to_owned),
         cargo_profile: None,
         vitest_t2_tags_filter: None,
+        pytest_t2_attached: true,
+        mcp_conformance_t2: true,
         docs_samples_expected_products: None,
         docs_axe_separate: None,
         docs_links_separate: None,
@@ -2182,5 +2289,49 @@ mod tests {
         let flake = &scan_report.flaky[0];
         assert_eq!(flake.runner, "playwright");
         assert!(flake.passes >= 1 && flake.failures >= 1);
+    }
+
+    #[test]
+    fn record_green_disjoint_cores_preserves_quiet_window_debt_and_last_green_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(STATE_FILE_NAME);
+
+        let initial = record_green(
+            &state_path,
+            "1111111111111111111111111111111111111111",
+            T3Mode::QuietWindow,
+            Some(FuzzTier::Quick),
+            "2026-12-01T00:00:00Z",
+            10,
+        )
+        .expect("initial quiet-window green");
+        assert_eq!(initial.merges, 0);
+        assert_eq!(initial.fuzz_merges, 0);
+
+        let after_merge = record_merge(&state_path, 10).expect("merge 1");
+        assert_eq!(after_merge.merges, 1);
+        assert_eq!(after_merge.fuzz_merges, 1);
+
+        // DisjointCores must NOT reset quiet-window last_green_commit or merges_since_last_green,
+        // while still resetting fuzz debt when fuzz ran.
+        let disjoint = record_green(
+            &state_path,
+            "2222222222222222222222222222222222222222",
+            T3Mode::DisjointCores,
+            Some(FuzzTier::Quick),
+            "2026-12-02T00:00:00Z",
+            10,
+        )
+        .expect("disjoint-cores green");
+        assert_eq!(
+            disjoint.last_green_commit.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(disjoint.merges, 1);
+        assert_eq!(disjoint.fuzz_merges, 0);
+        assert_eq!(
+            disjoint.last_green_fuzz_commit.as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
     }
 }

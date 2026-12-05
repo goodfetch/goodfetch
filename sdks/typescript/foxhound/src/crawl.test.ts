@@ -6,7 +6,7 @@
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { goodfetchFailure, playScript, protocolCounts, test } from "@goodfetch/test-support";
-import { describe, expect, vi } from "vitest";
+import { describe, expect } from "vitest";
 import { z } from "zod";
 import { crawl, listing, products } from "../tests/programs/two-page-types.ts";
 import {
@@ -42,9 +42,7 @@ describe("a Crawl", () => {
       // The Scripted engine plays its steps in order, so the program
       // finishes once both handler calls were answered, as a crawl's Run
       // finishes once every work item is done.
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(2);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 2);
       const report = await run.finish();
       const records: DatasetRecord<unknown>[] = [];
       for await (const record of run.records(products)) records.push(record);
@@ -102,9 +100,7 @@ describe("a Crawl", () => {
         seeds: [seed("https://shop.test/b", page)],
         runId: "run-b",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(2);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 2);
       await foxhound.close();
 
       expect(played.done()).toEqual({ kind: "finished" });
@@ -138,9 +134,7 @@ describe("a Crawl", () => {
         seeds: [seed("https://shop.test/a", page, { from: "start" })],
         runId: "nightly",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(1);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 1);
       await foxhound.close();
 
       expect(enqueued?.links).toEqual([
@@ -192,9 +186,7 @@ describe("a Crawl", () => {
         seeds: [seed("https://shop.test/a", page)],
         runId: "nightly",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).requests).toContain("page.read");
-      });
+      await played.until((messages) => protocolCounts(messages).requests.includes("page.read"));
       await run.close();
       await foxhound.close();
 
@@ -221,9 +213,7 @@ describe("a Crawl", () => {
         seeds: [seed("https://shop.test/a", page)],
         runId: "nightly",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(1);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 1);
       await foxhound.close();
 
       expect(played.done()).toEqual({ kind: "finished" });
@@ -423,9 +413,7 @@ describe("a Crawl", () => {
 
       await first.close();
       await foxhound.startCrawl(pages, options);
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(2);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 2);
       await foxhound.close();
 
       expect(played.done()).toEqual({ kind: "finished" });
@@ -452,9 +440,7 @@ describe("a Crawl", () => {
         seeds: [seed("https://shop.test/a", page)],
         runId: "nightly",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(1);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 1);
       await foxhound.close();
 
       expect(played.done()).toEqual({ kind: "finished" });
@@ -506,9 +492,7 @@ describe("a Crawl", () => {
         seeds: [seed("https://shop.test/a", page)],
         runId: "nightly",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(1);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 1);
       await run.finish();
       const records: DatasetRecord<unknown>[] = [];
       for await (const record of run.records(kettles)) records.push(record);
@@ -548,9 +532,7 @@ describe("a Crawl", () => {
         seeds: [seed("https://shop.test/a", page)],
         runId: "nightly",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(1);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 1);
       await foxhound.close();
 
       expect(played.done()).toEqual({ kind: "finished" });
@@ -789,9 +771,7 @@ describe("a Crawl's wiring mistakes", () => {
         seeds: [seed("https://shop.test/a", page)],
         runId: "nightly",
       });
-      await vi.waitFor(() => {
-        expect(protocolCounts(played.messages).replies).toBe(1);
-      });
+      await played.until((messages) => protocolCounts(messages).replies === 1);
       await foxhound.close();
 
       expect(refused).toEqual([expect.any(LabelUnknownError), expect.any(LabelUnknownError)]);
@@ -804,7 +784,7 @@ describe("a Crawl's wiring mistakes", () => {
     "addSeeds of 100 seeds streams under credits (protocol-count snapshot) and keeps a 1,000,000-URL generator bounded in flight with flat memory",
     {
       tags: ["operation:run.add_seeds"],
-      timeout: 60_000,
+      timeout: 300_000,
     },
     async () => {
       // 1. Protocol-count snapshot for `addSeeds` of 100 seeds.

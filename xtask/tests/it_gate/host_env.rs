@@ -392,3 +392,73 @@ fn host_check_preserves_key_value_default_and_renders_secret_free_explain() {
         "explain output leaked secret:\n{explain_out}"
     );
 }
+
+#[test]
+fn gate_host_raise_nofile_limit_handles_numeric_and_unlimited_hard_limits() {
+    let script = repo_root().join("ci/gate-host.sh");
+
+    let run_case = |initial_soft: &str, hard: &str| -> (String, String) {
+        let cmd_str = format!(
+            r#"
+source '{}'
+_soft="{}"
+_hard="{}"
+ulimit() {{
+  case "$1" in
+    -Sn)
+      if [[ $# -eq 2 ]]; then
+        _soft="$2"
+      else
+        printf '%s\n' "$_soft"
+      fi
+      ;;
+    -Hn)
+      printf '%s\n' "$_hard"
+      ;;
+  esac
+}}
+gate_raise_nofile_limit
+printf 'FINAL_SOFT=%s\n' "$_soft"
+"#,
+            script.display(),
+            initial_soft,
+            hard
+        );
+        let out = Command::new("bash")
+            .args(["-euo", "pipefail", "-c", &cmd_str])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "gate_raise_nofile_limit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. Linux typical: soft=1024, hard=524288 -> raises to 65536 cleanly.
+    let (out, err) = run_case("1024", "524288");
+    assert!(out.contains("FINAL_SOFT=65536\n"), "{out}");
+    assert!(err.is_empty(), "unexpected warning: {err}");
+
+    // 2. macOS typical: soft=256, hard=unlimited -> raises to 65536 cleanly.
+    let (out, err) = run_case("256", "unlimited");
+    assert!(out.contains("FINAL_SOFT=65536\n"), "{out}");
+    assert!(err.is_empty(), "unexpected warning: {err}");
+
+    // 3. Constrained container: soft=1024, hard=4096 -> raises to 4096 and warns (< 8192).
+    let (out, err) = run_case("1024", "4096");
+    assert!(out.contains("FINAL_SOFT=4096\n"), "{out}");
+    assert!(
+        err.contains("below 8192"),
+        "expected < 8192 warning on stderr, got: {err}"
+    );
+
+    // 4. Already-high soft limit: soft=131072, hard=524288 -> never lowered.
+    let (out, err) = run_case("131072", "524288");
+    assert!(out.contains("FINAL_SOFT=131072\n"), "{out}");
+    assert!(err.is_empty(), "unexpected warning: {err}");
+}

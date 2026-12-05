@@ -345,9 +345,11 @@ fn is_heavy_foxhound_e2e(binary: &str, name: &str) -> bool {
             name,
             &[
                 "exports::",
+                "foxhound_heavy::",
                 "outcomes::",
                 "learned_rules::",
                 "governor::",
+                "pacing_browser::",
                 "partition_handoff::",
                 "seeds::",
             ],
@@ -394,6 +396,7 @@ fn is_heavy_nextest_name(name: &str) -> bool {
             "service_manager::",
             "virtual_display::",
             "compile_fail::",
+            "endpoint_timing::",
         ],
     )
 }
@@ -619,9 +622,11 @@ mod tests {
     fn heavy_t3_classifies_confirmed_slow_e2e_valgrind_and_harness_modules() {
         let nextest_heavy = [
             "goodfetch-foxhound::it exports::an_export_answered_is_whole_after_the_engine_is_killed_during_the_next_call",
+            "goodfetch-foxhound::it foxhound_heavy::an_export_answered_is_whole_after_the_engine_is_killed_during_the_next_call",
             "goodfetch-foxhound::it outcomes::a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground",
             "goodfetch-foxhound::it learned_rules::a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified",
             "goodfetch-foxhound::it governor::two_crawls_take_the_governors_http_admissions_in_turn",
+            "goodfetch-foxhound::it pacing_browser::a_browser_tier_crawl_lengthens_its_gaps_under_the_adaptive_delay",
             "goodfetch-foxhound::it partition_handoff::membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches",
             "goodfetch-foxhound::it seeds::a_million_seeds_stream_through_add_seeds",
             "goodfetch-bench::it http_parse::parse_extract_runs_wall_and_adblock_median_of_3_when_valgrind_available",

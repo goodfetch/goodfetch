@@ -74,6 +74,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+proptest.workspace = true
 rstest.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 

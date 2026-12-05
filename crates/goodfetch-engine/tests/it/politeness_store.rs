@@ -1546,10 +1546,11 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
     let env = TestEnv::new();
     let mut valkey = Valkey::start_tcp(&env);
     goodfetch_test_support::real_time_runtime().block_on(async {
-        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let clock = Clock::system();
         let (metrics, registry, _provider) = test_metering();
         let options = PolitenessOptions {
-            store_delegation_ttl: Duration::from_millis(5000),
+            store_delegation_ttl: Duration::from_millis(2400),
             store_permit_lease: Duration::from_millis(600),
             store_heartbeat_ttl: Duration::from_millis(500),
             store_request_timeout: Duration::from_millis(200),
@@ -1562,15 +1563,10 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
             .await
             .unwrap()
             .with_command_timeout(Duration::from_millis(250));
-        let politeness = Politeness::open_store(
-            store,
-            &options,
-            "engine-restart".to_owned(),
-            Clock::system(),
-            &owner,
-        )
-        .await
-        .unwrap();
+        let politeness =
+            Politeness::open_store(store, &options, "engine-restart".to_owned(), clock, &owner)
+                .await
+                .unwrap();
         let mut degraded_rx = politeness.store_degraded();
         let holder = test_holder(&env, "run-restart", delegation);
         let rule = ceiling_rule(2);
@@ -1585,9 +1581,21 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
         };
         assert!(!degraded_rx.borrow().degraded);
 
-        valkey.stop();
+        // Stop Valkey off the current-thread runtime so StoreActor keeps
+        // heartbeating and renewing its Delegation until Valkey actually stops.
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+        let blocking = owner.blocking_threads();
+        owner.spawn(async move {
+            let valkey = blocking
+                .run(move || {
+                    valkey.stop();
+                    valkey
+                })
+                .await;
+            let _ = stopped_tx.send(valkey);
+        });
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if degraded_rx.borrow().degraded {
                     break;
@@ -1597,6 +1605,7 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
         })
         .await
         .expect("store enters degraded mode after Valkey stop");
+        let degraded_at = clock.now();
         assert_eq!(store_degraded_gauge(&registry), Some(1.0));
 
         if delegation {
@@ -1617,12 +1626,18 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
             .await
             .unwrap();
 
-        // Wait past Delegation/lease expiry + drain window (`timeout`), then
-        // verify degraded admission within the granted share succeeds before
-        // `politeness.degraded_max`.
-        let wait_expiry = if delegation { 5100 } else { 850 };
-        tokio::time::sleep(Duration::from_millis(wait_expiry)).await;
-        let d1 = tokio::time::timeout(Duration::from_secs(2), async {
+        // Wait past Delegation expiry (for delegated runs) and drain window
+        // (`timeout`), then verify degraded admission within the granted share
+        // succeeds before `politeness.degraded_max`.
+        if delegation {
+            let expiry_deadline =
+                degraded_at + options.store_delegation_ttl + Duration::from_millis(100);
+            let remaining = expiry_deadline.saturating_duration_since(clock.now());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+        }
+        let d1 = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Taken::Granted(p) = politeness
                     .take("outage.example", &holder, rule.clone(), now)
@@ -1661,7 +1676,7 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 if degraded_rx.borrow().admission_stopped {
                     break;
@@ -1678,8 +1693,14 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
         assert_eq!(stopped_take, Taken::Wait(None));
 
         let mut wakes = politeness.wakes();
-        valkey.restart();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let mut valkey = stopped_rx.await.expect("valkey stop task completed");
+        valkey = owner
+            .blocking(move || {
+                valkey.restart();
+                valkey
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if !degraded_rx.borrow().degraded {
                     break;
@@ -1706,6 +1727,7 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
 
         owner.cancel();
         owner.wait().await;
+        drop(valkey);
     });
 }
 

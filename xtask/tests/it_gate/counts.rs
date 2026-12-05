@@ -2162,6 +2162,7 @@ fn gungraun_writes_under_the_roots_target_folder() {
     assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
     let homes = workspace.read_text("gungraun-homes");
     let expected = std::path::absolute(workspace.path().join("target/counts/gungraun")).unwrap();
+    assert!(!homes.trim().is_empty(), "{homes}");
     assert!(
         homes.lines().all(|home| Path::new(home) == expected),
         "{homes}"
@@ -2788,5 +2789,95 @@ fn observed_body_reads_row_enforces_zero_without_observer_and_is_proved_by_its_p
         "{}\n{}",
         proved.stdout,
         proved.stderr
+    );
+}
+
+/// `xtask counts --deep` across multiple `Bench` families (`F1.parses` spans
+/// both `B1` and `B4`) emits a single `cargo build --profile bench` command
+/// with distinct example names rather than sequential per-family builds.
+#[cfg(unix)]
+#[test]
+fn deep_mode_builds_all_bench_families_in_one_cargo_invocation() {
+    let workspace = Workspace::from_fixture("empty");
+    let manifest = format!(
+        "version = 1\n\n{}",
+        row_toml(
+            "F1.parses",
+            "B1",
+            "{ max = 1 }",
+            "{ value = 1 }",
+            "enforced",
+            "0"
+        )
+        .replace("family = \"B1\"", "family = [\"B1\", \"B4\"]")
+        .replace("runs_at = \"counts_fast\"", "runs_at = \"counts_deep\""),
+    );
+    workspace.write(MANIFEST, manifest.as_bytes());
+
+    let b1_marker = workspace.path().join("b1-ran.marker");
+    let b4_marker = workspace.path().join("b4-ran.marker");
+    let b1 = executable_script(
+        &workspace,
+        "fake-b1.sh",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":10}},\"counts\":{{\"F1.parses\":10}}}}'\n",
+            b1_marker.display(),
+        ),
+    );
+    let b4 = executable_script(
+        &workspace,
+        "fake-b4.sh",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\necho '{{\"cell\":\"default\",\"units\":{{\"pages\":10}},\"counts\":{{\"F1.parses\":10}}}}'\n",
+            b4_marker.display(),
+        ),
+    );
+    let cargo_log = workspace.path().join("cargo-args.log");
+    let cargo = executable_script(
+        &workspace,
+        "fake-cargo-batch.sh",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n\
+echo '{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"counts-foxhound\",\"kind\":[\"example\"]}},\"executable\":\"{}\"}}'\n\
+echo '{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"counts-extraction\",\"kind\":[\"example\"]}},\"executable\":\"{}\"}}'\n",
+            cargo_log.display(),
+            b1.display(),
+            b4.display(),
+        ),
+    );
+
+    let outcome = workspace.xtask_with_env(
+        &["counts", "--deep", "--row", "F1.parses"],
+        &[("CARGO", cargo.as_os_str())],
+    );
+
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    let logged = std::fs::read_to_string(&cargo_log).unwrap();
+    let invocations: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        invocations.len(),
+        1,
+        "expected a single unified cargo build --profile bench invocation, got:\n{logged}"
+    );
+    for expected in [
+        "--profile bench",
+        "-p goodfetch-foxhound",
+        "-p goodfetch-crawl",
+        "--example counts-foxhound",
+        "--example counts-extraction",
+    ] {
+        assert!(
+            invocations[0].contains(expected),
+            "unified bench build missing `{expected}` in: {}",
+            invocations[0]
+        );
+    }
+    assert!(
+        b1_marker.is_file(),
+        "expected fake B1 executable to have run"
+    );
+    assert!(
+        b4_marker.is_file(),
+        "expected fake B4 executable to have run"
     );
 }

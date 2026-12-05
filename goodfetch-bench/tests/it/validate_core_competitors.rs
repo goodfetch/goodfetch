@@ -207,13 +207,23 @@ fn core_competitor_passes_live_validate_against_proving_ground(
     #[case] required_bins: &[&str],
     #[case] needs_browser: bool,
 ) {
-    if required_bins
+    let missing_bins: Vec<&str> = required_bins
         .iter()
-        .any(|bin| resolve_executable_on_path(bin).is_none())
-    {
+        .copied()
+        .filter(|bin| resolve_executable_on_path(bin).is_none())
+        .collect();
+    if !missing_bins.is_empty() {
+        crate::skip_or_fail_missing_tool(
+            &format!("core competitor `{competitor}` validation"),
+            &format!("missing required executables {missing_bins:?} on PATH"),
+        );
         return;
     }
     if needs_browser && !has_cached_chromium() {
+        crate::skip_or_fail_missing_tool(
+            &format!("core competitor `{competitor}` validation"),
+            "no cached Chromium found",
+        );
         return;
     }
 

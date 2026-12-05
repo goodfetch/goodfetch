@@ -355,7 +355,7 @@ fn a_crawl_request_obeys_foxhounds_group_merged_with_the_operators_before_stars(
 /// of its attempts, and once its retries ran out it ends `skipped` with
 /// `robots_txt`, so it never waits forever.
 ///
-/// Covers: story:6-242, setting:crawl.retry.max
+/// Covers: story:6-242, setting:crawl.retry.max, story:6-240
 #[test]
 fn a_request_whose_robots_txt_keeps_failing_ends_skipped_after_its_retries() {
     let env = TestEnv::new();
@@ -562,7 +562,7 @@ fn with_robots_txt_not_respected_a_disallowed_request_is_fetched() {
 /// is honoured (ADR 0028): a crawl that turns it off is refused at its
 /// start with `setting_locked`, and the site gets nothing.
 ///
-/// Covers: story:6-239, story:6-314, setting:site_preferences.respect_robots_txt, error:setting_locked
+/// Covers: story:6-239, story:6-314, setting:site_preferences.respect_robots_txt, error:setting_locked, story:4-119
 #[test]
 fn an_operator_policy_lock_keeps_robots_txt_respected() {
     let env = TestEnv::new();

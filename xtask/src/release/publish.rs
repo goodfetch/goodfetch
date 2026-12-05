@@ -826,7 +826,8 @@ fn fetch<T>(
     url: &str,
     body: impl FnOnce(&mut ureq::http::Response<ureq::Body>) -> Result<T, ureq::Error>,
 ) -> Result<Option<T>> {
-    match ureq::get(url)
+    match crate::http::shared_agent()
+        .get(url)
         .header(
             "User-Agent",
             "goodfetch-xtask (https://github.com/goodfetch/goodfetch)",

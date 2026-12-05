@@ -500,6 +500,12 @@ fn quarantine_at(root: &Path, commit: &str) -> Result<Vec<quarantine::Entry>> {
         .with_context(|| format!("reading {object}"))
 }
 
+struct ListedRunner {
+    runner: Runner,
+    raw_output: Vec<u8>,
+    ids: BTreeSet<TestId>,
+}
+
 /// Each runner's tests at `base`: from the listings saved for it when they
 /// exist, else listed from a checkout of it.
 fn base_listings(
@@ -542,33 +548,82 @@ fn base_listings(
                 }
                 let checkout_path = checkout.path();
                 let target_dir = target_directory.as_path();
-                let results: Vec<Result<(Runner, BTreeSet<TestId>)>> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = missing
-                            .iter()
-                            .copied()
-                            .map(|runner| {
-                                scope.spawn(move || {
-                                    let output = runners
-                                        .checkout_output(runner, checkout_path, target_dir)?;
-                                    Ok((runner, ids(runner, checkout_path, &output)?))
+                let results: Vec<Result<ListedRunner>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = missing
+                        .iter()
+                        .copied()
+                        .map(|runner| {
+                            scope.spawn(move || {
+                                let raw_output =
+                                    runners.checkout_output(runner, checkout_path, target_dir)?;
+                                let ids = ids(runner, checkout_path, &raw_output)?;
+                                Ok(ListedRunner {
+                                    runner,
+                                    raw_output,
+                                    ids,
                                 })
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join()
-                                    .expect("invariant: base listing worker panicked")
-                            })
-                            .collect()
-                    });
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .expect("invariant: base listing worker panicked")
+                        })
+                        .collect()
+                });
                 results.into_iter().collect::<Result<Vec<_>>>()
             });
         checkout.remove()?;
-        listings.extend(listed?);
+        let listed = listed?;
+        if let Some(dir) = saved {
+            persist_saved_listings(dir, base, &listed);
+        }
+        for item in listed {
+            listings.insert(item.runner, item.ids);
+        }
     }
     Ok(listings)
+}
+
+/// Best-effort atomic write-back of freshly listed base outputs into `--saved`
+/// so later runs for the same base commit skip the checkout and listing step.
+/// Failures warn via stderr and never fail a selection whose listings already
+/// succeeded.
+fn persist_saved_listings(dir: &Path, base: &str, listed: &[ListedRunner]) {
+    let base_dir = dir.join(base);
+    if let Err(err) = std::fs::create_dir_all(&base_dir) {
+        output::error(&format!(
+            "stress: warning: could not create saved base listings folder {}: {err}",
+            base_dir.display()
+        ));
+        return;
+    }
+    for item in listed {
+        let filename = saved_file(item.runner);
+        let dest = base_dir.join(filename);
+        let write_result = (|| -> Result<()> {
+            use std::io::Write as _;
+            let mut tmp = tempfile::NamedTempFile::new_in(&base_dir).with_context(|| {
+                format!("creating temporary base listing in {}", base_dir.display())
+            })?;
+            tmp.write_all(&item.raw_output).with_context(|| {
+                format!("writing temporary base listing {}", tmp.path().display())
+            })?;
+            tmp.persist(&dest)
+                .map_err(|err| err.error)
+                .with_context(|| format!("persisting base listing {}", dest.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            output::error(&format!(
+                "stress: warning: could not cache {} base listing at {}: {err:#}",
+                item.runner.name(),
+                dest.display()
+            ));
+        }
+    }
 }
 
 fn ids(runner: Runner, root: &Path, output: &[u8]) -> Result<BTreeSet<TestId>> {
@@ -1120,6 +1175,75 @@ reason = "Pre-existing baseline failure"
         assert!(
             err.to_string().contains("docs-samples extract"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn persist_saved_listings_writes_atomically_and_handles_errors_best_effort() {
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        let listed = vec![
+            ListedRunner {
+                runner: Runner::Nextest,
+                raw_output: br#"{"rust-suites":{}}"#.to_vec(),
+                ids: BTreeSet::new(),
+            },
+            ListedRunner {
+                runner: Runner::Pytest,
+                raw_output: b"tests/test_smoke.py::test_ok\n".to_vec(),
+                ids: BTreeSet::new(),
+            },
+        ];
+
+        // Cache-miss persistence writes both runner files atomically with no temp files left behind.
+        let saved = tempfile::tempdir().unwrap();
+        persist_saved_listings(saved.path(), base, &listed);
+        let base_dir = saved.path().join(base);
+        assert_eq!(
+            std::fs::read(base_dir.join("nextest.json")).unwrap(),
+            br#"{"rust-suites":{}}"#
+        );
+        assert_eq!(
+            std::fs::read(base_dir.join("pytest.txt")).unwrap(),
+            b"tests/test_smoke.py::test_ok\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&base_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "expected no leaked temp files in {}",
+            base_dir.display()
+        );
+
+        // Uncreatable saved root (regular file blocking directory creation) degrades cleanly.
+        let blocked = tempfile::tempdir().unwrap();
+        let blocked_root = blocked.path().join("not-a-dir");
+        std::fs::write(&blocked_root, b"file").unwrap();
+        persist_saved_listings(&blocked_root, base, &listed);
+        assert_eq!(std::fs::read(&blocked_root).unwrap(), b"file");
+
+        // Per-file persist failure (destination is a directory) warns and still caches sibling runners
+        // without leaking temp files.
+        let partial = tempfile::tempdir().unwrap();
+        let partial_base = partial.path().join(base);
+        std::fs::create_dir_all(partial_base.join("nextest.json")).unwrap();
+        persist_saved_listings(partial.path(), base, &listed);
+        assert!(partial_base.join("nextest.json").is_dir());
+        assert_eq!(
+            std::fs::read(partial_base.join("pytest.txt")).unwrap(),
+            b"tests/test_smoke.py::test_ok\n"
+        );
+        let partial_entries: Vec<_> = std::fs::read_dir(&partial_base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            partial_entries.len(),
+            2,
+            "expected no leaked temp files after persist error in {}",
+            partial_base.display()
         );
     }
 }

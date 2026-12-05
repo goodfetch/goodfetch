@@ -271,9 +271,10 @@ const DELETION: [&str; 2] = ["rawKeyDown Delete", "keyUp Delete"];
 /// A Gesture whose window passes with one of its input events unanswered
 /// ends at its deadline, and the browser received every one of them, those
 /// that release its keys and buttons among them.
-/// Covers: operation:locator.click
 #[rstest]
+/// Covers: operation:locator.click
 #[case::a_click_at_its_first_event("locator.click", json!({}), "mouseMoved", &CLICK)]
+/// Covers: operation:locator.click
 #[case::a_click_at_its_press("locator.click", json!({}), "mousePressed", &CLICK)]
 /// Covers: operation:locator.press
 #[case::a_combination_at_its_first_key_up(
@@ -309,8 +310,8 @@ fn a_gesture_past_its_deadline_sent_all_its_input(
 
 /// A Gesture cancelled with one of its input events unanswered leaves no key
 /// and no button down either.
-/// Covers: operation:locator.click
 #[rstest]
+/// Covers: operation:locator.click
 #[case::a_click_at_its_press("locator.click", json!({}), "mousePressed", &CLICK)]
 /// Covers: operation:locator.press
 #[case::a_combination_at_its_key(

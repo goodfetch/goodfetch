@@ -53,27 +53,20 @@ fn crate_with_benches(workspace: &Workspace, benches: &[&str]) {
 /// A stand-in for Cargo that hands every command but `fetch`, `bench` and
 /// `run` to the real one. It logs each of the three as it starts and ends,
 /// with its folder, `CARGO_TARGET_DIR` and arguments, hands `fetch` on too,
-/// and runs nothing for `run`.
-/// Each `bench` waits, up to 10 s, until the other side's has started, and
-/// fails when the sides build one after the other; then it writes a line to
-/// stderr and exits with `status`.
+/// runs nothing for `run`, and writes a line to stderr before exiting with
+/// `status` for `bench`.
 #[cfg(unix)]
 fn building_cargo(workspace: &Workspace, status: u8) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
     let folder = workspace.path().join("stand-in");
-    let runs = folder.join("runs");
-    std::fs::create_dir_all(&runs).unwrap();
-    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    std::fs::create_dir_all(&folder).unwrap();
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let script = format!(
         r#"#!/bin/sh
 case "$1" in
   fetch | bench | run) ;;
   *) exec "{real}" "$@" ;;
-esac
-case "$CARGO_TARGET_DIR" in
-  */perf-base) side=base ;;
-  *) side=head ;;
 esac
 log() {{ printf '%s\t%s\t%s\t%s\n' "$1" "$(pwd -P)" "$CARGO_TARGET_DIR" "$2" >> "{log}"; }}
 log start "$*"
@@ -86,21 +79,10 @@ if [ "$1" = fetch ]; then
   log end "$*"
   exit 0
 fi
-touch "{runs}/started.$side"
-waited=0
-until [ "$(ls "{runs}" | grep -c '^started\.')" -gt 1 ]; do
-  if [ "$waited" -ge 200 ]; then
-    echo "the $side's bench targets built alone" >&2
-    exit 1
-  fi
-  sleep 0.05
-  waited=$((waited + 1))
-done
 echo "built $*" >&2
 log end "$*"
 exit {status}
 "#,
-        runs = runs.display(),
         log = folder.join("log").display(),
     );
     let cargo = folder.join("cargo");
@@ -137,15 +119,14 @@ fn logged(workspace: &Workspace) -> Vec<Logged> {
         .collect()
 }
 
-/// The base's bench targets build at the same time as the head's, so the
-/// two builds of about 50 minutes each overlap, and each side runs the very
-/// commands it ran when they built one after the other: the same arguments,
-/// folder and `CARGO_TARGET_DIR`, in the same order, so the binaries and
-/// what they measure stay the same. Each line a side's command writes
-/// carries the side's name.
+/// The head's bench targets build in one batched `cargo bench --no-run`
+/// invocation, followed sequentially by the base's batched `cargo bench
+/// --no-run`, so each side gets all host cores uncontended and compiles its
+/// bench binaries in parallel. Each line a side's command writes carries the
+/// side's name.
 #[cfg(unix)]
 #[test]
-fn the_bases_and_the_heads_bench_targets_build_at_the_same_time() {
+fn the_bases_and_the_heads_bench_targets_build_batched_and_uncontended() {
     let workspace = Workspace::from_fixture("empty");
     crate_with_benches(&workspace, &["instructions", "heap"]);
     let base = workspace.commit_all();
@@ -160,7 +141,10 @@ fn the_bases_and_the_heads_bench_targets_build_at_the_same_time() {
             "--bench-targets",
             "goodfetch-frontier/instructions goodfetch-frontier/heap",
         ],
-        &[("CARGO", cargo.as_os_str())],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("8")),
+        ],
     );
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
@@ -170,19 +154,18 @@ fn the_bases_and_the_heads_bench_targets_build_at_the_same_time() {
     let root = workspace.path().canonicalize().unwrap();
     let tree = root.join("target/perf-base-tree");
     let logged = logged(&workspace);
-    let first_end = logged
+    let head_end = logged
         .iter()
-        .position(|logged| logged.event == "end" && logged.args.starts_with("bench"))
+        .position(|logged| logged.event == "end" && logged.folder == root)
         .unwrap();
-    for folder in [&root, &tree] {
-        assert!(
-            logged[..first_end]
-                .iter()
-                .any(|logged| &logged.folder == folder && logged.args.starts_with("bench")),
-            "no bench of {} started before the first ended: {logged:#?}",
-            folder.display()
-        );
-    }
+    let base_start = logged
+        .iter()
+        .position(|logged| logged.event == "start" && logged.folder == tree)
+        .unwrap();
+    assert!(
+        head_end < base_start,
+        "head must finish before base starts to avoid dual-Cargo contention: {logged:#?}"
+    );
     let started = |folder: &std::path::Path| -> Vec<(String, String)> {
         logged
             .iter()
@@ -191,30 +174,22 @@ fn the_bases_and_the_heads_bench_targets_build_at_the_same_time() {
             .collect()
     };
     let base_directory = format!("{target_directory}/perf-base");
-    let bench =
-        |name: &str| format!("bench --locked --package goodfetch-frontier --bench {name} --no-run");
+    let base_batched =
+        "bench --locked --package goodfetch-frontier --bench heap --bench instructions --no-run";
+    let head_batched = format!("{base_batched} --message-format=json-render-diagnostics");
     assert_eq!(
         started(&tree),
         vec![
             (base_directory.clone(), "fetch --locked".to_owned()),
-            (base_directory.clone(), bench("heap")),
-            (base_directory, bench("instructions")),
+            (base_directory, base_batched.to_owned()),
         ]
     );
     assert_eq!(
         started(&root),
-        vec![
-            (target_directory.clone(), bench("instructions")),
-            (target_directory, bench("heap")),
-        ]
+        vec![(target_directory, head_batched.clone())]
     );
-    for (side, name) in [
-        ("base", "heap"),
-        ("base", "instructions"),
-        ("head", "instructions"),
-        ("head", "heap"),
-    ] {
-        let line = format!("[{side}] built {}", bench(name));
+    for (side, expected) in [("base", base_batched), ("head", head_batched.as_str())] {
+        let line = format!("[{side}] built {expected}");
         assert!(
             outcome.stderr.lines().any(|written| written == line),
             "no `{line}` in:\n{}",
@@ -281,7 +256,8 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
             .map(|logged| (logged.target_directory.as_str(), logged.args.as_str()))
             .collect()
     };
-    let bench = "bench --locked --package goodfetch-frontier --bench instructions --no-run";
+    let base_bench = "bench --locked --package goodfetch-frontier --bench instructions --no-run";
+    let head_bench = format!("{base_bench} --message-format=json-render-diagnostics");
     assert_eq!(
         started(&tree),
         vec![
@@ -291,7 +267,7 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
                 base_directory.as_str(),
                 "run --locked --package xtask -- console build"
             ),
-            (base_directory.as_str(), bench),
+            (base_directory.as_str(), base_bench),
         ]
     );
     assert_eq!(
@@ -299,15 +275,15 @@ fn a_side_that_still_has_a_console_builds_it_with_its_own_xtask_before_its_bench
             .into_iter()
             .map(|(_, args)| args)
             .collect::<Vec<_>>(),
-        vec![bench]
+        vec![head_bench.as_str()]
     );
 }
 
-/// When both sides fail, the build fails naming each failure, not only the
-/// first one to end.
+/// When the head build fails, `perf build` aborts immediately without
+/// fetching or building the base.
 #[cfg(unix)]
 #[test]
-fn when_both_sides_fail_each_failure_is_reported() {
+fn when_head_fails_base_is_not_built() {
     let workspace = Workspace::from_fixture("empty");
     crate_with_benches(&workspace, &["instructions"]);
     let base = workspace.commit_all();
@@ -322,14 +298,29 @@ fn when_both_sides_fail_each_failure_is_reported() {
             "--bench-targets",
             "goodfetch-frontier/instructions",
         ],
-        &[("CARGO", cargo.as_os_str())],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("8")),
+        ],
     );
 
     assert_eq!(outcome.code, 2, "{}", outcome.stderr);
-    for side in ["base", "head"] {
-        let failure = format!("building the {side}'s goodfetch-frontier/instructions failed");
-        assert!(outcome.stderr.contains(&failure), "{}", outcome.stderr);
-    }
+    assert!(
+        outcome
+            .stderr
+            .contains("building the head's goodfetch-frontier/instructions failed"),
+        "expected head build failure:\n{}",
+        outcome.stderr
+    );
+    let tree = workspace
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("target/perf-base-tree");
+    assert!(
+        logged(&workspace).iter().all(|entry| entry.folder != tree),
+        "base must not start after head fails"
+    );
 }
 
 #[test]
@@ -483,8 +474,8 @@ fn walkback_cargo(workspace: &Workspace) -> std::path::PathBuf {
 
     use crate::common::helpers::{bench_summary, metric};
 
-    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let summary_base = |val: u64| {
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let summary = |val: u64| {
         bench_summary(
             "crates/foxhound/goodfetch-frontier",
             "instructions::frontier::push",
@@ -492,25 +483,12 @@ fn walkback_cargo(workspace: &Workspace) -> std::path::PathBuf {
             &[metric("Ir", None, Some(val))],
         )
     };
-    let summary_head = |old: u64, new: u64| {
-        bench_summary(
-            "crates/foxhound/goodfetch-frontier",
-            "instructions::frontier::push",
-            None,
-            &[metric("Ir", Some(old), Some(new))],
-        )
-    };
     let folder = workspace.path().join("stand-in");
     std::fs::create_dir_all(&folder).unwrap();
-    for val in [1000, 1030] {
+    for val in [1000, 1030, 1061] {
         std::fs::write(
-            folder.join(format!("base-{val}.jsonl")),
-            format!("{}\n", summary_base(val)),
-        )
-        .unwrap();
-        std::fs::write(
-            folder.join(format!("head-{val}-1061.jsonl")),
-            format!("{}\n", summary_head(val, 1061)),
+            folder.join(format!("cost-{val}.jsonl")),
+            format!("{}\n", summary(val)),
         )
         .unwrap();
     }
@@ -520,16 +498,9 @@ if [ "$1" = fetch ]; then exit 0; fi
 if [ "$1" != bench ]; then exec "{real}" "$@"; fi
 case "$*" in
   *--no-run*) exit 0 ;;
-  *--save-baseline=*)
-    cost=$(sed -n 's/.*COST=\([0-9]*\).*/\1/p' crates/foxhound/goodfetch-frontier/src/lib.rs)
-    echo "$cost" > "{folder}/measured-base-cost"
-    cat "{folder}/base-$cost.jsonl"
-    ;;
-  *--baseline=*)
-    base_cost=$(cat "{folder}/measured-base-cost")
-    cat "{folder}/head-$base_cost-1061.jsonl"
-    ;;
 esac
+cost=$(sed -n 's/.*COST=\([0-9]*\).*/\1/p' crates/foxhound/goodfetch-frontier/src/lib.rs)
+cat "{folder}/cost-$cost.jsonl"
 "#,
         folder = folder.display()
     );
@@ -545,24 +516,28 @@ fn reference_cache_cargo(workspace: &Workspace) -> (std::path::PathBuf, std::pat
 
     use crate::common::helpers::{bench_summary, metric};
 
-    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let folder = workspace.path().join("stand-in");
     std::fs::create_dir_all(&folder).unwrap();
     let ref_log = folder.join("ref-bench.log");
-    let base_summary = bench_summary(
+    let summary = bench_summary(
         "crates/foxhound/goodfetch-frontier",
         "instructions::frontier::push",
         None,
         &[metric("Ir", None, Some(1000))],
     );
-    let head_summary = bench_summary(
+    let drift_summary = bench_summary(
         "crates/foxhound/goodfetch-frontier",
         "instructions::frontier::push",
         None,
-        &[metric("Ir", Some(1000), Some(1000))],
+        &[metric("Ir", None, Some(1010))],
     );
-    std::fs::write(folder.join("base.jsonl"), format!("{base_summary}\n")).unwrap();
-    std::fs::write(folder.join("head.jsonl"), format!("{head_summary}\n")).unwrap();
+    std::fs::write(folder.join("summary.jsonl"), format!("{summary}\n")).unwrap();
+    std::fs::write(
+        folder.join("summary-drift.jsonl"),
+        format!("{drift_summary}\n"),
+    )
+    .unwrap();
     let script = format!(
         r#"#!/bin/sh
 if [ "$1" = fetch ]; then exit 0; fi
@@ -572,9 +547,12 @@ case "$CARGO_TARGET_DIR" in
 esac
 case "$*" in
   *--no-run*) exit 0 ;;
-  *--baseline=*) cat "{folder}/head.jsonl" ;;
-  *) cat "{folder}/base.jsonl" ;;
 esac
+if [ "${{TEST_REF_DRIFT:-0}}" = "1" ] && [ "${{CARGO_TARGET_DIR%/perf-reference}}" != "$CARGO_TARGET_DIR" ]; then
+  cat "{folder}/summary-drift.jsonl"
+else
+  cat "{folder}/summary.jsonl"
+fi
 "#,
         folder = folder.display(),
         ref_log = ref_log.display(),
@@ -889,5 +867,529 @@ fn drift_reference_cache_tracks_absent_targets_and_errors_on_mid_run_eviction() 
         evicted_run.stderr.contains("cache invalidated"),
         "expected explicit cache-invalidation error:\n{}",
         evicted_run.stderr
+    );
+}
+
+/// When the base build fails after head succeeds, `perf build` aborts
+/// immediately without checking out or building the pinned reference.
+#[cfg(unix)]
+#[test]
+fn when_base_fails_reference_is_not_built() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!("revision = \"{c0}\"\n").as_bytes(),
+    );
+    let _c1 = workspace.commit_all();
+
+    let folder = workspace.path().join("stand-in-failfast");
+    std::fs::create_dir_all(&folder).unwrap();
+    let ref_marker = folder.join("reference-started");
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+case "$CARGO_TARGET_DIR" in
+  */perf-base)
+    echo "base failed immediately" >&2
+    exit 1
+    ;;
+  */perf-reference)
+    touch "{ref_marker}"
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        ref_marker = ref_marker.display(),
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("8")),
+        ],
+    );
+
+    assert_eq!(outcome.code, 2, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains("building the base's goodfetch-frontier/instructions failed"),
+        "{}",
+        outcome.stderr
+    );
+    assert!(
+        !ref_marker.exists(),
+        "reference build must not start after base build fails"
+    );
+}
+
+/// When the workspace contains `crates/foxhound/goodfetch-crawl/Cargo.toml`,
+/// `xtask perf build` passes `--package goodfetch-crawl` to `cargo bench` so
+/// `[head]` shares `--profile bench` feature unification with `xtask counts --deep`.
+#[cfg(unix)]
+#[test]
+fn perf_build_passes_bench_feature_unifier_package_when_present() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\"crates/foxhound/goodfetch-frontier\", \"crates/foxhound/goodfetch-crawl\"]\n",
+    );
+    workspace.write(
+        "crates/foxhound/goodfetch-crawl/Cargo.toml",
+        b"[package]\nname = \"goodfetch-crawl\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    workspace.write("crates/foxhound/goodfetch-crawl/src/lib.rs", b"");
+    workspace.write(
+        "Cargo.lock",
+        b"version = 4\n\n[[package]]\nname = \"goodfetch-crawl\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"goodfetch-frontier\"\nversion = \"0.0.0\"\n",
+    );
+    let base = workspace.commit_all();
+    let cargo = building_cargo(&workspace, 0);
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let logged = logged(&workspace);
+    let bench_calls: Vec<&str> = logged
+        .iter()
+        .filter(|entry| entry.event == "start" && entry.args.starts_with("bench "))
+        .map(|entry| entry.args.as_str())
+        .collect();
+    let base_expected = "bench --locked --package goodfetch-frontier --package goodfetch-crawl --bench instructions --no-run";
+    let head_expected = format!("{base_expected} --message-format=json-render-diagnostics");
+    assert_eq!(bench_calls.len(), 2, "{logged:#?}");
+    assert!(
+        bench_calls.contains(&base_expected) && bench_calls.contains(&head_expected.as_str()),
+        "expected base and head bench calls in {bench_calls:#?}"
+    );
+}
+
+/// `xtask perf build` passes `--message-format=json-render-diagnostics` on
+/// head bench builds, parses `compiler-artifact` messages via `target.src_path`
+/// (disambiguating identical bench names across crates), and records SHA-256
+/// executable digests in `target/perf/plan.json`.
+#[cfg(unix)]
+#[test]
+fn perf_build_records_head_executable_hashes_in_plan_json() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\"crates/goodfetch-engine\", \"crates/foxhound/goodfetch-frontier\"]\n",
+    );
+    workspace.write(
+        "Cargo.lock",
+        b"version = 4\n\n[[package]]\nname = \"goodfetch-engine\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"goodfetch-frontier\"\nversion = \"0.0.0\"\n",
+    );
+    for (dir, pkg) in [
+        ("crates/goodfetch-engine", "goodfetch-engine"),
+        ("crates/foxhound/goodfetch-frontier", "goodfetch-frontier"),
+    ] {
+        workspace.write(
+            &format!("{dir}/Cargo.toml"),
+            format!(
+                "[package]\nname = \"{pkg}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[[bench]]\nname = \"instructions\"\nharness = false\n"
+            )
+            .as_bytes(),
+        );
+        workspace.write(&format!("{dir}/src/lib.rs"), b"");
+        workspace.write(&format!("{dir}/benches/instructions.rs"), b"fn main() {}\n");
+    }
+    workspace.write("ci/perf-reference.toml", b"");
+    let base = workspace.commit_all();
+
+    let folder = workspace.path().join("stand-in-json");
+    std::fs::create_dir_all(&folder).unwrap();
+    let engine_exe = folder.join("engine-instructions");
+    let frontier_exe = folder.join("frontier-instructions");
+    std::fs::write(&engine_exe, b"engine-bench-binary").unwrap();
+    std::fs::write(&frontier_exe, b"frontier-bench-binary").unwrap();
+
+    let root = workspace.path().canonicalize().unwrap();
+    let engine_src = root.join("crates/goodfetch-engine/benches/instructions.rs");
+    let frontier_src = root.join("crates/foxhound/goodfetch-frontier/benches/instructions.rs");
+    let engine_msg = serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": { "name": "instructions", "kind": ["bench"], "src_path": engine_src },
+        "executable": engine_exe,
+    });
+    let frontier_msg = serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": { "name": "instructions", "kind": ["bench"], "src_path": frontier_src },
+        "executable": frontier_exe,
+    });
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+case "$*" in
+  *--message-format=json-render-diagnostics*)
+    printf '%s\n' '{engine_msg}'
+    printf '%s\n' '{frontier_msg}'
+    ;;
+esac
+"#
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-engine/instructions goodfetch-frontier/instructions",
+        ],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("8")),
+        ],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let plan: Value =
+        serde_json::from_slice(&workspace.read("target/perf/plan.json").unwrap()).unwrap();
+    let hashes = plan["head_executable_hashes"]
+        .as_object()
+        .expect("plan.json must contain head_executable_hashes");
+    assert_eq!(hashes.len(), 2, "plan={plan:#}");
+    let engine_hash = hashes["goodfetch-engine/instructions"].as_str().unwrap();
+    let frontier_hash = hashes["goodfetch-frontier/instructions"].as_str().unwrap();
+    assert_eq!(engine_hash.len(), 64, "engine_hash={engine_hash}");
+    assert_eq!(frontier_hash.len(), 64, "frontier_hash={frontier_hash}");
+    assert_ne!(
+        engine_hash, frontier_hash,
+        "distinct bench binaries with identical bench name must produce distinct hashes"
+    );
+}
+
+/// On `>= 24` granted cores (`GOODFETCH_PERF_JOBS=24`), `[head]` and `[base]`
+/// build concurrently with static `CARGO_BUILD_JOBS = cores / active_trees`.
+#[cfg(unix)]
+#[test]
+fn parallel_tree_builds_overlap_on_24_plus_cores() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let base = workspace.commit_all();
+
+    let folder = workspace.path().join("stand-in-par");
+    let barrier = folder.join("barrier");
+    std::fs::create_dir_all(&barrier).unwrap();
+    let jobs_log = folder.join("jobs.log");
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+case "$CARGO_TARGET_DIR" in
+  */perf-base) side=base ;;
+  *) side=head ;;
+esac
+echo "$side=$CARGO_BUILD_JOBS" >> "{jobs_log}"
+touch "{barrier}/$side"
+waited=0
+until [ -e "{barrier}/head" ] && [ -e "{barrier}/base" ]; do
+  if [ "$waited" -ge 150 ]; then
+    echo "head and base did not build concurrently on >=24 cores" >&2
+    exit 1
+  fi
+  sleep 0.02
+  waited=$((waited + 1))
+done
+echo "parallel built $side" >&2
+"#,
+        barrier = barrier.display(),
+        jobs_log = jobs_log.display(),
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("24")),
+        ],
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let jobs_recorded: std::collections::BTreeSet<String> = std::fs::read_to_string(&jobs_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        jobs_recorded,
+        std::collections::BTreeSet::from(["base=12".to_owned(), "head=12".to_owned()]),
+        "expected static CARGO_BUILD_JOBS=12 across 2 active trees on 24 cores"
+    );
+    assert!(outcome.stderr.contains("[head] parallel built head"));
+    assert!(outcome.stderr.contains("[base] parallel built base"));
+}
+
+/// On `>= 24` cores, a failing parallel tree build fail-fast kills its sibling
+/// process group immediately instead of waiting for it to finish.
+#[cfg(unix)]
+#[test]
+fn parallel_tree_builds_fail_fast_kills_siblings() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let base = workspace.commit_all();
+    let folder = workspace.path().join("stand-in-ff");
+    std::fs::create_dir_all(&folder).unwrap();
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let ff_script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+case "$CARGO_TARGET_DIR" in
+  */perf-base) sleep 30; exit 0 ;;
+  *) echo "head boom" >&2; exit 1 ;;
+esac
+"#,
+    );
+    let ff_cargo = folder.join("cargo-ff");
+    std::fs::write(&ff_cargo, ff_script).unwrap();
+    std::fs::set_permissions(&ff_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = std::time::Instant::now();
+    let failed = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[
+            ("CARGO", ff_cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("24")),
+        ],
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(failed.code, 2, "{}", failed.stderr);
+    assert!(
+        failed.stderr.contains("building the head's"),
+        "expected root head failure error, got:\n{}",
+        failed.stderr
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "fail-fast sibling kill took too long ({elapsed:?}); base sleeper was not terminated"
+    );
+}
+
+/// Dirty working trees NEVER write `TreePosition::Head` commit cache entries,
+/// and cached `drift.reference` hits still run the full `drift.reference`
+/// check including `drift-reference-acceptance-unneeded`.
+#[cfg(unix)]
+#[test]
+fn dirty_tree_never_writes_head_cache_and_cached_ref_checks_acceptance() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!(
+            "revision = \"{c0}\"\n\n[[accepted]]\nfigure = \"goodfetch-frontier/instructions::frontier::push instructions\"\nup_to = 2000\ndecision = \"ADR 0071 test\"\ncause = \"stale acceptance\"\n"
+        )
+        .as_bytes(),
+    );
+    let _c1 = workspace.commit_all();
+
+    let (cargo, ref_log) = reference_cache_cargo(&workspace);
+    let cache_file = workspace.path().join("local-cache/ref.json");
+    let fp = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+    let build_args = [
+        "perf",
+        "build",
+        "--base",
+        &c0,
+        "--bench-targets",
+        "goodfetch-frontier/instructions",
+        "--reference-cache",
+        cache_file.to_str().unwrap(),
+        "--host-fingerprint",
+        fp,
+    ];
+    let run_args = [
+        "perf",
+        "run",
+        "--reference-cache",
+        cache_file.to_str().unwrap(),
+        "--host-fingerprint",
+        fp,
+    ];
+
+    let cold_build = workspace.xtask_with_env(&build_args, &[("CARGO", cargo.as_os_str())]);
+    assert_eq!(cold_build.code, 0, "{}", cold_build.stderr);
+    let cold_run = workspace.xtask_with_env(&run_args, &[("CARGO", cargo.as_os_str())]);
+    assert_eq!(cold_run.code, 1, "{}", cold_run.stderr);
+    assert!(
+        cold_run
+            .findings()
+            .iter()
+            .any(|f| f.kind == "drift-reference-acceptance-unneeded"),
+        "cold run must detect unneeded acceptance: {:?}",
+        cold_run.findings()
+    );
+
+    let cache_json: Value = serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+    let head_commit_entries = cache_json["commit_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["tree_position"] == "head")
+        .count();
+    assert_eq!(
+        head_commit_entries, 0,
+        "dirty working tree must never write commit cache entries for head: {cache_json}"
+    );
+    let cold_ref_calls = std::fs::read_to_string(&ref_log).unwrap().lines().count();
+
+    let warm_build = workspace.xtask_with_env(&build_args, &[("CARGO", cargo.as_os_str())]);
+    assert_eq!(warm_build.code, 0, "{}", warm_build.stderr);
+    assert!(warm_build.stderr.contains("reusing host-local cache"));
+    let warm_run = workspace.xtask_with_env(&run_args, &[("CARGO", cargo.as_os_str())]);
+    assert_eq!(warm_run.code, 1, "{}", warm_run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&ref_log).unwrap().lines().count(),
+        cold_ref_calls,
+        "cached reference hit must invoke zero reference cargo bench calls"
+    );
+    assert!(
+        warm_run
+            .findings()
+            .iter()
+            .any(|f| f.kind == "drift-reference-acceptance-unneeded"),
+        "cached reference hit must still emit drift-reference-acceptance-unneeded: {:?}",
+        warm_run.findings()
+    );
+}
+
+/// `GOODFETCH_PERF_CACHE_SHADOW=1` re-measures on a reference cache hit and
+/// fails loudly when any figure drifts past `0.5%`.
+#[cfg(unix)]
+#[test]
+fn shadow_mode_fails_loudly_on_reference_cache_drift() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!("revision = \"{c0}\"\n").as_bytes(),
+    );
+    let _c1 = workspace.commit_all();
+
+    let (cargo, _) = reference_cache_cargo(&workspace);
+    let cache_file = workspace.path().join("local-cache/ref.json");
+    let fp = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+    let build_args = [
+        "perf",
+        "build",
+        "--base",
+        &c0,
+        "--bench-targets",
+        "goodfetch-frontier/instructions",
+        "--reference-cache",
+        cache_file.to_str().unwrap(),
+        "--host-fingerprint",
+        fp,
+    ];
+    let run_args = [
+        "perf",
+        "run",
+        "--reference-cache",
+        cache_file.to_str().unwrap(),
+        "--host-fingerprint",
+        fp,
+    ];
+
+    let cold_build = workspace.xtask_with_env(&build_args, &[("CARGO", cargo.as_os_str())]);
+    assert_eq!(cold_build.code, 0, "{}", cold_build.stderr);
+    let cold_run = workspace.xtask_with_env(&run_args, &[("CARGO", cargo.as_os_str())]);
+    assert_eq!(cold_run.code, 0, "{}", cold_run.stderr);
+
+    let shadow_build = workspace.xtask_with_env(
+        &build_args,
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_CACHE_SHADOW", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_eq!(shadow_build.code, 0, "{}", shadow_build.stderr);
+    let shadow_run = workspace.xtask_with_env(
+        &run_args,
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_CACHE_SHADOW", std::ffi::OsStr::new("1")),
+            ("TEST_REF_DRIFT", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_ne!(shadow_run.code, 0, "shadow mode must fail on >0.5% drift");
+    assert!(
+        shadow_run.stderr.contains("perf cache shadow mismatch"),
+        "expected shadow mismatch error:\n{}",
+        shadow_run.stderr
     );
 }

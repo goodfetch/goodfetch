@@ -384,7 +384,7 @@ fn held(home: &Path, run_id: &str) -> Vec<(Value, Value, Value)> {
 /// Run resumed from its Checkpoint in that other home fetches its version
 /// by digest and blocks exactly what it blocked before, by the Proving
 /// ground's record of the requests it received.
-/// Covers: story:5-97, setting:clean_up.version, setting:clean_up.channel, operation:run.resume, format:clean-up-rules
+/// Covers: story:5-97, setting:clean_up.version, setting:clean_up.channel, operation:run.resume, format:clean-up-rules, story:3-37
 #[cfg(unix)]
 #[test]
 fn runs_pinned_to_two_days_versions_keep_their_own_and_a_resume_in_another_home_blocks_the_same() {
@@ -629,7 +629,7 @@ fn upstream_lists_keep_cookie_sections_as_removal_only_rules() {
 /// A Run that `clean_up.version` pins to a daily version older than 14
 /// days, and past its expiry, holds to it, and its Run report warns that
 /// its rules are stale.
-/// Covers: story:5-97, setting:clean_up.version, setting:clean_up.channel, format:clean-up-rules
+/// Covers: story:5-97, setting:clean_up.version, setting:clean_up.channel, format:clean-up-rules, story:3-155
 #[test]
 fn a_run_pinned_to_a_version_older_than_14_days_holds_to_it_with_a_stale_warning() {
     let env = TestEnv::new();

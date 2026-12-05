@@ -305,6 +305,7 @@ impl Redirector {
             timeout: None,
             reply: hello_tx,
             notified: None,
+            on_sent: None,
             streams_itself: false,
         });
         let greeted = match expiry {
@@ -345,6 +346,7 @@ impl Redirector {
                     timeout,
                     reply: reply_tx,
                     notified: None,
+                    on_sent: None,
                     streams_itself: false,
                 },
                 engine_cancels,
@@ -376,6 +378,7 @@ impl Redirector {
             timeout: None,
             reply: reply_tx,
             notified: Some(notified),
+            on_sent: None,
             streams_itself: true,
         });
         Ok(RedirectedStream {

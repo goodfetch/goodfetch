@@ -38,15 +38,29 @@ export function readTsMatrixCells(transport?: MatrixTransport): readonly MatrixC
 }
 
 /**
+ * Returns true when the full MCP client matrix should run (Release suite or
+ * T3 safety-net run with `GOODFETCH_MCP_MATRIX_FULL=1`).
+ */
+export function isFullMcpMatrix(): boolean {
+  return (
+    process.env["GOODFETCH_TEST_SUITE"] === "release" ||
+    process.env["GOODFETCH_MCP_MATRIX_FULL"] === "1"
+  );
+}
+
+/**
  * ADR 0070 (#1369): Pre-merge runs the newest revision with TypeScript v2
- * over both transports on Linux; Release runs every cell on Linux and the
- * stdio cells on every OS. Evaluate skip conditions before fixture setup so
- * skipped cells do not spawn TestEnv + ProvingGround subprocesses.
+ * over both transports on Linux; Release and T3 (`GOODFETCH_MCP_MATRIX_FULL=1`)
+ * run every cell on Linux and the stdio cells on every OS. Evaluate skip
+ * conditions before fixture setup so skipped cells do not spawn TestEnv +
+ * ProvingGround subprocesses.
  */
 export function isCollieCellSkipped(cell: MatrixCell): boolean {
   const suite = process.env["GOODFETCH_TEST_SUITE"];
+  const fullMatrix = isFullMcpMatrix();
   return (
-    (suite === "pre-merge" &&
+    (!fullMatrix &&
+      suite === "pre-merge" &&
       (process.platform !== "linux" ||
         cell.client !== "typescript-v2" ||
         cell.revision !== "2026-07-28")) ||

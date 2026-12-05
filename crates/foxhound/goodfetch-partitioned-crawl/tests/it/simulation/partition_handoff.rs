@@ -41,7 +41,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -60,7 +60,8 @@ use goodfetch_partitioned_crawl::handoff::{
 use goodfetch_partitioned_crawl::rendezvous::{PartitionMap, PartitionSlot};
 use goodfetch_partitioned_crawl::store::PartitionedCrawlRecord;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
-use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::run::{Lifecycle, RunId, RunReport};
 use goodfetch_simulation::{Fault, Host, Injection, Simulation};
 use goodfetch_test_support::{
     CapturedLog, ObservationLog, Operation, Record, Replay, TestEnv, check_determinism,
@@ -850,37 +851,141 @@ fn partition_handoff_simulation_is_deterministic() {
     assert_eq!(checked, Ok(()));
 }
 
-fn pick_two_member_domains(crawl_id: &str) -> (String, String, RunId, RunId) {
-    let lead_run = RunId::parse(&format!("{crawl_id}-p0")).unwrap();
-    let worker_run = RunId::parse(&format!("{crawl_id}-p1")).unwrap();
-    let map = PartitionMap::new(
-        1,
-        vec![
-            PartitionSlot {
-                partition: 0,
-                member: LEAD.to_owned(),
-                run_id: lead_run.clone(),
-                peer_address: format!("{LEAD}:{PEER_PORT}"),
-            },
-            PartitionSlot {
-                partition: 1,
-                member: WORKER_A.to_owned(),
-                run_id: worker_run.clone(),
-                peer_address: format!("{WORKER_A}:{PEER_PORT}"),
-            },
-        ],
-    );
+struct TwoMemberFixture {
+    lead_domain: String,
+    peer_domain: String,
+    lead_run: RunId,
+    peer_run: RunId,
+}
+
+struct ThreeMemberPartialFixture {
+    lead_domain: String,
+    peer_b_domain: String,
+    moving_to_lead: String,
+    moving_to_peer_b: String,
+    lead_run: RunId,
+    departing_run: RunId,
+    peer_b_run: RunId,
+}
+
+struct AddedMemberFixture {
+    lead_domain: String,
+    moving_domain: String,
+    peer_a_run: RunId,
+}
+
+fn slot_for(partition: u32, member: &str, crawl_id: &str) -> PartitionSlot {
+    PartitionSlot {
+        partition,
+        member: member.to_owned(),
+        run_id: RunId::parse(&format!("{crawl_id}-p{partition}")).unwrap(),
+        peer_address: format!("{member}:{PEER_PORT}"),
+    }
+}
+
+fn pick_two_member_domains(crawl_id: &str) -> TwoMemberFixture {
+    let lead_slot = slot_for(0, LEAD, crawl_id);
+    let peer_slot = slot_for(1, WORKER_A, crawl_id);
+    let map = PartitionMap::new(1, vec![lead_slot.clone(), peer_slot.clone()]);
     let lead_domain = DOMAINS
         .iter()
-        .find(|d| map.owner_of(d).member == LEAD)
+        .find(|domain| map.owner_of(domain).member == LEAD)
         .expect("at least one domain owned by lead")
         .to_string();
-    let worker_domain = DOMAINS
+    let peer_domain = DOMAINS
         .iter()
-        .find(|d| map.owner_of(d).member == WORKER_A)
-        .expect("at least one domain owned by worker-a")
+        .find(|domain| map.owner_of(domain).member == WORKER_A)
+        .expect("at least one domain owned by departing member")
         .to_string();
-    (lead_domain, worker_domain, lead_run, worker_run)
+    TwoMemberFixture {
+        lead_domain,
+        peer_domain,
+        lead_run: lead_slot.run_id,
+        peer_run: peer_slot.run_id,
+    }
+}
+
+fn pick_three_member_partial_domains(crawl_id: &str) -> ThreeMemberPartialFixture {
+    let lead_slot = slot_for(0, LEAD, crawl_id);
+    let departing_slot = slot_for(1, WORKER_A, crawl_id);
+    let peer_b_slot = slot_for(2, WORKER_B, crawl_id);
+    let map_before = PartitionMap::new(
+        1,
+        vec![
+            lead_slot.clone(),
+            departing_slot.clone(),
+            peer_b_slot.clone(),
+        ],
+    );
+    let map_after = map_without_member(&map_before, WORKER_A).expect("removal map");
+    let mut lead_domain = None;
+    let mut peer_b_domain = None;
+    let mut moving_to_lead = None;
+    let mut moving_to_peer_b = None;
+    for index in 0..300_u32 {
+        let candidate = format!("partial-{index}.test");
+        let before_owner = map_before.owner_of(&candidate).member.as_str();
+        let after_owner = map_after.owner_of(&candidate).member.as_str();
+        if before_owner == LEAD && lead_domain.is_none() {
+            lead_domain = Some(candidate);
+        } else if before_owner == WORKER_B && peer_b_domain.is_none() {
+            peer_b_domain = Some(candidate);
+        } else if before_owner == WORKER_A && after_owner == LEAD && moving_to_lead.is_none() {
+            moving_to_lead = Some(candidate);
+        } else if before_owner == WORKER_A && after_owner == WORKER_B && moving_to_peer_b.is_none()
+        {
+            moving_to_peer_b = Some(candidate);
+        }
+        if lead_domain.is_some()
+            && peer_b_domain.is_some()
+            && moving_to_lead.is_some()
+            && moving_to_peer_b.is_some()
+        {
+            break;
+        }
+    }
+    ThreeMemberPartialFixture {
+        lead_domain: lead_domain.expect("lead domain"),
+        peer_b_domain: peer_b_domain.expect("peer-b domain"),
+        moving_to_lead: moving_to_lead.expect("domain moving from worker-a to lead"),
+        moving_to_peer_b: moving_to_peer_b.expect("domain moving from worker-a to worker-b"),
+        lead_run: lead_slot.run_id,
+        departing_run: departing_slot.run_id,
+        peer_b_run: peer_b_slot.run_id,
+    }
+}
+
+fn pick_added_member_domains(crawl_id: &str) -> AddedMemberFixture {
+    let lead_slot = slot_for(0, LEAD, crawl_id);
+    let peer_a_slot = slot_for(1, WORKER_A, crawl_id);
+    let map_before = PartitionMap::new(1, vec![lead_slot, peer_a_slot.clone()]);
+    let (map_after, _) = map_with_added_member(
+        &map_before,
+        &RunId::parse(crawl_id).unwrap(),
+        WORKER_B.to_owned(),
+        format!("{WORKER_B}:{PEER_PORT}"),
+    )
+    .expect("added map");
+    let mut lead_domain = None;
+    let mut moving_domain = None;
+    for index in 0..300_u32 {
+        let candidate = format!("scale-{index}.test");
+        let before_owner = map_before.owner_of(&candidate).member.as_str();
+        let after_owner = map_after.owner_of(&candidate).member.as_str();
+        if before_owner == LEAD && after_owner == LEAD && lead_domain.is_none() {
+            lead_domain = Some(candidate);
+        } else if before_owner == WORKER_A && after_owner == WORKER_B && moving_domain.is_none() {
+            moving_domain = Some(candidate);
+        }
+        if lead_domain.is_some() && moving_domain.is_some() {
+            break;
+        }
+    }
+    AddedMemberFixture {
+        lead_domain: lead_domain.expect("lead domain"),
+        moving_domain: moving_domain.expect("domain moving to joining member"),
+        peer_a_run: peer_a_slot.run_id,
+    }
 }
 
 async fn wait_for_run_lifecycle(
@@ -943,28 +1048,280 @@ fn domain_transitions_at_epoch(trace: &str, domain: &str, epoch: u64) -> Vec<Str
         .collect()
 }
 
-fn run_ended_worker_removal_scenario(
+fn build_crawl_start_params(
     crawl_id: &str,
-    wait_lead_finished: bool,
-) -> (
-    goodfetch_test_support::TestEnv,
-    String,
-    RunId,
-    RunId,
-    String,
+    partitions: u32,
+    seeds: &[Value],
+    domains: &[&str],
+    keep_alive: bool,
+) -> Value {
+    json!({
+        "run_id": crawl_id,
+        "partitions": partitions,
+        "seeds": seeds,
+        "labels": { "page": {} },
+        "datasets": [{ "name": "pages" }],
+        "settings": {
+            "fetch": { "tier": "http" },
+            "frontier": { "learning": false },
+            "run_state": { "durability": "full" },
+            "crawl": {
+                "keep_alive": keep_alive,
+                "scope": { "strategy": "all" },
+                "handler": { "concurrency": 1 }
+            },
+            "network": { "resolve": memory_resolve(domains.iter().copied()) },
+            "politeness": {
+                "sharing": "run",
+                "domain": { "concurrency": 1, "delay": 0 }
+            }
+        }
+    })
+}
+
+fn attach_wall_state(
+    root: &Path,
+    member: &str,
+    run_id: &RunId,
+    domain: &str,
+) -> Result<(), String> {
+    let run_file = per_major_runs(root, member)
+        .join(run_id.as_str())
+        .join("run.sqlite");
+    let conn = Connection::open(&run_file).map_err(|e| format!("open run.sqlite: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("busy_timeout: {e}"))?;
+    attach_domain_state(
+        &conn,
+        domain,
+        "wall_allowance",
+        &json!({ "refetch_stopped": true }),
+    )
+    .map_err(|e| format!("attach_domain_state: {e}"))
+}
+
+fn corrupt_refetch_stops_table(root: &Path, member: &str) -> Result<(), String> {
+    let conn = Connection::open(per_major_run_index(root, member))
+        .map_err(|e| format!("open run-index: {e}"))?;
+    // Keep a `refetch_stops` table with an incompatible schema so `IndexFile::open`
+    // (`CREATE TABLE IF NOT EXISTS refetch_stops`) does not silently recreate it.
+    conn.execute_batch(
+        "DROP TABLE refetch_stops; CREATE TABLE refetch_stops (broken INTEGER NOT NULL);",
+    )
+    .map_err(|e| format!("corrupt refetch_stops: {e}"))
+}
+
+fn spawn_idle_member_host(
+    sim: &mut Simulation,
+    member: &'static str,
+    seed: u64,
+    root: &Path,
+    cluster: &SimCluster,
+    sleep_ms: u64,
 ) {
+    let host_root = root.to_path_buf();
+    let host_cluster = cluster.clone();
+    sim.host(member, move |host: Host| {
+        let dir = host_root.join(member);
+        let peer_cluster = host_cluster.clone();
+        async move {
+            let _running = start_member_host(member, seed, dir, &host, peer_cluster)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            host.clock().sleep(Duration::from_millis(sleep_ms)).await;
+            Ok(())
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemovalMode {
+    LiveReceiver,
+    AllFinished,
+    CorruptSenderRefetchStops,
+}
+
+struct TwoMemberRemovalOutcome {
+    env: TestEnv,
+    fixture: TwoMemberFixture,
+    trace: String,
+    lead_report: Option<RunReport>,
+}
+
+struct DepartingMemberSpec {
+    seed: u64,
+    start: SystemTime,
+    root: PathBuf,
+    cluster: SimCluster,
+    departing_run: RunId,
+    stops_to_plant: Vec<String>,
+    trigger_leave: Arc<Notify>,
+    done_leave: Arc<Notify>,
+}
+
+fn spawn_departing_member_host(sim: &mut Simulation, spec: DepartingMemberSpec) {
+    let DepartingMemberSpec {
+        seed,
+        start,
+        root,
+        cluster,
+        departing_run,
+        stops_to_plant,
+        trigger_leave,
+        done_leave,
+    } = spec;
+    sim.host(WORKER_A, move |host: Host| {
+        let dir = root.join(WORKER_A);
+        let peer_cluster = cluster.clone();
+        let trigger = Arc::clone(&trigger_leave);
+        let finished = Arc::clone(&done_leave);
+        let run_id = departing_run.clone();
+        let domains = stops_to_plant.clone();
+        async move {
+            let running = start_member_host(WORKER_A, seed, dir, &host, peer_cluster.clone())
+                .await
+                .map_err(|e| format!("{e}"))?;
+            trigger.notified().await;
+            for domain in domains {
+                running
+                    .run_index
+                    .record_transferred_refetch_stop(RefetchStopped {
+                        domain,
+                        first_stopped: start,
+                        last_run: run_id.clone(),
+                        cause: "challenge".to_owned(),
+                        project_file: None,
+                    })
+                    .await
+                    .map_err(|e| format!("plant refetch stop failed: {e}"))?;
+            }
+            let ctx = running.membership_context(&host);
+            let deadline = host.clock().now() + Duration::from_secs(2);
+            for hook in running.hooks.iter() {
+                let _ = hook
+                    .on_removal_drain(WORKER_A.to_owned(), deadline, ctx.clone())
+                    .await;
+            }
+            peer_cluster.remove_member(WORKER_A);
+            finished.notify_one();
+            host.clock().sleep(Duration::from_millis(2000)).await;
+            Ok(())
+        }
+    });
+}
+
+#[derive(Clone)]
+struct TwoMemberDriverSpec {
+    root: PathBuf,
+    crawl_id: String,
+    mode: RemovalMode,
+    lead_domain: String,
+    peer_domain: String,
+    lead_run: RunId,
+    peer_run: RunId,
+    trigger_leave: Arc<Notify>,
+    done_leave: Arc<Notify>,
+    report_out: Arc<Mutex<Option<RunReport>>>,
+}
+
+async fn drive_two_member_removal(
+    host: Host,
+    spec: TwoMemberDriverSpec,
+) -> Result<(), Box<dyn std::error::Error>> {
+    host.clock().sleep(Duration::from_millis(25)).await;
+    let mut seeds = vec![json!({
+        "url": format!("https://{}/only-page", spec.peer_domain),
+        "label": "page"
+    })];
+    let lead_pages = if spec.mode == RemovalMode::AllFinished {
+        1_u32
+    } else {
+        5_u32
+    };
+    for page in 1..=lead_pages {
+        seeds.push(json!({
+            "url": format!("https://{}/page-{page}", spec.lead_domain),
+            "label": "page"
+        }));
+    }
+    let params = build_crawl_start_params(
+        &spec.crawl_id,
+        2,
+        &seeds,
+        &[spec.lead_domain.as_str(), spec.peer_domain.as_str()],
+        false,
+    );
+    let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", params)
+        .await
+        .map_err(|e| format!("crawl.start failed: {e}"))?;
+    wait_for_run_lifecycle(
+        &host,
+        WORKER_A,
+        spec.peer_run.as_str(),
+        "finished",
+        Duration::from_secs(2),
+    )
+    .await?;
+    if spec.mode == RemovalMode::AllFinished {
+        wait_for_run_lifecycle(
+            &host,
+            LEAD,
+            spec.lead_run.as_str(),
+            "finished",
+            Duration::from_secs(2),
+        )
+        .await?;
+    }
+    attach_wall_state(&spec.root, WORKER_A, &spec.peer_run, &spec.peer_domain)?;
+    if spec.mode == RemovalMode::CorruptSenderRefetchStops {
+        corrupt_refetch_stops_table(&spec.root, WORKER_A)?;
+    }
+    spec.trigger_leave.notify_one();
+    spec.done_leave.notified().await;
+    if spec.mode == RemovalMode::AllFinished {
+        let raw = unary_member_rpc(
+            host.owner(),
+            LEAD,
+            "run.report",
+            json!({ "run_id": spec.crawl_id }),
+        )
+        .await
+        .map_err(|e| format!("run.report failed: {e}"))?;
+        let parsed: RunReport =
+            serde_json::from_value(raw).map_err(|e| format!("decode report: {e}"))?;
+        *spec
+            .report_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(parsed);
+    } else if spec.mode == RemovalMode::LiveReceiver {
+        wait_for_run_lifecycle(
+            &host,
+            LEAD,
+            spec.lead_run.as_str(),
+            "finished",
+            Duration::from_secs(3),
+        )
+        .await?;
+    }
+    // `CorruptSenderRefetchStops` intentionally leaves `peer_domain` held
+    // fenced on `lead` awaiting `runs adopt`, so `lead` stays running.
+    Ok(())
+}
+
+fn run_two_member_removal(crawl_id: &str, mode: RemovalMode) -> TwoMemberRemovalOutcome {
     let env = TestEnv::new();
     let root = env.folder().to_path_buf();
     let start = env.start_time();
-    let (lead_domain, worker_domain, lead_run, worker_run) = pick_two_member_domains(crawl_id);
+    let fixture = pick_two_member_domains(crawl_id);
     let captured = CapturedLog::default();
     let writer = captured.clone();
     let subscriber =
         tracing_subscriber::registry().with(model_trace(&[TARGET], move || writer.clone()));
+    let report_slot: Arc<Mutex<Option<RunReport>>> = Arc::new(Mutex::new(None));
 
     let outcome = tracing::subscriber::with_default(subscriber, || {
         let mut sim = Simulation::new(env.seed(), start);
-        let lead_delay = if wait_lead_finished {
+        let lead_delay = if mode == RemovalMode::AllFinished {
             Duration::from_millis(5)
         } else {
             Duration::from_millis(300)
@@ -985,175 +1342,66 @@ fn run_ended_worker_removal_scenario(
                 }),
             }),
         );
-        let base_seed = env.seed();
         let trigger_leave = Arc::new(Notify::new());
         let done_leave = Arc::new(Notify::new());
+        let stops = if mode == RemovalMode::CorruptSenderRefetchStops {
+            Vec::new()
+        } else {
+            vec![fixture.peer_domain.clone()]
+        };
 
-        let root_lead = root.clone();
-        let c_lead = cluster.clone();
-        sim.host(LEAD, move |host: Host| {
-            let dir = root_lead.join(LEAD);
-            let c = c_lead.clone();
-            async move {
-                let _running = start_member_host(LEAD, base_seed.wrapping_add(21), dir, &host, c)
-                    .await
-                    .map_err(|e| format!("{e}"))?;
-                host.clock().sleep(Duration::from_millis(4000)).await;
-                Ok(())
-            }
-        });
+        spawn_idle_member_host(
+            &mut sim,
+            LEAD,
+            env.seed().wrapping_add(21),
+            &root,
+            &cluster,
+            4000,
+        );
+        spawn_departing_member_host(
+            &mut sim,
+            DepartingMemberSpec {
+                seed: env.seed().wrapping_add(22),
+                start,
+                root: root.clone(),
+                cluster: cluster.clone(),
+                departing_run: fixture.peer_run.clone(),
+                stops_to_plant: stops,
+                trigger_leave: Arc::clone(&trigger_leave),
+                done_leave: Arc::clone(&done_leave),
+            },
+        );
 
-        let root_a = root.clone();
-        let c_a = cluster.clone();
-        let trigger_a = Arc::clone(&trigger_leave);
-        let done_a = Arc::clone(&done_leave);
-        let wd_a = worker_domain.clone();
-        let wr_a = worker_run.clone();
-        sim.host(WORKER_A, move |host: Host| {
-            let dir = root_a.join(WORKER_A);
-            let c = c_a.clone();
-            let trigger_a = Arc::clone(&trigger_a);
-            let done_a = Arc::clone(&done_a);
-            let wd_a = wd_a.clone();
-            let wr_a = wr_a.clone();
-            async move {
-                let running =
-                    start_member_host(WORKER_A, base_seed.wrapping_add(22), dir, &host, c.clone())
-                        .await
-                        .map_err(|e| format!("{e}"))?;
-                trigger_a.notified().await;
-                running
-                    .run_index
-                    .record_transferred_refetch_stop(RefetchStopped {
-                        domain: wd_a,
-                        first_stopped: start,
-                        last_run: wr_a,
-                        cause: "challenge".to_owned(),
-                        project_file: None,
-                    })
-                    .await
-                    .map_err(|e| format!("plant refetch stop failed: {e}"))?;
-                let ctx = running.membership_context(&host);
-                let deadline = host.clock().now() + Duration::from_secs(2);
-                for hook in running.hooks.iter() {
-                    let _ = hook
-                        .on_removal_drain(WORKER_A.to_owned(), deadline, ctx.clone())
-                        .await;
-                }
-                c.remove_member(WORKER_A);
-                done_a.notify_one();
-                host.clock().sleep(Duration::from_millis(2000)).await;
-                Ok(())
-            }
-        });
-
-        let root_drv = root.clone();
-        let crawl_id_owned = crawl_id.to_owned();
-        let ld = lead_domain.clone();
-        let wd = worker_domain.clone();
-        let lr = lead_run.clone();
-        let wr = worker_run.clone();
+        let driver_spec = TwoMemberDriverSpec {
+            root: root.clone(),
+            crawl_id: crawl_id.to_owned(),
+            mode,
+            lead_domain: fixture.lead_domain.clone(),
+            peer_domain: fixture.peer_domain.clone(),
+            lead_run: fixture.lead_run.clone(),
+            peer_run: fixture.peer_run.clone(),
+            trigger_leave,
+            done_leave,
+            report_out: Arc::clone(&report_slot),
+        };
         sim.client("driver", move |host: Host| {
-            let root_drv = root_drv.clone();
-            let trigger_leave = Arc::clone(&trigger_leave);
-            let done_leave = Arc::clone(&done_leave);
-            let crawl_id_owned = crawl_id_owned.clone();
-            let ld = ld.clone();
-            let wd = wd.clone();
-            let lr = lr.clone();
-            let wr = wr.clone();
-            async move {
-                host.clock().sleep(Duration::from_millis(25)).await;
-                let mut seeds = vec![json!({
-                    "url": format!("https://{wd}/only-page"),
-                    "label": "page"
-                })];
-                let lead_pages = if wait_lead_finished { 1_u32 } else { 5_u32 };
-                for page in 1..=lead_pages {
-                    seeds.push(json!({
-                        "url": format!("https://{ld}/page-{page}"),
-                        "label": "page"
-                    }));
-                }
-                let start_params = json!({
-                    "run_id": crawl_id_owned,
-                    "partitions": 2,
-                    "seeds": seeds,
-                    "labels": { "page": {} },
-                    "datasets": [{ "name": "pages" }],
-                    "settings": {
-                        "fetch": { "tier": "http" },
-                        "frontier": { "learning": false },
-                        "run_state": { "durability": "full" },
-                        "crawl": {
-                            "scope": { "strategy": "all" },
-                            "handler": { "concurrency": 1 }
-                        },
-                        "network": { "resolve": memory_resolve([ld.as_str(), wd.as_str()]) },
-                        "politeness": {
-                            "sharing": "run",
-                            "domain": { "concurrency": 1, "delay": 0 }
-                        }
-                    }
-                });
-                let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", start_params)
-                    .await
-                    .map_err(|e| format!("crawl.start failed: {e}"))?;
-                wait_for_run_lifecycle(
-                    &host,
-                    WORKER_A,
-                    wr.as_str(),
-                    "finished",
-                    Duration::from_secs(2),
-                )
-                .await?;
-                if wait_lead_finished {
-                    wait_for_run_lifecycle(
-                        &host,
-                        LEAD,
-                        lr.as_str(),
-                        "finished",
-                        Duration::from_secs(2),
-                    )
-                    .await?;
-                }
-                let worker_run_file = per_major_runs(&root_drv, WORKER_A)
-                    .join(wr.as_str())
-                    .join("run.sqlite");
-                let conn = Connection::open(&worker_run_file)
-                    .map_err(|e| format!("open worker run.sqlite: {e}"))?;
-                conn.busy_timeout(Duration::from_secs(5))
-                    .map_err(|e| format!("busy_timeout: {e}"))?;
-                attach_domain_state(
-                    &conn,
-                    &wd,
-                    "wall_allowance",
-                    &json!({ "refetch_stopped": true }),
-                )
-                .map_err(|e| format!("attach_domain_state: {e}"))?;
-                drop(conn);
-
-                trigger_leave.notify_one();
-                done_leave.notified().await;
-                if !wait_lead_finished {
-                    wait_for_run_lifecycle(
-                        &host,
-                        LEAD,
-                        lr.as_str(),
-                        "finished",
-                        Duration::from_secs(3),
-                    )
-                    .await?;
-                }
-                Ok(())
-            }
+            drive_two_member_removal(host, driver_spec.clone())
         });
 
         sim.run()
     });
-    outcome.expect("ended worker removal scenario succeeds");
+    outcome.expect("two-member removal scenario succeeds");
     let trace = String::from_utf8(captured.written()).unwrap();
-    (env, worker_domain, lead_run, worker_run, trace)
+    let lead_report = report_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    TwoMemberRemovalOutcome {
+        env,
+        fixture,
+        trace,
+        lead_report,
+    }
 }
 
 /// An ended source Partition departing while the receiving Partition is still
@@ -1164,37 +1412,43 @@ fn run_ended_worker_removal_scenario(
 #[test]
 fn ended_source_removal_drain_transfers_state_and_emits_tla_trace() {
     let crawl_id = "sim-ended-src-1";
-    let (env, worker_domain, lead_run, worker_run, trace) =
-        run_ended_worker_removal_scenario(crawl_id, false);
-    let root = env.folder();
+    let result = run_two_member_removal(crawl_id, RemovalMode::LiveReceiver);
+    let root = result.env.folder();
+    let peer_domain = &result.fixture.peer_domain;
 
     assert!(
-        RunIndex::read_refetch_stops_file(&per_major_run_index(root, LEAD), &lead_run)
-            .iter()
-            .any(|s| s.domain == worker_domain && s.cause == "challenge"),
+        RunIndex::read_refetch_stops_file(
+            &per_major_run_index(root, LEAD),
+            &result.fixture.lead_run
+        )
+        .iter()
+        .any(|stop| stop.domain == *peer_domain && stop.cause == "challenge"),
         "live receiver must receive ended source's refetch stop"
     );
     assert!(
-        RunIndex::read_refetch_stops_file(&per_major_run_index(root, WORKER_A), &worker_run)
-            .is_empty(),
+        RunIndex::read_refetch_stops_file(
+            &per_major_run_index(root, WORKER_A),
+            &result.fixture.peer_run
+        )
+        .is_empty(),
         "ended source's transferred refetch stop must be removed after ack"
     );
 
     let lead_db = Connection::open(
         per_major_runs(root, LEAD)
-            .join(lead_run.as_str())
+            .join(result.fixture.lead_run.as_str())
             .join("run.sqlite"),
     )
     .unwrap();
     assert_eq!(
-        read_domain_state(&lead_db, &worker_domain, "wall_allowance").unwrap(),
+        read_domain_state(&lead_db, peer_domain, "wall_allowance").unwrap(),
         Some(json!({ "refetch_stopped": true })),
         "live receiver must install ended source's partition_domain_state"
     );
     let transferred_visits: i64 = lead_db
         .query_row(
             "SELECT COUNT(*) FROM visited WHERE crawl_request = 'handoff' AND identity LIKE ?1",
-            [format!("%{worker_domain}/only-page%")],
+            [format!("%{peer_domain}/only-page%")],
             |r| r.get(0),
         )
         .unwrap();
@@ -1203,27 +1457,27 @@ fn ended_source_removal_drain_transfers_state_and_emits_tla_trace() {
         "live receiver must install ended source's seen_fingerprints"
     );
 
-    let worker_db = Connection::open(
+    let departing_db = Connection::open(
         per_major_runs(root, WORKER_A)
-            .join(worker_run.as_str())
+            .join(result.fixture.peer_run.as_str())
             .join("run.sqlite"),
     )
     .unwrap();
     assert_eq!(
-        read_domain_state(&worker_db, &worker_domain, "wall_allowance").unwrap(),
+        read_domain_state(&departing_db, peer_domain, "wall_allowance").unwrap(),
         None,
         "ended source must delete transferred partition_domain_state after ack"
     );
-    let worker_visits: i64 = worker_db
+    let departing_visits: i64 = departing_db
         .query_row("SELECT COUNT(*) FROM visited", [], |r| r.get(0))
         .unwrap();
     assert!(
-        worker_visits >= 1,
+        departing_visits >= 1,
         "ended source must preserve its visited table"
     );
 
     assert_eq!(
-        domain_transitions_at_epoch(&trace, &worker_domain, 2),
+        domain_transitions_at_epoch(&result.trace, peer_domain, 2),
         vec![
             "fence_domain",
             "drain_inflight",
@@ -1231,56 +1485,559 @@ fn ended_source_removal_drain_transfers_state_and_emits_tla_trace() {
             "ack_handoff",
             "admit_domain",
         ],
-        "ended source handoff must follow PartitionHandoff.tla exact sequence: {trace}"
+        "ended source handoff must follow PartitionHandoff.tla exact sequence: {}",
+        result.trace
     );
     assert!(
-        read_lead_departed_runs(root, crawl_id).contains(&worker_run),
+        read_lead_departed_runs(root, crawl_id).contains(&result.fixture.peer_run),
         "departing Partition must be archived once every domain move is acked"
+    );
+    if let Some(folder) = model_traces() {
+        keep(
+            &folder.join(MODEL),
+            &format!("{SCENARIO}-ended-source-seed-{}.ndjson", result.env.seed()),
+            &result.trace,
+        );
+    }
+}
+
+/// When every Partition of a Partitioned crawl has already reached
+/// `Lifecycle::Finished`, a departing member removes itself from the map and
+/// archives its outputs on Lead without attempting handoff, preserving its
+/// committed report and usage in `run.report` (issue #4473).
+#[test]
+fn finished_crawl_member_leave_archives_departed_partition_report() {
+    let crawl_id = "sim-finished-leave-1";
+    let result = run_two_member_removal(crawl_id, RemovalMode::AllFinished);
+    let root = result.env.folder();
+
+    assert!(
+        read_lead_departed_runs(root, crawl_id).contains(&result.fixture.peer_run),
+        "finished-crawl departure must archive departing Partition on Lead"
+    );
+    let report = result
+        .lead_report
+        .expect("Lead run.report must succeed after finished-crawl departure");
+    assert_eq!(report.lifecycle, Lifecycle::Finished);
+    assert!(
+        report.usage.requests >= 2,
+        "aggregated report must preserve departed Partition's requests; got {}",
+        report.usage.requests
     );
 }
 
-/// When the receiving Partition is no longer live, `partition.handoff_domain`
-/// returns `acked: false` without emitting `ack_handoff` or recording orphan
-/// refetch stops, the source retains its state, and `on_removal_drain` skips
+/// A Run-index read error in `read_source_refetch_stops` aborts handoff before
+/// `send_handoff`, keeps the source Partition's state intact, and skips
 /// `archive_departing_partition` (issue #4473).
 #[test]
-fn closed_receiver_returns_unacked_preserves_source_and_skips_archival() {
-    let crawl_id = "sim-closed-rx-1";
-    let (env, worker_domain, lead_run, worker_run, trace) =
-        run_ended_worker_removal_scenario(crawl_id, true);
-    let root = env.folder();
+fn sender_refetch_stop_read_failure_aborts_handoff_and_skips_archival() {
+    let crawl_id = "sim-sender-stop-err-1";
+    let result = run_two_member_removal(crawl_id, RemovalMode::CorruptSenderRefetchStops);
+    let root = result.env.folder();
+    let peer_domain = &result.fixture.peer_domain;
 
-    assert!(
-        RunIndex::read_refetch_stops_file(&per_major_run_index(root, LEAD), &lead_run).is_empty(),
-        "closed receiver must not record orphan refetch stops"
+    let transitions = domain_transitions_at_epoch(&result.trace, peer_domain, 2);
+    assert_eq!(
+        transitions,
+        vec!["fence_domain", "drain_inflight"],
+        "sender refetch-stop read error must abort before send_handoff: {}",
+        result.trace
     );
-    assert!(
-        RunIndex::read_refetch_stops_file(&per_major_run_index(root, WORKER_A), &worker_run)
-            .iter()
-            .any(|s| s.domain == worker_domain && s.cause == "challenge"),
-        "source must retain refetch stop when receiver returns acked=false"
-    );
-    let worker_db = Connection::open(
+    let departing_db = Connection::open(
         per_major_runs(root, WORKER_A)
-            .join(worker_run.as_str())
+            .join(result.fixture.peer_run.as_str())
             .join("run.sqlite"),
     )
     .unwrap();
     assert_eq!(
-        read_domain_state(&worker_db, &worker_domain, "wall_allowance").unwrap(),
+        read_domain_state(&departing_db, peer_domain, "wall_allowance").unwrap(),
         Some(json!({ "refetch_stopped": true })),
-        "source must retain partition_domain_state when receiver returns acked=false"
-    );
-    let transitions = domain_transitions_at_epoch(&trace, &worker_domain, 2);
-    assert_eq!(
-        transitions,
-        vec!["fence_domain", "drain_inflight", "send_handoff"],
-        "un-acked handoff must emit neither ack_handoff nor admit_domain: {trace}"
+        "sender must retain partition_domain_state when refetch-stop read fails"
     );
     assert!(
-        !read_lead_departed_runs(root, crawl_id).contains(&worker_run),
-        "incomplete removal drain must not archive departing Partition"
+        !read_lead_departed_runs(root, crawl_id).contains(&result.fixture.peer_run),
+        "failed removal drain must skip archive_departing_partition"
     );
+}
+
+#[derive(Clone)]
+struct ThreeMemberDriverSpec {
+    root: PathBuf,
+    crawl_id: String,
+    lead_domain: String,
+    peer_b_domain: String,
+    moving_to_lead: String,
+    moving_to_peer_b: String,
+    lead_run: RunId,
+    departing_run: RunId,
+    peer_b_run: RunId,
+    trigger_leave: Arc<Notify>,
+    done_leave: Arc<Notify>,
+}
+
+async fn drive_three_member_partial_handoff(
+    host: Host,
+    spec: ThreeMemberDriverSpec,
+) -> Result<(), Box<dyn std::error::Error>> {
+    host.clock().sleep(Duration::from_millis(25)).await;
+    let mut seeds = vec![
+        json!({ "url": format!("https://{}/only-page", spec.moving_to_lead), "label": "page" }),
+        json!({ "url": format!("https://{}/only-page", spec.moving_to_peer_b), "label": "page" }),
+        json!({ "url": format!("https://{}/only-page", spec.peer_b_domain), "label": "page" }),
+    ];
+    for page in 1..=6_u32 {
+        seeds.push(json!({
+            "url": format!("https://{}/page-{page}", spec.lead_domain),
+            "label": "page"
+        }));
+    }
+    let params = build_crawl_start_params(
+        &spec.crawl_id,
+        3,
+        &seeds,
+        &[
+            spec.lead_domain.as_str(),
+            spec.peer_b_domain.as_str(),
+            spec.moving_to_lead.as_str(),
+            spec.moving_to_peer_b.as_str(),
+        ],
+        false,
+    );
+    let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", params)
+        .await
+        .map_err(|e| format!("crawl.start failed: {e}"))?;
+    wait_for_run_lifecycle(
+        &host,
+        WORKER_A,
+        spec.departing_run.as_str(),
+        "finished",
+        Duration::from_secs(2),
+    )
+    .await?;
+    wait_for_run_lifecycle(
+        &host,
+        WORKER_B,
+        spec.peer_b_run.as_str(),
+        "finished",
+        Duration::from_secs(2),
+    )
+    .await?;
+    attach_wall_state(
+        &spec.root,
+        WORKER_A,
+        &spec.departing_run,
+        &spec.moving_to_lead,
+    )?;
+    attach_wall_state(
+        &spec.root,
+        WORKER_A,
+        &spec.departing_run,
+        &spec.moving_to_peer_b,
+    )?;
+    spec.trigger_leave.notify_one();
+    spec.done_leave.notified().await;
+    wait_for_run_lifecycle(
+        &host,
+        LEAD,
+        spec.lead_run.as_str(),
+        "finished",
+        Duration::from_secs(3),
+    )
+    .await?;
+    Ok(())
+}
+
+fn run_three_member_partial_handoff(
+    crawl_id: &str,
+) -> (TestEnv, ThreeMemberPartialFixture, String) {
+    let env = TestEnv::new();
+    let root = env.folder().to_path_buf();
+    let start = env.start_time();
+    let fixture = pick_three_member_partial_domains(crawl_id);
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let subscriber =
+        tracing_subscriber::registry().with(model_trace(&[TARGET], move || writer.clone()));
+
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        let mut sim = Simulation::new(env.seed(), start);
+        let cluster = SimCluster::new(
+            LEAD,
+            &[LEAD, WORKER_A, WORKER_B],
+            Arc::new(|member, req_params| HandlePlan {
+                delay: if member == LEAD {
+                    Duration::from_millis(300)
+                } else {
+                    Duration::from_millis(5)
+                },
+                enqueue: Vec::new(),
+                record: json!({
+                    "url": req_params["crawl_request"]["url"],
+                    "member": member
+                }),
+            }),
+        );
+        let trigger_leave = Arc::new(Notify::new());
+        let done_leave = Arc::new(Notify::new());
+
+        spawn_idle_member_host(
+            &mut sim,
+            LEAD,
+            env.seed().wrapping_add(41),
+            &root,
+            &cluster,
+            4000,
+        );
+        spawn_idle_member_host(
+            &mut sim,
+            WORKER_B,
+            env.seed().wrapping_add(43),
+            &root,
+            &cluster,
+            4000,
+        );
+        spawn_departing_member_host(
+            &mut sim,
+            DepartingMemberSpec {
+                seed: env.seed().wrapping_add(42),
+                start,
+                root: root.clone(),
+                cluster: cluster.clone(),
+                departing_run: fixture.departing_run.clone(),
+                stops_to_plant: vec![
+                    fixture.moving_to_lead.clone(),
+                    fixture.moving_to_peer_b.clone(),
+                ],
+                trigger_leave: Arc::clone(&trigger_leave),
+                done_leave: Arc::clone(&done_leave),
+            },
+        );
+
+        let driver_spec = ThreeMemberDriverSpec {
+            root: root.clone(),
+            crawl_id: crawl_id.to_owned(),
+            lead_domain: fixture.lead_domain.clone(),
+            peer_b_domain: fixture.peer_b_domain.clone(),
+            moving_to_lead: fixture.moving_to_lead.clone(),
+            moving_to_peer_b: fixture.moving_to_peer_b.clone(),
+            lead_run: fixture.lead_run.clone(),
+            departing_run: fixture.departing_run.clone(),
+            peer_b_run: fixture.peer_b_run.clone(),
+            trigger_leave,
+            done_leave,
+        };
+        sim.client("driver", move |host: Host| {
+            drive_three_member_partial_handoff(host, driver_spec.clone())
+        });
+
+        sim.run()
+    });
+    outcome.expect("three-member partial handoff simulation succeeds");
+    let trace = String::from_utf8(captured.written()).unwrap();
+    (env, fixture, trace)
+}
+
+/// In a 3-member mid-crawl departure where 1 of 2 receivers (`lead`) is live
+/// and the other (`worker-b`) is finished, the live receiver acks and clears
+/// its domain from the source, the closed receiver returns `acked: false`
+/// without recording orphan stops or emitting `ack_handoff`, the source retains
+/// the un-acked domain's state, and `on_removal_drain` skips archival because
+/// only `1/2` domain moves succeeded (issue #4473 AC #2).
+#[test]
+fn closed_receiver_returns_unacked_preserves_source_and_skips_archival() {
+    let crawl_id = "sim-closed-rx-1";
+    let (env, fixture, trace) = run_three_member_partial_handoff(crawl_id);
+    let root = env.folder();
+
+    assert!(
+        RunIndex::read_refetch_stops_file(&per_major_run_index(root, LEAD), &fixture.lead_run)
+            .iter()
+            .any(|stop| stop.domain == fixture.moving_to_lead && stop.cause == "challenge"),
+        "live receiver must install refetch stop for its acked domain"
+    );
+    assert!(
+        RunIndex::read_refetch_stops_file(
+            &per_major_run_index(root, WORKER_B),
+            &fixture.peer_b_run
+        )
+        .is_empty(),
+        "closed receiver must not record orphan refetch stops"
+    );
+    let remaining_stops = RunIndex::read_refetch_stops_file(
+        &per_major_run_index(root, WORKER_A),
+        &fixture.departing_run,
+    );
+    assert!(
+        !remaining_stops
+            .iter()
+            .any(|stop| stop.domain == fixture.moving_to_lead),
+        "source must remove refetch stop for acked domain"
+    );
+    assert!(
+        remaining_stops
+            .iter()
+            .any(|stop| stop.domain == fixture.moving_to_peer_b && stop.cause == "challenge"),
+        "source must retain refetch stop for un-acked domain"
+    );
+
+    let departing_db = Connection::open(
+        per_major_runs(root, WORKER_A)
+            .join(fixture.departing_run.as_str())
+            .join("run.sqlite"),
+    )
+    .unwrap();
+    assert_eq!(
+        read_domain_state(&departing_db, &fixture.moving_to_lead, "wall_allowance").unwrap(),
+        None,
+        "source must remove partition_domain_state for acked domain"
+    );
+    assert_eq!(
+        read_domain_state(&departing_db, &fixture.moving_to_peer_b, "wall_allowance").unwrap(),
+        Some(json!({ "refetch_stopped": true })),
+        "source must retain partition_domain_state for un-acked domain"
+    );
+
+    assert_eq!(
+        domain_transitions_at_epoch(&trace, &fixture.moving_to_lead, 2),
+        vec![
+            "fence_domain",
+            "drain_inflight",
+            "send_handoff",
+            "ack_handoff",
+            "admit_domain",
+        ],
+        "acked domain must follow PartitionHandoff.tla exact sequence: {trace}"
+    );
+    assert_eq!(
+        domain_transitions_at_epoch(&trace, &fixture.moving_to_peer_b, 2),
+        vec!["fence_domain", "drain_inflight", "send_handoff"],
+        "un-acked domain must emit neither ack_handoff nor admit_domain: {trace}"
+    );
+    assert!(
+        !read_lead_departed_runs(root, crawl_id).contains(&fixture.departing_run),
+        "partial 1/2 removal drain must not archive departing Partition"
+    );
+}
+
+fn spawn_lead_member_added_host(
+    sim: &mut Simulation,
+    seed: u64,
+    root: &Path,
+    cluster: &SimCluster,
+    trigger_add: Arc<Notify>,
+    done_add: Arc<Notify>,
+) {
+    let host_root = root.to_path_buf();
+    let host_cluster = cluster.clone();
+    sim.host(LEAD, move |host: Host| {
+        let dir = host_root.join(LEAD);
+        let peer_cluster = host_cluster.clone();
+        let trigger = Arc::clone(&trigger_add);
+        let finished = Arc::clone(&done_add);
+        async move {
+            let running = start_member_host(LEAD, seed, dir, &host, peer_cluster.clone())
+                .await
+                .map_err(|e| format!("{e}"))?;
+            trigger.notified().await;
+            peer_cluster.add_member(WORKER_B);
+            let ctx = running.membership_context(&host);
+            for hook in running.hooks.iter() {
+                hook.on_member_added(
+                    WORKER_B.to_owned(),
+                    format!("{WORKER_B}:{PEER_PORT}"),
+                    ctx.clone(),
+                )
+                .await;
+            }
+            finished.notify_one();
+            host.clock().sleep(Duration::from_millis(1000)).await;
+            Ok(())
+        }
+    });
+}
+
+/// When `partition.drain_domains` fails during `on_member_added`, Lead must not
+/// send fallback `partition.activate_domain` or emit `admit_domain` on the
+/// joining Partition (issue #4473, ADR 0054).
+#[test]
+fn member_added_failed_drain_leaves_domain_fenced() {
+    let crawl_id = "sim-add-drain-err-1";
+    let env = TestEnv::new();
+    let root = env.folder().to_path_buf();
+    let start = env.start_time();
+    let fixture = pick_added_member_domains(crawl_id);
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let subscriber =
+        tracing_subscriber::registry().with(model_trace(&[TARGET], move || writer.clone()));
+
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        let mut sim = Simulation::new(env.seed(), start);
+        let cluster = SimCluster::new(
+            LEAD,
+            &[LEAD, WORKER_A],
+            Arc::new(|_, _| HandlePlan::default()),
+        );
+        let trigger_add = Arc::new(Notify::new());
+        let done_add = Arc::new(Notify::new());
+
+        spawn_lead_member_added_host(
+            &mut sim,
+            env.seed().wrapping_add(51),
+            &root,
+            &cluster,
+            Arc::clone(&trigger_add),
+            Arc::clone(&done_add),
+        );
+        spawn_idle_member_host(
+            &mut sim,
+            WORKER_A,
+            env.seed().wrapping_add(52),
+            &root,
+            &cluster,
+            3000,
+        );
+        spawn_idle_member_host(
+            &mut sim,
+            WORKER_B,
+            env.seed().wrapping_add(53),
+            &root,
+            &cluster,
+            3000,
+        );
+
+        let driver_root = root.clone();
+        let lead_domain = fixture.lead_domain.clone();
+        let moving_domain = fixture.moving_domain.clone();
+        let peer_a_run = fixture.peer_a_run.clone();
+        sim.client("driver", move |host: Host| {
+            let driver_root = driver_root.clone();
+            let trigger_add = Arc::clone(&trigger_add);
+            let done_add = Arc::clone(&done_add);
+            let lead_domain = lead_domain.clone();
+            let moving_domain = moving_domain.clone();
+            let peer_a_run = peer_a_run.clone();
+            async move {
+                host.clock().sleep(Duration::from_millis(25)).await;
+                let params = build_crawl_start_params(
+                    crawl_id,
+                    2,
+                    &[
+                        json!({ "url": format!("https://{lead_domain}/1"), "label": "page" }),
+                        json!({ "url": format!("https://{moving_domain}/1"), "label": "page" }),
+                    ],
+                    &[lead_domain.as_str(), moving_domain.as_str()],
+                    true,
+                );
+                let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", params)
+                    .await
+                    .map_err(|e| format!("crawl.start failed: {e}"))?;
+                host.clock().sleep(Duration::from_millis(40)).await;
+                let _ = peer_a_run;
+                corrupt_refetch_stops_table(&driver_root, WORKER_A)?;
+                trigger_add.notify_one();
+                done_add.notified().await;
+                Ok(())
+            }
+        });
+
+        sim.run()
+    });
+    outcome.expect("member-added failed drain simulation succeeds");
+    let trace = String::from_utf8(captured.written()).unwrap();
+    let transitions = domain_transitions_at_epoch(&trace, &fixture.moving_domain, 2);
+    assert!(
+        !transitions.iter().any(|step| step == "admit_domain"),
+        "failed drain must not activate or admit domain on joining member: {transitions:?}\n{trace}"
+    );
+    assert!(
+        !transitions.iter().any(|step| step == "ack_handoff"),
+        "failed drain must not emit ack_handoff: {transitions:?}\n{trace}"
+    );
+}
+
+struct HandoffSenderSpec {
+    seed: u64,
+    root: PathBuf,
+    cluster: SimCluster,
+    crawl_id: String,
+    moving_domain: String,
+    target_run: RunId,
+    source_run: RunId,
+    ready: Arc<Notify>,
+    done: Arc<Notify>,
+    err_code_slot: Arc<Mutex<Option<String>>>,
+}
+
+fn spawn_handoff_sender_host(sim: &mut Simulation, spec: HandoffSenderSpec) {
+    let HandoffSenderSpec {
+        seed,
+        root,
+        cluster,
+        crawl_id,
+        moving_domain,
+        target_run,
+        source_run,
+        ready,
+        done,
+        err_code_slot,
+    } = spec;
+    sim.host(WORKER_A, move |host: Host| {
+        let dir = root.join(WORKER_A);
+        let peer_cluster = cluster.clone();
+        let ready = Arc::clone(&ready);
+        let done = Arc::clone(&done);
+        let err_code_slot = Arc::clone(&err_code_slot);
+        let crawl_id_owned = crawl_id.clone();
+        let moving_domain = moving_domain.clone();
+        let target_run = target_run.clone();
+        let source_run = source_run.clone();
+        async move {
+            let running = start_member_host(WORKER_A, seed, dir, &host, peer_cluster)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            ready.notified().await;
+            let req = HandoffDomainRequest {
+                crawl_id: RunId::parse(&crawl_id_owned).unwrap(),
+                from_partition: 1,
+                from_member: WORKER_A.to_owned(),
+                to_partition: 0,
+                to_run_id: target_run,
+                to_member: LEAD.to_owned(),
+                map_epoch: 2,
+                sender_run_epoch: 1,
+                snapshot: DomainHandoffSnapshot {
+                    domain_key: moving_domain.clone(),
+                    pending: Vec::new(),
+                    seen_fingerprints: vec![format!("https://{moving_domain}/page-1")],
+                    domain_state: BTreeMap::new(),
+                },
+                refetch_stops: vec![TransferredRefetchStop {
+                    domain: moving_domain,
+                    first_stopped_ms: 1_700_000_000_000,
+                    last_run: source_run,
+                    cause: "challenge".to_owned(),
+                    project_file: None,
+                }],
+                adopted: false,
+            };
+            let res = GroupPeer::call_member_extension(
+                running.peer.as_ref(),
+                LEAD.to_owned(),
+                format!("{LEAD}:{PEER_PORT}"),
+                PEER_HANDOFF_DOMAIN.to_owned(),
+                serde_json::to_value(req).unwrap(),
+            )
+            .await;
+            if let Err(err) = res {
+                *err_code_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(err.code().to_owned());
+            }
+            done.notify_one();
+            host.clock().sleep(Duration::from_millis(500)).await;
+            Ok(())
+        }
+    });
 }
 
 /// A Run-index failure inside `record_transferred_refetch_stop` propagates as
@@ -1291,12 +2048,12 @@ fn handoff_domain_propagates_refetch_stop_write_failure() {
     let env = TestEnv::new();
     let root = env.folder().to_path_buf();
     let start = env.start_time();
-    let (lead_domain, worker_domain, lead_run, worker_run) = pick_two_member_domains(crawl_id);
+    let fixture = pick_two_member_domains(crawl_id);
     let captured = CapturedLog::default();
     let writer = captured.clone();
     let subscriber =
         tracing_subscriber::registry().with(model_trace(&[TARGET], move || writer.clone()));
-    let rpc_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let rpc_err_code: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let outcome = tracing::subscriber::with_default(subscriber, || {
         let mut sim = Simulation::new(env.seed(), start);
@@ -1305,127 +2062,59 @@ fn handoff_domain_propagates_refetch_stop_write_failure() {
             &[LEAD, WORKER_A],
             Arc::new(|_, _| HandlePlan::default()),
         );
-        let base_seed = env.seed();
         let ready = Arc::new(Notify::new());
         let done = Arc::new(Notify::new());
 
-        let root_lead = root.clone();
-        let c_lead = cluster.clone();
-        sim.host(LEAD, move |host: Host| {
-            let dir = root_lead.join(LEAD);
-            let c = c_lead.clone();
-            async move {
-                let _running = start_member_host(LEAD, base_seed.wrapping_add(31), dir, &host, c)
-                    .await
-                    .map_err(|e| format!("{e}"))?;
-                host.clock().sleep(Duration::from_millis(1500)).await;
-                Ok(())
-            }
-        });
+        spawn_idle_member_host(
+            &mut sim,
+            LEAD,
+            env.seed().wrapping_add(31),
+            &root,
+            &cluster,
+            1500,
+        );
+        spawn_handoff_sender_host(
+            &mut sim,
+            HandoffSenderSpec {
+                seed: env.seed().wrapping_add(32),
+                root: root.clone(),
+                cluster: cluster.clone(),
+                crawl_id: crawl_id.to_owned(),
+                moving_domain: fixture.peer_domain.clone(),
+                target_run: fixture.lead_run.clone(),
+                source_run: fixture.peer_run.clone(),
+                ready: Arc::clone(&ready),
+                done: Arc::clone(&done),
+                err_code_slot: Arc::clone(&rpc_err_code),
+            },
+        );
 
-        let root_a = root.clone();
-        let c_a = cluster.clone();
-        let ready_a = Arc::clone(&ready);
-        let done_a = Arc::clone(&done);
-        let err_slot = Arc::clone(&rpc_err);
-        let wd_a = worker_domain.clone();
-        let lr_a = lead_run.clone();
-        let wr_a = worker_run.clone();
-        sim.host(WORKER_A, move |host: Host| {
-            let dir = root_a.join(WORKER_A);
-            let c = c_a.clone();
-            let ready_a = Arc::clone(&ready_a);
-            let done_a = Arc::clone(&done_a);
-            let err_slot = Arc::clone(&err_slot);
-            let wd_a = wd_a.clone();
-            let lr_a = lr_a.clone();
-            let wr_a = wr_a.clone();
-            async move {
-                let running =
-                    start_member_host(WORKER_A, base_seed.wrapping_add(32), dir, &host, c)
-                        .await
-                        .map_err(|e| format!("{e}"))?;
-                ready_a.notified().await;
-                let req = HandoffDomainRequest {
-                    crawl_id: RunId::parse(crawl_id).unwrap(),
-                    from_partition: 1,
-                    from_member: WORKER_A.to_owned(),
-                    to_partition: 0,
-                    to_run_id: lr_a,
-                    to_member: LEAD.to_owned(),
-                    map_epoch: 2,
-                    sender_run_epoch: 1,
-                    snapshot: DomainHandoffSnapshot {
-                        domain_key: wd_a.clone(),
-                        pending: Vec::new(),
-                        seen_fingerprints: vec![format!("https://{wd_a}/page-1")],
-                        domain_state: BTreeMap::new(),
-                    },
-                    refetch_stops: vec![TransferredRefetchStop {
-                        domain: wd_a,
-                        first_stopped_ms: 1_700_000_000_000,
-                        last_run: wr_a,
-                        cause: "challenge".to_owned(),
-                        project_file: None,
-                    }],
-                    adopted: false,
-                };
-                let res = GroupPeer::call_member_extension(
-                    running.peer.as_ref(),
-                    LEAD.to_owned(),
-                    format!("{LEAD}:{PEER_PORT}"),
-                    PEER_HANDOFF_DOMAIN.to_owned(),
-                    serde_json::to_value(req).unwrap(),
-                )
-                .await;
-                if let Err(err) = res {
-                    *err_slot.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(err.to_string());
-                }
-                done_a.notify_one();
-                host.clock().sleep(Duration::from_millis(500)).await;
-                Ok(())
-            }
-        });
-
-        let root_drv = root.clone();
+        let driver_root = root.clone();
+        let lead_domain = fixture.lead_domain.clone();
+        let peer_domain = fixture.peer_domain.clone();
         sim.client("driver", move |host: Host| {
-            let root_drv = root_drv.clone();
+            let driver_root = driver_root.clone();
             let ready = Arc::clone(&ready);
             let done = Arc::clone(&done);
-            let ld = lead_domain.clone();
-            let wd = worker_domain.clone();
+            let lead_domain = lead_domain.clone();
+            let peer_domain = peer_domain.clone();
             async move {
                 host.clock().sleep(Duration::from_millis(25)).await;
-                let start_params = json!({
-                    "run_id": crawl_id,
-                    "partitions": 2,
-                    "seeds": [
-                        { "url": format!("https://{ld}/1"), "label": "page" },
-                        { "url": format!("https://{wd}/1"), "label": "page" }
+                let params = build_crawl_start_params(
+                    crawl_id,
+                    2,
+                    &[
+                        json!({ "url": format!("https://{lead_domain}/1"), "label": "page" }),
+                        json!({ "url": format!("https://{peer_domain}/1"), "label": "page" }),
                     ],
-                    "labels": { "page": {} },
-                    "datasets": [{ "name": "pages" }],
-                    "settings": {
-                        "fetch": { "tier": "http" },
-                        "frontier": { "learning": false },
-                        "crawl": {
-                            "keep_alive": true,
-                            "scope": { "strategy": "all" },
-                            "handler": { "concurrency": 1 }
-                        },
-                        "network": { "resolve": memory_resolve([ld.as_str(), wd.as_str()]) },
-                        "politeness": {
-                            "sharing": "run",
-                            "domain": { "concurrency": 1, "delay": 0 }
-                        }
-                    }
-                });
-                let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", start_params)
+                    &[lead_domain.as_str(), peer_domain.as_str()],
+                    true,
+                );
+                let _ = unary_member_rpc(host.owner(), LEAD, "crawl.start", params)
                     .await
                     .map_err(|e| format!("crawl.start failed: {e}"))?;
                 host.clock().sleep(Duration::from_millis(30)).await;
-                let conn = Connection::open(per_major_run_index(&root_drv, LEAD))
+                let conn = Connection::open(per_major_run_index(&driver_root, LEAD))
                     .map_err(|e| format!("open lead run-index: {e}"))?;
                 conn.execute_batch(
                     "CREATE TRIGGER fail_refetch_insert
@@ -1445,17 +2134,18 @@ fn handoff_domain_propagates_refetch_stop_write_failure() {
         sim.run()
     });
     outcome.expect("refetch stop error propagation simulation completes");
-    let err_msg = rpc_err
+    let err_code = rpc_err_code
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    assert!(
-        err_msg.is_some(),
-        "HandoffDomainHandler must return Err when record_transferred_refetch_stop fails"
+    assert_eq!(
+        err_code.as_deref(),
+        Some(ProtocolFailure::InternalError.name()),
+        "HandoffDomainHandler must return InternalError when record_transferred_refetch_stop fails"
     );
     let trace = String::from_utf8(captured.written()).unwrap();
     assert!(
-        !trace.contains("\"ack_handoff\""),
+        domain_transitions_at_epoch(&trace, &fixture.peer_domain, 2).is_empty(),
         "failed refetch stop write must not emit ack_handoff: {trace}"
     );
 }

@@ -195,14 +195,7 @@ impl CrawlRuntime {
         seeds: Vec<Seed>,
     ) -> Result<usize, CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
         let count = seeds.len();
         match live.asking.seeds(seeds, None).await {
@@ -229,14 +222,7 @@ impl CrawlRuntime {
     /// request already sent to the Run-state actor may still complete.
     pub async fn flush_run_state(&self, run_id: &RunId) -> Result<(), CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
         live.run.state().seal().await.map_err(|error| {
             CallError::protocol(
@@ -301,21 +287,12 @@ impl CrawlRuntime {
         domains: Vec<String>,
     ) -> Result<(), CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
-        live.asking.fence_domains(domains).await.map_err(|error| {
-            CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("failed to fence domains on `{run_id}`: {error}"),
-            )
-        })
+        live.asking
+            .fence_domains(domains)
+            .await
+            .map_err(|error| map_handoff_state_error(run_id, "fence domains", &error))
     }
 
     /// Fences `domains` on live Partition `run_id`, waits for their in-flight
@@ -360,21 +337,12 @@ impl CrawlRuntime {
     /// queued on the Partition actor may still complete.
     pub async fn seal_and_list_domains(&self, run_id: &RunId) -> Result<Vec<String>, CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
-        live.asking.seal_and_list_domains().await.map_err(|error| {
-            CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("failed to list domains on `{run_id}`: {error}"),
-            )
-        })
+        live.asking
+            .seal_and_list_domains()
+            .await
+            .map_err(|error| map_handoff_state_error(run_id, "list domains", &error))
     }
 
     /// Fences incoming `domains` on live Partition `run_id` until their
@@ -394,24 +362,12 @@ impl CrawlRuntime {
         domains: Vec<String>,
     ) -> Result<(), CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
         live.asking
             .hold_incoming_domains(domains)
             .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!("failed to hold incoming domains on `{run_id}`: {error}"),
-                )
-            })
+            .map_err(|error| map_handoff_state_error(run_id, "hold incoming domains", &error))
     }
 
     /// Installs one moving domain's pending URLs, seen fingerprints and
@@ -457,21 +413,12 @@ impl CrawlRuntime {
         domains: Vec<String>,
     ) -> Result<(), CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
-        live.asking.unfence_domains(domains).await.map_err(|error| {
-            CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("failed to unfence domains on `{run_id}`: {error}"),
-            )
-        })
+        live.asking
+            .unfence_domains(domains)
+            .await
+            .map_err(|error| map_handoff_state_error(run_id, "unfence domains", &error))
     }
 }
 
@@ -1727,7 +1674,11 @@ fn map_handoff_state_error(
     action: &str,
     error: &run_state::StateError,
 ) -> CallError {
-    if matches!(error, run_state::StateError::Closed) {
+    if matches!(
+        error,
+        run_state::StateError::Closed
+            | run_state::StateError::RunFile(goodfetch_engine::run_state::RunStateError::Closed)
+    ) {
         partition_not_live(run_id)
     } else {
         CallError::protocol(

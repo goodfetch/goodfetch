@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use goodfetch_crawl::partition::DomainHandoffSnapshot;
 use goodfetch_engine::run_state::run_row;
+use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::run::Lifecycle;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
@@ -60,6 +61,15 @@ pub(crate) enum EndedSourceError {
         #[source]
         source: serde_json::Error,
     },
+    /// The Partition was resumed (incrementing its run epoch) between export
+    /// and post-ack cleanup.
+    #[error("ended Partition run epoch changed from {expected} to {found}")]
+    EpochMismatch {
+        /// Run epoch observed when exporting the snapshot.
+        expected: u64,
+        /// Run epoch found in the run file during cleanup.
+        found: u64,
+    },
 }
 
 fn is_readonly_recovery(error: &rusqlite::Error) -> bool {
@@ -79,7 +89,7 @@ fn open_read_only(run_file: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn open_read_write_no_create(run_file: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open_read_write_no_create(run_file: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         run_file,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -93,15 +103,20 @@ fn run_cached_sql(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
     conn.prepare_cached(sql)?.execute([]).map(drop)
 }
 
-fn in_cached_txn<T>(
+pub(super) fn in_cached_txn<T, E: From<rusqlite::Error>>(
     conn: &Connection,
     begin_sql: &str,
-    work: impl FnOnce(&Connection) -> Result<T, EndedSourceError>,
-) -> Result<T, EndedSourceError> {
+    work: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E> {
     run_cached_sql(conn, begin_sql)?;
     match work(conn) {
         Ok(value) => {
-            run_cached_sql(conn, "COMMIT")?;
+            if let Err(error) = run_cached_sql(conn, "COMMIT") {
+                if !conn.is_autocommit() {
+                    let _ = run_cached_sql(conn, "ROLLBACK");
+                }
+                return Err(error.into());
+            }
             Ok(value)
         }
         Err(error) => {
@@ -203,6 +218,15 @@ fn export_domains_in_txn(
 /// (`SQLITE_READONLY_RECOVERY`), reopens read-write without `CREATE` and with
 /// `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so SQLite can recover the WAL without
 /// checkpointing on close.
+///
+/// # Errors
+///
+/// Returns [`EndedSourceError::NotEnded`] if the `run` row still reports
+/// `Lifecycle::Running`, [`EndedSourceError::UnfinishedWorkItems`] if any
+/// requested domain still has `pending` or `leased` rows,
+/// [`EndedSourceError::InvalidDomainStateJson`] on malformed
+/// `partition_domain_state.state_json`, or [`EndedSourceError::Sqlite`] on any
+/// SQLite open/query error.
 pub(crate) fn read_ended_domain_snapshots(
     run_file: &Path,
     domains: &[String],
@@ -211,14 +235,14 @@ pub(crate) fn read_ended_domain_snapshots(
         Ok(conn) => match export_domains_in_txn(&conn, domains) {
             Err(EndedSourceError::Sqlite(ref error)) if is_readonly_recovery(error) => {
                 drop(conn);
-                let rw = open_read_write_no_create(run_file)?;
-                export_domains_in_txn(&rw, domains)
+                let rw_conn = open_read_write_no_create(run_file)?;
+                export_domains_in_txn(&rw_conn, domains)
             }
             outcome => outcome,
         },
         Err(ref error) if is_readonly_recovery(error) => {
-            let rw = open_read_write_no_create(run_file)?;
-            export_domains_in_txn(&rw, domains)
+            let rw_conn = open_read_write_no_create(run_file)?;
+            export_domains_in_txn(&rw_conn, domains)
         }
         Err(error) => Err(EndedSourceError::Sqlite(error)),
     }
@@ -227,8 +251,19 @@ pub(crate) fn read_ended_domain_snapshots(
 /// Deletes only the transferred `(domain_key, area)` rows from
 /// `partition_domain_state` after a receiver acknowledges the handoff, leaving
 /// `visited` and non-transferred areas intact.
+///
+/// Checks inside the `BEGIN IMMEDIATE` transaction that `run.lifecycle` is not
+/// `Running` and `run.epoch` still matches `expected_run_epoch` so a concurrent
+/// `run.resume` cannot have its fresh domain state deleted by a stale cleanup.
+///
+/// # Errors
+///
+/// Returns [`EndedSourceError::NotEnded`] if the Partition is running again,
+/// [`EndedSourceError::EpochMismatch`] if `run.epoch` changed since export, or
+/// [`EndedSourceError::Sqlite`] if `run_file` cannot be opened or updated.
 pub(crate) fn remove_ended_domain_state(
     run_file: &Path,
+    expected_run_epoch: u64,
     domain_key: &str,
     areas: &[String],
 ) -> Result<usize, EndedSourceError> {
@@ -237,6 +272,17 @@ pub(crate) fn remove_ended_domain_state(
     }
     let conn = open_read_write_no_create(run_file)?;
     in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| {
+        let lifecycle = run_row::lifecycle(conn)?;
+        if lifecycle == Lifecycle::Running {
+            return Err(EndedSourceError::NotEnded { lifecycle });
+        }
+        let found = run_row::epoch(conn)?;
+        if found != expected_run_epoch {
+            return Err(EndedSourceError::EpochMismatch {
+                expected: expected_run_epoch,
+                found,
+            });
+        }
         let mut stmt = conn.prepare_cached(
             "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area = ?2",
         )?;
@@ -246,6 +292,41 @@ pub(crate) fn remove_ended_domain_state(
         }
         Ok(removed)
     })
+}
+
+/// Clears handed-off pending work items & per-domain state for `acked_domains`
+/// from the kept Partition `run.sqlite` in a single `BEGIN IMMEDIATE`
+/// transaction after `runs adopt` succeeds so repeating `runs adopt` is
+/// idempotent while un-acked domains remain intact.
+pub(super) fn mark_kept_partition_adopted(folder: &Path, acked_domains: &[String]) {
+    if acked_domains.is_empty() {
+        return;
+    }
+    let run_file = folder.join(RUN_FILE);
+    let outcome = open_read_write_no_create(&run_file).and_then(|conn| {
+        in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
+            let mut work_stmt = conn.prepare_cached(
+                "DELETE FROM work_items WHERE domain_key = ?1 AND status IN ('pending', 'leased')",
+            )?;
+            for domain_key in acked_domains {
+                work_stmt.execute([domain_key.as_str()])?;
+            }
+            let mut state_stmt =
+                conn.prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?;
+            for domain_key in acked_domains {
+                state_stmt.execute([domain_key.as_str()])?;
+            }
+            Ok(())
+        })
+    });
+    if let Err(error) = outcome {
+        tracing::warn!(
+            path = %run_file.display(),
+            acked_count = acked_domains.len(),
+            %error,
+            "failed marking adopted domains on kept Partition run file"
+        );
+    }
 }
 
 #[cfg(test)]

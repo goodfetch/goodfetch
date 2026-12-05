@@ -27,7 +27,9 @@ use crate::store::read_partition_membership;
 
 mod ended_source;
 
-pub(crate) use ended_source::{read_ended_domain_snapshots, remove_ended_domain_state};
+pub(crate) use ended_source::{
+    EndedSourceError, read_ended_domain_snapshots, remove_ended_domain_state,
+};
 
 /// Tracing target for `PartitionHandoff.tla` / `TracePartitionHandoff.tla`
 /// transitions (ADRs 0054 and 0060).
@@ -214,8 +216,9 @@ pub struct HandoffDomainRequest {
 pub struct HandoffDomainResponse {
     /// `true` once state (including any Wall allowance refetch stops) is
     /// durably installed on a live target Partition; `false` when the target
-    /// Partition is no longer live (nothing was written and the sender must
-    /// retain source state for `runs adopt`).
+    /// Partition is no longer live (nothing was written; ended sources retain
+    /// `partition_domain_state`, `visited`, and `refetch_stops` for
+    /// `runs adopt`, while live sources retain `refetch_stops` pending #4475).
     pub acked: bool,
     /// Map epoch confirmed by the new owner.
     pub map_epoch: u64,
@@ -544,36 +547,43 @@ pub fn read_domain_state(
 }
 
 /// Reads all distinct domain keys present in a Partition's run file
-/// (`work_items`, `partition_domain_state`).
+/// (`work_items`, `partition_domain_state`), propagating SQLite open or query
+/// errors so callers can fail closed instead of treating a read failure as an
+/// empty domain set.
+///
+/// # Errors
+///
+/// Returns any [`rusqlite::Error`] encountered while opening or querying
+/// `run_file`.
 #[expect(
     clippy::disallowed_methods,
     reason = "the Partition handoff store opens a one-off read-only connection for this offline read (ADR 0138)"
 )]
-pub fn distinct_domains_in_run_file(run_file: &Path) -> Vec<String> {
-    let Ok(conn) = Connection::open_with_flags(
+pub(crate) fn try_distinct_domains_in_run_file(run_file: &Path) -> rusqlite::Result<Vec<String>> {
+    let conn = Connection::open_with_flags(
         run_file,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return Vec::new();
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(5));
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
     let mut domains = BTreeSet::new();
-    if let Ok(mut stmt) = conn.prepare(
+    let mut work_stmt = conn.prepare(
         "SELECT DISTINCT domain_key FROM work_items WHERE domain_key IS NOT NULL AND domain_key <> ''",
-    ) && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for d in rows.flatten() {
-            domains.insert(d);
-        }
+    )?;
+    for domain in work_stmt.query_map([], |row| row.get::<_, String>(0))? {
+        domains.insert(domain?);
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT domain_key FROM partition_domain_state")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for d in rows.flatten() {
-            domains.insert(d);
-        }
+    let mut state_stmt = conn.prepare("SELECT DISTINCT domain_key FROM partition_domain_state")?;
+    for domain in state_stmt.query_map([], |row| row.get::<_, String>(0))? {
+        domains.insert(domain?);
     }
-    domains.into_iter().collect()
+    Ok(domains.into_iter().collect())
+}
+
+/// Reads all distinct domain keys present in a Partition's run file
+/// (`work_items`, `partition_domain_state`), returning an empty list if the
+/// file cannot be opened or queried.
+pub fn distinct_domains_in_run_file(run_file: &Path) -> Vec<String> {
+    try_distinct_domains_in_run_file(run_file).unwrap_or_default()
 }
 
 /// Exported offline Partition state read from a kept volume for `runs adopt`.
@@ -796,33 +806,6 @@ fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHan
     }
 }
 
-/// Clears handed-off pending work items & per-domain state for `acked_domains`
-/// from the kept Partition `run.sqlite` after `runs adopt` succeeds so
-/// repeating `runs adopt` is idempotent while un-acked domains remain intact.
-fn mark_kept_partition_adopted(folder: &Path, acked_domains: &[String]) {
-    if acked_domains.is_empty() {
-        return;
-    }
-    let run_file = folder.join(RUN_FILE);
-    if let Ok(conn) = Connection::open(&run_file) {
-        let _ = conn.busy_timeout(Duration::from_secs(5));
-        if let Ok(mut stmt) = conn.prepare_cached(
-            "DELETE FROM work_items WHERE domain_key = ?1 AND status IN ('pending', 'leased')",
-        ) {
-            for domain_key in acked_domains {
-                let _ = stmt.execute([domain_key.as_str()]);
-            }
-        }
-        if let Ok(mut stmt) =
-            conn.prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")
-        {
-            for domain_key in acked_domains {
-                let _ = stmt.execute([domain_key.as_str()]);
-            }
-        }
-    }
-}
-
 /// [`RunAdoptHook`] registered by `goodfetch-partitioned-crawl`: completes any
 /// Partition handoff that the removal drain grace period did not cover by
 /// handing the remaining domains (with their pending URLs, seen fingerprints,
@@ -941,13 +924,14 @@ impl RunAdoptHook for PartitionAdoptHook {
                     )
                 })?;
 
+            let total_snapshots = export.snapshots.len();
             let mut adopted = Vec::new();
             let mut handed_to_members = BTreeSet::new();
             let mut acked_domains = Vec::new();
             for snapshot in export.snapshots {
                 let domain_key = snapshot.domain_key.clone();
                 let stops = export.refetch_stops.remove(&domain_key).unwrap_or_default();
-                if let Some(run) = adopt_one_domain_snapshot(
+                match adopt_one_domain_snapshot(
                     &peer,
                     &export.crawl_id,
                     export.partition_index,
@@ -956,19 +940,28 @@ impl RunAdoptHook for PartitionAdoptHook {
                     snapshot,
                     stops,
                 )
-                .await?
+                .await
                 {
-                    acked_domains.push(domain_key);
-                    if handed_to_members.insert(run.run_id.clone()) {
-                        adopted.push(run);
+                    Ok(Some(run)) => {
+                        acked_domains.push(domain_key);
+                        if handed_to_members.insert(run.run_id.clone()) {
+                            adopted.push(run);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        ended_source::mark_kept_partition_adopted(&folder, &acked_domains);
+                        return Err(error);
                     }
                 }
             }
-            mark_kept_partition_adopted(&folder, &acked_domains);
-            Ok(AdoptHookOutcome::Handled {
-                adopted,
-                skipped: Vec::new(),
-            })
+            ended_source::mark_kept_partition_adopted(&folder, &acked_domains);
+            let skipped = if acked_domains.len() < total_snapshots {
+                vec![export.run_id.as_str().to_owned()]
+            } else {
+                Vec::new()
+            };
+            Ok(AdoptHookOutcome::Handled { adopted, skipped })
         })
     }
 }

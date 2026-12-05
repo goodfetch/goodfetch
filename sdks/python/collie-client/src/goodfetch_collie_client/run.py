@@ -20,7 +20,7 @@ import os
 import threading
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast
 
 import anyio
 
@@ -28,6 +28,7 @@ from goodfetch_collie_client._file_saving import save_file
 from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._once import Once
+from goodfetch_collie_client._opened import Opened
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.effect import (
     Effect,
@@ -57,7 +58,7 @@ from goodfetch_collie_client.generated.operations import (
     EXPERIMENTAL_OPERATIONS,
 )
 from goodfetch_collie_client.goodfetch_error import runtime_message
-from goodfetch_collie_client.handle import Subscription
+from goodfetch_collie_client.handle import AsyncOpens, Subscription
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.key_value_store import AsyncKeyValueStore, KeyValueStore
 from goodfetch_collie_client.listeners import (
@@ -91,8 +92,10 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.handle import (
         AsyncHandleHost,
         AsyncListener,
+        AsyncOpenedEvents,
         HandleHost,
         Listener,
+        Opens,
     )
     from goodfetch_collie_client.portal import PrivateLoop
 
@@ -537,7 +540,8 @@ class _AsyncHost(Generic[_Id]):
         params: BaseModel,
         event: str,
         payload: type[_Model],
-        listener: AsyncListener[_Model],
+        listener: AsyncListener[Any],
+        opens: AsyncOpens[Any, Any] | None = None,
     ) -> Subscription:
         """Sends `operation`, whose `event`s `listener` gets, after what came before.
 
@@ -545,7 +549,7 @@ class _AsyncHost(Generic[_Id]):
             ClosedError: The Run, the value or a value above it is closed.
             ListenerFailedError: A listener of the value, or above it, threw.
         """
-        listening = self._listening(operation, event, payload, listener)
+        listening = self._listening(operation, event, payload, listener, opens)
         subscribed = subscribe(
             self._connection, operation, _wire(params), listening, self.run.order
         )
@@ -595,7 +599,8 @@ class _AsyncHost(Generic[_Id]):
         operation: str,
         event: str,
         payload: type[_Model],
-        listener: AsyncListener[_Model],
+        listener: AsyncListener[Any],
+        opens: AsyncOpens[Any, Any] | None = None,
     ) -> Listening[_Model]:
         """What a listener of the value's `event` tells it, once the value is watched.
 
@@ -611,14 +616,17 @@ class _AsyncHost(Generic[_Id]):
             # The callback holds the scopes, never the host it watches.
             weakref.finalize(self, run.released, value).atexit = False
 
-        def failed(cause: Exception | BaseGoodfetchError) -> None:
+        def failed_event(cause: Exception | BaseGoodfetchError, thrower: str) -> None:
             error = ListenerFailedError(
-                f"{operation}: the listener of `{event}` threw, so it was removed",
+                f"{operation}: the listener of `{thrower}` threw, so it was removed",
                 fix="Fix the listener, then listen again with `on`.",
-                details={"event": event},
+                details={"event": thrower},
             )
             error.__cause__ = cause
             run.failed(_Failure(value, error))
+
+        def failed(cause: Exception | BaseGoodfetchError) -> None:
+            failed_event(cause, event)
 
         def ended(error: BaseGoodfetchError) -> None:
             # A call its Connection's close cancelled, or that stopped as its
@@ -631,7 +639,15 @@ class _AsyncHost(Generic[_Id]):
                 "%s: the listener of `%s` stopped", operation, event, exc_info=error
             )
 
-        return Listening(event, payload, listener, failed, ended)
+        if opens is None:
+            return Listening(event, payload, listener, failed, ended)
+
+        opened = Opened(opens.namespace, opens.id, failed_event)
+
+        def on_opened(opened_payload: _Model) -> Awaitable[None] | None:
+            return listener(opens.build(opened_payload, opened.open(opened_payload)))
+
+        return Listening(event, payload, on_opened, failed, ended, opened=opened)
 
 
 def _wire(params: BaseModel) -> dict[str, object]:
@@ -729,18 +745,27 @@ class _SyncHost(Generic[_Id]):
         params: BaseModel,
         event: str,
         payload: type[_Model],
-        listener: Listener[_Model],
+        listener: Listener[Any],
+        opens: Opens[Any, Any] | None = None,
     ) -> Subscription:
         """Sends `operation` on the private loop; `listener` runs on a worker thread.
 
         Never on the loop's thread, which reads every call's answer
         (ADR 0081).
         """
+        async_opens: AsyncOpens[Any, Any] | None = None
+        if opens is not None:
+            loop = self._loop
+
+            def build(opened_payload: object, events: AsyncOpenedEvents) -> object:
+                return opens.build(opened_payload, _SyncOpenedEvents(loop, events))
+
+            async_opens = AsyncOpens(opens.namespace, opens.id, build)
         return self._on_loop(
             operation,
             listener,
             lambda in_worker: self._host.listen(
-                operation, params, event, payload, in_worker
+                operation, params, event, payload, in_worker, async_opens
             ),
         )
 
@@ -770,30 +795,66 @@ class _SyncHost(Generic[_Id]):
     ) -> Subscription:
         """Calls `listen` on the private loop with `listener` run on a worker thread."""
 
-        async def in_worker(heard: _Model) -> None:
-            await anyio.to_thread.run_sync(listener, heard)
-
-        async def listening() -> Subscription:
-            return listen(in_worker)
-
-        try:
-            subscription = self._loop.call(listening)
-        except LoopStopped:
+        def stopped() -> Subscription:
             # Its Connection closed the Run before stopping the loop.
             raise self._host.run.closed_error(operation) from None
-        loop = self._loop
 
-        async def closing() -> None:
-            subscription.close()
+        return _listen_on_loop(self._loop, listener, listen, on_stopped=stopped)
 
-        def close() -> None:
-            try:
-                loop.call(closing)
-            except LoopStopped:
-                # Its Connection closed the Run, and the listener with it.
-                return
 
-        return Subscription(close)
+def _listen_on_loop(
+    loop: PrivateLoop,
+    listener: Listener[_Model],
+    listen: Callable[[AsyncListener[_Model]], Subscription],
+    *,
+    on_stopped: Callable[[], Subscription],
+) -> Subscription:
+    """Calls `listen` on `loop` with `listener` run on a worker thread."""
+
+    async def in_worker(heard: _Model) -> None:
+        await anyio.to_thread.run_sync(listener, heard)
+
+    async def listening() -> Subscription:
+        return listen(in_worker)
+
+    try:
+        subscription = loop.call(listening)
+    except LoopStopped:
+        return on_stopped()
+
+    async def closing() -> None:
+        subscription.close()
+
+    def close() -> None:
+        try:
+            loop.call(closing)
+        except LoopStopped:
+            # Its Connection closed the Run, and the listener with it.
+            return
+
+    return Subscription(close)
+
+
+class _SyncOpenedEvents:
+    """Adapts an opened value's async events for sync listeners on worker threads."""
+
+    def __init__(self, loop: PrivateLoop, events: AsyncOpenedEvents) -> None:
+        self._loop = loop
+        self._events = events
+
+    def listen(
+        self,
+        event: str,
+        payload: type[_Model],
+        listener: Listener[_Model],
+    ) -> Subscription:
+        """Registers `listener` on the private loop; it runs on a worker thread."""
+        return _listen_on_loop(
+            self._loop,
+            listener,
+            lambda in_worker: self._events.listen(event, payload, in_worker),
+            on_stopped=lambda: Subscription(lambda: None),
+        )
 
 
 _held: weakref.WeakKeyDictionary[AsyncRun, tuple[_AsyncHost[RunId], RunStarted]] = (

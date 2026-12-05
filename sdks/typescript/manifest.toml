@@ -896,6 +896,15 @@ form = "runtime"
 [[member]]
 package = "@goodfetch/collie-client/runtime"
 receiver = "(module)"
+member = "timeoutOf"
+entry = "none"
+reason = "Checks a call or Run start's `timeout` before anything is sent, rejecting zero, negative or non-integer values with `setting_invalid` (ADR 0080)."
+words = ["timeout", "of"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
 member = "holdInRealm"
 entry = "none"
 reason = "Refuses a Product's Connection value to other realms (ADR 0081)."

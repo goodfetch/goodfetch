@@ -3107,6 +3107,24 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1120
+title = "As a developer, I want one `Foxhound` connection for the service's life and a Run per call, the `Crawl` declared once at module load in TypeScript and Python and per call in Rust, so that two concurrent calls share no Frontier, Dataset or Session (ADRs 0078, 0093; P22)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1121
+title = "As a developer, I want a caller's disconnect to end `finish()`'s wait through the call's `signal` (TypeScript), a cancelled task (Python) or a dropped future (Rust), and leaving the scope to close the Run, which stops it at a Checkpoint and closes its Sessions without blocking, a `tracing` warning marking an unclosed Rust Run, so that nothing outlives the caller (ADRs 0078, 0080, 0102; P06, P23)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1122
 title = "As a developer, I want the library's logs to go to the `logger` I pass (TypeScript: no logger means off), to Python's `goodfetch` loggers with a `NullHandler`, and to Rust's `goodfetch::` `tracing` targets, with the engine's stderr re-emitted and the per-connection level read at `connect()`, so that nothing reaches standard output (ADR 0078; P44, G4)."
 milestone = "M2 Client surfaces"
@@ -3163,6 +3181,42 @@ status = "active"
 id = 1117
 title = "As a developer, I want a test engine to have no Model provider unless I register one, a model call failing `model_not_configured`, `settings: { plan: { frozen: true } }` to fail a missing step with `plan_step_missing`, and the Scripted model's `scriptedExtraction(data)` to answer an extraction, so that no test calls a real model (ADRs 0091, 0105; P03)."
 milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1124
+title = "As a developer in a notebook, I want the async client to run on the notebook's own loop and the sync client on a private thread that works inside a running loop, so that a cell can `await` a crawl (ADRs 0078, 0081; P05)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1125
+title = "As a developer behind a pre-fork server, I want a Connection used in a child process to fail `connection_forked` and a Python value used from another loop or thread to fail `event_loop_mismatch`, each with a `fix`, so that I connect in the child process (ADRs 0078, 0081; P05)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1128
+title = "As a developer, I want a call's `timeout`, `limits` and `signal` to bound one request's crawl, so that a slow site cannot hold a request open past my timeout or Limits (ADRs 0080, 0102; P08)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1129
+title = "As a developer calling a Daemon or Goodfetch Cloud from a service, I want closing my `Foxhound` to disconnect without stopping the engine and closing an Attached engine's connection to stop it, so that a service's restart never stops a shared engine (ADRs 0049, 0078)."
+milestone = "M2 Client surfaces"
 journey = false
 not_journey = "part"
 product = "foxhound"

@@ -837,6 +837,23 @@ impl StartCrawl {
         }
     }
 
+    /// Bounds how long the Run may last, as [`crate::StartCrawl::timeout`] does.
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self {
+            start: self.start.timeout(timeout),
+            ..self
+        }
+    }
+
+    /// Lets the Run last as long as it takes, as
+    /// [`crate::StartCrawl::no_timeout`] does.
+    pub fn no_timeout(self) -> Self {
+        Self {
+            start: self.start.no_timeout(),
+            ..self
+        }
+    }
+
     /// Sets the Run's own settings, as [`crate::StartCrawl::settings`]
     /// does.
     pub fn settings(self, settings: Settings) -> Self {

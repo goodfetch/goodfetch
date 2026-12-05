@@ -5085,6 +5085,14 @@ class CrawlStartParams(BaseModel):
     """The Run's settings, nested by key: the run layer (ADR 0083)."""
     tags: Tags | None = None
     """The Run's opaque tags."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the Run may last, in milliseconds, at least 1, as
+    `timeout.run` for this Run (ADR 0080): absent for the setting's
+    value, `null` for none. Past it, the Run checkpoints and stops at
+    its next safe point, resumable; a start that resumes it counts its
+    own on a fresh clock (ADR 0102).
+    """
 
 
 class DatasetPageParams(BaseModel):

@@ -18,6 +18,7 @@ use goodfetch_crawl::partition::{
     DomainHandoffSnapshot, ForwardedItem, PartitionRouter, PartitionStartOptions,
 };
 use goodfetch_dataset::Query;
+use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{run_id, run_layer, settings_error};
 use goodfetch_engine::settings::Opening;
 use goodfetch_engine::tasks::BlockingThreads;
@@ -50,7 +51,7 @@ use goodfetch_protocol::run::{
     RunStarted, RunStopParams, RunUsage, StartedAs,
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
-use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE};
+use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, TIMEOUT_RUN};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -2572,6 +2573,9 @@ async fn start_partitioned_crawl(
 ) -> Result<CrawlStarted, CallError> {
     state.remember_store_path(&context);
     let requested_run_id = run_id(params.run_id.as_deref())?;
+    if let Some(Some(millis)) = params.timeout {
+        let _ = Deadline::argument(&TIMEOUT_RUN, millis)?;
+    }
     let peer = context.engine().group_peer();
 
     let resolved = open_settings_for_check(&params, &context).await?;

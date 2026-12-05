@@ -1020,6 +1020,7 @@ fn start_params(seeds: Vec<SeedRequest>) -> Result<CrawlStartParams, Error> {
         settings: serde_json::Map::new(),
         project: None,
         limits: Vec::new(),
+        timeout: None,
         recording: None,
         recording_bytes: None,
         detached: false,

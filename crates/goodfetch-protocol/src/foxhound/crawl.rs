@@ -412,6 +412,18 @@ pub struct CrawlStartParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub limits: Vec<RunLimit>,
+    /// How long the Run may last, in milliseconds, at least 1, as
+    /// `timeout.run` for this Run (ADR 0080): absent for the setting's
+    /// value, `null` for none. Past it, the Run checkpoints and stops at
+    /// its next safe point, resumable; a start that resumes it counts its
+    /// own on a fresh clock (ADR 0102).
+    #[serde(
+        default,
+        deserialize_with = "crate::settings::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.run"))]
+    pub timeout: Option<Option<u64>>,
     /// The Response recording the crawl replays or records (ADR 0105).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]

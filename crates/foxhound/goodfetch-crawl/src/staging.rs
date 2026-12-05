@@ -238,6 +238,13 @@ impl SetAside {
         self.0.records.records()
     }
 
+    /// Mutable access to the staged Records, rejections and drops for
+    /// in-place `before_record_commit` Hook processing (ADRs 0103, 0104,
+    /// 0140 F4).
+    pub(crate) fn records_mut(&mut self) -> &mut Checked {
+        &mut self.0.records
+    }
+
     /// The Frontier identities of the requests the attempt staged.
     pub(crate) fn enqueues(&self) -> BTreeSet<String> {
         enqueues_of(&self.0.staged)

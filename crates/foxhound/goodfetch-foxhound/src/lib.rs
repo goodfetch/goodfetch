@@ -58,8 +58,8 @@ pub use crawl::{
     BeforeRequestContext, Crawl, CrawlCall, CrawlContext, CrawlRun, CrawlRunView, CrawlTarget,
     Dataset, DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks, Export, ExportDataset,
     HookOn, KeptResponse, Label, LabelDeclaration, LinkPayload, PageHookContext,
-    ReadFailedRequests, ReadOutcomes, ReadRecords, ReadRejectedRecords, RecordHookOn, RetryFailed,
-    Seed, StartCrawl,
+    ReadFailedRequests, ReadOutcomes, ReadRecords, ReadRejectedRecords, RecordHookOn,
+    RequestChange, ResponseChange, RetryFailed, Seed, StartCrawl,
 };
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};

@@ -6,6 +6,8 @@
 //! staged with its attempt and written inside the write that commits it,
 //! so a discarded attempt's rejections never enter the table.
 
+use std::collections::BTreeMap;
+
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_protocol::foxhound::dataset::{RecordData, RecordIssue};
 use goodfetch_protocol::foxhound::outcomes::DatasetRecords;
@@ -23,6 +25,23 @@ pub struct Rejection {
     pub(crate) data: RecordData,
     /// Why.
     pub(crate) why: Why,
+}
+
+impl Rejection {
+    /// A Record rejected explicitly by a `before_record_commit` Hook via
+    /// `reject(reason)` (ADRs 0103 and 0104).
+    #[must_use]
+    pub fn from_hook(dataset: String, data: RecordData, reason: String, hook: String) -> Self {
+        Self {
+            dataset,
+            data,
+            why: Why {
+                reason,
+                issues: Vec::new(),
+                hook: Some(hook),
+            },
+        }
+    }
 }
 
 /// Why a Record was rejected, as the `rejection` column keeps it.
@@ -77,6 +96,7 @@ pub(crate) fn write(
                 committed: 0,
                 dropped: 0,
                 rejected: 1,
+                dropped_by_reason: BTreeMap::new(),
             }),
         }
     }

@@ -12,6 +12,7 @@
 //! [`Query`] takes, in number order: the one query a reader, an Export and
 //! a Sink share, which [`Pages`] reads a page at a time.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -37,6 +38,10 @@ pub struct Checked {
     /// Record's position: none for a Dataset with no schema.
     schema_hashes: Vec<Option<Arc<str>>>,
     rejected: Vec<Rejection>,
+    /// Records dropped by `before_record_commit` Hooks, grouped per Dataset
+    /// and reason (ADRs 0103 and 0104): counted in outcomes and the Run
+    /// report, never stored.
+    dropped: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 impl Checked {
@@ -48,6 +53,7 @@ impl Checked {
             records,
             schema_hashes,
             rejected: Vec::new(),
+            dropped: BTreeMap::new(),
         }
     }
 
@@ -63,17 +69,62 @@ impl Checked {
         }
     }
 
-    /// Puts `later`'s Records and rejections after these.
+    /// Puts `later`'s Records, rejections and drops after these.
     pub fn append(&mut self, mut later: Self) {
         self.records.append(&mut later.records);
         self.schema_hashes.append(&mut later.schema_hashes);
         self.rejected.append(&mut later.rejected);
+        for (dataset, reasons) in later.dropped {
+            let entry = self.dropped.entry(dataset).or_default();
+            for (reason, count) in reasons {
+                *entry.entry(reason).or_insert(0) += count;
+            }
+        }
     }
 
     /// The Records, in order.
     #[must_use]
     pub fn records(&self) -> &[PushedRecord] {
         &self.records
+    }
+
+    /// Takes the staged Records and their schema hashes out for in-place
+    /// `before_record_commit` Hook processing without copying their data
+    /// (ADR 0140, F4).
+    pub fn take_staged(&mut self) -> (Vec<PushedRecord>, Vec<Option<Arc<str>>>) {
+        (
+            std::mem::take(&mut self.records),
+            std::mem::take(&mut self.schema_hashes),
+        )
+    }
+
+    /// Puts the kept Records and their schema hashes back after
+    /// `before_record_commit` Hook processing.
+    pub fn restore_staged(
+        &mut self,
+        records: Vec<PushedRecord>,
+        schema_hashes: Vec<Option<Arc<str>>>,
+    ) {
+        debug_assert_eq!(records.len(), schema_hashes.len());
+        self.records = records;
+        self.schema_hashes = schema_hashes;
+    }
+
+    /// Records a staged Record dropped by a `before_record_commit` Hook
+    /// under `reason` (ADRs 0103 and 0104).
+    pub fn record_drop(&mut self, dataset: &str, reason: String) {
+        *self
+            .dropped
+            .entry(dataset.to_owned())
+            .or_default()
+            .entry(reason)
+            .or_insert(0) += 1;
+    }
+
+    /// Adds a staged Record rejection from a `before_record_commit` Hook
+    /// (ADRs 0103 and 0104).
+    pub fn record_rejection(&mut self, rejection: Rejection) {
+        self.rejected.push(rejection);
     }
 }
 
@@ -175,6 +226,7 @@ pub fn commit(
                 committed: 1,
                 dropped: 0,
                 rejected: 0,
+                dropped_by_reason: BTreeMap::new(),
             }),
         }
     }
@@ -185,6 +237,30 @@ pub fn commit(
         masks,
         &mut counted,
     )?;
+    for (dataset, reasons) in &records.dropped {
+        let total: u64 = reasons.values().sum();
+        if total == 0 {
+            continue;
+        }
+        match counted
+            .iter_mut()
+            .find(|counted| counted.dataset == *dataset)
+        {
+            Some(counted) => {
+                counted.dropped += total;
+                for (reason, count) in reasons {
+                    *counted.dropped_by_reason.entry(reason.clone()).or_insert(0) += count;
+                }
+            }
+            None => counted.push(DatasetRecords {
+                dataset: dataset.clone(),
+                committed: 0,
+                dropped: total,
+                rejected: 0,
+                dropped_by_reason: reasons.clone(),
+            }),
+        }
+    }
     Ok(counted)
 }
 

@@ -19,7 +19,8 @@ import base64
 import inspect
 import threading
 import weakref
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -27,6 +28,7 @@ from typing import (
     Literal,
     NoReturn,
     Protocol,
+    TypedDict,
     TypeVar,
     cast,
     final,
@@ -38,6 +40,9 @@ from goodfetch_collie_client.generated.errors import HookDuplicateError
 from goodfetch_collie_client.generated.models import (
     KeyValueStoreAttempt,
     PageResponse,
+    SecretHeader,
+    SecretHeader1,
+    SecretHeader2,
 )
 from goodfetch_collie_client.generated.models import Locator as LocatorId
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
@@ -98,7 +103,6 @@ if TYPE_CHECKING:
         Awaitable,
         Callable,
         Iterable,
-        Mapping,
         Sequence,
     )
     from datetime import timedelta
@@ -126,7 +130,11 @@ if TYPE_CHECKING:
         MatchedLink,
         RejectedRecord,
     )
-    from goodfetch_foxhound.generated.open_values import CrawlHookStage, FetchTier
+    from goodfetch_foxhound.generated.open_values import (
+        BlockCause,
+        CrawlHookStage,
+        FetchTier,
+    )
     from goodfetch_foxhound.generated.operations import (
         AsyncFoxhoundOperations,
         FoxhoundOperations,
@@ -152,6 +160,8 @@ __all__ = [
     "DatasetRecord",
     "Label",
     "PageHookContext",
+    "RequestChange",
+    "ResponseChange",
     "seed",
     "sitemap",
 ]
@@ -248,6 +258,41 @@ class CrawlRequest(Generic[P]):
     """Its HTTP body as enqueued, if any (ADR 0093)."""
 
 
+class RequestChange(TypedDict, total=False):
+    """What a `before_request` Hook returns to change the request (ADRs 0092, 0104)."""
+
+    url: str
+    headers: Mapping[str, str | SecretHeader | SecretHeader1 | SecretHeader2 | None]
+    secret_headers: Mapping[str, SecretHeader | SecretHeader1 | SecretHeader2]
+
+
+class ResponseChange(TypedDict, total=False):
+    """What an `after_response` Hook returns to replace the response body (ADR 0104)."""
+
+    body: str | bytes
+
+
+class HookEndedError(Exception):
+    """Internal sentinel raised by a Hook's non-returning ending call."""
+
+
+@dataclass
+class HookEnding:
+    """Records a Hook's ending call (`skip`, `block`, `retry`, `drop`, `reject`)."""
+
+    wire: dict[str, object] | None = None
+    reason: str | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def end(self, wire: dict[str, object], reason: str) -> NoReturn:
+        """Records `wire` if not yet ended and aborts Hook execution."""
+        with self._lock:
+            if self.wire is None:
+                self.wire = wire
+                self.reason = reason
+        raise HookEndedError
+
+
 @final
 class AsyncBeforeRequestContext(Generic[P]):
     """Context given to an async `before_request` Hook in code (ADR 0104)."""
@@ -258,12 +303,14 @@ class AsyncBeforeRequestContext(Generic[P]):
         run: AsyncAttemptRun,
         tier: FetchTier | None,
         previous_error: AttemptError | None,
+        ending: HookEnding | None = None,
     ) -> None:
-        """Takes the request, attempt-bound Run, tier and previous error."""
+        """Takes the request, attempt-bound Run, tier, previous error and ending."""
         self._request = request
         self._run = run
         self._tier = tier
         self._previous_error = previous_error
+        self._ending = ending or HookEnding()
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -284,6 +331,10 @@ class AsyncBeforeRequestContext(Generic[P]):
         """The error of the attempt before; `None` on the first attempt."""
         return self._previous_error
 
+    def skip(self, message: str) -> NoReturn:
+        """Ends the request `skipped` with reason `hook` and `message` (ADR 0104)."""
+        self._ending.end({"kind": "skip", "message": message}, "skipped")
+
 
 @final
 class BeforeRequestContext(Generic[P]):
@@ -295,12 +346,14 @@ class BeforeRequestContext(Generic[P]):
         run: AttemptRun,
         tier: FetchTier | None,
         previous_error: AttemptError | None,
+        ending: HookEnding | None = None,
     ) -> None:
-        """Takes the request, attempt-bound Run, tier and previous error."""
+        """Takes the request, attempt-bound Run, tier, previous error and ending."""
         self._request = request
         self._run = run
         self._tier = tier
         self._previous_error = previous_error
+        self._ending = ending or HookEnding()
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -321,6 +374,10 @@ class BeforeRequestContext(Generic[P]):
         """The error of the attempt before; `None` on the first attempt."""
         return self._previous_error
 
+    def skip(self, message: str) -> NoReturn:
+        """Ends the request `skipped` with reason `hook` and `message` (ADR 0104)."""
+        self._ending.end({"kind": "skip", "message": message}, "skipped")
+
 
 @final
 class AsyncAfterResponseContext(Generic[P]):
@@ -332,12 +389,14 @@ class AsyncAfterResponseContext(Generic[P]):
         run: AsyncAttemptRun,
         tier: FetchTier | None,
         response: AsyncResponse,
+        ending: HookEnding | None = None,
     ) -> None:
-        """Takes the request, attempt-bound Run, tier and final response."""
+        """Takes the request, attempt-bound Run, tier, final response and ending."""
         self._request = request
         self._run = run
         self._tier = tier
         self._response = response
+        self._ending = ending or HookEnding()
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -358,6 +417,17 @@ class AsyncAfterResponseContext(Generic[P]):
         """The final response after redirects."""
         return self._response
 
+    def block(self, cause: BlockCause, message: str | None = None) -> NoReturn:
+        """Ends the attempt `blocked` with `cause` and optional `message` (ADR 0104)."""
+        wire: dict[str, object] = {"kind": "block", "cause": cause}
+        if message is not None:
+            wire["message"] = message
+        self._ending.end(wire, "blocked")
+
+    def retry(self, message: str) -> NoReturn:
+        """Ends the attempt with `retry_requested` and `message` (ADR 0104)."""
+        self._ending.end({"kind": "retry", "message": message}, "retry_requested")
+
 
 @final
 class AfterResponseContext(Generic[P]):
@@ -369,12 +439,14 @@ class AfterResponseContext(Generic[P]):
         run: AttemptRun,
         tier: FetchTier | None,
         response: Response,
+        ending: HookEnding | None = None,
     ) -> None:
-        """Takes the request, attempt-bound Run, tier and final response."""
+        """Takes the request, attempt-bound Run, tier, final response and ending."""
         self._request = request
         self._run = run
         self._tier = tier
         self._response = response
+        self._ending = ending or HookEnding()
 
     @property
     def request(self) -> CrawlRequest[P]:
@@ -394,6 +466,17 @@ class AfterResponseContext(Generic[P]):
     def response(self) -> Response:
         """The final response after redirects."""
         return self._response
+
+    def block(self, cause: BlockCause, message: str | None = None) -> NoReturn:
+        """Ends the attempt `blocked` with `cause` and optional `message` (ADR 0104)."""
+        wire: dict[str, object] = {"kind": "block", "cause": cause}
+        if message is not None:
+            wire["message"] = message
+        self._ending.end(wire, "blocked")
+
+    def retry(self, message: str) -> NoReturn:
+        """Ends the attempt with `retry_requested` and `message` (ADR 0104)."""
+        self._ending.end({"kind": "retry", "message": message}, "retry_requested")
 
 
 @final
@@ -494,12 +577,14 @@ class AsyncBeforeRecordCommitContext(Generic[R]):
         run: AsyncAttemptRun,
         dataset: str,
         record: R,
+        ending: HookEnding | None = None,
     ) -> None:
-        """Takes the request, attempt-bound Run, Dataset name and Record."""
+        """Takes the request, attempt-bound Run, Dataset name, Record and ending."""
         self._request = request
         self._run = run
         self._dataset = dataset
         self._record = record
+        self._ending = ending or HookEnding()
 
     @property
     def request(self) -> CrawlRequest[object]:
@@ -521,6 +606,14 @@ class AsyncBeforeRecordCommitContext(Generic[R]):
         """The Record about to commit, typed by the Hook's Dataset scope."""
         return self._record
 
+    def drop(self, reason: str) -> NoReturn:
+        """Drops this Record under `reason`, counted in the report (ADR 0104)."""
+        self._ending.end({"kind": "drop", "reason": reason}, "dropped")
+
+    def reject(self, reason: str) -> NoReturn:
+        """Rejects this Record under `reason` into the rejection table (ADR 0104)."""
+        self._ending.end({"kind": "reject", "reason": reason}, "rejected")
+
 
 @final
 class BeforeRecordCommitContext(Generic[R]):
@@ -532,12 +625,14 @@ class BeforeRecordCommitContext(Generic[R]):
         run: AttemptRun,
         dataset: str,
         record: R,
+        ending: HookEnding | None = None,
     ) -> None:
-        """Takes the request, attempt-bound Run, Dataset name and Record."""
+        """Takes the request, attempt-bound Run, Dataset name, Record and ending."""
         self._request = request
         self._run = run
         self._dataset = dataset
         self._record = record
+        self._ending = ending or HookEnding()
 
     @property
     def request(self) -> CrawlRequest[object]:
@@ -558,6 +653,14 @@ class BeforeRecordCommitContext(Generic[R]):
     def record(self) -> R:
         """The Record about to commit, typed by the Hook's Dataset scope."""
         return self._record
+
+    def drop(self, reason: str) -> NoReturn:
+        """Drops this Record under `reason`, counted in the report (ADR 0104)."""
+        self._ending.end({"kind": "drop", "reason": reason}, "dropped")
+
+    def reject(self, reason: str) -> NoReturn:
+        """Rejects this Record under `reason` into the rejection table (ADR 0104)."""
+        self._ending.end({"kind": "reject", "reason": reason}, "rejected")
 
 
 def retry_requested_error(message: str) -> RetryRequestedError:
@@ -2425,8 +2528,12 @@ class AsyncCrawl(_Declaration):
     @overload
     def before_request(
         self,
-        fn: Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]],
-    ) -> Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]]: ...
+        fn: Callable[
+            [AsyncBeforeRequestContext[object]], Awaitable[RequestChange | None]
+        ],
+    ) -> Callable[
+        [AsyncBeforeRequestContext[object]], Awaitable[RequestChange | None]
+    ]: ...
     @overload
     def before_request(
         self,
@@ -2434,8 +2541,8 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[P]],
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AsyncBeforeRequestContext[P]], Awaitable[None]]],
-        Callable[[AsyncBeforeRequestContext[P]], Awaitable[None]],
+        [Callable[[AsyncBeforeRequestContext[P]], Awaitable[RequestChange | None]]],
+        Callable[[AsyncBeforeRequestContext[P]], Awaitable[RequestChange | None]],
     ]: ...
     @overload
     def before_request(
@@ -2444,12 +2551,17 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]]],
-        Callable[[AsyncBeforeRequestContext[object]], Awaitable[None]],
+        [
+            Callable[
+                [AsyncBeforeRequestContext[object]], Awaitable[RequestChange | None]
+            ]
+        ],
+        Callable[[AsyncBeforeRequestContext[object]], Awaitable[RequestChange | None]],
     ]: ...
     def before_request(
         self,
-        fn: Callable[[AsyncBeforeRequestContext[Any]], Awaitable[None]] | None = None,
+        fn: Callable[[AsyncBeforeRequestContext[Any]], Awaitable[RequestChange | None]]
+        | None = None,
         *,
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
@@ -2457,8 +2569,12 @@ class AsyncCrawl(_Declaration):
         """Declares an async `before_request` Hook, returning it unchanged."""
 
         def attach(
-            hook: Callable[[AsyncBeforeRequestContext[Any]], Awaitable[None]],
-        ) -> Callable[[AsyncBeforeRequestContext[Any]], Awaitable[None]]:
+            hook: Callable[
+                [AsyncBeforeRequestContext[Any]], Awaitable[RequestChange | None]
+            ],
+        ) -> Callable[
+            [AsyncBeforeRequestContext[Any]], Awaitable[RequestChange | None]
+        ]:
             self._add_hook("before_request", hook, labels, None, name)
             return hook
 
@@ -2467,8 +2583,12 @@ class AsyncCrawl(_Declaration):
     @overload
     def after_response(
         self,
-        fn: Callable[[AsyncAfterResponseContext[object]], Awaitable[None]],
-    ) -> Callable[[AsyncAfterResponseContext[object]], Awaitable[None]]: ...
+        fn: Callable[
+            [AsyncAfterResponseContext[object]], Awaitable[ResponseChange | None]
+        ],
+    ) -> Callable[
+        [AsyncAfterResponseContext[object]], Awaitable[ResponseChange | None]
+    ]: ...
     @overload
     def after_response(
         self,
@@ -2476,8 +2596,8 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[P]],
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AsyncAfterResponseContext[P]], Awaitable[None]]],
-        Callable[[AsyncAfterResponseContext[P]], Awaitable[None]],
+        [Callable[[AsyncAfterResponseContext[P]], Awaitable[ResponseChange | None]]],
+        Callable[[AsyncAfterResponseContext[P]], Awaitable[ResponseChange | None]],
     ]: ...
     @overload
     def after_response(
@@ -2486,12 +2606,17 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AsyncAfterResponseContext[object]], Awaitable[None]]],
-        Callable[[AsyncAfterResponseContext[object]], Awaitable[None]],
+        [
+            Callable[
+                [AsyncAfterResponseContext[object]], Awaitable[ResponseChange | None]
+            ]
+        ],
+        Callable[[AsyncAfterResponseContext[object]], Awaitable[ResponseChange | None]],
     ]: ...
     def after_response(
         self,
-        fn: Callable[[AsyncAfterResponseContext[Any]], Awaitable[None]] | None = None,
+        fn: Callable[[AsyncAfterResponseContext[Any]], Awaitable[ResponseChange | None]]
+        | None = None,
         *,
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
@@ -2499,8 +2624,12 @@ class AsyncCrawl(_Declaration):
         """Declares an async `after_response` Hook, returning it unchanged."""
 
         def attach(
-            hook: Callable[[AsyncAfterResponseContext[Any]], Awaitable[None]],
-        ) -> Callable[[AsyncAfterResponseContext[Any]], Awaitable[None]]:
+            hook: Callable[
+                [AsyncAfterResponseContext[Any]], Awaitable[ResponseChange | None]
+            ],
+        ) -> Callable[
+            [AsyncAfterResponseContext[Any]], Awaitable[ResponseChange | None]
+        ]:
             self._add_hook("after_response", hook, labels, None, name)
             return hook
 
@@ -2635,8 +2764,8 @@ class AsyncCrawl(_Declaration):
     @overload
     def before_record_commit(
         self,
-        fn: Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]],
-    ) -> Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]]: ...
+        fn: Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[object]],
+    ) -> Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[object]]: ...
     @overload
     def before_record_commit(
         self,
@@ -2645,8 +2774,8 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AsyncBeforeRecordCommitContext[R]], Awaitable[None]]],
-        Callable[[AsyncBeforeRecordCommitContext[R]], Awaitable[None]],
+        [Callable[[AsyncBeforeRecordCommitContext[R]], Awaitable[R | None]]],
+        Callable[[AsyncBeforeRecordCommitContext[R]], Awaitable[R | None]],
     ]: ...
     @overload
     def before_record_commit(
@@ -2656,12 +2785,12 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]]],
-        Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[None]],
+        [Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[object]]],
+        Callable[[AsyncBeforeRecordCommitContext[object]], Awaitable[object]],
     ]: ...
     def before_record_commit(
         self,
-        fn: Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[None]]
+        fn: Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[Any]]
         | None = None,
         *,
         datasets: Sequence[Dataset[Any]] | None = None,
@@ -2671,8 +2800,8 @@ class AsyncCrawl(_Declaration):
         """Declares an async `before_record_commit` Hook, returning it unchanged."""
 
         def attach(
-            hook: Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[None]],
-        ) -> Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[None]]:
+            hook: Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[Any]],
+        ) -> Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[Any]]:
             self._add_hook("before_record_commit", hook, labels, datasets, name)
             return hook
 
@@ -2712,8 +2841,8 @@ class Crawl(_Declaration):
     @overload
     def before_request(
         self,
-        fn: Callable[[BeforeRequestContext[object]], None],
-    ) -> Callable[[BeforeRequestContext[object]], None]: ...
+        fn: Callable[[BeforeRequestContext[object]], RequestChange | None],
+    ) -> Callable[[BeforeRequestContext[object]], RequestChange | None]: ...
     @overload
     def before_request(
         self,
@@ -2721,8 +2850,8 @@ class Crawl(_Declaration):
         labels: Sequence[Label[P]],
         name: str | None = None,
     ) -> Callable[
-        [Callable[[BeforeRequestContext[P]], None]],
-        Callable[[BeforeRequestContext[P]], None],
+        [Callable[[BeforeRequestContext[P]], RequestChange | None]],
+        Callable[[BeforeRequestContext[P]], RequestChange | None],
     ]: ...
     @overload
     def before_request(
@@ -2731,12 +2860,12 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[BeforeRequestContext[object]], None]],
-        Callable[[BeforeRequestContext[object]], None],
+        [Callable[[BeforeRequestContext[object]], RequestChange | None]],
+        Callable[[BeforeRequestContext[object]], RequestChange | None],
     ]: ...
     def before_request(
         self,
-        fn: Callable[[BeforeRequestContext[Any]], None] | None = None,
+        fn: Callable[[BeforeRequestContext[Any]], RequestChange | None] | None = None,
         *,
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
@@ -2744,8 +2873,8 @@ class Crawl(_Declaration):
         """Declares a sync `before_request` Hook, returning it unchanged."""
 
         def attach(
-            hook: Callable[[BeforeRequestContext[Any]], None],
-        ) -> Callable[[BeforeRequestContext[Any]], None]:
+            hook: Callable[[BeforeRequestContext[Any]], RequestChange | None],
+        ) -> Callable[[BeforeRequestContext[Any]], RequestChange | None]:
             self._add_hook("before_request", hook, labels, None, name)
             return hook
 
@@ -2754,8 +2883,8 @@ class Crawl(_Declaration):
     @overload
     def after_response(
         self,
-        fn: Callable[[AfterResponseContext[object]], None],
-    ) -> Callable[[AfterResponseContext[object]], None]: ...
+        fn: Callable[[AfterResponseContext[object]], ResponseChange | None],
+    ) -> Callable[[AfterResponseContext[object]], ResponseChange | None]: ...
     @overload
     def after_response(
         self,
@@ -2763,8 +2892,8 @@ class Crawl(_Declaration):
         labels: Sequence[Label[P]],
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AfterResponseContext[P]], None]],
-        Callable[[AfterResponseContext[P]], None],
+        [Callable[[AfterResponseContext[P]], ResponseChange | None]],
+        Callable[[AfterResponseContext[P]], ResponseChange | None],
     ]: ...
     @overload
     def after_response(
@@ -2773,12 +2902,12 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[AfterResponseContext[object]], None]],
-        Callable[[AfterResponseContext[object]], None],
+        [Callable[[AfterResponseContext[object]], ResponseChange | None]],
+        Callable[[AfterResponseContext[object]], ResponseChange | None],
     ]: ...
     def after_response(
         self,
-        fn: Callable[[AfterResponseContext[Any]], None] | None = None,
+        fn: Callable[[AfterResponseContext[Any]], ResponseChange | None] | None = None,
         *,
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
@@ -2786,8 +2915,8 @@ class Crawl(_Declaration):
         """Declares a sync `after_response` Hook, returning it unchanged."""
 
         def attach(
-            hook: Callable[[AfterResponseContext[Any]], None],
-        ) -> Callable[[AfterResponseContext[Any]], None]:
+            hook: Callable[[AfterResponseContext[Any]], ResponseChange | None],
+        ) -> Callable[[AfterResponseContext[Any]], ResponseChange | None]:
             self._add_hook("after_response", hook, labels, None, name)
             return hook
 
@@ -2922,8 +3051,8 @@ class Crawl(_Declaration):
     @overload
     def before_record_commit(
         self,
-        fn: Callable[[BeforeRecordCommitContext[object]], None],
-    ) -> Callable[[BeforeRecordCommitContext[object]], None]: ...
+        fn: Callable[[BeforeRecordCommitContext[object]], object],
+    ) -> Callable[[BeforeRecordCommitContext[object]], object]: ...
     @overload
     def before_record_commit(
         self,
@@ -2932,8 +3061,8 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[BeforeRecordCommitContext[R]], None]],
-        Callable[[BeforeRecordCommitContext[R]], None],
+        [Callable[[BeforeRecordCommitContext[R]], R | None]],
+        Callable[[BeforeRecordCommitContext[R]], R | None],
     ]: ...
     @overload
     def before_record_commit(
@@ -2943,12 +3072,12 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Callable[
-        [Callable[[BeforeRecordCommitContext[object]], None]],
-        Callable[[BeforeRecordCommitContext[object]], None],
+        [Callable[[BeforeRecordCommitContext[object]], object]],
+        Callable[[BeforeRecordCommitContext[object]], object],
     ]: ...
     def before_record_commit(
         self,
-        fn: Callable[[BeforeRecordCommitContext[Any]], None] | None = None,
+        fn: Callable[[BeforeRecordCommitContext[Any]], Any] | None = None,
         *,
         datasets: Sequence[Dataset[Any]] | None = None,
         labels: Sequence[Label[Any]] | None = None,
@@ -2957,8 +3086,8 @@ class Crawl(_Declaration):
         """Declares a sync `before_record_commit` Hook, returning it unchanged."""
 
         def attach(
-            hook: Callable[[BeforeRecordCommitContext[Any]], None],
-        ) -> Callable[[BeforeRecordCommitContext[Any]], None]:
+            hook: Callable[[BeforeRecordCommitContext[Any]], Any],
+        ) -> Callable[[BeforeRecordCommitContext[Any]], Any]:
             self._add_hook("before_record_commit", hook, labels, datasets, name)
             return hook
 
@@ -2976,6 +3105,90 @@ def hook_of(crawl: AsyncCrawl | Crawl, name: str) -> Callable[..., object] | Non
         if declared.wire.name == name:
             return declared.fn
     return None
+
+
+def _as_mapping(value: object) -> Mapping[object, object] | None:
+    """Narrows `value` to an object-keyed `Mapping` when it is one."""
+    if isinstance(value, Mapping):
+        return cast("Mapping[object, object]", value)
+    return None
+
+
+def _dump_secret_header(value: object) -> dict[str, object] | None:
+    """Serializes a `SecretHeader` model or wire dict if `value` is one."""
+    if isinstance(value, (SecretHeader, SecretHeader1, SecretHeader2)):
+        return cast(
+            "dict[str, object]",
+            value.model_dump(mode="json", exclude_none=True),
+        )
+    mapping = _as_mapping(value)
+    if (
+        mapping is not None
+        and mapping.get("form") in ("value", "basic")
+        and "placeholder" in mapping
+    ):
+        return {str(k): v for k, v in mapping.items() if v is not None}
+    return None
+
+
+def encode_hook_result(
+    stage: str, returned: object, initial_record: object
+) -> dict[str, object]:
+    """Encodes a Hook's returned value for `stage` into a wire `CrawlHookHandled`."""
+    if returned is None:
+        return {}
+    if stage == "before_request":
+        returned_map = _as_mapping(returned)
+        if returned_map is None:
+            return {}
+        handled: dict[str, object] = {}
+        url = returned_map.get("url")
+        if isinstance(url, str):
+            handled["url"] = url
+        headers: dict[str, str | None] = {}
+        secret_headers: dict[str, dict[str, object]] = {}
+        raw_headers = _as_mapping(returned_map.get("headers"))
+        if raw_headers is not None:
+            for name, value in raw_headers.items():
+                key = str(name)
+                if value is None:
+                    headers[key] = None
+                elif isinstance(value, str):
+                    headers[key] = value
+                else:
+                    secret = _dump_secret_header(value)
+                    if secret is not None:
+                        secret_headers[key] = secret
+        raw_secret = _as_mapping(returned_map.get("secret_headers"))
+        if raw_secret is not None:
+            for name, value in raw_secret.items():
+                secret = _dump_secret_header(value)
+                if secret is not None:
+                    secret_headers[str(name)] = secret
+        if headers:
+            handled["headers"] = headers
+        if secret_headers:
+            handled["secret_headers"] = secret_headers
+        return handled
+    if stage == "after_response":
+        returned_map = _as_mapping(returned)
+        if returned_map is None:
+            return {}
+        body = returned_map.get("body")
+        if isinstance(body, str):
+            return {"body": base64.b64encode(body.encode("utf-8")).decode("ascii")}
+        if isinstance(body, bytes):
+            return {"body": base64.b64encode(body).decode("ascii")}
+        return {}
+    if stage == "before_record_commit":
+        if returned is initial_record:
+            return {}
+        if isinstance(returned, BaseModel):
+            return {"record": returned.model_dump(mode="json", by_alias=True)}
+        if is_dataclass(returned) and not isinstance(returned, type):
+            return {"record": asdict(returned)}
+        return {"record": returned}
+    return {}
 
 
 def read_hook_record(

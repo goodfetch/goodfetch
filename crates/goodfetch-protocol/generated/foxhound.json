@@ -3858,6 +3858,119 @@
       ],
       "type": "object"
     },
+    "CrawlHookEnding": {
+      "description": "How a Hook ended the work with a non-returning call in place of returning\na change (ADRs 0103, 0104 and 0109).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A `before_request` Hook's `skip(message)`: ends the request `skipped`\nwith reason `hook`.",
+          "properties": {
+            "kind": {
+              "const": "skip",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook skipped the request.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An `after_response` Hook's `block(cause, message?)`: ends the attempt\n`blocked` with that Block cause.",
+          "properties": {
+            "cause": {
+              "$ref": "#/$defs/BlockCause",
+              "arrived_in": "0.1",
+              "description": "The Block cause the Hook diagnosed."
+            },
+            "kind": {
+              "const": "block",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "Optional diagnostic message.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An `after_response` Hook's `retry(message)`: ends the attempt with\n`retry_requested`.",
+          "properties": {
+            "kind": {
+              "const": "retry",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook asked to retry the attempt.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A `before_record_commit` Hook's `drop(reason)`: drops the Record,\ncounted by reason in the outcome and Run report, never stored.",
+          "properties": {
+            "kind": {
+              "const": "drop",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook dropped the Record.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A `before_record_commit` Hook's `reject(reason)`: writes the Record\ninto the Dataset's rejection table naming this Hook and `reason`.",
+          "properties": {
+            "kind": {
+              "const": "reject",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook rejected the Record.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "CrawlHookHandleParams": {
       "description": "What `crawl_hook.handle` gives the program: one call of one Hook, for\none attempt of a work item, under its lease.",
       "properties": {
@@ -3979,18 +4092,49 @@
       "type": "object"
     },
     "CrawlHookHandled": {
-      "description": "What a Hook answers once it returned: at `before_request`, optional plain\n`headers` and Secret-placeholder `secret_headers` to attach to the request\n(ADRs 0092 and 0104); at any other stage, empty.",
+      "description": "What a Hook answers once it returned or called an ending call (ADRs 0092,\n0103 and 0104): at `before_request`, optional `url`, plain `headers`\n(`null` removes a header), Secret-placeholder `secret_headers`, or `skip`;\nat `after_response`, optional replacement `body`, or `block`/`retry`; at\n`before_record_commit`, optional replacement `record`, or `drop`/`reject`;\nat page stages, empty.",
       "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Replacement response body returned by an `after_response` Hook, in\nBase64 (ADR 0104)."
+        },
+        "ending": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlHookEnding"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "How the Hook ended the work with a non-returning call (`skip`, `block`,\n`retry`, `drop`, `reject`) in place of returning a change (ADR 0104)."
+        },
         "headers": {
           "additionalProperties": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "arrived_in": "0.1",
-          "description": "Plain headers a `before_request` Hook adds to or sets on the request,\nmatched without regard to case; a header already claimed by an earlier\nHook's `secret_headers` is never overwritten (ADR 0104).",
+          "description": "Plain headers a `before_request` Hook adds, sets, or removes (`null`)\non the request, matched without regard to case; a header already\nclaimed by an earlier Hook's `secret_headers` is never overwritten or\nremoved (ADR 0104).",
           "type": [
             "object",
             "null"
           ]
+        },
+        "record": {
+          "arrived_in": "0.1",
+          "description": "Replacement Record returned by a `before_record_commit` Hook (ADRs 0103\nand 0104): re-checked against its Dataset's schema, and rejected into\nthe Dataset's rejection table if it no longer fits."
         },
         "secret_headers": {
           "additionalProperties": {
@@ -4000,6 +4144,14 @@
           "description": "Headers a `before_request` Hook sets whose values hold Secret\nplaceholders (ADRs 0092 and 0104): the engine resolves them after the\nlast `before_request` Hook, checks them against the request's URL at\nevery hop (failing with `secret_domain_not_allowed` on a hop outside\ntheir bound domains so no value reaches another domain), and passes\nonly the placeholder to later Hooks, which cannot read or overwrite an\nearlier Hook's secret header.",
           "type": [
             "object",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "A rewritten URL returned by a `before_request` Hook (ADR 0104): checked\nagainst the crawl's scope and the Run's domain policy; leaving them\nends the request `skipped` (`out_of_scope` or `domain_policy`).",
+          "type": [
+            "string",
             "null"
           ]
         }
@@ -6433,9 +6585,19 @@
           "minimum": 0,
           "type": "integer"
         },
+        "dropped_by_reason": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "arrived_in": "0.1",
+          "description": "How many a Hook dropped, counted by reason (ADRs 0103 and 0104);\nabsent when none were dropped.",
+          "type": "object"
+        },
         "rejected": {
           "arrived_in": "0.1",
-          "description": "How many the Dataset's schema rejected.",
+          "description": "How many the Dataset's schema or a Hook rejected.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

@@ -2713,6 +2713,24 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1043
+title = "As a developer, I want each Hook stage to return only its own typed change (`beforeRequest` `{ url?, headers? }` with `null` removal, Secret placeholders, scope/domain-policy checks and `header_forbidden`; `afterResponse` `{ body? }`; page stages nothing; `beforeRecordCommit` the Record re-checked against its schema), so that the type states what each stage may change (ADRs 0092, 0103, 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1044
+title = "As a developer, I want non-returning ending calls per Hook stage (`skip`, `block(cause, message?)`, `retry`, `drop(reason)`, `reject(reason)`; `never` in TypeScript, `NoReturn` in Python, returned `BoxError` in Rust) and a Record-stage error to discard everything the attempt staged, with `rejectedRecords()` showing rejected Records and the report counting dropped Records by reason, so that Hook endings are explicit and atomic (ADRs 0103, 0104, 0109)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1045
 title = "As a developer, I want a Hook that can never run (empty `labels` or `datasets`, or a navigation Hook whose Labels all force `http`, `discovered_api` or `browser_fetch`) to fail with `hook_ineffective`, a duplicate name with `hook_duplicate`, and an unnamed Hook to default to its function's name (Python `__qualname__`) or `stage#position`, so that ineffective or colliding Hooks never hide silently (ADR 0104)."
 milestone = "M2 Client surfaces"

@@ -153,7 +153,10 @@ impl Crawl {
     pub fn before_request<P, F>(&mut self, on: impl Into<HookOn<P>>, hook: F) -> Result<(), Error>
     where
         P: DeserializeOwned + Send + 'static,
-        F: Fn(BeforeRequestContext<P>) -> Result<(), BoxError> + Send + Sync + 'static,
+        F: Fn(BeforeRequestContext<P>) -> Result<crate::RequestChange, BoxError>
+            + Send
+            + Sync
+            + 'static,
     {
         let hook = Arc::new(hook);
         self.inner.before_request(
@@ -181,7 +184,10 @@ impl Crawl {
     pub fn after_response<P, F>(&mut self, on: impl Into<HookOn<P>>, hook: F) -> Result<(), Error>
     where
         P: DeserializeOwned + Send + 'static,
-        F: Fn(AfterResponseContext<P>) -> Result<(), BoxError> + Send + Sync + 'static,
+        F: Fn(AfterResponseContext<P>) -> Result<crate::ResponseChange, BoxError>
+            + Send
+            + Sync
+            + 'static,
     {
         let hook = Arc::new(hook);
         self.inner.after_response(
@@ -293,8 +299,8 @@ impl Crawl {
         hook: F,
     ) -> Result<(), Error>
     where
-        T: DeserializeOwned + Send + 'static,
-        F: Fn(BeforeRecordCommitContext<T>) -> Result<(), BoxError> + Send + Sync + 'static,
+        T: DeserializeOwned + Serialize + Send + 'static,
+        F: Fn(BeforeRecordCommitContext<T>) -> Result<T, BoxError> + Send + Sync + 'static,
     {
         let hook = Arc::new(hook);
         self.inner.before_record_commit(

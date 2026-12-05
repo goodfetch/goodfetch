@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import anyio.to_thread
 import pytest
+from goodfetch_collie_client.generated.models import SecretHeader, SecretHeader1
 from goodfetch_foxhound import (
     AsyncAfterResponseContext,
     AsyncBeforeRecordCommitContext,
@@ -22,11 +23,13 @@ from goodfetch_foxhound import (
     AsyncCrawlContext,
     AsyncFoxhound,
     AsyncPageHookContext,
+    RequestChange,
+    ResponseChange,
     seed,
 )
 from goodfetch_foxhound.generated.errors import HookIneffectiveError
 from goodfetch_test_support import Product as ToolProduct
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -79,7 +82,8 @@ def with_browser() -> bool:
 def _install_settings_hook_plugin(
     home: Path, scripted_bin: Path, plugin_name: str, hook_name: str
 ) -> None:
-    policy = home / "policy.toml"
+    policy = home / "0.0" / "operator-policy.toml"
+    policy.parent.mkdir(parents=True, exist_ok=True)
     existing = (
         policy.read_text(encoding="utf-8") if policy.exists() else 'version = "0.1"\n'
     )
@@ -125,8 +129,6 @@ def _install_settings_hook_plugin(
     )
 
 
-@pytest.mark.browser
-@pytest.mark.attached
 @pytest.mark.covers("story:11-1041", "story:11-1042", "story:11-1045")
 @pytest.mark.anyio
 async def test_python_hooks_settings_before_code_and_scoping_on_proving_ground(
@@ -179,7 +181,9 @@ async def test_python_hooks_settings_before_code_and_scoping_on_proving_ground(
         @crawl.before_request(labels=[book], name="first_book")
         async def first_book(ctx: AsyncBeforeRequestContext[BookPayload]) -> None:
             if has_settings_plugin and home is not None:
-                trace = home / "runs" / ctx.run.id / "trace" / "plugin-calls.jsonl"
+                trace = (
+                    home / "0.0" / "runs" / ctx.run.id / "trace" / "plugin-calls.jsonl"
+                )
                 if trace.exists() and "py-order-probe" in trace.read_text(
                     encoding="utf-8"
                 ):
@@ -248,3 +252,243 @@ async def test_python_hooks_settings_before_code_and_scoping_on_proving_ground(
         assert "before:both:author" in events
         assert "after:author:200" in events
         assert sum(1 for e in events if e.startswith("before:first_book")) == 1
+
+
+class ItemRecord(BaseModel):
+    """Typed Record with schema constraint (`price >= 1`) for #1482."""
+
+    sku: str
+    price: int = Field(ge=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.covers("story:11-1043", "story:11-1044", "story:11-1061")
+async def test_hook_returns_and_ending_calls_on_proving_ground(
+    env: Mapping[str, str],
+    proving_ground: ProvingGround,
+) -> None:
+    """Proves hook returns/endings, rejected_records, and dropped_by_reason."""
+    rewrite_from = proving_ground.url("catalog.test", "/catalog/1")
+    rewrite_to = proving_ground.url("catalog.test", "/catalog/2")
+    skip_url = proving_ground.url("catalog.test", "/catalog/3")
+    replace_url = proving_ground.url("catalog.test", "/catalog/4")
+    block_url = proving_ground.url("catalog.test", "/catalog/5")
+    retry_url = proving_ground.url("catalog.test", "/catalog/6")
+    main_url = proving_ground.url("catalog.test", "/catalog/7")
+    fail_stage_url = proving_ground.url("catalog.test", "/catalog/8")
+    child_url = proving_ground.url("catalog.test", "/catalog/99")
+    oos_url = proving_ground.url("news.test", "/news/1")
+
+    async with await AsyncFoxhound.connect(
+        env={
+            **env,
+            "GF_PY_HOOK_SECRET": "py-secret-value-1482",
+        }
+    ) as foxhound:
+        crawl = AsyncCrawl()
+        rewrite = crawl.label("rewrite")
+        oos = crawl.label("oos")
+        skip_lbl = crawl.label("skip_lbl")
+        forbidden = crawl.label("forbidden")
+        replace = crawl.label("replace")
+        block_lbl = crawl.label("block_lbl")
+        retry_lbl = crawl.label("retry_lbl")
+        main = crawl.label("main")
+        fail_stage = crawl.label("fail_stage")
+        child = crawl.label("child")
+        items = crawl.dataset("items", schema=ItemRecord)
+
+        @crawl.before_request(labels=[rewrite], name="py_rewrite")
+        async def py_rewrite(ctx: AsyncBeforeRequestContext[None]) -> RequestChange:
+            del ctx
+            return {
+                "url": rewrite_to,
+                "headers": {
+                    "X-Added": "py-hook",
+                    "X-Remove": None,
+                    "X-Api-Key": SecretHeader(
+                        SecretHeader1(form="value", placeholder="api_key")
+                    ),
+                },
+            }
+
+        @crawl.before_request(labels=[oos], name="py_oos")
+        async def py_oos(ctx: AsyncBeforeRequestContext[None]) -> RequestChange:
+            del ctx
+            return {"url": oos_url}
+
+        @crawl.before_request(labels=[skip_lbl], name="py_skip")
+        async def py_skip(ctx: AsyncBeforeRequestContext[None]) -> RequestChange | None:
+            ctx.skip("py skipped")
+
+        @crawl.before_request(labels=[forbidden], name="py_forbidden")
+        async def py_forbidden(ctx: AsyncBeforeRequestContext[None]) -> RequestChange:
+            del ctx
+            return {"headers": {"Host": "evil.test"}}
+
+        @crawl.after_response(labels=[replace], name="py_replace")
+        async def py_replace(ctx: AsyncAfterResponseContext[None]) -> ResponseChange:
+            del ctx
+            return {"body": "<html><body><h1>PY Replaced</h1></body></html>"}
+
+        @crawl.after_response(labels=[block_lbl], name="py_block")
+        async def py_block(
+            ctx: AsyncAfterResponseContext[None],
+        ) -> ResponseChange | None:
+            ctx.block("rate_limit", "py soft block")
+
+        retry_attempts: list[int] = []
+
+        @crawl.after_response(labels=[retry_lbl], name="py_retry")
+        async def py_retry(
+            ctx: AsyncAfterResponseContext[None],
+        ) -> ResponseChange | None:
+            retry_attempts.append(ctx.request.attempt)
+            if ctx.request.attempt == 1:
+                ctx.retry("py retry once")
+            return None
+
+        @crawl.before_record_commit(datasets=[items], name="py_curate")
+        async def py_curate(
+            ctx: AsyncBeforeRecordCommitContext[ItemRecord],
+        ) -> ItemRecord | None:
+            if ctx.record.sku == "transform":
+                return ItemRecord(sku="TRANSFORM_PY", price=77)
+            if ctx.record.sku == "break_schema":
+                return ItemRecord.model_construct(sku="break_schema", price=-2)
+            if ctx.record.sku == "drop_me":
+                ctx.drop("stale_py")
+            if ctx.record.sku == "reject_me":
+                ctx.reject("bad_margin_py")
+            if ctx.record.sku == "raise_here":
+                msg = "py record hook failed"
+                raise RuntimeError(msg)
+            return ctx.record
+
+        replaced_heading = ""
+        child_ran = False
+
+        @crawl.handle(rewrite)
+        async def h_rewrite(ctx: AsyncCrawlContext[None]) -> None:
+            del ctx
+
+        @crawl.handle(oos)
+        async def h_oos(ctx: AsyncCrawlContext[None]) -> None:
+            del ctx
+
+        @crawl.handle(skip_lbl)
+        async def h_skip(ctx: AsyncCrawlContext[None]) -> None:
+            del ctx
+
+        @crawl.handle(forbidden)
+        async def h_forbidden(ctx: AsyncCrawlContext[None]) -> None:
+            del ctx
+
+        @crawl.handle(replace)
+        async def h_replace(ctx: AsyncCrawlContext[None]) -> None:
+            nonlocal replaced_heading
+            replaced_heading = await ctx.page.content()
+
+        @crawl.handle(block_lbl)
+        async def h_block(ctx: AsyncCrawlContext[None]) -> None:
+            del ctx
+
+        @crawl.handle(retry_lbl)
+        async def h_retry(ctx: AsyncCrawlContext[None]) -> None:
+            del ctx
+
+        @crawl.handle(main)
+        async def h_main(ctx: AsyncCrawlContext[None]) -> None:
+            await ctx.push(items, ItemRecord(sku="transform", price=10))
+            await ctx.push(items, ItemRecord(sku="break_schema", price=10))
+            await ctx.push(items, ItemRecord(sku="drop_me", price=10))
+            await ctx.push(items, ItemRecord(sku="reject_me", price=10))
+
+        @crawl.handle(fail_stage)
+        async def h_fail(ctx: AsyncCrawlContext[None]) -> None:
+            await ctx.push(items, ItemRecord(sku="before_raise", price=5))
+            await ctx.push(items, ItemRecord(sku="raise_here", price=5))
+            await ctx.enqueue(child_url, child)
+            await ctx.run.key_value_store.set("py_staged_key", {"ok": True})
+
+        @crawl.handle(child)
+        async def h_child(ctx: AsyncCrawlContext[None]) -> None:
+            nonlocal child_ran
+            del ctx
+            child_ran = True
+
+        del (
+            py_rewrite,
+            py_oos,
+            py_skip,
+            py_forbidden,
+            py_replace,
+            py_block,
+            py_retry,
+            py_curate,
+            h_rewrite,
+            h_oos,
+            h_skip,
+            h_forbidden,
+            h_replace,
+            h_block,
+            h_retry,
+            h_main,
+            h_fail,
+            h_child,
+        )
+
+        run = await foxhound.start_crawl(
+            crawl,
+            seeds=[
+                seed(rewrite_from, rewrite, headers={"X-Remove": "drop-me"}),
+                seed(proving_ground.url("catalog.test", "/catalog/9"), oos),
+                seed(skip_url, skip_lbl),
+                seed(proving_ground.url("catalog.test", "/catalog/10"), forbidden),
+                seed(replace_url, replace),
+                seed(block_url, block_lbl),
+                seed(retry_url, retry_lbl),
+                seed(main_url, main),
+                seed(fail_stage_url, fail_stage),
+            ],
+            settings={
+                "fetch": {"tier": "http"},
+                "crawl": {"handler": {"concurrency": 1}, "retry": {"max": 2}},
+                "session": {"pool": {"max_size": 1}},
+                "secrets": {
+                    "placeholders": {
+                        "api_key": {
+                            "reference": "env:GF_PY_HOOK_SECRET",
+                            "domains": ["catalog.test"],
+                        }
+                    }
+                },
+            },
+        )
+        report = await run.finish()
+        assert "<h1>PY Replaced</h1>" in replaced_heading
+        assert retry_attempts == [1, 2]
+        assert not child_ran
+        assert await run.key_value_store.get("py_staged_key") is None
+
+        assert report.records is not None
+        ds = next(r for r in report.records if r.dataset == "items")
+        assert ds.committed == 1
+        assert ds.dropped == 1
+        assert ds.rejected == 2
+        assert ds.dropped_by_reason == {"stale_py": 1}
+
+        committed = [rec async for rec in run.records(items)]
+        assert len(committed) == 1
+        assert committed[0].value == ItemRecord(sku="TRANSFORM_PY", price=77)
+
+        rejected = [rec async for rec in run.rejected_records(items)]
+        assert len(rejected) == 2
+        assert rejected[0].data == {"sku": "break_schema", "price": -2}
+        assert rejected[0].hook == "py_curate"
+        assert rejected[0].url == main_url
+        assert rejected[1].data == {"sku": "reject_me", "price": 10}
+        assert rejected[1].reason == "bad_margin_py"
+        assert rejected[1].hook == "py_curate"
+        assert rejected[1].url == main_url
+        assert rejected[1].request_id == rejected[0].request_id

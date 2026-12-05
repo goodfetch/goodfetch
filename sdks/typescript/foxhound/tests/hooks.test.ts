@@ -26,7 +26,8 @@ function installSettingsHookPlugin(
   pluginName: string,
   hookName: string,
 ): void {
-  const policyPath = join(home, "policy.toml");
+  const policyPath = join(home, "0.0", "operator-policy.toml");
+  mkdirSync(dirname(policyPath), { recursive: true });
   const existing = existsSync(policyPath) ? readFileSync(policyPath, "utf8") : 'version = "0.1"\n';
   writeFileSync(
     policyPath,
@@ -119,7 +120,14 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
         crawl.beforeRequest(
           (ctx) => {
             if (hasSettingsPlugin && home !== undefined) {
-              const tracePath = join(home, "runs", ctx.run.id(), "trace", "plugin-calls.jsonl");
+              const tracePath = join(
+                home,
+                "0.0",
+                "runs",
+                ctx.run.id(),
+                "trace",
+                "plugin-calls.jsonl",
+              );
               const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
               if (trace.includes("ts-order-probe")) events.push("settings_first");
             }
@@ -180,6 +188,224 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
         expect(events).toContain("before:both:author");
         expect(events).toContain("after:author:200");
         expect(events.filter((e) => e.startsWith("before:first_book"))).toHaveLength(1);
+      } finally {
+        await foxhound.close();
+      }
+    },
+  );
+
+  test(
+    "Hook returns and ending calls: beforeRequest, afterResponse, beforeRecordCommit, rejectedRecords and report droppedByReason",
+    { tags: ["attached", "story:11-1043", "story:11-1044", "story:11-1061"] },
+    async ({ env, provingGround }) => {
+      const start = await taskStartUrl(provingGround, "catalog/1");
+      const base = new URL(start);
+      const rewriteFrom = new URL("/catalog/1", base).href;
+      const rewriteTo = new URL("/catalog/2", base).href;
+      const skipUrl = new URL("/catalog/3", base).href;
+      const replaceUrl = new URL("/catalog/4", base).href;
+      const blockUrl = new URL("/catalog/5", base).href;
+      const retryUrl = new URL("/catalog/6", base).href;
+      const mainUrl = new URL("/catalog/7", base).href;
+      const failStageUrl = new URL("/catalog/8", base).href;
+      const childUrl = new URL("/catalog/99", base).href;
+      const outOfScopeUrl = "https://out-of-scope.example/page";
+
+      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
+      const foxhound = await Foxhound.connect({
+        env: {
+          ...env,
+          GF_TS_HOOK_SECRET: "ts-secret-value-1482",
+        },
+      });
+      try {
+        const crawl = new Crawl();
+        const rewrite = crawl.label("rewrite");
+        const oos = crawl.label("oos");
+        const skipLbl = crawl.label("skip_lbl");
+        const forbidden = crawl.label("forbidden");
+        const replace = crawl.label("replace");
+        const blockLbl = crawl.label("block_lbl");
+        const retryLbl = crawl.label("retry_lbl");
+        const main = crawl.label("main");
+        const failStage = crawl.label("fail_stage");
+        const child = crawl.label("child");
+
+        const items = crawl.dataset("items", {
+          schema: z.object({
+            sku: z.string(),
+            price: z.number().int().min(1),
+          }),
+        });
+
+        crawl.beforeRequest(
+          () => ({
+            url: rewriteTo,
+            headers: {
+              "X-Added": "ts-hook",
+              "X-Remove": null,
+              "X-Api-Key": { form: "value", placeholder: "api_key" },
+            },
+          }),
+          { labels: [rewrite], name: "ts_rewrite" },
+        );
+        crawl.beforeRequest(() => ({ url: outOfScopeUrl }), { labels: [oos], name: "ts_oos" });
+        crawl.beforeRequest((ctx) => ctx.skip("ts skipped"), {
+          labels: [skipLbl],
+          name: "ts_skip",
+        });
+        crawl.beforeRequest(() => ({ headers: { Cookie: "forbid=1" } }), {
+          labels: [forbidden],
+          name: "ts_forbidden",
+        });
+
+        crawl.afterResponse(() => ({ body: "<html><body><h1>TS Replaced</h1></body></html>" }), {
+          labels: [replace],
+          name: "ts_replace",
+        });
+        crawl.afterResponse((ctx) => ctx.block("rate_limit", "ts soft block"), {
+          labels: [blockLbl],
+          name: "ts_block",
+        });
+        const retryAttempts: number[] = [];
+        crawl.afterResponse(
+          (ctx) => {
+            retryAttempts.push(ctx.request.attempt);
+            if (ctx.request.attempt === 1) ctx.retry("ts retry once");
+          },
+          { labels: [retryLbl], name: "ts_retry" },
+        );
+
+        crawl.beforeRecordCommit(
+          (ctx) => {
+            if (ctx.record.sku === "transform") {
+              return { sku: "TRANSFORM_TS", price: 55 };
+            }
+            if (ctx.record.sku === "break_schema") {
+              return { sku: "break_schema", price: -1 };
+            }
+            if (ctx.record.sku === "drop_me") {
+              ctx.drop("stale_ts");
+            }
+            if (ctx.record.sku === "reject_me") {
+              ctx.reject("bad_margin_ts");
+            }
+            if (ctx.record.sku === "raise_here") {
+              throw new Error("ts record hook failed");
+            }
+            return ctx.record;
+          },
+          { datasets: [items], name: "ts_curate" },
+        );
+
+        let replacedHeading = "";
+        let childRan = false;
+        crawl.handle(rewrite, () => undefined);
+        crawl.handle(oos, () => undefined);
+        crawl.handle(skipLbl, () => undefined);
+        crawl.handle(forbidden, () => undefined);
+        crawl.handle(replace, async (ctx) => {
+          replacedHeading = await ctx.page.content();
+        });
+        crawl.handle(blockLbl, () => undefined);
+        crawl.handle(retryLbl, () => undefined);
+        crawl.handle(main, async (ctx) => {
+          await ctx.push(items, { sku: "transform", price: 10 });
+          await ctx.push(items, { sku: "break_schema", price: 10 });
+          await ctx.push(items, { sku: "drop_me", price: 10 });
+          await ctx.push(items, { sku: "reject_me", price: 10 });
+        });
+        crawl.handle(failStage, async (ctx) => {
+          await ctx.push(items, { sku: "before_raise", price: 5 });
+          await ctx.push(items, { sku: "raise_here", price: 5 });
+          await ctx.enqueue(childUrl, child);
+          await ctx.run.keyValueStore.set("ts_staged_key", { ok: true });
+        });
+        crawl.handle(child, () => {
+          childRan = true;
+        });
+
+        const run = await foxhound.startCrawl(crawl, {
+          seeds: [
+            seed(rewriteFrom, rewrite, { headers: { "X-Remove": "drop-me" } }),
+            seed(new URL("/catalog/9", base).href, oos),
+            seed(skipUrl, skipLbl),
+            seed(new URL("/catalog/10", base).href, forbidden),
+            seed(replaceUrl, replace),
+            seed(blockUrl, blockLbl),
+            seed(retryUrl, retryLbl),
+            seed(mainUrl, main),
+            seed(failStageUrl, failStage),
+          ],
+          settings: {
+            ...fastHttpSettings,
+            crawl: { handler: { concurrency: 1 }, retry: { max: 2 } },
+            session: { pool: { maxSize: 1 } },
+            secrets: {
+              placeholders: {
+                api_key: {
+                  reference: "env:GF_TS_HOOK_SECRET",
+                  domains: ["catalog.test"],
+                },
+              },
+            },
+          },
+        });
+        const report = await run.finish();
+        expect(replacedHeading).toContain("<h1>TS Replaced</h1>");
+        expect(retryAttempts).toEqual([1, 2]);
+        expect(childRan).toBe(false);
+        expect(await run.keyValueStore.get("ts_staged_key")).toBeNull();
+
+        const ds = report.records?.find((r) => r.dataset === "items");
+        expect(ds).toMatchObject({
+          dataset: "items",
+          committed: 1,
+          dropped: 1,
+          rejected: 2,
+          droppedByReason: { stale_ts: 1 },
+        });
+
+        const committed = [];
+        for await (const rec of run.records(items)) committed.push(rec);
+        expect(committed).toHaveLength(1);
+        expect(committed[0]?.value).toEqual({ sku: "TRANSFORM_TS", price: 55 });
+
+        const rejected = [];
+        for await (const rec of run.rejectedRecords(items)) rejected.push(rec);
+        expect(rejected).toHaveLength(2);
+        expect(rejected[0]).toMatchObject({
+          data: { sku: "break_schema", price: -1 },
+          hook: "ts_curate",
+          url: mainUrl,
+        });
+        expect(rejected[1]).toMatchObject({
+          data: { sku: "reject_me", price: 10 },
+          reason: "bad_margin_ts",
+          hook: "ts_curate",
+          url: mainUrl,
+        });
+        expect(rejected[1]?.requestId).toBe(rejected[0]?.requestId);
+
+        const outcomes = [];
+        for await (const o of run.outcomes()) outcomes.push(o);
+        expect(outcomes.find((o) => o.request.label === "oos")).toMatchObject({
+          kind: "skipped",
+          reason: "out_of_scope",
+        });
+        expect(outcomes.find((o) => o.request.label === "skip_lbl")).toMatchObject({
+          kind: "skipped",
+          reason: "hook",
+          message: "ts skipped",
+        });
+        expect(outcomes.find((o) => o.request.label === "forbidden")).toMatchObject({
+          kind: "failed",
+          error: { code: "hook_failed", details: { wrapped_code: "header_forbidden" } },
+        });
+        expect(outcomes.find((o) => o.request.label === "block_lbl")).toMatchObject({
+          kind: "blocked",
+          cause: "rate_limit",
+        });
       } finally {
         await foxhound.close();
       }

@@ -4765,6 +4765,33 @@ form = "read"
 
 [[member]]
 package = "@goodfetch/foxhound"
+receiver = "BeforeRequestContext"
+member = "skip"
+entry = "none"
+reason = "Ends the request `skipped` with reason `hook` (ADR 0104)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "RequestChange"
+entry = "none"
+reason = "What a `beforeRequest` Hook returns to change the request (ADRs 0092 and 0104)."
+words = ["request", "change"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "ResponseChange"
+entry = "none"
+reason = "What an `afterResponse` Hook returns to replace the response body (ADR 0104)."
+words = ["response", "change"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
 receiver = "(module)"
 member = "AfterResponseContext"
 entry = "none"
@@ -4807,6 +4834,24 @@ member = "response"
 entry = "none"
 reason = "Final response after redirects, read without a round trip."
 words = ["response"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "AfterResponseContext"
+member = "block"
+entry = "none"
+reason = "Ends the attempt `blocked` with a Block cause and optional message (ADRs 0021 and 0104)."
+words = ["block"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "AfterResponseContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested` (ADRs 0093 and 0104)."
+words = ["retry"]
 form = "read"
 
 [[member]]
@@ -4872,6 +4917,62 @@ entry = "none"
 reason = "Context given to a `before_record_commit` Hook in code (ADR 0104)."
 words = ["before", "record", "commit", "context"]
 form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "request"
+entry = "none"
+reason = "The attempt's request, read without a round trip."
+only = "TypeScript and Python hold the request's fields in `request`; Rust's context reads each with its own method."
+words = ["request"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "dataset"
+entry = "none"
+reason = "Target Dataset name, read without a round trip."
+words = ["dataset"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "record"
+entry = "none"
+reason = "Staged Record about to commit, read without a round trip."
+words = ["record"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "drop"
+entry = "none"
+reason = "Drops the Record under a reason, counted in the report and never stored (ADRs 0103 and 0104)."
+only = "TypeScript and Python name this `drop`; Rust names it `drop_record` to avoid shadowing `std::mem::drop` (ADR 0104)."
+words = ["drop"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "reject"
+entry = "none"
+reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103 and 0104)."
+words = ["reject"]
+form = "read"
 
 [[member]]
 package = "@goodfetch/foxhound"

@@ -134,6 +134,14 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             dropped INTEGER NOT NULL,
             rejected INTEGER NOT NULL
         ) STRICT",
+        // Dropped Record counts per Dataset and reason (ADRs 0103 and 0104),
+        // updated alongside `record_counts` when a Hook drops a Record.
+        "CREATE TABLE IF NOT EXISTS record_drop_counts (
+            dataset TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (dataset, reason)
+        ) STRICT",
     ],
 };
 
@@ -1574,7 +1582,8 @@ fn counted_as(ending: &Ending) -> CountedAs {
     (ending.kind(), name)
 }
 
-/// Applies a `+1` or `-1` delta to per-Dataset committed/dropped/rejected totals.
+/// Applies a `+1` or `-1` delta to per-Dataset committed/dropped/rejected totals
+/// and per-reason dropped Record counts.
 fn count_record_totals(
     connection: &Connection,
     records: &[DatasetRecords],
@@ -1596,6 +1605,17 @@ fn count_record_totals(
             integer(dataset.rejected),
             by,
         ))?;
+        if !dataset.dropped_by_reason.is_empty() {
+            let mut drop_counted = connection.prepare_cached(
+                "INSERT INTO record_drop_counts (dataset, reason, count)
+                 VALUES (?1, ?2, ?3 * ?4)
+                 ON CONFLICT (dataset, reason) DO UPDATE SET
+                     count = count + excluded.count",
+            )?;
+            for (reason, count) in &dataset.dropped_by_reason {
+                drop_counted.execute((&dataset.dataset, reason, integer(*count), by))?;
+            }
+        }
     }
     Ok(())
 }
@@ -1632,18 +1652,46 @@ fn read_request_counts(connection: &Connection) -> rusqlite::Result<Vec<KindCoun
         .collect()
 }
 
-/// Reads per-Dataset committed, dropped and rejected Record totals.
+/// Reads per-Dataset committed, dropped and rejected Record totals, with
+/// per-reason drop counts when any exist.
 fn read_record_counts(connection: &Connection) -> rusqlite::Result<Vec<DatasetRecords>> {
+    let mut drop_by_dataset: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    let has_drop_table: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'record_drop_counts')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    if has_drop_table {
+        let mut drops = connection.prepare_cached(
+            "SELECT dataset, reason, count FROM record_drop_counts WHERE count > 0 ORDER BY dataset, reason",
+        )?;
+        for row in drops.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                parse_u64(row, 2)?,
+            ))
+        })? {
+            let (dataset, reason, count) = row?;
+            drop_by_dataset
+                .entry(dataset)
+                .or_default()
+                .insert(reason, count);
+        }
+    }
     connection
         .prepare_cached(
             "SELECT dataset, committed, dropped, rejected FROM record_counts ORDER BY dataset",
         )?
         .query_map([], |row| {
+            let dataset: String = row.get(0)?;
+            let dropped_by_reason = drop_by_dataset.remove(&dataset).unwrap_or_default();
             Ok(DatasetRecords {
-                dataset: row.get(0)?,
+                dataset,
                 committed: parse_u64(row, 1)?,
                 dropped: parse_u64(row, 2)?,
                 rejected: parse_u64(row, 3)?,
+                dropped_by_reason,
             })
         })?
         .collect()

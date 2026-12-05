@@ -70,11 +70,11 @@ use handles::Seeded;
 pub use handles::{Dataset, Label, Seed};
 pub use hooks::{
     AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, HookOn, PageHookContext,
-    RecordHookOn,
+    RecordHookOn, RequestChange, ResponseChange,
 };
 use hooks::{
     DeclaredHook, DeliveredHook, HookFuture, build_declaration, decode_payload, decode_record,
-    hook_panicked, hook_params_unread,
+    encode_hook_record, hook_panicked, hook_params_unread,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use records::{DatasetRecord, ReadRecords, ReadRejectedRecords};
@@ -349,7 +349,7 @@ impl<'a> Crawl<'a> {
     where
         P: DeserializeOwned + Send + 'a,
         F: FnOnce(BeforeRequestContext<P>) -> Fut + Clone + Send + Sync + 'a,
-        Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
+        Fut: Future<Output = Result<RequestChange, BoxError>> + Send + 'a,
     {
         let (labels, name) = on.into().into_parts();
         let wire = build_declaration(
@@ -366,8 +366,8 @@ impl<'a> Crawl<'a> {
             let payload = decode_payload::<P>(delivered.payload.clone())?;
             let hook = hook.clone();
             let future: HookFuture<'a> = Box::pin(async move {
-                hook(BeforeRequestContext::new(delivered, payload)).await?;
-                Ok(CrawlHookHandled::default())
+                let change = hook(BeforeRequestContext::new(delivered, payload)).await?;
+                Ok(change.into_handled())
             });
             Ok(future)
         });
@@ -392,7 +392,7 @@ impl<'a> Crawl<'a> {
     where
         P: DeserializeOwned + Send + 'a,
         F: FnOnce(AfterResponseContext<P>) -> Fut + Clone + Send + Sync + 'a,
-        Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
+        Fut: Future<Output = Result<ResponseChange, BoxError>> + Send + 'a,
     {
         let (labels, name) = on.into().into_parts();
         let wire = build_declaration(
@@ -410,8 +410,8 @@ impl<'a> Crawl<'a> {
             let ctx = AfterResponseContext::new(delivered, payload)?;
             let hook = hook.clone();
             let future: HookFuture<'a> = Box::pin(async move {
-                hook(ctx).await?;
-                Ok(CrawlHookHandled::default())
+                let change = hook(ctx).await?;
+                Ok(change.into_handled())
             });
             Ok(future)
         });
@@ -536,9 +536,9 @@ impl<'a> Crawl<'a> {
         hook: F,
     ) -> Result<(), Error>
     where
-        T: DeserializeOwned + Send + 'a,
+        T: DeserializeOwned + Serialize + Send + 'a,
         F: FnOnce(BeforeRecordCommitContext<T>) -> Fut + Clone + Send + Sync + 'a,
-        Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
+        Fut: Future<Output = Result<T, BoxError>> + Send + 'a,
     {
         let (datasets, labels, name) = on.into().into_parts();
         let wire = build_declaration(
@@ -553,12 +553,13 @@ impl<'a> Crawl<'a> {
         )?;
         let run = Arc::new(move |mut delivered: DeliveredHook| {
             let dataset = delivered.record_dataset.take().unwrap_or_default();
+            let original = delivered.record_raw.take();
             let record = decode_record::<T>(delivered.record_value.take())?;
             let ctx = BeforeRecordCommitContext::new(delivered, dataset, record);
             let hook = hook.clone();
             let future: HookFuture<'a> = Box::pin(async move {
-                hook(ctx).await?;
-                Ok(CrawlHookHandled::default())
+                let updated = hook(ctx).await?;
+                encode_hook_record(&updated, original.as_ref())
             });
             Ok(future)
         });
@@ -680,13 +681,14 @@ impl<'a> Crawl<'a> {
             self.id,
             Arc::clone(declared),
         );
+        let finisher = delivered.finisher();
         let outcome = AssertUnwindSafe(async move { hook_fn(delivered)?.await })
             .catch_unwind()
             .await
             .unwrap_or_else(|panic| {
                 Err(Box::new(hook_panicked(&stage, &hook_name, &label, &*panic)) as BoxError)
             });
-        match outcome {
+        match finisher.resolve(outcome) {
             Ok(handled) => sent(call.answer(
                 serde_json::to_value(handled).expect("invariant: a Hook answer serializes"),
             )),

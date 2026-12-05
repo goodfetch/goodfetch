@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use goodfetch_collie_client::blocking;
+use goodfetch_collie_client::{BoxError, blocking};
+use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
@@ -87,6 +88,13 @@ impl<P> BeforeRequestContext<P> {
     pub fn previous_error(&self) -> Option<&AttemptError> {
         self.inner.previous_error()
     }
+
+    /// Ends the request `skipped` with reason `hook` and `message`, as
+    /// [`crate::BeforeRequestContext::skip`].
+    #[must_use = "a skip is returned from the Hook: `return Err(ctx.skip(…))`"]
+    pub fn skip(&self, message: impl Into<String>) -> BoxError {
+        self.inner.skip(message)
+    }
 }
 
 /// What a blocking `after_response` Hook receives, as
@@ -147,6 +155,20 @@ impl<P> AfterResponseContext<P> {
     /// The final response after redirects.
     pub fn response(&self) -> blocking::Response {
         blocking::Response::from_async(self.inner.response().clone())
+    }
+
+    /// Ends the attempt `blocked` with `cause` and optional `message`, as
+    /// [`crate::AfterResponseContext::block`].
+    #[must_use = "a block is returned from the Hook: `return Err(ctx.block(…))`"]
+    pub fn block(&self, cause: BlockCause, message: Option<&str>) -> BoxError {
+        self.inner.block(cause, message)
+    }
+
+    /// Ends the attempt with `retry_requested` and `message`, as
+    /// [`crate::AfterResponseContext::retry`].
+    #[must_use = "a retry is returned from the Hook: `return Err(ctx.retry(…))`"]
+    pub fn retry(&self, message: impl Into<String>) -> BoxError {
+        self.inner.retry(message)
     }
 }
 
@@ -274,5 +296,25 @@ impl<T> BeforeRecordCommitContext<T> {
     /// The Record about to commit, typed by the Hook's Dataset scope.
     pub fn record(&self) -> &T {
         self.inner.record()
+    }
+
+    /// Consumes the context and returns the owned Record, as
+    /// [`crate::BeforeRecordCommitContext::into_record`].
+    pub fn into_record(self) -> T {
+        self.inner.into_record()
+    }
+
+    /// Drops this Record under `reason`, as
+    /// [`crate::BeforeRecordCommitContext::drop_record`].
+    #[must_use = "a drop is returned from the Hook: `return Err(ctx.drop_record(…))`"]
+    pub fn drop_record(&self, reason: impl Into<String>) -> BoxError {
+        self.inner.drop_record(reason)
+    }
+
+    /// Rejects this Record under `reason`, as
+    /// [`crate::BeforeRecordCommitContext::reject`].
+    #[must_use = "a reject is returned from the Hook: `return Err(ctx.reject(…))`"]
+    pub fn reject(&self, reason: impl Into<String>) -> BoxError {
+        self.inner.reject(reason)
     }
 }

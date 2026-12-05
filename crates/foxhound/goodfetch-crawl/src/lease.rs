@@ -549,6 +549,12 @@ impl WorkItemLease {
         pushed
     }
 
+    /// The crawl's declared Datasets and compiled schema validators, built
+    /// once as the crawl opened (ADR 0140, F4).
+    pub(crate) fn datasets(&self) -> &Datasets {
+        &self.0.leases.datasets
+    }
+
     /// Sets aside what its attempt staged so far, its run that commits,
     /// while a run whose staging is discarded runs after it (a sample's
     /// `discovered_api` run, or the Record stage's Hooks); `None` once the

@@ -76,12 +76,12 @@ export function hookScopingTypes(): void {
     { labels: [plain] },
   );
 
-  // Navigation stages carry Collie's `page`
+  // Navigation stages carry Collie's `page` and return nothing
   crawl.beforeNavigation(
-    (ctx) => {
+    async (ctx) => {
       const shelf: number = ctx.request.payload.shelf;
       void shelf;
-      return ctx.page.content();
+      await ctx.page.content();
     },
     { labels: [book] },
   );
@@ -119,4 +119,54 @@ export function hookScopingTypes(): void {
     void rec;
     void pay;
   });
+
+  // Ending calls return `never` (story:11-1044)
+  crawl.beforeRequest(
+    (ctx) => {
+      const neverVal: never = ctx.skip("done");
+      return neverVal;
+    },
+    { labels: [book] },
+  );
+  crawl.afterResponse(
+    (ctx) => {
+      if (ctx.response.status() === 429) {
+        const neverBlock: never = ctx.block("rate_limit", "soft");
+        return neverBlock;
+      }
+      const neverRetry: never = ctx.retry("again");
+      return neverRetry;
+    },
+    { labels: [book] },
+  );
+  crawl.beforeRecordCommit(
+    (ctx) => {
+      if (ctx.record.title === "") {
+        const neverDrop: never = ctx.drop("empty");
+        return neverDrop;
+      }
+      const neverReject: never = ctx.reject("invalid");
+      return neverReject;
+    },
+    { datasets: [titles] },
+  );
+
+  // Stage return-type discipline: a stage cannot return another stage's change (story:11-1043)
+  crawl.beforeRequest(
+    // @ts-expect-error beforeRequest cannot return an afterResponse body change
+    () => ({ body: "<html></html>" }),
+    { labels: [book] },
+  );
+  crawl.afterResponse(
+    // @ts-expect-error afterResponse cannot return a beforeRequest url/headers change
+    () => ({ url: "https://catalog.test/2" }),
+    { labels: [book] },
+  );
+  crawl.pageReady(
+    // @ts-expect-error pageReady returns nothing
+    () => ({ url: "https://catalog.test/2" }),
+    { labels: [book] },
+  );
+  // @ts-expect-error beforeRecordCommit on BookRecord cannot return RequestChange
+  crawl.beforeRecordCommit(() => ({ url: "https://catalog.test/2" }), { datasets: [titles] });
 }

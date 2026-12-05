@@ -201,6 +201,9 @@ pub(super) enum Answer {
     /// redirect chain left the scope, reached a key admitted for another
     /// request or was refused by the navigation gate (ADRs 0118 and 0120).
     Refused(SkipReason),
+    /// A `before_request` Hook ended the request with `skip(message)`
+    /// (ADR 0104): ends `skipped` with reason `hook` and `message`.
+    HookSkipped(String),
     /// Its origin's robots.txt answered 429 or 5xx, or no answer, with no
     /// earlier copy to apply, for the reason given: the request was not
     /// sent, and the failed fetch counts as one of its attempts (ADR 0086).
@@ -1407,6 +1410,7 @@ impl On<'_> {
             leased: self.leased,
             lease: self.lease,
             hooks: self.hooks,
+            hand_over: self.hand_over,
         }
     }
 
@@ -1442,7 +1446,7 @@ impl On<'_> {
                     previous_error: previous_error.as_ref(),
                     ..stage_ctx
                 };
-                match hook_call::before_request(self.hook_target(), ctx).await {
+                match Box::pin(hook_call::before_request(self.hook_target(), ctx)).await {
                     Ok(Some(changes)) => *self.before_request.lock().await = Some(changes),
                     Ok(None) => {}
                     Err(ended) => return Some(ended),
@@ -1460,8 +1464,13 @@ impl On<'_> {
                     settings_hooks_already_ran: page_stage_ran,
                     ..stage_ctx
                 };
-                if let Some(ended) =
-                    hook_call::ended_in_stage(self.hook_target(), before, stage, ctx).await
+                if let Some(ended) = Box::pin(hook_call::ended_in_stage(
+                    self.hook_target(),
+                    before,
+                    stage,
+                    ctx,
+                ))
+                .await
                 {
                     return Some(ended);
                 }
@@ -1476,6 +1485,67 @@ impl On<'_> {
             }
         }
         None
+    }
+
+    /// Runs `after_response` and optional `after_navigation` Hooks after the
+    /// fetch completed, applying any `{ body }` replacement returned by
+    /// `after_response` to `tiers`' page and returning updated [`PageFacts`]
+    /// when a served page's body changed (ADR 0104).
+    async fn ended_in_after(
+        &self,
+        tiers: &FetchTiers,
+        stages: &[CrawlHookStage],
+        stage_ctx: hook_call::StageContext<'_>,
+    ) -> Result<Option<PageFacts>, Answer> {
+        let mut updated_facts: Option<PageFacts> = None;
+        for stage in stages {
+            let before = self.before_request.lock().await.clone();
+            if *stage == CrawlHookStage::AfterResponse {
+                let ctx = hook_call::StageContext {
+                    settings_hooks_already_ran: false,
+                    ..stage_ctx
+                };
+                if let Some(facts) = Box::pin(hook_call::after_response(
+                    self.hook_target(),
+                    before,
+                    ctx,
+                    tiers,
+                ))
+                .await?
+                {
+                    updated_facts = Some(facts);
+                }
+            } else {
+                let page_stage_ran = stage_ctx.settings_hooks_already_ran
+                    && matches!(
+                        stage,
+                        CrawlHookStage::BeforeNavigation
+                            | CrawlHookStage::AfterNavigation
+                            | CrawlHookStage::PageReady
+                    );
+                let ctx = hook_call::StageContext {
+                    settings_hooks_already_ran: page_stage_ran,
+                    ..stage_ctx
+                };
+                if let Some(ended) = Box::pin(hook_call::ended_in_stage(
+                    self.hook_target(),
+                    before,
+                    stage,
+                    ctx,
+                ))
+                .await
+                {
+                    return Err(ended);
+                }
+            }
+        }
+        if let Some(facts) = &updated_facts {
+            *self.document.lock().await = facts.response.clone().map(|response| Document {
+                response,
+                forwarded: facts.forwarded,
+            });
+        }
+        Ok(updated_facts)
     }
 
     /// The crawl request and hand-over with any `before_request` Hook plain
@@ -1505,6 +1575,9 @@ impl On<'_> {
             );
         };
         let mut request = self.leased.crawl_request.clone();
+        if let Some(url) = &changes.url {
+            request.url.clone_from(url);
+        }
         request.headers = changes.headers.clone();
         let hand_over = if changes.secret_headers.is_empty() {
             Arc::clone(hand_over)
@@ -1580,7 +1653,7 @@ impl On<'_> {
             && choice.forced.is_none()
             && let Some(call) = light_browser_unsent(&self.leased.crawl_request)
         {
-            return self.escalate(tiering, choice, call).await;
+            return Box::pin(self.escalate(tiering, choice, call)).await;
         }
         let run = match self
             .on_http(
@@ -1601,7 +1674,7 @@ impl On<'_> {
                 // stages anew: what the first run staged goes with it.
                 self.lease.renew(self.lease.length());
                 drop(self.lease.restage());
-                self.escalate(tiering, choice, call).await
+                Box::pin(self.escalate(tiering, choice, call)).await
             }
             // A Challenge the program's code named moves as one the rules
             // found does; an IP block it named on the transport is decided
@@ -1609,7 +1682,7 @@ impl On<'_> {
             None if self.moves(&run.answer, choice, Chosen::AsChosen) => {
                 self.lease.renew(self.lease.length());
                 drop(self.lease.restage());
-                self.escalate(tiering, choice, BLOCKED).await
+                Box::pin(self.escalate(tiering, choice, BLOCKED)).await
             }
             _ => {
                 self.lessons.note_if(!run.answer.unanswered(), run.lesson);
@@ -2155,21 +2228,17 @@ impl On<'_> {
         let plan = infer_plan(&document, &calls);
         tracing::debug!(run_id = %self.run.identity().id(), work_item = %self.leased.crawl_request.id, calls = calls.len(), ?plan, "a sample's browser calls were read as a plan");
         let plan = plan?;
-        let from = if sender
-            .aside(tiering, sent_on, (&REPLAYED, Some(&plan)), browser)
-            .await
-        {
-            sender.sends_from
-        } else if browser_fetch
-            && sender.sends_from == SendsFrom::Transport
-            && self
-                .aside(tiering, http, (&REPLAYED, Some(&plan)), browser)
-                .await
-        {
-            self.sends_from
-        } else {
-            return None;
-        };
+        let from =
+            if Box::pin(sender.aside(tiering, sent_on, (&REPLAYED, Some(&plan)), browser)).await {
+                sender.sends_from
+            } else if browser_fetch
+                && sender.sends_from == SendsFrom::Transport
+                && Box::pin(self.aside(tiering, http, (&REPLAYED, Some(&plan)), browser)).await
+            {
+                self.sends_from
+            } else {
+                return None;
+            };
         Some(Replay { plan, from })
     }
 
@@ -2284,12 +2353,11 @@ impl On<'_> {
         // Lightpanda navigates to the request's URL; the other tiers fetch
         // it (ADR 0104).
         let navigates = choice.tier == FetchTier::LightBrowser;
-        if let Some(ended) = self
-            .ended_in(
-                before_fetch(navigates),
-                hook_call::StageContext::before_tier(&choice.tier),
-            )
-            .await
+        if let Some(ended) = Box::pin(self.ended_in(
+            before_fetch(navigates),
+            hook_call::StageContext::before_tier(&choice.tier),
+        ))
+        .await
         {
             return Err(ended);
         }
@@ -2303,7 +2371,7 @@ impl On<'_> {
                 return outcome;
             }
         }
-        let (served, facts) = self
+        let (served, mut facts) = self
             .document(tiering, http, choice, hand_over)
             .await
             .map_err(|Unserved { answer, redirects }| {
@@ -2331,8 +2399,8 @@ impl On<'_> {
             &page_id,
             false,
         );
-        if let Some(ended) = self.ended_in(after, after_ctx).await {
-            return Err(ended);
+        if let Some(updated) = Box::pin(self.ended_in_after(tiers, after, after_ctx)).await? {
+            facts = updated;
         }
         // A `discovered_api` page replays its Label's calls (ADR 0020).
         if let Some(plan) = plan {
@@ -2446,7 +2514,7 @@ impl On<'_> {
             &light_page_id,
             true,
         );
-        if let Some(ended) = self.ended_in(after, after_ctx).await {
+        if let Err(ended) = self.ended_in_after(tiers, after, after_ctx).await {
             served.close().await;
             return Err(ended);
         }
@@ -2709,7 +2777,7 @@ impl On<'_> {
         let fetched = tokio::select! {
             biased;
             document = async {
-                address_check(run.identity(), http, leased).await?;
+                address_check(run.identity(), http, leased, &request.url).await?;
                 if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
@@ -2851,10 +2919,19 @@ impl On<'_> {
     /// browser-tier Records carry `robots_txt: "ignored"` (issue 1649).
     async fn check_browser_start(&self) -> Result<(), Answer> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
+        let rewritten_url = self
+            .before_request
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|changes| changes.url.clone());
+        let effective_url = rewritten_url
+            .as_deref()
+            .unwrap_or(&leased.crawl_request.url);
         if let Some(http) = self.http {
             tokio::select! {
                 biased;
-                checked = address_check(run.identity(), http, leased) => checked?,
+                checked = address_check(run.identity(), http, leased, effective_url) => checked?,
                 _ = lease.ended() => return Err(Answer::LeaseEnded),
             }
         }
@@ -2863,7 +2940,7 @@ impl On<'_> {
             .of_run
             .site_preferences
             .marks_robots_txt_ignored()
-            && let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url)
+            && let Ok(url) = goodfetch_frontier::Url::parse(effective_url)
         {
             tokio::select! {
                 biased;
@@ -2923,7 +3000,7 @@ impl On<'_> {
         tokio::select! {
             biased;
             checked = async {
-                address_check(self.run.identity(), http, self.leased).await?;
+                address_check(self.run.identity(), http, self.leased, &request.url).await?;
                 if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
@@ -3185,8 +3262,9 @@ impl On<'_> {
             return ended(refused);
         }
         let after = after_fetch(navigated.response.is_some(), true);
-        if let Some(answer) = self
-            .ended_in(
+        if let Err(answer) = self
+            .ended_in_after(
+                tiers,
                 after,
                 hook_call::StageContext {
                     tier: Some(&FetchTier::Browser),
@@ -3767,11 +3845,16 @@ pub(super) fn run_page_check(run: &RunIdentity) -> Option<PageCheck> {
 /// host that stands for an address the Run's egress policy refuses ends
 /// the request `skipped` with `domain_policy`, the policy's refusal and no
 /// failure (spec #565).
-async fn address_check(run: &RunIdentity, http: &HttpTier, leased: &Leased) -> Result<(), Answer> {
+async fn address_check(
+    run: &RunIdentity,
+    http: &HttpTier,
+    leased: &Leased,
+    effective_url: &str,
+) -> Result<(), Answer> {
     if http.replaying() {
         return Ok(());
     }
-    let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) else {
+    let Ok(url) = goodfetch_frontier::Url::parse(effective_url) else {
         return Ok(());
     };
     http.address_check().check(&url).await.map_err(|refused| {
@@ -4017,6 +4100,7 @@ pub(super) fn effect(answer: &Answer) -> Effect {
             skipped: Some(_), ..
         })
         | Answer::Refused(_)
+        | Answer::HookSkipped(_)
         | Answer::RobotsTxtUnreachable(_)
         | Answer::HopsRobotsTxtUnreachable(_)
         | Answer::SourceRead(_)

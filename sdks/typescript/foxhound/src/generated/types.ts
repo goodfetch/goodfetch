@@ -131,6 +131,53 @@ export type CrawlHookStage =
   | "before_record_commit"
   | (string & {});
 /**
+ * How a Hook ended the work with a non-returning call in place of returning
+ * a change (ADRs 0103, 0104 and 0109).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlHookEnding".
+ */
+export type CrawlHookEnding =
+  | {
+      kind: "skip";
+      /**
+       * Why the Hook skipped the request.
+       */
+      message: string;
+    }
+  | {
+      /**
+       * The Block cause the Hook diagnosed.
+       */
+      cause: BlockCause;
+      kind: "block";
+      /**
+       * Optional diagnostic message.
+       */
+      message?: string | null;
+    }
+  | {
+      kind: "retry";
+      /**
+       * Why the Hook asked to retry the attempt.
+       */
+      message: string;
+    }
+  | {
+      kind: "drop";
+      /**
+       * Why the Hook dropped the Record.
+       */
+      reason: string;
+    }
+  | {
+      kind: "reject";
+      /**
+       * Why the Hook rejected the Record.
+       */
+      reason: string;
+    };
+/**
  * A proxy tier of ADR 0021's ladder, from the cheapest up: a Session
  * binds one proxy of its tier, and a block that escalates moves its
  * domain one tier up, its replacement opening there.
@@ -1365,22 +1412,44 @@ export interface PushedRecord {
   dataset: string;
 }
 /**
- * What a Hook answers once it returned: at `before_request`, optional plain
- * `headers` and Secret-placeholder `secret_headers` to attach to the request
- * (ADRs 0092 and 0104); at any other stage, empty.
+ * What a Hook answers once it returned or called an ending call (ADRs 0092,
+ * 0103 and 0104): at `before_request`, optional `url`, plain `headers`
+ * (`null` removes a header), Secret-placeholder `secret_headers`, or `skip`;
+ * at `after_response`, optional replacement `body`, or `block`/`retry`; at
+ * `before_record_commit`, optional replacement `record`, or `drop`/`reject`;
+ * at page stages, empty.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "CrawlHookHandled".
  */
 export interface CrawlHookHandled {
   /**
-   * Plain headers a `before_request` Hook adds to or sets on the request,
-   * matched without regard to case; a header already claimed by an earlier
-   * Hook's `secret_headers` is never overwritten (ADR 0104).
+   * Replacement response body returned by an `after_response` Hook, in
+   * Base64 (ADR 0104).
+   */
+  body?: HttpBody | null;
+  /**
+   * How the Hook ended the work with a non-returning call (`skip`, `block`,
+   * `retry`, `drop`, `reject`) in place of returning a change (ADR 0104).
+   */
+  ending?: CrawlHookEnding | null;
+  /**
+   * Plain headers a `before_request` Hook adds, sets, or removes (`null`)
+   * on the request, matched without regard to case; a header already
+   * claimed by an earlier Hook's `secret_headers` is never overwritten or
+   * removed (ADR 0104).
    */
   headers?: {
-    [k: string]: string;
+    [k: string]: string | null;
   } | null;
+  /**
+   * Replacement Record returned by a `before_record_commit` Hook (ADRs 0103
+   * and 0104): re-checked against its Dataset's schema, and rejected into
+   * the Dataset's rejection table if it no longer fits.
+   */
+  record?: {
+    [k: string]: unknown;
+  };
   /**
    * Headers a `before_request` Hook sets whose values hold Secret
    * placeholders (ADRs 0092 and 0104): the engine resolves them after the
@@ -1393,6 +1462,12 @@ export interface CrawlHookHandled {
   secretHeaders?: {
     [k: string]: SecretHeader;
   } | null;
+  /**
+   * A rewritten URL returned by a `before_request` Hook (ADR 0104): checked
+   * against the crawl's scope and the Run's domain policy; leaving them
+   * ends the request `skipped` (`out_of_scope` or `domain_policy`).
+   */
+  url?: string | null;
 }
 /**
  * What `crawl_not_importable` details (ADR 0024).
@@ -1937,7 +2012,14 @@ export interface DatasetRecords {
    */
   dropped: number;
   /**
-   * How many the Dataset's schema rejected.
+   * How many a Hook dropped, counted by reason (ADRs 0103 and 0104);
+   * absent when none were dropped.
+   */
+  droppedByReason?: {
+    [k: string]: number;
+  };
+  /**
+   * How many the Dataset's schema or a Hook rejected.
    */
   rejected: number;
 }

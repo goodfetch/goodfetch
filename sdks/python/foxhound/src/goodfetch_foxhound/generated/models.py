@@ -262,31 +262,98 @@ class CrawlHookDeclaration(BaseModel):
     """The stage it runs at."""
 
 
-class CrawlHookHandled(BaseModel):
+class CrawlHookEnding1(BaseModel):
     """
-    What a Hook answers once it returned: at `before_request`, optional plain
-    `headers` and Secret-placeholder `secret_headers` to attach to the request
-    (ADRs 0092 and 0104); at any other stage, empty.
+    A `before_request` Hook's `skip(message)`: ends the request `skipped`
+    with reason `hook`.
     """
 
     model_config = ConfigDict(
-        extra="allow",
+        extra="forbid",
     )
-    headers: dict[str, Any] | None = None
+    kind: Literal["skip"]
+    message: str
+    """Why the Hook skipped the request."""
+
+
+class CrawlHookEnding2(BaseModel):
     """
-    Plain headers a `before_request` Hook adds to or sets on the request,
-    matched without regard to case; a header already claimed by an earlier
-    Hook's `secret_headers` is never overwritten (ADR 0104).
+    An `after_response` Hook's `block(cause, message?)`: ends the attempt
+    `blocked` with that Block cause.
     """
-    secret_headers: dict[str, Any] | None = None
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    cause: BlockCause
+    """The Block cause the Hook diagnosed."""
+    kind: Literal["block"]
+    message: str | None = None
+    """Optional diagnostic message."""
+
+
+class CrawlHookEnding3(BaseModel):
     """
-    Headers a `before_request` Hook sets whose values hold Secret
-    placeholders (ADRs 0092 and 0104): the engine resolves them after the
-    last `before_request` Hook, checks them against the request's URL at
-    every hop (failing with `secret_domain_not_allowed` on a hop outside
-    their bound domains so no value reaches another domain), and passes
-    only the placeholder to later Hooks, which cannot read or overwrite an
-    earlier Hook's secret header.
+    An `after_response` Hook's `retry(message)`: ends the attempt with
+    `retry_requested`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["retry"]
+    message: str
+    """Why the Hook asked to retry the attempt."""
+
+
+class CrawlHookEnding4(BaseModel):
+    """
+    A `before_record_commit` Hook's `drop(reason)`: drops the Record,
+    counted by reason in the outcome and Run report, never stored.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["drop"]
+    reason: str
+    """Why the Hook dropped the Record."""
+
+
+class CrawlHookEnding5(BaseModel):
+    """
+    A `before_record_commit` Hook's `reject(reason)`: writes the Record
+    into the Dataset's rejection table naming this Hook and `reason`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["reject"]
+    reason: str
+    """Why the Hook rejected the Record."""
+
+
+class CrawlHookEnding(
+    RootModel[
+        CrawlHookEnding1
+        | CrawlHookEnding2
+        | CrawlHookEnding3
+        | CrawlHookEnding4
+        | CrawlHookEnding5
+    ]
+):
+    root: (
+        CrawlHookEnding1
+        | CrawlHookEnding2
+        | CrawlHookEnding3
+        | CrawlHookEnding4
+        | CrawlHookEnding5
+    )
+    """
+    How a Hook ended the work with a non-returning call in place of returning
+    a change (ADRs 0103, 0104 and 0109).
     """
 
 
@@ -620,6 +687,11 @@ class DatasetQueryParams(BaseModel):
     """One `SELECT` or `WITH` statement."""
 
 
+DroppedByReasonAdditionalProperty = TypeAliasType(
+    "DroppedByReasonAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
 class DatasetRecords(BaseModel):
     """
     What a succeeded request's commit did with its Records in one Dataset
@@ -635,8 +707,13 @@ class DatasetRecords(BaseModel):
     """The Dataset's name."""
     dropped: Annotated[int, Field(ge=0)]
     """How many a Hook dropped."""
+    dropped_by_reason: dict[str, DroppedByReasonAdditionalProperty] | None = None
+    """
+    How many a Hook dropped, counted by reason (ADRs 0103 and 0104);
+    absent when none were dropped.
+    """
     rejected: Annotated[int, Field(ge=0)]
-    """How many the Dataset's schema rejected."""
+    """How many the Dataset's schema or a Hook rejected."""
 
 
 class DatasetSearchParams(BaseModel):
@@ -3052,6 +3129,60 @@ class CrawlExtraction(BaseModel):
     """Which pages the crawl fetches beyond its seeds: `scope` by default."""
     formats: FormatsRequest
     """The formats each page's Record holds, as `page.formats` takes them."""
+
+
+class CrawlHookHandled(BaseModel):
+    """
+    What a Hook answers once it returned or called an ending call (ADRs 0092,
+    0103 and 0104): at `before_request`, optional `url`, plain `headers`
+    (`null` removes a header), Secret-placeholder `secret_headers`, or `skip`;
+    at `after_response`, optional replacement `body`, or `block`/`retry`; at
+    `before_record_commit`, optional replacement `record`, or `drop`/`reject`;
+    at page stages, empty.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    body: HttpBody | None = None
+    """
+    Replacement response body returned by an `after_response` Hook, in
+    Base64 (ADR 0104).
+    """
+    ending: CrawlHookEnding | None = None
+    """
+    How the Hook ended the work with a non-returning call (`skip`, `block`,
+    `retry`, `drop`, `reject`) in place of returning a change (ADR 0104).
+    """
+    headers: dict[str, Any] | None = None
+    """
+    Plain headers a `before_request` Hook adds, sets, or removes (`null`)
+    on the request, matched without regard to case; a header already
+    claimed by an earlier Hook's `secret_headers` is never overwritten or
+    removed (ADR 0104).
+    """
+    record: Any | None = None
+    """
+    Replacement Record returned by a `before_record_commit` Hook (ADRs 0103
+    and 0104): re-checked against its Dataset's schema, and rejected into
+    the Dataset's rejection table if it no longer fits.
+    """
+    secret_headers: dict[str, Any] | None = None
+    """
+    Headers a `before_request` Hook sets whose values hold Secret
+    placeholders (ADRs 0092 and 0104): the engine resolves them after the
+    last `before_request` Hook, checks them against the request's URL at
+    every hop (failing with `secret_domain_not_allowed` on a hop outside
+    their bound domains so no value reaches another domain), and passes
+    only the placeholder to later Hooks, which cannot read or overwrite an
+    earlier Hook's secret header.
+    """
+    url: str | None = None
+    """
+    A rewritten URL returned by a `before_request` Hook (ADR 0104): checked
+    against the crawl's scope and the Run's domain policy; leaving them
+    ends the request `skipped` (`out_of_scope` or `domain_policy`).
+    """
 
 
 class CrawlRequest(BaseModel):

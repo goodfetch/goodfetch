@@ -72,7 +72,9 @@ export {
   type RecordInput,
   type RecordOutput,
   type RecordSchema,
+  type RequestChange,
   type RequestOptions,
+  type ResponseChange,
 } from "./crawl.ts";
 export {
   CrawlRun,

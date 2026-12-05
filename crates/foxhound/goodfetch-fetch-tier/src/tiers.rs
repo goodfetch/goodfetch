@@ -846,6 +846,101 @@ impl FetchTiers {
         self.served.facts(page_id)
     }
 
+    /// Replaces the response body of `page_id` after an `after_response` Hook
+    /// returned `{ body }` (ADR 0104): on a served HTTP / `browser_fetch` /
+    /// `discovered_api` / in-memory `light_browser` page, re-decodes and
+    /// replaces the document and response bytes in place and returns the
+    /// updated [`PageFacts`]; on a live browser page, updates the main
+    /// frame's document content and any non-document response body.
+    pub async fn replace_body(
+        &self,
+        run: &Arc<BrowserRun>,
+        page_id: &PageId,
+        body: Vec<u8>,
+    ) -> Option<PageFacts> {
+        let body = bytes::Bytes::from(body);
+        if let Some(page) = self.served.served_page(page_id) {
+            let hand_over = page.hand_over();
+            let (url, status, headers) = if let Some(response) = page.own_response() {
+                let url = Url::parse(&response.url)
+                    .or_else(|_| Url::parse(&page.document().url))
+                    .unwrap_or_else(|_| {
+                        Url::parse("http://localhost/").expect("invariant: valid fallback URL")
+                    });
+                let mut hdrs = crate::headers::Headers::new();
+                for (name, value) in &response.headers {
+                    hdrs.push(name.clone(), value.clone());
+                }
+                (url, response.status, hdrs)
+            } else {
+                let url = Url::parse(&page.document().url).unwrap_or_else(|_| {
+                    Url::parse("http://localhost/").expect("invariant: valid fallback URL")
+                });
+                (url, page.status(), crate::headers::Headers::new())
+            };
+            let fetched = crate::driver::Fetched {
+                url,
+                status,
+                headers,
+                body: body.clone(),
+                unaccepted: None,
+                certificate_exception: None,
+                origin: None,
+                forwarded: false,
+                text: None,
+                pass: None,
+            };
+            let ahead = self.read_ahead(run, hand_over).await;
+            let decoding = Decoding::of(
+                &run.identity,
+                &fetched,
+                (hand_over.encoding, &hand_over.untouched, None),
+            );
+            let opened = if decoding.on_pool(&ahead) {
+                let reading = Arc::clone(run);
+                let extractor = hand_over.extractor;
+                let readers = Arc::clone(&hand_over.untouched);
+                run.identity
+                    .owner()
+                    .analysis(run.identity.metrics().counted_work(), move || {
+                        decoding.finish_for_serve(
+                            &reading,
+                            &fetched,
+                            extractor,
+                            &readers,
+                            Some(&ahead),
+                        )
+                    })
+                    .await
+            } else {
+                decoding.finish_for_serve(
+                    run,
+                    &fetched,
+                    hand_over.extractor,
+                    &hand_over.untouched,
+                    None,
+                )
+            };
+            self.served.replace_body(page_id, opened, body);
+            return self.served.facts(page_id);
+        }
+        self.served
+            .replace_browser_not_document_body(page_id, body.clone());
+        if let Some(browser) = self.served.browser() {
+            let html = String::from_utf8_lossy(&body).into_owned();
+            let _ = browser
+                .read(
+                    page_id,
+                    "(html) => { document.open(); document.write(html); document.close(); return true; }",
+                    serde_json::Value::String(html),
+                    CosmeticSelectors::Omit,
+                    "crawl_hook.handle",
+                )
+                .await;
+        }
+        None
+    }
+
     /// What the served page `page_id` teaches the Frontier (ADRs 0005 and
     /// 0120): the redirect hops its chain followed, and its document's URL,
     /// page signature and `rel=canonical`, read on its Run's blocking

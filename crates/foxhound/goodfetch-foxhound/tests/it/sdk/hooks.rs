@@ -15,16 +15,24 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use goodfetch_foxhound::settings::{Settings, fetch, politeness, site_preferences};
+use futures_util::TryStreamExt as _;
+use goodfetch_collie::Schema;
+use goodfetch_foxhound::settings::{
+    Settings, crawl as crawl_settings, fetch, politeness, secrets, session, site_preferences,
+};
 use goodfetch_foxhound::{
     BeforeRecordCommitContext, BeforeRequestContext, ConnectOptions, Crawl, CrawlContext,
-    CrawlHookStage, Dataset, ErrorCode, Foxhound, HookOn, Label, LabelDeclaration, PageHookContext,
-    RecordHookOn, Seed, blocking, error_code,
+    CrawlHookStage, Dataset, DatasetDeclaration, ErrorCode, Foxhound, HookOn, Label,
+    LabelDeclaration, PageHookContext, RecordHookOn, RequestChange, ResponseChange, Seed, blocking,
+    error_code,
 };
+use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::hook::HookIneffectiveDetails;
-use goodfetch_protocol::foxhound::outcomes::Ending;
+use goodfetch_protocol::foxhound::outcomes::{Ending, SkipReason};
 use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
 use goodfetch_protocol::hook::HookDuplicateDetails;
+use goodfetch_protocol::page::request::SecretHeader;
+use goodfetch_protocol::secrets::placeholders::BoundPlaceholder;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{ProvingGround, TestEnv, Tool, real_time_runtime, tools};
 use serde::{Deserialize, Serialize};
@@ -67,7 +75,7 @@ fn immediate_hook_declaration_checks_need_no_io() {
     // Empty labels -> hook_ineffective with no I/O.
     let empty_labels = crawl.before_request(
         HookOn::labels(std::iter::empty::<&Label<()>>()),
-        |_ctx: BeforeRequestContext<Value>| async { Ok(()) },
+        |_ctx: BeforeRequestContext<Value>| async { Ok(RequestChange::none()) },
     );
     let err = empty_labels.unwrap_err();
     assert_eq!(err.code(), error_code::HOOK_INEFFECTIVE);
@@ -78,7 +86,7 @@ fn immediate_hook_declaration_checks_need_no_io() {
     // Empty datasets -> hook_ineffective with no I/O.
     let empty_datasets = crawl.before_record_commit(
         RecordHookOn::datasets(std::iter::empty::<&Dataset<BookRecord>>()),
-        |_ctx: BeforeRecordCommitContext<Value>| async { Ok(()) },
+        |ctx: BeforeRecordCommitContext<Value>| async { Ok(ctx.into_record()) },
     );
     let err = empty_datasets.unwrap_err();
     assert_eq!(err.code(), error_code::HOOK_INEFFECTIVE);
@@ -90,14 +98,14 @@ fn immediate_hook_declaration_checks_need_no_io() {
     // Foreign Label -> label_unknown at once.
     let foreign_label = crawl
         .before_request(&other_label, |_ctx: BeforeRequestContext<()>| async {
-            Ok(())
+            Ok(RequestChange::none())
         });
     assert_eq!(foreign_label.unwrap_err().code(), error_code::LABEL_UNKNOWN);
 
     // Foreign Dataset -> dataset_unknown at once.
     let foreign_dataset = crawl.before_record_commit(
         &other_ds,
-        |_ctx: BeforeRecordCommitContext<BookRecord>| async { Ok(()) },
+        |ctx: BeforeRecordCommitContext<BookRecord>| async { Ok(ctx.into_record()) },
     );
     assert_eq!(
         foreign_dataset.unwrap_err().code(),
@@ -106,9 +114,13 @@ fn immediate_hook_declaration_checks_need_no_io() {
 
     // Duplicate Hook name -> hook_duplicate at once.
     crawl
-        .before_request(HookOn::from(&book).named("tag"), |_ctx| async { Ok(()) })
+        .before_request(HookOn::from(&book).named("tag"), |_ctx| async {
+            Ok(RequestChange::none())
+        })
         .unwrap();
-    let dup = crawl.after_response(HookOn::from(&book).named("tag"), |_ctx| async { Ok(()) });
+    let dup = crawl.after_response(HookOn::from(&book).named("tag"), |_ctx| async {
+        Ok(ResponseChange::none())
+    });
     let err = dup.unwrap_err();
     assert_eq!(err.code(), ErrorCode::HOOK_DUPLICATE);
     let dup_details = err.details::<HookDuplicateDetails>().unwrap();
@@ -117,11 +129,11 @@ fn immediate_hook_declaration_checks_need_no_io() {
 
     // Anonymous closures default to stage#position (1-based per stage).
     crawl
-        .before_request(&book, |_ctx| async { Ok(()) })
+        .before_request(&book, |_ctx| async { Ok(RequestChange::none()) })
         .unwrap();
     let dup_default = crawl.after_response(
         HookOn::every_label().named("before_request#2"),
-        |_ctx| async { Ok(()) },
+        |_ctx| async { Ok(ResponseChange::none()) },
     );
     assert_eq!(dup_default.unwrap_err().code(), ErrorCode::HOOK_DUPLICATE);
     let _ = titles;
@@ -187,7 +199,7 @@ fn build_scoped_hook_crawl(
                 e.lock()
                     .unwrap()
                     .push(format!("before:first_book:shelf={}", ctx.payload().shelf));
-                Ok(())
+                Ok(RequestChange::none())
             }
         })
         .unwrap();
@@ -205,7 +217,7 @@ fn build_scoped_hook_crawl(
                     e.lock()
                         .unwrap()
                         .push(format!("before:both:{}", ctx.label()));
-                    Ok(())
+                    Ok(RequestChange::none())
                 }
             },
         )
@@ -221,7 +233,7 @@ fn build_scoped_hook_crawl(
                     ctx.label(),
                     ctx.response().status()
                 ));
-                Ok(())
+                Ok(ResponseChange::none())
             }
         })
         .unwrap();
@@ -252,7 +264,7 @@ fn build_scoped_hook_crawl(
                         ctx.dataset(),
                         ctx.record().title
                     ));
-                    Ok(())
+                    Ok(ctx.into_record())
                 }
             },
         )
@@ -429,7 +441,7 @@ fn blocking_crawl_declares_and_runs_hooks() {
                 seen.lock()
                     .unwrap()
                     .push(format!("before:{}", ctx.payload().shelf));
-                Ok(())
+                Ok(RequestChange::none())
             })
             .unwrap();
     }
@@ -442,7 +454,7 @@ fn blocking_crawl_declares_and_runs_hooks() {
                     seen.lock()
                         .unwrap()
                         .push(format!("after:{}", ctx.response().status()));
-                    Ok(())
+                    Ok(ResponseChange::none())
                 },
             )
             .unwrap();
@@ -561,7 +573,7 @@ fn settings_named_hook_runs_before_code_hooks_on_proving_ground() {
                         log.push("settings_first".to_owned());
                     }
                     log.push("code_first".to_owned());
-                    Ok(())
+                    Ok(RequestChange::none())
                 }
             })
             .unwrap();
@@ -572,7 +584,7 @@ fn settings_named_hook_runs_before_code_hooks_on_proving_ground() {
                 let o2 = Arc::clone(&o2);
                 async move {
                     o2.lock().unwrap().push("code_second".to_owned());
-                    Ok(())
+                    Ok(RequestChange::none())
                 }
             })
             .unwrap();
@@ -599,6 +611,527 @@ fn settings_named_hook_runs_before_code_hooks_on_proving_ground() {
             *order.lock().unwrap(),
             vec!["settings_first", "code_first", "code_second"]
         );
+        foxhound.close().await.unwrap();
+    });
+}
+
+/// `before_request` adds a header, removes one with `null`, accepts a Secret
+/// placeholder, rewrites the URL to another `catalog` page (observed on the
+/// Proving Ground), skips out-of-scope rewrites, refuses forbidden headers
+/// (`Host`, `Cookie`, `Authorization`, `Proxy-*`) as `header_forbidden` inside
+/// `hook_failed`, and skips via `ctx.skip(message)`.
+///
+/// Covers: story:11-1043, story:11-1044
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Proving Ground test covering before_request URL rewrite, headers, secrets, forbidden headers, and skip"
+)]
+#[test]
+fn before_request_changes_headers_secret_url_scope_forbidden_and_skip() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 767).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+    let mut env_os = env.env_os();
+    env_os.insert(
+        std::ffi::OsString::from("GOODFETCH_FOXHOUND_ENGINE_PATH"),
+        tools().unwrap().path(Tool::Foxhound).unwrap().into(),
+    );
+    env_os.insert(
+        std::ffi::OsString::from("GF_TEST_HOOK_SECRET"),
+        std::ffi::OsString::from("resolved-secret-value-1482"),
+    );
+
+    let rewrite_from = proving_ground.url("catalog.test", "/catalog/1");
+    let rewrite_to = proving_ground.url("catalog.test", "/catalog/2");
+    let out_of_scope_url = proving_ground.url("news.test", "/news/1");
+    let skip_url = proving_ground.url("catalog.test", "/catalog/3");
+    let forbidden_urls: Vec<(&str, String)> = [
+        ("Host", "/catalog/4"),
+        ("Cookie", "/catalog/5"),
+        ("Authorization", "/catalog/6"),
+        ("Proxy-Authorization", "/catalog/7"),
+    ]
+    .into_iter()
+    .map(|(header, path)| (header, proving_ground.url("catalog.test", path)))
+    .collect();
+
+    real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(ConnectOptions::default().environment(env_os))
+            .await
+            .unwrap();
+        let mut crawl = Crawl::new();
+        let rewrite = crawl.label::<()>("rewrite").unwrap();
+        let oos = crawl.label::<()>("oos").unwrap();
+        let skip_lbl = crawl.label::<()>("skip_lbl").unwrap();
+        let forbidden = crawl.label::<String>("forbidden").unwrap();
+
+        let target = rewrite_to.clone();
+        crawl
+            .before_request(HookOn::from(&rewrite).named("rewrite_hook"), move |ctx| {
+                let target = target.clone();
+                async move {
+                    assert_eq!(
+                        ctx.headers().get("X-Remove").map(String::as_str),
+                        Some("gone")
+                    );
+                    Ok(RequestChange::none()
+                        .url(target)
+                        .header("X-Added", "from-hook")
+                        .remove_header("X-Remove")
+                        .secret_header(
+                            "X-Api-Key",
+                            SecretHeader::Value {
+                                placeholder: "api_key".to_owned(),
+                                prefix: None,
+                            },
+                        ))
+                }
+            })
+            .unwrap();
+
+        let oos_target = out_of_scope_url.clone();
+        crawl
+            .before_request(HookOn::from(&oos).named("oos_hook"), move |_ctx| {
+                let oos_target = oos_target.clone();
+                async move { Ok(RequestChange::none().url(oos_target)) }
+            })
+            .unwrap();
+
+        crawl
+            .before_request(
+                HookOn::from(&skip_lbl).named("skip_hook"),
+                |ctx| async move { Err(ctx.skip("not wanted")) },
+            )
+            .unwrap();
+
+        crawl
+            .before_request(
+                HookOn::from(&forbidden).named("forbidden_hook"),
+                |ctx: BeforeRequestContext<String>| async move {
+                    let header = ctx.payload().clone();
+                    Ok(RequestChange::none().header(header, "bad"))
+                },
+            )
+            .unwrap();
+
+        let seen_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_url_clone = Arc::clone(&seen_url);
+        crawl
+            .handle(&rewrite, move |ctx: CrawlContext<()>| {
+                let seen_url_clone = Arc::clone(&seen_url_clone);
+                async move {
+                    *seen_url_clone.lock().unwrap() = Some(ctx.response().url().to_owned());
+                    Ok(())
+                }
+            })
+            .unwrap();
+        crawl
+            .handle(&oos, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+        crawl
+            .handle(&skip_lbl, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+        crawl
+            .handle(&forbidden, |_ctx: CrawlContext<String>| async { Ok(()) })
+            .unwrap();
+
+        let mut seeds = vec![
+            Seed::new(&rewrite_from, &rewrite, ()).header("X-Remove", "gone"),
+            Seed::new(proving_ground.url("catalog.test", "/catalog/8"), &oos, ()),
+            Seed::new(&skip_url, &skip_lbl, ()),
+        ];
+        for (header, url) in &forbidden_urls {
+            seeds.push(Seed::new(url, &forbidden, (*header).to_owned()));
+        }
+
+        let mut placeholders = std::collections::BTreeMap::new();
+        placeholders.insert(
+            "api_key".to_owned(),
+            BoundPlaceholder::read(&json!({
+                "reference": "env:GF_TEST_HOOK_SECRET",
+                "domains": ["catalog.test"],
+            }))
+            .unwrap(),
+        );
+        let run = foxhound
+            .start_crawl(&crawl, seeds)
+            .settings(
+                fast_http_settings()
+                    .set(secrets::PLACEHOLDERS, placeholders)
+                    .set(crawl_settings::retry::MAX, 0),
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let reqs = report.requests.as_ref().unwrap();
+        assert_eq!(reqs.succeeded, 1);
+        assert_eq!(reqs.skipped, 2);
+        assert_eq!(reqs.failed, 4);
+
+        // Proving Ground received the rewritten /catalog/2 with X-Added + resolved secret and without X-Remove.
+        assert_eq!(
+            seen_url.lock().unwrap().as_deref(),
+            Some(rewrite_to.as_str())
+        );
+        let pg_reqs = proving_ground.received_requests().unwrap();
+        let catalog2 = pg_reqs
+            .of_the_case()
+            .find(|req| req.host == "catalog.test" && req.target == "/catalog/2")
+            .expect("Proving Ground observed rewritten /catalog/2");
+        assert!(
+            catalog2
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-added") && v == "from-hook")
+        );
+        assert!(
+            !catalog2
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-remove"))
+        );
+        assert!(
+            catalog2
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-api-key")
+                    && v == "resolved-secret-value-1482")
+        );
+
+        let outcomes: Vec<_> = run.outcomes().try_collect().await.unwrap();
+        let oos_outcome = outcomes.iter().find(|o| o.request.label == "oos").unwrap();
+        assert!(matches!(
+            oos_outcome.ending,
+            Ending::Skipped {
+                reason: SkipReason::OutOfScope,
+                ..
+            }
+        ));
+        let skip_outcome = outcomes
+            .iter()
+            .find(|o| o.request.label == "skip_lbl")
+            .unwrap();
+        assert!(matches!(
+            &skip_outcome.ending,
+            Ending::Skipped {
+                reason: SkipReason::Hook,
+                message: Some(msg),
+            } if msg == "not wanted"
+        ));
+
+        for outcome in outcomes.iter().filter(|o| o.request.label == "forbidden") {
+            let Ending::Failed { error } = &outcome.ending else {
+                panic!("expected failed outcome for forbidden header: {outcome:?}");
+            };
+            assert_eq!(error.code, ErrorCode::HOOK_FAILED.as_str());
+            assert_eq!(error.details["wrapped_code"], "header_forbidden");
+        }
+
+        foxhound.close().await.unwrap();
+    });
+}
+
+/// `after_response` replaces the response body (observed by the handler),
+/// ends an attempt `blocked` with `block(cause, message?)`, or retries with
+/// `retry(message)`.
+///
+/// Covers: story:11-1043, story:11-1044
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Proving Ground test covering after_response body replacement, block, and retry"
+)]
+#[test]
+fn after_response_replaces_body_blocks_and_retries() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 767).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+    real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let replace = crawl.label::<()>("replace").unwrap();
+        let block_lbl = crawl.label::<()>("block_lbl").unwrap();
+        let retry_lbl = crawl.label::<()>("retry_lbl").unwrap();
+
+        crawl
+            .after_response(HookOn::from(&replace).named("replace_body"), |_ctx| async {
+                Ok(ResponseChange::none()
+                    .body("<html><body><h1>Hook Replaced Body</h1></body></html>"))
+            })
+            .unwrap();
+
+        crawl
+            .after_response(
+                HookOn::from(&block_lbl).named("soft_block"),
+                |ctx| async move { Err(ctx.block(BlockCause::RateLimit, Some("soft wall"))) },
+            )
+            .unwrap();
+
+        let retry_attempts: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let retry_attempts_clone = Arc::clone(&retry_attempts);
+        crawl
+            .after_response(HookOn::from(&retry_lbl).named("retry_once"), move |ctx| {
+                let retry_attempts_clone = Arc::clone(&retry_attempts_clone);
+                async move {
+                    let attempt = ctx.attempt();
+                    retry_attempts_clone.lock().unwrap().push(attempt);
+                    if attempt == 1 {
+                        return Err(ctx.retry("transient soft glitch"));
+                    }
+                    Ok(ResponseChange::none())
+                }
+            })
+            .unwrap();
+
+        let heading: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let heading_clone = Arc::clone(&heading);
+        crawl
+            .handle(&replace, move |ctx: CrawlContext<()>| {
+                let heading_clone = Arc::clone(&heading_clone);
+                async move {
+                    let html = ctx.page()?.content().await?;
+                    *heading_clone.lock().unwrap() = Some(html);
+                    Ok(())
+                }
+            })
+            .unwrap();
+        crawl
+            .handle(&block_lbl, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+        crawl
+            .handle(&retry_lbl, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(
+                        proving_ground.url("catalog.test", "/catalog/1"),
+                        &replace,
+                        (),
+                    ),
+                    Seed::new(
+                        proving_ground.url("catalog.test", "/catalog/2"),
+                        &block_lbl,
+                        (),
+                    ),
+                    Seed::new(
+                        proving_ground.url("catalog.test", "/catalog/3"),
+                        &retry_lbl,
+                        (),
+                    ),
+                ],
+            )
+            .settings(
+                fast_http_settings()
+                    .set(crawl_settings::retry::MAX, 2)
+                    .set(session::pool::MAX_SIZE, 1),
+            )
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let reqs = report.requests.as_ref().unwrap();
+        assert_eq!(reqs.succeeded, 2);
+        assert_eq!(reqs.blocked, 1);
+        assert!(
+            heading
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|html| html.contains("<h1>Hook Replaced Body</h1>"))
+        );
+        assert_eq!(*retry_attempts.lock().unwrap(), vec![1, 2]);
+
+        let outcomes: Vec<_> = run.outcomes().try_collect().await.unwrap();
+        let blocked = outcomes
+            .iter()
+            .find(|o| o.request.label == "block_lbl")
+            .unwrap();
+        assert!(matches!(
+            blocked.ending,
+            Ending::Blocked {
+                cause: BlockCause::RateLimit
+            }
+        ));
+
+        foxhound.close().await.unwrap();
+    });
+}
+
+/// `before_record_commit` transforms Records, rejects changed Records that
+/// violate their Dataset's schema into `rejected_records` without failing the
+/// request, counts `drop_record(reason)` by reason in the report without
+/// storing them, writes `reject(reason)` into `rejected_records` with Hook
+/// metadata, and discards everything staged when a Record-stage Hook raises.
+///
+/// Covers: story:11-1043, story:11-1044, story:11-1061
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Proving Ground test covering before_record_commit edits, schema re-check, drop, reject, and raise rollback"
+)]
+#[test]
+fn before_record_commit_changes_revalidates_drops_rejects_and_discards_on_raise() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 767).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+    let child_url = proving_ground.url("catalog.test", "/catalog/99");
+
+    real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let main = crawl.label::<()>("main").unwrap();
+        let fail_stage = crawl.label::<()>("fail_stage").unwrap();
+        let child = crawl.label::<()>("child").unwrap();
+
+        let items_schema = Schema::<Value>::json(json!({
+            "type": "object",
+            "properties": {
+                "sku": { "type": "string" },
+                "price": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["sku", "price"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let items = crawl
+            .dataset::<Value>(DatasetDeclaration::new("items").schema(&items_schema))
+            .unwrap();
+
+        crawl
+            .before_record_commit(
+                RecordHookOn::from(&items).named("curate_items"),
+                |ctx: BeforeRecordCommitContext<Value>| async move {
+                    let sku = ctx.record()["sku"].as_str().unwrap_or("");
+                    match sku {
+                        "transform" => Ok(json!({ "sku": "TRANSFORM", "price": 42 })),
+                        "break_schema" => Ok(json!({ "sku": "break_schema", "price": -5 })),
+                        "drop_me" => Err(ctx.drop_record("out_of_stock")),
+                        "reject_me" => Err(ctx.reject("bad_margin")),
+                        "raise_here" => Err("record hook exploded".into()),
+                        _ => Ok(ctx.into_record()),
+                    }
+                },
+            )
+            .unwrap();
+
+        let items_main = items.clone();
+        crawl
+            .handle(&main, move |ctx: CrawlContext<()>| {
+                let items = items_main.clone();
+                async move {
+                    ctx.push(&items, &json!({ "sku": "transform", "price": 10 }))
+                        .await?;
+                    ctx.push(&items, &json!({ "sku": "break_schema", "price": 10 }))
+                        .await?;
+                    ctx.push(&items, &json!({ "sku": "drop_me", "price": 10 }))
+                        .await?;
+                    ctx.push(&items, &json!({ "sku": "reject_me", "price": 10 }))
+                        .await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let items_fail = items.clone();
+        let child_lbl = child.clone();
+        let child_target = child_url.clone();
+        crawl
+            .handle(&fail_stage, move |ctx: CrawlContext<()>| {
+                let items = items_fail.clone();
+                let child_lbl = child_lbl.clone();
+                let child_target = child_target.clone();
+                async move {
+                    ctx.push(&items, &json!({ "sku": "staged_before_raise", "price": 9 }))
+                        .await?;
+                    ctx.push(&items, &json!({ "sku": "raise_here", "price": 9 }))
+                        .await?;
+                    ctx.enqueue(&child_target, &child_lbl, ()).await?;
+                    ctx.run()
+                        .key_value_store()
+                        .set("staged_key", &json!(true))
+                        .await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let child_ran: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let child_ran_clone = Arc::clone(&child_ran);
+        crawl
+            .handle(&child, move |_ctx: CrawlContext<()>| {
+                let child_ran_clone = Arc::clone(&child_ran_clone);
+                async move {
+                    *child_ran_clone.lock().unwrap() = true;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let main_url = proving_ground.url("catalog.test", "/catalog/1");
+        let fail_url = proving_ground.url("catalog.test", "/catalog/2");
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(&main_url, &main, ()),
+                    Seed::new(&fail_url, &fail_stage, ()),
+                ],
+            )
+            .settings(fast_http_settings().set(crawl_settings::retry::MAX, 0))
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        let reqs = report.requests.as_ref().unwrap();
+        assert_eq!(reqs.succeeded, 1);
+        assert_eq!(reqs.failed, 1);
+        assert!(
+            !*child_ran.lock().unwrap(),
+            "staged enqueue must be discarded when Record Hook raises"
+        );
+
+        // KV write staged by the raising attempt was discarded.
+        let kv_val: Option<Value> = run.run().key_value_store().get("staged_key").await.unwrap();
+        assert!(kv_val.is_none());
+
+        // Report counts committed, dropped (by reason), and rejected.
+        let ds_report = report
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|r| r.dataset == "items")
+            .unwrap();
+        assert_eq!(ds_report.committed, 1);
+        assert_eq!(ds_report.dropped, 1);
+        assert_eq!(ds_report.rejected, 2);
+        assert_eq!(ds_report.dropped_by_reason.get("out_of_stock"), Some(&1));
+
+        // Committed Records: only the transformed Record (never staged_before_raise, dropped, or rejected).
+        let committed: Vec<_> = run.records(&items).try_collect().await.unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            committed[0].value,
+            json!({ "sku": "TRANSFORM", "price": 42 })
+        );
+
+        // Rejected Records: break_schema (schema re-check) + reject_me (explicit reject), both naming curate_items.
+        let rejected: Vec<_> = run.rejected_records(&items).try_collect().await.unwrap();
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(
+            rejected[0].data,
+            json!({ "sku": "break_schema", "price": -5 })
+        );
+        assert_eq!(rejected[0].hook.as_deref(), Some("curate_items"));
+        assert_ne!(rejected[0].issues.len(), 0);
+        assert_eq!(rejected[0].url, main_url);
+        assert_ne!(rejected[0].request_id, "");
+
+        assert_eq!(rejected[1].data, json!({ "sku": "reject_me", "price": 10 }));
+        assert_eq!(rejected[1].reason, "bad_margin");
+        assert_eq!(rejected[1].hook.as_deref(), Some("curate_items"));
+        assert_eq!(rejected[1].url, main_url);
+        assert_eq!(rejected[1].request_id, rejected[0].request_id);
+
         foxhound.close().await.unwrap();
     });
 }

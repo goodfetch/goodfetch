@@ -22,20 +22,24 @@ use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallContext, CallError, hostile_input};
-use goodfetch_protocol::foxhound::crawl::{CrawlRequest, HANDLER_FAILED, PushedRecord};
+use goodfetch_fetch_tier::{ChainHop, FetchTiers, HandOver, PageFacts};
+use goodfetch_protocol::foxhound::block::BlockCause;
+use goodfetch_protocol::foxhound::crawl::{
+    CrawlRequest, HANDLER_FAILED, PushedRecord, RETRY_REQUESTED,
+};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::{
-    CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandled, CrawlHookStage,
+    CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookEnding, CrawlHookHandled, CrawlHookStage,
     is_allowed_crawl_secret_header,
 };
-use goodfetch_protocol::foxhound::outcomes::AttemptError;
+use goodfetch_protocol::foxhound::outcomes::{AttemptError, SkipReason};
 use goodfetch_protocol::hook::{
     HEADER_FORBIDDEN, HOOK_FAILED, HeaderForbiddenDetails, HookFailedDetails,
     is_forbidden_request_header,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
-use goodfetch_protocol::page::{PageId, PageResponse};
+use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse};
 use goodfetch_protocol::plugin::HookStageName;
 use goodfetch_protocol::plugin::hook::{HOOKS, HookCallParams, HookEntry};
 use goodfetch_protocol::run::RunId;
@@ -62,14 +66,16 @@ pub(super) struct HookTarget<'a> {
     pub(super) leased: &'a Leased,
     pub(super) lease: &'a WorkItemLease,
     pub(super) hooks: &'a Hooks,
+    pub(super) hand_over: &'a HandOver,
 }
 
-/// Plain headers and Secret placeholder headers accumulated across an
-/// attempt's `before_request` Hooks (ADRs 0092 and 0104): placeholders stay
-/// unresolved until after the last Hook, and no later Hook can read or
-/// overwrite an earlier Hook's secret header.
+/// Rewritten URL, plain headers and Secret placeholder headers accumulated
+/// across an attempt's `before_request` Hooks (ADRs 0092 and 0104):
+/// placeholders stay unresolved until after the last Hook, and no later Hook
+/// can read, overwrite or remove an earlier Hook's secret header.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BeforeRequestChanges {
+    pub(super) url: Option<String>,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) secret_headers: BTreeMap<String, SecretHeader>,
 }
@@ -267,8 +273,20 @@ pub(super) async fn before_request(
     }
     let mut request = target.leased.crawl_request.clone();
     let mut secret_headers: BTreeMap<String, SecretHeader> = target.leased.secret_headers.clone();
+    let mut rewritten_url: Option<String> = None;
     for hook in hooks {
         let handled = call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await?;
+        if let Some(ending) = handled.ending {
+            return Err(match ending {
+                CrawlHookEnding::Skip { message } => Answer::HookSkipped(message),
+                other => unexpected_ending_in_hook(hook, label, &other),
+            });
+        }
+        if let Some(new_url) = handled.url.as_deref() {
+            let checked = check_rewritten_url(target, hook, label, &request, new_url).await?;
+            request.url.clone_from(&checked);
+            rewritten_url = Some(checked);
+        }
         apply_before_request_headers(
             hook,
             label,
@@ -278,9 +296,51 @@ pub(super) async fn before_request(
         )?;
     }
     Ok(Some(BeforeRequestChanges {
+        url: rewritten_url,
         headers: request.headers,
         secret_headers,
     }))
+}
+
+/// Parses a `before_request` Hook's rewritten URL and checks it against the
+/// crawl's scope and the Run's domain policy (ADRs 0093 and 0104).
+async fn check_rewritten_url(
+    target: HookTarget<'_>,
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    request: &CrawlRequest,
+    raw: &str,
+) -> Result<String, Answer> {
+    let Ok(parsed) = goodfetch_frontier::Url::parse(raw) else {
+        return Err(invalid_hook_change(
+            hook,
+            label,
+            &format!("The rewritten URL `{raw}` is not a valid absolute URL."),
+        ));
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(invalid_hook_change(
+            hook,
+            label,
+            &format!(
+                "The rewritten URL `{raw}` uses scheme `{}`, which a crawl cannot fetch.",
+                parsed.scheme()
+            ),
+        ));
+    }
+    let hop = ChainHop {
+        crawl_request: request.id.clone(),
+        url: parsed.clone(),
+        method: request.method.clone(),
+        body: None,
+    };
+    match target.hand_over.of_run.hops.rewrite(hop).await {
+        Ok(goodfetch_frontier::Hop::OutOfScope) => Err(Answer::Refused(SkipReason::OutOfScope)),
+        Ok(goodfetch_frontier::Hop::DomainPolicy) => Err(Answer::Refused(SkipReason::DomainPolicy)),
+        Ok(goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate) | Err(_) => {
+            Ok(parsed.to_string())
+        }
+    }
 }
 
 fn apply_before_request_headers(
@@ -298,17 +358,24 @@ fn apply_before_request_headers(
             if is_forbidden_request_header(&name) {
                 return Err(forbidden_header_in_hook(hook, label, &name));
             }
-            hostile_input::check_header_value(&name, &value)
-                .map_err(|invalid| failed(&invalid.error()))?;
             if claimed_before
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&name))
             {
                 continue;
             }
-            plain_added_by_hook.push(name.clone());
-            plain_headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
-            plain_headers.insert(name, value);
+            match value {
+                Some(value) => {
+                    hostile_input::check_header_value(&name, &value)
+                        .map_err(|invalid| failed(&invalid.error()))?;
+                    plain_added_by_hook.push(name.clone());
+                    plain_headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+                    plain_headers.insert(name, value);
+                }
+                None => {
+                    plain_headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+                }
+            }
         }
     }
     if let Some(returned) = handled.secret_headers {
@@ -404,6 +471,171 @@ fn forbidden_header_in_hook(hook: &CrawlHookDeclaration, label: &str, name: &str
     ))
 }
 
+/// Wraps an invalid Hook change or wrong-stage ending in `hook_failed`.
+pub(super) fn invalid_hook_change(
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    message: &str,
+) -> Answer {
+    let empty = Map::new();
+    Answer::failed(raised(
+        &hook.stage,
+        (&hook.name, label),
+        ("invalid_params".to_owned(), false),
+        message,
+        &empty,
+    ))
+}
+
+/// Wraps a wrong-stage ending call in `hook_failed`.
+pub(super) fn unexpected_ending_in_hook(
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    ending: &CrawlHookEnding,
+) -> Answer {
+    let kind = match ending {
+        CrawlHookEnding::Skip { .. } => "skip",
+        CrawlHookEnding::Block { .. } => "block",
+        CrawlHookEnding::Retry { .. } => "retry",
+        CrawlHookEnding::Drop { .. } => "drop",
+        CrawlHookEnding::Reject { .. } => "reject",
+    };
+    invalid_hook_change(
+        hook,
+        label,
+        &format!(
+            "The `{}` Hook `{}` cannot end with `{kind}`.",
+            hook.stage.as_str(),
+            hook.name
+        ),
+    )
+}
+
+/// Builds the `blocked` [`AttemptFailure`] of an `after_response` Hook's
+/// `block(cause, message?)` call (ADRs 0021 and 0104).
+fn blocked_in_hook(
+    cause: &BlockCause,
+    message: Option<String>,
+    response: Option<&PageResponse>,
+    url: &str,
+) -> AttemptFailure {
+    let mut details = Map::new();
+    details.insert(
+        "cause".to_owned(),
+        serde_json::to_value(cause).unwrap_or_else(|_| Value::String(cause.as_str().to_owned())),
+    );
+    details.insert(
+        "url".to_owned(),
+        Value::String(response.map_or_else(|| url.to_owned(), |resp| resp.url.clone())),
+    );
+    if let Some(resp) = response {
+        details.insert("status".to_owned(), Value::from(resp.status));
+    }
+    details.insert("retry_after".to_owned(), Value::Null);
+    let message = message.unwrap_or_else(|| {
+        format!(
+            "An `after_response` Hook marked the response blocked (`{}`).",
+            cause.as_str()
+        )
+    });
+    AttemptFailure::entered(BLOCKED.name.to_owned(), false, message, details)
+}
+
+/// Builds the `retry_requested` [`AttemptFailure`] of an `after_response`
+/// Hook's `retry(message)` call (ADRs 0093 and 0104).
+fn retry_in_hook(message: &str) -> AttemptFailure {
+    let mut details = Map::new();
+    details.insert("message".to_owned(), Value::String(message.to_owned()));
+    AttemptFailure::entered(
+        RETRY_REQUESTED.name.to_owned(),
+        RETRY_REQUESTED.retryable,
+        format!("An `after_response` Hook asked to retry its attempt: {message}"),
+        details,
+    )
+}
+
+/// Runs the attempt's `after_response` Hooks in declaration order, applying
+/// any `{ body }` replacement to `tiers`' page so later Hooks and the handler
+/// see it, and ending the attempt on `block(cause, message?)` or
+/// `retry(message)` (ADR 0104). Returns updated [`PageFacts`] when a served
+/// page's body was replaced.
+pub(super) async fn after_response(
+    target: HookTarget<'_>,
+    before: Option<BeforeRequestChanges>,
+    stage_ctx: StageContext<'_>,
+    tiers: &FetchTiers,
+) -> Result<Option<PageFacts>, Answer> {
+    let label = target.leased.crawl_request.label.as_str();
+    let effective_url = before
+        .as_ref()
+        .and_then(|changes| changes.url.as_deref())
+        .unwrap_or(&target.leased.crawl_request.url);
+    run_settings_hooks(
+        target,
+        &CrawlHookStage::AfterResponse,
+        target
+            .hooks
+            .settings_on_request(&CrawlHookStage::AfterResponse, label),
+        effective_url,
+        stage_ctx.page_id,
+    )
+    .await?;
+    let hooks: Vec<&CrawlHookDeclaration> = target
+        .hooks
+        .on_request(&CrawlHookStage::AfterResponse, label)
+        .collect();
+    if hooks.is_empty() {
+        return Ok(None);
+    }
+    let (request, secret_headers) = effective_hook_request(target, before);
+    let mut updated_facts: Option<PageFacts> = None;
+    for hook in hooks {
+        let handled = call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await?;
+        if let Some(ending) = handled.ending {
+            return Err(match ending {
+                CrawlHookEnding::Block { cause, message } => Answer::failed(blocked_in_hook(
+                    &cause,
+                    message,
+                    stage_ctx.response,
+                    &request.url,
+                )),
+                CrawlHookEnding::Retry { message } => Answer::failed(retry_in_hook(&message)),
+                other => unexpected_ending_in_hook(hook, label, &other),
+            });
+        }
+        if let Some(body) = handled.body
+            && let Some(page_id) = stage_ctx.page_id
+            && let Some(facts) = target
+                .run
+                .replace_body(tiers, page_id, body.bytes().to_vec())
+                .await
+        {
+            updated_facts = Some(facts);
+        }
+    }
+    Ok(updated_facts)
+}
+
+fn effective_hook_request(
+    target: HookTarget<'_>,
+    before: Option<BeforeRequestChanges>,
+) -> (CrawlRequest, BTreeMap<String, SecretHeader>) {
+    match before {
+        Some(changes) => {
+            let mut request = target.leased.crawl_request.clone();
+            if let Some(url) = changes.url {
+                request.url = url;
+            }
+            request.headers = changes.headers;
+            (request, changes.secret_headers)
+        }
+        None => (
+            target.leased.crawl_request.clone(),
+            target.leased.secret_headers.clone(),
+        ),
+    }
+}
+
 /// The attempt through the Hooks of the request or page stage `stage` its
 /// request's Label reaches, in the order declared, each after the one
 /// before returned: `None` once every one returned, none when no Hook is
@@ -415,12 +647,16 @@ pub(super) async fn ended_in_stage(
     stage_ctx: StageContext<'_>,
 ) -> Option<Answer> {
     let label = target.leased.crawl_request.label.as_str();
+    let effective_url = before
+        .as_ref()
+        .and_then(|changes| changes.url.as_deref())
+        .unwrap_or(&target.leased.crawl_request.url);
     if !stage_ctx.settings_hooks_already_ran
         && let Err(answer) = run_settings_hooks(
             target,
             stage,
             target.hooks.settings_on_request(stage, label),
-            &target.leased.crawl_request.url,
+            effective_url,
             stage_ctx.page_id,
         )
         .await
@@ -431,47 +667,37 @@ pub(super) async fn ended_in_stage(
     if hooks.is_empty() {
         return None;
     }
-    let (request, secret_headers) = match before {
-        Some(changes) => (
-            CrawlRequest {
-                headers: changes.headers,
-                ..target.leased.crawl_request.clone()
-            },
-            changes.secret_headers,
-        ),
-        None => (
-            target.leased.crawl_request.clone(),
-            target.leased.secret_headers.clone(),
-        ),
-    };
+    let (request, secret_headers) = effective_hook_request(target, before);
     for hook in hooks {
-        if let Err(answer) =
-            call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await
-        {
-            return Some(answer);
+        match call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await {
+            Ok(handled) => {
+                if let Some(ending) = handled.ending {
+                    return Some(unexpected_ending_in_hook(hook, label, &ending));
+                }
+            }
+            Err(answer) => return Some(answer),
         }
     }
     None
 }
 
-/// One call of `hook`, on `record` at the Record stage: `None` once it
-/// returned, else how the attempt ends.
-pub(super) async fn called(
+/// One call of `hook`, on `record` at the Record stage: returns the Hook's
+/// [`CrawlHookHandled`] answer, or how the attempt ended on failure.
+pub(super) async fn call_record_hook(
     target: HookTarget<'_>,
     hook: &CrawlHookDeclaration,
-    record: Option<&PushedRecord>,
-) -> Option<Answer> {
+    record: &PushedRecord,
+) -> Result<CrawlHookHandled, Answer> {
     let empty = BTreeMap::new();
     call_hook(
         target,
         hook,
         &target.leased.crawl_request,
         &empty,
-        record,
+        Some(record),
         StageContext::default(),
     )
     .await
-    .err()
 }
 
 /// Sends one `crawl_hook.handle` call for `hook` with `crawl_request`,

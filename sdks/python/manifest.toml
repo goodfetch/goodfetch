@@ -5146,6 +5146,33 @@ form = "read"
 
 [[member]]
 package = "goodfetch_foxhound"
+receiver = "BeforeRequestContext"
+member = "skip"
+entry = "none"
+reason = "Ends the request `skipped` with reason `hook` (ADR 0104)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "RequestChange"
+entry = "none"
+reason = "What a `before_request` Hook returns to change the request (ADRs 0092 and 0104)."
+words = ["request", "change"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "ResponseChange"
+entry = "none"
+reason = "What an `after_response` Hook returns to replace the response body (ADR 0104)."
+words = ["response", "change"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
 receiver = "AsyncBeforeRequestContext"
 member = "request"
 entry = "none"
@@ -5179,6 +5206,15 @@ member = "previous_error"
 entry = "none"
 reason = "Previous attempt error, if any, read without a round trip."
 words = ["previous", "error"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRequestContext"
+member = "skip"
+entry = "none"
+reason = "Ends the request `skipped` with reason `hook` (ADR 0104)."
+words = ["skip"]
 form = "read"
 
 [[member]]
@@ -5239,6 +5275,24 @@ form = "read"
 
 [[member]]
 package = "goodfetch_foxhound"
+receiver = "AfterResponseContext"
+member = "block"
+entry = "none"
+reason = "Ends the attempt `blocked` with a Block cause and optional message (ADRs 0021 and 0104)."
+words = ["block"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AfterResponseContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested` (ADRs 0093 and 0104)."
+words = ["retry"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
 receiver = "AsyncAfterResponseContext"
 member = "request"
 entry = "none"
@@ -5272,6 +5326,24 @@ member = "response"
 entry = "none"
 reason = "Final response after redirects, read without a round trip."
 words = ["response"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncAfterResponseContext"
+member = "block"
+entry = "none"
+reason = "Ends the attempt `blocked` with a Block cause and optional message (ADRs 0021 and 0104)."
+words = ["block"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncAfterResponseContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested` (ADRs 0093 and 0104)."
+words = ["retry"]
 form = "read"
 
 [[member]]
@@ -5420,7 +5492,6 @@ receiver = "BeforeRecordCommitContext"
 member = "run"
 entry = "none"
 reason = "Attempt-bound Run handle, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["run"]
 form = "read"
 
@@ -5430,7 +5501,6 @@ receiver = "BeforeRecordCommitContext"
 member = "dataset"
 entry = "none"
 reason = "Target Dataset name, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["dataset"]
 form = "read"
 
@@ -5440,8 +5510,26 @@ receiver = "BeforeRecordCommitContext"
 member = "record"
 entry = "none"
 reason = "Staged Record about to commit, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["record"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "drop"
+entry = "none"
+reason = "Drops the Record under a reason, counted in the report and never stored (ADRs 0103 and 0104)."
+only = "TypeScript and Python name this `drop`; Rust names it `drop_record` to avoid shadowing `std::mem::drop` (ADR 0104)."
+words = ["drop"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "reject"
+entry = "none"
+reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103 and 0104)."
+words = ["reject"]
 form = "read"
 
 [[member]]
@@ -5460,7 +5548,6 @@ receiver = "AsyncBeforeRecordCommitContext"
 member = "run"
 entry = "none"
 reason = "Attempt-bound Run handle, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["run"]
 form = "read"
 
@@ -5470,7 +5557,6 @@ receiver = "AsyncBeforeRecordCommitContext"
 member = "dataset"
 entry = "none"
 reason = "Target Dataset name, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["dataset"]
 form = "read"
 
@@ -5480,6 +5566,24 @@ receiver = "AsyncBeforeRecordCommitContext"
 member = "record"
 entry = "none"
 reason = "Staged Record about to commit, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["record"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRecordCommitContext"
+member = "drop"
+entry = "none"
+reason = "Drops the Record under a reason, counted in the report and never stored (ADRs 0103 and 0104)."
+only = "TypeScript and Python name this `drop`; Rust names it `drop_record` to avoid shadowing `std::mem::drop` (ADR 0104)."
+words = ["drop"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncBeforeRecordCommitContext"
+member = "reject"
+entry = "none"
+reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103 and 0104)."
+words = ["reject"]
 form = "read"

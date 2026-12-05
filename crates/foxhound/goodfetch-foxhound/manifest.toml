@@ -3705,6 +3705,103 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "skip"
+entry = "none"
+reason = "Ends the request `skipped` with reason `hook` (ADRs 0104 and 0109)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "RequestChange"
+entry = "none"
+reason = "What a `before_request` Hook returns to change the request (ADRs 0092 and 0104)."
+words = ["request", "change"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "none"
+entry = "none"
+reason = "Empty `before_request` change builder (ADR 0104)."
+only = "Rust builder for `RequestChange`; TypeScript and Python return `{ url?, headers? }` or nothing."
+words = ["none"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "url"
+entry = "none"
+reason = "Rewrites the request's URL (ADR 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python use `{ url }`."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "header"
+entry = "none"
+reason = "Adds or sets a plain header on the request (ADR 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python use `{ headers }`."
+words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "remove_header"
+entry = "none"
+reason = "Removes a plain header from the request (ADR 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python set the header to `null`/`None`."
+words = ["remove", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "secret_header"
+entry = "none"
+reason = "Adds or sets a Secret-placeholder header on the request (ADRs 0092 and 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python pass `SecretHeader` in `headers` or `secretHeaders`/`secret_headers`."
+words = ["secret", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "ResponseChange"
+entry = "none"
+reason = "What an `after_response` Hook returns to replace the response body (ADR 0104)."
+words = ["response", "change"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "ResponseChange"
+member = "none"
+entry = "none"
+reason = "Empty `after_response` change builder (ADR 0104)."
+only = "Rust builder for `ResponseChange`; TypeScript and Python return `{ body? }` or nothing."
+words = ["none"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "ResponseChange"
+member = "body"
+entry = "none"
+reason = "Replaces the response body bytes (ADR 0104)."
+only = "Rust builder method on `ResponseChange`; TypeScript and Python use `{ body }`."
+words = ["body"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "(crate)"
 member = "AfterResponseContext"
 entry = "none"
@@ -3797,6 +3894,24 @@ member = "response"
 entry = "none"
 reason = "Final response after redirects, read without a round trip."
 words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "block"
+entry = "none"
+reason = "Ends the attempt `blocked` with a Block cause and optional message (ADRs 0021, 0104 and 0109)."
+words = ["block"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested` (ADRs 0093, 0104 and 0109)."
+words = ["retry"]
 form = "read"
 
 [[member]]
@@ -3979,7 +4094,6 @@ receiver = "BeforeRecordCommitContext"
 member = "run"
 entry = "none"
 reason = "Attempt-bound Run handle, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["run"]
 form = "read"
 
@@ -3989,7 +4103,6 @@ receiver = "BeforeRecordCommitContext"
 member = "dataset"
 entry = "none"
 reason = "Target Dataset name, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["dataset"]
 form = "read"
 
@@ -3999,8 +4112,36 @@ receiver = "BeforeRecordCommitContext"
 member = "record"
 entry = "none"
 reason = "Staged Record about to commit, read without a round trip."
-only = "TypeScript's data-only interface carries its properties without member rows until #1482 adds drop/reject."
 words = ["record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "into_record"
+entry = "none"
+reason = "Consumes the context and returns the owned Record without cloning (ADR 0104)."
+only = "Rust ownership helper; TypeScript and Python pass references directly."
+words = ["into", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "drop_record"
+entry = "none"
+reason = "Drops the Record under a reason, counted in the report and never stored (ADRs 0103, 0104 and 0109)."
+only = "Named `drop_record` in Rust to avoid shadowing `std::mem::drop`; TypeScript and Python name it `drop` (ADR 0104)."
+words = ["drop", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "reject"
+entry = "none"
+reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103, 0104 and 0109)."
+words = ["reject"]
 form = "read"
 
 [[member]]
@@ -4135,6 +4276,16 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "skip"
+entry = "none"
+reason = "Ends the request `skipped` with reason `hook` (ADRs 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "blocking"
 member = "AfterResponseContext"
 entry = "none"
@@ -4231,6 +4382,26 @@ entry = "none"
 reason = "Final response after redirects, read without a round trip."
 only = "TypeScript has no blocking API (ADR 0081)."
 words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "block"
+entry = "none"
+reason = "Ends the attempt `blocked` with a Block cause and optional message (ADRs 0021, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["block"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested` (ADRs 0093, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["retry"]
 form = "read"
 
 [[member]]
@@ -4441,6 +4612,36 @@ entry = "none"
 reason = "Staged Record about to commit, read without a round trip."
 only = "TypeScript has no blocking API (ADR 0081)."
 words = ["record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "into_record"
+entry = "none"
+reason = "Consumes the context and returns the owned Record without cloning (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["into", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "drop_record"
+entry = "none"
+reason = "Drops the Record under a reason, counted in the report and never stored (ADRs 0103, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["drop", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "reject"
+entry = "none"
+reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["reject"]
 form = "read"
 
 [[unreached]]

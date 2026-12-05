@@ -19,11 +19,12 @@ import {
   type Sequence,
   type TypedSchema,
 } from "@goodfetch/collie-client";
-import type { UrlMatcher } from "@goodfetch/collie-client/generated";
+import type { SecretHeader, UrlMatcher } from "@goodfetch/collie-client/generated";
 import { nonJSON, parse, wireSchema, type SchemaIssue } from "@goodfetch/collie-client/runtime";
 import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
 import type {
   AttemptError,
+  BlockCause,
   CrawlHookDeclaration,
   CrawlHookStage,
   CrawlRequest as WireCrawlRequest,
@@ -755,6 +756,42 @@ export interface RecordHookOptions<
 }
 
 /**
+ * What a `beforeRequest` Hook returns to change the request (ADRs 0092 and
+ * 0104): optional rewritten `url`, `headers` (`null` removes a header; a
+ * `SecretHeader` carries a Secret placeholder), and `secretHeaders`.
+ */
+export interface RequestChange {
+  /** Rewritten URL, checked against the crawl's scope and the Run's domain policy. */
+  readonly url?: string | undefined;
+  /**
+   * Plain headers to add, replace, or remove (`null`), or Secret placeholder
+   * headers (`SecretHeader`). Forbidden headers (`Host`, `Cookie`,
+   * `Authorization`, `Proxy-*`, method overrides) fail the Hook with
+   * `header_forbidden` inside `hook_failed`.
+   */
+  readonly headers?: Readonly<Record<string, string | SecretHeader | null>> | undefined;
+  /** Secret placeholder headers bound by `secrets.placeholders.*` (ADR 0092). */
+  readonly secretHeaders?: Readonly<Record<string, SecretHeader>> | undefined;
+  /** Disallows returning an `afterResponse` body change from `beforeRequest`. */
+  readonly body?: never;
+}
+
+/**
+ * What an `afterResponse` Hook returns to replace the response body
+ * (ADR 0104).
+ */
+export interface ResponseChange {
+  /** Replacement response body (UTF-8 string or raw bytes). */
+  readonly body?: string | Uint8Array | undefined;
+  /** Disallows returning a `beforeRequest` URL change from `afterResponse`. */
+  readonly url?: never;
+  /** Disallows returning `beforeRequest` headers from `afterResponse`. */
+  readonly headers?: never;
+  /** Disallows returning `beforeRequest` secret headers from `afterResponse`. */
+  readonly secretHeaders?: never;
+}
+
+/**
  * What a `beforeRequest` Hook receives for one fetch attempt (ADR 0104):
  * the request (with its method, body, headers and typed Payload), the
  * attempt-bound Run, the tier about to fetch, and any previous attempt's
@@ -769,6 +806,8 @@ export interface BeforeRequestContext<P = unknown> {
   tier(): FetchTier | undefined;
   /** The error of the previous attempt, or `null` on the first attempt. */
   readonly previousError: AttemptError | null;
+  /** Ends the request `skipped` with reason `hook` and `message` (never returns). */
+  skip(message: string): never;
 }
 
 /**
@@ -785,6 +824,10 @@ export interface AfterResponseContext<P = unknown> {
   tier(): FetchTier | undefined;
   /** The final response after redirects. */
   readonly response: Response;
+  /** Ends the attempt `blocked` with `cause` and optional `message` (never returns). */
+  block(cause: BlockCause, message?: string): never;
+  /** Ends the attempt with `retry_requested` and `message` (never returns). */
+  retry(message: string): never;
 }
 
 /**
@@ -819,21 +862,29 @@ export interface BeforeRecordCommitContext<R = unknown, P = unknown> {
   readonly dataset: string;
   /** The Record about to commit, typed by the Hook's Dataset scope. */
   readonly record: R;
+  /** Drops this Record under `reason`: counted by reason in the report, never stored (never returns). */
+  drop(reason: string): never;
+  /** Rejects this Record under `reason` into the Dataset's rejection table (never returns). */
+  reject(reason: string): never;
 }
 
 /** A `beforeRequest` Hook callback (ADR 0104). */
-export type BeforeRequestHook<P = unknown> = (context: BeforeRequestContext<P>) => unknown;
+export type BeforeRequestHook<P = unknown> = (
+  context: BeforeRequestContext<P>,
+) => RequestChange | void | Promise<RequestChange | void>;
 
 /** An `afterResponse` Hook callback (ADR 0104). */
-export type AfterResponseHook<P = unknown> = (context: AfterResponseContext<P>) => unknown;
+export type AfterResponseHook<P = unknown> = (
+  context: AfterResponseContext<P>,
+) => ResponseChange | void | Promise<ResponseChange | void>;
 
 /** A `beforeNavigation`, `afterNavigation` or `pageReady` Hook callback (ADR 0104). */
-export type PageHook<P = unknown> = (context: PageHookContext<P>) => unknown;
+export type PageHook<P = unknown> = (context: PageHookContext<P>) => void | Promise<void>;
 
 /** A `beforeRecordCommit` Hook callback (ADR 0104). */
 export type BeforeRecordCommitHook<R = unknown, P = unknown> = (
   context: BeforeRecordCommitContext<R, P>,
-) => unknown;
+) => R | void | Promise<R | void>;
 
 /** What the engine leases a work item of one Label to. */
 interface Declared {

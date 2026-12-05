@@ -83,8 +83,11 @@ import {
   RecordInvalidError,
   RetryRequestedError,
 } from "./generated/errors.ts";
+import type { SecretHeader } from "@goodfetch/collie-client/generated";
 import {
   foxhoundOperations,
+  type BlockCause,
+  type CrawlHookEnding,
   type CrawlHookHandleParams,
   type CrawlHookHandled,
   type CrawlRequestEnqueueLinksParams,
@@ -903,12 +906,36 @@ export class CrawlRun extends Run {
         },
       );
     let finishReason = "returned";
+    let hookEnding: CrawlHookEnding | undefined;
+    const endHook = (ending: CrawlHookEnding, reason: string): never => {
+      if (hookEnding === undefined) {
+        hookEnding = ending;
+        finishReason = reason;
+        if (!attempt.signal.aborted) attempt.abort(attemptEnded(reason));
+      }
+      throw new HookEndingSignal();
+    };
+    let returned: unknown;
+    let initialRecord: unknown;
     try {
       const signal = AbortSignal.any([attempt.signal, served]);
       const requestPayload = await readPayload(crawl, label, request.crawlRequest.payload);
-      const context = await this.#hookContextOf(crawl, request, requestPayload, signal);
-      await declared.fn(context);
+      const { context, record } = await this.#hookContextOf(
+        crawl,
+        request,
+        requestPayload,
+        signal,
+        endHook,
+      );
+      initialRecord = record;
+      returned = await declared.fn(context);
     } catch (error) {
+      if (error instanceof HookEndingSignal && hookEnding !== undefined) {
+        return { ending: hookEnding };
+      }
+      if (hookEnding !== undefined) {
+        return { ending: hookEnding };
+      }
       finishReason = "hook_failed";
       if (
         error instanceof GoodfetchError &&
@@ -921,7 +948,10 @@ export class CrawlRun extends Run {
       if (!attempt.signal.aborted) attempt.abort(attemptEnded(finishReason));
       this.#attempts.delete(attempt);
     }
-    return {};
+    if (hookEnding !== undefined) {
+      return { ending: hookEnding };
+    }
+    return encodeHookResult(request.stage, returned, initialRecord);
   }
 
   async #hookContextOf(
@@ -929,9 +959,15 @@ export class CrawlRun extends Run {
     request: CrawlHookHandleParams,
     requestPayload: object | undefined,
     signal: AbortSignal,
-  ): Promise<
-    BeforeRequestContext | AfterResponseContext | PageHookContext | BeforeRecordCommitContext
-  > {
+    endHook: (ending: CrawlHookEnding, reason: string) => never,
+  ): Promise<{
+    readonly context:
+      | BeforeRequestContext
+      | AfterResponseContext
+      | PageHookContext
+      | BeforeRecordCommitContext;
+    readonly record?: unknown;
+  }> {
     const lease = { crawlRequestId: request.crawlRequest.id, leaseEpoch: request.leaseEpoch };
     const runId = this.id();
     const run = this.#attemptRunOf(runId, lease, signal);
@@ -949,8 +985,9 @@ export class CrawlRun extends Run {
           run,
           tier,
           previousError: request.previousError ?? null,
+          skip: (message: string): never => endHook({ kind: "skip", message }, "skipped"),
         };
-        return ctx;
+        return { context: ctx };
       }
       case "after_response": {
         const response = responseOf(
@@ -972,8 +1009,14 @@ export class CrawlRun extends Run {
           run,
           tier,
           response,
+          block: (cause: BlockCause, message?: string): never =>
+            endHook(
+              message === undefined ? { kind: "block", cause } : { kind: "block", cause, message },
+              "blocked",
+            ),
+          retry: (message: string): never => endHook({ kind: "retry", message }, "retry_requested"),
         };
-        return ctx;
+        return { context: ctx };
       }
       case "before_navigation":
       case "after_navigation":
@@ -986,7 +1029,7 @@ export class CrawlRun extends Run {
           stage: request.stage,
           page,
         };
-        return ctx;
+        return { context: ctx };
       }
       case "before_record_commit": {
         const dataset = request.record?.dataset ?? "";
@@ -999,8 +1042,10 @@ export class CrawlRun extends Run {
           run,
           dataset,
           record,
+          drop: (reason: string): never => endHook({ kind: "drop", reason }, "dropped"),
+          reject: (reason: string): never => endHook({ kind: "reject", reason }, "rejected"),
         };
-        return ctx;
+        return { context: ctx, record };
       }
       default: {
         const ctx: BeforeRequestContext = {
@@ -1008,8 +1053,9 @@ export class CrawlRun extends Run {
           run,
           tier,
           previousError: request.previousError ?? null,
+          skip: (message: string): never => endHook({ kind: "skip", message }, "skipped"),
         };
-        return ctx;
+        return { context: ctx };
       }
     }
   }
@@ -1362,6 +1408,93 @@ function recordOf(method: string, params: unknown): WireDatasetRecord | undefine
   );
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine messages are not validated beyond `hello`'s protocol version (STYLE.md): a `$/record` carries a Dataset's Record, its declared fields in camelCase and its points in time read as `Date`s.
   return record as WireDatasetRecord;
+}
+
+/** Internal sentinel thrown by a Hook's non-returning ending call (`skip`, `block`, `retry`, `drop`, `reject`). */
+class HookEndingSignal extends Error {
+  constructor() {
+    super("Hook ended the work");
+  }
+}
+
+/** Whether `value` is a wire `SecretHeader` object (`{ form: "value" | "basic", ... }`). */
+function isSecretHeader(value: unknown): value is SecretHeader {
+  if (typeof value !== "object" || value === null || !("form" in value)) return false;
+  return (value.form === "value" || value.form === "basic") && "placeholder" in value;
+}
+
+/** Whether `value` is a non-null, non-array object suitable as a wire Record. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Encodes a Hook's returned value for `stage` into a wire `CrawlHookHandled`. */
+function encodeHookResult(
+  stage: CrawlHookHandleParams["stage"],
+  returned: unknown,
+  initialRecord: unknown,
+): CrawlHookHandled {
+  if (returned === undefined) return {};
+  if (stage === "before_request") {
+    if (typeof returned !== "object" || returned === null) return {};
+    const handled: {
+      url?: string;
+      headers?: Record<string, string | null>;
+      secretHeaders?: Record<string, SecretHeader>;
+    } = {};
+    if ("url" in returned && typeof returned.url === "string") {
+      handled.url = returned.url;
+    }
+    const headers: Record<string, string | null> = {};
+    const secretHeaders: Record<string, SecretHeader> = {};
+    if (
+      "headers" in returned &&
+      typeof returned.headers === "object" &&
+      returned.headers !== null
+    ) {
+      for (const [name, value] of Object.entries(returned.headers)) {
+        if (value === null) {
+          headers[name] = null;
+        } else if (typeof value === "string") {
+          headers[name] = value;
+        } else if (isSecretHeader(value)) {
+          secretHeaders[name] = value;
+        }
+      }
+    }
+    if (
+      "secretHeaders" in returned &&
+      typeof returned.secretHeaders === "object" &&
+      returned.secretHeaders !== null
+    ) {
+      for (const [name, value] of Object.entries(returned.secretHeaders)) {
+        if (isSecretHeader(value)) {
+          secretHeaders[name] = value;
+        }
+      }
+    }
+    if (Object.keys(headers).length > 0) handled.headers = headers;
+    if (Object.keys(secretHeaders).length > 0) handled.secretHeaders = secretHeaders;
+    return handled;
+  }
+  if (stage === "after_response") {
+    if (typeof returned !== "object" || returned === null || !("body" in returned)) return {};
+    const { body } = returned;
+    if (typeof body === "string") {
+      return { body: Buffer.from(body, "utf8").toString("base64") };
+    }
+    if (body instanceof Uint8Array) {
+      return {
+        body: Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString("base64"),
+      };
+    }
+    return {};
+  }
+  if (stage === "before_record_commit") {
+    if (returned === initialRecord || !isPlainRecord(returned)) return {};
+    return { record: returned };
+  }
+  return {};
 }
 
 /**

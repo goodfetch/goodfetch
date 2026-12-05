@@ -3219,6 +3219,7 @@ fn planned_unsuccessful_revisit(
             Some(clear_revisit_schedule(attempt, prev_row, previous))
         }
         Answer::Refused(_)
+        | Answer::HookSkipped(_)
         | Answer::RobotsTxtUnreachable(_)
         | Answer::HopsRobotsTxtUnreachable(_)
             if is_revisit =>
@@ -4077,7 +4078,8 @@ async fn queue_outcome(
     let ended_reason = match &answer {
         Answer::Handled(CrawlRequestHandled {
             skipped: Some(_), ..
-        }) => "skipped",
+        })
+        | Answer::HookSkipped(_) => "skipped",
         Answer::Handled(_) => "returned",
         Answer::LeaseEnded => "lease_lost",
         Answer::ClientGone | Answer::Released => "run_closed",
@@ -4098,6 +4100,10 @@ async fn queue_outcome(
             message: Some(skip.message),
         },
         Answer::Refused(reason) => refused(reason),
+        Answer::HookSkipped(message) => Unsuccessful::Skipped {
+            reason: SkipReason::Hook,
+            message: Some(message),
+        },
         Answer::RobotsTxtUnreachable(message) | Answer::HopsRobotsTxtUnreachable(message)
             if policy.may_retry(leased.tries) =>
         {

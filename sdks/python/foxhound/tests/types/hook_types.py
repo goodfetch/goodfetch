@@ -11,7 +11,7 @@ Checked by pyright and mypy --strict:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, assert_type
+from typing import TYPE_CHECKING, NoReturn, assert_type
 
 if TYPE_CHECKING:
     from goodfetch_foxhound import (
@@ -25,6 +25,8 @@ if TYPE_CHECKING:
         BeforeRequestContext,
         Crawl,
         PageHookContext,
+        RequestChange,
+        ResponseChange,
     )
     from pydantic import BaseModel
 
@@ -136,4 +138,69 @@ def sync_hook_scoping(crawl: Crawl) -> None:
     def sync_rec(ctx: BeforeRecordCommitContext[BookRecord]) -> None:
         assert_type(ctx.record, "BookRecord")
 
-    del sync_before, sync_after, sync_ready, sync_rec
+    # Ending calls are typed `NoReturn` (story:11-1044)
+    @crawl.before_request(labels=[book])
+    def skip_req(ctx: BeforeRequestContext[Book]) -> NoReturn:
+        ctx.skip("done")
+
+    @crawl.after_response(labels=[book])
+    def block_or_retry(ctx: AfterResponseContext[Book]) -> NoReturn:
+        if ctx.response.status == 429:
+            ctx.block("rate_limit", "soft")
+        ctx.retry("again")
+
+    @crawl.before_record_commit(datasets=[titles])
+    def drop_or_reject(ctx: BeforeRecordCommitContext[BookRecord]) -> NoReturn:
+        if ctx.record.title == "":
+            ctx.drop("empty")
+        ctx.reject("invalid")
+
+    # Valid typed stage returns (story:11-1043)
+    @crawl.before_request(labels=[book])
+    def valid_before(ctx: BeforeRequestContext[Book]) -> RequestChange:
+        del ctx
+        return {"url": "https://catalog.test/2", "headers": {"X-A": "1", "X-B": None}}
+
+    @crawl.after_response(labels=[book])
+    def valid_after(ctx: AfterResponseContext[Book]) -> ResponseChange:
+        del ctx
+        return {"body": "<html></html>"}
+
+    @crawl.before_record_commit(datasets=[titles])
+    def valid_rec(ctx: BeforeRecordCommitContext[BookRecord]) -> BookRecord:
+        return ctx.record
+
+    # Cross-stage return types fail type-checking (story:11-1043)
+    def wrong_before(ctx: BeforeRequestContext[Book]) -> ResponseChange:
+        del ctx
+        return {"body": "<html></html>"}
+
+    def wrong_after(ctx: AfterResponseContext[Book]) -> RequestChange:
+        del ctx
+        return {"url": "https://catalog.test/2"}
+
+    def wrong_page(ctx: PageHookContext[Book]) -> RequestChange:
+        del ctx
+        return {"url": "https://catalog.test/2"}
+
+    def wrong_rec(ctx: BeforeRecordCommitContext[BookRecord]) -> RequestChange:
+        del ctx
+        return {"url": "https://catalog.test/2"}
+
+    crawl.before_request(labels=[book])(wrong_before)  # type: ignore[arg-type]
+    crawl.after_response(labels=[book])(wrong_after)  # type: ignore[arg-type]
+    crawl.page_ready(labels=[book])(wrong_page)  # type: ignore[arg-type]
+    crawl.before_record_commit(datasets=[titles])(wrong_rec)  # type: ignore[arg-type]
+
+    del (
+        sync_before,
+        sync_after,
+        sync_ready,
+        sync_rec,
+        skip_req,
+        block_or_retry,
+        drop_or_reject,
+        valid_before,
+        valid_after,
+        valid_rec,
+    )

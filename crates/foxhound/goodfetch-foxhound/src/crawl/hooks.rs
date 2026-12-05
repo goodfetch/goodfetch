@@ -1,8 +1,12 @@
 //! A crawl's Hooks in code (ADR 0104): scope builders ([`HookOn`],
 //! [`RecordHookOn`]), stage contexts ([`BeforeRequestContext`],
 //! [`AfterResponseContext`], [`PageHookContext`],
-//! [`BeforeRecordCommitContext`]), declaration checks, and `crawl_hook.handle`
+//! [`BeforeRecordCommitContext`]), change builders ([`RequestChange`],
+//! [`ResponseChange`]), declaration checks, and `crawl_hook.handle`
 //! dispatch inside [`Crawl::serve`](super::Crawl::serve).
+//!
+//! Size: one concern, the Rust SDK's Crawl Hook declarations, typed contexts,
+//! change builders, ending finishers, and `crawl_hook.handle` dispatch.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -12,21 +16,28 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use goodfetch_collie_client::{BoxError, ClientConnection, Error, ErrorCode, Page, Response, Run};
+use goodfetch_protocol::foxhound::block::BlockCause;
+use goodfetch_protocol::foxhound::crawl::RETRY_REQUESTED;
 use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::foxhound::hook::{
-    CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandleParams, CrawlHookHandled,
-    CrawlHookStage, HOOK_DUPLICATE, HOOK_INEFFECTIVE, HookDuplicateDetails, HookIneffectiveDetails,
+    CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookEnding, CrawlHookHandleParams,
+    CrawlHookHandled, CrawlHookStage, HOOK_DUPLICATE, HOOK_INEFFECTIVE, HookDuplicateDetails,
+    HookIneffectiveDetails,
 };
 use goodfetch_protocol::foxhound::outcomes::AttemptError;
+use goodfetch_protocol::foxhound::record::RecordData;
 use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails};
-use goodfetch_protocol::page::{PageAttempt, PageId, SessionId};
+use goodfetch_protocol::page::request::SecretHeader;
+use goodfetch_protocol::page::{BLOCKED, PageAttempt, PageId, SessionId};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::context::AttemptRun;
 use super::{CrawlId, Dataset, Label, payload_invalid};
+use crate::sync::Mutex;
 
 /// A Hook's future, borrowing what the crawl's Hooks borrow (ADR 0112).
 pub(super) type HookFuture<'a> =
@@ -48,6 +59,160 @@ pub(super) struct DeclaredHook<'a> {
     pub(super) run: HookFn<'a>,
 }
 
+/// Shared ending state recorded by a Hook's explicit ending call (`skip`,
+/// `block`, `retry`, `drop_record`, `reject`) so [`HookFinisher`] answers
+/// the engine with that ending (ADRs 0104 and 0109).
+#[derive(Clone, Debug, Default)]
+pub(super) struct HookFinisher {
+    ending: Arc<Mutex<Option<CrawlHookEnding>>>,
+}
+
+impl HookFinisher {
+    fn record(&self, ending: CrawlHookEnding) {
+        let mut slot = self.ending.lock();
+        if slot.is_none() {
+            *slot = Some(ending);
+        }
+    }
+
+    pub(super) fn resolve(
+        self,
+        outcome: Result<CrawlHookHandled, BoxError>,
+    ) -> Result<CrawlHookHandled, BoxError> {
+        let recorded = self.ending.lock().take();
+        if let Some(ending) = recorded {
+            return Ok(CrawlHookHandled {
+                ending: Some(ending),
+                ..CrawlHookHandled::default()
+            });
+        }
+        outcome
+    }
+}
+
+/// What a `before_request` Hook returns to change the request (ADRs 0092 and
+/// 0104): optional rewritten URL, plain headers added/set or removed, and
+/// Secret-placeholder headers.
+///
+/// ```compile_fail
+/// use goodfetch_foxhound::{BeforeRequestContext, Crawl, ResponseChange};
+///
+/// fn wrong_stage_return(crawl: &mut Crawl<'_>) {
+///     let book = crawl.label::<()>("book").unwrap();
+///     let _ = crawl.before_request(&book, |_ctx: BeforeRequestContext<()>| async {
+///         Ok(ResponseChange::none())
+///     });
+/// }
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestChange {
+    url: Option<String>,
+    headers: BTreeMap<String, Option<String>>,
+    secret_headers: BTreeMap<String, SecretHeader>,
+}
+
+impl RequestChange {
+    /// No change to the request.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Rewrites the request's URL (checked against the crawl's scope and the
+    /// Run's domain policy; leaving them ends the request `skipped`).
+    #[must_use]
+    pub fn url(mut self, url: impl Into<String>) -> Self {
+        self.url = Some(url.into());
+        self
+    }
+
+    /// Adds or replaces a plain header on the request (matched without regard
+    /// to case). Forbidden headers (`Host`, `Cookie`, `Authorization`,
+    /// `Proxy-*`, method overrides) fail the Hook with `header_forbidden`
+    /// inside `hook_failed`.
+    #[must_use]
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), Some(value.into()));
+        self
+    }
+
+    /// Removes a plain header from the request (sent as `null` on the wire).
+    #[must_use]
+    pub fn remove_header(mut self, name: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), None);
+        self
+    }
+
+    /// Adds or replaces a Secret-placeholder header on the request (ADRs 0092
+    /// and 0104).
+    #[must_use]
+    pub fn secret_header(mut self, name: impl Into<String>, value: SecretHeader) -> Self {
+        self.secret_headers.insert(name.into(), value);
+        self
+    }
+
+    pub(super) fn into_handled(self) -> CrawlHookHandled {
+        CrawlHookHandled {
+            url: self.url,
+            headers: (!self.headers.is_empty()).then_some(self.headers),
+            secret_headers: (!self.secret_headers.is_empty()).then_some(self.secret_headers),
+            ..CrawlHookHandled::default()
+        }
+    }
+}
+
+/// What an `after_response` Hook returns to replace the response body
+/// (ADR 0104).
+///
+/// ```compile_fail
+/// use goodfetch_foxhound::{AfterResponseContext, Crawl, RequestChange};
+///
+/// fn wrong_stage_return(crawl: &mut Crawl<'_>) {
+///     let book = crawl.label::<()>("book").unwrap();
+///     let _ = crawl.after_response(&book, |_ctx: AfterResponseContext<()>| async {
+///         Ok(RequestChange::none())
+///     });
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use goodfetch_foxhound::{Crawl, PageHookContext, RequestChange};
+///
+/// fn page_stage_cannot_return_change(crawl: &mut Crawl<'_>) {
+///     let book = crawl.label::<()>("book").unwrap();
+///     let _ = crawl.page_ready(&book, |_ctx: PageHookContext<()>| async {
+///         Ok(RequestChange::none())
+///     });
+/// }
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseChange {
+    body: Option<HttpBody>,
+}
+
+impl ResponseChange {
+    /// No change to the response.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the response body bytes (accepts `String`, `&str`, `Vec<u8>`,
+    /// `&[u8]`, or any `Into<Vec<u8>>`).
+    #[must_use]
+    pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = Some(HttpBody::new(body.into()));
+        self
+    }
+
+    pub(super) fn into_handled(self) -> CrawlHookHandled {
+        CrawlHookHandled {
+            body: self.body,
+            ..CrawlHookHandled::default()
+        }
+    }
+}
+
 /// What `crawl_hook.handle` delivered for one Hook invocation.
 pub(super) struct DeliveredHook {
     pub(super) connection: ClientConnection,
@@ -58,6 +223,8 @@ pub(super) struct DeliveredHook {
     pub(super) payload: Value,
     pub(super) record_dataset: Option<String>,
     pub(super) record_value: Option<Value>,
+    pub(super) record_raw: Option<RecordData>,
+    pub(super) finisher: HookFinisher,
 }
 
 impl DeliveredHook {
@@ -100,13 +267,13 @@ impl DeliveredHook {
             });
             page_for_response.response_of(wire_response)
         });
-        let (record_dataset, record_value) = match params.record.take() {
+        let (record_dataset, record_value, record_raw) = match params.record.take() {
             Some(pushed) => {
                 let value =
                     serde_json::from_str::<Value>(pushed.data.json()).unwrap_or(Value::Null);
-                (Some(pushed.dataset), Some(value))
+                (Some(pushed.dataset), Some(value), Some(pushed.data))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         Self {
             connection,
@@ -117,7 +284,13 @@ impl DeliveredHook {
             payload,
             record_dataset,
             record_value,
+            record_raw,
+            finisher: HookFinisher::default(),
         }
+    }
+
+    pub(super) fn finisher(&self) -> HookFinisher {
+        self.finisher.clone()
     }
 }
 
@@ -134,11 +307,13 @@ impl DeliveredHook {
 ///   `stage#position`).
 ///
 /// ```compile_fail
-/// use goodfetch_foxhound::{BeforeRequestContext, Crawl};
+/// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
 ///
 /// fn misspelled_label_handle(crawl: &mut Crawl<'_>) {
 ///     let _book = crawl.label::<()>("book").unwrap();
-///     let _ = crawl.before_request(&boook, |_ctx: BeforeRequestContext<()>| async { Ok(()) });
+///     let _ = crawl.before_request(&boook, |_ctx: BeforeRequestContext<()>| async {
+///         Ok(RequestChange::none())
+///     });
 /// }
 /// ```
 #[derive(Clone, Debug)]
@@ -334,6 +509,7 @@ struct HookBase {
     connection: ClientConnection,
     run: AttemptRun,
     params: CrawlHookHandleParams,
+    finisher: HookFinisher,
 }
 
 /// What a `before_request` Hook receives for one fetch attempt (ADR 0104):
@@ -353,6 +529,7 @@ impl<P> BeforeRequestContext<P> {
                 connection: delivered.connection,
                 run: delivered.run,
                 params: delivered.params,
+                finisher: delivered.finisher,
             },
             payload,
         }
@@ -422,6 +599,21 @@ impl<P> BeforeRequestContext<P> {
     pub fn previous_error(&self) -> Option<&AttemptError> {
         self.base.params.previous_error.as_ref()
     }
+
+    /// Ends the request `skipped` with reason `hook` and `message` (ADRs 0104
+    /// and 0109). Return the error from the Hook: `return Err(ctx.skip("..."))`.
+    #[must_use = "a skip is returned from the Hook: `return Err(ctx.skip(…))`"]
+    pub fn skip(&self, message: impl Into<String>) -> BoxError {
+        let message = message.into();
+        self.base.finisher.record(CrawlHookEnding::Skip {
+            message: message.clone(),
+        });
+        Box::new(Error::refused(
+            CRAWL_HOOK_HANDLE.name,
+            &format!("the `before_request` Hook skipped the request: {message}"),
+            "Return `Err(ctx.skip(...))` from the Hook so the engine skips the request.",
+        ))
+    }
 }
 
 /// What an `after_response` Hook receives once the final response arrived
@@ -447,6 +639,7 @@ impl<P> AfterResponseContext<P> {
                 connection: delivered.connection,
                 run: delivered.run,
                 params: delivered.params,
+                finisher: delivered.finisher,
             },
             payload,
             response,
@@ -502,6 +695,52 @@ impl<P> AfterResponseContext<P> {
     pub fn response(&self) -> &Response {
         &self.response
     }
+
+    /// Ends the attempt `blocked` with `cause` and optional `message`
+    /// (ADRs 0021, 0104 and 0109). Return the error from the Hook:
+    /// `return Err(ctx.block(BlockCause::RateLimit, None))`.
+    #[must_use = "a block is returned from the Hook: `return Err(ctx.block(…))`"]
+    pub fn block(&self, cause: BlockCause, message: Option<&str>) -> BoxError {
+        let owned_message = message.map(str::to_owned);
+        let text = owned_message.clone().unwrap_or_else(|| {
+            format!(
+                "the `after_response` Hook marked the response blocked (`{}`)",
+                cause.as_str()
+            )
+        });
+        let details = json!({
+            "cause": &cause,
+            "url": self.url(),
+            "status": self.response.status(),
+            "retry_after": Value::Null,
+        });
+        self.base.finisher.record(CrawlHookEnding::Block {
+            cause,
+            message: owned_message,
+        });
+        Box::new(Error::of_sdk(
+            &BLOCKED,
+            &text,
+            "Return `Err(ctx.block(...))` from the Hook so the engine escalates or ends the request blocked.",
+            &details,
+        ))
+    }
+
+    /// Ends the attempt with `retry_requested` and `message` (ADRs 0093, 0104
+    /// and 0109). Return the error from the Hook: `return Err(ctx.retry("..."))`.
+    #[must_use = "a retry is returned from the Hook: `return Err(ctx.retry(…))`"]
+    pub fn retry(&self, message: impl Into<String>) -> BoxError {
+        let message = message.into();
+        self.base.finisher.record(CrawlHookEnding::Retry {
+            message: message.clone(),
+        });
+        Box::new(Error::of_sdk(
+            &RETRY_REQUESTED,
+            &format!("the `after_response` Hook asked to retry its attempt: {message}"),
+            "The request is retried under `crawl.retry.max`: raise it for more attempts.",
+            &json!({ "message": message }),
+        ))
+    }
 }
 
 /// What a `before_navigation`, `after_navigation` or `page_ready` Hook
@@ -528,6 +767,7 @@ impl<P> PageHookContext<P> {
                 connection: delivered.connection,
                 run: delivered.run,
                 params: delivered.params,
+                finisher: delivered.finisher,
             },
             payload,
             page,
@@ -607,6 +847,7 @@ impl<T> BeforeRecordCommitContext<T> {
                 connection: delivered.connection,
                 run: delivered.run,
                 params: delivered.params,
+                finisher: delivered.finisher,
             },
             payload: delivered.payload,
             dataset,
@@ -663,6 +904,62 @@ impl<T> BeforeRecordCommitContext<T> {
     pub fn record(&self) -> &T {
         &self.record
     }
+
+    /// Consumes the context and returns the owned Record so a Hook can
+    /// modify or return it unchanged without requiring `Clone`.
+    pub fn into_record(self) -> T {
+        self.record
+    }
+
+    /// Drops this Record under `reason`: counted by reason in the outcome and
+    /// Run report, never stored (ADRs 0103, 0104 and 0109). Return the error
+    /// from the Hook: `return Err(ctx.drop_record("duplicate"))`.
+    #[must_use = "a drop is returned from the Hook: `return Err(ctx.drop_record(…))`"]
+    pub fn drop_record(&self, reason: impl Into<String>) -> BoxError {
+        let reason = reason.into();
+        self.base.finisher.record(CrawlHookEnding::Drop {
+            reason: reason.clone(),
+        });
+        Box::new(Error::refused(
+            CRAWL_HOOK_HANDLE.name,
+            &format!("the `before_record_commit` Hook dropped the Record: {reason}"),
+            "Return `Err(ctx.drop_record(...))` from the Hook so the engine drops the Record.",
+        ))
+    }
+
+    /// Rejects this Record under `reason`, writing it into the Dataset's
+    /// rejection table (`run.rejected_records`) with this Hook's name
+    /// (ADRs 0103, 0104 and 0109). Return the error from the Hook:
+    /// `return Err(ctx.reject("bad_price"))`.
+    #[must_use = "a rejection is returned from the Hook: `return Err(ctx.reject(…))`"]
+    pub fn reject(&self, reason: impl Into<String>) -> BoxError {
+        let reason = reason.into();
+        self.base.finisher.record(CrawlHookEnding::Reject {
+            reason: reason.clone(),
+        });
+        Box::new(Error::refused(
+            CRAWL_HOOK_HANDLE.name,
+            &format!("the `before_record_commit` Hook rejected the Record: {reason}"),
+            "Return `Err(ctx.reject(...))` from the Hook so the engine rejects the Record.",
+        ))
+    }
+}
+
+/// Encodes a returned `before_record_commit` Record `T` into `CrawlHookHandled`,
+/// omitting `record` when its JSON is identical to `original` so unchanged
+/// Records skip a second schema validation (ADR 0140, F4).
+pub(super) fn encode_hook_record<T: Serialize>(
+    record: &T,
+    original: Option<&RecordData>,
+) -> Result<CrawlHookHandled, BoxError> {
+    let encoded = RecordData::of(record).map_err(|error| Box::new(error) as BoxError)?;
+    if original.is_some_and(|before| *before == encoded) {
+        return Ok(CrawlHookHandled::default());
+    }
+    Ok(CrawlHookHandled {
+        record: Some(encoded),
+        ..CrawlHookHandled::default()
+    })
 }
 
 /// Validates and builds a [`CrawlHookDeclaration`] for a Hook being declared

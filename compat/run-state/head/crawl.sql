@@ -263,6 +263,12 @@ CREATE TABLE record_counts (
         ) STRICT;
 INSERT INTO "record_counts" VALUES('pages',3,0,1);
 INSERT INTO "record_counts" VALUES('links',3,0,0);
+CREATE TABLE record_drop_counts (
+            dataset TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (dataset, reason)
+        ) STRICT;
 CREATE VIRTUAL TABLE record_search USING fts5(
             dataset UNINDEXED,
             number UNINDEXED,

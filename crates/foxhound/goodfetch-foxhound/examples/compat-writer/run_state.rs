@@ -428,6 +428,11 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
                  '2026-01-05T09:00:04Z')",
                 [],
             )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO record_drop_counts (dataset, reason, count) \
+                 VALUES ('links', 'stale', 1)",
+                [],
+            )?;
             Ok(())
         })
         .await

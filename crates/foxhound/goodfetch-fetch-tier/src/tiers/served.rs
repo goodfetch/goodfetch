@@ -1177,6 +1177,46 @@ impl Served {
         pages.record_opened(page_id, encoding, links, use_signals);
     }
 
+    /// Replaces the crawl request's own response body on the served page
+    /// `page_id` with `body` and its newly decoded document `opened` (ADR
+    /// 0104, `after_response` `{ body }`), clearing any cached response body
+    /// handle so subsequent `response.body()` / `page.content()` calls see
+    /// the replacement.
+    pub(in crate::tiers) fn replace_body(&self, page_id: &PageId, opened: Opened, body: Bytes) {
+        let (document, not_document, encoding, read, links, use_signals, untouched, classified) =
+            opened.into_parts();
+        let mut pages = lock(&self.pages);
+        let Some(page) = pages.open.get_mut(page_id) else {
+            return;
+        };
+        let page = Arc::make_mut(page);
+        if let Some((response, own_body)) = &mut page.own {
+            page.bodies.remove(&response.request_id);
+            response.encoding = read.map(|r| r.encoding.name().to_owned());
+            *own_body = body;
+        }
+        page.document = document;
+        page.not_document = not_document;
+        page.read = read;
+        page.untouched = untouched;
+        page.classified = classified;
+        pages.record_opened(page_id, encoding, links, use_signals);
+    }
+
+    /// Replaces a browser page's stored non-document response body, if any.
+    pub(in crate::tiers) fn replace_browser_not_document_body(
+        &self,
+        page_id: &PageId,
+        body: Bytes,
+    ) {
+        let mut pages = lock(&self.pages);
+        if let Some(browser) = pages.browser.get_mut(page_id)
+            && let Some(not_document) = &mut browser.not_document
+        {
+            not_document.body = body;
+        }
+    }
+
     /// The error of `call` on the served page `page_id`, which its tier
     /// cannot serve exactly: under `auto` the page is escalated, by its
     /// first such call; under a forced tier `browser_required`. `waits`

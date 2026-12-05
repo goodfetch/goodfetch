@@ -480,6 +480,17 @@ impl CrawlRun {
         tiers.serve(tier, &self.browser, request, requester, choice, hand_over)
     }
 
+    /// Replaces the response body of `page_id` after an `after_response` Hook
+    /// returned `{ body }` (ADR 0104).
+    pub(crate) fn replace_body<'a>(
+        &'a self,
+        tiers: &'a FetchTiers,
+        page_id: &'a PageId,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Option<goodfetch_fetch_tier::PageFacts>> + 'a {
+        tiers.replace_body(&self.browser, page_id, body)
+    }
+
     /// Opens a light-browser page on `tiers` for this Run.
     #[expect(
         clippy::too_many_arguments,

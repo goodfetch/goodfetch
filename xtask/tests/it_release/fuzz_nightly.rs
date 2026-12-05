@@ -1168,6 +1168,10 @@ fn fuzz_repository_with_targets(targets: &[&str]) -> Workspace {
 /// `GOODFETCH_FUZZ_TARGET_SECONDS` overrides `share` directly; and 33 targets
 /// on 4 cores stays at `lanes=4, rounds=9, share=400`.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fuzz-nightly scheduling matrix across 32/24/16/8 core tiers"
+)]
 fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_target_seconds_override()
  {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1224,6 +1228,56 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
     assert!(four_cores.contains("lanes=4\n"), "{four_cores}");
     assert!(four_cores.contains("rounds=9\n"), "{four_cores}");
     assert!(four_cores.contains("share=400\n"), "{four_cores}");
+
+    // 24 cores without `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1` stays conservative
+    // at 2 rounds (`oversub_slack = 3`, `33 > 27`), while opting into
+    // single-round oversubscription (`<= 1.5x`, `33 * 2 <= 24 * 3`) runs all
+    // 33 targets in 1 round with the caller's scaled `2400s` share.
+    let twenty_four_default = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "24"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+    ]);
+    assert!(
+        twenty_four_default.contains("lanes=24\n"),
+        "{twenty_four_default}"
+    );
+    assert!(
+        twenty_four_default.contains("rounds=2\n"),
+        "{twenty_four_default}"
+    );
+    assert!(
+        twenty_four_default.contains("share=1800\n"),
+        "{twenty_four_default}"
+    );
+
+    let twenty_four_single = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "24"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+        ("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND", "1"),
+        ("GOODFETCH_FUZZ_TARGET_SECONDS", "2400"),
+    ]);
+    assert!(
+        twenty_four_single.contains("lanes=33\n"),
+        "{twenty_four_single}"
+    );
+    assert!(
+        twenty_four_single.contains("rounds=1\n"),
+        "{twenty_four_single}"
+    );
+    assert!(
+        twenty_four_single.contains("share=2400\n"),
+        "{twenty_four_single}"
+    );
+
+    // Even with `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1`, never exceed 1.5x
+    // oversubscription (`16 * 3 = 48 < 66 = 33 * 2` -> stays multi-round).
+    let sixteen_capped = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "16"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+        ("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND", "1"),
+    ]);
+    assert!(sixteen_capped.contains("lanes=16\n"), "{sixteen_capped}");
+    assert!(sixteen_capped.contains("rounds=3\n"), "{sixteen_capped}");
 
     // Invalid `GOODFETCH_FUZZ_TARGET_SECONDS` values and sub-1s computed shares
     // must fail closed rather than passing `-max_total_time=0` to libFuzzer.
@@ -2882,4 +2936,155 @@ fn cli_stage_all_overrides_exported_goodfetch_fuzz_stage_on_reexec() {
             .len(),
         3
     );
+}
+
+/// `#2564`-safe stale cache-key rotation: `goodfetch-fuzz` clears contents
+/// inside stale `$shared_target_root/<old_key>` dirs (including `0555`
+/// subtrees simulating `libduckdb-sys`'s lowered POSIX ACL mask) via
+/// `find -P ... -mindepth 1`, never follows symlinks inside stale dirs,
+/// rejects top-level symlinks under `$shared_target_root`, and keeps
+/// `$shared_target_root` traverse-only (`u:goodfetch-fuzz:x`).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fuzz-nightly ACL fixture setup and symlink-rejection assertions"
+)]
+fn stale_shared_target_rotation_clears_restricted_subtrees_as_fuzz_user_and_rejects_symlinks() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    let sudo_log = stand_in.join("sudo-calls");
+    let setfacl_log = stand_in.join("setfacl-calls");
+
+    write_executable(
+        &stand_in.join("setfacl"),
+        &format!(
+            "#!/bin/sh\necho \"setfacl $*\" >>\"{}\"\nexit 0\n",
+            setfacl_log.display()
+        ),
+    );
+    write_executable(
+        &stand_in.join("sudo"),
+        &format!(
+            r#"#!/bin/sh
+echo "sudo $*" >>"{}"
+while [ "$1" != -- ] && [ $# -gt 0 ]; do shift; done
+[ "$1" = -- ] && shift
+for arg in "$@"; do
+  case "$arg" in
+    *hosts.yml|*git-credentials|*.env) exit 1 ;;
+  esac
+done
+exec "$@"
+"#,
+            sudo_log.display()
+        ),
+    );
+
+    // 1. Cold build to establish the fuzz worktree and active cache key.
+    let first_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("GOODFETCH_FUZZ_STAGE", "build"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let first = night_ended(&workspace, &stand_in, first_out.status.code());
+    assert_eq!(first.code, Some(0), "{}", first.log);
+
+    // 2. Plant a stale cache-key dir containing a restrictive `0555` subtree
+    //    plus an internal symlink pointing outside the worktree.
+    let shared_root = workspace
+        .path()
+        .join(".claude/worktrees/fuzz-nightly/target/fuzz/shared");
+    let stale_key = shared_root.join("0000000000000000");
+    let restricted_dir = stale_key.join("release/build/libduckdb-sys/out/duckdb");
+    std::fs::create_dir_all(&restricted_dir).unwrap();
+    std::fs::write(restricted_dir.join("duckdb.cpp"), b"int x;\n").unwrap();
+    let locked_parent = stale_key.join("locked-parent");
+    let locked_child = locked_parent.join("restricted-child");
+    std::fs::create_dir_all(&locked_child).unwrap();
+    std::fs::write(locked_child.join("nested.txt"), b"nested\n").unwrap();
+    let outside = workspace.path().join("outside-stale-target");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("keep.txt");
+    std::fs::write(&outside_file, b"untouched\n").unwrap();
+    symlink(&outside, stale_key.join("escape-link")).unwrap();
+    std::fs::set_permissions(&restricted_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&locked_child, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    std::fs::remove_file(&sudo_log).unwrap();
+    std::fs::remove_file(&setfacl_log).unwrap();
+    let second_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("GOODFETCH_FUZZ_STAGE", "build"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let second = night_ended(&workspace, &stand_in, second_out.status.code());
+    assert_eq!(second.code, Some(0), "{}", second.log);
+    assert!(
+        !stale_key.exists(),
+        "stale cache-key dir with 0555 subtree must be purged"
+    );
+    assert!(
+        outside_file.is_file(),
+        "symlink target outside stale cache-key dir must remain untouched"
+    );
+
+    let sudo_calls = std::fs::read_to_string(&sudo_log).unwrap();
+    assert!(
+        sudo_calls.contains("find -P")
+            && sudo_calls.contains("-mindepth 1 -type d -exec chmod 0775")
+            && sudo_calls.contains("-depth -mindepth 1 -delete"),
+        "expected untrusted find -P chmod/delete cleanup calls, got:\n{sudo_calls}"
+    );
+    let setfacl_calls_text = std::fs::read_to_string(&setfacl_log).unwrap();
+    let setfacl_calls: Vec<&str> = setfacl_calls_text.lines().collect();
+    let rwx_call = setfacl_calls
+        .iter()
+        .find(|call| call.contains("u:goodfetch-fuzz:rwx"))
+        .unwrap_or_else(|| panic!("expected rwx setfacl call: {setfacl_calls:?}"));
+    assert!(
+        !rwx_call
+            .split_whitespace()
+            .skip(3)
+            .any(|p| p.ends_with("/target/fuzz/shared")),
+        "target/fuzz/shared must stay traverse-only, got: {rwx_call}"
+    );
+
+    // 3. A top-level symlink directly under `target/fuzz/shared/` must fail closed.
+    let bad_link = shared_root.join("1111111111111111");
+    symlink(&outside, &bad_link).unwrap();
+    let third_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_USER", "goodfetch-fuzz"),
+            ("GOODFETCH_FUZZ_STAGE", "build"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let third = night_ended(&workspace, &stand_in, third_out.status.code());
+    assert_eq!(third.code, Some(1), "{}", third.log);
+    assert!(
+        third.results.contains("fuzz=fail (symlink at "),
+        "expected symlink refusal in results:\n{}",
+        third.results
+    );
+    assert!(
+        outside_file.is_file(),
+        "top-level symlink target must never be deleted"
+    );
+    let _ = std::fs::remove_file(&bad_link);
 }

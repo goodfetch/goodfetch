@@ -771,3 +771,54 @@ fn a_mutants_run_completes_when_polled_free_disk_stays_above_the_gate_floor() {
         run.results
     );
 }
+
+/// `just test-health mutants-sdks` runs `just mutants-sdks` in the backstop's
+/// worktree, copies `target/mutants-sdks` beside the log, and records
+/// `mutants-sdks=pass` (#3097).
+#[test]
+fn a_mutants_sdks_run_invokes_just_mutants_sdks_and_keeps_its_reports() {
+    let workspace = origin_repository();
+    let stand_in = stand_in_just(&workspace);
+    write_executable(
+        &stand_in.join("just"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{calls}\"\n\
+             if [ \"$1\" = \"mutants-sdks\" ]; then\n\
+               mkdir -p target/mutants-sdks/typescript\n\
+               printf 'None.\\n' >target/mutants-sdks/typescript/summary.md\n\
+             fi\n",
+            calls = stand_in.join("calls").display(),
+        ),
+    );
+
+    let output = scheduled_command(&workspace, &stand_in, "mutants-sdks")
+        .output()
+        .unwrap();
+    let run = ended(&workspace, &stand_in, output.status.code());
+
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    assert!(
+        run.calls.iter().any(|call| call == "mutants-sdks"),
+        "expected `just mutants-sdks` call, got: {:?}",
+        run.calls
+    );
+    assert!(
+        run.results.contains("mutants-sdks=pass"),
+        "unexpected results line: {}",
+        run.results
+    );
+    let kept = std::fs::read_dir(workspace.path().join("logs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("-mutants-sdks")
+        })
+        .expect("mutants-sdks report folder copied beside the log");
+    assert_eq!(
+        std::fs::read_to_string(kept.path().join("typescript/summary.md")).unwrap(),
+        "None.\n"
+    );
+}

@@ -5,7 +5,7 @@
 // next call on its page, which is not sent and leaves the page open.
 import { Collie } from "@goodfetch/collie";
 import { failure, test } from "@goodfetch/test-support";
-import { describe, expect, vi } from "vitest";
+import { describe, expect } from "vitest";
 
 describe("a page's listeners on an Attached engine", { tags: ["browser"] }, () => {
   test.override("withBrowser", true);
@@ -29,24 +29,23 @@ describe("a page's listeners on an Attached engine", { tags: ["browser"] }, () =
       const page = await run.newPage();
       const texts: string[] = [];
       const bug = new Error("the listener's bug");
-      let threw = false;
+      const { promise: heardBoth, resolve: onHeardBoth } = Promise.withResolvers<void>();
+      const { promise: threw, resolve: onThrew } = Promise.withResolvers<void>();
 
       const heard = page.on("console", (message) => {
         texts.push(message.text);
+        if (texts.length === 2) onHeardBoth();
       });
       await page.evaluate("() => { console.log('first'); console.log('second'); }");
-      await vi.waitFor(() => {
-        expect(texts).toEqual(["first", "second"]);
-      });
+      await heardBoth;
+      expect(texts).toEqual(["first", "second"]);
       heard.close();
       page.on("console", () => {
-        threw = true;
+        onThrew();
         throw bug;
       });
       await page.evaluate("() => console.log('third')");
-      await vi.waitFor(() => {
-        expect(threw).toBe(true);
-      });
+      await threw;
       const refused = await failure(page.evaluate("() => 1"));
       const after = await page.evaluate("() => 1 + 1");
       await run.finish();

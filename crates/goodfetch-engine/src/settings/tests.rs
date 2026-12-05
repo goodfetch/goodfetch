@@ -1366,6 +1366,387 @@ fn an_inherited_stealth_item_yields_to_an_access_mode_that_is_not_stealth(
     assert_eq!(setting.get("yields_to").cloned(), yields_to);
 }
 
+/// Covers: story:11-74, setting:session.source, setting:browser.locale, setting:browser.timezone_id, setting:browser.headless, setting:browser.viewport, setting:browser.access_mode, setting:stealth.human_input, setting:stealth.fingerprint_method
+#[test]
+fn session_explain_overlays_own_settings_and_source_with_locks_and_yielding() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let layers = Layers {
+        operator_policy: policy(
+            json!({}),
+            json!({ "browser": { "headless": true } }),
+            json!({}),
+        ),
+        user_configuration: values(
+            SettingsLayer::UserConfiguration,
+            json!({ "stealth": { "human_input": true } }),
+        ),
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "access_mode": "standard",
+                    "locale": "fr-FR",
+                    "timezone_id": "Europe/Paris",
+                    "viewport": { "width": 800, "height": 600 },
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    };
+    let run = resolved(&layers);
+
+    // 1. Session with an identity-carrying state_file source and its own
+    //    browser.color_scheme: inherited locale and timezone_id yield to
+    //    session.source; locked_by on browser.headless is preserved.
+    let state_file: SessionSource =
+        serde_json::from_value(json!({ "kind": "state_file", "path": "auth.json" })).unwrap();
+    let own = values(
+        SettingsLayer::Run,
+        json!({ "browser": { "color_scheme": "dark" } }),
+    )
+    .from_origin(RunOrigin::Settings);
+    let session = run.for_session(&own, Some(&Some(state_file.clone())));
+    let explained = session.explain(
+        &[
+            "browser.color_scheme".to_owned(),
+            "browser.headless".to_owned(),
+            "browser.locale".to_owned(),
+            "browser.timezone_id".to_owned(),
+            "session.source".to_owned(),
+            "stealth.human_input".to_owned(),
+        ],
+        Vec::new(),
+    );
+    let by_key = |key: &str| {
+        explained
+            .settings
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap()
+            .clone()
+    };
+
+    let color_scheme = by_key("browser.color_scheme");
+    assert_eq!(color_scheme.value, json!("dark"));
+    assert_eq!(color_scheme.layer, SettingsLayer::Run);
+    assert_eq!(color_scheme.origin, Some(RunOrigin::Settings));
+
+    let headless = by_key("browser.headless");
+    assert_eq!(headless.value, json!(true));
+    assert_eq!(headless.layer, SettingsLayer::OperatorPolicy);
+    assert_eq!(headless.locked_by, Some(SettingsLayer::OperatorPolicy));
+    assert_eq!(headless.yields_to, None);
+
+    let source = by_key("session.source");
+    assert_eq!(
+        source.value,
+        json!({ "kind": "state_file", "path": "auth.json" })
+    );
+    assert_eq!(source.layer, SettingsLayer::Run);
+    assert_eq!(source.origin, Some(RunOrigin::Argument));
+
+    for key in ["browser.locale", "browser.timezone_id"] {
+        let setting = by_key(key);
+        let yields = setting
+            .yields_to
+            .as_ref()
+            .expect("must yield to state_file");
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(
+            yields.value,
+            json!({ "kind": "state_file", "path": "auth.json" })
+        );
+        assert_eq!(yields.layer, SettingsLayer::Run);
+        assert_eq!(yields.origin, Some(RunOrigin::Argument));
+    }
+
+    let human_input = by_key("stealth.human_input");
+    assert_eq!(
+        human_input
+            .yields_to
+            .as_ref()
+            .map(|y| (&y.key, &y.value, y.layer)),
+        Some((
+            &"browser.access_mode".to_owned(),
+            &json!("standard"),
+            SettingsLayer::Run
+        ))
+    );
+}
+
+/// Covers: story:11-74, setting:session.source, setting:browser.headless, setting:browser.viewport, setting:browser.locale, setting:stealth.human_input
+#[test]
+fn session_explain_marks_inherited_browser_settings_yielding_to_borrowed_source() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let run = resolved(&Layers {
+        operator_policy: policy(
+            json!({}),
+            json!({ "browser": { "headless": true } }),
+            json!({}),
+        ),
+        user_configuration: values(
+            SettingsLayer::UserConfiguration,
+            json!({ "stealth": { "human_input": true } }),
+        ),
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "access_mode": "standard",
+                    "locale": "fr-FR",
+                    "viewport": { "width": 800, "height": 600 },
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+    let cdp: SessionSource =
+        serde_json::from_value(json!({ "kind": "cdp_url", "url": "http://127.0.0.1:9222" }))
+            .unwrap();
+
+    let explained = run
+        .for_session(&Values::default(), Some(&Some(cdp)))
+        .explain(
+            &[
+                "browser.headless".to_owned(),
+                "browser.viewport".to_owned(),
+                "browser.locale".to_owned(),
+                "stealth.human_input".to_owned(),
+            ],
+            Vec::new(),
+        );
+
+    for setting in &explained.settings {
+        let yields = setting
+            .yields_to
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} must yield to cdp_url", setting.key));
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(yields.layer, SettingsLayer::Run);
+        assert_eq!(yields.origin, Some(RunOrigin::Argument));
+    }
+}
+
+/// Covers: story:11-74, setting:browser.access_mode, setting:stealth.human_input, setting:stealth.fingerprint_method
+#[test]
+fn session_explain_lets_session_fingerprint_method_overrule_run_access_mode() {
+    let run = resolved(&Layers {
+        user_configuration: values(
+            SettingsLayer::UserConfiguration,
+            json!({ "stealth": { "human_input": true } }),
+        ),
+        run: values(
+            SettingsLayer::Run,
+            json!({ "browser": { "access_mode": "standard" } }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+    let own = values(
+        SettingsLayer::Run,
+        json!({ "stealth": { "fingerprint_method": "basic" } }),
+    )
+    .from_origin(RunOrigin::Settings);
+
+    let explained = run
+        .for_session(&own, None)
+        .explain(&["stealth.human_input".to_owned()], Vec::new());
+
+    assert_eq!(explained.settings[0].yields_to, None);
+}
+
+/// Covers: story:11-74, setting:session.source, setting:browser.locale
+#[test]
+fn session_explain_clears_inherited_run_source_when_session_passes_null() {
+    let run = resolved(&Layers {
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": { "locale": "fr-FR" },
+                "session": { "source": { "kind": "state_file", "path": "auth.json" } },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+
+    let explained = run.for_session(&Values::default(), Some(&None)).explain(
+        &["browser.locale".to_owned(), "session.source".to_owned()],
+        Vec::new(),
+    );
+
+    let locale = explained
+        .settings
+        .iter()
+        .find(|s| s.key == "browser.locale")
+        .unwrap();
+    assert_eq!(locale.yields_to, None);
+    let source = explained
+        .settings
+        .iter()
+        .find(|s| s.key == "session.source")
+        .unwrap();
+    assert_eq!(source.value, Value::Null);
+    assert_eq!(source.layer, SettingsLayer::Run);
+    assert_eq!(source.origin, Some(RunOrigin::Argument));
+}
+
+const COOKIE_HEADER_CANARY: &str = "goodfetch-test-cookie-header-canary";
+
+/// Covers: story:11-74, setting:session.source, setting:browser.locale, setting:browser.timezone_id
+#[test]
+fn session_explain_redacts_cookie_header_in_source_and_yields_to() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let run = resolved(&Layers {
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "locale": "fr-FR",
+                    "timezone_id": "Europe/Paris",
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+    let cookie_source = SessionSource::CookieHeader {
+        header: format!("sid={COOKIE_HEADER_CANARY}"),
+        domain: "example.com".to_owned(),
+    };
+
+    let explained = run
+        .for_session(&Values::default(), Some(&Some(cookie_source)))
+        .explain(
+            &[
+                "browser.locale".to_owned(),
+                "browser.timezone_id".to_owned(),
+                "session.source".to_owned(),
+            ],
+            Vec::new(),
+        );
+
+    let serialized = serde_json::to_string(&explained).unwrap();
+    assert!(!serialized.contains(COOKIE_HEADER_CANARY), "{serialized}");
+    let expected = json!({
+        "kind": "cookie_header",
+        "header": "[REDACTED]",
+        "domain": "example.com",
+    });
+    let by_key = |key: &str| {
+        explained
+            .settings
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_key("session.source").value, expected);
+    for key in ["browser.locale", "browser.timezone_id"] {
+        let yields = by_key(key).yields_to.expect("must yield to cookie_header");
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(yields.value, expected);
+    }
+}
+
+/// Covers: setting:session.source, setting:browser.locale, setting:browser.timezone_id
+#[test]
+fn run_explain_redacts_cookie_header_in_source_and_yields_to() {
+    let header = format!("sid={COOKIE_HEADER_CANARY}");
+    let run = resolved(&Layers {
+        run: values(
+            SettingsLayer::Run,
+            json!({
+                "browser": {
+                    "locale": "fr-FR",
+                    "timezone_id": "Europe/Paris",
+                },
+                "session": {
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": header,
+                        "domain": "example.com",
+                    },
+                },
+            }),
+        )
+        .from_origin(RunOrigin::Settings),
+        ..Layers::default()
+    });
+
+    let explained = run.explain(
+        &[
+            "browser.locale".to_owned(),
+            "browser.timezone_id".to_owned(),
+            "session.source".to_owned(),
+        ],
+        Vec::new(),
+    );
+
+    let serialized = serde_json::to_string(&explained).unwrap();
+    assert!(!serialized.contains(COOKIE_HEADER_CANARY), "{serialized}");
+    let expected = json!({
+        "kind": "cookie_header",
+        "header": "[REDACTED]",
+        "domain": "example.com",
+    });
+    let by_key = |key: &str| {
+        explained
+            .settings
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_key("session.source").value, expected);
+    for key in ["browser.locale", "browser.timezone_id"] {
+        let yields = by_key(key).yields_to.expect("must yield to cookie_header");
+        assert_eq!(yields.key, "session.source");
+        assert_eq!(yields.value, expected);
+    }
+}
+
+#[rstest]
+#[case::non_model_session_clears_model_run_flag(true, false)]
+#[case::model_session_sets_for_model_over_non_model_run(false, true)]
+fn session_for_session_keeps_source_for_model_in_sync(
+    #[case] run_for_model: bool,
+    #[case] session_for_model: bool,
+) {
+    use goodfetch_protocol::settings::SESSION_SOURCE;
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let mut run_values = values(
+        SettingsLayer::Run,
+        json!({ "session": { "source": { "kind": "saved_identity", "name": "run-id" } } }),
+    )
+    .from_origin(RunOrigin::Settings);
+    if run_for_model {
+        run_values = run_values.from_model();
+    }
+    let run = resolved(&Layers {
+        run: run_values,
+        ..Layers::default()
+    });
+    let mut own = Values::default();
+    if session_for_model {
+        own = own.from_model();
+    }
+    let own_source = SessionSource::SavedIdentity {
+        name: "session-id".to_owned(),
+    };
+
+    let session = run.for_session(&own, Some(&Some(own_source)));
+
+    let effective = session.effective(&SESSION_SOURCE).unwrap();
+    assert_eq!(effective.for_model, session_for_model);
+}
+
 /// Covers: story:3-88, setting:crawl.handler.concurrency
 #[test]
 fn a_default_above_an_operator_policy_cap_takes_the_cap() {

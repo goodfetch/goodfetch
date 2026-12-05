@@ -187,6 +187,17 @@ case "$cmd" in
     ;;
   record-green)
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    last_commit=$(read_field last_green_commit "$state_file")
+    last_at=$(read_field last_green_at "$state_file")
+    last_mode=$(read_field last_mode "$state_file")
+    merges=$(read_field merges_since_last_green "$state_file")
+    [[ $merges =~ ^[0-9]+$ ]] || merges=0
+    if [[ $mode == quiet-window ]]; then
+      last_commit="$commit"
+      last_at="$now"
+      merges=0
+      last_mode="$mode"
+    fi
     fuzz_commit=$(read_field last_green_fuzz_commit "$state_file")
     fuzz_at=$(read_field last_green_fuzz_at "$state_file")
     fuzz_tier=$(read_field last_green_fuzz_tier "$state_file")
@@ -198,8 +209,8 @@ case "$cmd" in
       fuzz_tier="$fuzz_mode"
       fuzz_merges=0
     fi
-    write_state "$commit" "$now" 0 "$mode" "$fuzz_commit" "$fuzz_at" "$fuzz_tier" "$fuzz_merges"
-    print_debt 0 "$fuzz_merges" "$fuzz_tier"
+    write_state "$last_commit" "$last_at" "$merges" "$last_mode" "$fuzz_commit" "$fuzz_at" "$fuzz_tier" "$fuzz_merges"
+    print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
     ;;
   last-green)
     read_field last_green_commit "$state_file"

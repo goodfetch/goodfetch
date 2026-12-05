@@ -94,10 +94,9 @@ pub fn open_host_session(
     backend: &dyn HostBackend,
 ) -> Result<ActiveHostSession, MicroError> {
     let lock = if params.requires_timed_gate && !params.lock_already_held {
-        let lock_path = params.lock_path.map_or_else(
-            || HostLockManager::lock_path_in(&std::env::temp_dir()),
-            Path::to_path_buf,
-        );
+        let lock_path = params
+            .lock_path
+            .map_or_else(HostLockManager::default_lock_path, Path::to_path_buf);
         Some(HostLockManager::acquire(&lock_path, params.lock_label)?)
     } else {
         None

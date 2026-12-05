@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::pin::pin;
+use std::sync::Arc;
 
 use goodfetch_collie_client::{ClientConnection, Error, HandlerCall, HandlerRequests};
 use goodfetch_protocol::foxhound::crawl::CRAWL_REQUEST_HANDLE;
@@ -20,8 +21,8 @@ use crate::sync::{Mutex, MutexGuard};
 #[derive(Debug, Default)]
 pub(crate) struct CrawlRequests {
     state: Mutex<State>,
-    /// Told when the stream is given back or ends, and when a request is
-    /// kept aside for a Run.
+    /// Told when the stream opens, is given back or ends, when a request is
+    /// kept aside for a Run, or when a Run's active reader count changes.
     changed: Notify,
 }
 
@@ -30,6 +31,47 @@ struct State {
     stream: Stream,
     /// The requests read for a Run whose reader was not reading, by Run ID.
     kept: HashMap<String, VecDeque<HandlerCall>>,
+    /// Active readers (`Crawl::serve` / `CrawlRun::crawl_requests`) per Run ID.
+    readers: HashMap<String, usize>,
+    /// Active `CrawlRun::stop` calls awaiting their reply per Run ID.
+    stopping: HashMap<String, usize>,
+}
+
+impl State {
+    fn has_reader(&self, run_id: &str) -> bool {
+        self.readers.get(run_id).is_some_and(|&count| count > 0)
+    }
+
+    fn should_drop_unserved(&self, run_id: &str) -> bool {
+        !self.has_reader(run_id) && self.stopping.get(run_id).is_some_and(|&count| count > 0)
+    }
+
+    /// Keeps `call` for its Run, or returns it to be dropped outside the lock
+    /// when it names no Run or belongs to a Run that is stopping with no active
+    /// reader.
+    fn route(&mut self, call: HandlerCall) -> Option<HandlerCall> {
+        let Some(id) = run_of(&call) else {
+            return Some(call);
+        };
+        if self.should_drop_unserved(id) {
+            return Some(call);
+        }
+        self.kept.entry(id.to_owned()).or_default().push_back(call);
+        None
+    }
+
+    fn decrement(counts: &mut HashMap<String, usize>, run_id: &str) -> bool {
+        let Some(count) = counts.get_mut(run_id) else {
+            return true;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(run_id);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Where the connection's stream of Crawl requests is.
@@ -46,6 +88,56 @@ enum Stream {
     Ended,
 }
 
+/// Marks one active reader (`Crawl::serve` or `CrawlRun::crawl_requests`) for
+/// `run_id`. When the last reader for `run_id` drops, any requests kept aside
+/// for `run_id` are dropped outside the lock (`call_cancelled { by: "program" }`)
+/// and waiting stop-drainers are notified.
+pub(crate) struct ReaderGuard {
+    requests: Arc<CrawlRequests>,
+    run_id: RunId,
+}
+
+impl ReaderGuard {
+    pub(crate) fn requests(&self) -> &Arc<CrawlRequests> {
+        &self.requests
+    }
+
+    pub(crate) fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        let kept = {
+            let Some(mut state) = self.requests.state.lock_on_drop() else {
+                return;
+            };
+            if State::decrement(&mut state.readers, self.run_id.as_str()) {
+                state.kept.remove(self.run_id.as_str())
+            } else {
+                None
+            }
+        };
+        drop(kept);
+        self.requests.changed.notify_waiters();
+    }
+}
+
+/// Marks one active `CrawlRun::stop` call for `run_id` while it awaits its reply.
+struct StoppingGuard<'a> {
+    requests: &'a CrawlRequests,
+    run_id: &'a RunId,
+}
+
+impl Drop for StoppingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.requests.state.lock_on_drop() {
+            State::decrement(&mut state.stopping, self.run_id.as_str());
+        }
+    }
+}
+
 impl CrawlRequests {
     /// Opens the stream once, before the connection's first crawl starts,
     /// so none of its requests is answered with the method error.
@@ -54,11 +146,33 @@ impl CrawlRequests {
     ///
     /// `closed` once the connection has ended.
     pub(crate) fn open(&self, connection: &ClientConnection) -> Result<(), Error> {
-        let mut state = self.state();
-        if matches!(state.stream, Stream::Unopened) {
-            state.stream = Stream::Idle(connection.handler_requests(CRAWL_REQUEST_HANDLE.name)?);
+        let opened = {
+            let mut state = self.state();
+            if matches!(state.stream, Stream::Unopened) {
+                state.stream =
+                    Stream::Idle(connection.handler_requests(CRAWL_REQUEST_HANDLE.name)?);
+                true
+            } else {
+                false
+            }
+        };
+        if opened {
+            self.changed.notify_waiters();
         }
         Ok(())
+    }
+
+    /// Registers an active reader for `run_id` until the returned guard drops.
+    pub(crate) fn enter(self: &Arc<Self>, run_id: &RunId) -> ReaderGuard {
+        {
+            let mut state = self.state();
+            *state.readers.entry(run_id.as_str().to_owned()).or_default() += 1;
+        }
+        self.changed.notify_waiters();
+        ReaderGuard {
+            requests: Arc::clone(self),
+            run_id: run_id.clone(),
+        }
     }
 
     /// The next Crawl request of the Run `run_id`, or `None` once the
@@ -105,11 +219,90 @@ impl CrawlRequests {
         }
     }
 
-    /// Drops the requests kept for the Run `run_id`, whose reader ended:
-    /// each goes back to the engine as dropped by the program.
-    pub(crate) fn forget(&self, run_id: &RunId) {
-        let kept = self.state().kept.remove(run_id.as_str());
-        drop(kept);
+    /// Drains and drops unread Crawl requests for `run_id` whenever no reader
+    /// is active for it, returning them as `call_cancelled { by: "program" }`
+    /// so `run.stop` does not wait for `timeout.close` on a request the engine
+    /// re-leased after `serve` was dropped. Requests for other Runs stay queued
+    /// (unless those Runs are also stopping unserved), and an active reader
+    /// for `run_id` keeps every one of its requests.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future decrements `stopping[run_id]` (removing the entry at
+    /// zero) and returns `HandlerRequests` to `Stream::Idle`, notifying waiters
+    /// without losing requests queued for other Runs.
+    pub(crate) async fn drain_while_unserved(&self, run_id: &RunId) {
+        {
+            let mut state = self.state();
+            *state
+                .stopping
+                .entry(run_id.as_str().to_owned())
+                .or_default() += 1;
+        }
+        let _stopping = StoppingGuard {
+            requests: self,
+            run_id,
+        };
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let (dropped, taken) = {
+                let mut state = self.state();
+                if state.has_reader(run_id.as_str()) {
+                    (None, None)
+                } else {
+                    let dropped = state.kept.remove(run_id.as_str());
+                    let taken = match mem::replace(&mut state.stream, Stream::Reading) {
+                        Stream::Idle(requests) => Some(requests),
+                        Stream::Reading => None,
+                        Stream::Unopened => {
+                            state.stream = Stream::Unopened;
+                            None
+                        }
+                        Stream::Ended => {
+                            state.stream = Stream::Ended;
+                            drop(state);
+                            drop(dropped);
+                            return;
+                        }
+                    };
+                    (dropped, taken)
+                }
+            };
+            drop(dropped);
+            match taken {
+                Some(requests) => {
+                    let mut reader = Reader {
+                        requests: Some(requests),
+                        owner: self,
+                    };
+                    loop {
+                        let Some(rx) = reader.requests.as_mut() else {
+                            return;
+                        };
+                        tokio::select! {
+                            biased;
+                            () = &mut changed => break,
+                            next = rx.next() => match next {
+                                None => {
+                                    reader.requests = None;
+                                    self.state().stream = Stream::Ended;
+                                    return;
+                                }
+                                Some(call) => {
+                                    let dropped = self.state().route(call);
+                                    if dropped.is_none() {
+                                        self.changed.notify_waiters();
+                                    }
+                                    drop(dropped);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => changed.await,
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -125,8 +318,8 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     /// Reads until a request of `run_id`, keeping the others aside for
-    /// their Runs: `None` once the stream ended, or when this future gave
-    /// the stream back to another reader's kept request.
+    /// their Runs (or dropping those of unserved stopping Runs): `None` once
+    /// the stream ended.
     async fn read_until(mut self, run_id: &RunId) -> Option<HandlerCall> {
         loop {
             let requests = self.requests.as_mut()?;
@@ -135,22 +328,14 @@ impl Reader<'_> {
                 self.owner.state().stream = Stream::Ended;
                 return None;
             };
-            match run_of(&call) {
-                Some(id) if id == run_id.as_str() => return Some(call),
-                Some(id) => {
-                    let id = id.to_owned();
-                    self.owner
-                        .state()
-                        .kept
-                        .entry(id)
-                        .or_default()
-                        .push_back(call);
-                    self.owner.changed.notify_waiters();
-                }
-                // A request with no Run ID is no Crawl request of a Run:
-                // dropping it gives it back to the engine.
-                None => drop(call),
+            if run_of(&call) == Some(run_id.as_str()) {
+                return Some(call);
             }
+            let dropped = self.owner.state().route(call);
+            if dropped.is_none() {
+                self.owner.changed.notify_waiters();
+            }
+            drop(dropped);
         }
     }
 }

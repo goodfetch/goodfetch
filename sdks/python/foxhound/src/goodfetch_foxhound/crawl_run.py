@@ -139,14 +139,17 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import (
         KeyValueStoreAttempt,
         PageId,
+        Recording,
         RunId,
         SessionId,
     )
     from goodfetch_collie_client.handle import (
         AsyncHandleHost,
         AsyncListener,
+        AsyncOpens,
         HandleHost,
         Listener,
+        Opens,
         Subscription,
     )
     from goodfetch_collie_client.json_values import JSONObject
@@ -1851,9 +1854,10 @@ class _AttemptAsyncHost(Generic[_HostId]):
         params: BaseModel,
         event: str,
         payload: type[_EventModel],
-        listener: AsyncListener[_EventModel],
+        listener: AsyncListener[Any],
+        opens: AsyncOpens[Any, Any] | None = None,
     ) -> Subscription:
-        return self._inner.listen(operation, params, event, payload, listener)
+        return self._inner.listen(operation, params, event, payload, listener, opens)
 
     def listen_published(
         self,
@@ -1912,9 +1916,10 @@ class _AttemptSyncHost(Generic[_HostId]):
         params: BaseModel,
         event: str,
         payload: type[_EventModel],
-        listener: Listener[_EventModel],
+        listener: Listener[Any],
+        opens: Opens[Any, Any] | None = None,
     ) -> Subscription:
-        return self._inner.listen(operation, params, event, payload, listener)
+        return self._inner.listen(operation, params, event, payload, listener, opens)
 
     def listen_published(
         self,
@@ -1994,6 +1999,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -2018,6 +2024,7 @@ class CrawlRuns:
             tags=tags,
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -2033,6 +2040,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> CrawlRun:
@@ -2064,6 +2072,7 @@ class CrawlRuns:
             tags=tags,
             limits=limits,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -2080,6 +2089,7 @@ class CrawlRuns:
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
+        recording: Recording | None = None,
         detached: bool,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -2120,6 +2130,8 @@ class CrawlRuns:
             fields["limits"] = run_limits
         if settings is not None:
             fields["settings"] = settings_on_wire(settings)
+        if recording is not None:
+            fields["recording"] = recording
         # The start carries the project file `connect()` read (ADR 0083).
         project = self._connection.project
         if project is not None:

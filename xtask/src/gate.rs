@@ -95,6 +95,7 @@ mod subblock_exec;
 pub(crate) mod subblock_key;
 pub(crate) mod t3;
 pub(crate) mod t3_common;
+pub(crate) mod t3_sched;
 mod t3_verify;
 mod target_pool;
 mod verdict;
@@ -457,7 +458,7 @@ pub(crate) fn allocated_cpus(cores_override: Option<usize>) -> usize {
 #[derive(clap::Args)]
 pub(crate) struct HostCheckArguments {
     /// Optional path to the shared `quiet share` lock file; defaults to
-    /// `<git-common-dir>/goodfetch-bench-host.lock`.
+    /// `GOODFETCH_QUIET_SHARE_LOCK` or `<git-common-dir>/goodfetch-bench-host.lock`.
     #[arg(long)]
     quiet_share_lock: Option<std::path::PathBuf>,
     /// Skip probing the shared `quiet share` lock when the parent launcher
@@ -1044,8 +1045,15 @@ fn run_host_check(
         },
     };
     overrides.validate()?;
-    let lock_path = if let Some(path) = arguments.quiet_share_lock {
+    let lock_path = if let Some(path) = arguments
+        .quiet_share_lock
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         environment.path(&path)
+    } else if let Some(raw) = std::env::var_os("GOODFETCH_QUIET_SHARE_LOCK")
+        .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
+    {
+        environment.path(Path::new(&raw))
     } else {
         let common = git::line(
             root,

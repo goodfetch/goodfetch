@@ -788,6 +788,19 @@ covers = ["story:11-74"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = ["attached", "linked"]
 
+# `explainSettings()` (Python's and Rust's `explain_settings()`) on a Session
+# names its own settings over its Run's and Connection's, with each key's
+# value, layer, origin, `locked_by`, and `yields_to` naming the identity-fixing
+# setting, its value and its layer when an inherited `browser.*` value yielded
+# to it (ADR 0083; issue 3082). A closed Session refuses the call with `closed`
+# without sending a message. Played in both modes across TypeScript, Python
+# (asyncio, Trio and sync) and Rust (linked against the real engine and daemon
+# against the Scripted engine, async and blocking).
+[[capability.case]]
+id = "session-settings-explained"
+covers = ["story:11-74"]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+
 # Each setting the engine refuses says how to fix it (ADR 0083; issue 1278):
 # a configuration-only key passed in code is refused at `connect()` with
 # `setting_not_applicable`, its fix naming the user configuration and the

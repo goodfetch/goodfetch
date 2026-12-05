@@ -424,6 +424,10 @@ pub(super) struct Handle<'a> {
     /// The handles its openers keep, each built once from the answers that
     /// name it ([`Holding::Kept`]).
     pub(super) keeps: Vec<Holds>,
+    /// `config.explain`, when this handle exposes `explainSettings` /
+    /// `explain_settings` (currently `session`, when `ConfigExplainParams`
+    /// accepts `session_id`; ADR 0083, issue #3082).
+    pub(super) explains: Option<&'a Operation>,
 }
 
 impl<'a> Handle<'a> {
@@ -472,6 +476,7 @@ impl<'a> Handle<'a> {
             reads: None,
             holds: None,
             keeps: Vec::new(),
+            explains: None,
         }
     }
 
@@ -1025,97 +1030,7 @@ fn names_its_handle(layer: &Layer, listener: &Listener<'_>, id: &HandleId) -> Re
 pub(super) fn handles(layer: &Layer) -> Result<Vec<Handle<'_>>> {
     let mut handles: Vec<Handle<'_>> = Vec::new();
     for namespace in HANDLES {
-        let mut found: Option<Handle<'_>> = None;
-        for operation in &layer.operations {
-            let Some((path, name)) = operation.name.rsplit_once('.') else {
-                continue;
-            };
-            let (owner, sub_object) = match path.split_once('.') {
-                None => (path, None),
-                Some((owner, sub_object)) => (owner, Some(sub_object)),
-            };
-            if owner != namespace {
-                continue;
-            }
-            check_prefix(operation, name)?;
-            let schema = layer
-                .definitions
-                .get(&operation.params.0)
-                .with_context(|| format!("operation `{}` has no params type", operation.name))?;
-            let Some(id) = handle_id(namespace, operation, schema)? else {
-                continue;
-            };
-            if operation.kind == Kind::Event && sub_object.is_none() && name == "on" {
-                if LISTENERS.contains(&namespace) {
-                    let listener = listener(layer, namespace, operation, schema)?;
-                    if let Some(built) = listener
-                        .events
-                        .iter()
-                        .find(|listened| listened.builds.is_some())
-                    {
-                        bail!(
-                            "operation `{}`: its event `{}` opens a handle, which only a listener whose events the engine publishes builds; add `{namespace}` to `PUBLISHED_LISTENERS` (ADR 0081)",
-                            operation.name,
-                            built.wire
-                        );
-                    }
-                    found
-                        .get_or_insert_with(|| Handle::of(namespace, id))
-                        .listener = Some(listener);
-                    continue;
-                }
-                if PUBLISHED_LISTENERS.contains(&namespace) {
-                    let listener = listener(layer, namespace, operation, schema)?;
-                    names_its_handle(layer, &listener, &id)?;
-                    found
-                        .get_or_insert_with(|| Handle::of(namespace, id))
-                        .published_listener = Some(listener);
-                    continue;
-                }
-            }
-            if operation.kind == Kind::Read {
-                let (opened, read) =
-                    reads::read(layer, namespace, operation, name, sub_object, schema, &id)?;
-                found
-                    .get_or_insert_with(|| Handle::of(namespace, id))
-                    .push_read(opened, read);
-                continue;
-            }
-            let Some(form) = form(operation, name, schema)? else {
-                continue;
-            };
-            let owner = format!("operation `{}`", operation.name);
-            let parameters = parameters(&owner, schema, &id.param)?;
-            let typed_by = typed_by(layer, operation, &form, &parameters)?;
-            let timeout_setting = timeout_setting(operation, schema)?;
-            // A handle's own `close` that takes nothing a caller must pass
-            // and cannot be cancelled is how its program closes it.
-            let closes = sub_object.is_none()
-                && name == "close"
-                && form == Form::RoundTrip
-                && !operation.cancellable
-                && parameters.positional.is_empty()
-                && parameters.named.is_empty();
-            let form = if closes { Form::Closes } else { form };
-            let unwrapped = unwrapped(layer, operation, &form, typed_by.as_ref())?;
-            let wrapped = wrapped_kind(layer, operation, &form, unwrapped.as_ref());
-            let member = Member {
-                operation,
-                name,
-                wrapped,
-                form,
-                deprecated_forms: deprecated_forms(layer, operation, schema, &parameters)?,
-                parameters,
-                typed_by,
-                timeout_setting,
-                unwrapped,
-                holding: None,
-            };
-            found
-                .get_or_insert_with(|| Handle::of(namespace, id))
-                .push(sub_object, member);
-        }
-        handles.extend(found);
+        handles.extend(handle_of_namespace(layer, namespace)?);
     }
     check_opened_values(layer, &handles)?;
     reads::check_opened(&handles)?;
@@ -1125,6 +1040,122 @@ pub(super) fn handles(layer: &Layer) -> Result<Vec<Handle<'_>>> {
     }
     holdings::holdings(layer, &mut handles)?;
     Ok(handles)
+}
+
+fn handle_of_namespace<'a>(
+    layer: &'a Layer,
+    namespace: &'static str,
+) -> Result<Option<Handle<'a>>> {
+    let mut found: Option<Handle<'a>> = None;
+    for operation in &layer.operations {
+        let Some((path, name)) = operation.name.rsplit_once('.') else {
+            continue;
+        };
+        let (owner, sub_object) = match path.split_once('.') {
+            None => (path, None),
+            Some((owner, sub_object)) => (owner, Some(sub_object)),
+        };
+        if owner != namespace {
+            continue;
+        }
+        check_prefix(operation, name)?;
+        let schema = layer
+            .definitions
+            .get(&operation.params.0)
+            .with_context(|| format!("operation `{}` has no params type", operation.name))?;
+        let Some(id) = handle_id(namespace, operation, schema)? else {
+            continue;
+        };
+        if operation.kind == Kind::Event && sub_object.is_none() && name == "on" {
+            if LISTENERS.contains(&namespace) {
+                let listener = listener(layer, namespace, operation, schema)?;
+                if let Some(built) = listener
+                    .events
+                    .iter()
+                    .find(|listened| listened.builds.is_some())
+                {
+                    bail!(
+                        "operation `{}`: its event `{}` opens a handle, which only a listener whose events the engine publishes builds; add `{namespace}` to `PUBLISHED_LISTENERS` (ADR 0081)",
+                        operation.name,
+                        built.wire
+                    );
+                }
+                found
+                    .get_or_insert_with(|| Handle::of(namespace, id))
+                    .listener = Some(listener);
+                continue;
+            }
+            if PUBLISHED_LISTENERS.contains(&namespace) {
+                let listener = listener(layer, namespace, operation, schema)?;
+                names_its_handle(layer, &listener, &id)?;
+                found
+                    .get_or_insert_with(|| Handle::of(namespace, id))
+                    .published_listener = Some(listener);
+                continue;
+            }
+        }
+        if operation.kind == Kind::Read {
+            let (opened, read) =
+                reads::read(layer, namespace, operation, name, sub_object, schema, &id)?;
+            found
+                .get_or_insert_with(|| Handle::of(namespace, id))
+                .push_read(opened, read);
+            continue;
+        }
+        let Some(form) = form(operation, name, schema)? else {
+            continue;
+        };
+        let owner = format!("operation `{}`", operation.name);
+        let parameters = parameters(&owner, schema, &id.param)?;
+        let typed_by = typed_by(layer, operation, &form, &parameters)?;
+        let timeout_setting = timeout_setting(operation, schema)?;
+        // A handle's own `close` that takes nothing a caller must pass
+        // and cannot be cancelled is how its program closes it.
+        let closes = sub_object.is_none()
+            && name == "close"
+            && form == Form::RoundTrip
+            && !operation.cancellable
+            && parameters.positional.is_empty()
+            && parameters.named.is_empty();
+        let form = if closes { Form::Closes } else { form };
+        let unwrapped = unwrapped(layer, operation, &form, typed_by.as_ref())?;
+        let wrapped = wrapped_kind(layer, operation, &form, unwrapped.as_ref());
+        let member = Member {
+            operation,
+            name,
+            wrapped,
+            form,
+            deprecated_forms: deprecated_forms(layer, operation, schema, &parameters)?,
+            parameters,
+            typed_by,
+            timeout_setting,
+            unwrapped,
+            holding: None,
+        };
+        found
+            .get_or_insert_with(|| Handle::of(namespace, id))
+            .push(sub_object, member);
+    }
+    if namespace == "session"
+        && let Some(handle) = found.as_mut()
+    {
+        handle.explains = explain_operation(layer, &handle.id.param);
+    }
+    Ok(found)
+}
+
+/// `config.explain` if the catalog includes it and its params schema accepts
+/// `id_param` (such as `session_id`; ADR 0083, issue #3082).
+fn explain_operation<'a>(layer: &'a Layer, id_param: &str) -> Option<&'a Operation> {
+    let operation = layer
+        .operations
+        .iter()
+        .find(|operation| operation.name == "config.explain")?;
+    let schema = layer.definitions.get(&operation.params.0)?;
+    schema["properties"]
+        .as_object()?
+        .contains_key(id_param)
+        .then_some(operation)
 }
 
 /// Fails when a `new_<value>` member opens no handle, or its result does

@@ -385,7 +385,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 699561,
+    "wireBytes": 700364,
   },
   "run": {
     "count": 22,

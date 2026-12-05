@@ -9,7 +9,7 @@
 // drop, the resubscription's position and credits included.
 import { Collie, ConnectionLostError, type Page } from "@goodfetch/collie";
 import { failure, scriptedEngineEnv, startScriptedDaemon, test } from "@goodfetch/test-support";
-import { describe, expect, vi } from "vitest";
+import { describe, expect } from "vitest";
 
 /** The token both scripts' `hello` carries. */
 const TOKEN = "remote-daemon-token";
@@ -35,16 +35,14 @@ describe("a Connection to a remote Daemon whose link drops", { tags: ["hermetic"
       const run = await collie.start();
       const session = await run.newSession();
       const pages: Page[] = [];
+      const { promise: heardBoth, resolve: onHeardBoth } = Promise.withResolvers<void>();
 
       const subscription = session.on("page", (page) => {
         pages.push(page);
+        if (pages.length === 2) onHeardBoth();
       });
-      await vi.waitFor(
-        () => {
-          expect(pages).toHaveLength(2);
-        },
-        { timeout: 10_000 },
-      );
+      await heardBoth;
+      expect(pages).toHaveLength(2);
       subscription.close();
       await run.finish();
       await collie.close();

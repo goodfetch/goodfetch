@@ -30639,6 +30639,16 @@
       ]
     },
     {
+      "id": "story:6-302",
+      "kind": "story",
+      "area": 6,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:6-303",
       "kind": "story",
       "area": 6,

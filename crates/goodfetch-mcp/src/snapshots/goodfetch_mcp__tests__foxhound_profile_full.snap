@@ -103,6 +103,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "origin",
         "project",
         "run_id",
+        "session_id",
         "settings"
       ],
       "name": "config_explain",
@@ -1740,5 +1741,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 697470
+  "tools_list_bytes": 698273
 }

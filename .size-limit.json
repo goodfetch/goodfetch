@@ -49,6 +49,28 @@
     "limit": "15 kB"
   },
   {
+    "name": "foxhound",
+    "path": [
+      "sdks/typescript/foxhound/src/**/*.ts",
+      "!sdks/typescript/foxhound/src/**/*.test.ts",
+      "!sdks/typescript/foxhound/src/**/*.test-d.ts",
+      "!sdks/typescript/foxhound/src/testing.ts",
+      "!sdks/typescript/foxhound/src/test-engine.ts",
+      "!sdks/typescript/foxhound/src/generated/types.ts",
+      "!sdks/typescript/foxhound/src/generated/shared-types.ts",
+      "!sdks/typescript/foxhound/src/generated/mcp-tools.ts"
+    ],
+    "limit": "150 kB"
+  },
+  {
+    "name": "foxhound-testing",
+    "path": [
+      "sdks/typescript/foxhound/src/testing.ts",
+      "sdks/typescript/foxhound/src/test-engine.ts"
+    ],
+    "limit": "15 kB"
+  },
+  {
     "name": "collie-ai-sdk",
     "path": "adapters/collie/ai-sdk/src/index.ts",
     "limit": "25 kB"

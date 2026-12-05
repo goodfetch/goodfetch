@@ -37,6 +37,7 @@ mod open_crawl_run;
 mod outcomes;
 mod politeness;
 mod progress;
+mod protocol_counts;
 mod public_items;
 mod resume;
 mod seeds;

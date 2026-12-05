@@ -1,0 +1,17 @@
+---
+source: crates/foxhound/goodfetch-foxhound/tests/it/sdk/protocol_counts.rs
+expression: summary
+---
+1 x sent request hello, 417 bytes
+8 x received response, 173202 bytes
+1 x sent request crawl.start, 265 bytes
+1 x sent request run.report, 94 bytes
+2 x received request crawl_request.handle, 1289 bytes
+2 x sent request response.body, 236 bytes
+1 x sent request crawl_request.enqueue, 276 bytes
+2 x sent response, 72 bytes
+1 x sent request crawl_request.push, 207 bytes
+1 x sent request run.records, 113 bytes
+1 x sent notification $/credit, 68 bytes
+1 x received notification $/record, 467 bytes
+totals: sent_requests=9 received_answers=8 received_events=1 sent_bytes=1748 received_bytes=174958

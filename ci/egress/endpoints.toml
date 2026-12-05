@@ -475,3 +475,8 @@ endpoints = [
 # ADRs 0025, 0043, 0064, 0071 and 0076): runs local families under the deny.
 [[deny]]
 job = "benchmark-release-candidate.yml#benchmark"
+
+# Weekly SDK mutation testing (issue 3097; ADRs 0043, 0072, 0076 and 0099):
+# runs StrykerJS and mutmut over hand-written SDK runtimes under the deny.
+[[deny]]
+job = "mutants-sdks.yml#mutants-sdks"

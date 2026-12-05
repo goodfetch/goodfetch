@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `just test-health <constrained|mutants> [ref]`: the test-health runs,
+# `just test-health <constrained|mutants|mutants-sdks> [ref]`: the test-health runs,
 # started by hand while ADR 0135 keeps GitHub Actions to the Release suite
 # (TESTING.md, After merge), since no cron or timer runs tests (ADR 0135's
 # note of 2026-11-26), on `main`'s head by default. They take the lock of the backstop's gate
@@ -7,15 +7,20 @@
 # the backstop or each other, and build in that worktree, reusing its build.
 # None starts while `just merge`'s gate runs, and a gate started during a run
 # waits for it.
-#   constrained  the constrained test-health run (ADR 0064): the Pre-merge
-#                suite on half the host's CPU and memory, with a fresh order
-#                seed and Vitest's `detectAsyncLeaks` (ci/test-health/
-#                constrained.sh), within its 120 minutes. Its egress deny is
-#                the hosted job's alone: the gate host keeps no deny.
-#   mutants      ADR 0072's mutation testing, advisory: `just mutants` over
-#                the Rust that `main` changed in the last 24 hours, within
-#                150 minutes; a surviving mutant fails nothing, and the
-#                report is kept beside the log.
+#   constrained   the constrained test-health run (ADR 0064): the Pre-merge
+#                 suite on half the host's CPU and memory, with a fresh order
+#                 seed and Vitest's `detectAsyncLeaks` (ci/test-health/
+#                 constrained.sh), within its 120 minutes. Its egress deny is
+#                 the hosted job's alone: the gate host keeps no deny.
+#   mutants       ADR 0072's mutation testing, advisory: `just mutants` over
+#                 the Rust that `main` changed in the last 24 hours, within
+#                 150 minutes; a surviving mutant fails nothing, and the
+#                 report is kept beside the log.
+#   mutants-sdks  ADR 0072's weekly SDK mutation testing, advisory: `just
+#                 mutants-sdks` over the TypeScript and Python SDKs'
+#                 hand-written runtimes (never generated code, ADR 0099),
+#                 within 180 minutes; a surviving mutant fails nothing, and
+#                 the reports are kept beside the log.
 # Each run appends one line to `<log>/results.txt`, `<UTC day> <commit>
 # <run>=<pass|fail>`, `<run>=skipped (…)` when `just merge`'s gate runs,
 # the disk lacks room or the worktree is busy, or
@@ -28,13 +33,14 @@
 # checkout it starts in. It keeps to bash 3.2, which stock macOS runs.
 set -euo pipefail
 
-run=${1:?usage: just test-health <constrained|mutants> [ref]}
+run=${1:?usage: just test-health <constrained|mutants|mutants-sdks> [ref]}
 ref=${2:-origin/main}
 case $run in
   constrained) minutes=120 ;;
   mutants) minutes=150 ;;
+  mutants-sdks) minutes=180 ;;
   *)
-    echo "error: the run is constrained or mutants, not $run" >&2
+    echo "error: the run is constrained, mutants, or mutants-sdks, not $run" >&2
     exit 2
     ;;
 esac
@@ -159,15 +165,22 @@ case $run in
     echo "== order seed $GOODFETCH_ORDER_SEED"
     timeout "${minutes}m" ci/test-health/constrained.sh || status=$?
     ;;
-  mutants)
-    base=$(git rev-list -1 --first-parent --before="24 hours ago" "$commit")
-    [[ -n $base ]] || base=$commit
-    echo "== mutants of the Rust changed since $base"
+  mutants | mutants-sdks)
     floor=${GOODFETCH_GATE_MIN_FREE_GB:-65}
     poll=${GOODFETCH_TEST_HEALTH_DISK_POLL_SECONDS:-10}
     stopped_file=$(mktemp "${TMPDIR:-/tmp}/goodfetch-mutants-stopped.XXXXXX")
     rm -f "$stopped_file"
-    timeout "${minutes}m" just mutants "$base" &
+    if [[ $run == mutants ]]; then
+      base=$(git rev-list -1 --first-parent --before="24 hours ago" "$commit")
+      [[ -n $base ]] || base=$commit
+      echo "== mutants of the Rust changed since $base"
+      report_dir=target/mutants
+      timeout "${minutes}m" just mutants "$base" &
+    else
+      echo "== weekly SDK mutation testing (TypeScript + Python hand-written runtimes)"
+      report_dir=target/mutants-sdks
+      timeout "${minutes}m" just mutants-sdks &
+    fi
     mutants_pid=$!
     (
       sleep_pid=""
@@ -202,9 +215,9 @@ case $run in
     fi
     rm -f "$stopped_file"
     stopped_file=""
-    if [[ -d target/mutants ]]; then
-      rm -rf "$logs/$day-mutants"
-      cp -R target/mutants "$logs/$day-mutants"
+    if [[ -d $report_dir ]]; then
+      rm -rf "$logs/$day-$run"
+      cp -R "$report_dir" "$logs/$day-$run"
     fi
     ;;
 esac

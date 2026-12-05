@@ -291,7 +291,8 @@ t3-run *args:
 # off (TESTING.md, After merge), since no cron or timer runs tests (ADR
 # 0135's note of 2026-11-26), on `main`'s head, in the backstop's gate
 # worktree: `mutants`, the advisory mutation run over the last day's Rust
-# changes, and `constrained`, the constrained test-health run
+# changes, `mutants-sdks`, the weekly advisory mutation run over the SDKs'
+# hand-written runtimes, and `constrained`, the constrained test-health run
 # (ci/test-health/scheduled.sh). Each skips
 # while `just merge`'s gate runs, and a gate started during one waits for it.
 # Logs and results go to ~/test-health/ (GOODFETCH_TEST_HEALTH_LOG). Run from

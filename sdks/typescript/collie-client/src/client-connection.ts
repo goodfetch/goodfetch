@@ -1398,13 +1398,16 @@ export class ClientConnection implements AsyncDisposable {
 /** What `promise` settles to, or `"late"` when it has not within `timeout` milliseconds. */
 async function within<T>(promise: Promise<T>, timeout: number): Promise<T | "late"> {
   let timer: NodeJS.Timeout | undefined;
+  let resolveLate: ((value: "late") => void) | undefined;
   const late = new Promise<"late">((resolve) => {
+    resolveLate = resolve;
     timer = setTimeout(() => resolve("late"), timeout);
   });
   try {
     return await Promise.race([promise, late]);
   } finally {
     clearTimeout(timer);
+    resolveLate?.("late");
   }
 }
 

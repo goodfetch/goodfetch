@@ -26,6 +26,7 @@ import pytest
 from goodfetch_collie import (
     AsyncCollie,
     ClosedError,
+    EventLoopMismatchError,
     GoodfetchError,
     ListenerEventsLostError,
     ListenerFailedError,
@@ -187,7 +188,7 @@ async def test_refuses_on_outside_an_event_loop_and_holds_back_no_later_call() -
     run = await collie.start()
     page = await run.new_page()
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(EventLoopMismatchError):
         await anyio.to_thread.run_sync(lambda: page.on("console", lambda _: None))
     with anyio.fail_after(5):
         await run.finish()

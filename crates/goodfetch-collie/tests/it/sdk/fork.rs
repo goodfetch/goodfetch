@@ -10,23 +10,16 @@
 //! child sent it nothing. Python's `test_forks_and_interrupts.py` is its
 //! twin. Windows has no `fork`, so the case runs on Unix alone
 //! (`platforms = ["unix"]`).
-#![expect(
-    unsafe_code,
-    reason = "the test forks its own process, which only `fork` does, and ends the child with `_exit` (STYLE.md, `unsafe`)"
-)]
-
-use std::future::{Future as _, IntoFuture};
-use std::path::Path;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use goodfetch_collie::{Collie, Error, RunId, Tags};
 use goodfetch_collie_client::transport::{AttachedEngine, Endpoint, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, blocking};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::run::Lifecycle;
-use goodfetch_test_support::{ATTACHED_RECORD, TestEnv, case_logs, real_time_runtime};
+use goodfetch_test_support::{
+    ATTACHED_RECORD, ForkErrorFields, TestEnv, case_logs, fork_outcome_json,
+    forked_error_json as forked, in_a_forked_child, poll_at_once as at_once, real_time_runtime,
+};
 use serde_json::{Value, json};
 
 use super::options;
@@ -34,12 +27,6 @@ use super::scripted::{attached_hello, client_methods, install_script};
 
 /// The Run the parent starts before it forks.
 const NIGHTLY: &str = "nightly";
-
-/// How long the child may take to report.
-const PATIENCE: Duration = Duration::from_secs(60);
-
-/// What a use of the parent's Connection fails with in the child.
-const FIX: &str = "Connect in the child process: a Connection and every Run, Session or page under it belong to the process that opened them.";
 
 /// The case, linked: in the child, starting a Run, finishing and closing
 /// the parent's Run, a raw call and closing the parent's Connection each
@@ -168,104 +155,15 @@ fn a_connection_used_after_fork_fails_in_the_child_which_connects_on_its_own_att
     );
 }
 
-/// What a use of the parent's Connection in the child fails with: the
-/// call's operation, when it names one, then the fix.
-fn forked(operation: Option<&str>) -> Value {
-    json!({
-        "code": "connection_forked",
-        "group": "Program",
-        "retryable": false,
-        "operation": operation,
-        "fix": FIX,
-    })
-}
-
 /// How `used` ended, as the child reports it.
 fn failure(used: Result<(), Error>) -> Value {
-    match used {
-        Ok(()) => json!("succeeded"),
-        Err(error) => json!({
-            "code": error.code().as_str(),
-            "group": format!("{:?}", error.group()),
-            "retryable": error.retryable(),
-            "operation": error.operation(),
-            "fix": error.fix(),
-        }),
-    }
-}
-
-/// What `future` ends with on its first poll, which no runtime drives: in
-/// the child, the parent's runtime has no thread left to answer it.
-fn at_once<F: IntoFuture>(future: F) -> F::Output {
-    let mut future = pin!(future.into_future());
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("the use waits for the parent's tasks"),
-    }
-}
-
-/// Forks the test's process, runs `child` in the child, which writes what
-/// it returns to `report` and exits without running any destructor of the
-/// parent's values, and returns that report once the child exited, or
-/// fails once [`PATIENCE`] ran out, the child then killed.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the child writes its report, and the parent reads it, outside any async worker"
-)]
-fn in_a_forked_child(report: &Path, child: impl FnOnce() -> Value) -> Value {
-    // SAFETY: the child runs only `child`, whose panic it catches, then
-    // `_exit`s: it never returns past the fork into the test harness.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "{}", std::io::Error::last_os_error());
-    if pid == 0 {
-        let reported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(child))
-            .unwrap_or_else(|panic| {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .map(ToString::to_string)
-                    .or_else(|| panic.downcast_ref::<String>().cloned());
-                json!({ "panicked": message })
-            });
-        let written = std::fs::write(report, reported.to_string());
-        // SAFETY: `_exit` ends the child at once, running no destructor
-        // and no handler `atexit` registered in the parent.
-        unsafe { libc::_exit(i32::from(written.is_err())) }
-    }
-    let status = waited(pid);
-    assert_eq!(status, Some(0), "the child ended with {status:?}");
-    serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap()
-}
-
-/// The exit code of the child `pid` once it exited, `None` when a signal
-/// ended it, or a failure once [`PATIENCE`] ran out, the child then killed.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the parent waits for its child on its own thread, outside any async worker"
-)]
-fn waited(pid: libc::pid_t) -> Option<i32> {
-    let mut status = 0;
-    let mut waited = Duration::ZERO;
-    loop {
-        // SAFETY: `status` outlives the call, which writes one `c_int`.
-        let ended = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-        assert!(ended >= 0, "{}", std::io::Error::last_os_error());
-        if ended == pid {
-            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
-        }
-        if waited >= PATIENCE {
-            // SAFETY: `pid` is the child this test forked, not yet reaped.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, &raw mut status, 0);
-            }
-            panic!("the child did not report within {PATIENCE:?}: it waits for its parent's tasks");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-        waited += Duration::from_millis(10);
-    }
+    fork_outcome_json(used, |error| ForkErrorFields {
+        code: error.code().as_str().to_owned(),
+        group: format!("{:?}", error.group()),
+        retryable: error.retryable(),
+        operation: error.operation(),
+        fix: error.fix(),
+    })
 }
 
 /// The client crate's Connection to the Attached engine `engine`, on a

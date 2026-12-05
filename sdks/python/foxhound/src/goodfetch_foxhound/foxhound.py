@@ -410,6 +410,7 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         workers: int = 1,
@@ -424,6 +425,7 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         detached: bool = False,
@@ -437,6 +439,7 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         detached: bool = False,
@@ -476,6 +479,8 @@ class AsyncFoxhound(AsyncConnection):
                 (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
+            timeout: How long the Run may last, overriding `timeout.run` for
+                this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
             recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
@@ -516,6 +521,7 @@ class AsyncFoxhound(AsyncConnection):
             checkpoint=checkpoint,
             tags=tags,
             limits=limits,
+            timeout=timeout,
             settings=settings,
             recording=recording,
             detached=detached,
@@ -535,6 +541,7 @@ class AsyncFoxhound(AsyncConnection):
         Raises:
             ClosedError: The Connection is closed.
         """
+        self._connection.ensure_owner("open_crawl_run")
         self._connection.ensure_open("open_crawl_run")
         return AsyncCrawlRunView(self._connection, run_id)
 
@@ -882,6 +889,7 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         workers: int = 1,
@@ -896,6 +904,7 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         detached: bool = False,
@@ -909,6 +918,7 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
         recording: Recording | None = None,
         detached: bool = False,
@@ -948,6 +958,8 @@ class Foxhound(Connection):
                 (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
+            timeout: How long the Run may last, overriding `timeout.run` for
+                this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
             recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
@@ -976,6 +988,7 @@ class Foxhound(Connection):
             checkpoint=checkpoint,
             tags=None if tags is None else list(tags),
             limits=limits,
+            timeout=timeout,
             settings=settings,
             recording=recording,
             detached=detached,

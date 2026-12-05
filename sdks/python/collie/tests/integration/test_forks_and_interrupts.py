@@ -16,25 +16,24 @@ from __future__ import annotations
 import functools
 import json
 import os
-import select
 import signal
 import subprocess
 import sys
 import time
-import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
 import anyio.to_thread
 import pytest
-from collie_calls import engine_warnings, open_collie
+from collie_calls import engine_warnings, open_collie, seen_fork_error
 from collie_tracer import start_and_finish
-from goodfetch_collie import AsyncCollie, AsyncRun, GoodfetchError
 from goodfetch_test_support import (
+    FORK_DEADLINE_SECONDS,
     ClientCaseRecord,
     TestEnv,
     Way,
+    run_in_forked_child,
     scripted_engine_client_methods,
     scripted_engine_env,
     three_ways,
@@ -43,38 +42,21 @@ from goodfetch_test_support import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from goodfetch_collie import AsyncCollie, AsyncRun
     from goodfetch_test_support import Product as ToolProduct
 
 PROGRAMS = Path(__file__).parents[1] / "programs"
 """The folder of the programs the tests start."""
 
-PROGRAM_DEADLINE_SECONDS = 60.0
+PROGRAM_DEADLINE_SECONDS = FORK_DEADLINE_SECONDS
 """How long a program or a forked child may take, its engine's start included."""
-
-FORK_FIX = "connect in the child process"
-"""What `connection_forked`'s fix says to do, in its own words."""
-
-
-def _seen(error: BaseException | None) -> list[object] | None:
-    """What a child reports of the error a call raised: none when it passed."""
-    if error is None:
-        return None
-    if not isinstance(error, GoodfetchError):
-        return [type(error).__name__, str(error)]
-    return [
-        type(error).__name__,
-        error.code,
-        error.group,
-        error.retryable,
-        FORK_FIX in (error.fix or "").lower(),
-    ]
 
 
 async def _outcome(call: Callable[[], Awaitable[object]]) -> list[object] | None:
     try:
         await call()
     except Exception as error:
-        return _seen(error)
+        return seen_fork_error(error)
     return None
 
 
@@ -97,47 +79,6 @@ def _in_child(
 
     backend = "asyncio" if way is Way.SYNC else way.value
     return anyio.run(use, backend=backend)
-
-
-def _forked(work: Callable[[], dict[str, object]]) -> dict[str, object]:
-    """Runs `work` in a child created by `fork` and returns what it reported.
-
-    The child writes its report as JSON to a pipe and ends with `os._exit`,
-    so nothing of the parent's runs again in it; a child silent past the
-    deadline is killed, and so is the test.
-    """
-    reading, writing = os.pipe()
-    with warnings.catch_warnings():
-        # Python warns that forking a threaded process may deadlock the
-        # child: here the child is the subject.
-        warnings.simplefilter("ignore", DeprecationWarning)
-        pid = os.fork()
-    if pid == 0:
-        os.close(reading)
-        try:
-            report: object = work()
-        except BaseException as error:
-            report = {"child_failed": repr(error)}
-        os.write(writing, json.dumps(report).encode())
-        os._exit(0)
-    os.close(writing)
-    data = b""
-    try:
-        while True:
-            ready, _, _ = select.select([reading], [], [], PROGRAM_DEADLINE_SECONDS)
-            if not ready:
-                os.kill(pid, signal.SIGKILL)
-                message = "the forked child reported nothing within its deadline"
-                raise TimeoutError(message)
-            chunk = os.read(reading, 65536)
-            if not chunk:
-                break
-            data += chunk
-    finally:
-        os.close(reading)
-        os.waitpid(pid, 0)
-    reported: dict[str, object] = json.loads(data)
-    return reported
 
 
 @pytest.mark.client_case(id="connection-used-after-fork", mode="attached")
@@ -174,7 +115,7 @@ async def test_a_forked_child_fails_on_its_parents_connection_and_connects_its_o
 
     # Forked from a worker thread, the child has no event loop of its parent's.
     seen = await anyio.to_thread.run_sync(
-        _forked, functools.partial(_in_child, way, collie, run, child_env)
+        run_in_forked_child, functools.partial(_in_child, way, collie, run, child_env)
     )
     client_case.message(seen)
     await run.close()

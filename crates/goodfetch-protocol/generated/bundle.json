@@ -6852,6 +6852,17 @@
           "$ref": "#/$defs/Tags",
           "arrived_in": "0.1",
           "description": "The Run's opaque tags."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the Run may last, in milliseconds, at least 1, as\n`timeout.run` for this Run (ADR 0080): absent for the setting's\nvalue, `null` for none. Past it, the Run checkpoints and stops at\nits next safe point, resumable; a start that resumes it counts its\nown on a fresh clock (ADR 0102).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

@@ -1,0 +1,9 @@
+# A committed Fault plan for the control_state Simulation scenario (ADR 0060):
+# worker-b crashes at 25 ms and worker-a crashes at 96 ms before both restart
+# at HEAL_ALL_AT (1200 ms); lead must keep publishing revisions on its own
+# schedule without stalling on crashed-worker push timeouts so every Group
+# member converges to the latest version before SETTLED.
+generator = "proptest-state-machine, scenario control_state"
+version = 1
+seed = 5492690319152678
+command = "just simulate control_state --plan crates/goodfetch-engine/tests/it/simulation/fixtures/fault_plans/control_state/both_workers_crashed_early.json"

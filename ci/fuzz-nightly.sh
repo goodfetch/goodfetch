@@ -192,7 +192,7 @@ untrusted() {
     keep+=("RUSTFLAGS=$rustflags")
   fi
   ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
-    RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@"
+    RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@" 3>&-
 }
 
 # Verifies that `fuzz_user` can execute commands and cannot read any credential
@@ -791,7 +791,7 @@ corpus_bytes() {
   }
   perl -MFile::Find -e '
     my $sum = 0;
-    find(sub { return unless -f $_; $sum += (-s _) // 0; }, $ARGV[0]);
+    find(sub { return unless -f $_ && !-l $_; $sum += (-s _) // 0; }, $ARGV[0]);
     print "$sum\n";
   ' "$1"
 }

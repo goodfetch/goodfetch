@@ -294,6 +294,7 @@ enum StoreLoad {
     Missing,
     SchemaMismatch { found: u64 },
     Corrupt,
+    IoError(std::io::Error),
 }
 
 /// Companion advisory lock filename for `perf-reference-cache.json` RMW
@@ -333,13 +334,14 @@ fn quarantine_bad_store(path: &Path, suffix: &str, detail: &str) -> Result<PathB
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
+    let pid = std::process::id();
     let mut dest_os = path.as_os_str().to_os_string();
-    dest_os.push(format!(".{suffix}-{unix}"));
+    dest_os.push(format!(".{suffix}-{unix}-{pid}"));
     let mut dest = PathBuf::from(dest_os);
-    if dest.exists() {
+    while dest.exists() {
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut alt_os = path.as_os_str().to_os_string();
-        alt_os.push(format!(".{suffix}-{unix}-{seq}"));
+        alt_os.push(format!(".{suffix}-{unix}-{pid}-{seq}"));
         dest = PathBuf::from(alt_os);
     }
     std::fs::rename(path, &dest).with_context(|| {
@@ -370,9 +372,13 @@ fn load_store_for_write(path: &Path) -> Result<CacheStore> {
             Ok(CacheStore::empty())
         }
         StoreLoad::Corrupt => {
-            quarantine_bad_store(path, "corrupt", "corrupt/unreadable")?;
+            quarantine_bad_store(path, "corrupt", "corrupt JSON")?;
             Ok(CacheStore::empty())
         }
+        StoreLoad::IoError(err) => Err(anyhow::Error::new(err).context(format!(
+            "reading perf cache `{}` before write",
+            path.display()
+        ))),
     }
 }
 
@@ -408,7 +414,7 @@ fn load_store(path: &Path) -> StoreLoad {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return StoreLoad::Missing,
-        Err(_) => return StoreLoad::Corrupt,
+        Err(err) => return StoreLoad::IoError(err),
     };
     if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(version) = raw
@@ -454,7 +460,8 @@ pub(crate) fn lookup_commit_side(
         StoreLoad::Loaded(store) => store,
         StoreLoad::Missing => return Lookup::Miss("no host-local cache file"),
         StoreLoad::SchemaMismatch { .. } => return Lookup::Miss("cache schema version mismatch"),
-        StoreLoad::Corrupt => return Lookup::Miss("cache file unreadable or invalid JSON"),
+        StoreLoad::Corrupt => return Lookup::Miss("cache file invalid JSON"),
+        StoreLoad::IoError(_) => return Lookup::Miss("cache file unreadable"),
     };
     let mut gungraun_by_target = BTreeMap::new();
     for record in &store.commit_targets {
@@ -784,6 +791,12 @@ fn save_head_executables_bounded(
     with_cache_lock(path, || {
         let mut store = match load_store(path) {
             StoreLoad::Loaded(store) => store,
+            StoreLoad::IoError(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "reading perf cache `{}` before write",
+                    path.display()
+                )));
+            }
             _ if cacheable.is_empty() => return Ok(()),
             StoreLoad::Missing => CacheStore::empty(),
             StoreLoad::SchemaMismatch { found } => {
@@ -795,7 +808,7 @@ fn save_head_executables_bounded(
                 CacheStore::empty()
             }
             StoreLoad::Corrupt => {
-                quarantine_bad_store(path, "corrupt", "corrupt/unreadable")?;
+                quarantine_bad_store(path, "corrupt", "corrupt JSON")?;
                 CacheStore::empty()
             }
         };
@@ -1704,5 +1717,73 @@ mod tests {
             "{not valid json"
         );
         assert!(matches!(load_store(&corrupt_path), StoreLoad::Loaded(_)));
+        let pid_suffix = format!("-{}", std::process::id());
+        assert!(
+            quarantined_corrupt[0]
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(&pid_suffix)),
+            "expected quarantine filename `{}` to include PID `{pid_suffix}`",
+            quarantined_corrupt[0].display()
+        );
+    }
+
+    #[test]
+    fn non_not_found_io_error_does_not_quarantine_store() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at `cache_path` triggers a non-NotFound I/O error (EISDIR)
+        // deterministically on every platform and even when running as root.
+        let cache_dir_as_file = dir.path().join("cache-is-dir.json");
+        std::fs::create_dir(&cache_dir_as_file).unwrap();
+        let fp = sample_fingerprint();
+
+        let err_commit = merge_and_save(
+            &cache_dir_as_file,
+            "cccc",
+            &fp,
+            BTreeMap::new(),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .expect_err("EISDIR must propagate as error instead of quarantining");
+        assert!(
+            format!("{err_commit:#}").contains("cache-is-dir.json"),
+            "unexpected error: {err_commit:#}"
+        );
+
+        let err_exe = save_head_executables(
+            &cache_dir_as_file,
+            &fp,
+            &[(
+                "goodfetch-engine/instructions".to_owned(),
+                "b".repeat(64),
+                "{\"id\":\"x\"}\n".to_owned(),
+            )],
+        )
+        .expect_err("EISDIR on save_head_executables must propagate without quarantining");
+        assert!(
+            format!("{err_exe:#}").contains("cache-is-dir.json"),
+            "unexpected error: {err_exe:#}"
+        );
+
+        assert!(
+            cache_dir_as_file.is_dir(),
+            "original path must remain untouched on non-NotFound I/O error"
+        );
+        let quarantined: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".corrupt-"))
+            })
+            .collect();
+        assert!(
+            quarantined.is_empty(),
+            "non-NotFound I/O error must never quarantine path: {quarantined:?}"
+        );
     }
 }

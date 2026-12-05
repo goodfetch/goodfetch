@@ -1210,28 +1210,111 @@ fn fold_wait_predicate_and_timings_median_estimator() {
 }
 
 #[test]
-fn fuzz_build_populates_and_injects_fuzz_target_seconds() {
+fn fuzz_build_and_fuzz_run_share_unscaled_checkpoint_budget_across_fold_and_solo() {
     let mut input = base_input(32, ScheduleMode::LanesFold);
     input.fuzz_mode = FuzzScope::Deep;
     let plan = build_t3_plan(&input).unwrap();
     let build = plan.nodes.iter().find(|n| n.name == "fuzz-build").unwrap();
     let run = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
-    assert_eq!(build.fuzz_target_seconds, run.fuzz_target_seconds);
-    assert!(build.fuzz_target_seconds.is_some());
 
-    let remaining = ["constrained-shuffled", "fuzz-build", "fuzz-run"];
-    let grant = resolve_runtime_grant(&plan, build, &remaining, None);
-    assert_eq!(grant.fuzz_target_seconds, run.fuzz_target_seconds);
-    let mut env = Vec::new();
-    populate_phase_env(&plan, build, &grant, false, &mut env);
-    let injected = env
-        .iter()
-        .find(|(k, _)| k == "GOODFETCH_FUZZ_TARGET_SECONDS")
-        .map(|(_, v)| v.as_str());
-    assert_eq!(
-        injected,
-        run.fuzz_target_seconds.map(|s| s.to_string()).as_deref()
+    let env_val = |env: &[(String, String)], key: &str| -> Option<String> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    };
+
+    // fuzz-build (while Lane T active), folded fuzz-run (24c, 2400s wall-time),
+    // and solo fuzz-run (32c, 1800s default wall-time) must all emit the exact
+    // same checkpoint budget (1800s = 57,600 CPU-seconds on 32c).
+    let build_grant = resolve_runtime_grant(
+        &plan,
+        build,
+        &["constrained-shuffled", "fuzz-build", "fuzz-run"],
+        None,
     );
+    let mut build_env = Vec::new();
+    populate_phase_env(&plan, build, &build_grant, false, &mut build_env);
+    assert_eq!(
+        env_val(
+            &build_env,
+            "GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS"
+        )
+        .as_deref(),
+        Some("1800")
+    );
+    assert_eq!(
+        env_val(&build_env, "GOODFETCH_FUZZ_TARGET_SECONDS"),
+        None,
+        "fuzz-build must not inject folded 2400s wall-time into GOODFETCH_FUZZ_TARGET_SECONDS"
+    );
+
+    let folded_grant =
+        resolve_runtime_grant(&plan, run, &["constrained-shuffled", "fuzz-run"], None);
+    let mut folded_env = Vec::new();
+    populate_phase_env(&plan, run, &folded_grant, false, &mut folded_env);
+    assert_eq!(
+        env_val(&folded_env, "GOODFETCH_FUZZ_TARGET_SECONDS").as_deref(),
+        Some("2400")
+    );
+    assert_eq!(
+        env_val(
+            &folded_env,
+            "GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS"
+        )
+        .as_deref(),
+        Some("1800")
+    );
+
+    let solo_grant = resolve_runtime_grant(&plan, run, &["fuzz-run"], None);
+    let mut solo_env = Vec::new();
+    populate_phase_env(&plan, run, &solo_grant, false, &mut solo_env);
+    assert_eq!(env_val(&solo_env, "GOODFETCH_FUZZ_TARGET_SECONDS"), None);
+    assert_eq!(
+        env_val(
+            &solo_env,
+            "GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS"
+        )
+        .as_deref(),
+        Some("1800")
+    );
+
+    // Explicit caller override GOODFETCH_FUZZ_TARGET_SECONDS=3600 propagates as
+    // checkpoint budget 3600 everywhere while folded fuzz-run scales wall-time to 4800.
+    input.caller_fuzz_target_seconds = Some(3600);
+    let override_plan = build_t3_plan(&input).unwrap();
+    let o_build = override_plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "fuzz-build")
+        .unwrap();
+    let o_run = override_plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "fuzz-run")
+        .unwrap();
+    for (spec, rem, expected_target) in [
+        (
+            o_build,
+            &["constrained-shuffled", "fuzz-build", "fuzz-run"][..],
+            Some("3600"),
+        ),
+        (
+            o_run,
+            &["constrained-shuffled", "fuzz-run"][..],
+            Some("4800"),
+        ),
+        (o_run, &["fuzz-run"][..], Some("3600")),
+    ] {
+        let g = resolve_runtime_grant(&override_plan, spec, rem, None);
+        let mut e = Vec::new();
+        populate_phase_env(&override_plan, spec, &g, false, &mut e);
+        assert_eq!(
+            env_val(&e, "GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS").as_deref(),
+            Some("3600")
+        );
+        assert_eq!(
+            env_val(&e, "GOODFETCH_FUZZ_TARGET_SECONDS").as_deref(),
+            expected_target
+        );
+    }
 }
 
 #[test]
@@ -1375,4 +1458,97 @@ fn solo_expanded_perf_skips_tail_narrowing_while_concurrent_perf_narrows() {
     );
     assert!(!lane_m.expanded && !lane_m.folded && lane_m.cores == 8);
     assert!(should_narrow_perf_scope(&lane_m));
+}
+
+#[test]
+fn prepare_request_sets_constrained_started_at_synchronously_for_same_tick_fold_wait() {
+    use super::super::dag::{AdmissionDecision, StepAction, StepExecutor};
+    use super::ConstrainedRunningGuard;
+
+    struct NoopRunner;
+    impl PhaseRunner for NoopRunner {
+        fn run_phase(
+            &self,
+            _request: &StepExecutionRequest,
+            _spec: &T3NodeSpec,
+            _grant: &ResolvedNodeGrant,
+            _on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
+        ) -> Result<PhaseExecOutput, FatalGateError> {
+            unreachable!("not called in same-tick admission test")
+        }
+
+        fn record_phase(
+            &self,
+            _node: &DagNode,
+            _spec: &T3NodeSpec,
+            _grant: &ResolvedNodeGrant,
+            _result: &RawExecutionResult,
+        ) -> Result<(), FatalGateError> {
+            Ok(())
+        }
+    }
+
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.fuzz_mode = FuzzScope::Deep;
+    let plan = build_t3_plan(&input).unwrap();
+    let constrained_node = plan
+        .dag_nodes
+        .iter()
+        .find(|n| n.name == "constrained-shuffled")
+        .expect("constrained-shuffled node")
+        .clone();
+    let fuzz_run_node = plan
+        .dag_nodes
+        .iter()
+        .find(|n| n.name == "fuzz-run")
+        .expect("fuzz-run node")
+        .clone();
+
+    let executor = T3ScheduledExecutor::new(
+        plan,
+        NoopRunner,
+        StaticProbe,
+        VetoPolicy::default(),
+        None,
+        false,
+    )
+    .with_expected_constrained_duration(Some(Duration::from_secs(300)));
+
+    let mut constrained_req = StepExecutionRequest {
+        node: constrained_node,
+        action: StepAction::Run,
+        members: Vec::new(),
+        all_plan_members: Vec::new(),
+        plan_members_raw: None,
+        previous: String::new(),
+        planned_head: String::new(),
+        perf_base: None,
+        earned_file: None,
+        scope: None,
+    };
+
+    // Synchronously prepare constrained-shuffled without running execute() yet,
+    // mirroring the exact same-tick admission loop in `dag::admit_ready_in_stage`.
+    executor.prepare_request(
+        &mut constrained_req,
+        &["constrained-shuffled", "fuzz-run"],
+        false,
+    );
+    assert_eq!(
+        executor.check_admission(&fuzz_run_node, 1),
+        AdmissionDecision::Defer,
+        "same-tick check_admission(fuzz-run) must observe constrained_started_at and defer"
+    );
+
+    // Dropping ConstrainedRunningGuard on a poisoned mutex must not panic.
+    let poisoned = Arc::new(Mutex::new(Some(Duration::from_secs(1))));
+    let poisoned_clone = Arc::clone(&poisoned);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned_clone.lock().unwrap();
+        panic!("intentional poison");
+    })
+    .join();
+    assert!(poisoned.is_poisoned());
+    let guard = ConstrainedRunningGuard(&poisoned);
+    drop(guard);
 }

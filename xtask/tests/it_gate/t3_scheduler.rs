@@ -594,7 +594,7 @@ fn write_serialized_record_stand_ins(
                fuzz-build)\n\
                  : >\"{barrier}/fuzz-build\"\n\
                  i=0; while [[ ! -f \"{barrier}/nextest-t3\" ]] && ((i < 200)); do sleep 0.01; i=$((i+1)); done\n\
-                 printf '{{\"kind\":\"phase-record\",\"phase\":\"fuzz-build-probe\",\"exit_status\":0,\"interrupted\":false}}\\n' >>\"$defer\"\n\
+                 printf '{{\"kind\":\"phase-record\",\"phase\":\"fuzz-build\",\"exit_status\":0,\"interrupted\":false}}\\n' >>\"$defer\"\n\
                  ;;\n\
                ts-python | docker-sinks | heavy-stress)\n\
                  printf '{{\"kind\":\"phase-record\",\"phase\":\"%s\",\"exit_status\":0,\"interrupted\":false}}\\n' \"$phase\" >>\"$defer\"\n\
@@ -668,7 +668,7 @@ fn serialized_subblocks_recording_loses_zero_records_under_concurrent_completion
         .collect();
     for expected in [
         "nextest-t3",
-        "fuzz-build-probe",
+        "fuzz-build",
         "ts-python",
         "visual",
         "lint-docs",

@@ -7083,6 +7083,7 @@ impl ProcessStepExecutor {
         &self,
         suite: super::subblock_key::SubblockSuite,
         part: &QuickPartition,
+        args: &[String],
         ev_dir: &str,
         raw_status: i32,
         interrupted: bool,
@@ -7119,9 +7120,11 @@ impl ProcessStepExecutor {
             (Runner::Vitest, &part.missing_vitest),
             (Runner::Pytest, &part.missing_pytest),
         ] {
-            if pkgs.is_empty() {
-                continue;
-            }
+            let record_pkgs = match quick_non_rust_record_scope(pkgs, args, &part.missing_members) {
+                QuickNonRustRecordScope::Skip => continue,
+                QuickNonRustRecordScope::SplitAll => None,
+                QuickNonRustRecordScope::Scoped(scoped) => Some(scoped),
+            };
             if let Some(xml_path) = resolve_existing_xml(
                 &ev_abs.join(format!("{}.xml", runner.name())),
                 Some(
@@ -7135,7 +7138,7 @@ impl ProcessStepExecutor {
                     suite,
                     "quick",
                     runner,
-                    Some(pkgs),
+                    record_pkgs,
                     None,
                     &xml_path,
                     raw_status,
@@ -7193,7 +7196,7 @@ impl ProcessStepExecutor {
         ];
         let (raw_status, elapsed) = self.run_timed("quick", None, &args, &extra_env, None)?;
         let interrupted = self.interrupted();
-        self.record_quick_journal_attempts(suite, &part, &ev_dir, raw_status, interrupted);
+        self.record_quick_journal_attempts(suite, &part, &args, &ev_dir, raw_status, interrupted);
         if interrupted {
             return Ok(interrupted_result(raw_status, elapsed, None, true));
         }
@@ -7213,7 +7216,7 @@ impl ProcessStepExecutor {
             && raw_status == 0
             && !result.halt_kind.is_halted()
         {
-            self.record_quick_l1_subblocks(suite, &part, &ev_dir);
+            self.record_quick_l1_subblocks(suite, &part, &args, &ev_dir);
         }
         Ok(result)
     }
@@ -7222,6 +7225,7 @@ impl ProcessStepExecutor {
         &self,
         suite: super::subblock_key::SubblockSuite,
         part: &QuickPartition,
+        args: &[String],
         ev_dir: &str,
     ) {
         let Ok(mut guard) = self.subblock.lock() else {
@@ -7250,19 +7254,22 @@ impl ProcessStepExecutor {
             (Runner::Vitest, &part.missing_vitest),
             (Runner::Pytest, &part.missing_pytest),
         ] {
-            if !pkgs.is_empty() {
-                let _ = session.record_passing_non_rust(
-                    "quick",
-                    suite,
-                    "quick",
-                    runner,
-                    Some(pkgs),
-                    None,
-                    &self.root.join(ev_dir),
-                    &docs_dir,
-                    SubblockSession::current_unix_secs(),
-                );
-            }
+            let record_pkgs = match quick_non_rust_record_scope(pkgs, args, &part.missing_members) {
+                QuickNonRustRecordScope::Skip => continue,
+                QuickNonRustRecordScope::SplitAll => None,
+                QuickNonRustRecordScope::Scoped(scoped) => Some(scoped),
+            };
+            let _ = session.record_passing_non_rust(
+                "quick",
+                suite,
+                "quick",
+                runner,
+                record_pkgs,
+                None,
+                &self.root.join(ev_dir),
+                &docs_dir,
+                SubblockSession::current_unix_secs(),
+            );
         }
     }
 
@@ -8189,7 +8196,43 @@ fn build_fresh_non_rust_args(
     (cmd_args, pkg_slice)
 }
 
-/// Builds `just test quick` arguments for a partial member list.
+/// Recording scope for non-Rust sub-blocks produced by `just test quick`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickNonRustRecordScope<'a> {
+    /// Neither concrete missing packages nor `:unowned` need recording.
+    Skip,
+    /// Runner executed full-workspace (`--shuffled-all` or `:unowned`), so XML
+    /// must be split per owning package (`packages = None`).
+    SplitAll,
+    /// Runner executed strictly for the given concrete packages.
+    Scoped(&'a [String]),
+}
+
+/// Determines whether to record non-Rust sub-blocks for a `quick` run and
+/// whether XML must be split per owning package.
+///
+/// Whenever `quick` ran with `--shuffled-all` (or `missing_members` includes an
+/// unowned sentinel), `just test quick` clears Vitest/pytest path filters and
+/// emits full-workspace XML, so we return [`QuickNonRustRecordScope::SplitAll`]
+/// instead of caching the whole workspace under a single package.
+fn quick_non_rust_record_scope<'a>(
+    pkgs: &'a [String],
+    args: &[String],
+    missing_members: &[String],
+) -> QuickNonRustRecordScope<'a> {
+    let has_unowned = missing_members.iter().any(|m| is_unowned_sentinel(m));
+    if pkgs.is_empty() && !has_unowned {
+        return QuickNonRustRecordScope::Skip;
+    }
+    let shuffled_all = args.iter().any(|arg| arg == "--shuffled-all");
+    if shuffled_all || has_unowned {
+        QuickNonRustRecordScope::SplitAll
+    } else {
+        QuickNonRustRecordScope::Scoped(pkgs)
+    }
+}
+
+/// Builds `just test quick` arguments for a partial member list (`L-04`).
 ///
 /// Unowned sentinels (`:unowned` / `::unowned`) cannot be passed verbatim to
 /// `just test quick` because `ci/quick-nextest.sh` turns unknown tokens into
@@ -9248,6 +9291,55 @@ mod tests {
         assert_eq!(
             build_quick_partial_args(&["goodfetch-core".to_owned(), "xtask".to_owned()]),
             vec!["test", "quick", "--shuffled-all", "goodfetch-core", "xtask"]
+        );
+    }
+
+    #[test]
+    fn quick_shuffled_all_splits_single_concrete_non_rust_package() {
+        let single_ts = vec!["sdks/typescript/collie".to_owned()];
+        let shuffled_args =
+            build_quick_partial_args(&["sdks/typescript/collie".to_owned(), ":unowned".to_owned()]);
+        // Single concrete package under `--shuffled-all` (with or without `:unowned`)
+        // must return `SplitAll` so full-workspace XML is split per owning package.
+        assert_eq!(
+            quick_non_rust_record_scope(
+                &single_ts,
+                &shuffled_args,
+                &["sdks/typescript/collie".to_owned(), ":unowned".to_owned()],
+            ),
+            QuickNonRustRecordScope::SplitAll
+        );
+        assert_eq!(
+            quick_non_rust_record_scope(&single_ts, &shuffled_args, &single_ts),
+            QuickNonRustRecordScope::SplitAll
+        );
+        // Only `:unowned` remaining still records via split (`SplitAll`).
+        assert_eq!(
+            quick_non_rust_record_scope(
+                &[],
+                &build_quick_partial_args(&[":unowned".to_owned()]),
+                &[":unowned".to_owned()],
+            ),
+            QuickNonRustRecordScope::SplitAll
+        );
+        // No missing non-Rust packages and no `:unowned` -> skip recording.
+        assert_eq!(
+            quick_non_rust_record_scope(
+                &[],
+                &build_quick_partial_args(&["goodfetch-core".to_owned()]),
+                &["goodfetch-core".to_owned()],
+            ),
+            QuickNonRustRecordScope::Skip
+        );
+        // Without `--shuffled-all` and without `:unowned`, single-package shortcut stays intact.
+        let scoped_args = vec![
+            "test".to_owned(),
+            "quick".to_owned(),
+            "sdks/typescript/collie".to_owned(),
+        ];
+        assert_eq!(
+            quick_non_rust_record_scope(&single_ts, &scoped_args, &single_ts),
+            QuickNonRustRecordScope::Scoped(single_ts.as_slice())
         );
     }
 

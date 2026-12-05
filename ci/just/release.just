@@ -63,7 +63,8 @@ release:
 # every cell runs on a standard hosted runner; off `main` the run tests the
 # branch's pushed head without the macOS cells. The commit's verdict
 # across all its dispatches follows the run's, naming each cell not green on
-# it, the skipped ones included.
+# it, the skipped ones included; off-`main` and partial-`cells` runs therefore
+# propagate that verdict's non-zero exit code until every cell is green.
 release-ci cells="all" commit="":
     #!/usr/bin/env bash
     set -euo pipefail

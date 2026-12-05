@@ -488,7 +488,11 @@ fn walk_xml(dir: &Path, out: &mut BTreeSet<PathBuf>, skip_merged: bool) -> Resul
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
-            if skip_merged && path.file_name().is_some_and(|name| name == "merged") {
+            if skip_merged
+                && path
+                    .file_name()
+                    .is_some_and(|name| name == crate::junit::manifest::MERGED_DIR)
+            {
                 continue;
             }
             walk_xml(&path, out, skip_merged)?;

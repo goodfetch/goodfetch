@@ -2274,17 +2274,21 @@ printf '%s\n' "${{GOODFETCH_TEST_SEED:-}}" >> '{seeds_log}'
 fn assert_formal_simulation_worker_pool(repo_root: &Path, base_path: &str) {
     let (sim_dir, sim_bin, fake_nextest, seeds_log) = setup_formal_simulation_fixture(repo_root);
     let sim_root = sim_dir.path();
+    let run_sim = |path: &str| {
+        Command::new("just")
+            .current_dir(sim_root)
+            .arg("simulation")
+            .env("PATH", path)
+            .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
+            .env("GOODFETCH_SIMULATION_JOBS", "4")
+            .env_remove("GOODFETCH_SWARM_T3")
+            .env_remove("GOODFETCH_TEST_QUARANTINE_FILE")
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap()
+    };
     let sim_path = format!("{}:{base_path}", sim_bin.display());
-    let sim_ok = Command::new("just")
-        .current_dir(sim_root)
-        .arg("simulation")
-        .env("PATH", &sim_path)
-        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
-        .env("GOODFETCH_SIMULATION_JOBS", "4")
-        .env_remove("GOODFETCH_SWARM_T3")
-        .env_remove("CARGO_TARGET_DIR")
-        .output()
-        .unwrap();
+    let sim_ok = run_sim(&sim_path);
     assert!(
         sim_ok.status.success(),
         "formal.just simulation failed:\nstdout:\n{}\nstderr:\n{}",
@@ -2340,16 +2344,7 @@ exec '{real_mv_path}' "$@"
     make_executable(&fake_mv);
     let _ = std::fs::remove_file(&seeds_log);
     let sim_empty_rc_path = format!("{}:{}:{base_path}", mv_bin.display(), sim_bin.display());
-    let sim_empty = Command::new("just")
-        .current_dir(sim_root)
-        .arg("simulation")
-        .env("PATH", &sim_empty_rc_path)
-        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
-        .env("GOODFETCH_SIMULATION_JOBS", "4")
-        .env_remove("GOODFETCH_SWARM_T3")
-        .env_remove("CARGO_TARGET_DIR")
-        .output()
-        .unwrap();
+    let sim_empty = run_sim(&sim_empty_rc_path);
     assert!(
         !sim_empty.status.success(),
         "0-byte rc file must fail closed:\nstdout:\n{}\nstderr:\n{}",
@@ -2533,13 +2528,13 @@ fn formal_simulation_forwards_quarantine_skips_from_env_file() {
     let (sim_dir, sim_bin, _fake_nextest, _seeds_log) = setup_formal_simulation_fixture(repo_root);
     let sim_root = sim_dir.path();
     std::fs::create_dir_all(sim_root.join("ci")).unwrap();
-    #[cfg(unix)]
     for script in ["nextest-skips.sh", "os-services.sh"] {
-        std::os::unix::fs::symlink(
-            repo_root.join("ci").join(script),
-            sim_root.join("ci").join(script),
-        )
-        .unwrap();
+        let src = repo_root.join("ci").join(script);
+        let dst = sim_root.join("ci").join(script);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src, &dst).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(&src, &dst).unwrap();
     }
     let args_log = sim_root.join("nextest-args.log");
     let capture_nextest = sim_bin.join("cargo-nextest-args");

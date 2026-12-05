@@ -287,6 +287,29 @@ t3_signal_active_pids() {
     kill -TERM "$pid" 2>/dev/null || true
   done
 }
+t3_remove_active_pid() {
+  local target=$1 pid remaining=()
+  for pid in ${t3_active_cmd_pids[@]+"${t3_active_cmd_pids[@]}"}; do
+    if [[ $pid != "$target" ]]; then
+      remaining+=("$pid")
+    fi
+  done
+  t3_active_cmd_pids=(${remaining[@]+"${remaining[@]}"})
+}
+# Combines exit codes from concurrent/sequential sub-runners, prioritizing any
+# abnormal/fatal exit (`rc != 0 && rc != 1`, e.g. timeout 124, OOM 137, pytest
+# internal/collection 2-5, panic 101, shell 126/127) over a normal test
+# failure (`1`), so a sibling's test failure never masks an incomplete run.
+t3_combine_runner_exit() {
+  local cur=$1 next=$2
+  if ((next == 0)); then
+    printf '%s\n' "$cur"
+  elif ((cur == 0 || (cur == 1 && next != 1))); then
+    printf '%s\n' "$next"
+  else
+    printf '%s\n' "$cur"
+  fi
+}
 t3_install_signal_trap() {
   trap 'interrupted=true; t3_signal_active_pids' INT TERM
 }
@@ -1236,6 +1259,8 @@ resolve_perf_base() {
 realized_fuzz_target_seconds() {
   if [[ $fuzz_mode == replay ]]; then
     printf '0\n'
+  elif [[ -n ${GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS:-} ]]; then
+    printf '%s\n' "$GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS"
   elif [[ -n ${GOODFETCH_FUZZ_TARGET_SECONDS:-} ]]; then
     printf '%s\n' "$GOODFETCH_FUZZ_TARGET_SECONDS"
   elif [[ $fuzz_mode == quick ]]; then
@@ -1623,38 +1648,55 @@ run_ts_python() {
 
       # M4/D11: Check `$interrupted` and forward SIGTERM before every blocking
       # `wait` so single-PID SIGTERM / `--serial` terminates promptly instead
-      # of hanging on the remaining sibling runners.
+      # of hanging on the remaining sibling runners. Prune each PID once its
+      # non-interrupted `wait` completes so a reaped PID is never signaled or
+      # spun on if recycled.
       if $interrupted; then
         t3_signal_active_pids
       else
         wait "$vt_pid" || vt_rc=$?
+        if ! $interrupted; then
+          t3_remove_active_pid "$vt_pid"
+        fi
       fi
       if $interrupted; then
         t3_signal_active_pids
       else
         wait "$pw_pid" || pw_rc=$?
+        if ! $interrupted; then
+          t3_remove_active_pid "$pw_pid"
+        fi
       fi
       if $interrupted; then
         t3_signal_active_pids
       else
         wait "$py_pid" || py_rc=$?
+        if ! $interrupted; then
+          t3_remove_active_pid "$py_pid"
+        fi
       fi
       if $interrupted; then
         t3_signal_active_pids
-        while kill -0 "$vt_pid" 2>/dev/null || kill -0 "$pw_pid" 2>/dev/null || kill -0 "$py_pid" 2>/dev/null; do
-          wait "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
+        local drain_pid drain_rc
+        for drain_pid in ${t3_active_cmd_pids[@]+"${t3_active_cmd_pids[@]}"}; do
+          while true; do
+            drain_rc=0
+            wait "$drain_pid" 2>/dev/null || drain_rc=$?
+            # Exit 127 means `drain_pid` is already reaped (not a child of this
+            # shell); stop immediately instead of spinning on a recycled PID.
+            if ((drain_rc == 127)) || ! kill -0 "$drain_pid" 2>/dev/null; then
+              t3_remove_active_pid "$drain_pid"
+              break
+            fi
+          done
         done
         ((vt_rc != 0)) || vt_rc=143
       fi
       t3_active_cmd_pids=()
 
-      if ((vt_rc != 0)); then
-        status=$vt_rc
-      elif ((pw_rc != 0)); then
-        status=$pw_rc
-      elif ((py_rc != 0)); then
-        status=$py_rc
-      fi
+      status=$(t3_combine_runner_exit "$status" "$vt_rc")
+      status=$(t3_combine_runner_exit "$status" "$pw_rc")
+      status=$(t3_combine_runner_exit "$status" "$py_rc")
     fi
 
     if ((vt_rc == 0 && py_rc == 0)) && [[ -f "$root/target/docs-samples/manifest.json" ]]; then
@@ -1672,9 +1714,7 @@ run_ts_python() {
       docs_check_args+=(--expected-runner vitest --expected-runner pytest)
       local ds_rc=0
       t3_run_cmd 300 "$GOODFETCH_XTASK_BIN" "${docs_check_args[@]}" || ds_rc=$?
-      if ((ds_rc != 0 && status == 0)); then
-        status=$ds_rc
-      fi
+      status=$(t3_combine_runner_exit "$status" "$ds_rc")
     fi
   fi
 
@@ -1773,8 +1813,6 @@ run_docker_sinks() {
     echo "warning: T3 docker-sinks resume plan failed; running full workspace fresh" >&2
   fi
   if [[ $action == reuse ]]; then
-    mkdir -p "$t3_meta_dir"
-    : >"$t3_meta_dir/docker_sinks_reused.flag"
     phase_was_reused=true
     echo "=== T3 phase docker-sinks: reused ($reason) ==="
     return 0
@@ -1783,10 +1821,6 @@ run_docker_sinks() {
   local allow_no_tests=false
   if [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); then
     allow_no_tests=true
-  fi
-  if { [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); } || [[ -n $exclude_expr ]]; then
-    mkdir -p "$t3_meta_dir"
-    : >"$t3_meta_dir/docker_sinks_reused.flag"
   fi
 
   local status=0
@@ -2171,10 +2205,7 @@ run_phase() {
       echo "warning: T3 phase $name checkpoint verification failed; running fresh" >&2
     fi
     if [[ $ck_hit == true ]]; then
-      if [[ $name == lazyfs-smoke ]]; then
-        mkdir -p "$t3_meta_dir"
-        : >"$t3_meta_dir/lazyfs_smoke_reused.flag"
-      elif [[ $name == fuzz-32 || $name == fuzz-run ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
+      if [[ $name == fuzz-32 || $name == fuzz-run ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
         mkdir -p "$t3_meta_dir"
         : >"$t3_meta_dir/fuzz_passed.flag"
       fi
@@ -2261,10 +2292,7 @@ run_single_phase() {
       echo "warning: T3 phase $name checkpoint verification failed; running fresh" >&2
     fi
     if [[ $ck_hit == true ]]; then
-      if [[ $name == lazyfs-smoke ]]; then
-        mkdir -p "$t3_meta_dir"
-        : >"$t3_meta_dir/lazyfs_smoke_reused.flag"
-      elif [[ $name == fuzz-32 || $name == fuzz-run ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
+      if [[ $name == fuzz-32 || $name == fuzz-run ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
         mkdir -p "$t3_meta_dir"
         : >"$t3_meta_dir/fuzz_passed.flag"
       fi

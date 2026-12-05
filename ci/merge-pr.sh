@@ -1379,7 +1379,7 @@ prune_stress_listings() {
     for my $i ($max_extra .. $#others) {
       remove_tree($others[$i][2]);
     }
-  ' "$dir" "$keep_merged" "$keep_base" "$max_extra"
+  ' -- "$dir" "$keep_merged" "$keep_base" "$max_extra"
 }
 
 listings="$worktree/target/stress-listings"

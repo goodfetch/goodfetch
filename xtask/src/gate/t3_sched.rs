@@ -834,16 +834,7 @@ pub(crate) fn parse_hundredths(raw: &str) -> Option<u32> {
     whole.checked_mul(100)?.checked_add(frac)
 }
 
-/// Parses `MemAvailable:` from `/proc/meminfo` (KiB -> whole GiB).
-pub(crate) fn parse_mem_available_gib(meminfo: &str) -> Option<u64> {
-    for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kib / 1_048_576);
-        }
-    }
-    None
-}
+pub(crate) use crate::environment::parse_mem_available_gib;
 
 fn base_fuzz_target_seconds(fuzz_mode: FuzzScope, caller: Option<u64>) -> Option<u64> {
     match fuzz_mode {
@@ -1202,7 +1193,6 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
         prev_t = Some(name.to_owned());
     }
 
-    let planned_fuzz_seconds = planned_fuzz_run_target_seconds(input, split, fold_active);
     let mut prev_m: Option<String> = None;
     for name in metrology_phases {
         let meta = phase_meta(name);
@@ -1224,7 +1214,7 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
             planned_cpus: split.lane_m.clone(),
             pre_skipped_reason,
             fuzz_target_seconds: (name == "fuzz-build")
-                .then_some(planned_fuzz_seconds)
+                .then_some(input.caller_fuzz_target_seconds)
                 .flatten(),
             fuzz_allow_single_round: false,
             is_exclusive_host: false,
@@ -1234,33 +1224,6 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
 
     append_tail_nodes(input, split, fold_active, lane_m_tail, &mut nodes);
     nodes
-}
-
-fn planned_fuzz_run_target_seconds(
-    input: &PlanInput,
-    split: &LaneSplit,
-    fold_active: bool,
-) -> Option<u64> {
-    if fold_active {
-        let total_cpus = split.universe.len();
-        let fold_fuzz = split
-            .fold_fuzz
-            .as_ref()
-            .expect("invariant: fold_active sets fold_fuzz");
-        let allow_single_round = input.mem_available_gib >= MIN_FUZZ_SINGLE_ROUND_MEM_GIB
-            && fuzz_runs_shared_single_round(fold_fuzz.len(), DEFAULT_FUZZ_TARGET_COUNT, true);
-        base_fuzz_target_seconds(input.fuzz_mode, input.caller_fuzz_target_seconds).map(|base| {
-            scale_fuzz_target_seconds(
-                base,
-                total_cpus,
-                fold_fuzz.len(),
-                DEFAULT_FUZZ_TARGET_COUNT,
-                allow_single_round,
-            )
-        })
-    } else {
-        input.caller_fuzz_target_seconds
-    }
 }
 
 fn append_tail_nodes(
@@ -1922,10 +1885,9 @@ struct ConstrainedRunningGuard<'a>(&'a Mutex<Option<Duration>>);
 
 impl Drop for ConstrainedRunningGuard<'_> {
     fn drop(&mut self) {
-        *self
-            .0
-            .lock()
-            .expect("invariant: constrained_started_at lock not poisoned") = None;
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -2089,6 +2051,13 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
             has_red,
             &mut request.node.env_overrides,
         );
+        if spec.name == "constrained-shuffled" {
+            *self
+                .constrained_started_at
+                .lock()
+                .expect("invariant: constrained_started_at lock not poisoned") =
+                Some(self.probe.elapsed());
+        }
         self.grants
             .lock()
             .expect("invariant: grants lock not poisoned")
@@ -2128,11 +2097,10 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
             .expect("invariant: prepare_request populated grant before execute");
         let from_cores = grant.cores;
         let _constrained_guard = if spec.name == "constrained-shuffled" {
-            *self
-                .constrained_started_at
+            self.constrained_started_at
                 .lock()
-                .expect("invariant: constrained_started_at lock not poisoned") =
-                Some(self.probe.elapsed());
+                .expect("invariant: constrained_started_at lock not poisoned")
+                .get_or_insert_with(|| self.probe.elapsed());
             Some(ConstrainedRunningGuard(&self.constrained_started_at))
         } else {
             None
@@ -2241,41 +2209,43 @@ fn populate_phase_env(
             ),
         ]);
     }
-    match spec.name.as_str() {
-        "fuzz-build" => {
-            env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str));
-            env.push(("GOODFETCH_FUZZ_STAGE".to_owned(), "build".to_owned()));
-            if let Some(secs) = grant.fuzz_target_seconds {
-                env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
-            }
-        }
-        "fuzz-run" => {
-            env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str));
-            env.push(("GOODFETCH_FUZZ_STAGE".to_owned(), "run".to_owned()));
-            env.push((
-                "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
-                if grant.fuzz_allow_single_round {
-                    "1"
-                } else {
-                    "0"
-                }
-                .to_owned(),
-            ));
-            if let Some(secs) = grant.fuzz_target_seconds {
-                env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
-            }
-        }
-        "fuzz-32" => {
-            env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str));
-            env.push((
-                "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
-                "0".to_owned(),
-            ));
-            if let Some(secs) = grant.fuzz_target_seconds {
-                env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
-            }
-        }
-        _ => {}
+    populate_fuzz_phase_env(plan, spec, grant, &cores_str, env);
+}
+
+fn populate_fuzz_phase_env(
+    plan: &T3SchedulePlan,
+    spec: &T3NodeSpec,
+    grant: &ResolvedNodeGrant,
+    cores_str: &str,
+    env: &mut Vec<(String, String)>,
+) {
+    let stage = match spec.name.as_str() {
+        "fuzz-build" => Some("build"),
+        "fuzz-run" => Some("run"),
+        "fuzz-32" => None,
+        _ => return,
+    };
+    env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str.to_owned()));
+    if let Some(stage_name) = stage {
+        env.push(("GOODFETCH_FUZZ_STAGE".to_owned(), stage_name.to_owned()));
+    }
+    if spec.name != "fuzz-build" {
+        let single_round = spec.name == "fuzz-run" && grant.fuzz_allow_single_round;
+        env.push((
+            "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
+            if single_round { "1" } else { "0" }.to_owned(),
+        ));
+    }
+    if let Some(base_secs) =
+        base_fuzz_target_seconds(plan.fuzz_mode, plan.caller_fuzz_target_seconds)
+    {
+        env.push((
+            "GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS".to_owned(),
+            base_secs.to_string(),
+        ));
+    }
+    if let Some(secs) = grant.fuzz_target_seconds {
+        env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
     }
 }
 

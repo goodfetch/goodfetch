@@ -385,15 +385,7 @@ fn partition_cached_base_targets(
 }
 
 fn read_mem_available_gib() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        crate::gate::t3_sched::parse_mem_available_gib(&meminfo)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    crate::environment::read_mem_available_gib()
 }
 
 /// Maximum number of perf build trees (`[head]`, `[base]`, `[reference]`)

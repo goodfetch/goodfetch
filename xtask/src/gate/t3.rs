@@ -1615,13 +1615,10 @@ fn non_crate_package_exit(
         1
     } else if interrupted {
         143
-    } else if phase_exit == 124
-        || phase_exit >= 128
-        || (phase == DeterministicPhase::HeavyStress && phase_exit != 0)
-    {
-        phase_exit
-    } else {
+    } else if phase_exit == 0 || (phase != DeterministicPhase::HeavyStress && phase_exit == 1) {
         0
+    } else {
+        phase_exit
     }
 }
 
@@ -2745,7 +2742,9 @@ mod tests {
         assert_eq!(nextest_crate_exit(false, 137, false), 137);
         assert_eq!(nextest_crate_exit(false, 1, false), 1);
 
-        // Non-crate package exit: disallow 0 on timeout (124), signals (>=128), and any HeavyStress non-zero.
+        // Non-crate package exit: strict allowlist (0, or 1 on non-HeavyStress)
+        // so pytest 2/3/4/5, panic 101, timeout 124/125, shell 126/127, signals >=128,
+        // interruption, and any HeavyStress non-zero never promote to L1.
         assert_eq!(
             non_crate_package_exit(false, DeterministicPhase::TsPython, 0, false),
             0
@@ -2759,17 +2758,16 @@ mod tests {
             1
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 124, false),
-            124
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, true),
+            143
         );
-        assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 137, false),
-            137
-        );
-        assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 128, false),
-            128
-        );
+        for blocked in [2, 3, 4, 5, 101, 124, 125, 126, 127, 128, 137] {
+            assert_eq!(
+                non_crate_package_exit(false, DeterministicPhase::TsPython, blocked, false),
+                blocked,
+                "expected TsPython phase_exit={blocked} to block L1 promotion"
+            );
+        }
         assert_eq!(
             non_crate_package_exit(false, DeterministicPhase::HeavyStress, 1, false),
             1

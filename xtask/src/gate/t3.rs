@@ -1224,6 +1224,86 @@ fn plan_single_subblock(
     Ok(())
 }
 
+fn plan_phase_subblocks_with<F>(
+    specs: &[SubblockSpec],
+    phase: DeterministicPhase,
+    restore_dir: Option<&Path>,
+    mut eval: F,
+) -> Result<(&'static str, PhasePlanTotals)>
+where
+    F: FnMut(&SubblockSpec, Option<&Path>, &mut PhasePlanTotals) -> Result<()>,
+{
+    let mut totals = PhasePlanTotals::default();
+    for spec in specs {
+        let effective_restore = if phase.is_crate_nextest() || totals.missing == 0 {
+            restore_dir
+        } else {
+            None
+        };
+        eval(spec, effective_restore, &mut totals)?;
+    }
+
+    let action = if totals.missing == 0 && !specs.is_empty() {
+        "reuse"
+    } else {
+        "run"
+    };
+    if !phase.is_crate_nextest() && action == "run" {
+        if let Some(dest) = restore_dir {
+            let reused_dir = dest.join("reused");
+            if reused_dir.exists() {
+                std::fs::remove_dir_all(&reused_dir).with_context(|| {
+                    format!("removing stale reused JUnit dir {}", reused_dir.display())
+                })?;
+            }
+        }
+        totals.restored_junit_files = 0;
+    }
+    Ok((action, totals))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates all deterministic sub-blocks for one T3 phase against L1 cache and L2 journal"
+)]
+fn plan_phase_subblocks(
+    specs: &[SubblockSpec],
+    phase: DeterministicPhase,
+    ctx: &SubblockKeyContext<'_>,
+    key: &Key,
+    l1_store: &SubblockStore,
+    l2_store: &JournalStore,
+    policy: SubblockCachePolicy,
+    head: &str,
+    host_fp: &str,
+    order_seed: Option<&str>,
+    now: u64,
+    restore_dir: Option<&Path>,
+) -> Result<(&'static str, PhasePlanTotals)> {
+    plan_phase_subblocks_with(
+        specs,
+        phase,
+        restore_dir,
+        |spec, effective_restore, totals| {
+            plan_single_subblock(
+                spec,
+                phase,
+                ctx,
+                key,
+                l1_store,
+                l2_store,
+                policy,
+                head,
+                host_fp,
+                order_seed,
+                now,
+                effective_restore,
+                totals,
+            )
+        },
+    )
+}
+
 fn run_phase_plan(args: &PhasePlanArguments, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
     let no_resume = no_resume_enabled(args.no_resume, environment);
@@ -1272,30 +1352,20 @@ fn run_phase_plan(args: &PhasePlanArguments, environment: &Environment) -> Resul
     let l2_store = JournalStore::new(records);
     let policy = SubblockCachePolicy::from_flags(Layer::Merge, (false, no_resume), (false, false));
 
-    let mut totals = PhasePlanTotals::default();
-    for spec in &specs {
-        plan_single_subblock(
-            spec,
-            args.phase,
-            &ctx,
-            &key,
-            &l1_store,
-            &l2_store,
-            policy,
-            &head,
-            &host_fp,
-            order_seed.as_deref(),
-            now,
-            restore_dir.as_deref(),
-            &mut totals,
-        )?;
-    }
-
-    let action = if totals.missing == 0 && !specs.is_empty() {
-        "reuse"
-    } else {
-        "run"
-    };
+    let (action, totals) = plan_phase_subblocks(
+        &specs,
+        args.phase,
+        &ctx,
+        &key,
+        &l1_store,
+        &l2_store,
+        policy,
+        &head,
+        &host_fp,
+        order_seed.as_deref(),
+        now,
+        restore_dir.as_deref(),
+    )?;
     let exclude_expr = if args.phase.is_crate_nextest() && action == "run" {
         build_nextest_exclude_expr(&totals.passed_in_partial_journals).unwrap_or_default()
     } else {
@@ -1457,6 +1527,38 @@ fn copy_attempts_for_audit(
     Ok(())
 }
 
+fn nextest_crate_exit(crate_failed: bool, phase_exit: i32, interrupted: bool) -> i32 {
+    if crate_failed {
+        100
+    } else if interrupted {
+        143
+    } else if phase_exit == 0 || phase_exit == 100 {
+        0
+    } else {
+        phase_exit
+    }
+}
+
+fn non_crate_package_exit(
+    pkg_failed: bool,
+    phase: DeterministicPhase,
+    phase_exit: i32,
+    interrupted: bool,
+) -> i32 {
+    if pkg_failed {
+        1
+    } else if interrupted {
+        143
+    } else if phase_exit == 124
+        || phase_exit >= 128
+        || (phase == DeterministicPhase::HeavyStress && phase_exit != 0)
+    {
+        phase_exit
+    } else {
+        0
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "records one crate nextest L2 journal attempt and eligible L1 entry"
@@ -1479,13 +1581,7 @@ fn record_one_crate_nextest(
 ) -> Result<(usize, usize, usize)> {
     let cases = junit::test_case_outcomes("nextest", crate_xml)?;
     let crate_failed = cases.iter().any(|c| c.ending == Ending::Failed);
-    let crate_exit = if crate_failed {
-        100
-    } else if args.interrupted {
-        143
-    } else {
-        0
-    };
+    let crate_exit = nextest_crate_exit(crate_failed, args.exit_status, args.interrupted);
 
     let stage_xml =
         tempfile::NamedTempFile::new().context("creating temporary per-crate JUnit file")?;
@@ -1719,6 +1815,7 @@ fn record_crate_nextest_phase(
     Ok((l1_recorded, l2_recorded, fail_to_pass))
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum NonCrateScope {
     WholeRunner,
     Package(Option<String>),
@@ -1728,8 +1825,16 @@ fn non_crate_scope_of(spec: &SubblockSpec) -> NonCrateScope {
     match &spec.kind {
         SubblockKind::T3Vitest { package }
         | SubblockKind::T3Playwright { package }
-        | SubblockKind::T3Pytest { package } => NonCrateScope::Package(package.clone()),
-        SubblockKind::Stress { member, .. } => NonCrateScope::Package(Some(member.clone())),
+        | SubblockKind::T3Pytest { package } => NonCrateScope::Package(
+            package
+                .as_deref()
+                .filter(|p| !subblock_exec::is_unowned_sentinel(p))
+                .map(|p| affected::strip_runner_prefix(p).to_owned()),
+        ),
+        SubblockKind::Stress { member, .. } => NonCrateScope::Package(
+            (!subblock_exec::is_unowned_sentinel(member))
+                .then(|| affected::strip_runner_prefix(member).to_owned()),
+        ),
         _ => NonCrateScope::WholeRunner,
     }
 }
@@ -1846,13 +1951,8 @@ fn record_non_crate_package_spec(
         let combined_xml = combine_junit_docs(runner.as_str(), docs)?;
         let cases = junit::test_case_outcomes(runner.as_str(), &combined_xml)?;
         let pkg_failed = cases.iter().any(|c| c.ending == Ending::Failed);
-        let pkg_exit = if pkg_failed {
-            1
-        } else if args.interrupted {
-            143
-        } else {
-            0
-        };
+        let pkg_exit =
+            non_crate_package_exit(pkg_failed, args.phase, args.exit_status, args.interrupted);
         let stage_dir = tempfile::tempdir().context("creating per-package JUnit stage dir")?;
         let pkg_xml_path = stage_dir.path().join(format!("{}.xml", runner.as_str()));
         std::fs::write(&pkg_xml_path, &combined_xml)?;
@@ -2392,5 +2492,221 @@ mod tests {
             disjoint.last_green_fuzz_commit.as_deref(),
             Some("2222222222222222222222222222222222222222")
         );
+    }
+
+    #[test]
+    fn t3_non_crate_scope_strips_runner_prefixes_for_dual_manifest_packages() {
+        let vitest_spec = t3_base_spec(
+            SubblockKind::T3Vitest {
+                package: Some("ts:adapters/collie/langchain".to_owned()),
+            },
+            None,
+        );
+        assert_eq!(
+            non_crate_scope_of(&vitest_spec),
+            NonCrateScope::Package(Some("adapters/collie/langchain".to_owned()))
+        );
+
+        let playwright_spec = t3_base_spec(
+            SubblockKind::T3Playwright {
+                package: Some("playwright:website".to_owned()),
+            },
+            None,
+        );
+        assert_eq!(
+            non_crate_scope_of(&playwright_spec),
+            NonCrateScope::Package(Some("website".to_owned()))
+        );
+
+        let pytest_spec = t3_base_spec(
+            SubblockKind::T3Pytest {
+                package: Some("pytest:adapters/collie/langchain".to_owned()),
+            },
+            None,
+        );
+        assert_eq!(
+            non_crate_scope_of(&pytest_spec),
+            NonCrateScope::Package(Some("adapters/collie/langchain".to_owned()))
+        );
+
+        let stress_spec = t3_base_spec(
+            SubblockKind::Stress {
+                tier: StressTier::T3,
+                runner: Runner::Pytest,
+                member: "pytest:adapters/collie/langchain".to_owned(),
+                selected_tests: Vec::new(),
+            },
+            None,
+        );
+        assert_eq!(
+            non_crate_scope_of(&stress_spec),
+            NonCrateScope::Package(Some("adapters/collie/langchain".to_owned()))
+        );
+
+        let unowned_spec = t3_base_spec(SubblockKind::T3Vitest { package: None }, None);
+        assert_eq!(
+            non_crate_scope_of(&unowned_spec),
+            NonCrateScope::Package(None)
+        );
+    }
+
+    #[test]
+    fn t3_exit_status_guards_block_l1_promotion_on_crash_timeout_and_heavy_stress_failure() {
+        // Nextest crate exit: 0 ONLY on clean pass (phase exit 0 or normal test failure 100).
+        assert_eq!(nextest_crate_exit(false, 0, false), 0);
+        assert_eq!(nextest_crate_exit(false, 100, false), 0);
+        assert_eq!(nextest_crate_exit(true, 100, false), 100);
+        assert_eq!(nextest_crate_exit(false, 0, true), 143);
+        assert_eq!(nextest_crate_exit(false, 101, false), 101);
+        assert_eq!(nextest_crate_exit(false, 124, false), 124);
+        assert_eq!(nextest_crate_exit(false, 137, false), 137);
+        assert_eq!(nextest_crate_exit(false, 1, false), 1);
+
+        // Non-crate package exit: disallow 0 on timeout (124), signals (>=128), and any HeavyStress non-zero.
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, false),
+            0
+        );
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false),
+            0
+        );
+        assert_eq!(
+            non_crate_package_exit(true, DeterministicPhase::TsPython, 1, false),
+            1
+        );
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 124, false),
+            124
+        );
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 137, false),
+            137
+        );
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 128, false),
+            128
+        );
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 1, false),
+            1
+        );
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 100, false),
+            100
+        );
+        assert_eq!(
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 0, false),
+            0
+        );
+    }
+
+    #[test]
+    fn t3_plan_phase_subblocks_cleans_stale_reused_junits_for_non_crate_run_only() {
+        let spec_a = t3_base_spec(
+            SubblockKind::T3Vitest {
+                package: Some("pkg-a".to_owned()),
+            },
+            None,
+        );
+        let spec_b = t3_base_spec(
+            SubblockKind::T3Vitest {
+                package: Some("pkg-b".to_owned()),
+            },
+            None,
+        );
+        let spec_c = t3_base_spec(
+            SubblockKind::T3Vitest {
+                package: Some("pkg-c".to_owned()),
+            },
+            None,
+        );
+        let specs = [spec_a, spec_b, spec_c];
+
+        // Non-crate phase with partial miss -> stops restoring after miss, deletes `reused/`, zeros count.
+        let dir_run = tempfile::tempdir().expect("tempdir");
+        let mut restore_seen = Vec::new();
+        let (action, totals) = plan_phase_subblocks_with(
+            &specs,
+            DeterministicPhase::TsPython,
+            Some(dir_run.path()),
+            |spec, restore_dir, totals| {
+                restore_seen.push(restore_dir.is_some());
+                match &spec.kind {
+                    SubblockKind::T3Vitest { package: Some(p) } if p == "pkg-b" => {
+                        totals.missing += 1;
+                    }
+                    _ => {
+                        if let Some(dest) = restore_dir {
+                            let target = dest.join("reused").join("sub");
+                            std::fs::create_dir_all(&target)?;
+                            std::fs::write(target.join("vitest.xml"), "<testsuites/>")?;
+                            totals.restored_junit_files += 1;
+                        }
+                        totals.reused += 1;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("plan non-crate run");
+        assert_eq!(action, "run");
+        assert_eq!(restore_seen, vec![true, true, false]);
+        assert_eq!(totals.reused, 2);
+        assert_eq!(totals.missing, 1);
+        assert_eq!(totals.restored_junit_files, 0);
+        assert!(!dir_run.path().join("reused").exists());
+
+        // Non-crate phase with full reuse -> keeps `reused/` and restored count.
+        let dir_reuse = tempfile::tempdir().expect("tempdir");
+        let (action, totals) = plan_phase_subblocks_with(
+            &specs[..1],
+            DeterministicPhase::TsPython,
+            Some(dir_reuse.path()),
+            |_spec, restore_dir, totals| {
+                let dest = restore_dir.expect("restore_dir present");
+                let target = dest.join("reused").join("sub");
+                std::fs::create_dir_all(&target)?;
+                std::fs::write(target.join("vitest.xml"), "<testsuites/>")?;
+                totals.restored_junit_files += 1;
+                totals.reused += 1;
+                Ok(())
+            },
+        )
+        .expect("plan non-crate reuse");
+        assert_eq!(action, "reuse");
+        assert_eq!(totals.restored_junit_files, 1);
+        assert!(dir_reuse.path().join("reused/sub/vitest.xml").is_file());
+
+        // Crate nextest phase (`NextestT3`) with partial miss -> keeps `reused/` and restores subsequent hits.
+        let dir_nextest = tempfile::tempdir().expect("tempdir");
+        let mut nextest_restore_seen = Vec::new();
+        let (action, totals) = plan_phase_subblocks_with(
+            &specs,
+            DeterministicPhase::NextestT3,
+            Some(dir_nextest.path()),
+            |spec, restore_dir, totals| {
+                nextest_restore_seen.push(restore_dir.is_some());
+                match &spec.kind {
+                    SubblockKind::T3Vitest { package: Some(p) } if p == "pkg-b" => {
+                        totals.missing += 1;
+                    }
+                    _ => {
+                        let dest = restore_dir.expect("nextest always restores");
+                        let target = dest.join("reused").join("sub");
+                        std::fs::create_dir_all(&target)?;
+                        std::fs::write(target.join("nextest.xml"), "<testsuites/>")?;
+                        totals.restored_junit_files += 1;
+                        totals.reused += 1;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("plan nextest partial run");
+        assert_eq!(action, "run");
+        assert_eq!(nextest_restore_seen, vec![true, true, true]);
+        assert_eq!(totals.restored_junit_files, 2);
+        assert!(dir_nextest.path().join("reused/sub/nextest.xml").is_file());
     }
 }

@@ -663,26 +663,8 @@ impl SubblockSession {
 
         let nextest_paths =
             crate::junit::manifest::resolved_nextest_junit_paths(chunk_ev_dir, &manifest)?;
-        let mut combined_by_crate: BTreeMap<String, String> = BTreeMap::new();
-        let mut combined_by_binary: BTreeMap<String, String> = BTreeMap::new();
-        for xml_path in &nextest_paths {
-            let text = std::fs::read_to_string(xml_path)
-                .with_context(|| format!("reading {}", xml_path.display()))?;
-            if needs_crate_split {
-                for (krate, xml) in junit::split_nextest_by_crate(&text)
-                    .with_context(|| format!("splitting {} by crate", xml_path.display()))?
-                {
-                    combined_by_crate.insert(krate, xml);
-                }
-            }
-            if needs_binary_split {
-                for (binary_id, xml) in junit::split_nextest_by_binary(&text)
-                    .with_context(|| format!("splitting {} by binary", xml_path.display()))?
-                {
-                    combined_by_binary.insert(binary_id, xml);
-                }
-            }
-        }
+        let split_xmls =
+            split_nextest_xmls_unique(&nextest_paths, needs_crate_split, needs_binary_split)?;
         let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
         let records_by_crate = test_records_dir
             .filter(|dir| dir.is_dir())
@@ -704,10 +686,10 @@ impl SubblockSession {
                 None => vec![None],
             };
             for binary in targets {
-                let found_xml = match &binary {
-                    Some(bin) => combined_by_binary.get(&junit::nextest_binary_id(krate, bin)),
-                    None => combined_by_crate.get(krate),
-                };
+                if split_xmls.is_duplicate(krate, binary.as_deref()) {
+                    continue;
+                }
+                let found_xml = split_xmls.get(krate, binary.as_deref());
                 let xml = if let Some(xml) = found_xml {
                     if junit::test_case_outcomes("nextest", xml)?
                         .iter()
@@ -825,17 +807,15 @@ impl SubblockSession {
         let Some(runner_ev) = manifest.runners.iter().find(|r| r.runner == runner_name) else {
             return Ok(0);
         };
-        if runner_ev.exit_status != 0 || runner_ev.junit_paths.is_empty() {
+        if runner_ev.exit_status != 0 || runner_ev.junit_paths.len() != 1 {
             return Ok(0);
         }
 
-        // Single explicit package: cache `ev_dir` directly under that package.
-        if let Some([single]) = packages {
-            let pkg_opt = if single == "::unowned" {
-                None
-            } else {
-                Some(strip_runner_prefix(single).to_owned())
-            };
+        // Single explicit concrete package: cache `ev_dir` directly under that
+        // package. Skip the shortcut for unowned sentinels because running
+        // unowned executes the full runner and must split cleanly below.
+        if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
+            let pkg_opt = Some(pkg_name);
             let stage = tempfile::tempdir().context("creating non-rust sub-block stage dir")?;
             let mut sides = SideFragments::default();
             if let Some(counts_stage) = stage_non_rust_docs_counts(
@@ -862,7 +842,7 @@ impl SubblockSession {
         let mut target_pkgs: BTreeSet<Option<String>> = split.keys().cloned().collect();
         if let Some(explicit) = packages {
             for pkg in explicit {
-                if pkg == "::unowned" {
+                if is_unowned_sentinel(pkg) {
                     target_pkgs.insert(None);
                 } else {
                     target_pkgs.insert(Some(strip_runner_prefix(pkg).to_owned()));
@@ -930,7 +910,7 @@ impl SubblockSession {
         }
         let mut recorded = 0_usize;
         for runner_ev in &manifest.runners {
-            if runner_ev.exit_status != 0 || runner_ev.junit_paths.is_empty() {
+            if runner_ev.exit_status != 0 || runner_ev.junit_paths.len() != 1 {
                 continue;
             }
             let Some(runner) = Runner::from_name(&runner_ev.runner) else {
@@ -1540,16 +1520,14 @@ impl SubblockSession {
         if xml_text.trim().is_empty() {
             return Ok(0);
         }
-        if let Some([single]) = packages {
+        if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
             if junit::test_case_outcomes(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty()) {
-                let pkg_opt =
-                    (single != "::unowned").then(|| strip_runner_prefix(single).to_owned());
                 self.record_one_non_rust_package_journal(
                     step,
                     suite,
                     nextest_profile,
                     runner,
-                    pkg_opt,
+                    Some(pkg_name),
                     docs_site_prebuilt,
                     xml_path,
                     exit_status,
@@ -1972,16 +1950,16 @@ impl SubblockSession {
             return Ok(None);
         }
         let jrunner = JournalRunner::from(runner);
-        let split: BTreeMap<Option<String>, String> = if let Some([single]) = packages {
-            let pkg_opt = (single != "::unowned").then(|| strip_runner_prefix(single).to_owned());
-            BTreeMap::from([(pkg_opt, xml_text)])
-        } else {
-            let Ok(map) = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace)
-            else {
-                return Ok(None);
+        let split: BTreeMap<Option<String>, String> =
+            if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
+                BTreeMap::from([(Some(pkg_name), xml_text)])
+            } else {
+                let Ok(map) = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace)
+                else {
+                    return Ok(None);
+                };
+                map
             };
-            map
-        };
 
         let mut total_new_failures = 0_usize;
         let mut retry_targets: Vec<(Option<String>, BTreeSet<String>, Vec<String>)> = Vec::new();
@@ -2426,6 +2404,100 @@ fn audit_entries_block_subblock(
                 content_key.as_str(),
             )
     })
+}
+
+/// Returns `true` for either unowned-test sentinel (`affected::UNOWNED` =
+/// `":unowned"` or the legacy internal `"::unowned"`).
+pub(super) fn is_unowned_sentinel(member: &str) -> bool {
+    member == affected::UNOWNED || member == "::unowned"
+}
+
+/// Returns `Some(bare_package)` only when `packages` names a single concrete
+/// package (never an unowned sentinel, whose full-runner XML must be split).
+fn single_concrete_non_rust_package(packages: Option<&[String]>) -> Option<String> {
+    match packages {
+        Some([single]) if !is_unowned_sentinel(single) => {
+            Some(strip_runner_prefix(single).to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct SplitNextestXmls {
+    by_crate: BTreeMap<String, String>,
+    by_binary: BTreeMap<String, String>,
+    duplicate_crates: BTreeSet<String>,
+    duplicate_binaries: BTreeSet<String>,
+}
+
+impl SplitNextestXmls {
+    fn is_duplicate(&self, krate: &str, binary: Option<&str>) -> bool {
+        match binary {
+            Some(bin) => self
+                .duplicate_binaries
+                .contains(&junit::nextest_binary_id(krate, bin)),
+            None => self.duplicate_crates.contains(krate),
+        }
+    }
+
+    fn get(&self, krate: &str, binary: Option<&str>) -> Option<&String> {
+        match binary {
+            Some(bin) => self.by_binary.get(&junit::nextest_binary_id(krate, bin)),
+            None => self.by_crate.get(krate),
+        }
+    }
+}
+
+fn split_nextest_xmls_unique(
+    nextest_paths: &[PathBuf],
+    needs_crate_split: bool,
+    needs_binary_split: bool,
+) -> Result<SplitNextestXmls> {
+    let mut split = SplitNextestXmls::default();
+    for xml_path in nextest_paths {
+        let text = std::fs::read_to_string(xml_path)
+            .with_context(|| format!("reading {}", xml_path.display()))?;
+        if needs_crate_split {
+            for (krate, xml) in junit::split_nextest_by_crate(&text)
+                .with_context(|| format!("splitting {} by crate", xml_path.display()))?
+            {
+                insert_unique_xml(&mut split.by_crate, &mut split.duplicate_crates, krate, xml);
+            }
+        }
+        if needs_binary_split {
+            for (binary_id, xml) in junit::split_nextest_by_binary(&text)
+                .with_context(|| format!("splitting {} by binary", xml_path.display()))?
+            {
+                insert_unique_xml(
+                    &mut split.by_binary,
+                    &mut split.duplicate_binaries,
+                    binary_id,
+                    xml,
+                );
+            }
+        }
+    }
+    Ok(split)
+}
+
+/// Inserts `(key, xml)` unless `key` already appeared in an earlier XML file;
+/// collisions mark `key` in `duplicates` so callers fail closed rather than
+/// silently overwriting earlier outcomes.
+fn insert_unique_xml(
+    map: &mut BTreeMap<String, String>,
+    duplicates: &mut BTreeSet<String>,
+    key: String,
+    xml: String,
+) {
+    match map.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            duplicates.insert(entry.key().clone());
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(xml);
+        }
+    }
 }
 
 /// Builds the canonical [`SubblockKind`] for a non-Rust runner + optional package.
@@ -3685,5 +3757,65 @@ reason = "different runner must not exclude nextest"
             !audit_entries_block_subblock(&entries, head, "t2-suite", &other_crate, &bin_key),
             "unrelated crate must not be blocked"
         );
+    }
+
+    #[test]
+    fn unowned_sentinel_matches_both_forms_and_skips_single_package_shortcut() {
+        assert!(is_unowned_sentinel(crate::affected::UNOWNED));
+        assert!(is_unowned_sentinel(":unowned"));
+        assert!(is_unowned_sentinel("::unowned"));
+        assert!(!is_unowned_sentinel("sdks/ts/collie"));
+        assert!(!is_unowned_sentinel("unowned"));
+
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&[":unowned".to_owned()])),
+            None
+        );
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&["::unowned".to_owned()])),
+            None
+        );
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&["ts:adapters/collie/langchain".to_owned()])),
+            Some("adapters/collie/langchain".to_owned())
+        );
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&[
+                "sdks/ts/collie".to_owned(),
+                ":unowned".to_owned(),
+            ])),
+            None
+        );
+        assert_eq!(single_concrete_non_rust_package(None), None);
+    }
+
+    #[test]
+    fn insert_unique_xml_marks_duplicate_keys_without_overwriting() {
+        let mut by_crate = BTreeMap::new();
+        let mut dupes = BTreeSet::new();
+
+        insert_unique_xml(
+            &mut by_crate,
+            &mut dupes,
+            "crate-a".to_owned(),
+            "<first/>".to_owned(),
+        );
+        insert_unique_xml(
+            &mut by_crate,
+            &mut dupes,
+            "crate-b".to_owned(),
+            "<only/>".to_owned(),
+        );
+        insert_unique_xml(
+            &mut by_crate,
+            &mut dupes,
+            "crate-a".to_owned(),
+            "<second/>".to_owned(),
+        );
+
+        assert!(dupes.contains("crate-a"));
+        assert!(!dupes.contains("crate-b"));
+        assert_eq!(by_crate["crate-a"], "<first/>");
+        assert_eq!(by_crate["crate-b"], "<only/>");
     }
 }

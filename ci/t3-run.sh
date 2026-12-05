@@ -60,6 +60,7 @@ fuzz_mode="deep"
 perf_mode="full"
 dry_run=false
 no_resume=false
+allow_non_main=false
 print_plan=false
 run_phase_only=""
 records=""
@@ -70,7 +71,7 @@ case "${GOODFETCH_GATE_NO_RESUME:-}" in
   *) no_resume=true ;;
 esac
 
-usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--run-phase <name>] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume] [--records <dir>] [--target-dir <dir>]"
+usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--run-phase <name>] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume] [--allow-non-main] [--records <dir>] [--target-dir <dir>]"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -132,6 +133,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-resume)
       no_resume=true
+      shift
+      ;;
+    --allow-non-main)
+      allow_non_main=true
       shift
       ;;
     --records)
@@ -328,6 +333,9 @@ else
     if $no_resume; then
       reexec_args+=(--no-resume)
     fi
+    if $allow_non_main; then
+      reexec_args+=(--allow-non-main)
+    fi
     gate_maybe_enter_cgroup "$0" "${reexec_args[@]}"
   fi
 
@@ -339,7 +347,39 @@ else
   trap 'if [[ -n ${active_phase:-} && $active_phase != junit-scan ]] && declare -F snapshot_phase_junit >/dev/null 2>&1; then snapshot_phase_junit "$active_phase" || true; fi; if [[ ${active_phase:-} == heavy-stress && -n ${xtask_target_root:-} ]]; then rm -rf "$xtask_target_root/stress-base" || true; fi; gate_release_quiet_share_lock' EXIT
 
   commit=$(git rev-parse --verify HEAD)
-  last_green=$("$here/t3-debt.sh" last-green --records "$records" || true)
+
+  # H1-A: Refuse off-first-parent or reversed-parent HEAD commits unless the
+  # caller explicitly opts in with `--allow-non-main` (which never updates
+  # `t3-state.json`).
+  canonical_ref="${GOODFETCH_T3_CANONICAL_REF:-origin/main}"
+  on_main_first_parent=false
+  canonical_tip=""
+  if canonical_tip=$(git rev-parse --verify --quiet "${canonical_ref}^{commit}" 2>/dev/null); then
+    if [[ $commit == "$canonical_tip" ]]; then
+      on_main_first_parent=true
+    elif git merge-base --is-ancestor "$commit" "$canonical_tip" 2>/dev/null &&
+      git rev-list --first-parent "$canonical_tip" | awk -v target="$commit" '$0 == target { found = 1 } END { exit !found }'; then
+      on_main_first_parent=true
+    fi
+  fi
+  if ! $on_main_first_parent; then
+    if ! $allow_non_main; then
+      if [[ -n $canonical_tip ]] && git merge-base --is-ancestor "$commit" "$canonical_tip" 2>/dev/null; then
+        echo "error: HEAD ($commit) is off $canonical_ref's first-parent chain (side-branch or reversed-parent merge commit); check out a canonical $canonical_ref commit or pass --allow-non-main (never updates t3-state.json)" >&2
+      else
+        echo "error: HEAD ($commit) is not on $canonical_ref's first-parent chain; check out a canonical $canonical_ref commit or pass --allow-non-main (never updates t3-state.json)" >&2
+      fi
+      exit 2
+    fi
+    echo "warning: running T3 on non-main commit $commit (--allow-non-main); t3-state.json will NOT be updated" >&2
+  fi
+
+  # N-04a: Missing `t3-state.json` yields empty `last_green` with exit 0; an
+  # unreadable or corrupt JSON file fails loudly instead of being treated as empty.
+  if ! last_green=$("$here/t3-debt.sh" last-green --records "$records"); then
+    echo "error: failed to read T3 state in $records/t3-state.json (refusing to treat corrupt/unreadable state as empty)" >&2
+    exit 1
+  fi
 
   # Build ordered phase list for the selected mode (legacy serial schedule).
   phases=(
@@ -2033,11 +2073,15 @@ if ((verdict == 0)); then
   if [[ $mode == quiet-window && $perf_mode == quick ]]; then
     scope_notes+=("perf quick (--perf=quick)")
   fi
-  "$here/t3-debt.sh" record-green "$commit" \
-    --mode "$mode" \
-    --fuzz-mode "$fuzz_mode" \
-    --records "$records" \
-    --xtask "$GOODFETCH_XTASK_BIN"
+  if $allow_non_main || ! $on_main_first_parent; then
+    scope_notes+=("non-main commit (--allow-non-main; t3-state.json NOT updated)")
+  else
+    "$here/t3-debt.sh" record-green "$commit" \
+      --mode "$mode" \
+      --fuzz-mode "$fuzz_mode" \
+      --records "$records" \
+      --xtask "$GOODFETCH_XTASK_BIN"
+  fi
   if ((${#scope_notes[@]} > 0)); then
     echo "PARTIAL T3 SCOPE ($mode @ $commit): ${scope_notes[*]}"
   fi

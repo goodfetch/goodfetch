@@ -403,6 +403,35 @@ pub(crate) enum Command {
     Schedule(super::t3_sched::ScheduleArguments),
 }
 
+/// Companion advisory lock filename for `t3-state.json` RMW serialization (`N-09`).
+fn state_lock_path(state_path: &Path) -> PathBuf {
+    let mut lock_os = state_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    PathBuf::from(lock_os)
+}
+
+/// Runs `op` while holding an exclusive advisory `flock` on `<state_path>.lock` (`N-09`).
+fn with_state_lock<T>(state_path: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(parent) = state_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating T3 state folder `{}`", parent.display()))?;
+    }
+    let lock_path = state_lock_path(state_path);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening T3 state lock `{}`", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("acquiring T3 state lock `{}`", lock_path.display()))?;
+    let outcome = op();
+    let _ = lock_file.unlock();
+    outcome
+}
+
 /// Loads `T3State` from `path`, returning an empty default state when absent.
 pub(crate) fn load_state(path: &Path) -> Result<T3State> {
     if !path.exists() {
@@ -413,23 +442,26 @@ pub(crate) fn load_state(path: &Path) -> Result<T3State> {
     serde_json::from_str(&raw).with_context(|| format!("parsing T3 state `{}`", path.display()))
 }
 
-/// Atomically persists `T3State` to `path`.
+/// Atomically persists `T3State` to `path` with `sync_all` before rename.
 pub(crate) fn save_state(path: &Path, state: &T3State) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating T3 state folder `{}`", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating T3 state folder `{}`", parent.display()))?;
     let encoded = serde_json::to_string_pretty(state).context("encoding T3 state JSON")?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, format!("{encoded}\n"))
-        .with_context(|| format!("writing temporary T3 state `{}`", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| {
-        format!(
-            "replacing T3 state `{}` from `{}`",
-            path.display(),
-            tmp.display()
-        )
-    })
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temporary T3 state in `{}`", parent.display()))?;
+    std::io::Write::write_all(tmp.as_file_mut(), format!("{encoded}\n").as_bytes())
+        .with_context(|| format!("writing temporary T3 state in `{}`", parent.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temporary T3 state for `{}`", path.display()))?;
+    tmp.persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("replacing T3 state `{}`", path.display()))?;
+    Ok(())
 }
 
 /// Computes the merge-debt report from persisted state and optional git
@@ -456,11 +488,13 @@ pub(crate) fn debt_report(
 
 /// Increments persisted merge debt (and fuzz merge debt) by 1 and returns the updated report.
 pub(crate) fn record_merge(state_path: &Path, threshold: u64) -> Result<DebtReport> {
-    let mut state = load_state(state_path)?;
-    state.merges_since_last_green = state.merges_since_last_green.saturating_add(1);
-    state.merges_since_last_green_fuzz = state.merges_since_last_green_fuzz.saturating_add(1);
-    save_state(state_path, &state)?;
-    Ok(debt_report(&state, None, None, threshold))
+    with_state_lock(state_path, || {
+        let mut state = load_state(state_path)?;
+        state.merges_since_last_green = state.merges_since_last_green.saturating_add(1);
+        state.merges_since_last_green_fuzz = state.merges_since_last_green_fuzz.saturating_add(1);
+        save_state(state_path, &state)?;
+        Ok(debt_report(&state, None, None, threshold))
+    })
 }
 
 /// Records a green `T3` run at `commit` and resets merge debt to `0` when
@@ -478,21 +512,23 @@ pub(crate) fn record_green(
     now: &str,
     threshold: u64,
 ) -> Result<DebtReport> {
-    let mut state = load_state(state_path)?;
-    if mode == T3Mode::QuietWindow {
-        state.last_green_commit = Some(commit.to_owned());
-        state.last_green_at = Some(now.to_owned());
-        state.merges_since_last_green = 0;
-        state.last_mode = Some(mode.as_str().to_owned());
-    }
-    if let Some(tier) = fuzz_tier {
-        state.last_green_fuzz_commit = Some(commit.to_owned());
-        state.last_green_fuzz_at = Some(now.to_owned());
-        state.last_green_fuzz_tier = Some(tier);
-        state.merges_since_last_green_fuzz = 0;
-    }
-    save_state(state_path, &state)?;
-    Ok(debt_report(&state, None, None, threshold))
+    with_state_lock(state_path, || {
+        let mut state = load_state(state_path)?;
+        if mode == T3Mode::QuietWindow {
+            state.last_green_commit = Some(commit.to_owned());
+            state.last_green_at = Some(now.to_owned());
+            state.merges_since_last_green = 0;
+            state.last_mode = Some(mode.as_str().to_owned());
+        }
+        if let Some(tier) = fuzz_tier {
+            state.last_green_fuzz_commit = Some(commit.to_owned());
+            state.last_green_fuzz_at = Some(now.to_owned());
+            state.last_green_fuzz_tier = Some(tier);
+            state.merges_since_last_green_fuzz = 0;
+        }
+        save_state(state_path, &state)?;
+        Ok(debt_report(&state, None, None, threshold))
+    })
 }
 
 fn git_first_parent_merges(root: &Path, since_commit: &str, git_ref: &str) -> Option<u64> {

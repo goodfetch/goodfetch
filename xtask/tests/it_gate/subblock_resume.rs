@@ -1751,6 +1751,7 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
             "ci/t3-run.sh",
             "--mode",
             "quiet-window",
+            "--allow-non-main",
             "--no-resume",
             "--records",
         ])

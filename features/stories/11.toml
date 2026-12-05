@@ -3107,6 +3107,14 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1119
+title = "As a developer, I want a small web service whose `/books?category=<name>` endpoint crawls that category of the Proving ground's `catalog` family when called and answers with its books as JSON, two calls at once not interfering, a later call working the same, a disconnecting caller stopping its crawl and releasing every connection and browser, the library's logs going to the service's logger and nothing printed to standard output, and the same crawl callable from a Python notebook cell and from a plain TypeScript or Rust script, so that a crawl is a function of my service (ADRs 0063, 0078, 0081, 0112; P05, P06, P22, P23, P44, K04)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1120
 title = "As a developer, I want one `Foxhound` connection for the service's life and a Run per call, the `Crawl` declared once at module load in TypeScript and Python and per call in Rust, so that two concurrent calls share no Frontier, Dataset or Session (ADRs 0078, 0093; P22)."
 milestone = "M2 Client surfaces"
@@ -3127,6 +3135,15 @@ status = "active"
 [[story]]
 id = 1122
 title = "As a developer, I want the library's logs to go to the `logger` I pass (TypeScript: no logger means off), to Python's `goodfetch` loggers with a `NullHandler`, and to Rust's `goodfetch::` `tracing` targets, with the engine's stderr re-emitted and the per-connection level read at `connect()`, so that nothing reaches standard output (ADR 0078; P44, G4)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1123
+title = "As a developer, I want a handler's `skip` in the home Label to surface as `report.requests.bySkipReason.handler` so that the service answers 404, a failed request to surface as a typed error mapped to 502, and a Record failing its schema to fail its request with `record_invalid`, so that the endpoint's status codes come from typed values (ADRs 0079, 0093, 0103; P48)."
 milestone = "M2 Client surfaces"
 journey = false
 not_journey = "part"

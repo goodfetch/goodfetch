@@ -417,6 +417,11 @@ impl Tiering {
         self
     }
 
+    /// Returns this attempt's WARC capture tap when `warc.enabled` is true.
+    pub(super) fn warc(&self) -> Option<&goodfetch_fetch_tier::WarcCapture> {
+        self.warc.as_ref()
+    }
+
     /// Attaches the Continuous crawl [`RevisitPlan`] to this attempt.
     pub(super) fn revisiting(mut self, revisit: RevisitPlan) -> Self {
         self.revisit = revisit;

@@ -291,11 +291,22 @@ function cappingEngine(
 ): {
   transport: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
   calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[];
+  callAt(
+    index: number,
+  ): Promise<{ readonly id: unknown; readonly method: unknown; readonly params: unknown }>;
   answer(id: unknown, result: unknown): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[] = [];
+  const waiting: {
+    readonly index: number;
+    readonly resolve: (call: {
+      readonly id: unknown;
+      readonly method: unknown;
+      readonly params: unknown;
+    }) => void;
+  }[] = [];
   let replies: ReadableStreamDefaultController<Uint8Array> | undefined;
   const reply = (id: unknown, result: unknown): void =>
     replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
@@ -325,11 +336,28 @@ function cappingEngine(
         } else {
           const params = "params" in message ? message.params : undefined;
           calls.push({ id: message.id, method, params });
+          for (let index = waiting.length - 1; index >= 0; index -= 1) {
+            const waiter = waiting[index];
+            const call = waiter === undefined ? undefined : calls[waiter.index];
+            if (waiter !== undefined && call !== undefined) {
+              waiting.splice(index, 1);
+              waiter.resolve(call);
+            }
+          }
         }
       }
     },
   });
-  return { transport: { readable, writable }, calls, answer: reply };
+  const callAt = (
+    index: number,
+  ): Promise<{ readonly id: unknown; readonly method: unknown; readonly params: unknown }> => {
+    const existing = calls[index];
+    if (existing !== undefined) return Promise.resolve(existing);
+    return new Promise((resolve) => {
+      waiting.push({ index, resolve });
+    });
+  };
+  return { transport: { readable, writable }, calls, callAt, answer: reply };
 }
 
 /** Answers with `result` the call `engine` reads in place `index`, once it is sent. */
@@ -338,8 +366,8 @@ async function answerCall(
   index: number,
   result: unknown,
 ): Promise<void> {
-  await expect.poll(() => engine.calls.length).toBeGreaterThan(index);
-  engine.answer(engine.calls[index]?.id, result);
+  const call = await engine.callAt(index);
+  engine.answer(call.id, result);
 }
 
 describe("a Connection whose engine caps its calls in flight", () => {

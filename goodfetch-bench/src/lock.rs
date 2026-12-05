@@ -8,18 +8,23 @@
 //! contention diagnostics.
 #![expect(
     clippy::disallowed_methods,
-    reason = "goodfetch-bench is a synchronous host harness using blocking std::fs file locks (STYLE.md)"
+    reason = "goodfetch-bench is a synchronous host harness using blocking std::fs file locks, std::env::var_os, and std::process::Command (STYLE.md)"
 )]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::types::HostError;
 
 /// Default filename for the exclusive host benchmark lock.
 pub const DEFAULT_LOCK_FILE: &str = "goodfetch-bench-host.lock";
+
+/// Environment variable overriding the shared quiet-share host lock path
+/// across `goodfetch-bench`, `xtask`, and `ci/gate-host.sh` (#4452).
+pub const QUIET_SHARE_LOCK_ENV: &str = "GOODFETCH_QUIET_SHARE_LOCK";
 
 /// Exclusive host lock manager.
 pub struct HostLockManager;
@@ -53,6 +58,18 @@ impl HostLockManager {
     /// Returns the lock path inside `base_dir` without POSIX `/tmp` assumptions.
     pub fn lock_path_in(base_dir: &Path) -> PathBuf {
         base_dir.join(DEFAULT_LOCK_FILE)
+    }
+
+    /// Resolves the unified quiet-share host lock path shared with `xtask` and
+    /// `ci/gate-host.sh` (#4452):
+    /// 1. `GOODFETCH_QUIET_SHARE_LOCK` if set and non-empty;
+    /// 2. `<git-common-dir>/goodfetch-bench-host.lock` when inside a Git repo;
+    /// 3. `<temp_dir>/goodfetch-bench-host.lock` fallback.
+    pub fn default_lock_path() -> PathBuf {
+        let env_override = std::env::var_os(QUIET_SHARE_LOCK_ENV);
+        let git_common = git_common_dir();
+        let fallback = std::env::temp_dir();
+        resolve_default_lock_path(env_override.as_deref(), git_common.as_deref(), &fallback)
     }
 
     /// Acquires an OS-backed non-blocking exclusive host lock at `path`,
@@ -124,6 +141,37 @@ impl HostLockManager {
     }
 }
 
+fn resolve_default_lock_path(
+    env_override: Option<&OsStr>,
+    git_common_dir: Option<&Path>,
+    fallback_dir: &Path,
+) -> PathBuf {
+    if let Some(raw) = env_override
+        && !raw.is_empty()
+        && !raw.to_string_lossy().trim().is_empty()
+    {
+        return PathBuf::from(raw);
+    }
+    if let Some(common) = git_common_dir
+        && !common.as_os_str().is_empty()
+    {
+        return HostLockManager::lock_path_in(common);
+    }
+    HostLockManager::lock_path_in(fallback_dir)
+}
+
+fn git_common_dir() -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
 fn holder_metadata_path(lock_path: &Path) -> PathBuf {
     let mut raw = OsString::from(lock_path.as_os_str());
     raw.push(".holder");
@@ -179,5 +227,39 @@ mod tests {
         let reacquired = HostLockManager::acquire(&lock_path, "next-campaign")
             .expect("re-acquire succeeds immediately after drop");
         drop(reacquired);
+    }
+
+    #[test]
+    fn resolve_default_lock_path_follows_env_then_git_common_dir_then_temp_fallback() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        use super::{DEFAULT_LOCK_FILE, resolve_default_lock_path};
+
+        let common = Path::new("/repo/.git");
+        let fallback = Path::new("/var/tmp");
+
+        assert_eq!(
+            resolve_default_lock_path(
+                Some(OsStr::new("/custom/quiet.lock")),
+                Some(common),
+                fallback
+            ),
+            Path::new("/custom/quiet.lock")
+        );
+        // Empty / whitespace env override falls through to `<git-common-dir>/goodfetch-bench-host.lock`.
+        assert_eq!(
+            resolve_default_lock_path(Some(OsStr::new("   ")), Some(common), fallback),
+            common.join(DEFAULT_LOCK_FILE)
+        );
+        assert_eq!(
+            resolve_default_lock_path(None, Some(common), fallback),
+            common.join(DEFAULT_LOCK_FILE)
+        );
+        // Outside a git repo, falls back to `<temp_dir>/goodfetch-bench-host.lock`.
+        assert_eq!(
+            resolve_default_lock_path(None, None, fallback),
+            fallback.join(DEFAULT_LOCK_FILE)
+        );
     }
 }

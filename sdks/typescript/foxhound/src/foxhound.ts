@@ -20,6 +20,7 @@ import type {
   Money,
   RawCallOptions,
   RawParams,
+  Recording,
   Run,
   RunView,
   Schedules,
@@ -126,6 +127,8 @@ export interface StartCrawlOptions {
    * 0093).
    */
   readonly settings?: CrawlSettings | undefined;
+  /** The Response recording the crawl replays or records (ADR 0105). */
+  readonly recording?: Recording | undefined;
   /**
    * Spreads the crawl's handlers across `count` Node processes (default 1,
    * ADR 0024): `{ count, module, export? }` forks `count - 1` extra Node
@@ -420,6 +423,7 @@ export class Foxhound implements Connection {
       ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
       ...(limits.length === 0 ? {} : { limits }),
       ...(settings === undefined ? {} : { settings }),
+      ...(options.recording === undefined ? {} : { recording: options.recording }),
       ...(project === undefined ? {} : { project }),
       ...(detached ? { detached } : {}),
     };
@@ -476,12 +480,13 @@ export class Foxhound implements Connection {
   }
 
   /**
-   * Shows each setting's effective value, the layer that set it and the
-   * layer that locked it, from the built-in defaults, the Operator policy,
-   * user configuration, the project configuration given and the run layer:
-   * the Connection's own settings with the run values given over them, or a
-   * live Run's as it opened when `run_id` names one; and lists the keys only
-   * the other Product honours as that Product's.
+   * Shows each setting's effective value, the layer that set it and the layer
+   * that locked it, from the built-in defaults, the Operator policy, user
+   * configuration, the project configuration given and the run layer: the
+   * Connection's own settings with the run values given over them, a live Run's
+   * as it opened when `run_id` names one, or an open Session's over its Run's
+   * and Connection's when `session_id` names one; and lists the keys only the
+   * other Product honours as that Product's.
    *
    * What the Connection runs with (ADR 0083), which each Run it starts
    * inherits: each setting under `keys`, each a key or a prefix of keys

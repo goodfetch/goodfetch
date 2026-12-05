@@ -2057,6 +2057,7 @@ impl Fetching<'_> {
         ),
         site_files: Option<&HttpTier>,
         conditional_revisit: Option<ConditionalRevisit>,
+        warc: Option<goodfetch_fetch_tier::WarcCapture>,
     ) -> std::sync::Arc<HandOver> {
         let label = leased.crawl_request.label.as_str();
         let label_overrides = self.labels.hand_over_settings(
@@ -2090,6 +2091,7 @@ impl Fetching<'_> {
                 (!config.is_empty()).then(|| config.clone())
             },
             kept_responses: None,
+            warc,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
             conditional_revisit,
             label_settings: label_overrides.label_settings,
@@ -2402,6 +2404,7 @@ async fn lease_to_servers(
                 (copies, admission.clone(), reserved_send, attempt_bytes),
                 reader.as_ref(),
                 conditional_revisit,
+                tiering.warc().cloned(),
             );
             let fetches = tiering
                 .tier()

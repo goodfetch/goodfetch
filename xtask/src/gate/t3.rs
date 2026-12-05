@@ -398,6 +398,9 @@ pub(crate) enum Command {
     /// and passed in Phases 1–2 JUnit XMLs and validates Client conformance
     /// case logs.
     VerifyConformance(super::t3_verify::VerifyConformanceArguments),
+    /// Plans or executes the `T3` phase DAG (`serial`, `lanes`, or `lanes-fold`
+    /// with `PR-E` `fuzz-run` fold; ADR 0135 / ADR 0067, spec W2-D).
+    Schedule(super::t3_sched::ScheduleArguments),
 }
 
 /// Loads `T3State` from `path`, returning an empty default state when absent.
@@ -460,10 +463,13 @@ pub(crate) fn record_merge(state_path: &Path, threshold: u64) -> Result<DebtRepo
     Ok(debt_report(&state, None, None, threshold))
 }
 
-/// Records a green `T3` run at `commit` and resets merge debt to `0`.
+/// Records a green `T3` run at `commit` and resets merge debt to `0` when
+/// `mode == T3Mode::QuietWindow`.
 ///
-/// Fuzz debt (`last_green_fuzz_*` and `merges_since_last_green_fuzz`) is ONLY
-/// updated/reset when `fuzz_tier` is `Some(FuzzTier::Quick | FuzzTier::Deep)`.
+/// `T3Mode::DisjointCores` skips metrology (`counts-deep`, `perf`), so it must
+/// NOT reset `quiet-window` `last_green_commit` or `merges_since_last_green`
+/// (#4457). Fuzz debt (`last_green_fuzz_*` and `merges_since_last_green_fuzz`)
+/// is ONLY updated/reset when `fuzz_tier` is `Some(FuzzTier::Quick | FuzzTier::Deep)`.
 pub(crate) fn record_green(
     state_path: &Path,
     commit: &str,
@@ -473,10 +479,12 @@ pub(crate) fn record_green(
     threshold: u64,
 ) -> Result<DebtReport> {
     let mut state = load_state(state_path)?;
-    state.last_green_commit = Some(commit.to_owned());
-    state.last_green_at = Some(now.to_owned());
-    state.merges_since_last_green = 0;
-    state.last_mode = Some(mode.as_str().to_owned());
+    if mode == T3Mode::QuietWindow {
+        state.last_green_commit = Some(commit.to_owned());
+        state.last_green_at = Some(now.to_owned());
+        state.merges_since_last_green = 0;
+        state.last_mode = Some(mode.as_str().to_owned());
+    }
     if let Some(tier) = fuzz_tier {
         state.last_green_fuzz_commit = Some(commit.to_owned());
         state.last_green_fuzz_at = Some(now.to_owned());
@@ -574,6 +582,9 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::VerifyConformance(args) => {
             return super::t3_verify::run_verify_conformance(&args, environment);
+        }
+        Command::Schedule(args) => {
+            return super::t3_sched::run_schedule(&args, environment);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -2278,5 +2289,49 @@ mod tests {
         let flake = &scan_report.flaky[0];
         assert_eq!(flake.runner, "playwright");
         assert!(flake.passes >= 1 && flake.failures >= 1);
+    }
+
+    #[test]
+    fn record_green_disjoint_cores_preserves_quiet_window_debt_and_last_green_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(STATE_FILE_NAME);
+
+        let initial = record_green(
+            &state_path,
+            "1111111111111111111111111111111111111111",
+            T3Mode::QuietWindow,
+            Some(FuzzTier::Quick),
+            "2026-12-01T00:00:00Z",
+            10,
+        )
+        .expect("initial quiet-window green");
+        assert_eq!(initial.merges, 0);
+        assert_eq!(initial.fuzz_merges, 0);
+
+        let after_merge = record_merge(&state_path, 10).expect("merge 1");
+        assert_eq!(after_merge.merges, 1);
+        assert_eq!(after_merge.fuzz_merges, 1);
+
+        // DisjointCores must NOT reset quiet-window last_green_commit or merges_since_last_green,
+        // while still resetting fuzz debt when fuzz ran.
+        let disjoint = record_green(
+            &state_path,
+            "2222222222222222222222222222222222222222",
+            T3Mode::DisjointCores,
+            Some(FuzzTier::Quick),
+            "2026-12-02T00:00:00Z",
+            10,
+        )
+        .expect("disjoint-cores green");
+        assert_eq!(
+            disjoint.last_green_commit.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(disjoint.merges, 1);
+        assert_eq!(disjoint.fuzz_merges, 0);
+        assert_eq!(
+            disjoint.last_green_fuzz_commit.as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
     }
 }

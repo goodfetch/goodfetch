@@ -3263,7 +3263,15 @@
         },
         "run_id": {
           "arrived_in": "0.1",
-          "description": "The Run ID of a live Run to explain, with the settings it opened\nwith; none explains the Connection's own, the run values given set\nover them (ADR 0083). One that is no Run ID fails with\n`run_id_invalid`, and one given with `settings`, `origin`,\n`project` or `missing_project` with `invalid_params`.",
+          "description": "The Run ID of a live Run to explain, with the settings it opened\nwith; none explains the Connection's own, the run values given set\nover them (ADR 0083). One that is no Run ID fails with\n`run_id_invalid`, and one given with `session_id`, `settings`,\n`origin`, `project` or `missing_project` with `invalid_params`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "arrived_in": "0.1",
+          "description": "The Session ID of an open Session to explain, with its own settings\nover its Run's and its Connection's (ADR 0083). A Session that is\nnot open fails with `closed`, and one given with `run_id`,\n`settings`, `origin`, `project` or `missing_project` with\n`invalid_params`.",
           "type": [
             "string",
             "null"
@@ -37459,7 +37467,7 @@
       "cancellable": false,
       "class": "read",
       "deprecated": null,
-      "description": "Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when `run_id` names one; and lists the keys only the other Product honours as that Product's.",
+      "description": "Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's.",
       "events": [],
       "kind": "round_trip",
       "name": "config.explain",

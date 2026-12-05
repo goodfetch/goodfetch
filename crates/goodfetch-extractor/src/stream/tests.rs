@@ -125,6 +125,12 @@ fn corpus() -> Vec<(String, bool)> {
         refused(page("", "<svg><a href=/x>x</a></svg>")),
         refused(page("", "<svg><p>x</p></svg>")),
         refused(page("", "<a href=/x>\0</a>")),
+        // UTF-8 BOM (`U+FEFF`) in attributes, comments, tags or text:
+        // lol-html's `encoding.decode` strips leading BOMs per slice (#4462).
+        refused(page("", "<f \u{feff}e></f>")),
+        refused(page("", "<a href=\"\u{feff}/x\">x</a>")),
+        refused(page("", "<!--\u{feff}note--><a href=/x>x</a>")),
+        refused(page("", "<\u{feff}div><a href=/x>x</a>")),
         // A value a selector compares, undecoded in lol-html: see
         // `a_value_a_selector_compares_is_read_decoded`.
         streams(UNDECODED_CLASS.to_owned()),
@@ -377,6 +383,82 @@ fn a_selector_lol_html_does_not_read_has_none() {
     let work = CountedWork::default();
     assert!(StreamSelector::of("h1 + p", &work).is_none());
     assert!(StreamSelector::of("a[href]", &work).is_some());
+}
+
+/// A UTF-8 BOM (`0xEF 0xBB 0xBF`) is refused in attribute names, attribute
+/// values, comments and tags whether written whole or split across chunk
+/// boundaries (`[0xEF] | [0xBB, 0xBF]`, `[0xEF, 0xBB] | [0xBF]`, single bytes,
+/// or separated by empty chunks) (#4462).
+#[rstest]
+#[case::attribute_name("<f \u{feff}e></f>")]
+#[case::attribute_value("<a href=\"\u{feff}/x\">x</a>")]
+#[case::comment("<!--\u{feff}comment--><a href=/x>x</a>")]
+#[case::tag_name("<\u{feff}span>x</span>")]
+#[case::text("<p>\u{feff}text</p>")]
+fn a_pass_refuses_utf8_bom_across_chunk_splits(#[case] body: &str) {
+    let html = page("", body);
+    let bom_at = html.find('\u{feff}').expect("case contains U+FEFF");
+    assert!(CHUNKS.read(&html, &[]).is_none(), "whole: {html:?}");
+    // [0xEF] | [0xBB, 0xBF]
+    assert!(
+        CHUNKS.read(&html, &[bom_at + 1]).is_none(),
+        "split 1+2: {html:?}"
+    );
+    // [0xEF, 0xBB] | [0xBF]
+    assert!(
+        CHUNKS.read(&html, &[bom_at + 2]).is_none(),
+        "split 2+1: {html:?}"
+    );
+    // [0xEF] | [0xBB] | [0xBF]
+    assert!(
+        CHUNKS.read(&html, &[bom_at + 1, bom_at + 2]).is_none(),
+        "split 1+1+1: {html:?}"
+    );
+    // [0xEF] | [] | [0xBB, 0xBF] and [0xEF, 0xBB] | [] | [0xBF]
+    assert!(
+        CHUNKS.read(&html, &[bom_at + 1, bom_at + 1]).is_none(),
+        "split 1+0+2: {html:?}"
+    );
+    assert!(
+        CHUNKS.read(&html, &[bom_at + 2, bom_at + 2]).is_none(),
+        "split 2+0+1: {html:?}"
+    );
+}
+
+/// Nearby `0xEF 0xBB ..` UTF-8 characters such as `U+FEC0` (`0xEF 0xBB 0x80`)
+/// still stream cleanly across all chunk splits (#4462).
+#[test]
+fn a_pass_streams_non_bom_ef_bb_sequences_across_chunk_splits() {
+    let non_bom = page("", "<a href=/ok>\u{fec0}</a>");
+    let at = non_bom.find('\u{fec0}').expect("contains U+FEC0");
+    let whole = CHUNKS
+        .read(&non_bom, &[])
+        .expect("non-BOM 0xEF 0xBB 0x80 still streams");
+    assert_eq!(CHUNKS.read(&non_bom, &[at + 1]), Some(whole.clone()));
+    assert_eq!(CHUNKS.read(&non_bom, &[at + 2]), Some(whole.clone()));
+    assert_eq!(CHUNKS.read(&non_bom, &[at + 1, at + 2]), Some(whole));
+}
+
+/// Raw-byte overlapping non-UTF-8 BOM prefixes (`[0xEF, 0xEF, 0xBB, 0xBF]` and
+/// `[0xEF, 0xBB, 0xEF, 0xBB, 0xBF]`) are detected across every chunk split.
+#[rstest]
+#[case::ef_then_bom(&[0xEF, 0xEF, 0xBB, 0xBF], &[&[0xEF][..], &[0xEF, 0xBB, 0xBF][..]])]
+#[case::ef_ef_bb_bf_single_bytes(&[0xEF, 0xEF, 0xBB, 0xBF], &[&[0xEF][..], &[0xEF][..], &[0xBB][..], &[0xBF][..]])]
+#[case::ef_bb_then_bom(&[0xEF, 0xBB, 0xEF, 0xBB, 0xBF], &[&[0xEF, 0xBB][..], &[0xEF, 0xBB, 0xBF][..]])]
+#[case::ef_bb_ef_split(&[0xEF, 0xBB, 0xEF, 0xBB, 0xBF], &[&[0xEF][..], &[0xBB, 0xEF][..], &[0xBB, 0xBF][..]])]
+#[case::ef_bb_then_ef_then_bb_bf(&[0xEF, 0xBB, 0xEF, 0xBB, 0xBF], &[&[0xEF, 0xBB][..], &[0xEF][..], &[][..], &[0xBB][..], &[0xBF][..]])]
+fn bom_detector_handles_overlapping_raw_byte_prefixes(
+    #[case] whole: &[u8],
+    #[case] chunks: &[&[u8]],
+) {
+    let mut whole_bom = super::Bom::None;
+    assert!(whole_bom.read(whole, std::str::from_utf8(whole).ok()));
+
+    let mut split_bom = super::Bom::None;
+    let found = chunks
+        .iter()
+        .any(|chunk| split_bom.read(chunk, std::str::from_utf8(chunk).ok()));
+    assert!(found, "expected BOM in chunks {chunks:02X?}");
 }
 
 // Replay all committed seeds and past crashers for the streaming HTML

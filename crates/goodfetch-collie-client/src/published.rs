@@ -272,6 +272,7 @@ impl Published {
                 timeout: None,
                 reply,
                 notified: Some(notified),
+                on_sent: None,
                 streams_itself: true,
             },
             CREDITS,

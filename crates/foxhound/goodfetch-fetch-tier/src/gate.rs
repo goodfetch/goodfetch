@@ -247,6 +247,10 @@ pub struct HandOver {
     /// `keptResponse` / `keptResponses` (ADRs 0110 and 0121); created fresh
     /// per `browser` or `light_browser` navigation from `kept_config`.
     pub kept_responses: Option<crate::kept_responses::KeptResponses>,
+    /// Per-attempt WARC 1.1 capture tap when `warc.enabled` is true (ADRs 0105,
+    /// 0122 and 0140 C5); observed through the browser page's existing
+    /// response observer.
+    pub warc: Option<crate::warc::WarcCapture>,
     /// How the attempt fetches a site file, a robots.txt or an AI-use
     /// signal file, when the copy its Run reads has none: from the own
     /// HTTP transport of a Session of the Run's pool, never from a browser

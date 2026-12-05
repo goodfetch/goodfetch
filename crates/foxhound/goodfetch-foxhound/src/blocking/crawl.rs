@@ -22,7 +22,7 @@ use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
 use goodfetch_protocol::page::route::UrlMatcher;
-use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, Tags};
+use goodfetch_protocol::run::{Recording, RunFinishParams, RunId, RunParams, RunStopParams, Tags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -846,6 +846,15 @@ impl StartCrawl {
         }
     }
 
+    /// Sets the Response recording the crawl replays or records, as
+    /// [`crate::StartCrawl::recording`] does (ADR 0105).
+    pub fn recording(self, recording: Recording) -> Self {
+        Self {
+            start: self.start.recording(recording),
+            ..self
+        }
+    }
+
     /// Lets the Run outlive the Connection, as
     /// [`crate::StartCrawl::detached`] does.
     pub fn detached(self) -> Self {
@@ -1154,7 +1163,11 @@ impl CrawlRun {
     ///
     /// Once sent, as [`crate::CrawlRun::stop`].
     pub fn stop(&self) -> Call<Answer<CrawlRunReport>, RunStopParams> {
-        self.run.stop().typed()
+        let run = self.inner.clone();
+        self.run
+            .stop()
+            .typed()
+            .while_waiting(move || run.drain_unserved_on_stop())
     }
 
     /// Reads a Run's report: at once for a Run that ended, and at its end for a

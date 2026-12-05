@@ -80,9 +80,9 @@ pub(crate) fn runner(file_name: &str) -> &str {
     stem.split(['-', '.']).next().unwrap_or(stem)
 }
 
-/// Infers the canonical test runner (`nextest`, `vitest`, `playwright`, or
-/// `pytest`) from a JUnit XML file's filename or path, falling back to
-/// `"nextest"` for chunk/default nextest paths.
+/// Infers the canonical test runner (`nextest`, `vitest`, `playwright`,
+/// `pytest`, or `metrology`) from a JUnit XML file's filename or path, falling
+/// back to `"nextest"` for chunk/default nextest paths.
 pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
     let file_name = path
         .file_name()
@@ -93,7 +93,16 @@ pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
         "vitest" => "vitest",
         "playwright" => "playwright",
         "pytest" => "pytest",
+        "metrology" => "metrology",
         _ => {
+            if path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|dir| matches!(dir, "counts-deep" | "perf"))
+            {
+                return "metrology";
+            }
             let full = path.to_string_lossy();
             if full.contains("nextest")
                 || full.contains("t2-junit")
@@ -114,12 +123,12 @@ pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
 }
 
 /// The runtime a JUnit file's name adds after its runner (`vitest-node24.xml`,
-/// `pytest-3.14t.xml`); none for nextest, whose suffix names a profile or a
-/// cell, never a runtime.
+/// `pytest-3.14t.xml`); none for nextest or metrology, whose suffix names a
+/// profile, cell, or metrology phase rather than a runtime.
 pub(crate) fn file_runtime(file_name: &str) -> Option<&str> {
     let stem = file_name.strip_suffix(".xml").unwrap_or(file_name);
     let runner = runner(file_name);
-    if runner == "nextest" {
+    if matches!(runner, "nextest" | "metrology") {
         return None;
     }
     let suffix = stem
@@ -1818,5 +1827,29 @@ mod tests {
         assert!(
             split_nextest_by_binary(r#"<testsuites><testsuite name="xtask::it_gate">"#).is_err()
         );
+    }
+
+    #[test]
+    fn metrology_junit_infers_metrology_runner_without_fabricated_runtime() {
+        use std::path::Path;
+
+        use super::infer_runner;
+
+        assert_eq!(
+            infer_runner(Path::new(
+                "target/t3-junit/counts-deep/metrology-counts-deep.xml"
+            )),
+            "metrology"
+        );
+        assert_eq!(
+            infer_runner(Path::new("target/t3-junit/perf/metrology-perf.xml")),
+            "metrology"
+        );
+        assert_eq!(
+            infer_runner(Path::new("target/t3-junit/perf/custom-report.xml")),
+            "metrology"
+        );
+        assert_eq!(file_runtime("metrology-counts-deep.xml"), None);
+        assert_eq!(file_runtime("metrology-perf.xml"), None);
     }
 }

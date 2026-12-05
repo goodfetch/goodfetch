@@ -66,6 +66,7 @@ impl Feed {
                         timeout: None,
                         reply,
                         notified: Some(notified),
+                        on_sent: None,
                         streams_itself: true,
                     },
                     true,

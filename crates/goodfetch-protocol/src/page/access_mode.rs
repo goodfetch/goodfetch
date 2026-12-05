@@ -9,8 +9,10 @@
 
 use serde_json::{Value, json};
 
-use super::ARRIVED_IN;
+use super::{ARRIVED_IN, BROWSER_HEADLESS, BROWSER_HEADLESS_SHELL};
 use crate::catalog::{Authority, Entries, Overruling, Setting, ValueKind, ValueShape, Yielding};
+use crate::settings::SESSION_SOURCE;
+use crate::settings::session_source::SessionSource;
 
 /// The Access modes, `standard` first, the default.
 pub const ACCESS_MODES: &[&str] = &["standard", "identified", "stealth"];
@@ -369,6 +371,100 @@ const fn yields_to_identified(item: &'static Setting) -> Yielding {
 pub const SIGNING_YIELDS_TO_THE_ACCESS_MODE: [Yielding; 2] = [
     yields_to_identified(&IDENTIFIED_SIGNING_KEY),
     yields_to_identified(&IDENTIFIED_SIGNATURE_AGENT),
+];
+
+/// Whether `source` (the JSON value of `session.source`) borrows a browser
+/// the person runs, which keeps its own identity and launch configuration
+/// (ADRs 0056 and 0083).
+pub(crate) fn is_borrowed_source(source: &Value) -> bool {
+    source
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(SessionSource::kind_is_borrowed)
+}
+
+/// Whether `browser.access_mode` is away from `standard`.
+fn not_standard(mode: &Value) -> bool {
+    mode.as_str().is_some_and(|mode| mode != "standard")
+}
+
+/// Whether a boolean setting is `true`.
+fn is_true(value: &Value) -> bool {
+    value == &Value::Bool(true)
+}
+
+/// An inherited `browser.access_mode` away from `standard` yields to a
+/// Borrowed browser `session.source`, which stays `standard` (ADR 0083).
+pub const ACCESS_MODE_YIELDS_TO_BORROWED: Yielding = Yielding {
+    key: &BROWSER_ACCESS_MODE,
+    when: not_standard,
+    to: &SESSION_SOURCE,
+    to_values: is_borrowed_source,
+    unless: None,
+    reason: "a Borrowed browser keeps its own identity as `standard`",
+};
+
+/// An inherited `browser.headless` yields to a Borrowed browser
+/// `session.source`, which launches nothing (ADR 0083).
+pub const HEADLESS_YIELDS_TO_BORROWED: Yielding = Yielding {
+    key: &BROWSER_HEADLESS,
+    when: any,
+    to: &SESSION_SOURCE,
+    to_values: is_borrowed_source,
+    unless: None,
+    reason: "a Borrowed browser is already running and launches nothing",
+};
+
+/// An inherited `browser.headless_shell: true` yields to a Borrowed browser
+/// `session.source`, which launches nothing (ADR 0083; #3224).
+pub const HEADLESS_SHELL_YIELDS_TO_BORROWED: Yielding = Yielding {
+    key: &BROWSER_HEADLESS_SHELL,
+    when: is_true,
+    to: &SESSION_SOURCE,
+    to_values: is_borrowed_source,
+    unless: None,
+    reason: "a Borrowed browser launches nothing",
+};
+
+const fn stealth_yields_to_borrowed(item: &'static Setting) -> Yielding {
+    Yielding {
+        key: item,
+        when: any,
+        to: &SESSION_SOURCE,
+        to_values: is_borrowed_source,
+        unless: None,
+        reason: "a Borrowed browser keeps its own identity as `standard`",
+    }
+}
+
+/// Each stealth item yields to a Borrowed browser `session.source`.
+pub const ITEMS_YIELD_TO_BORROWED: [Yielding; 8] = [
+    stealth_yields_to_borrowed(&STEALTH_FINGERPRINT_METHOD),
+    stealth_yields_to_borrowed(&STEALTH_GENERATED_IDENTITY),
+    stealth_yields_to_borrowed(&STEALTH_IDENTITY_OS),
+    stealth_yields_to_borrowed(&STEALTH_IDENTITY_DEVICE),
+    stealth_yields_to_borrowed(&STEALTH_IDENTITY_BRAND),
+    stealth_yields_to_borrowed(&STEALTH_HUMAN_INPUT),
+    stealth_yields_to_borrowed(&STEALTH_CHROMIUM_BUILD),
+    stealth_yields_to_borrowed(&STEALTH_ALLOW_RUNTIME),
+];
+
+const fn signing_yields_to_borrowed(item: &'static Setting) -> Yielding {
+    Yielding {
+        key: item,
+        when: set,
+        to: &SESSION_SOURCE,
+        to_values: is_borrowed_source,
+        unless: None,
+        reason: "a Borrowed browser keeps its own identity as `standard`",
+    }
+}
+
+/// Each item of [`IDENTIFIED_ITEMS`] yields to a Borrowed browser
+/// `session.source`.
+pub const SIGNING_YIELDS_TO_BORROWED: [Yielding; 2] = [
+    signing_yields_to_borrowed(&IDENTIFIED_SIGNING_KEY),
+    signing_yields_to_borrowed(&IDENTIFIED_SIGNATURE_AGENT),
 ];
 
 /// The Access mode's entries: its settings.

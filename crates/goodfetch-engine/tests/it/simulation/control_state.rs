@@ -294,6 +294,58 @@ async fn send_message(peer: &str, message: &Message) -> Option<Answer> {
         .flatten()
 }
 
+fn spawn_lead_publisher(
+    clock: Clock,
+    state: Rc<RefCell<ReplicatedState>>,
+    world: World,
+    stale_sample: Rc<RefCell<Option<ControlStateSnapshot>>>,
+) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "turmoil host tasks run inside turmoil's single-threaded LocalSet and are dropped when turmoil crashes the host"
+    )]
+    tokio::task::spawn_local(async move {
+        let mut published_revisions = state.borrow().version(STORE_OPERATOR_POLICY);
+        while published_revisions < TOTAL_REVISIONS {
+            published_revisions += 1;
+            let (pol, cfg) = {
+                let mut guard = state.borrow_mut();
+                let pol = guard
+                    .publish(
+                        STORE_OPERATOR_POLICY,
+                        Some(policy_toml(published_revisions)),
+                    )
+                    .unwrap();
+                let cfg = guard
+                    .publish(
+                        STORE_USER_CONFIGURATION,
+                        Some(config_toml(published_revisions)),
+                    )
+                    .unwrap();
+                (pol, cfg)
+            };
+            for snapshot in [pol, cfg].into_iter().flatten() {
+                world.persist_snapshot(LEAD, &snapshot);
+                world.record(
+                    clock,
+                    LEAD,
+                    Seen::Published {
+                        store: snapshot.store.clone(),
+                        version: snapshot.version,
+                    },
+                );
+                let mut sample = stale_sample.borrow_mut();
+                if sample.is_none() {
+                    *sample = Some(snapshot);
+                }
+            }
+            if published_revisions < TOTAL_REVISIONS {
+                clock.sleep(PUBLISH_INTERVAL).await;
+            }
+        }
+    });
+}
+
 async fn host_lead(host: Host, world: World) -> turmoil::Result {
     let clock = *host.clock();
     let state = Rc::new(RefCell::new(world.hydrate_state(LEAD)));
@@ -334,53 +386,12 @@ async fn host_lead(host: Host, world: World) -> turmoil::Result {
     // crashed or partitioned worker push timeouts never stall publication past
     // HEAL_ALL_AT / SETTLED.
     let stale_sample: Rc<RefCell<Option<ControlStateSnapshot>>> = Rc::new(RefCell::new(None));
-    let publish_state = Rc::clone(&state);
-    let publish_world = world.clone();
-    let publish_stale = Rc::clone(&stale_sample);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "turmoil host tasks run inside turmoil's single-threaded LocalSet and are dropped when turmoil crashes the host"
-    )]
-    tokio::task::spawn_local(async move {
-        let mut published_revisions = publish_state.borrow().version(STORE_OPERATOR_POLICY);
-        while published_revisions < TOTAL_REVISIONS {
-            published_revisions += 1;
-            let (pol, cfg) = {
-                let mut guard = publish_state.borrow_mut();
-                let pol = guard
-                    .publish(
-                        STORE_OPERATOR_POLICY,
-                        Some(policy_toml(published_revisions)),
-                    )
-                    .unwrap();
-                let cfg = guard
-                    .publish(
-                        STORE_USER_CONFIGURATION,
-                        Some(config_toml(published_revisions)),
-                    )
-                    .unwrap();
-                (pol, cfg)
-            };
-            for snapshot in [pol, cfg].into_iter().flatten() {
-                publish_world.persist_snapshot(LEAD, &snapshot);
-                publish_world.record(
-                    clock,
-                    LEAD,
-                    Seen::Published {
-                        store: snapshot.store.clone(),
-                        version: snapshot.version,
-                    },
-                );
-                let mut sample = publish_stale.borrow_mut();
-                if sample.is_none() {
-                    *sample = Some(snapshot);
-                }
-            }
-            if published_revisions < TOTAL_REVISIONS {
-                clock.sleep(PUBLISH_INTERVAL).await;
-            }
-        }
-    });
+    spawn_lead_publisher(
+        clock,
+        Rc::clone(&state),
+        world.clone(),
+        Rc::clone(&stale_sample),
+    );
 
     // Push newly published snapshots to both workers, including a deliberate
     // stale reordered snapshot alongside fresh ones.

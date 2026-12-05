@@ -280,9 +280,15 @@ results_dir=${GOODFETCH_RESULTS_DIR:-$common/goodfetch-test-results}
 export GOODFETCH_RESULTS_DIR="$results_dir"
 mkdir -p "$results_dir"
 
-t3_active_cmd_pid=""
+t3_active_cmd_pids=()
+t3_signal_active_pids() {
+  local pid
+  for pid in ${t3_active_cmd_pids[@]+"${t3_active_cmd_pids[@]}"}; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
 t3_install_signal_trap() {
-  trap 'interrupted=true; if [[ -n ${t3_active_cmd_pid:-} ]]; then kill -TERM "$t3_active_cmd_pid" 2>/dev/null || true; fi' INT TERM
+  trap 'interrupted=true; t3_signal_active_pids' INT TERM
 }
 
 if [[ -n $run_phase_only ]]; then
@@ -533,10 +539,14 @@ verdict=0
 if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT:-} && ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT} =~ ^[0-9]+$ ]]; then
   verdict=$GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT
 fi
-nextest_t3_reused=false
+nextest_journeys_reused=false
+nextest_conformance_reused=false
 ts_python_reused=false
-if [[ -f "$t3_meta_dir/nextest_t3_reused.flag" ]]; then
-  nextest_t3_reused=true
+if [[ -f "$t3_meta_dir/nextest_journeys_reused.flag" ]]; then
+  nextest_journeys_reused=true
+fi
+if [[ -f "$t3_meta_dir/nextest_conformance_reused.flag" ]]; then
+  nextest_conformance_reused=true
 fi
 if [[ -f "$t3_meta_dir/ts_python_reused.flag" ]]; then
   ts_python_reused=true
@@ -901,7 +911,7 @@ t3_run_cmd() {
     "$@" &
   fi
   cmd_pid=$!
-  t3_active_cmd_pid=$cmd_pid
+  t3_active_cmd_pids=("$cmd_pid")
   if $interrupted; then
     kill -TERM "$cmd_pid" 2>/dev/null || true
   fi
@@ -909,7 +919,7 @@ t3_run_cmd() {
   while $interrupted && kill -0 "$cmd_pid" 2>/dev/null; do
     wait "$cmd_pid" || rc=$?
   done
-  t3_active_cmd_pid=""
+  t3_active_cmd_pids=()
   return "$rc"
 }
 
@@ -1424,6 +1434,47 @@ ensure_t3_listings() {
     --cargo-profile "$GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE"
 }
 
+# Returns 0 if whitespace-delimited list `$1` contains token `$2`.
+list_contains_token() {
+  local list=$1 needle=$2 tok
+  for tok in $list; do
+    if [[ $tok == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Returns 0 if nextest producer target `$1` (crate `$2`) was reused in whole
+# via L1 (`reused_count > 0` and absent from `missing_targets`/`missing_crates`)
+# or in part via L2 (`exclude_expr` omitting tests in that target/crate).
+nextest_producer_reused() {
+  local target_id=$1 crate_name=$2 reused_count=$3 missing_targets=$4 missing_crates=$5 exclude_expr=$6
+  if [[ $reused_count =~ ^[0-9]+$ ]] && ((reused_count > 0)); then
+    if [[ -n $missing_targets ]]; then
+      if ! list_contains_token "$missing_targets" "$target_id" &&
+        ! list_contains_token "$missing_targets" "$crate_name"; then
+        return 0
+      fi
+    elif [[ -n $missing_crates ]]; then
+      if ! list_contains_token "$missing_crates" "$crate_name"; then
+        return 0
+      fi
+    else
+      return 0
+    fi
+  fi
+  if [[ -n $exclude_expr ]]; then
+    if [[ $exclude_expr != *"binary_id("* && $exclude_expr != *"package("* ]]; then
+      return 0
+    fi
+    if [[ $exclude_expr == *"$target_id"* || $exclude_expr == *"package(=$crate_name)"* ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 run_nextest_t3() {
   local dest="$t3_junit_dir/nextest-t3"
   local plan_out="" action="run" reused="0" missing_crates="" missing_targets="" exclude_expr="" reason=""
@@ -1438,9 +1489,12 @@ run_nextest_t3() {
     echo "warning: T3 nextest-t3 resume plan failed; running full workspace fresh" >&2
   fi
   if [[ $action == reuse ]]; then
-    nextest_t3_reused=true
+    nextest_journeys_reused=true
+    nextest_conformance_reused=true
     mkdir -p "$t3_meta_dir"
     : >"$t3_meta_dir/nextest_t3_reused.flag"
+    : >"$t3_meta_dir/nextest_journeys_reused.flag"
+    : >"$t3_meta_dir/nextest_conformance_reused.flag"
     phase_was_reused=true
     echo "=== T3 phase nextest-t3: reused ($reason) ==="
     return 0
@@ -1461,9 +1515,23 @@ run_nextest_t3() {
     allow_no_tests=true
   fi
   if { [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); } || [[ -n $exclude_expr ]]; then
-    nextest_t3_reused=true
     mkdir -p "$t3_meta_dir"
     : >"$t3_meta_dir/nextest_t3_reused.flag"
+    # N-12 (#4489): Track reuse per producer carrier so partial reuse of
+    # unrelated crates does not disable `--require-result-documents` or
+    # `--require-case-logs` for fresh Journey / Conformance producers.
+    if nextest_producer_reused "goodfetch-collie::it" "goodfetch-collie" "$reused" "$missing_targets" "$missing_crates" "$exclude_expr" ||
+      nextest_producer_reused "goodfetch-foxhound::it" "goodfetch-foxhound" "$reused" "$missing_targets" "$missing_crates" "$exclude_expr" ||
+      nextest_producer_reused "goodfetch-conformance::it" "goodfetch-conformance" "$reused" "$missing_targets" "$missing_crates" "$exclude_expr"; then
+      nextest_journeys_reused=true
+      : >"$t3_meta_dir/nextest_journeys_reused.flag"
+    fi
+    if nextest_producer_reused "goodfetch-collie::it" "goodfetch-collie" "$reused" "$missing_targets" "$missing_crates" "$exclude_expr" ||
+      nextest_producer_reused "goodfetch-foxhound::it" "goodfetch-foxhound" "$reused" "$missing_targets" "$missing_crates" "$exclude_expr" ||
+      nextest_producer_reused "goodfetch-collie-client::it" "goodfetch-collie-client" "$reused" "$missing_targets" "$missing_crates" "$exclude_expr"; then
+      nextest_conformance_reused=true
+      : >"$t3_meta_dir/nextest_conformance_reused.flag"
+    fi
   fi
 
   local status=0
@@ -1521,47 +1589,72 @@ run_ts_python() {
     fi
     echo "T3 ts-python concurrent runners: vitest=$vt_workers playwright=$pw_workers pytest=$py_workers (cores=$gate_cores)"
 
-    local vt_pid pw_pid py_pid vt_rc=0 pw_rc=0 py_rc=0
-    t3_run_cmd "$runner_budget" env \
-      GOODFETCH_DOCS_SITE_PREBUILT=1 \
-      GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
-      "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS=$vt_workers" \
-      "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
-      test pre-merge --shuffled-all --vitest-only &
-    vt_pid=$!
-
-    t3_run_cmd "$runner_budget" env \
-      GOODFETCH_DOCS_SITE_PREBUILT=1 \
-      GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
-      "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS=$pw_workers" \
-      "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
-      test pre-merge --shuffled-all --playwright-only &
-    pw_pid=$!
-
-    t3_run_cmd "$runner_budget" env \
-      GOODFETCH_DOCS_SITE_PREBUILT=1 \
-      GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
-      "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS=$py_workers" \
-      "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
-      test pre-merge --shuffled-all --pytest-only &
-    py_pid=$!
-
-    wait "$vt_pid" || vt_rc=$?
-    wait "$pw_pid" || pw_rc=$?
-    wait "$py_pid" || py_rc=$?
+    local vt_pid="" pw_pid="" py_pid="" vt_rc=0 pw_rc=0 py_rc=0
+    t3_install_signal_trap
     if $interrupted; then
-      kill -TERM "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
-      while kill -0 "$vt_pid" 2>/dev/null || kill -0 "$pw_pid" 2>/dev/null || kill -0 "$py_pid" 2>/dev/null; do
-        wait "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
-      done
-    fi
+      status=143
+    else
+      t3_run_cmd "$runner_budget" env \
+        GOODFETCH_DOCS_SITE_PREBUILT=1 \
+        GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
+        "GOODFETCH_GATE_RUNTIME_GRANT_VITEST_WORKERS=$vt_workers" \
+        "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
+        test pre-merge --shuffled-all --vitest-only &
+      vt_pid=$!
+      t3_active_cmd_pids=("$vt_pid")
 
-    if ((vt_rc != 0)); then
-      status=$vt_rc
-    elif ((pw_rc != 0)); then
-      status=$pw_rc
-    elif ((py_rc != 0)); then
-      status=$py_rc
+      t3_run_cmd "$runner_budget" env \
+        GOODFETCH_DOCS_SITE_PREBUILT=1 \
+        GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
+        "GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS=$pw_workers" \
+        "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
+        test pre-merge --shuffled-all --playwright-only &
+      pw_pid=$!
+      t3_active_cmd_pids=("$vt_pid" "$pw_pid")
+
+      t3_run_cmd "$runner_budget" env \
+        GOODFETCH_DOCS_SITE_PREBUILT=1 \
+        GOODFETCH_GATE_RUNTIME_SKIP_DOCS_SAMPLES_CHECK=1 \
+        "GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS=$py_workers" \
+        "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" \
+        test pre-merge --shuffled-all --pytest-only &
+      py_pid=$!
+      t3_active_cmd_pids=("$vt_pid" "$pw_pid" "$py_pid")
+
+      # M4/D11: Check `$interrupted` and forward SIGTERM before every blocking
+      # `wait` so single-PID SIGTERM / `--serial` terminates promptly instead
+      # of hanging on the remaining sibling runners.
+      if $interrupted; then
+        t3_signal_active_pids
+      else
+        wait "$vt_pid" || vt_rc=$?
+      fi
+      if $interrupted; then
+        t3_signal_active_pids
+      else
+        wait "$pw_pid" || pw_rc=$?
+      fi
+      if $interrupted; then
+        t3_signal_active_pids
+      else
+        wait "$py_pid" || py_rc=$?
+      fi
+      if $interrupted; then
+        t3_signal_active_pids
+        while kill -0 "$vt_pid" 2>/dev/null || kill -0 "$pw_pid" 2>/dev/null || kill -0 "$py_pid" 2>/dev/null; do
+          wait "$vt_pid" "$pw_pid" "$py_pid" 2>/dev/null || true
+        done
+        ((vt_rc != 0)) || vt_rc=143
+      fi
+      t3_active_cmd_pids=()
+
+      if ((vt_rc != 0)); then
+        status=$vt_rc
+      elif ((pw_rc != 0)); then
+        status=$pw_rc
+      elif ((py_rc != 0)); then
+        status=$py_rc
+      fi
     fi
 
     if ((vt_rc == 0 && py_rc == 0)) && [[ -f "$root/target/docs-samples/manifest.json" ]]; then
@@ -1608,11 +1701,21 @@ run_journeys() {
     --junit "$t3_junit_dir/ts-python"
     --result-documents "$GOODFETCH_TEST_RESULT_DOCUMENTS"
   )
-  if ! $nextest_t3_reused && ! $ts_python_reused; then
+  if ! $nextest_journeys_reused && ! $ts_python_reused; then
     verify_args+=(--require-result-documents)
   fi
-  if [[ -f "$t3_listings_dir/nextest.json" ]]; then
-    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" "${verify_args[@]}" || status=$?
+  local missing_listings=() listing_file
+  for listing_file in nextest.json vitest.json pytest.json; do
+    [[ -f "$t3_listings_dir/$listing_file" ]] || missing_listings+=("$listing_file")
+  done
+  if ((${#missing_listings[@]} > 0)); then
+    echo "error: T3 journeys verification failed closed: missing expected listing JSON file(s) in $t3_listings_dir: ${missing_listings[*]}" >&2
+    ((status != 0)) || status=1
+  else
+    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" "${verify_args[@]}" || {
+      local vj_rc=$?
+      ((status != 0)) || status=$vj_rc
+    }
   fi
   return "$status"
 }
@@ -1670,6 +1773,8 @@ run_docker_sinks() {
     echo "warning: T3 docker-sinks resume plan failed; running full workspace fresh" >&2
   fi
   if [[ $action == reuse ]]; then
+    mkdir -p "$t3_meta_dir"
+    : >"$t3_meta_dir/docker_sinks_reused.flag"
     phase_was_reused=true
     echo "=== T3 phase docker-sinks: reused ($reason) ==="
     return 0
@@ -1678,6 +1783,10 @@ run_docker_sinks() {
   local allow_no_tests=false
   if [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); then
     allow_no_tests=true
+  fi
+  if { [[ $reused =~ ^[0-9]+$ ]] && ((reused > 0)); } || [[ -n $exclude_expr ]]; then
+    mkdir -p "$t3_meta_dir"
+    : >"$t3_meta_dir/docker_sinks_reused.flag"
   fi
 
   local status=0
@@ -1755,10 +1864,17 @@ run_conformance() {
     --junit "$t3_junit_dir/ts-python"
     --case-logs "$GOODFETCH_TEST_CASE_LOGS"
   )
-  if ! $nextest_t3_reused && ! $ts_python_reused; then
+  if ! $nextest_conformance_reused && ! $ts_python_reused; then
     verify_args+=(--require-case-logs)
   fi
-  if [[ -f "$t3_listings_dir/vitest.json" && -f "$t3_listings_dir/pytest.json" ]]; then
+  local missing_listings=() listing_file
+  for listing_file in vitest.json pytest.json; do
+    [[ -f "$t3_listings_dir/$listing_file" ]] || missing_listings+=("$listing_file")
+  done
+  if ((${#missing_listings[@]} > 0)); then
+    echo "error: T3 conformance verification failed closed: missing expected listing JSON file(s) in $t3_listings_dir: ${missing_listings[*]}" >&2
+    ((status != 0)) || status=1
+  else
     t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" "${verify_args[@]}" || {
       local vc_rc=$?
       ((status != 0)) || status=$vc_rc
@@ -1850,7 +1966,7 @@ log_fuzz_cgroup_placement() {
 }
 
 run_fuzz_stage() {
-  local stage=$1 phase_name=$2
+  local stage=$1 phase_name=$2 rc=0
   if [[ $fuzz_mode == off ]]; then
     phase_was_skipped=true
     echo "PARTIAL T3: $phase_name skipped (--fuzz=off / --skip-fuzz)"
@@ -1864,7 +1980,7 @@ run_fuzz_stage() {
       "GOODFETCH_FUZZ_MODE=$fuzz_mode" \
       "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
       "GOODFETCH_FUZZ_CORES=${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
-      "$here/fuzz-nightly.sh" "$commit"
+      "$here/fuzz-nightly.sh" "$commit" || rc=$?
   else
     T3_CMD_KILL_AFTER_S="$(phase_kill_after_seconds "$phase_name")" \
       t3_run_cmd "$(phase_timeout_seconds "$phase_name")" env \
@@ -1873,8 +1989,13 @@ run_fuzz_stage() {
       "GOODFETCH_FUZZ_STAGE=$stage" \
       "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
       "GOODFETCH_FUZZ_CORES=${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
-      "$here/fuzz-nightly.sh" --stage "$stage" "$commit"
+      "$here/fuzz-nightly.sh" --stage "$stage" "$commit" || rc=$?
   fi
+  if ((rc == 0)) && ! $interrupted && [[ $stage != build ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
+    mkdir -p "$t3_meta_dir"
+    : >"$t3_meta_dir/fuzz_passed.flag"
+  fi
+  return "$rc"
 }
 
 run_fuzz_32() {
@@ -2050,6 +2171,13 @@ run_phase() {
       echo "warning: T3 phase $name checkpoint verification failed; running fresh" >&2
     fi
     if [[ $ck_hit == true ]]; then
+      if [[ $name == lazyfs-smoke ]]; then
+        mkdir -p "$t3_meta_dir"
+        : >"$t3_meta_dir/lazyfs_smoke_reused.flag"
+      elif [[ $name == fuzz-32 || $name == fuzz-run ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
+        mkdir -p "$t3_meta_dir"
+        : >"$t3_meta_dir/fuzz_passed.flag"
+      fi
       end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
       elapsed=$(($(date -u +%s) - started))
       append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" 0 true false "" "null" "null"
@@ -2133,6 +2261,13 @@ run_single_phase() {
       echo "warning: T3 phase $name checkpoint verification failed; running fresh" >&2
     fi
     if [[ $ck_hit == true ]]; then
+      if [[ $name == lazyfs-smoke ]]; then
+        mkdir -p "$t3_meta_dir"
+        : >"$t3_meta_dir/lazyfs_smoke_reused.flag"
+      elif [[ $name == fuzz-32 || $name == fuzz-run ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
+        mkdir -p "$t3_meta_dir"
+        : >"$t3_meta_dir/fuzz_passed.flag"
+      fi
       echo "=== T3 phase $name: reused same-commit PhaseCheckpoint at $commit (restored_junit_files=$ck_restored) ==="
       write_phase_meta_file true false "null" "null" ""
       return 0
@@ -2247,6 +2382,22 @@ else
   print_phase_summary_table
 fi
 
+# Records a green fuzzing pass (`last_green_fuzz_*` and
+# `merges_since_last_green_fuzz = 0`) through the single locked `xtask` state
+# writer even when another phase failed or overall `record-green` was skipped
+# (`#4493`, D2), without modifying `last_green_commit` or `merges_since_last_green`.
+record_fuzz_green_if_eligible() {
+  if [[ -f "$t3_meta_dir/fuzz_passed.flag" ]] &&
+    ! $allow_non_main && $on_main_first_parent && ! $allow_partial &&
+    [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
+    "$here/t3-debt.sh" record-fuzz-green "$commit" \
+      --fuzz-mode "$fuzz_mode" \
+      --records "$records" \
+      --xtask "$GOODFETCH_XTASK_BIN" ||
+      echo "warning: failed to record partial green fuzz state in t3-state.json" >&2
+  fi
+}
+
 if ((verdict == 0)); then
   scope_notes=()
   refuse_record_green=false
@@ -2279,6 +2430,7 @@ if ((verdict == 0)); then
   fi
   if $refuse_record_green; then
     echo "REFUSING t3-debt record-green: partial or non-canonical T3 scope ($mode @ $commit)"
+    record_fuzz_green_if_eligible
   else
     "$here/t3-debt.sh" record-green "$commit" \
       --mode "$mode" \
@@ -2292,6 +2444,8 @@ if ((verdict == 0)); then
   echo "T3 safety net ($mode, schedule=$schedule, fuzz=$fuzz_mode, perf=$perf_mode) passed at $commit."
   exit 0
 fi
+
+record_fuzz_green_if_eligible
 
 if [[ $schedule == serial ]]; then
   echo "T3 safety net ($mode) failed at $commit; failing phases: ${failed_phases[*]:-none}" >&2

@@ -550,6 +550,9 @@ fn h2a_repeat_pytest_xdist_loadgroup_shared_seed_and_no_raw_id_clamp() {
             &id_param,
         ])
         .env("PATH", &path_env)
+        .env_remove("PYTEST_ADDOPTS")
+        .env_remove("PYTEST_PLUGINS")
+        .env_remove("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
         .env("GOODFETCH_ORDER_SEED", "424242")
         .env("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "6")
         .env_remove("GOODFETCH_PYTEST_WORKERS")
@@ -593,6 +596,9 @@ fn h2a_repeat_pytest_xdist_loadgroup_shared_seed_and_no_raw_id_clamp() {
             &id_unparam,
         ])
         .env("PATH", &path_env)
+        .env_remove("PYTEST_ADDOPTS")
+        .env_remove("PYTEST_PLUGINS")
+        .env_remove("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
         .env("H2A_SKIP_EXEC", "1")
         .env("GOODFETCH_ORDER_SEED", "424242")
         .env("GOODFETCH_PYTEST_WORKERS", "3")

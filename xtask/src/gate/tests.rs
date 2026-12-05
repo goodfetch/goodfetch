@@ -5495,6 +5495,24 @@ case "${{1:-}}" in
   quarantine)
     printf '{{"nextest":[],"vitest":[],"playwright":[],"pytest":[]}}\n'
     ;;
+  journeys)
+    if [[ ${{2:-}} == listings ]]; then
+      out_dir=""
+      shift 2
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --out) out_dir=$2; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [[ -n $out_dir ]]; then
+        mkdir -p "$out_dir"
+        printf '{{}}\n' >"$out_dir/nextest.json"
+        printf '[]\n' >"$out_dir/vitest.json"
+        printf '{{"tests":[]}}\n' >"$out_dir/pytest.json"
+      fi
+    fi
+    ;;
   gate)
     case "${{2:-}}" in
       host-check) printf 'cores=4\nmemory_high_gb=8\n' ;;
@@ -5509,6 +5527,7 @@ case "${{1:-}}" in
           phase-plan) printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n' ;;
           phase-record) printf 'recorded=true\n' ;;
           record-green) printf 'recorded-green\n' ;;
+          record-fuzz-green) printf 'recorded-fuzz-green\n' ;;
         esac
         ;;
     esac

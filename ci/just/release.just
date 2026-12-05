@@ -80,16 +80,20 @@ release-ci cells="all" commit="":
       exit 2
     fi
     repository=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
-    before=$(gh run list --workflow "$workflow" --branch "$branch" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // 0')
-    gh workflow run "$workflow" --ref "$branch" -f cells="{{ cells }}" -f commit="$commit"
-    run=$before
+    dispatch_token="rc-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$RANDOM")"
+    gh workflow run "$workflow" --ref "$branch" \
+      -f cells="{{ cells }}" \
+      -f commit="$commit" \
+      -f dispatch_token="$dispatch_token"
+    run=""
     for _ in $(seq 60); do
       sleep 2
-      run=$(gh run list --workflow "$workflow" --branch "$branch" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // 0')
-      [[ "$run" != "$before" ]] && break
+      run=$(gh run list --workflow "$workflow" --branch "$branch" --event workflow_dispatch --limit 20 --json databaseId,displayTitle \
+        | jq -r --arg token "[$dispatch_token]" '[.[] | select((.displayTitle // "") | contains($token))][0].databaseId // empty')
+      [[ -n "$run" ]] && break
     done
-    if [[ "$run" == "$before" ]]; then
-      echo "error: the dispatched run did not appear within two minutes" >&2
+    if [[ -z "$run" ]]; then
+      echo "error: the dispatched run ($dispatch_token) did not appear within two minutes" >&2
       exit 2
     fi
     echo "Release run $run on $branch, cells {{ cells }}."
@@ -103,8 +107,16 @@ release-ci cells="all" commit="":
     # none passes unnoticed.
     [[ -n "$commit" ]] || commit=$(gh run view "$run" --json headSha --jq .headSha)
     echo "Commit $commit across its dispatches:"
-    GITHUB_TOKEN=$(gh auth token) {{ _xtask }} release-suite verdict \
-      --repository "$repository" --commit "$commit" && echo "Every cell is green on $commit." || true
+    verdict_status=0
+    if GITHUB_TOKEN=$(gh auth token) {{ _xtask }} release-suite verdict \
+      --repository "$repository" --commit "$commit"; then
+      echo "Every cell is green on $commit."
+    else
+      verdict_status=$?
+    fi
+    if ((status == 0 && verdict_status != 0)); then
+      status=$verdict_status
+    fi
     exit "$status"
 
 # The Kennel's part of a release (ADRs 0039, 0094 and 0141), on macOS, in

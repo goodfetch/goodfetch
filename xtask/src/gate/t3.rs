@@ -377,6 +377,26 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = DEFAULT_MERGE_THRESHOLD)]
         threshold: u64,
     },
+    /// Records a green `T3` fuzzing pass (`last_green_fuzz_*` and
+    /// `merges_since_last_green_fuzz = 0`) at `--commit` without modifying
+    /// overall `T3` `last_green_commit` or `merges_since_last_green` (`#4493`).
+    RecordFuzzGreen {
+        /// Shared gate records directory (holds `t3-state.json`).
+        #[arg(long)]
+        records: PathBuf,
+        /// Full commit SHA whose fuzzing pass succeeded.
+        #[arg(long)]
+        commit: String,
+        /// Fuzzing mode that passed (`quick` or `deep`; `off` and `replay` are rejected).
+        #[arg(long, value_enum)]
+        fuzz_mode: FuzzMode,
+        /// UTC timestamp of completion (defaults to current UTC second).
+        #[arg(long)]
+        now: Option<String>,
+        /// Alert threshold (`K`, default 10).
+        #[arg(long, default_value_t = DEFAULT_MERGE_THRESHOLD)]
+        threshold: u64,
+    },
     /// Prints the last green `T3` commit SHA (empty if none recorded yet).
     LastGreen {
         /// Shared gate records directory (holds `t3-state.json`).
@@ -541,6 +561,29 @@ pub(crate) fn record_green(
     })
 }
 
+/// Records a green `T3` fuzzing pass (`quick` or `deep`) at `commit` under the
+/// shared `t3-state.json` advisory lock (`#4493`), resetting
+/// `merges_since_last_green_fuzz = 0` and updating `last_green_fuzz_*` without
+/// touching `last_green_commit`, `last_green_at`, `merges_since_last_green`, or
+/// `last_mode`.
+pub(crate) fn record_fuzz_green(
+    state_path: &Path,
+    commit: &str,
+    fuzz_tier: FuzzTier,
+    now: &str,
+    threshold: u64,
+) -> Result<DebtReport> {
+    with_state_lock(state_path, || {
+        let mut state = load_state(state_path)?;
+        state.last_green_fuzz_commit = Some(commit.to_owned());
+        state.last_green_fuzz_at = Some(now.to_owned());
+        state.last_green_fuzz_tier = Some(fuzz_tier);
+        state.merges_since_last_green_fuzz = 0;
+        save_state(state_path, &state)?;
+        Ok(debt_report(&state, None, None, threshold))
+    })
+}
+
 fn git_first_parent_merges(root: &Path, since_commit: &str, git_ref: &str) -> Option<u64> {
     if !git::succeeds(
         root,
@@ -612,6 +655,29 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             let fuzz_tier = fuzz_mode.and_then(FuzzMode::green_tier);
             let report =
                 record_green(&state_path, &commit, mode, fuzz_tier, &timestamp, threshold)?;
+            output::line(&report.summary_line());
+        }
+        Command::RecordFuzzGreen {
+            records,
+            commit,
+            fuzz_mode,
+            now,
+            threshold,
+        } => {
+            let Some(tier) = fuzz_mode.green_tier() else {
+                anyhow::bail!(
+                    "record-fuzz-green requires --fuzz-mode `quick` or `deep` (got `{}`)",
+                    match fuzz_mode {
+                        FuzzMode::Off => "off",
+                        FuzzMode::Replay => "replay",
+                        FuzzMode::Quick => "quick",
+                        FuzzMode::Deep => "deep",
+                    }
+                );
+            };
+            let state_path = state_path_in(&environment.path(&records));
+            let timestamp = now.unwrap_or_else(utc_now_iso);
+            let report = record_fuzz_green(&state_path, &commit, tier, &timestamp, threshold)?;
             output::line(&report.summary_line());
         }
         Command::LastGreen { records } => {
@@ -2492,6 +2558,123 @@ mod tests {
             disjoint.last_green_fuzz_commit.as_deref(),
             Some("2222222222222222222222222222222222222222")
         );
+    }
+
+    #[test]
+    fn record_fuzz_green_updates_fuzz_debt_without_touching_overall_t3_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(STATE_FILE_NAME);
+
+        let initial = record_green(
+            &state_path,
+            "1111111111111111111111111111111111111111",
+            T3Mode::QuietWindow,
+            Some(FuzzTier::Quick),
+            "2026-12-01T00:00:00Z",
+            10,
+        )
+        .expect("initial quiet-window green");
+        assert_eq!(initial.merges, 0);
+        assert_eq!(initial.fuzz_merges, 0);
+
+        let _ = record_merge(&state_path, 10).expect("merge 1");
+        let after_merges = record_merge(&state_path, 10).expect("merge 2");
+        assert_eq!(after_merges.merges, 2);
+        assert_eq!(after_merges.fuzz_merges, 2);
+
+        let fuzz_only = record_fuzz_green(
+            &state_path,
+            "3333333333333333333333333333333333333333",
+            FuzzTier::Deep,
+            "2026-12-03T00:00:00Z",
+            10,
+        )
+        .expect("record fuzz green");
+        assert_eq!(
+            fuzz_only.last_green_commit.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(fuzz_only.merges, 2);
+        assert_eq!(
+            fuzz_only.last_green_fuzz_commit.as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
+        assert_eq!(fuzz_only.last_green_fuzz_tier, Some(FuzzTier::Deep));
+        assert_eq!(fuzz_only.fuzz_merges, 0);
+
+        let persisted = load_state(&state_path).expect("reload state");
+        assert_eq!(
+            persisted.last_green_at.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+        assert_eq!(persisted.last_mode.as_deref(), Some("quiet-window"));
+        assert_eq!(
+            persisted.last_green_fuzz_at.as_deref(),
+            Some("2026-12-03T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn record_green_cli_fuzz_only_rejects_off_and_replay_and_preserves_t3_debt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let state_path = state_path_in(&records);
+        let mut env = Environment::of(&[]);
+        env.root = dir.path().to_path_buf();
+        let _ = record_green(
+            &state_path,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            T3Mode::QuietWindow,
+            None,
+            "2026-12-01T00:00:00Z",
+            10,
+        )
+        .expect("seed state");
+        let _ = record_merge(&state_path, 10).expect("merge 1");
+
+        for invalid_mode in [FuzzMode::Off, FuzzMode::Replay] {
+            let err = run(
+                Command::RecordFuzzGreen {
+                    records: records.clone(),
+                    commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                    fuzz_mode: invalid_mode,
+                    now: Some("2026-12-04T00:00:00Z".to_owned()),
+                    threshold: 10,
+                },
+                &env,
+            )
+            .expect_err("record-fuzz-green must reject off/replay");
+            assert!(
+                err.to_string().contains("record-fuzz-green"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let code = run(
+            Command::RecordFuzzGreen {
+                records: records.clone(),
+                commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                fuzz_mode: FuzzMode::Quick,
+                now: Some("2026-12-04T00:00:00Z".to_owned()),
+                threshold: 10,
+            },
+            &env,
+        )
+        .expect("record-fuzz-green quick should succeed");
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let state = load_state(&state_path).expect("load state");
+        assert_eq!(
+            state.last_green_commit.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(state.merges_since_last_green, 1);
+        assert_eq!(
+            state.last_green_fuzz_commit.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(state.last_green_fuzz_tier, Some(FuzzTier::Quick));
+        assert_eq!(state.merges_since_last_green_fuzz, 0);
     }
 
     #[test]

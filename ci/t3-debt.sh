@@ -11,6 +11,7 @@
 #   ci/t3-debt.sh status [--xtask <path>] [--ref origin/main] [--records <dir>] [--threshold 10]
 #   ci/t3-debt.sh record-merge [--xtask <path>] [--records <dir>] [--threshold 10]
 #   ci/t3-debt.sh record-green <commit> [--xtask <path>] [--mode quiet-window|disjoint-cores] [--fuzz-mode off|replay|quick|deep] [--records <dir>] [--threshold 10]
+#   ci/t3-debt.sh record-fuzz-green <commit> --fuzz-mode quick|deep [--xtask <path>] [--records <dir>] [--threshold 10]
 #   ci/t3-debt.sh last-green [--xtask <path>] [--records <dir>]
 set -euo pipefail
 
@@ -27,8 +28,8 @@ fuzz_mode_set=false
 commit=""
 explicit_xtask=""
 
-if [[ $cmd == record-green ]]; then
-  commit=${1:?record-green requires <commit>}
+if [[ $cmd == record-green || $cmd == record-fuzz-green ]]; then
+  commit=${1:?$cmd requires <commit>}
   shift
 fi
 
@@ -76,6 +77,11 @@ if [[ -x $xtask_bin && -z ${GOODFETCH_T3_SHELL_ONLY:-} ]]; then
       ;;
     record-green)
       args=(gate t3 record-green --records "$records" --commit "$commit" --mode "$mode" --threshold "$threshold")
+      [[ -z $fuzz_mode ]] || args+=(--fuzz-mode "$fuzz_mode")
+      exec "$xtask_bin" "${args[@]}"
+      ;;
+    record-fuzz-green)
+      args=(gate t3 record-fuzz-green --records "$records" --commit "$commit" --threshold "$threshold")
       [[ -z $fuzz_mode ]] || args+=(--fuzz-mode "$fuzz_mode")
       exec "$xtask_bin" "${args[@]}"
       ;;
@@ -263,6 +269,28 @@ case "$cmd" in
       fuzz_tier="$fuzz_mode"
       fuzz_merges=0
     fi
+    write_state "$last_commit" "$last_at" "$merges" "$last_mode" "$fuzz_commit" "$fuzz_at" "$fuzz_tier" "$fuzz_merges"
+    release_state_lock
+    print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
+    ;;
+  record-fuzz-green)
+    if [[ $fuzz_mode != quick && $fuzz_mode != deep ]]; then
+      echo "error: record-fuzz-green requires --fuzz-mode \`quick\` or \`deep\`" >&2
+      exit 2
+    fi
+    acquire_state_lock
+    trap release_state_lock EXIT
+    validate_state_file "$state_file"
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    last_commit=$(read_field last_green_commit "$state_file")
+    last_at=$(read_field last_green_at "$state_file")
+    last_mode=$(read_field last_mode "$state_file")
+    merges=$(read_field merges_since_last_green "$state_file")
+    [[ $merges =~ ^[0-9]+$ ]] || merges=0
+    fuzz_commit="$commit"
+    fuzz_at="$now"
+    fuzz_tier="$fuzz_mode"
+    fuzz_merges=0
     write_state "$last_commit" "$last_at" "$merges" "$last_mode" "$fuzz_commit" "$fuzz_at" "$fuzz_tier" "$fuzz_merges"
     release_state_lock
     print_debt "$merges" "$fuzz_merges" "$fuzz_tier"

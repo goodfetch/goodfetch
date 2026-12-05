@@ -1558,6 +1558,24 @@ case "${1:-}" in
       fi
     fi
     ;;
+  journeys)
+    if [[ ${2:-} == listings ]]; then
+      out_dir=""
+      shift 2
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --out) out_dir=$2; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [[ -n $out_dir && ${TEST_SKIP_LISTING_WRITES:-0} != 1 ]]; then
+        mkdir -p "$out_dir"
+        printf '{}\n' >"$out_dir/nextest.json"
+        printf '[]\n' >"$out_dir/vitest.json"
+        printf '{"tests":[]}\n' >"$out_dir/pytest.json"
+      fi
+    fi
+    ;;
   gate)
     case "${2:-}" in
       host-check) printf 'cores=4\nmemory_high_gb=8\n' ;;
@@ -1569,8 +1587,19 @@ case "${1:-}" in
         ;;
       t3)
         case "${3:-}" in
-          phase-plan) printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n' ;;
+          phase-plan)
+            if [[ -n ${TEST_NEXTEST_PHASE_PLAN_OUT:-} && " $* " == *" --phase nextest-t3 "* ]]; then
+              printf '%b\n' "$TEST_NEXTEST_PHASE_PLAN_OUT"
+            else
+              printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n'
+            fi
+            ;;
           phase-record) printf 'recorded=true\n' ;;
+          verify-journeys | verify-conformance)
+            if [[ -n ${TEST_XTASK_VERIFY_LOG:-} ]]; then
+              printf '%s\n' "$*" >>"$TEST_XTASK_VERIFY_LOG"
+            fi
+            ;;
         esac
         ;;
     esac
@@ -2401,4 +2430,164 @@ fn w2a_inphase_parallelism_and_timeout_headroom_contracts() {
     let base_path = std::env::var("PATH").unwrap_or_default();
     assert_t3_runtime_timeout_headroom(&base_path);
     assert_formal_simulation_worker_pool(repo_root, &base_path);
+}
+
+#[test]
+fn t3_n12_per_carrier_reuse_preserves_verification_and_missing_listings_fail_closed() {
+    let fx = setup_t3_harness_fixture();
+    let verify_log = fx.root.join("verify-calls.log");
+
+    // 1. Partial reuse of an unrelated crate (`reused=1`, all Journey and
+    //    Conformance producers present in `missing_targets`) must keep BOTH
+    //    `--require-result-documents` and `--require-case-logs` enabled.
+    let out_unrelated = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_XTASK_VERIFY_LOG", &verify_log.display().to_string()),
+            (
+                "TEST_NEXTEST_PHASE_PLAN_OUT",
+                "action=run\\nreused=1\\nmissing_crates=goodfetch-collie goodfetch-foxhound goodfetch-conformance goodfetch-collie-client\\nmissing_targets=goodfetch-collie::it goodfetch-foxhound::it goodfetch-conformance::it goodfetch-collie-client::it\\nresume_exclude_expr=\\nreason=partial",
+            ),
+        ],
+    );
+    assert!(
+        out_unrelated.status.success(),
+        "unrelated partial reuse run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_unrelated.stdout),
+        String::from_utf8_lossy(&out_unrelated.stderr)
+    );
+    let calls = std::fs::read_to_string(&verify_log).unwrap();
+    assert!(
+        calls.contains("verify-journeys") && calls.contains("--require-result-documents"),
+        "fresh journey producers must keep --require-result-documents:\n{calls}"
+    );
+    assert!(
+        calls.contains("verify-conformance") && calls.contains("--require-case-logs"),
+        "fresh conformance producers must keep --require-case-logs:\n{calls}"
+    );
+
+    // 2. Reusing `goodfetch-conformance::it` (absent from `missing_targets`)
+    //    disables `--require-result-documents` while keeping `--require-case-logs`
+    //    because all client conformance case-log producers ran fresh.
+    let _ = std::fs::remove_file(&verify_log);
+    let out_journey_reused = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_XTASK_VERIFY_LOG", &verify_log.display().to_string()),
+            (
+                "TEST_NEXTEST_PHASE_PLAN_OUT",
+                "action=run\\nreused=1\\nmissing_crates=goodfetch-collie goodfetch-foxhound goodfetch-collie-client\\nmissing_targets=goodfetch-collie::it goodfetch-foxhound::it goodfetch-collie-client::it\\nresume_exclude_expr=\\nreason=partial",
+            ),
+        ],
+    );
+    assert!(
+        out_journey_reused.status.success(),
+        "partial journey reuse run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_journey_reused.stdout),
+        String::from_utf8_lossy(&out_journey_reused.stderr)
+    );
+    let calls_partial = std::fs::read_to_string(&verify_log).unwrap();
+    assert!(
+        calls_partial.contains("verify-journeys")
+            && !calls_partial.contains("--require-result-documents"),
+        "reused journey producer should omit --require-result-documents:\n{calls_partial}"
+    );
+    assert!(
+        calls_partial.contains("verify-conformance")
+            && calls_partial.contains("--require-case-logs"),
+        "fresh client conformance producers must keep --require-case-logs:\n{calls_partial}"
+    );
+
+    // 3. Missing listing JSON files must fail closed with clear diagnostics
+    //    instead of silently skipping verify-journeys / verify-conformance.
+    let _ = std::fs::remove_file(&verify_log);
+    let out_missing = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_XTASK_VERIFY_LOG", &verify_log.display().to_string()),
+            ("TEST_SKIP_LISTING_WRITES", "1"),
+        ],
+    );
+    assert!(
+        !out_missing.status.success(),
+        "missing listing JSON files must fail closed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_missing.stdout),
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_missing.stdout),
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    assert!(
+        combined.contains("missing expected listing JSON file(s)"),
+        "expected fail-closed listing diagnostic:\n{combined}"
+    );
+}
+
+#[test]
+fn formal_simulation_forwards_quarantine_skips_from_env_file() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let (sim_dir, sim_bin, _fake_nextest, _seeds_log) = setup_formal_simulation_fixture(repo_root);
+    let sim_root = sim_dir.path();
+    std::fs::create_dir_all(sim_root.join("ci")).unwrap();
+    #[cfg(unix)]
+    for script in ["nextest-skips.sh", "os-services.sh"] {
+        std::os::unix::fs::symlink(
+            repo_root.join("ci").join(script),
+            sim_root.join("ci").join(script),
+        )
+        .unwrap();
+    }
+    let args_log = sim_root.join("nextest-args.log");
+    let capture_nextest = sim_bin.join("cargo-nextest-args");
+    std::fs::write(
+        &capture_nextest,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&capture_nextest);
+
+    let quarantine_file = sim_root.join("quarantine.json");
+    std::fs::write(
+        &quarantine_file,
+        r#"{"nextest":["--","--skip","simulation::quarantined_case"],"vitest":[],"playwright":[],"pytest":[]}"#,
+    )
+    .unwrap();
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let sim_path = format!("{}:{base_path}", sim_bin.display());
+    let out = Command::new("just")
+        .current_dir(sim_root)
+        .arg("simulation")
+        .env("PATH", &sim_path)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &capture_nextest)
+        .env("GOODFETCH_TEST_QUARANTINE_FILE", &quarantine_file)
+        .env("GOODFETCH_SIMULATION_JOBS", "2")
+        .env_remove("GOODFETCH_SWARM_T3")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "just simulation with quarantine file failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert_eq!(
+        logged.lines().count(),
+        16,
+        "expected 16 seed runs:\n{logged}"
+    );
+    assert!(
+        logged
+            .lines()
+            .all(|line| line.contains("-- --skip simulation::quarantined_case")),
+        "every simulation seed must receive quarantine skip args:\n{logged}"
+    );
 }

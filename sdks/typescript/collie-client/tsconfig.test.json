@@ -1,0 +1,11 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "skipLibCheck": false,
+    "allowImportingTsExtensions": true,
+    "lib": ["es2024", "dom"],
+    "types": ["node"]
+  },
+  "include": ["src", "tests"]
+}

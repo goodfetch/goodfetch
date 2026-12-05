@@ -51,6 +51,7 @@ mod repeat;
 mod scan;
 mod subblock_resume;
 mod sweep_target;
+mod t3_scheduler;
 mod t3_triage;
 mod test_health;
 mod test_recipe;

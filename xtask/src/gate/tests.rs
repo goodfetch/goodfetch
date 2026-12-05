@@ -4771,7 +4771,7 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
         BudgetOverrides::default(),
     );
     let expected_quiet_budget = format!(
-        "fail-fast=false, cores={}, memory_high={}G",
+        "fail-fast=false, schedule=serial, cores={}, memory_high={}G",
         expected_quiet.allocated_cpus, expected_quiet.memory_high_gib
     );
     assert!(
@@ -4790,7 +4790,7 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
         BudgetOverrides::default(),
     );
     let expected_budget = format!(
-        "fail-fast=false, cores={}, memory_high={}G",
+        "fail-fast=false, schedule=serial, cores={}, memory_high={}G",
         expected_disjoint.allocated_cpus, expected_disjoint.memory_high_gib
     );
     assert!(
@@ -4990,7 +4990,7 @@ fn t3_preflight_honors_explicit_overrides() {
     let expected_cores = capacity.total_cpus.min(4);
     assert!(
         stdout.contains(&format!(
-            "fail-fast=false, cores={expected_cores}, memory_high=16G"
+            "fail-fast=false, schedule=serial, cores={expected_cores}, memory_high=16G"
         )),
         "expected T3 overrides in:\n{stdout}"
     );

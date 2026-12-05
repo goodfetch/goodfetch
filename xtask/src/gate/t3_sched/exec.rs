@@ -369,6 +369,94 @@ fn is_scope_active(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Extracts the leaf `--user` systemd `.scope` unit name from a Linux
+/// `/proc/self/cgroup` snapshot (`0::.../user@<uid>.service/.../<name>.scope`).
+///
+/// Rejects system-manager scopes such as `session-*.scope` (no `/user@`
+/// ancestor) and non-scope units so `BindsTo=` is never attached to a unit
+/// unknown to `systemd --user`.
+pub(super) fn parse_user_scope_unit_from_proc_cgroup(text: &str) -> Option<String> {
+    let path = text
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)?;
+    if !path.contains("/user@") {
+        return None;
+    }
+    let leaf = path.rsplit('/').find(|seg| !seg.is_empty())?;
+    if !leaf.ends_with(".scope") || leaf.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(leaf.to_owned())
+}
+
+fn detect_parent_user_scope_unit() -> Option<String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_cg = std::env::var_os("GATE_PROC_CGROUP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/proc/self/cgroup"));
+        let text = std::fs::read_to_string(&proc_cg).ok()?;
+        let unit = parse_user_scope_unit_from_proc_cgroup(&text)?;
+        is_scope_active(&unit).then_some(unit)
+    }
+}
+
+fn scope_lingering_pids(unit: &str) -> Vec<u32> {
+    let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show", "--property=ControlGroup", "--value", unit])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if rel.is_empty() {
+        return Vec::new();
+    }
+    let cg_root = std::env::var_os("GATE_CGROUP_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+    let cg_procs = cg_root
+        .join(rel.trim_start_matches('/'))
+        .join("cgroup.procs");
+    std::fs::read_to_string(&cg_procs)
+        .ok()
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn reap_lingering_scope_after_exit(phase: &str, unit: &str) {
+    if !is_scope_active(unit) {
+        return;
+    }
+    let pids = scope_lingering_pids(unit);
+    let pid_summary = if pids.is_empty() {
+        "none reported".to_owned()
+    } else {
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    output::error(&format!(
+        "warning: T3 scope {unit} for phase {phase} still active after exit (lingering PIDs: {pid_summary}); killing scope"
+    ));
+    kill_scope_unit(unit);
+}
+
 type CachedHostMetrics = (Instant, Option<u64>, Option<u64>, Option<u64>);
 
 struct HostResourceProbe {
@@ -528,6 +616,7 @@ struct SystemdPhaseRunner {
     perf_mode: PerfScope,
     effective_schedule: ScheduleMode,
     slice: String,
+    parent_scope_unit: Option<String>,
     no_resume: bool,
     last_green: Option<String>,
     gate_vars: String,
@@ -589,13 +678,23 @@ impl SystemdPhaseRunner {
                 &format!("--slice={}", self.slice),
                 &format!("--unit={unit}"),
                 "-p",
+                "CollectMode=inactive-or-failed",
+                "-p",
                 &format!("AllowedCPUs={}", grant.cpus.format_spec()),
                 "-p",
                 "MemoryAccounting=yes",
                 "-p",
                 &format!("MemoryHigh={}", grant.memory_high.systemd_value()),
-                "--",
             ]);
+            if let Some(ref parent) = self.parent_scope_unit {
+                c.args([
+                    "-p",
+                    &format!("BindsTo={parent}"),
+                    "-p",
+                    &format!("After={parent}"),
+                ]);
+            }
+            c.arg("--");
             c.arg(&self.phase_runner);
             c.args(&runner_args);
             (c, Some(unit))
@@ -1174,9 +1273,12 @@ fn spawn_logged(
         message: format!("spawning T3 phase {phase}: {err}"),
     })?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
-    active.register(phase, pgid, unit_name, grace);
+    active.register(phase, pgid, unit_name.clone(), grace);
     let status = wait_child(&mut child, phase)?;
     active.unregister(phase);
+    if let Some(ref unit) = unit_name {
+        reap_lingering_scope_after_exit(phase, unit);
+    }
     Ok(status)
 }
 
@@ -1268,7 +1370,7 @@ fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
         message: format!("spawning T3 phase {phase}: {err}"),
     })?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
-    active.register(phase, pgid, unit_name, grace);
+    active.register(phase, pgid, unit_name.clone(), grace);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1297,6 +1399,9 @@ fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
         });
         let waited = wait_child(&mut child, phase);
         active.unregister(phase);
+        if let Some(ref unit) = unit_name {
+            reap_lingering_scope_after_exit(phase, unit);
+        }
         drain_tee_threads(handles, &done, spawned, active.is_terminating());
         let _ = tx.send(TeeSignal::ChildExited);
         waited
@@ -1873,6 +1978,10 @@ fn build_systemd_runner(
     let grace_override = parse_optional_u64_env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS")?
         .map(Duration::from_millis);
 
+    let parent_scope_unit = (plan.effective_schedule != ScheduleMode::Serial)
+        .then(detect_parent_user_scope_unit)
+        .flatten();
+
     Ok(SystemdPhaseRunner {
         root: root.to_path_buf(),
         target_dir: args.target_dir.clone(),
@@ -1884,6 +1993,7 @@ fn build_systemd_runner(
         perf_mode: plan.perf_mode,
         effective_schedule: plan.effective_schedule,
         slice: plan.slice.clone(),
+        parent_scope_unit,
         no_resume: no_resume_enabled(args.no_resume, environment),
         last_green: args.last_green.clone(),
         gate_vars,

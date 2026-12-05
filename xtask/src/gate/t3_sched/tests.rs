@@ -1001,3 +1001,28 @@ fn ensure_valid_commit_label_handles_multibyte_utf8_safely() {
     );
     assert_eq!(super::ensure_valid_commit_label("short"), "short");
 }
+
+#[test]
+fn parse_user_scope_unit_extracts_only_user_manager_scopes() {
+    use super::exec::parse_user_scope_unit_from_proc_cgroup;
+
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/goodfetch-gate-42.scope\n"
+        ),
+        Some("goodfetch-gate-42.scope".to_owned())
+    );
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/session-1108.scope\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/worker.service\n"
+        ),
+        None
+    );
+    assert_eq!(parse_user_scope_unit_from_proc_cgroup("0::/\n"), None);
+}

@@ -1589,3 +1589,116 @@ fn constrained_t3_exports_docs_axe_separate_to_avoid_duplicating_ts_python_axe_s
         "expected constrained.sh --t3 to export GOODFETCH_DOCS_AXE_SEPARATE=1, got:\n{env_txt}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn post_phase_scope_reaping_and_parent_bindsto_lifecycle() {
+    let fx = setup_scheduler_fixture();
+    let systemd_log = fx.root.join("systemd-run.log");
+    let systemctl_log = fx.root.join("systemctl.log");
+    let cg_root = fx.root.join("fake-cg");
+    let lingering_cg =
+        cg_root.join("user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/lingering");
+    std::fs::create_dir_all(&lingering_cg).unwrap();
+    std::fs::write(lingering_cg.join("cgroup.procs"), "424242\n424243\n").unwrap();
+    let proc_cg = fx.root.join("proc-cgroup");
+    std::fs::write(
+        &proc_cg,
+        "0::/user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/goodfetch-parent-99.scope\n",
+    )
+    .unwrap();
+
+    write_executable(
+        &fx.stand_in.join("systemd-run"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             while [[ $# -gt 0 ]]; do\n\
+               if [[ $1 == -- ]]; then shift; break; fi\n\
+               shift\n\
+             done\n\
+             exec \"$@\"\n",
+            log = systemd_log.display(),
+        ),
+    );
+    write_executable(
+        &fx.stand_in.join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >>\"{log}\"\n\
+             if [[ $2 == is-active ]]; then\n\
+               unit=$4\n\
+               if [[ $unit == goodfetch-parent-99.scope || $unit == *constrained-shuffled.scope ]]; then\n\
+                 exit 0\n\
+               fi\n\
+               exit 3\n\
+             fi\n\
+             if [[ $2 == show ]]; then\n\
+               printf '/user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/lingering\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            log = systemctl_log.display(),
+        ),
+    );
+    let phase_runner = fx.stand_in.join("phase-runner.sh");
+    write_executable(&phase_runner, "#!/usr/bin/env bash\nexit 0\n");
+
+    let mut cmd = schedule_command(
+        &fx,
+        &[
+            "--mode",
+            "disjoint-cores",
+            "--schedule",
+            "lanes",
+            "--fuzz-mode",
+            "off",
+            "--cpus",
+            "0-31",
+            "--mem-available-gib",
+            "100",
+            "--records",
+            fx.records.to_str().unwrap(),
+            "--commit",
+            &fx.commit,
+            "--phase-runner",
+            phase_runner.to_str().unwrap(),
+            "--xtask-bin",
+            xtask_bin().to_str().unwrap(),
+            "--no-resume",
+        ],
+    );
+    cmd.env("GATE_PROC_CGROUP", &proc_cg)
+        .env("GATE_CGROUP_ROOT", &cg_root);
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "scheduler failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let sd_txt = std::fs::read_to_string(&systemd_log).unwrap();
+    assert!(
+        sd_txt.contains("-p CollectMode=inactive-or-failed"),
+        "expected CollectMode=inactive-or-failed on systemd-run, got:\n{sd_txt}"
+    );
+    assert!(
+        sd_txt.contains("-p BindsTo=goodfetch-parent-99.scope")
+            && sd_txt.contains("-p After=goodfetch-parent-99.scope"),
+        "expected BindsTo/After parent user scope, got:\n{sd_txt}"
+    );
+
+    let sc_txt = std::fs::read_to_string(&systemctl_log).unwrap();
+    assert!(
+        sc_txt.lines().any(|l| {
+            l.starts_with("--user kill -s KILL --kill-who=all ")
+                && l.ends_with("-constrained-shuffled.scope")
+        }),
+        "expected lingering constrained-shuffled scope to be killed post-exit, got:\n{sc_txt}"
+    );
+    assert!(
+        stderr.contains("still active after exit") && stderr.contains("424242,424243"),
+        "expected warning with lingering PIDs on stderr, got:\n{stderr}"
+    );
+}

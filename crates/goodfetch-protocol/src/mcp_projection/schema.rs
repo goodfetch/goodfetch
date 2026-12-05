@@ -37,6 +37,10 @@ enum SchemaScope {
 /// operations carry `"deprecated": true`.
 #[must_use]
 pub fn input_schema_for(operation: &Operation) -> Map<String, Value> {
+    build_input_schema(operation, true)
+}
+
+fn build_input_schema(operation: &Operation, compact: bool) -> Map<String, Value> {
     let mut generator = SchemaSettings::draft2020_12().into_generator();
     let root_schema = (operation.params)(&mut generator);
     let defs = generator.definitions().clone();
@@ -56,7 +60,9 @@ pub fn input_schema_for(operation: &Operation) -> Map<String, Value> {
     }
 
     break_ref_cycles(&mut object);
-    compact_schema(&mut object);
+    if compact {
+        compact_schema(&mut object);
+    }
 
     if operation.deprecated.is_some() {
         object.insert("deprecated".to_owned(), Value::Bool(true));
@@ -1004,37 +1010,7 @@ mod tests {
     }
 
     fn uncompacted_input_schema_for(operation: &crate::catalog::Operation) -> Map<String, Value> {
-        let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
-        let root_schema = (operation.params)(&mut generator);
-        let defs = generator.definitions().clone();
-        let mut object = super::resolve_root_object(root_schema.to_value(), &defs);
-
-        if !defs.is_empty() && !object.contains_key("$defs") {
-            object.insert("$defs".to_owned(), Value::Object(defs));
-        }
-
-        for &(op_name, param) in super::OMITTED_GRANTING_PARAMS
-            .iter()
-            .chain(super::OMITTED_HANDLER_PARAMS.iter())
-        {
-            if operation.name == op_name {
-                super::strip_property(&mut object, param);
-            }
-        }
-
-        break_ref_cycles(&mut object);
-
-        if operation.deprecated.is_some() {
-            object.insert("deprecated".to_owned(), Value::Bool(true));
-        }
-        if !object.contains_key("type") {
-            object.insert("type".to_owned(), Value::String("object".to_owned()));
-        }
-        if !object.contains_key("properties") {
-            object.insert("properties".to_owned(), Value::Object(Map::new()));
-        }
-
-        object
+        super::build_input_schema(operation, false)
     }
 
     fn assert_all_refs_local_and_resolved(op_name: &str, node: &Value, defs: &Map<String, Value>) {

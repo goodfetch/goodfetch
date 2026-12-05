@@ -1641,3 +1641,222 @@ fn response_observer_counts_each_observed_body_read_and_ignores_unmatched() {
         tokio::join!(engine, connection);
     });
 }
+
+#[derive(Debug)]
+struct DetailedObservation {
+    url: String,
+    method: String,
+    request_headers: Vec<(String, String)>,
+    request_body: Option<Vec<u8>>,
+    resource_type: String,
+    is_main_frame_document: bool,
+    from_the_network: bool,
+    body: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct DocumentsOnlyObserver {
+    documents: Vec<UrlPattern>,
+    seen: mpsc::UnboundedSender<DetailedObservation>,
+}
+
+impl ResponseObserver for DocumentsOnlyObserver {
+    fn kept(&self) -> Kept {
+        Kept {
+            urls: Vec::new(),
+            byte_cap: 1024,
+        }
+    }
+
+    fn kept_documents(&self) -> Vec<UrlPattern> {
+        self.documents.clone()
+    }
+
+    fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
+        let _ = self.seen.send(DetailedObservation {
+            url: response.url.to_owned(),
+            method: response.method.to_owned(),
+            request_headers: response.request_headers.to_vec(),
+            request_body: response.request_body.map(<[u8]>::to_vec),
+            resource_type: response.resource_type.to_owned(),
+            is_main_frame_document: response.is_main_frame_document,
+            from_the_network: response.from_the_network,
+            body: body.map(<[u8]>::to_vec),
+        });
+    }
+}
+
+fn typed_network_events(
+    request_id: &str,
+    url: &str,
+    method: &str,
+    resource_type: &str,
+    frame_id: &str,
+    post_data: Option<&str>,
+) -> [Value; 3] {
+    let mut request = json!({
+        "url": url,
+        "method": method,
+        "headers": { "Accept": "text/html" },
+        "initialPriority": "VeryHigh",
+        "referrerPolicy": "strict-origin-when-cross-origin",
+    });
+    if let Some(data) = post_data {
+        request["hasPostData"] = json!(true);
+        request["postData"] = json!(data);
+    }
+    [
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": "loader-1",
+                "documentURL": url,
+                "request": request,
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": resource_type,
+                "frameId": frame_id,
+            }),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({
+                "requestId": request_id,
+                "loaderId": "loader-1",
+                "timestamp": 1.0,
+                "type": resource_type,
+                "response": {
+                    "url": url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": {},
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 16.0,
+                    "securityState": "neutral",
+                },
+                "hasExtraInfo": false,
+                "frameId": frame_id,
+            }),
+        ),
+        event(
+            "Network.loadingFinished",
+            json!({
+                "requestId": request_id,
+                "timestamp": 1.0,
+                "encodedDataLength": 16.0,
+            }),
+        ),
+    ]
+}
+
+/// An observer that keeps only main-frame documents via `kept_documents`
+/// leaves `PageBodies::wants_response_body` false for subresources, skips
+/// images and iframe documents with zero `C5.observed_body_reads`, delivers
+/// request metadata (`method`, `request_headers`, `request_body`,
+/// `is_main_frame_document`) for the main document, and drains on
+/// `flush_observer` (spec #582, #1037).
+#[test]
+fn documents_only_observer_skips_subresources_carries_request_fields_and_flushes() {
+    use goodfetch_counted_work::Row;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-docs-only".to_owned()));
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let observer = Observer::new(DocumentsOnlyObserver {
+            documents: vec![UrlPattern::glob("").expect("valid glob")],
+            seen: seen_tx,
+        });
+        let events = started_with_observer(cell.subscribe(), &driver, &live, Some(observer));
+        let work = live.run.identity.metrics().counted_work().clone();
+        assert!(events.bodies().has_response_observers());
+        assert!(
+            !events
+                .bodies()
+                .wants_response_body("https://site.test/img.png")
+        );
+
+        let check = async {
+            // 1. Main-frame document (POST with body) -> observed with full request fields.
+            events.bodies().stage(
+                "req-doc".to_owned(),
+                StagedBody::Whole(Bytes::from_static(b"<html>ok</html>")),
+            );
+            let doc = typed_network_events(
+                "req-doc",
+                "https://site.test/page",
+                "POST",
+                "Document",
+                replay::FRAME,
+                Some("hello=world"),
+            );
+            assert!(played.send(&doc).await);
+
+            // 2. Image subresource on main frame -> NOT observed (0 body reads).
+            let img = typed_network_events(
+                "req-img",
+                "https://site.test/img.png",
+                "GET",
+                "Image",
+                replay::FRAME,
+                None,
+            );
+            assert!(played.send(&img).await);
+
+            // 3. Iframe document -> NOT observed (0 body reads).
+            let mut batch = Vec::from(typed_network_events(
+                "req-iframe",
+                "https://site.test/embed",
+                "GET",
+                "Document",
+                "subframe-1",
+                None,
+            ));
+            batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
+            let mut loaded = events.listen(PageEventName::Load, false);
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+
+            // Flushing waits until the observer finishes every queued response.
+            events.flush_observer().await;
+
+            let got = seen_rx
+                .try_recv()
+                .expect("observer must receive main document");
+            assert_eq!(got.url, "https://site.test/page");
+            assert_eq!(got.method, "POST");
+            assert_eq!(
+                got.request_headers,
+                vec![("accept".to_owned(), "text/html".to_owned())]
+            );
+            assert_eq!(got.request_body, Some(b"hello=world".to_vec()));
+            assert_eq!(got.resource_type, "document");
+            assert!(got.is_main_frame_document);
+            assert!(got.from_the_network);
+            assert_eq!(got.body, Some(b"<html>ok</html>".to_vec()));
+            assert!(
+                seen_rx.try_recv().is_err(),
+                "subresources and iframes must not be observed"
+            );
+            assert_eq!(work.read(Row::ObservedBodyReads), 1);
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}

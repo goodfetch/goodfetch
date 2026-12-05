@@ -21,7 +21,9 @@ use std::sync::atomic::Ordering;
 
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt as _, StreamExt as _};
-use goodfetch_collie_client::{BoxError, ClientConnection, Error, EventStream, HandlerCall, Run};
+use goodfetch_collie_client::{
+    Answer, BoxError, ClientConnection, Error, EventStream, HandlerCall, Run,
+};
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_REQUEST_HANDLE, CRAWL_SERVE, CRAWL_START, CrawlRequestHandleParams, CrawlStartParams,
     HANDLER_FAILED, HandlerFailedDetails, LABEL_DUPLICATE, LABEL_UNHANDLED, LABEL_UNKNOWN,
@@ -38,7 +40,6 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::Foxhound;
-use crate::crawl_requests::CrawlRequests;
 use crate::sync::AtomicU64;
 
 mod context;
@@ -325,10 +326,7 @@ impl<'a> Crawl<'a> {
             return Err(error);
         }
         let run_id = run.id().clone();
-        let _forget = Forget {
-            requests: Arc::clone(&run.requests),
-            run_id: run_id.clone(),
-        };
+        let _reader = run.requests.enter(&run_id);
         let declared: Arc<[String]> = self.declared().into();
         let mut report = run.ended();
         let mut extra_serves = FuturesUnordered::new();
@@ -356,7 +354,7 @@ impl<'a> Crawl<'a> {
         };
         drop(loops);
         drop(extra_serves);
-        ended
+        ended.map(Answer::into_inner)
     }
 
     /// One serving loop polling `run.requests` and driving attempts until the
@@ -598,6 +596,7 @@ fn start_params(seeds: Vec<SeedRequest>) -> Result<CrawlStartParams, Error> {
         settings: serde_json::Map::new(),
         project: None,
         limits: Vec::new(),
+        timeout: None,
         recording: None,
         detached: false,
         group_member: None,
@@ -713,20 +712,6 @@ fn params_unread(error: &serde_json::Error) -> Error {
         &format!("its params do not read as this SDK's: {error}"),
         "Use an engine of this SDK's own version.",
     )
-}
-
-/// Gives back, once the serve of a Run or its stream of Crawl requests
-/// ends or is dropped, the Crawl requests the connection keeps aside for
-/// that Run: the engine delivers them again to the Run's next reader.
-struct Forget {
-    requests: Arc<CrawlRequests>,
-    run_id: RunId,
-}
-
-impl Drop for Forget {
-    fn drop(&mut self) {
-        self.requests.forget(&self.run_id);
-    }
 }
 
 /// The `handler_failed` of a handler of the Label `label` that panicked

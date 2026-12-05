@@ -39,6 +39,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (\`0\` when nothing matches; never raises \`target_not_unique\`; ADR 0085).",
+      "hasObjectSchema": true,
+      "name": "locator_count",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
       "hasObjectSchema": true,
       "name": "locator_dblclick",
@@ -389,6 +396,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "locator_click",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (\`0\` when nothing matches; never raises \`target_not_unique\`; ADR 0085).",
+      "hasObjectSchema": true,
+      "name": "locator_count",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -749,6 +763,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "locator_click",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (\`0\` when nothing matches; never raises \`target_not_unique\`; ADR 0085).",
+      "hasObjectSchema": true,
+      "name": "locator_count",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -1238,7 +1259,7 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": true,
     },
     {
-      "description": "Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when \`run_id\` names one; and lists the keys only the other Product honours as that Product's.",
+      "description": "Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when \`run_id\` names one, or an open Session's over its Run's and Connection's when \`session_id\` names one; and lists the keys only the other Product honours as that Product's.",
       "hasObjectSchema": true,
       "name": "config_explain",
       "operationClass": "read",
@@ -1453,6 +1474,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "locator_click",
       "operationClass": "effect",
       "readOnly": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (\`0\` when nothing matches; never raises \`target_not_unique\`; ADR 0085).",
+      "hasObjectSchema": true,
+      "name": "locator_count",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",

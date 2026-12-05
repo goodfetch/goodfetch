@@ -410,7 +410,9 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         workers: int = 1,
     ) -> AsyncCrawlRun: ...
     @overload
@@ -423,7 +425,9 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
     ) -> AsyncCrawlRun: ...
     async def start_crawl(
@@ -435,7 +439,9 @@ class AsyncFoxhound(AsyncConnection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -473,7 +479,10 @@ class AsyncFoxhound(AsyncConnection):
                 (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
+            timeout: How long the Run may last, overriding `timeout.run` for
+                this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 
@@ -512,7 +521,9 @@ class AsyncFoxhound(AsyncConnection):
             checkpoint=checkpoint,
             tags=tags,
             limits=limits,
+            timeout=timeout,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -530,6 +541,7 @@ class AsyncFoxhound(AsyncConnection):
         Raises:
             ClosedError: The Connection is closed.
         """
+        self._connection.ensure_owner("open_crawl_run")
         self._connection.ensure_open("open_crawl_run")
         return AsyncCrawlRunView(self._connection, run_id)
 
@@ -556,12 +568,13 @@ class AsyncFoxhound(AsyncConnection):
     ) -> SettingsExplanation:
         """What the Connection runs with, as `AsyncCollie.explain_settings` says.
 
-        Shows each setting's effective value, the layer that set it and the layer
-        that locked it, from the built-in defaults, the Operator policy, user
-        configuration, the project configuration given and the run layer: the
-        Connection's own settings with the run values given over them, or a live
-        Run's as it opened when `run_id` names one; and lists the keys only the
-        other Product honours as that Product's.
+        Shows each setting's effective value, the layer that set it and the
+        layer that locked it, from the built-in defaults, the Operator policy,
+        user configuration, the project configuration given and the run layer:
+        the Connection's own settings with the run values given over them, a
+        live Run's as it opened when `run_id` names one, or an open Session's
+        over its Run's and Connection's when `session_id` names one; and lists
+        the keys only the other Product honours as that Product's.
         """
         return await self._connection.explain_settings(keys)
 
@@ -876,7 +889,9 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         workers: int = 1,
     ) -> CrawlRun: ...
     @overload
@@ -889,7 +904,9 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
     ) -> CrawlRun: ...
     def start_crawl(
@@ -901,7 +918,9 @@ class Foxhound(Connection):
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
     ) -> CrawlRun:
@@ -939,7 +958,10 @@ class Foxhound(Connection):
                 (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
+            timeout: How long the Run may last, overriding `timeout.run` for
+                this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 
@@ -966,7 +988,9 @@ class Foxhound(Connection):
             checkpoint=checkpoint,
             tags=None if tags is None else list(tags),
             limits=limits,
+            timeout=timeout,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -1023,12 +1047,13 @@ class Foxhound(Connection):
     ) -> SettingsExplanation:
         """What the Connection runs with, as `Collie.explain_settings` says.
 
-        Shows each setting's effective value, the layer that set it and the layer
-        that locked it, from the built-in defaults, the Operator policy, user
-        configuration, the project configuration given and the run layer: the
-        Connection's own settings with the run values given over them, or a live
-        Run's as it opened when `run_id` names one; and lists the keys only the
-        other Product honours as that Product's.
+        Shows each setting's effective value, the layer that set it and the
+        layer that locked it, from the built-in defaults, the Operator policy,
+        user configuration, the project configuration given and the run layer:
+        the Connection's own settings with the run values given over them, a
+        live Run's as it opened when `run_id` names one, or an open Session's
+        over its Run's and Connection's when `session_id` names one; and lists
+        the keys only the other Product honours as that Product's.
         """
         explaining = functools.partial(
             self._connection.explain_settings, None if keys is None else list(keys)

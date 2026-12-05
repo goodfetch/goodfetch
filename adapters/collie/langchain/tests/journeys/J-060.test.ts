@@ -51,11 +51,12 @@ test(
         });
 
         await run.step(STEP_READ_EFFECT, async () => {
-          if (tools === undefined) {
+          if (collie === undefined || tools === undefined) {
             throw new TypeError("tools not initialized");
           }
           let pageId = "";
           let turn = 0;
+          let clickPayload: Record<string, unknown> | undefined;
           const model = new ScriptedToolChatModel((messages) => {
             turn += 1;
             const payload = parseLastToolPayload(messages);
@@ -162,6 +163,7 @@ test(
                 ],
               });
             }
+            clickPayload = payload;
             return new AIMessage({ content: "read-and-effect-ok" });
           });
 
@@ -172,6 +174,13 @@ test(
                 "Read the product page fields and click #target once on the interactive page.",
               ),
             ],
+          });
+          expect(clickPayload).toMatchObject({ ok: true });
+          // `actionability/1` posts its click Effect asynchronously via `fetch('/effects')`
+          // and writes `#done` only after the Proving ground records the Effect and answers.
+          // Wait for `#done` before `STEP_FAIL_RECOVER` runs `run_finish` and closes the browser.
+          await collie.call("locator.wait_for", {
+            locator: { page_id: pageId, selector: "#done:not(:empty)" },
           });
         });
 

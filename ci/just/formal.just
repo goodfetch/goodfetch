@@ -164,7 +164,7 @@ simulation:
     if [[ -n ${GOODFETCH_SIMULATION_JOBS:-} && ${GOODFETCH_SIMULATION_JOBS} =~ ^[1-9][0-9]*$ ]]; then
       sim_jobs="$GOODFETCH_SIMULATION_JOBS"
     else
-      sim_jobs=$((total_threads / 4))
+      sim_jobs=$((total_threads / 3))
       ((sim_jobs >= 4)) || sim_jobs=4
       ((sim_jobs <= 8)) || sim_jobs=8
     fi

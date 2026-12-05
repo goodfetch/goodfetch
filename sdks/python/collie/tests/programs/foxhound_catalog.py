@@ -45,6 +45,34 @@ LISTING_FIELDS = {
 }
 """What a listing page's handler reads: each product's fields, and the Next link."""
 
+PRODUCT_FIELDS: dict[str, PageField] = {
+    "id": PageField.model_validate(
+        {
+            "locator": {"kind": "css", "selector": "article.product"},
+            "attribute": "data-id",
+        }
+    ),
+    "name": PageField.model_validate(
+        {"locator": {"kind": "css", "selector": "article.product h1.name"}}
+    ),
+    "price": PageField.model_validate(
+        {
+            "locator": {"kind": "css", "selector": "article.product span.price"},
+            "attribute": "data-price",
+        }
+    ),
+}
+"""Fields read from a `catalog/2` single-product page."""
+
+
+def product_record(read: PageRead) -> JSONObject:
+    """Extracts a single product Record from a `catalog/2` page read."""
+    return {
+        "id": str(read.values.get("id") or ""),
+        "name": str(read.values.get("name") or ""),
+        "price": str(read.values.get("price") or ""),
+    }
+
 
 class AsyncCatalog:
     """The catalog's crawl, its handler an `async def` function."""

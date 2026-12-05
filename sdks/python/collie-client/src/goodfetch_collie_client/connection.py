@@ -516,7 +516,7 @@ class ClientConnection:
         version (STYLE.md), nor are the params, which the engine checks. It
         carries its caller's Trace context (ADR 0132).
         """
-        self._ensure_owner(operation)
+        self.ensure_owner(operation)
         wire = carry(_wire(params), current())
         deadline = (
             None if timeout_setting is None else _deadline_of(timeout_setting, wire)
@@ -529,7 +529,7 @@ class ClientConnection:
         Its params and its result are the wire's JSON, unconverted; their
         `timeout`, when they carry one, bounds its wait in the queue too.
         """
-        self._ensure_owner(operation)
+        self.ensure_owner(operation)
         self.ensure_open(operation)
         result = await self._call_with_redirect(
             operation,
@@ -676,7 +676,7 @@ class ClientConnection:
         credits and cancellation to it until the stream ends (ADR 0055).
         It carries its caller's Trace context (ADR 0132).
         """
-        self._ensure_owner(method)
+        self.ensure_owner(method)
         self.ensure_open(method)
         params = carry(params, current())
         received_any = False
@@ -792,7 +792,7 @@ class ClientConnection:
 
     async def notify(self, method: str, params: Mapping[str, object]) -> None:
         """Sends the engine the notification `method`, such as `$/credit`."""
-        self._ensure_owner(method)
+        self.ensure_owner(method)
         call_id = params.get("id")
         if isinstance(call_id, int) and not isinstance(call_id, bool):
             redirected = self._redirected_streams.get(call_id)
@@ -869,7 +869,7 @@ class ClientConnection:
         """
         warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
-        self._ensure_owner("run.start")
+        self.ensure_owner("run.start")
         self.ensure_open("run.start")
         prepared_recording, recording_bytes = await _prepare_recording(
             recording, self._default_empty_replay
@@ -937,6 +937,8 @@ class ClientConnection:
         """
         warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        self.ensure_owner("recipe.start")
+        self.ensure_open("recipe.start")
         prepared_recording, recording_bytes = await _prepare_recording(
             recording, self._default_empty_replay
         )
@@ -995,6 +997,8 @@ class ClientConnection:
         """
         warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        self.ensure_owner("catalog_run.start")
+        self.ensure_open("catalog_run.start")
         prepared_recording, recording_bytes = await _prepare_recording(
             recording, self._default_empty_replay
         )
@@ -1046,7 +1050,7 @@ class ClientConnection:
                 exactly, or a `timeout` of zero or less, before anything is
                 sent.
         """
-        self._ensure_owner(operation)
+        self.ensure_owner(operation)
         self.ensure_open(operation)
         fields = _start_fields(
             run_id,
@@ -1100,7 +1104,7 @@ class ClientConnection:
         Raises:
             ClosedError: The Connection is closed; nothing is sent.
         """
-        self._ensure_owner(operation)
+        self.ensure_owner(operation)
         self.ensure_open(operation)
         await self._follow_log_level()
         self.ensure_open(operation)
@@ -1119,6 +1123,7 @@ class ClientConnection:
         Raises:
             ClosedError: The Connection is closed.
         """
+        self.ensure_owner("open_run")
         self.ensure_open("open_run")
         return AsyncRunView(self, run_id)
 
@@ -1127,12 +1132,13 @@ class ClientConnection:
     ) -> SettingsExplanation:
         """What the Connection runs with (ADR 0083), as `config explain` shows it.
 
-        Shows each setting's effective value, the layer that set it and the layer
-        that locked it, from the built-in defaults, the Operator policy, user
-        configuration, the project configuration given and the run layer: the
-        Connection's own settings with the run values given over them, or a live
-        Run's as it opened when `run_id` names one; and lists the keys only the
-        other Product honours as that Product's.
+        Shows each setting's effective value, the layer that set it and the
+        layer that locked it, from the built-in defaults, the Operator policy,
+        user configuration, the project configuration given and the run layer:
+        the Connection's own settings with the run values given over them, a
+        live Run's as it opened when `run_id` names one, or an open Session's
+        over its Run's and Connection's when `session_id` names one; and lists
+        the keys only the other Product honours as that Product's.
 
         It explains each setting under `keys`, each a key or a prefix of keys
         such as `timeout`, every one when left out, with the origin that set
@@ -1140,6 +1146,7 @@ class ClientConnection:
         configuration. The Connection's own `settings` are what each Run it
         starts inherits. Raises `closed` once the Connection is closed.
         """
+        self.ensure_owner("config.explain")
         self.ensure_open("config.explain")
         return await self._operations.config_explain(
             explain_params(keys, project=self._project)
@@ -1211,7 +1218,7 @@ class ClientConnection:
                 it, such as a forked child, closed it, which leaves the
                 opener's engine untouched.
         """
-        self._ensure_owner()
+        self.ensure_owner()
         await self._closing.run(self._close, shield=True)
 
     async def ended(self, end: TransportEnd) -> GoodfetchError:
@@ -1255,7 +1262,7 @@ class ClientConnection:
         if self._closing.started:
             raise closed_error(operation)
 
-    def _ensure_owner(self, operation: str | None = None) -> None:
+    def ensure_owner(self, operation: str | None = None) -> None:
         """Raises unless the opener's process and event loop make the call.
 
         Raises:

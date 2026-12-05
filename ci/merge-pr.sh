@@ -461,7 +461,7 @@ write_failure_summary() {
     if ((${#log_sources[@]} > 0)); then
       test_names=$(
         perl -ne '
-          if (/^\s*FAIL\s+\[[^\]]*\]\s+(\S+\s+\S+)/) { print "$1\n"; }
+          if (/^\s*(?:TRY\s+\d+\s+)?(?:FAIL|TIMEOUT|LEAK|LEAK-FAIL|SIGKILL|ABORT|EXECFAIL)\s+\[[^\]]*\]\s+(?:\[\s*\d+\/\s*\d+\]\s+)?(?:\(\s*\d+\/\s*\d+\)\s+)*(\S+\s+\S+)/) { print "$1\n"; }
           elsif (/^\s*test\s+(\S+)\s+\.\.\.\s+FAILED\b/) { print "$1\n"; }
           elsif (/^\s*FAILED\s+(\S+::\S+)/) { print "$1\n"; }
           elsif (/^\s*FAIL\s+(\S+\.(?:test|spec)\.[jt]sx?)/) { print "$1\n"; }

@@ -6,14 +6,16 @@
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
+use goodfetch_collie_client::settings::{RunTimeout, wire_timeout};
 use goodfetch_collie_client::{ClientConnection, Error, Limits};
 use goodfetch_protocol::catalog::SettingScope;
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CRAWL_START, CrawlExtraction, CrawlStartParams, CrawlStarted,
 };
 use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
-use goodfetch_protocol::run::{RunId, Tags};
+use goodfetch_protocol::run::{Recording, RunId, Tags};
 use goodfetch_protocol::settings::SettingInvalidDetails;
 
 use super::{Crawl, CrawlId, CrawlRun, code_free_params};
@@ -113,6 +115,8 @@ pub struct StartCrawl {
     params: Result<CrawlStartParams, Error>,
     /// The Run's own settings, which its params carry once checked.
     settings: Settings,
+    /// How long the Run may last, as its start gives it (ADR 0080).
+    timeout: RunTimeout,
     /// How many serving loops serve this crawl's handlers (default 1, ADR 0024).
     workers: usize,
 }
@@ -139,6 +143,7 @@ impl StartCrawl {
             declared: declared.into(),
             params,
             settings: Settings::new(),
+            timeout: RunTimeout::Setting,
             workers: 1,
         }
     }
@@ -195,6 +200,23 @@ impl StartCrawl {
         self
     }
 
+    /// Bounds how long the Run may last, in place of its `timeout.run`
+    /// setting, as [`Start::timeout`](crate::Start::timeout) does: sent in
+    /// whole milliseconds, rounded up, and bounds a Run it resumes on a fresh
+    /// clock (ADRs 0080 and 0102). A zero duration fails the start with
+    /// `setting_invalid` before anything is sent.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = RunTimeout::After(timeout);
+        self
+    }
+
+    /// Lets the Run last as long as it takes, whatever `timeout.run` says,
+    /// as [`Start::no_timeout`](crate::Start::no_timeout) does.
+    pub fn no_timeout(mut self) -> Self {
+        self.timeout = RunTimeout::Unbounded;
+        self
+    }
+
     /// Sets the Run's own settings, in place of any given before, as
     /// [`Start::settings`](crate::Start::settings) does: what they leave
     /// out the connection's settings give, and its Labels' own settings
@@ -203,6 +225,15 @@ impl StartCrawl {
     /// `setting_not_applicable` before anything is sent.
     pub fn settings(mut self, settings: Settings) -> Self {
         self.settings = settings;
+        self
+    }
+
+    /// Sets the Response recording the crawl replays or records, as
+    /// [`Start::recording`](crate::Start::recording) does (ADR 0105).
+    pub fn recording(mut self, recording: Recording) -> Self {
+        if let Ok(params) = &mut self.params {
+            params.recording = Some(recording);
+        }
         self
     }
 
@@ -242,6 +273,7 @@ impl IntoFuture for StartCrawl {
             declared,
             params,
             settings,
+            timeout,
             workers,
         } = self;
         let started = params.and_then(|mut params| {
@@ -258,6 +290,7 @@ impl IntoFuture for StartCrawl {
                 ));
             }
             params.settings = settings.within(SettingScope::Run)?;
+            params.timeout = wire_timeout(timeout)?;
             params.project = connection.project().cloned();
             requests.open(&connection)?;
             let detached = params.detached;

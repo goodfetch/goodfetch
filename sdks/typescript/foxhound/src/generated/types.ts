@@ -2855,6 +2855,14 @@ export interface CrawlStartParams {
    * The Run's opaque tags.
    */
   tags?: Tags;
+  /**
+   * How long the Run may last, in milliseconds, at least 1, as
+   * `timeout.run` for this Run (ADR 0080): absent for the setting's
+   * value, `null` for none. Past it, the Run checkpoints and stops at
+   * its next safe point, resumable; a start that resumes it counts its
+   * own on a fresh clock (ADR 0102).
+   */
+  timeout?: number | null;
 }
 /**
  * One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema

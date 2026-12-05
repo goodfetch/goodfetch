@@ -594,7 +594,7 @@ fn mcp_browser_profile_protocol_counts() {
     let connect = run_counted_mcp_session(&env, &url, &values, false);
     let drive = run_counted_mcp_session(&env, &url, &values, true);
 
-    connect.assert_byte_ceilings("mcp connect and close", 512, 600_000);
+    connect.assert_byte_ceilings("mcp connect and close", 512, 140_000);
     drive.assert_byte_ceilings("mcp drive a page", 1_500, 420_000);
 
     insta::assert_snapshot!(

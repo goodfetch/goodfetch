@@ -385,6 +385,20 @@ impl Session {
         crate::blocking::Call::new(self.inner.save_identity(name), self.inner.host.runtime())
     }
 
+    /// Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's.
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn explain_settings(
+        &self,
+    ) -> crate::blocking::Query<
+        ::goodfetch_protocol::settings::SettingsExplanation,
+        ::goodfetch_protocol::settings::ConfigExplainParams,
+    > {
+        crate::blocking::Query::new(self.inner.explain_settings(), self.inner.host.runtime())
+    }
+
     /// Listens to one of the Session's events, armed when the call arrives: the call stays in flight, and the engine publishes that event of the Session on its event stream, lossless, which `events.subscribe` reads under its credits. Cancelling the call removes the listener; it answers when the Session closes or its Run ends.
     ///
     /// In Rust, the marker type of `event`, from [`crate::events`], names the event read, and the stream answered, its call already sent, hands its events in order. It reads them from the Connection's own Subscription, which the first such stream sends before its call and the last one dropped cancels; an event it has not read holds one of the Subscription's credits. Dropping the stream cancels its call without blocking and without a warning.

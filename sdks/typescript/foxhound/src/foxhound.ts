@@ -20,6 +20,7 @@ import type {
   Money,
   RawCallOptions,
   RawParams,
+  Recording,
   Run,
   RunView,
   Schedules,
@@ -34,6 +35,7 @@ import {
   openEngine,
   openOver,
   refuseHandlersOnEdge,
+  timeoutOf,
   type ClientConnection,
   type Transport,
   warnEntry,
@@ -43,7 +45,6 @@ import { attachWorkers, CrawlRun, handleRequest, type CrawlHost } from "./crawl-
 import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
-  FoxhoundOperations,
   foxhoundOperations,
   type CrawlDeclaration,
   type CrawlExtraction,
@@ -53,7 +54,12 @@ import {
   type FoxhoundOperationTypes,
   type Seed,
 } from "./generated/index.ts";
-import { settingsOnWire, type CrawlSettings, type FoxhoundSettings } from "./generated/settings.ts";
+import {
+  settingsOnWire,
+  warnDeprecatedSettings,
+  type CrawlSettings,
+  type FoxhoundSettings,
+} from "./generated/settings.ts";
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhoundExtraHandlers, type FetchBackendHandler, type SinkHandler } from "./handlers.ts";
 import { foxhound } from "./product.ts";
@@ -118,11 +124,21 @@ export interface StartCrawlOptions {
   /** Its own Limits (ADR 0080), Foxhound's Paid fetches included. */
   readonly limits?: FoxhoundLimits | undefined;
   /**
+   * How long the Run may last, in milliseconds, overriding `timeout.run`
+   * for this Run; `null` for no timeout (ADR 0080). A zero, negative or
+   * non-integer value fails with `setting_invalid` before anything is sent.
+   */
+  readonly timeout?: number | null | undefined;
+  /**
    * Its settings, Collie's and Foxhound's, nested by camelCase segment,
    * such as `{ crawl: { handler: { concurrency: 4 } } }` (ADRs 0083 and
    * 0093).
    */
   readonly settings?: CrawlSettings | undefined;
+  /** Cancels the wait for `crawl.start` to answer. */
+  readonly signal?: AbortSignal | undefined;
+  /** The Response recording the crawl replays or records (ADR 0105). */
+  readonly recording?: Recording | undefined;
   /**
    * Spreads the crawl's handlers across `count` Node processes (default 1,
    * ADR 0024): `{ count, module, export? }` forks `count - 1` extra Node
@@ -170,7 +186,6 @@ export class Foxhound implements Connection {
   }
 
   readonly #connection: ClientConnection;
-  readonly #operations: FoxhoundOperations;
   readonly #crawlHost: CrawlHost;
   /** The crawls' Runs started on this Connection and not closed, by Run ID. */
   readonly #crawlRuns = new Map<string, CrawlRun>();
@@ -193,7 +208,6 @@ export class Foxhound implements Connection {
     this.schedules = connection.schedules;
     this.identities = connection.identities;
     const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
-    this.#operations = new FoxhoundOperations(calls);
     this.#crawlHost = {
       connection,
       calls,
@@ -359,6 +373,7 @@ export class Foxhound implements Connection {
     options: StartCrawlOptions & StartCodeFreeCrawlOptions,
   ): Promise<CrawlRun> {
     warnEntry(foxhoundOperations, "crawl.start");
+    options.signal?.throwIfAborted();
     const crawl = target instanceof Crawl ? target : undefined;
     const workerPlan = await prepareWorkers(options.workers);
     if (crawl === undefined && workerPlan !== undefined) {
@@ -391,7 +406,9 @@ export class Foxhound implements Connection {
     }
     const settings = settingsOnWire(options.settings);
     const limits = limitList(options.limits);
+    const timeout = timeoutOf(options.timeout, "timeout.run");
     const detached = options.detached === true;
+    const { signal } = options;
     // The start carries the project file `connect()` read (ADR 0083).
     const project = this.#connection.project();
     const params: CrawlStartParams = {
@@ -401,7 +418,9 @@ export class Foxhound implements Connection {
       ...(options.checkpoint === undefined ? {} : { checkpoint: options.checkpoint }),
       ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
       ...(limits.length === 0 ? {} : { limits }),
+      ...(timeout === undefined ? {} : { timeout }),
       ...(settings === undefined ? {} : { settings }),
+      ...(options.recording === undefined ? {} : { recording: options.recording }),
       ...(project === undefined ? {} : { project }),
       ...(detached ? { detached } : {}),
     };
@@ -411,7 +430,14 @@ export class Foxhound implements Connection {
         : undefined;
     const starting = this.#connection.startRun(
       "crawl.start",
-      () => this.#operations.crawlStart(params),
+      () => {
+        warnDeprecatedSettings(params.settings);
+        return this.#crawlHost.calls.call(
+          "crawl.start",
+          params,
+          signal === undefined ? {} : { signal },
+        );
+      },
       (host, started) => {
         const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached);
         this.#crawlRuns.set(run.id(), run);
@@ -458,12 +484,13 @@ export class Foxhound implements Connection {
   }
 
   /**
-   * Shows each setting's effective value, the layer that set it and the
-   * layer that locked it, from the built-in defaults, the Operator policy,
-   * user configuration, the project configuration given and the run layer:
-   * the Connection's own settings with the run values given over them, or a
-   * live Run's as it opened when `run_id` names one; and lists the keys only
-   * the other Product honours as that Product's.
+   * Shows each setting's effective value, the layer that set it and the layer
+   * that locked it, from the built-in defaults, the Operator policy, user
+   * configuration, the project configuration given and the run layer: the
+   * Connection's own settings with the run values given over them, a live Run's
+   * as it opened when `run_id` names one, or an open Session's over its Run's
+   * and Connection's when `session_id` names one; and lists the keys only the
+   * other Product honours as that Product's.
    *
    * What the Connection runs with (ADR 0083), which each Run it starts
    * inherits: each setting under `keys`, each a key or a prefix of keys

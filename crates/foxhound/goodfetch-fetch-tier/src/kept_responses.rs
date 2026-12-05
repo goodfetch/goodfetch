@@ -40,6 +40,7 @@ use tokio::sync::Notify;
 
 use crate::discovered_api::Capture;
 use crate::sync::Mutex;
+use crate::warc::WarcCapture;
 
 /// Compiled kept-response settings for a scope (Run or Label), compiled once
 /// at crawl start and shared across every Session and attempt (ADR 0140).
@@ -424,37 +425,108 @@ impl ResponseObserver for KeptResponses {
     }
 }
 
-/// Combines a browser sample's [`Capture`] with an attempt's [`KeptResponses`]
-/// so both observe responses on the same page.
+/// Combines a browser attempt's optional [`Capture`], [`KeptResponses`], and
+/// [`WarcCapture`] observers so all active consumers share one response
+/// observer on the page with at most one body read per response (ADR 0140 C5).
 #[derive(Clone, Debug)]
 pub(crate) struct CombinedObserver {
-    capture: Capture,
-    kept: KeptResponses,
+    capture: Option<Capture>,
+    capture_cap: usize,
+    kept: Option<KeptResponses>,
+    kept_cap: usize,
+    warc: Option<WarcCapture>,
 }
 
 impl CombinedObserver {
-    pub(crate) fn new(capture: Capture, kept: KeptResponses) -> Self {
-        Self { capture, kept }
+    /// Composes whichever of `capture`, `kept`, and `warc` are active into one
+    /// [`goodfetch_page::page_value::Observer`]; returns `None` when all three
+    /// are absent.
+    pub(crate) fn compose(
+        capture: Option<Capture>,
+        kept: Option<KeptResponses>,
+        warc: Option<WarcCapture>,
+    ) -> Option<goodfetch_page::page_value::Observer> {
+        use goodfetch_page::page_value::Observer;
+        match (capture, kept, warc) {
+            (None, None, None) => None,
+            (Some(capture), None, None) => Some(Observer::new(capture)),
+            (None, Some(kept), None) => Some(Observer::new(kept)),
+            (None, None, Some(warc)) => Some(Observer::new(warc)),
+            (capture, kept, warc) => {
+                let capture_cap = capture.as_ref().map_or(0, |c| c.kept().byte_cap);
+                let kept_cap = kept.as_ref().map_or(0, |k| k.kept().byte_cap);
+                Some(Observer::new(Self {
+                    capture,
+                    capture_cap,
+                    kept,
+                    kept_cap,
+                    warc,
+                }))
+            }
+        }
     }
 }
 
 impl ResponseObserver for CombinedObserver {
     fn kept(&self) -> Kept {
-        let capture_kept = self.capture.kept();
-        let kept_kept = self.kept.kept();
-        Kept {
-            urls: capture_kept.urls,
-            byte_cap: capture_kept.byte_cap.max(kept_kept.byte_cap),
+        let mut urls = Vec::new();
+        let mut byte_cap = 0_usize;
+        if let Some(capture) = &self.capture {
+            let kept = capture.kept();
+            urls.extend(kept.urls);
+            byte_cap = byte_cap.max(kept.byte_cap);
         }
+        if let Some(kept_responses) = &self.kept {
+            let kept = kept_responses.kept();
+            urls.extend(kept.urls);
+            byte_cap = byte_cap.max(kept.byte_cap);
+        }
+        if let Some(warc) = &self.warc {
+            let kept = warc.kept();
+            urls.extend(kept.urls);
+            byte_cap = byte_cap.max(kept.byte_cap);
+        }
+        Kept { urls, byte_cap }
+    }
+
+    fn kept_documents(&self) -> Vec<UrlPattern> {
+        let mut urls = Vec::new();
+        if let Some(capture) = &self.capture {
+            urls.extend(capture.kept_documents());
+        }
+        if let Some(kept_responses) = &self.kept {
+            urls.extend(kept_responses.kept_documents());
+        }
+        if let Some(warc) = &self.warc {
+            urls.extend(warc.kept_documents());
+        }
+        urls
     }
 
     fn on_response(&self, response: &ObservedResponse<'_>, body: Option<&[u8]>) {
-        let capture_cap = self.capture.kept().byte_cap;
-        let kept_cap = self.kept.kept().byte_cap;
-        self.capture
-            .on_response(response, body.map(|b| &b[..b.len().min(capture_cap)]));
-        self.kept
-            .on_response(response, body.map(|b| &b[..b.len().min(kept_cap)]));
+        if let Some(capture) = &self.capture {
+            let cap = self.capture_cap;
+            capture.on_response(response, body.map(|b| &b[..b.len().min(cap)]));
+        }
+        if let Some(kept) = &self.kept {
+            let cap = self.kept_cap;
+            kept.on_response(response, body.map(|b| &b[..b.len().min(cap)]));
+        }
+        if let Some(warc) = &self.warc {
+            warc.on_response(response, body);
+        }
+    }
+
+    fn on_page_request(
+        &self,
+        request: &goodfetch_engine::response_cache::CacheRequest,
+        head: &goodfetch_engine::response_cache::ResponseHead,
+        body: &[u8],
+        truncated: bool,
+    ) {
+        if let Some(warc) = &self.warc {
+            warc.on_page_request(request, head, body, truncated);
+        }
     }
 }
 

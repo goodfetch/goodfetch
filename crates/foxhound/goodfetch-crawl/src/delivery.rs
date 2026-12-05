@@ -169,7 +169,7 @@ use crate::run_state::{
     Message, Opening, OutcomeWriter, PartitionCommand, PermitAsk, QueuedEnd, Ran, RunState,
     StateError, Stored, Unkeyed, Within,
 };
-use crate::serving::{self, Crawls, Opened, Server};
+use crate::serving::{self, Crawls, Opened, OpeningGuard, Server};
 use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
 use crate::tier_race::Raced;
 use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuccessful};
@@ -1764,7 +1764,7 @@ pub(crate) async fn resume(
     run: std::sync::Arc<CrawlRun>,
     context: CallContext,
     settings: RunSettings,
-    (crawls, tiers): (Crawls, FetchTiers),
+    (crawls, tiers, opening): (Crawls, FetchTiers, OpeningGuard),
     hooks: Vec<CrawlHookDeclaration>,
 ) {
     let policy = CrawlPolicy::of(settings.resolved());
@@ -1839,6 +1839,7 @@ pub(crate) async fn resume(
     let egress = resumed_domain_policy(settings.resolved(), run.identity().id());
     let invariants = invariants.with_partition_router(crawls.router(run.identity().id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
+    opening.finish();
     let code_free = CodeFree::of(code_free, &crawls, &tiers, run.identity());
     Box::pin(drive(
         run,
@@ -2057,6 +2058,7 @@ impl Fetching<'_> {
         ),
         site_files: Option<&HttpTier>,
         conditional_revisit: Option<ConditionalRevisit>,
+        warc: Option<goodfetch_fetch_tier::WarcCapture>,
     ) -> std::sync::Arc<HandOver> {
         let label = leased.crawl_request.label.as_str();
         let label_overrides = self.labels.hand_over_settings(
@@ -2087,6 +2089,7 @@ impl Fetching<'_> {
                 (!config.is_empty()).then(|| config.clone())
             },
             kept_responses: None,
+            warc,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
             conditional_revisit,
             label_settings: label_overrides.label_settings,
@@ -2399,6 +2402,7 @@ async fn lease_to_servers(
                 (copies, admission.clone(), reserved_send, attempt_bytes),
                 reader.as_ref(),
                 conditional_revisit,
+                tiering.warc().cloned(),
             );
             let fetches = tiering
                 .tier()

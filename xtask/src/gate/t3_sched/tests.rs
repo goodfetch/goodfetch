@@ -1,0 +1,1083 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
+
+use rstest::rstest;
+
+use super::{
+    CpuSet, DEFAULT_FUZZ_DEEP_TARGET_SECS, DEFAULT_FUZZ_QUICK_TARGET_SECS,
+    DEFAULT_FUZZ_TARGET_COUNT, DEFAULT_MIN_TWO_LANE_MEM_GIB, DemandDowngradeEvent, FuzzScope, Lane,
+    LaneMOverride, MemoryHighLimit, PerfScope, PhaseExecOutput, PhaseRunner, PlanInput,
+    ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleMode, T3NodeSpec,
+    T3ScheduledExecutor, VetoOutcome, VetoPolicy, VetoTracker, build_t3_plan,
+    constrained_target_cpus, default_lane_m_count, execute_t3_plan, fuzz_runs_shared_single_round,
+    legacy_serial_phases, parse_hundredths, parse_mem_available_gib,
+    parse_psi_some_avg10_hundredths, render_plan, resolve_runtime_grant, scale_fuzz_target_seconds,
+    scale_lane_m_timeout_seconds,
+};
+use crate::gate::dag::{
+    DagNode, ExclusiveToken, FailureClass, FatalGateError, HaltKind, RawExecutionResult,
+    RecordStatus, ResourceDemand, StepExecutionRequest, TokenPool,
+};
+use crate::gate::t3_common::T3Mode;
+
+fn base_input(cpus: usize, schedule: ScheduleMode) -> PlanInput {
+    PlanInput {
+        mode: T3Mode::QuietWindow,
+        requested_schedule: schedule,
+        fuzz_mode: FuzzScope::Deep,
+        perf_mode: PerfScope::Full,
+        universe: CpuSet::zero_to(cpus).unwrap(),
+        mem_available_gib: 120,
+        min_two_lane_mem_gib: DEFAULT_MIN_TWO_LANE_MEM_GIB,
+        cgroup_cpuset_available: true,
+        cgroup_unavailable_reason: None,
+        lane_m_override: None,
+        lane_t_memory_high: MemoryHighLimit::Unbounded,
+        lane_m_memory_high: MemoryHighLimit::Unbounded,
+        caller_fuzz_target_seconds: None,
+        global_timeout_override_s: None,
+        per_phase_timeout_overrides_s: BTreeMap::new(),
+        slice: "goodfetch-gate.slice".to_owned(),
+    }
+}
+
+#[rstest]
+#[case::c8(8, ScheduleMode::Serial, None, None, false)]
+#[case::c12(12, ScheduleMode::Lanes, Some("0-7"), Some("8-11"), false)]
+#[case::c16(16, ScheduleMode::Lanes, Some("0-11"), Some("12-15"), false)]
+#[case::c24(24, ScheduleMode::Lanes, Some("0-17"), Some("18-23"), false)]
+#[case::c32(32, ScheduleMode::Lanes, Some("0-23"), Some("24-31"), false)]
+#[case::c48(48, ScheduleMode::Lanes, Some("0-35"), Some("36-47"), false)]
+#[case::c64(64, ScheduleMode::Lanes, Some("0-47"), Some("48-63"), false)]
+fn proportional_lanes_split(
+    #[case] cpus: usize,
+    #[case] expected_effective: ScheduleMode,
+    #[case] expected_t: Option<&str>,
+    #[case] expected_m: Option<&str>,
+    #[case] expected_fold: bool,
+) {
+    let plan = build_t3_plan(&base_input(cpus, ScheduleMode::Lanes)).unwrap();
+    assert_eq!(plan.effective_schedule, expected_effective);
+    assert_eq!(plan.fold_active, expected_fold);
+    if let (Some(t), Some(m)) = (expected_t, expected_m) {
+        let split = plan.split.as_ref().expect("expected lane split");
+        assert_eq!(split.lane_t.format_spec(), t);
+        assert_eq!(split.lane_m.format_spec(), m);
+        assert!(split.lane_t.is_disjoint(&split.lane_m));
+        assert_eq!(split.lane_t.len() + split.lane_m.len(), cpus);
+        assert_eq!(split.lane_m.len(), default_lane_m_count(cpus));
+    } else {
+        assert!(plan.split.is_none());
+        assert_ne!(plan.fallback_notes.len(), 0);
+    }
+}
+
+#[rstest]
+#[case::c8(8, ScheduleMode::Serial, false, None, None, None, false)]
+#[case::c12(12, ScheduleMode::Lanes, false, None, None, None, false)]
+#[case::c16(
+    16,
+    ScheduleMode::LanesFold,
+    true,
+    Some("0-7"),
+    Some("8-15"),
+    Some(1800),
+    false
+)]
+#[case::c24(
+    24,
+    ScheduleMode::LanesFold,
+    true,
+    Some("0-7"),
+    Some("8-23"),
+    Some(1800),
+    false
+)]
+#[case::c32(
+    32,
+    ScheduleMode::LanesFold,
+    true,
+    Some("0-7"),
+    Some("8-31"),
+    Some(2400),
+    true
+)]
+#[case::c48(
+    48,
+    ScheduleMode::LanesFold,
+    true,
+    Some("0-7"),
+    Some("8-47"),
+    Some(1800),
+    false
+)]
+#[case::c64(
+    64,
+    ScheduleMode::LanesFold,
+    true,
+    Some("0-7"),
+    Some("8-63"),
+    Some(1800),
+    false
+)]
+fn proportional_lanes_fold_split_and_deep_scaling(
+    #[case] cpus: usize,
+    #[case] expected_effective: ScheduleMode,
+    #[case] expected_fold: bool,
+    #[case] expected_constrained: Option<&str>,
+    #[case] expected_fuzz: Option<&str>,
+    #[case] expected_fuzz_secs: Option<u64>,
+    #[case] expected_single_round: bool,
+) {
+    let plan = build_t3_plan(&base_input(cpus, ScheduleMode::LanesFold)).unwrap();
+    assert_eq!(plan.effective_schedule, expected_effective);
+    assert_eq!(plan.fold_active, expected_fold);
+    if expected_fold {
+        let split = plan.split.as_ref().unwrap();
+        let fc = split.fold_constrained.as_ref().unwrap();
+        let ff = split.fold_fuzz.as_ref().unwrap();
+        assert_eq!(fc.format_spec(), expected_constrained.unwrap());
+        assert_eq!(ff.format_spec(), expected_fuzz.unwrap());
+        assert!(fc.is_disjoint(ff));
+        assert_eq!(fc.len() + ff.len(), cpus);
+        let fuzz_node = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+        assert_eq!(fuzz_node.fuzz_target_seconds, expected_fuzz_secs);
+        assert_eq!(fuzz_node.fuzz_allow_single_round, expected_single_round);
+        if expected_single_round {
+            let scaled = fuzz_node.fuzz_target_seconds.unwrap();
+            let fuzz_cores = u64::try_from(cpus - 8).unwrap();
+            let ref_cpus = u64::try_from(cpus.min(DEFAULT_FUZZ_TARGET_COUNT)).unwrap();
+            let total_cpu_s = DEFAULT_FUZZ_DEEP_TARGET_SECS * ref_cpus;
+            assert!(scaled * fuzz_cores >= total_cpu_s);
+            assert!((scaled - 1) * fuzz_cores < total_cpu_s);
+        }
+    } else if cpus >= 12 {
+        assert!(
+            plan.fallback_notes
+                .iter()
+                .any(|n| n.contains("fuzz-run fold"))
+        );
+    }
+}
+
+#[rstest]
+#[case::c16_quick(16, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c20_deep_dedicated(20, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 1800)]
+#[case::c24_quick(24, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c32_quick(32, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 800)]
+#[case::c32_deep(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 2400)]
+#[case::c32_custom(32, 900, true, 1200)]
+#[case::c32_deep_no_single_round(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, false, 1800)]
+#[case::c36_deep_shared(36, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 2122)]
+#[case::c48_quick(48, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c64_quick(64, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+fn fuzz_target_seconds_ceil_invariant(
+    #[case] total_cpus: usize,
+    #[case] base_secs: u64,
+    #[case] allow_single_round: bool,
+    #[case] expected_secs: u64,
+) {
+    let fuzz_cpus = total_cpus - 8;
+    let scaled = scale_fuzz_target_seconds(
+        base_secs,
+        total_cpus,
+        fuzz_cpus,
+        DEFAULT_FUZZ_TARGET_COUNT,
+        allow_single_round,
+    );
+    assert_eq!(scaled, expected_secs);
+    if fuzz_runs_shared_single_round(fuzz_cpus, DEFAULT_FUZZ_TARGET_COUNT, allow_single_round) {
+        let ref_cpus = u64::try_from(total_cpus.min(DEFAULT_FUZZ_TARGET_COUNT)).unwrap();
+        let lhs = scaled * u64::try_from(fuzz_cpus).unwrap();
+        let rhs = base_secs * ref_cpus;
+        assert!(lhs >= rhs, "lost CPU-seconds: {lhs} < {rhs}");
+        assert!(
+            (scaled - 1) * u64::try_from(fuzz_cpus).unwrap() < rhs,
+            "over-scaled by >= 1s: {scaled}"
+        );
+    } else {
+        assert_eq!(scaled, base_secs, "dedicated-core rounds must not inflate");
+    }
+}
+
+#[test]
+fn low_ram_32c_fold_disables_single_round_oversub_and_does_not_inflate_share() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.mem_available_gib = 32;
+    let plan = build_t3_plan(&input).unwrap();
+    assert!(plan.fold_active);
+    let fuzz = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+    assert!(!fuzz.fuzz_allow_single_round);
+    assert_eq!(
+        fuzz.fuzz_target_seconds,
+        Some(DEFAULT_FUZZ_DEEP_TARGET_SECS)
+    );
+}
+
+#[test]
+fn non_zero_offset_granted_cpuset_splits_without_hardcoding() {
+    let mut input = base_input(16, ScheduleMode::LanesFold);
+    input.universe = CpuSet::parse("16-31").unwrap();
+    input.fuzz_mode = FuzzScope::Quick;
+    let plan = build_t3_plan(&input).unwrap();
+    let split = plan.split.as_ref().unwrap();
+    assert_eq!(split.lane_t.format_spec(), "16-27");
+    assert_eq!(split.lane_m.format_spec(), "28-31");
+    assert_eq!(
+        split.fold_constrained.as_ref().unwrap().format_spec(),
+        "16-23"
+    );
+    assert_eq!(split.fold_fuzz.as_ref().unwrap().format_spec(), "24-31");
+    let fuzz = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+    assert!(!fuzz.fuzz_allow_single_round);
+    assert_eq!(
+        fuzz.fuzz_target_seconds,
+        Some(DEFAULT_FUZZ_QUICK_TARGET_SECS)
+    );
+}
+
+#[test]
+fn replay_mode_does_not_scale_fuzz_target_seconds() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.fuzz_mode = FuzzScope::Replay;
+    let plan = build_t3_plan(&input).unwrap();
+    assert!(plan.fold_active);
+    let fuzz = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+    assert_eq!(fuzz.fuzz_target_seconds, None);
+}
+
+#[test]
+fn fuzz_off_pre_skips_fuzz_nodes_and_disables_fold() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.fuzz_mode = FuzzScope::Off;
+    let plan = build_t3_plan(&input).unwrap();
+    assert!(!plan.fold_active);
+    let build = plan.nodes.iter().find(|n| n.name == "fuzz-build").unwrap();
+    let run = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+    assert!(build.pre_skipped_reason.is_some());
+    assert!(run.pre_skipped_reason.is_some());
+}
+
+#[rstest]
+#[case::quiet_window(T3Mode::QuietWindow)]
+#[case::disjoint_cores(T3Mode::DisjointCores)]
+fn serial_plan_matches_exact_legacy_order(#[case] mode: T3Mode) {
+    let mut input = base_input(32, ScheduleMode::Serial);
+    input.mode = mode;
+    let plan = build_t3_plan(&input).unwrap();
+    let names: Vec<&str> = plan.nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, legacy_serial_phases(mode));
+    assert_eq!(plan.effective_schedule, ScheduleMode::Serial);
+    assert!(render_plan(&plan).contains("effective_schedule=serial"));
+}
+
+#[test]
+fn fallbacks_to_serial_on_low_memory_or_missing_cgroup_delegation() {
+    let mut low_mem = base_input(32, ScheduleMode::Lanes);
+    low_mem.mem_available_gib = DEFAULT_MIN_TWO_LANE_MEM_GIB - 1;
+    let plan_mem = build_t3_plan(&low_mem).unwrap();
+    assert_eq!(plan_mem.effective_schedule, ScheduleMode::Serial);
+    assert!(plan_mem.fallback_notes[0].contains("MemAvailable="));
+
+    let mut no_cg = base_input(32, ScheduleMode::LanesFold);
+    no_cg.cgroup_cpuset_available = false;
+    no_cg.cgroup_unavailable_reason = Some("no user bus".to_owned());
+    let plan_cg = build_t3_plan(&no_cg).unwrap();
+    assert_eq!(plan_cg.effective_schedule, ScheduleMode::Serial);
+    assert!(plan_cg.fallback_notes[0].contains("no user bus"));
+}
+
+#[test]
+fn lane_m_override_count_and_explicit_range_validated() {
+    let mut input = base_input(32, ScheduleMode::Lanes);
+    input.lane_m_override = Some(LaneMOverride::parse("12").unwrap());
+    let plan = build_t3_plan(&input).unwrap();
+    assert_eq!(plan.split.as_ref().unwrap().lane_m.format_spec(), "20-31");
+    assert_eq!(plan.split.as_ref().unwrap().lane_t.format_spec(), "0-19");
+
+    input.lane_m_override = Some(LaneMOverride::parse("0-3,28-31").unwrap());
+    let plan2 = build_t3_plan(&input).unwrap();
+    assert_eq!(
+        plan2.split.as_ref().unwrap().lane_m.format_spec(),
+        "0-3,28-31"
+    );
+    assert_eq!(plan2.split.as_ref().unwrap().lane_t.format_spec(), "4-27");
+
+    // Overlapping override in lanes-fold adds explicit dependency on perf so cpusets never collide.
+    let mut overlap = base_input(16, ScheduleMode::LanesFold);
+    overlap.lane_m_override = Some(LaneMOverride::parse("10").unwrap());
+    let plan3 = build_t3_plan(&overlap).unwrap();
+    let cs = plan3
+        .nodes
+        .iter()
+        .find(|n| n.name == "constrained-shuffled")
+        .unwrap();
+    assert!(cs.depends_on.iter().any(|d| d == "perf"));
+
+    assert!(LaneMOverride::parse("0").is_err());
+    assert!(LaneMOverride::parse("8-4").is_err());
+    input.lane_m_override = Some(LaneMOverride::Count(32));
+    assert!(build_t3_plan(&input).is_err());
+}
+
+#[rstest]
+#[case::max("max", MemoryHighLimit::Unbounded, "infinity", "max")]
+#[case::infinity("infinity", MemoryHighLimit::Unbounded, "infinity", "max")]
+#[case::numeric("96", MemoryHighLimit::Gib(96), "96G", "96G")]
+#[case::with_suffix("112G", MemoryHighLimit::Gib(112), "112G", "112G")]
+fn memory_high_parsing_and_systemd_rendering(
+    #[case] raw: &str,
+    #[case] expected: MemoryHighLimit,
+    #[case] systemd_val: &str,
+    #[case] display_val: &str,
+) {
+    let parsed = MemoryHighLimit::parse(raw, "TEST_VAR").unwrap();
+    assert_eq!(parsed, expected);
+    assert_eq!(parsed.systemd_value(), systemd_val);
+    assert_eq!(parsed.display_value(), display_val);
+}
+
+#[rstest]
+#[case::c4(4, 2)]
+#[case::c8(8, 4)]
+#[case::c12(12, 6)]
+#[case::c16(16, 8)]
+#[case::c24(24, 8)]
+#[case::c32(32, 8)]
+#[case::c64(64, 8)]
+fn constrained_target_cpus_avoids_double_halving(
+    #[case] host_cpus: usize,
+    #[case] expected: usize,
+) {
+    assert_eq!(constrained_target_cpus(host_cpus), expected);
+}
+
+#[rstest]
+#[case::c32(32, 6000, 6000)]
+#[case::c24(24, 6000, 7000)]
+#[case::c16(16, 6000, 9000)]
+#[case::c12(12, 6000, 11000)]
+#[case::c8(8, 6000, 15000)]
+#[case::c4(4, 6000, 24000)]
+#[case::c2_clamped(2, 6000, 24000)]
+fn lane_m_timeout_scales_smoothly_below_32_cores(
+    #[case] granted: usize,
+    #[case] base: u64,
+    #[case] expected: u64,
+) {
+    assert_eq!(scale_lane_m_timeout_seconds(base, granted), expected);
+}
+
+#[test]
+fn parsers_handle_meminfo_and_psi_avg10() {
+    let meminfo =
+        "MemTotal:       128792436 kB\nMemFree:        50000000 kB\nMemAvailable:   123398368 kB\n";
+    assert_eq!(parse_mem_available_gib(meminfo), Some(117));
+    let psi = "some avg10=4.28 avg60=1.50 avg300=0.10 total=9999\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    assert_eq!(parse_psi_some_avg10_hundredths(psi), Some(428));
+    assert_eq!(parse_hundredths("20"), Some(2000));
+    assert_eq!(parse_hundredths("12.5"), Some(1250));
+    assert_eq!(parse_hundredths("invalid"), None);
+}
+
+#[test]
+fn veto_tracker_defers_concurrent_and_admits_once_alone_or_cleared() {
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::Lanes)).unwrap();
+    let perf = plan.nodes.iter().find(|n| n.name == "perf").unwrap();
+    let policy = VetoPolicy {
+        mem_headroom_gib: 8,
+        psi_memory_max_hundredths: 2000,
+        min_free_disk_gb: 65,
+        max_wait: Duration::from_secs(600),
+    };
+    let mut tracker = VetoTracker::new(policy);
+
+    // 94 GiB free on / passes perf (expected growth 6 GiB -> requires 71 GiB, NOT 65 + 50 steady-state!).
+    let healthy = ResourceSample {
+        mem_available_gib: Some(20),
+        lane_psi_some_avg10_hundredths: Some(428),
+        free_root_disk_gb: Some(94),
+        free_target_disk_gb: Some(200),
+    };
+    assert_eq!(
+        tracker.evaluate(perf, healthy, 1, Duration::from_secs(0)).0,
+        VetoOutcome::Admit
+    );
+
+    // High lane-local memory PSI defers while sibling is running.
+    let high_psi = ResourceSample {
+        lane_psi_some_avg10_hundredths: Some(2500),
+        ..healthy
+    };
+    let (out0, log0) = tracker.evaluate(perf, high_psi, 1, Duration::from_secs(10));
+    assert!(matches!(out0, VetoOutcome::Defer(_)));
+    assert!(log0);
+    // Repeated identical reason suppresses duplicate log spam.
+    let (out1, log1) = tracker.evaluate(perf, high_psi, 1, Duration::from_secs(20));
+    assert!(matches!(out1, VetoOutcome::Defer(_)));
+    assert!(!log1);
+
+    // Reaching 10 min while sibling is still running transitions to waiting-for-alone.
+    let (out_to, _) = tracker.evaluate(perf, high_psi, 1, Duration::from_secs(610));
+    assert!(matches!(out_to, VetoOutcome::Defer(msg) if msg.contains("alone")));
+
+    // Even if pressure flickers down after 10 min, holds until sibling finishes, then admits alone.
+    let (out_still_busy, _) = tracker.evaluate(perf, healthy, 1, Duration::from_secs(615));
+    assert!(matches!(out_still_busy, VetoOutcome::Defer(_)));
+    let (out_alone, _) = tracker.evaluate(perf, high_psi, 0, Duration::from_secs(620));
+    assert!(matches!(out_alone, VetoOutcome::AdmitAfterTimeoutAlone(_)));
+
+    // Low MemAvailable and low disk on / also defer when running_count > 0.
+    let low_mem = ResourceSample {
+        mem_available_gib: Some(13), // 6 anon + 8 headroom = 14
+        ..healthy
+    };
+    assert!(matches!(
+        tracker.evaluate(perf, low_mem, 1, Duration::from_secs(700)).0,
+        VetoOutcome::Defer(m) if m.contains("MemAvailable")
+    ));
+    let low_disk = ResourceSample {
+        free_root_disk_gb: Some(70), // 65 floor + 6 growth = 71
+        ..healthy
+    };
+    assert!(matches!(
+        tracker.evaluate(perf, low_disk, 1, Duration::from_secs(700)).0,
+        VetoOutcome::Defer(m) if m.contains("free disk on /")
+    ));
+    // When already alone (running_count == 0), proceeds immediately with warning.
+    assert!(matches!(
+        tracker
+            .evaluate(perf, low_disk, 0, Duration::from_secs(700))
+            .0,
+        VetoOutcome::AdmitAloneWithWarning(_)
+    ));
+}
+
+#[test]
+fn token_pool_enforces_all_extra_exclusive_tokens() {
+    let mut pool = TokenPool::new(32, 128);
+    let d_a = ResourceDemand {
+        cpu_tokens: 8,
+        memory_gib_tokens: 4,
+        exclusive: Some(ExclusiveToken::TargetDebug),
+    };
+    let d_b = ResourceDemand {
+        cpu_tokens: 8,
+        memory_gib_tokens: 4,
+        exclusive: Some(ExclusiveToken::TargetRelease),
+    };
+    assert!(pool.try_acquire_with_extras(
+        d_a,
+        &[ExclusiveToken::JunitShared, ExclusiveToken::GitCommon]
+    ));
+    // Conflicting extra token `GitCommon` must be rejected even though `TargetRelease != TargetDebug`.
+    assert!(!pool.try_acquire_with_extras(d_b, &[ExclusiveToken::GitCommon]));
+    // Disjoint extra token succeeds concurrently.
+    assert!(pool.try_acquire_with_extras(d_b, &[ExclusiveToken::FuzzWorktree]));
+    // CPU downgrade lowers used_cpu safely without disturbing sibling tokens.
+    pool.release_cpu_tokens(6);
+    assert_eq!(pool.used_cpu(), 10);
+    pool.release_with_extras(
+        d_a,
+        &[ExclusiveToken::JunitShared, ExclusiveToken::GitCommon],
+    );
+    pool.release_with_extras(
+        ResourceDemand {
+            cpu_tokens: 2,
+            ..d_b
+        },
+        &[ExclusiveToken::FuzzWorktree],
+    );
+    assert_eq!(pool.used_cpu(), 0);
+}
+
+#[test]
+fn phase_boundary_expansion_and_fold_pinning() {
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::LanesFold)).unwrap();
+    let lazyfs = plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "lazyfs-smoke")
+        .unwrap();
+    let cs = plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "constrained-shuffled")
+        .unwrap();
+    let fuzz_run = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+
+    // While Lane M (`perf`) is active, Lane T stays on 0-23.
+    let g1 = resolve_runtime_grant(
+        &plan,
+        lazyfs,
+        &[
+            "lazyfs-smoke",
+            "perf",
+            "constrained-shuffled",
+            "fuzz-run",
+            "junit-scan",
+        ],
+        None,
+    );
+    assert_eq!(g1.cpus.format_spec(), "0-23");
+    assert!(!g1.expanded);
+
+    // Once Lane M narrows its own scope to 30-31, next Lane T phase expands to 0-29.
+    let narrowed = CpuSet::parse("30-31").unwrap();
+    let g2 = resolve_runtime_grant(
+        &plan,
+        lazyfs,
+        &[
+            "lazyfs-smoke",
+            "perf",
+            "constrained-shuffled",
+            "fuzz-run",
+            "junit-scan",
+        ],
+        Some(&narrowed),
+    );
+    assert_eq!(g2.cpus.format_spec(), "0-29");
+    assert!(g2.expanded);
+
+    // Once Lane M core empties, Lane T expands to full 0-31.
+    let g3 = resolve_runtime_grant(
+        &plan,
+        lazyfs,
+        &[
+            "lazyfs-smoke",
+            "constrained-shuffled",
+            "fuzz-run",
+            "junit-scan",
+        ],
+        None,
+    );
+    assert_eq!(g3.cpus.format_spec(), "0-31");
+    assert!(g3.expanded);
+
+    // In lanes-fold, constrained-shuffled stays pinned to 0-7 while fuzz-run is pending.
+    let g_cs = resolve_runtime_grant(
+        &plan,
+        cs,
+        &["constrained-shuffled", "fuzz-run", "junit-scan"],
+        None,
+    );
+    assert_eq!(g_cs.cpus.format_spec(), "0-7");
+    assert!(g_cs.folded);
+    assert_eq!(g_cs.constrained_cpus, Some(8));
+
+    // If constrained-shuffled already finished before fuzz-run starts, fuzz-run expands to 0-31 unscaled.
+    let g_fr_alone = resolve_runtime_grant(&plan, fuzz_run, &["fuzz-run", "junit-scan"], None);
+    assert_eq!(g_fr_alone.cpus.format_spec(), "0-31");
+    assert!(g_fr_alone.expanded);
+    assert!(!g_fr_alone.folded);
+    assert_eq!(g_fr_alone.fuzz_target_seconds, None);
+}
+
+struct StaticProbe;
+
+impl ResourceProbe for StaticProbe {
+    fn sample(&self, _lane: Lane) -> ResourceSample {
+        ResourceSample {
+            mem_available_gib: Some(120),
+            lane_psi_some_avg10_hundredths: Some(0),
+            free_root_disk_gb: Some(200),
+            free_target_disk_gb: Some(200),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+struct FakePhaseRunner {
+    active_tokens: Mutex<BTreeMap<ExclusiveToken, String>>,
+    active_cpus: Mutex<BTreeMap<String, CpuSet>>,
+    token_collision: AtomicBool,
+    cpu_collision: AtomicBool,
+    exclusive_host_violation: AtomicBool,
+    concurrent_record_active: AtomicUsize,
+    peak_record_concurrency: AtomicUsize,
+    peak_running: AtomicUsize,
+    running_now: AtomicUsize,
+    fold_overlap_observed: AtomicBool,
+    delays_ms: BTreeMap<String, u64>,
+    fail_phases: BTreeMap<String, i32>,
+    recorded: Mutex<Vec<String>>,
+    captured_envs: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    fold_barrier: Option<Arc<Barrier>>,
+    trigger_perf_tail_narrow: Option<CpuSet>,
+}
+
+impl FakePhaseRunner {
+    fn new() -> Self {
+        Self {
+            active_tokens: Mutex::new(BTreeMap::new()),
+            active_cpus: Mutex::new(BTreeMap::new()),
+            token_collision: AtomicBool::new(false),
+            cpu_collision: AtomicBool::new(false),
+            exclusive_host_violation: AtomicBool::new(false),
+            concurrent_record_active: AtomicUsize::new(0),
+            peak_record_concurrency: AtomicUsize::new(0),
+            peak_running: AtomicUsize::new(0),
+            running_now: AtomicUsize::new(0),
+            fold_overlap_observed: AtomicBool::new(false),
+            delays_ms: BTreeMap::new(),
+            fail_phases: BTreeMap::new(),
+            recorded: Mutex::new(Vec::new()),
+            captured_envs: Mutex::new(BTreeMap::new()),
+            fold_barrier: None,
+            trigger_perf_tail_narrow: None,
+        }
+    }
+}
+
+impl PhaseRunner for FakePhaseRunner {
+    fn run_phase(
+        &self,
+        request: &StepExecutionRequest,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
+    ) -> Result<PhaseExecOutput, FatalGateError> {
+        let now = self.running_now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_running.fetch_max(now, Ordering::SeqCst);
+        if spec.is_exclusive_host && now > 1 {
+            self.exclusive_host_violation.store(true, Ordering::SeqCst);
+        }
+        {
+            let mut toks = self.active_tokens.lock().unwrap();
+            for &t in &spec.tokens {
+                if toks.insert(t, spec.name.clone()).is_some() {
+                    self.token_collision.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        {
+            let mut cpus = self.active_cpus.lock().unwrap();
+            for other in cpus.values() {
+                if !other.is_disjoint(&grant.cpus) {
+                    self.cpu_collision.store(true, Ordering::SeqCst);
+                }
+            }
+            cpus.insert(spec.name.clone(), grant.cpus.clone());
+            if cpus.contains_key("constrained-shuffled") && cpus.contains_key("fuzz-run") {
+                self.fold_overlap_observed.store(true, Ordering::SeqCst);
+            }
+        }
+        {
+            let env_map: BTreeMap<String, String> =
+                request.node.env_overrides.iter().cloned().collect();
+            self.captured_envs
+                .lock()
+                .unwrap()
+                .insert(spec.name.clone(), env_map);
+        }
+
+        if spec.name == "perf"
+            && let Some(ref narrow) = self.trigger_perf_tail_narrow
+        {
+            // Fire twice to prove single-shot callback semantics.
+            on_perf_tail(Some(narrow.clone()));
+            on_perf_tail(Some(narrow.clone()));
+        }
+
+        if let Some(ref barrier) = self.fold_barrier
+            && (spec.name == "constrained-shuffled" || spec.name == "fuzz-run")
+        {
+            barrier.wait();
+        }
+        if let Some(&ms) = self.delays_ms.get(&spec.name)
+            && ms > 0
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+
+        {
+            let mut cpus = self.active_cpus.lock().unwrap();
+            cpus.remove(&spec.name);
+        }
+        {
+            let mut toks = self.active_tokens.lock().unwrap();
+            for &t in &spec.tokens {
+                toks.remove(&t);
+            }
+        }
+        self.running_now.fetch_sub(1, Ordering::SeqCst);
+
+        let code = self.fail_phases.get(&spec.name).copied().unwrap_or(0);
+        Ok(PhaseExecOutput {
+            result: RawExecutionResult {
+                raw_exit_status: code,
+                effective_status: code,
+                record_status: if code == 0 {
+                    RecordStatus::Pass
+                } else {
+                    RecordStatus::Fail
+                },
+                elapsed_secs: 0,
+                failure_class: if code == 0 {
+                    FailureClass::None
+                } else {
+                    FailureClass::StepFailed
+                },
+                log_path: None,
+                junit_path: None,
+                halt_kind: HaltKind::None,
+                breaker_reason: None,
+                record_evidence: Vec::new(),
+                ran_test_step: true,
+                interrupted: false,
+            },
+            lane_psi_some_avg10_hundredths: None,
+        })
+    }
+
+    fn record_phase(
+        &self,
+        _node: &DagNode,
+        spec: &T3NodeSpec,
+        _grant: &ResolvedNodeGrant,
+        _result: &RawExecutionResult,
+    ) -> Result<(), FatalGateError> {
+        let cur = self.concurrent_record_active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_record_concurrency
+            .fetch_max(cur, Ordering::SeqCst);
+        self.recorded.lock().unwrap().push(spec.name.clone());
+        self.concurrent_record_active.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[rstest]
+#[case::seed_1(1, ScheduleMode::Lanes, 32)]
+#[case::seed_2(2, ScheduleMode::LanesFold, 32)]
+#[case::seed_3(3, ScheduleMode::LanesFold, 16)]
+#[case::seed_4(4, ScheduleMode::LanesFold, 64)]
+#[case::seed_5(5, ScheduleMode::Lanes, 12)]
+#[case::seed_6(6, ScheduleMode::Serial, 32)]
+fn property_no_overlapping_tokens_or_cpus_and_serialized_record(
+    #[case] seed: u64,
+    #[case] schedule: ScheduleMode,
+    #[case] cpus: usize,
+) {
+    let plan = build_t3_plan(&base_input(cpus, schedule)).unwrap();
+    let mut runner = FakePhaseRunner::new();
+    // Deterministic LCG jitter (0..6ms) across phases to explore distinct interleavings.
+    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    for node in &plan.nodes {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        runner
+            .delays_ms
+            .insert(node.name.clone(), (state >> 32) % 6);
+    }
+    let expected_count = plan.nodes.len();
+    let exec = Arc::new(T3ScheduledExecutor::new(
+        plan.clone(),
+        runner,
+        StaticProbe,
+        VetoPolicy::default(),
+        None,
+        false,
+    ));
+    let summary = execute_t3_plan(&plan, Arc::clone(&exec)).unwrap();
+    assert_eq!(summary.red, Vec::new());
+    assert!(!exec.runner.token_collision.load(Ordering::SeqCst));
+    assert!(!exec.runner.cpu_collision.load(Ordering::SeqCst));
+    assert!(!exec.runner.exclusive_host_violation.load(Ordering::SeqCst));
+    assert_eq!(
+        exec.runner.peak_record_concurrency.load(Ordering::SeqCst),
+        1
+    );
+    let recorded: BTreeSet<String> = exec
+        .runner
+        .recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(recorded.len(), expected_count);
+    assert_eq!(exec.realized_order().len(), expected_count);
+}
+
+#[test]
+fn lanes_fold_overlaps_constrained_and_fuzz_run_and_keeps_going_on_failure() {
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::LanesFold)).unwrap();
+    let mut runner = FakePhaseRunner::new();
+    // Barrier guarantees constrained-shuffled and fuzz-run truly execute concurrently!
+    runner.fold_barrier = Some(Arc::new(Barrier::new(2)));
+    runner.fail_phases.insert("nextest-t3".to_owned(), 7);
+    let exec = Arc::new(T3ScheduledExecutor::new(
+        plan.clone(),
+        runner,
+        StaticProbe,
+        VetoPolicy::default(),
+        None,
+        false,
+    ));
+    let summary = execute_t3_plan(&plan, Arc::clone(&exec)).unwrap();
+    assert!(exec.runner.fold_overlap_observed.load(Ordering::SeqCst));
+    assert!(!exec.runner.token_collision.load(Ordering::SeqCst));
+    assert!(!exec.runner.cpu_collision.load(Ordering::SeqCst));
+    assert_eq!(summary.first_red_status, Some(7));
+    // fail-fast stays off: journeys, conformance, junit-scan all ran.
+    let envs = exec.runner.captured_envs.lock().unwrap();
+    assert!(envs.contains_key("journeys"));
+    assert!(envs.contains_key("conformance"));
+    assert_eq!(
+        envs["junit-scan"]
+            .get("GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        envs["fuzz-run"]
+            .get("GOODFETCH_FUZZ_TARGET_SECONDS")
+            .map(String::as_str),
+        Some("2400")
+    );
+    assert_eq!(
+        envs["fuzz-run"]
+            .get("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        envs["constrained-shuffled"]
+            .get("GOODFETCH_GATE_RUNTIME_CONSTRAINED_CPUS")
+            .map(String::as_str),
+        Some("8")
+    );
+    assert_eq!(
+        envs["constrained-shuffled"]
+            .get("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS")
+            .map(String::as_str),
+        Some("0-7")
+    );
+}
+
+#[test]
+fn demand_downgrade_callback_fires_once_and_narrows_safely() {
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::Lanes)).unwrap();
+    let mut runner = FakePhaseRunner::new();
+    runner.trigger_perf_tail_narrow = Some(CpuSet::parse("30-31").unwrap());
+    let events = Arc::new(Mutex::new(Vec::<DemandDowngradeEvent>::new()));
+    let events_c = Arc::clone(&events);
+    let cb = Arc::new(move |ev: &DemandDowngradeEvent| {
+        events_c.lock().unwrap().push(ev.clone());
+    });
+    let exec = Arc::new(T3ScheduledExecutor::new(
+        plan.clone(),
+        runner,
+        StaticProbe,
+        VetoPolicy::default(),
+        Some(cb),
+        false,
+    ));
+    let summary = execute_t3_plan(&plan, Arc::clone(&exec)).unwrap();
+    assert_eq!(summary.red, Vec::new());
+    assert!(!exec.runner.cpu_collision.load(Ordering::SeqCst));
+    let seen = events.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].phase, "perf");
+    assert_eq!(seen[0].to_cores, 2);
+}
+
+#[test]
+fn snapshot_phase_junit_files_moves_expected_reports_and_removes_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target_root = root.join("target");
+    let junit_dir = target_root.join("t3-junit");
+    let t3_xml = target_root.join("nextest/t3/junit.xml");
+    std::fs::create_dir_all(t3_xml.parent().unwrap()).unwrap();
+    std::fs::write(&t3_xml, "<testsuite name='t3'/>").unwrap();
+    let vitest_xml = target_root.join("junit/vitest/report.xml");
+    std::fs::create_dir_all(vitest_xml.parent().unwrap()).unwrap();
+    std::fs::write(&vitest_xml, "<testsuite name='vitest'/>").unwrap();
+
+    super::exec::snapshot_phase_junit_files("nextest-t3", root, &target_root, &junit_dir);
+    assert!(!t3_xml.exists());
+    assert!(junit_dir.join("nextest-t3/nextest-t3.xml").is_file());
+    // Untouched sibling JUnit directory belongs to ts-python.
+    assert!(vitest_xml.is_file());
+
+    super::exec::snapshot_phase_junit_files("ts-python", root, &target_root, &junit_dir);
+    assert!(!vitest_xml.exists());
+    assert!(junit_dir.join("ts-python/vitest/report.xml").is_file());
+}
+
+#[test]
+fn phase_boundary_expansion_preserves_explicit_timeout_overrides() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.global_timeout_override_s = Some(777);
+    let lane_m_perf_scaled = scale_lane_m_timeout_seconds(6000, 8);
+    input
+        .per_phase_timeout_overrides_s
+        .insert("perf".to_owned(), lane_m_perf_scaled);
+    input
+        .per_phase_timeout_overrides_s
+        .insert("fuzz-run".to_owned(), 1234);
+
+    let plan = build_t3_plan(&input).unwrap();
+    let lane_t_node = plan.nodes.iter().find(|n| n.name == "nextest-t3").unwrap();
+    let perf_node = plan.nodes.iter().find(|n| n.name == "perf").unwrap();
+    let fuzz_node = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+
+    assert!(lane_t_node.has_timeout_override);
+    assert!(perf_node.has_timeout_override);
+    assert!(fuzz_node.has_timeout_override);
+
+    // 1) Lane T expands when Lane M core phases are done.
+    let expanded_t = resolve_runtime_grant(&plan, lane_t_node, &["nextest-t3"], None);
+    assert!(expanded_t.expanded);
+    assert_eq!(expanded_t.timeout_s, 777);
+
+    // 2) Lane M expands when Lane T is done, even when explicit override equals scaled timeout.
+    let expanded_m = resolve_runtime_grant(&plan, perf_node, &["perf"], None);
+    assert!(expanded_m.expanded);
+    assert_eq!(expanded_m.timeout_s, lane_m_perf_scaled);
+
+    // 3) Folded `fuzz-run` expands un-folded when `constrained-shuffled` already completed.
+    let expanded_fuzz = resolve_runtime_grant(&plan, fuzz_node, &["fuzz-run"], None);
+    assert!(expanded_fuzz.expanded);
+    assert!(!expanded_fuzz.folded);
+    assert_eq!(expanded_fuzz.timeout_s, 1234);
+}
+
+#[test]
+fn fuzz_build_holds_git_common_and_fuzz_worktree_tokens() {
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::LanesFold)).unwrap();
+    let build = plan.nodes.iter().find(|n| n.name == "fuzz-build").unwrap();
+    assert!(build.tokens.contains(&ExclusiveToken::FuzzWorktree));
+    assert!(build.tokens.contains(&ExclusiveToken::GitCommon));
+}
+
+#[test]
+fn non_linux_fallback_reports_cgroup_unavailability_before_zero_mem_available() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.cgroup_cpuset_available = false;
+    input.cgroup_unavailable_reason = Some("cgroup v2 cpuset delegation is Linux-only".to_owned());
+    input.mem_available_gib = 0;
+
+    let plan = build_t3_plan(&input).unwrap();
+    assert_eq!(plan.effective_schedule, ScheduleMode::Serial);
+    assert!(
+        plan.fallback_notes[0].contains("cgroup v2 cpuset delegation is Linux-only"),
+        "expected Linux-only cpuset note, got: {:?}",
+        plan.fallback_notes
+    );
+}
+
+#[test]
+fn constrained_target_cpus_clamped_to_resolved_grant_cores() {
+    let mut input = base_input(12, ScheduleMode::Lanes);
+    input.lane_m_override = Some(LaneMOverride::Count(8));
+    let plan = build_t3_plan(&input).unwrap();
+    let constrained = plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "constrained-shuffled")
+        .unwrap();
+    let grant = resolve_runtime_grant(&plan, constrained, &["constrained-shuffled", "perf"], None);
+    assert_eq!(grant.cores, 4);
+    assert_eq!(grant.constrained_cpus, Some(4));
+}
+
+#[test]
+fn ensure_valid_commit_label_handles_multibyte_utf8_safely() {
+    assert_eq!(
+        super::ensure_valid_commit_label("abcdef1234567890"),
+        "abcdef1234"
+    );
+    assert_eq!(
+        super::ensure_valid_commit_label("éééééééééééé"),
+        "éééééééééé"
+    );
+    assert_eq!(super::ensure_valid_commit_label("short"), "short");
+}
+
+#[test]
+fn parse_user_scope_unit_extracts_only_user_manager_scopes() {
+    use super::exec::parse_user_scope_unit_from_proc_cgroup;
+
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/goodfetch-gate-42.scope\n"
+        ),
+        Some("goodfetch-gate-42.scope".to_owned())
+    );
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/session-1108.scope\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/worker.service\n"
+        ),
+        None
+    );
+    assert_eq!(parse_user_scope_unit_from_proc_cgroup("0::/\n"), None);
+}
+
+#[test]
+fn swarm_dst_proptest_snapshot_sweeps_simulation_seed_junits_and_writes_phase_env() {
+    use super::exec::{snapshot_phase_junit_files, write_phase_env_json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let target_root = dir.path().join("target");
+    let junit_dir = dir.path().join("t3-junit");
+    let seed_dir = target_root.join("nextest/simulation-seed-42");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    std::fs::write(
+        seed_dir.join("junit.xml"),
+        "<testsuites><testsuite name=\"sim\"/></testsuites>\n",
+    )
+    .unwrap();
+
+    snapshot_phase_junit_files("swarm-dst-proptest", &root, &target_root, &junit_dir);
+    assert!(
+        junit_dir
+            .join("swarm-dst-proptest/nextest-simulation-seed-42.xml")
+            .is_file(),
+        "simulation-seed-42 junit must be swept into t3-junit/swarm-dst-proptest"
+    );
+    assert!(!seed_dir.join("junit.xml").exists());
+
+    // Pre-existing order_seed written by the phase is preserved when exec writes cgroup limits.
+    let phase_dir = junit_dir.join("constrained-shuffled");
+    std::fs::create_dir_all(&phase_dir).unwrap();
+    std::fs::write(phase_dir.join("phase-env.json"), r#"{"order_seed": 999}"#).unwrap();
+    write_phase_env_json(&phase_dir, "0-7", "24G", None);
+    let parsed: crate::phase_env::PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(parsed.allowed_cpus.as_deref(), Some("0-7"));
+    assert_eq!(parsed.memory_high.as_deref(), Some("24G"));
+    assert_eq!(parsed.cpu_quota, None);
+    assert_eq!(parsed.order_seed, Some(999));
+
+    // When `constrained-shuffled` records its own inner `cpu_quota` + `memory_high`,
+    // `write_phase_env_json` preserves those stricter limits instead of overwriting with lane defaults.
+    std::fs::write(
+        phase_dir.join("phase-env.json"),
+        r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "order_seed": 777}"#,
+    )
+    .unwrap();
+    write_phase_env_json(&phase_dir, "0-23", "100G", None);
+    let constrained: crate::phase_env::PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(constrained.allowed_cpus.as_deref(), Some("0-7"));
+    assert_eq!(constrained.memory_high.as_deref(), Some("32G"));
+    assert_eq!(constrained.cpu_quota.as_deref(), Some("800%"));
+    assert_eq!(constrained.order_seed, Some(777));
+}

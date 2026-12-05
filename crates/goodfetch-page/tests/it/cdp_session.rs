@@ -163,6 +163,25 @@ fn read_cdp_commands(home: &Path, run: &str) -> Vec<String> {
         .collect()
 }
 
+/// Polls the asynchronous CDP command trace writer until `ready` holds or a
+/// bounded deadline elapses, returning the last snapshot read. Predicates
+/// should match `>= expected` (not `== expected`) so unexpected duplicates
+/// exit the poll immediately and fail fast on the caller's assertion.
+async fn wait_for_cdp_commands(
+    home: &Path,
+    run: &str,
+    mut ready: impl FnMut(&[String]) -> bool,
+) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let commands = read_cdp_commands(home, run);
+        if ready(&commands) || Instant::now() >= deadline {
+            return commands;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn real_engine(handler_pages: impl HandlerPages + 'static) -> Engine {
     let identity = Identity {
         product: Product::Collie,
@@ -368,7 +387,11 @@ fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blo
             assert_eq!(after_close["error"]["data"]["code"], json!("closed"));
 
             // Verify forbidden commands never reached the browser and Runtime.disable was sent on close.
-            let sent_methods = read_cdp_commands(env.home(), RUN);
+            // Poll the async RunTrace writer before `run.finish` (which sends `Page.close`).
+            let sent_methods = wait_for_cdp_commands(env.home(), RUN, |methods| {
+                methods.iter().any(|m| m == "Runtime.disable")
+            })
+            .await;
             assert!(
                 sent_methods
                     .iter()
@@ -576,11 +599,25 @@ fn cdp_session_frames_are_bound_to_lease_check() {
                 .await;
             assert!(ok.get("result").is_some(), "expected ok while leased: {ok}");
 
+            // Wait for the trace writer actor to flush the first command before
+            // expiring the lease so we observe a settled baseline count.
+            let count_before = wait_for_cdp_commands(env.home(), RUN, |methods| {
+                methods
+                    .iter()
+                    .filter(|m| *m == "Emulation.setCPUThrottlingRate")
+                    .count()
+                    >= 1
+            })
+            .await
+            .iter()
+            .filter(|m| *m == "Emulation.setCPUThrottlingRate")
+            .count();
+            assert_eq!(
+                count_before, 1,
+                "first cdp_session.send command must flush to the CDP trace before lease expiry"
+            );
+
             // Expire the lease: next command fails with attach_ended and never reaches the browser.
-            let count_before = read_cdp_commands(env.home(), RUN)
-                .iter()
-                .filter(|m| *m == "Emulation.setCPUThrottlingRate")
-                .count();
             lease_alive.send_replace(false);
             let ended = rpc
                 .call(
@@ -604,16 +641,16 @@ fn cdp_session_frames_are_bound_to_lease_check() {
                     .is_some_and(|m| m.contains("withheld `cdp_session.send`")),
                 "expected lease.withheld error message, got: {ended}"
             );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
             let count_after = read_cdp_commands(env.home(), RUN)
                 .iter()
                 .filter(|m| *m == "Emulation.setCPUThrottlingRate")
                 .count();
             assert_eq!(
-                count_after, count_before,
+                count_after, 1,
                 "expired lease must not send command to browser"
             );
-
-            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
             rpc.close().await;
         };
         let deps = real_deps(env.home(), &cache, Clock::system());

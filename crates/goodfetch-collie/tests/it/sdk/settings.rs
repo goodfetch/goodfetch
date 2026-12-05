@@ -19,11 +19,12 @@
 
 use std::time::Duration;
 
-use goodfetch_collie::settings::{Settings, checkpoint, timeout};
+use goodfetch_collie::settings::{Settings, browser, checkpoint, timeout};
 use goodfetch_collie::{Collie, ErrorCode, ExplainedSetting, SettingsExplanation, blocking};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{TestEnv, case_logs, real_time_runtime};
+use goodfetch_test_support::{TestEnv, browser_cache_in_home, case_logs, real_time_runtime};
 use serde_json::{Value, json};
 
 use super::options;
@@ -357,5 +358,211 @@ fn a_configuration_only_key_is_explained_from_its_file_and_a_lock_names_its_laye
             "refused",
             json!({ "key": "timeout.navigation", "value": 10_000, "layer": "operator_policy" }),
         )
+    );
+}
+
+const SESSION_EXPLAIN_KEYS: [&str; 6] = [
+    "browser.color_scheme",
+    "browser.headless",
+    "browser.locale",
+    "browser.timezone_id",
+    "session.source",
+    "timeout.wait",
+];
+
+fn session_explain_rows(explanation: &SettingsExplanation) -> Vec<Value> {
+    explanation
+        .settings
+        .iter()
+        .map(|setting| {
+            json!([
+                setting.key,
+                setting.value,
+                setting.layer,
+                setting.origin,
+                setting.locked_by,
+                setting.yields_to
+            ])
+        })
+        .collect()
+}
+
+fn play_linked_session_explain_async(
+    env: &TestEnv,
+    source: SessionSource,
+) -> (SettingsExplanation, goodfetch_collie::Error) {
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(
+            options(env).settings(Settings::new().set(timeout::WAIT, Duration::from_secs(3))),
+        )
+        .await
+        .unwrap();
+        let run = collie
+            .start()
+            .settings(
+                Settings::new()
+                    .set(browser::COLOR_SCHEME, browser::ColorScheme::Light)
+                    .set(browser::LOCALE, Some("fr-FR".to_owned()))
+                    .set(browser::TIMEZONE_ID, Some("Europe/Paris".to_owned())),
+            )
+            .await
+            .unwrap();
+        let session = run
+            .new_session()
+            .source(Some(source))
+            .settings(Settings::new().set(browser::COLOR_SCHEME, browser::ColorScheme::Dark))
+            .await
+            .unwrap();
+        let explained = session
+            .explain_settings()
+            .keys(SESSION_EXPLAIN_KEYS)
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        let after_close = session
+            .explain_settings()
+            .keys(SESSION_EXPLAIN_KEYS)
+            .await
+            .unwrap_err();
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        (explained, after_close)
+    })
+}
+
+fn play_linked_session_explain_blocking(
+    env: &TestEnv,
+    source: SessionSource,
+) -> (SettingsExplanation, goodfetch_collie::Error) {
+    let collie = blocking::Collie::connect(
+        options(env).settings(Settings::new().set(timeout::WAIT, Duration::from_secs(3))),
+    )
+    .unwrap();
+    let run = collie
+        .start()
+        .settings(
+            Settings::new()
+                .set(browser::COLOR_SCHEME, browser::ColorScheme::Light)
+                .set(browser::LOCALE, Some("fr-FR".to_owned()))
+                .set(browser::TIMEZONE_ID, Some("Europe/Paris".to_owned())),
+        )
+        .send()
+        .unwrap();
+    let session = run
+        .new_session()
+        .source(Some(source))
+        .settings(Settings::new().set(browser::COLOR_SCHEME, browser::ColorScheme::Dark))
+        .send()
+        .unwrap();
+    let explained = session
+        .explain_settings()
+        .keys(SESSION_EXPLAIN_KEYS)
+        .send()
+        .unwrap();
+    session.close().send().unwrap();
+    let after_close = session
+        .explain_settings()
+        .keys(SESSION_EXPLAIN_KEYS)
+        .send()
+        .unwrap_err();
+    run.finish().send().unwrap();
+    collie.close().unwrap();
+    (explained, after_close)
+}
+
+/// The `session-settings-explained` client conformance case in Rust's `linked`
+/// mode, exercised both async and through `blocking` against the real linked
+/// engine: Session `explain_settings()` reports value, layer, origin,
+/// `locked_by`, and `yields_to` naming the identity-fixing setting when an
+/// inherited `browser.*` setting yielded to it, and raises `closed` once the
+/// Session closes (ADR 0083; issue #3082).
+/// Covers: story:11-74
+#[test]
+fn session_explain_settings_names_value_layer_origin_lock_and_yields_to_linked() {
+    let _case = ClientCaseRun::start(
+        case_logs().as_deref(),
+        "session-settings-explained",
+        RustMode::Linked,
+    )
+    .unwrap();
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let layout = HomeLayout::of(env.home());
+    let state_file = env.home().join("session-explain-state.json");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test writes the Goodfetch home's Operator policy and state file itself"
+    )]
+    {
+        std::fs::create_dir_all(layout.per_major()).unwrap();
+        std::fs::write(
+            layout.operator_policy(),
+            "version = \"0.1\"\n\n[lock.browser]\nheadless = true\n",
+        )
+        .unwrap();
+        std::fs::write(&state_file, r#"{"cookies":[],"origins":[]}"#).unwrap();
+    }
+    let state_path = state_file.to_string_lossy().into_owned();
+    let source_value = json!({ "kind": "state_file", "path": state_path });
+    let source: SessionSource = serde_json::from_value(source_value.clone()).unwrap();
+    let yields = json!({
+        "key": "session.source",
+        "value": source_value,
+        "layer": "run",
+        "origin": "argument"
+    });
+    let expected = vec![
+        json!([
+            "browser.color_scheme",
+            "dark",
+            "run",
+            "settings",
+            null,
+            null
+        ]),
+        json!([
+            "browser.headless",
+            true,
+            "operator_policy",
+            null,
+            "operator_policy",
+            null
+        ]),
+        json!(["browser.locale", "fr-FR", "run", "settings", null, yields]),
+        json!([
+            "browser.timezone_id",
+            "Europe/Paris",
+            "run",
+            "settings",
+            null,
+            yields
+        ]),
+        json!([
+            "session.source",
+            source_value,
+            "run",
+            "argument",
+            null,
+            null
+        ]),
+        json!(["timeout.wait", 3_000, "run", "settings", null, null]),
+    ];
+
+    let (async_explained, async_after_close) =
+        play_linked_session_explain_async(&env, source.clone());
+    assert_eq!(session_explain_rows(&async_explained), expected);
+    assert_eq!(
+        async_after_close.code(),
+        ErrorCode::CLOSED,
+        "{async_after_close:?}"
+    );
+
+    let (blocking_explained, blocking_after_close) =
+        play_linked_session_explain_blocking(&env, source);
+    assert_eq!(session_explain_rows(&blocking_explained), expected);
+    assert_eq!(
+        blocking_after_close.code(),
+        ErrorCode::CLOSED,
+        "{blocking_after_close:?}"
     );
 }

@@ -584,8 +584,14 @@ fn deep_build_plan_partitions_callgrind_names_bench_batch_and_b3_prebuild() {
 #[test]
 fn valgrind_bench_prebuild_command_uses_exact_packages_targets_and_clears_callgrind_names() {
     let root = Path::new("/tmp/root");
-    let cmd =
-        valgrind_bench_prebuild_command(&B3, &["heap", "instructions"], root, OsStr::new("cargo"));
+    let gungraun_home = Path::new("/tmp/root/target/counts/gungraun");
+    let cmd = valgrind_bench_prebuild_command(
+        &B3,
+        &["heap", "instructions"],
+        gungraun_home,
+        root,
+        OsStr::new("cargo"),
+    );
     let args: Vec<&str> = cmd
         .get_args()
         .map(|arg| arg.to_str().expect("UTF-8 cargo arg"))
@@ -609,6 +615,12 @@ fn valgrind_bench_prebuild_command_uses_exact_packages_targets_and_clears_callgr
     );
     assert_eq!(cmd.get_current_dir(), Some(root));
     assert!(
+        cmd.get_envs().any(
+            |(name, value)| name == "GUNGRAUN_HOME" && value == Some(gungraun_home.as_os_str())
+        ),
+        "valgrind bench prebuild command must set GUNGRAUN_HOME"
+    );
+    assert!(
         cmd.get_envs()
             .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_none()),
         "valgrind bench prebuild command must clear {CALLGRIND_NAMES_VARIABLE}"
@@ -617,20 +629,39 @@ fn valgrind_bench_prebuild_command_uses_exact_packages_targets_and_clears_callgr
 
 #[test]
 fn parallel_cargo_build_jobs_splits_evenly_without_oversubscribing() {
-    // Lane M: 8 granted cores -> 4 jobs per concurrent Cargo build.
-    assert_eq!(parallel_cargo_build_jobs(None, Some(8), 32), 4);
-    assert_eq!(parallel_cargo_build_jobs(Some("8"), Some(8), 32), 4);
-    // Explicit smaller CARGO_BUILD_JOBS is honored and split.
-    assert_eq!(parallel_cargo_build_jobs(Some("6"), Some(8), 32), 3);
-    // Ambient CARGO_BUILD_JOBS larger than granted cores is clamped to cores.
-    assert_eq!(parallel_cargo_build_jobs(Some("16"), Some(8), 32), 4);
-    // Falls back to available_parallelism when neither env nor gate_cores is set.
-    assert_eq!(parallel_cargo_build_jobs(None, None, 10), 5);
-    // Clamps to at least 1 job per concurrent build.
-    assert_eq!(parallel_cargo_build_jobs(Some("1"), None, 8), 1);
-    assert_eq!(parallel_cargo_build_jobs(None, Some(1), 8), 1);
-    // Ignores non-numeric CARGO_BUILD_JOBS and falls back cleanly.
-    assert_eq!(parallel_cargo_build_jobs(Some("invalid"), Some(8), 32), 4);
+    // Below 8 cores: do not halve; run Build 2 then Build 1 sequentially at full width.
+    assert_eq!(parallel_cargo_build_jobs(None, Some(7), 32), None);
+    assert_eq!(parallel_cargo_build_jobs(Some("6"), Some(8), 32), None);
+    assert_eq!(parallel_cargo_build_jobs(None, None, 4), None);
+    assert_eq!(parallel_cargo_build_jobs(Some("1"), None, 8), None);
+    assert_eq!(parallel_cargo_build_jobs(None, Some(1), 8), None);
+    assert_eq!(
+        parallel_cargo_build_jobs(Some("invalid"), Some(4), 32),
+        None
+    );
+    // At >= 8 cores (including Lane M's 8 cores): split evenly across Build 1 and Build 2.
+    assert_eq!(parallel_cargo_build_jobs(None, Some(8), 32), Some(4));
+    assert_eq!(parallel_cargo_build_jobs(Some("8"), Some(8), 32), Some(4));
+    assert_eq!(parallel_cargo_build_jobs(Some("16"), Some(8), 32), Some(4));
+    assert_eq!(parallel_cargo_build_jobs(None, None, 10), Some(5));
+    assert_eq!(
+        parallel_cargo_build_jobs(Some("invalid"), Some(8), 32),
+        Some(4)
+    );
+    assert_eq!(parallel_cargo_build_jobs(None, Some(16), 32), Some(8));
+    assert_eq!(
+        parallel_cargo_build_jobs(Some("32"), Some(24), 32),
+        Some(12)
+    );
+    assert_eq!(
+        parallel_cargo_build_jobs(Some("20"), Some(32), 32),
+        Some(10)
+    );
+    assert_eq!(parallel_cargo_build_jobs(None, None, 32), Some(16));
+    assert_eq!(
+        parallel_cargo_build_jobs(Some("invalid"), Some(16), 32),
+        Some(8)
+    );
 }
 
 /// `run_parallel_builds` executes both branches concurrently inside

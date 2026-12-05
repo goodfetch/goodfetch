@@ -95,6 +95,21 @@
       "read_only": false
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
       "name": "locator_dblclick",
       "operation_class": "effect",
@@ -442,7 +457,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -464,7 +480,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -479,7 +496,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -498,7 +516,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -517,7 +536,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -548,7 +568,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -563,7 +584,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -590,7 +612,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -609,7 +632,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -632,7 +656,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -659,7 +684,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -704,7 +730,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -749,7 +776,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -764,7 +792,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -813,7 +842,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -850,7 +880,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -865,7 +896,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -897,7 +929,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -912,7 +945,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -931,7 +965,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -968,7 +1003,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -987,7 +1023,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -1023,7 +1060,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -1038,7 +1076,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -1122,7 +1161,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1141,7 +1181,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -1160,7 +1201,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -1188,7 +1230,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -1293,6 +1336,21 @@
       "read_only": false
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
       "name": "locator_dblclick",
       "operation_class": "effect",
@@ -1640,7 +1698,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -1662,7 +1721,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -1677,7 +1737,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1696,7 +1757,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1715,7 +1777,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1746,7 +1809,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -1761,7 +1825,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -1788,7 +1853,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -1807,7 +1873,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -1830,7 +1897,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -1857,7 +1925,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -1902,7 +1971,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -1947,7 +2017,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -1962,7 +2033,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -2011,7 +2083,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -2048,7 +2121,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -2063,7 +2137,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -2095,7 +2170,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -2110,7 +2186,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -2129,7 +2206,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -2166,7 +2244,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -2185,7 +2264,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -2221,7 +2301,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -2236,7 +2317,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -2320,7 +2402,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -2339,7 +2422,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -2358,7 +2442,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -2386,7 +2471,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -2479,6 +2565,10 @@
           "tags": {
             "default": null,
             "description": "The Run's opaque tags."
+          },
+          "timeout": {
+            "default": null,
+            "description": "How long the Run may last, in milliseconds, at least 1, as\n`timeout.run` for this Run (ADR 0080): absent for the setting's\nvalue, `null` for none. Past it, the Run checkpoints and stops at\nits next safe point, resumable; a start that resumes it counts its\nown on a fresh clock (ADR 0102)."
           }
         },
         "required": ["seeds"],
@@ -2581,6 +2671,21 @@
       "read_only": false
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
       "name": "locator_dblclick",
       "operation_class": "effect",
@@ -2928,7 +3033,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -2950,7 +3056,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -2965,7 +3072,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -2984,7 +3092,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -3003,7 +3112,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -3034,7 +3144,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -3049,7 +3160,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -3076,7 +3188,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -3095,7 +3208,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -3118,7 +3232,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -3145,7 +3260,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -3190,7 +3306,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -3235,7 +3352,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -3250,7 +3368,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -3299,7 +3418,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -3336,7 +3456,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -3351,7 +3472,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -3383,7 +3505,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -3398,7 +3521,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -3417,7 +3541,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -3458,7 +3583,8 @@
             "description": "The attempt that adds it, when a handler adds it through its\ncontext's `run`; absent, the program adds it from outside any\nattempt."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "seed": {
             "description": "The seed."
@@ -3484,14 +3610,16 @@
             "type": "string"
           },
           "format": {
-            "description": "The format."
+            "description": "The format.",
+            "type": "string"
           },
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -3535,7 +3663,8 @@
             "description": "Also the requests whose latest outcome is `blocked`."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -3550,7 +3679,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -3569,7 +3699,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -3617,7 +3748,8 @@
             "description": "Only outcomes of requests of these Labels; absent, every Label."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -3636,7 +3768,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -3659,7 +3792,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -3690,7 +3824,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -3709,7 +3844,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -3740,7 +3876,8 @@
             "description": "The project configuration the Client found, layer 3 (ADR 0083),\nread as `settings` is."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -3837,7 +3974,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -3856,7 +3994,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -3875,7 +4014,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -3903,7 +4043,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -3920,7 +4061,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -3955,7 +4097,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "sort": {
             "default": null,
@@ -4015,7 +4158,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "text": {
             "description": "The words a Record holds, each anywhere in its values, in any case\nand with or without diacritics.",
@@ -4071,14 +4215,16 @@
             "type": "string"
           },
           "format": {
-            "description": "The format."
+            "description": "The format.",
+            "type": "string"
           },
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -4206,7 +4352,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -4237,7 +4384,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -4256,7 +4404,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -4433,7 +4582,7 @@
       "read_only": true
     },
     {
-      "description": "Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, or a live Run's as it opened when `run_id` names one; and lists the keys only the other Product honours as that Product's.",
+      "description": "Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's.",
       "name": "config_explain",
       "operation_class": "read",
       "parameters": {
@@ -4465,7 +4614,11 @@
           },
           "run_id": {
             "default": null,
-            "description": "The Run ID of a live Run to explain, with the settings it opened\nwith; none explains the Connection's own, the run values given set\nover them (ADR 0083). One that is no Run ID fails with\n`run_id_invalid`, and one given with `settings`, `origin`,\n`project` or `missing_project` with `invalid_params`."
+            "description": "The Run ID of a live Run to explain, with the settings it opened\nwith; none explains the Connection's own, the run values given set\nover them (ADR 0083). One that is no Run ID fails with\n`run_id_invalid`, and one given with `session_id`, `settings`,\n`origin`, `project` or `missing_project` with `invalid_params`."
+          },
+          "session_id": {
+            "default": null,
+            "description": "The Session ID of an open Session to explain, with its own settings\nover its Run's and its Connection's (ADR 0083). A Session that is\nnot open fails with `closed`, and one given with `run_id`,\n`settings`, `origin`, `project` or `missing_project` with\n`invalid_params`."
           },
           "settings": {
             "anyOf": [
@@ -4500,7 +4653,8 @@
             "type": "integer"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "url": {
             "default": null,
@@ -4594,6 +4748,10 @@
           "tags": {
             "default": null,
             "description": "The Run's opaque tags."
+          },
+          "timeout": {
+            "default": null,
+            "description": "How long the Run may last, in milliseconds, at least 1, as\n`timeout.run` for this Run (ADR 0080): absent for the setting's\nvalue, `null` for none. Past it, the Run checkpoints and stops at\nits next safe point, resumable; a start that resumes it counts its\nown on a fresh clock (ADR 0102)."
           }
         },
         "required": ["seeds"],
@@ -4654,7 +4812,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -4689,7 +4848,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "sort": {
             "default": null,
@@ -4749,7 +4909,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "text": {
             "description": "The words a Record holds, each anywhere in its values, in any case\nand with or without diacritics.",
@@ -4990,7 +5151,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["key", "run_id"],
@@ -5013,7 +5175,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["key", "run_id"],
@@ -5036,7 +5199,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["key", "run_id"],
@@ -5059,7 +5223,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           },
           "value": {
             "description": "The value: any JSON but a top-level null, which `value_invalid`\nrefuses; a nested null is kept."
@@ -5081,7 +5246,8 @@
             "description": "The crawl attempt whose handler's `ctx.run` sets the bytes: the\nwrite is staged with the attempt and commits with it, a kept file\nwritten only then, or is discarded with it (ADR 0093). Absent, the\nbytes are committed at once."
           },
           "content": {
-            "description": "The bytes, in Base64."
+            "description": "The bytes, in Base64.",
+            "type": "string"
           },
           "content_type": {
             "description": "Their content type, such as `image/png`.",
@@ -5092,7 +5258,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["content", "content_type", "key", "run_id"],
@@ -5183,6 +5350,21 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "name": "locator_count",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -5567,7 +5749,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -5589,7 +5772,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -5604,7 +5788,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5623,7 +5808,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5642,7 +5828,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5673,7 +5860,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -5688,7 +5876,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -5715,7 +5904,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -5734,7 +5924,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -5757,7 +5948,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -5784,7 +5976,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -5829,7 +6022,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -5874,7 +6068,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -5889,7 +6084,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -5938,7 +6134,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -5975,7 +6172,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -5990,7 +6188,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -6022,7 +6221,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -6037,7 +6237,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -6056,7 +6257,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -6238,7 +6440,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "request_id": {
             "description": "The request's hop, by the engine's ID for it.",
@@ -6273,7 +6476,8 @@
             "description": "Set by an engine that forwards the abort to the owner the Run index\nnames (ADR 0031): an engine that does not own the Run then answers\n`run_not_owned` instead of taking its writer role."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6292,7 +6496,8 @@
             "description": "The attempt that adds it, when a handler adds it through its\ncontext's `run`; absent, the program adds it from outside any\nattempt."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "seed": {
             "description": "The seed."
@@ -6314,7 +6519,8 @@
             "description": "Where to write the Checkpoint, a path on the engine's machine or an\nobject-storage URL (`s3://`, `gs://`, `az://`); by default where the\nengine keeps the Run's Checkpoints, its own folder. The catalog's\ncaller alone gives it, such as Goodfetch Cloud: an SDK's\n`checkpoint()` takes no path, which would break on a Daemon or\nGoodfetch Cloud (ADR 0102)."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6337,14 +6543,16 @@
             "type": "string"
           },
           "format": {
-            "description": "The format."
+            "description": "The format.",
+            "type": "string"
           },
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -6388,7 +6596,8 @@
             "description": "Also the requests whose latest outcome is `blocked`."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6403,7 +6612,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -6514,7 +6724,8 @@
             "description": "Where to write the Checkpoint the Run is resumed from, a path on the\nengine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);\nby default where the engine keeps the Run's Checkpoints, its own folder."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6533,7 +6744,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -6561,7 +6773,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -6609,7 +6822,8 @@
             "description": "Only outcomes of requests of these Labels; absent, every Label."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6624,7 +6838,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6643,7 +6858,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6666,7 +6882,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -6697,7 +6914,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -6716,7 +6934,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6731,7 +6950,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6770,7 +6990,8 @@
             "description": "Whether a `checkpoint` behind the Run's run file on this machine, or\ngiven where that file cannot be read, replaces it all the same,\nrolling the Run back to the Checkpoint, as the Audit log records; by\ndefault such a Checkpoint is refused, with `checkpoint_behind` or the\nerror the file's read gave. Without `checkpoint` it changes nothing."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -6814,7 +7035,8 @@
             "description": "The project configuration the Client found, layer 3 (ADR 0083),\nread as `settings` is."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -6842,7 +7064,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6926,7 +7149,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -6945,7 +7169,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7014,7 +7239,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -7033,7 +7259,8 @@
       "parameters": {
         "properties": {
           "id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -7052,7 +7279,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -7117,7 +7345,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -7136,7 +7365,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -7164,7 +7394,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -7183,7 +7414,8 @@
             "type": "string"
           },
           "session_id": {
-            "description": "The Session whose login is saved."
+            "description": "The Session whose login is saved.",
+            "type": "string"
           }
         },
         "required": ["name", "session_id"],
@@ -7246,7 +7478,8 @@
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The Run whose Records or dead letters to deliver."
+            "description": "The Run whose Records or dead letters to deliver.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -7566,7 +7799,8 @@
             "description": "Set by an engine that forwards the abort to the owner the Run index\nnames (ADR 0031): an engine that does not own the Run then answers\n`run_not_owned` instead of taking its writer role."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7585,7 +7819,8 @@
             "description": "Where to write the Checkpoint, a path on the engine's machine or an\nobject-storage URL (`s3://`, `gs://`, `az://`); by default where the\nengine keeps the Run's Checkpoints, its own folder. The catalog's\ncaller alone gives it, such as Goodfetch Cloud: an SDK's\n`checkpoint()` takes no path, which would break on a Daemon or\nGoodfetch Cloud (ADR 0102)."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7600,7 +7835,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -7711,7 +7947,8 @@
             "description": "Where to write the Checkpoint the Run is resumed from, a path on the\nengine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);\nby default where the engine keeps the Run's Checkpoints, its own folder."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7726,7 +7963,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7745,7 +7983,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7760,7 +7999,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7799,7 +8039,8 @@
             "description": "Whether a `checkpoint` behind the Run's run file on this machine, or\ngiven where that file cannot be read, replaces it all the same,\nrolling the Run back to the Checkpoint, as the Audit log records; by\ndefault such a Checkpoint is refused, with `checkpoint_behind` or the\nerror the file's read gave. Without `checkpoint` it changes nothing."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -7896,7 +8137,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -7915,7 +8157,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -7949,7 +8192,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -7968,7 +8212,8 @@
       "parameters": {
         "properties": {
           "id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -7987,7 +8232,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,

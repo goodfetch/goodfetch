@@ -4,9 +4,9 @@ use super::{
     BROWSER_COLOR_SCHEME, BROWSER_DEVICE_SCALE_FACTOR, BROWSER_GEOLOCATION, BROWSER_HAS_TOUCH,
     BROWSER_IS_MOBILE, BROWSER_JAVA_SCRIPT_ENABLED, BROWSER_LOCALE, BROWSER_PERMISSION_NAMES,
     BROWSER_PERMISSIONS, BROWSER_TIMEZONE_ID, BROWSER_VIEWPORT, BrowserPermission,
-    DEVICE_SCALE_FACTOR_SHAPE, DeviceScaleFactor, GEOLOCATION_SHAPE, LOCALE_YIELDS_TO_AN_IMPORT,
-    NETWORK_THROTTLE, NETWORK_THROTTLE_SHAPE, TIMEZONE_YIELDS_TO_AN_IMPORT, VIEWPORT_SHAPE,
-    Viewport,
+    DEVICE_SCALE_FACTOR_SHAPE, DeviceScaleFactor, EMULATION_SETTINGS, EMULATION_YIELDS_TO_BORROWED,
+    GEOLOCATION_SHAPE, LOCALE_YIELDS_TO_AN_IMPORT, NETWORK_THROTTLE, NETWORK_THROTTLE_SHAPE,
+    TIMEZONE_YIELDS_TO_AN_IMPORT, VIEWPORT_SHAPE, Viewport,
 };
 
 #[test]
@@ -110,5 +110,29 @@ fn browser_permissions_lists_playwright_names_and_defaults_empty() {
         assert_eq!(variant.as_str(), *name);
         let parsed: BrowserPermission = serde_json::from_value(json!(name)).unwrap();
         assert_eq!(parsed, *variant);
+    }
+}
+
+/// Covers: story:11-74
+#[test]
+fn emulation_settings_yield_to_a_borrowed_browser_source() {
+    let cdp_url = json!({ "kind": "cdp_url", "url": "http://127.0.0.1:9222" });
+    let running_browser = json!({
+        "kind": "running_browser",
+        "browser": "chrome",
+        "domains": ["example.com"],
+    });
+    let state_file = json!({ "kind": "state_file", "path": "login.json" });
+
+    assert_eq!(EMULATION_YIELDS_TO_BORROWED.len(), EMULATION_SETTINGS.len());
+    for (rule, setting) in EMULATION_YIELDS_TO_BORROWED
+        .iter()
+        .zip(EMULATION_SETTINGS.iter())
+    {
+        assert_eq!(rule.key.name, setting.name);
+        assert_eq!(rule.to.name, "session.source");
+        assert!((rule.to_values)(&cdp_url), "{}", setting.name);
+        assert!((rule.to_values)(&running_browser), "{}", setting.name);
+        assert!(!(rule.to_values)(&state_file), "{}", setting.name);
     }
 }

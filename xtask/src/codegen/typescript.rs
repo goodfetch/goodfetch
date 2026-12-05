@@ -947,6 +947,24 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
     ))
 }
 
+/// `explainSettings`, an async method that calls `config.explain` for this
+/// handle's ID (`session_id` on `Session`, ADR 0083).
+fn explain_member(operation: &super::layer::Operation, id: &handles::HandleId) -> String {
+    let id_field = camel(&id.param);
+    let result = &operation.result.0;
+    format!(
+        "{}  async explainSettings(keys?: readonly string[]): Promise<types.{result}> {{\n{}    return this.#host.call({:?}, defined({{ {id_field}: this.#host.id, keys: keys === undefined ? undefined : [...keys] }}), {{}});\n  }}\n",
+        doc(
+            "  ",
+            &operation.description,
+            operation.stability,
+            operation.deprecated.as_ref(),
+        ),
+        warnings(operation),
+        operation.name
+    )
+}
+
 /// `read`, a sync method that answers its value of the answer that opened
 /// its handle, `opened`, which the handle holds: it sends nothing (issue
 /// 2798).
@@ -1102,6 +1120,10 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
             text.push('\n');
             text.push_str(&member(held, &handle.id)?);
         }
+        if let Some(explain) = handle.explains {
+            text.push('\n');
+            text.push_str(&explain_member(explain, &handle.id));
+        }
         if let Some(reads) = &handle.reads {
             for read in &reads.members {
                 text.push('\n');
@@ -1110,15 +1132,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         }
         text.push_str(&on);
         text.push_str(&builder_members(handle));
-        if handle.namespace == "page" {
-            text.push_str(
-                "\n  protected override pageId(): types.PageId {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n",
-            );
-        } else if handle.namespace == "locator" {
-            text.push_str(
-                "\n  protected override locatorId(): types.Locator {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n\n  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {\n    return this.count(options);\n  }\n",
-            );
-        }
+        text.push_str(locator_base_overrides(handle.namespace));
         if handle.closes() {
             text.push_str(
                 "\n  async [Symbol.asyncDispose](): Promise<void> {\n    await this.close();\n  }\n",
@@ -1127,4 +1141,16 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         text.push_str("}\n");
     }
     Ok(text)
+}
+
+fn locator_base_overrides(namespace: &str) -> &'static str {
+    match namespace {
+        "page" => {
+            "\n  protected override pageId(): types.PageId {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n"
+        }
+        "locator" => {
+            "\n  protected override locatorId(): types.Locator {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n\n  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {\n    return this.count(options);\n  }\n"
+        }
+        _ => "",
+    }
 }

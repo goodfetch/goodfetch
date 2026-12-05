@@ -159,6 +159,8 @@ const SYNC: Mode = Mode {
 /// What the module imports besides its fixed lines.
 #[derive(Default)]
 struct Imports {
+    /// The names it imports from `collections.abc`.
+    collections_abc: BTreeSet<&'static str>,
     /// The names it imports from `typing`, besides `Self`.
     typing: BTreeSet<&'static str>,
     models: bool,
@@ -883,6 +885,51 @@ fn read(layer: &Layer, read: &Read<'_>, imports: &mut Imports) -> Result<String>
     Ok(text)
 }
 
+fn explain_member(
+    operation: &super::super::layer::Operation,
+    id: &HandleId,
+    mode: Mode,
+    imports: &mut Imports,
+) -> String {
+    imports.collections_abc.insert("Iterable");
+    let params = imports.model(&operation.params.0);
+    let result = imports.model(&operation.result.0);
+    let mut text = String::new();
+    if let Some(deprecated) = &operation.deprecated {
+        imports.deprecated = true;
+        text.push_str(&deprecated_decorator(deprecated));
+    }
+    let _ = writeln!(
+        text,
+        "    {}def explain_settings(self, keys: Iterable[str] | None = None) -> {result}:",
+        mode.asynchronous
+    );
+    text.push_str(&docstring(
+        "        ",
+        &operation.description,
+        operation.stability,
+        operation.deprecated.as_ref(),
+    ));
+    text.push_str(&warnings(
+        &operation.name,
+        operation.stability,
+        operation.deprecated.as_ref(),
+        &mut imports.markers,
+    ));
+    let _ = writeln!(
+        text,
+        "        params = {params}({}=self._host.id.root)",
+        id.param
+    );
+    text.push_str("        if keys is not None:\n            params.keys = list(keys)\n");
+    let _ = writeln!(
+        text,
+        "        return result_of({result}, {}self._host.call({:?}, params))",
+        mode.awaits, operation.name
+    );
+    text
+}
+
 /// One handle's classes in `mode`: its sub-objects', then its own.
 fn classes(
     layer: &Layer,
@@ -896,10 +943,7 @@ fn classes(
         "\n    def __init__(self, host: {host}) -> None:\n        \"\"\"Takes what it reaches its engine through; a program never constructs one.\"\"\"\n        self._host = host\n"
     );
     let mut text = String::new();
-    // The async classes come first, so the listener's map precedes both.
-    if mode.prefix == ASYNC.prefix {
-        text.push_str(&listeners::declarations(handle, imports));
-    }
+    text.push_str(&listeners::declarations(layer, handle, mode, imports)?);
     for sub_object in &handle.sub_objects {
         let _ = write!(
             text,
@@ -940,6 +984,10 @@ fn classes(
     for held in &handle.members {
         text.push('\n');
         text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+    }
+    if let Some(explain) = handle.explains {
+        text.push('\n');
+        text.push_str(&explain_member(explain, &handle.id, mode, imports));
     }
     for held in handle.reads() {
         text.push('\n');
@@ -1034,6 +1082,10 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
         layer.product.name()
     ));
     text.push('\n');
+    if !imports.collections_abc.is_empty() {
+        let names: Vec<&str> = imports.collections_abc.into_iter().collect();
+        let _ = writeln!(text, "from collections.abc import {}", names.join(", "));
+    }
     if imports.handle.contains(TIMEOUT_OF) {
         text.push_str("from datetime import timedelta\n");
     }

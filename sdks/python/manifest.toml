@@ -3312,6 +3312,15 @@ form = "runtime"
 [[member]]
 package = "goodfetch_collie_client.connection"
 receiver = "ClientConnection"
+member = "ensure_owner"
+entry = "none"
+reason = "Raises `connection_forked` or `event_loop_mismatch` when another process or event loop calls a value of this Connection (ADRs 0078, 0081)."
+words = ["ensure", "owner"]
+form = "runtime"
+
+[[member]]
+package = "goodfetch_collie_client.connection"
+receiver = "ClientConnection"
 member = "worker_target"
 entry = "none"
 reason = "Describes the engine endpoint (Attached private endpoint, Daemon or remote) that extra worker processes connect to (ADR 0024)."
@@ -3474,6 +3483,33 @@ form = "type"
 [[member]]
 package = "goodfetch_collie_client.handle"
 receiver = "(module)"
+member = "AsyncOpenedEvents"
+entry = "none"
+reason = "What registers the async listeners of an opened value's own events, such as a WebSocket's frames and close (ADR 0081)."
+words = ["async", "opened", "events"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.handle"
+receiver = "AsyncOpenedEvents"
+member = "listen"
+entry = "none"
+reason = "Registers a listener for one of an opened value's own events until its `Subscription` closes or the opening call ends (ADR 0081)."
+words = ["listen"]
+form = "runtime"
+
+[[member]]
+package = "goodfetch_collie_client.handle"
+receiver = "(module)"
+member = "AsyncOpens"
+entry = "none"
+reason = "Describes a value an async listener's event opens, whose own events the same call carries (ADR 0081)."
+words = ["async", "opens"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.handle"
+receiver = "(module)"
 member = "HandleHost"
 entry = "none"
 reason = "What a Product's generated sync handle reaches its engine through, as `AsyncHandleHost` is for the async ones."
@@ -3577,6 +3613,33 @@ member = "NotGiven"
 entry = "none"
 reason = "What an optional parameter left out holds, apart from `None` (ADR 0080's three states)."
 words = ["not", "given"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.handle"
+receiver = "(module)"
+member = "OpenedEvents"
+entry = "none"
+reason = "What registers the sync listeners of an opened value's own events, as `AsyncOpenedEvents` does for the async API (ADR 0081)."
+words = ["opened", "events"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.handle"
+receiver = "OpenedEvents"
+member = "listen"
+entry = "none"
+reason = "Registers a sync listener for one of an opened value's own events, as `AsyncOpenedEvents.listen` does (ADR 0081)."
+words = ["listen"]
+form = "runtime"
+
+[[member]]
+package = "goodfetch_collie_client.handle"
+receiver = "(module)"
+member = "Opens"
+entry = "none"
+reason = "Describes a value a sync listener's event opens, as `AsyncOpens` does for the async API (ADR 0081)."
+words = ["opens"]
 form = "type"
 
 [[member]]

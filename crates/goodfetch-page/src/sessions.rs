@@ -81,7 +81,9 @@ use goodfetch_engine::settings::{
     RunSettings, SettingsError, Values, check_session_source, setting, value_as,
 };
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
-use goodfetch_engine::{CALLER, CallContext, CallError, RunIndex, RunOfCall};
+use goodfetch_engine::{
+    CALLER, CallContext, CallError, RunIndex, RunOfCall, SessionSettingsAnswer, SessionSettingsInfo,
+};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -348,6 +350,14 @@ struct Session {
     /// Its compiled Page check (`session.page_check`), compiled once when the
     /// Session opens so every page and navigation reuses it (ADR 0140's C4).
     page_check: Option<Arc<Declared>>,
+    /// Its own `source` argument (`None` inherits the Run's `session.source`,
+    /// `Some(None)` clears it to `null`, `Some(Some(source))` sets it; ADR
+    /// 0083, issue #3082).
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+    )]
+    own_source: Option<Option<SessionSource>>,
     /// Where it is, through its table.
     life: SessionLife,
     /// Its one proxy, if it has one.
@@ -905,6 +915,28 @@ impl RunOfCall for Sessions {
     fn session_run(&self, session_id: &str) -> Option<RunId> {
         parse_session_id(&SessionId(session_id.to_owned())).map(|(run_id, _)| run_id)
     }
+
+    fn session_settings<'a>(
+        &'a self,
+        session_id: &'a str,
+        context: &'a CallContext,
+    ) -> SessionSettingsAnswer<'a> {
+        Box::pin(async move {
+            let session = SessionId(session_id.to_owned());
+            let open = match self.session(&session, context).await {
+                Ok(open) => open,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Err(error) = open.life.call().await {
+                return Some(Err(error));
+            }
+            Some(Ok(SessionSettingsInfo {
+                run_id: open.run.identity.id().clone(),
+                settings: open.settings.clone(),
+                source: open.own_source.clone(),
+            }))
+        })
+    }
 }
 
 /// The ID of the Session at `position` of the Run `run`.
@@ -1335,6 +1367,10 @@ impl Sessions {
     ) -> Result<SessionOpened, CallError> {
         self.owner.bind(context.engine().owner().state_owner());
         let run = live(&params.run_id, context).await?;
+        let own_source = params
+            .source
+            .as_ref()
+            .map(|inner| inner.as_ref().map(SessionSource::redacted));
         let named = checked_new_source(&run, &mut params, context)?;
         let settings = self
             .session_settings_for(&run, &params.settings, context)
@@ -1488,6 +1524,7 @@ impl Sessions {
                 seat,
                 settings: settings.clone(),
                 page_check,
+                own_source,
                 life: life.clone(),
                 proxy,
                 egress_marked: OnceCell::new(),
@@ -1579,7 +1616,7 @@ impl Sessions {
         self.record(
             run,
             row,
-            settings,
+            (settings, open.own_source.as_ref()),
             resolved,
             open.machine_binding.as_deref(),
             context,
@@ -1681,26 +1718,38 @@ impl Sessions {
         opener: Opener,
         context: &CallContext,
     ) -> Result<u32, CallError> {
-        self.open_held_with_settings(run, resolved, plans, &Values::default(), opener, context)
-            .await
+        self.open_held_with_settings(
+            run,
+            resolved,
+            plans,
+            (&Values::default(), None),
+            opener,
+            context,
+        )
+        .await
     }
 
     /// [`Self::open_held`] carrying `own`, the Label-scoped Session settings
     /// (such as `secrets.placeholders`, ADR 0093) that a pool Session takes
-    /// over its Run's settings.
+    /// over its Run's settings, and its optional `own_source`.
     #[expect(
         clippy::too_many_lines,
         reason = "opens a held default or pool Session across identity, egress, proxy, relay, and pool seating"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
     )]
     async fn open_held_with_settings(
         &self,
         run: &Arc<BrowserRun>,
         resolved: &ResolvedSource,
         (identity, emulation): (&SessionIdentityPlan, &SessionEmulation),
-        own: &Values,
+        (own, own_source): (&Values, Option<Option<SessionSource>>),
         opener: Opener,
         context: &CallContext,
     ) -> Result<u32, CallError> {
+        let own_source = own_source.map(|inner| inner.map(|source| source.redacted()));
         let source = &resolved.opened;
         let borrowed = source.borrowed();
         let carried = source.carried();
@@ -1811,7 +1860,7 @@ impl Sessions {
             self.record(
                 run,
                 SessionRow::the_default(position, seed),
-                own,
+                (own, own_source.as_ref()),
                 resolved,
                 machine_binding.as_deref(),
                 context,
@@ -1880,6 +1929,7 @@ impl Sessions {
             seat,
             settings: own.clone(),
             page_check,
+            own_source,
             life: SessionLife::new(session.clone(), attributes, SessionState::Open),
             proxy,
             egress_marked: OnceCell::new(),
@@ -2175,6 +2225,7 @@ impl Sessions {
                 seat,
                 settings,
                 page_check,
+                own_source: None,
                 life: life.clone(),
                 proxy: None,
                 egress_marked: OnceCell::new(),
@@ -2781,7 +2832,7 @@ impl Sessions {
                     &run,
                     &source,
                     (&identity, &emulation),
-                    &own,
+                    (&own, pooled.source.clone()),
                     Opener::Pool {
                         address_ordinal: pooled.address_ordinal,
                         proxy_kind: pooled.proxy_kind,
@@ -3691,7 +3742,7 @@ impl Sessions {
             is_default,
             seed,
         }: SessionRow,
-        settings: &Values,
+        (settings, own_source): (&Values, Option<&Option<SessionSource>>),
         resolved: &ResolvedSource,
         machine_binding: Option<&str>,
         context: &CallContext,
@@ -3704,6 +3755,7 @@ impl Sessions {
             || machine_binding.is_some()
             || saved_identity_name.is_some()
             || has_non_default_presented
+            || own_source.is_some()
         {
             let mut obj = serde_json::Map::new();
             if let Some(target) = opened.borrowed() {
@@ -3732,6 +3784,9 @@ impl Sessions {
                     "presented_browser".to_owned(),
                     json!(resolved.presented_browser.as_str()),
                 );
+            }
+            if let Some(own) = own_source {
+                obj.insert("own_source".to_owned(), json!(own));
             }
             let source = Value::Object(obj).to_string();
             let sealed = run
@@ -3835,19 +3890,34 @@ pub(crate) fn mark_session_closed(
 /// `session.source`, which the call's own `source` sets, first; any other,
 /// since no other setting takes effect on one Session apart from the Run's
 /// yet, so none is ignored.
+/// Reads a Session's or page's own `settings` map at the run layer with
+/// `origin: settings`, keeping `for_model` even when the map is empty so a
+/// Session's own `source` argument carries its caller's model flag.
+fn read_scope_settings(
+    settings: &Map<String, Value>,
+    context: &CallContext,
+) -> Result<Values, CallError> {
+    let mut values = if settings.is_empty() {
+        Values::default()
+    } else {
+        Values::read(SettingsLayer::Run, settings, context.identity().product)
+            .map_err(|error| settings_error(&error, context))?
+            .from_origin(RunOrigin::Settings)
+    };
+    if context.surface().acts_for_model() {
+        values = values.from_model();
+    }
+    Ok(values)
+}
+
 fn own_settings(
     settings: &Map<String, Value>,
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<Values, CallError> {
+    let values = read_scope_settings(settings, context)?;
     if settings.is_empty() {
-        return Ok(Values::default());
-    }
-    let mut values = Values::read(SettingsLayer::Run, settings, context.identity().product)
-        .map_err(|error| settings_error(&error, context))?
-        .from_origin(RunOrigin::Settings);
-    if context.surface().acts_for_model() {
-        values = values.from_model();
+        return Ok(values);
     }
     let refused = if values.get(SESSION_SOURCE.name).is_some() {
         Some((
@@ -3929,14 +3999,9 @@ fn page_settings(
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<Values, CallError> {
+    let values = read_scope_settings(settings, context)?;
     if settings.is_empty() {
-        return Ok(Values::default());
-    }
-    let mut values = Values::read(SettingsLayer::Run, settings, context.identity().product)
-        .map_err(|error| settings_error(&error, context))?
-        .from_origin(RunOrigin::Settings);
-    if context.surface().acts_for_model() {
-        values = values.from_model();
+        return Ok(values);
     }
     if let Some(key) = values
         .keys()
@@ -4137,6 +4202,11 @@ struct ReopenedSource {
     machine_binding: Option<String>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
     saved_identity_name: Option<String>,
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+    )]
+    own_source: Option<Option<SessionSource>>,
 }
 
 impl Default for ReopenedSource {
@@ -4146,6 +4216,7 @@ impl Default for ReopenedSource {
             machine_binding: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
             saved_identity_name: None,
+            own_source: None,
         }
     }
 }
@@ -4172,6 +4243,16 @@ fn recorded_source(
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<ReopenedSource, CallError> {
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+    )]
+    fn some_option<'de, D>(deserializer: D) -> Result<Option<Option<SessionSource>>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde::Deserialize::deserialize(deserializer).map(Some)
+    }
     #[derive(serde::Deserialize)]
     struct Recorded {
         #[serde(default)]
@@ -4190,6 +4271,12 @@ fn recorded_source(
         presented_browser: Option<String>,
         #[serde(default)]
         saved_identity_name: Option<String>,
+        #[expect(
+            clippy::option_option,
+            reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+        )]
+        #[serde(default, deserialize_with = "some_option")]
+        own_source: Option<Option<SessionSource>>,
     }
     let recorded: Recorded =
         serde_json::from_slice(recorded).map_err(|error| unavailable(run, &error, context))?;
@@ -4221,6 +4308,9 @@ fn recorded_source(
         machine_binding: recorded.machine_binding,
         presented_browser,
         saved_identity_name: recorded.saved_identity_name,
+        own_source: recorded
+            .own_source
+            .map(|inner| inner.map(|source| source.redacted())),
     })
 }
 
@@ -4491,6 +4581,7 @@ async fn reopened_session(
         seat,
         settings,
         page_check,
+        own_source: reopened_source.own_source,
         life: SessionLife::new(session, attributes, SessionState::Open),
         proxy,
         egress_marked: OnceCell::new(),

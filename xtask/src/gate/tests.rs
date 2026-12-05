@@ -4612,23 +4612,48 @@ fn t3_debt_shell_fallback_matches_rust_fuzz_debt_semantics() {
         "unexpected record-merge output: {second_stdout}"
     );
 
-    // `off` and `replay` reset T3 merge debt while preserving fuzz debt.
+    // `quiet-window` with `--fuzz-mode off` resets T3 merge debt while preserving fuzz debt.
     let sha1 = "1111111111111111111111111111111111111111";
     let sha2 = "2222222222222222222222222222222222222222";
-    for (sha, mode, fuzz_args) in [
-        (sha1, "quiet-window", &["--fuzz-mode", "off"][..]),
-        (sha2, "disjoint-cores", &["--fuzz-mode=replay"][..]),
-    ] {
-        let mut args = vec!["record-green", sha, "--mode", mode];
-        args.extend_from_slice(fuzz_args);
-        assert!(run(&args).status.success());
-        let state = super::t3::load_state(&state_path).unwrap();
-        assert_eq!(state.last_green_commit.as_deref(), Some(sha));
-        assert_eq!(state.merges_since_last_green, 0);
-        assert_eq!(state.merges_since_last_green_fuzz, 2);
-        assert_eq!(state.last_green_fuzz_commit, None);
-        assert_eq!(state.last_green_fuzz_tier, None);
-    }
+    assert!(
+        run(&[
+            "record-green",
+            sha1,
+            "--mode",
+            "quiet-window",
+            "--fuzz-mode",
+            "off",
+        ])
+        .status
+        .success()
+    );
+    let state = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(state.last_green_commit.as_deref(), Some(sha1));
+    assert_eq!(state.merges_since_last_green, 0);
+    assert_eq!(state.merges_since_last_green_fuzz, 2);
+    assert_eq!(state.last_green_fuzz_commit, None);
+    assert_eq!(state.last_green_fuzz_tier, None);
+
+    // `disjoint-cores` with `--fuzz-mode=replay` preserves both quiet-window
+    // T3 debt (`last_green_commit` and `merges_since_last_green`) and fuzz debt.
+    assert!(run(&["record-merge"]).status.success());
+    assert!(
+        run(&[
+            "record-green",
+            sha2,
+            "--mode",
+            "disjoint-cores",
+            "--fuzz-mode=replay",
+        ])
+        .status
+        .success()
+    );
+    let state = super::t3::load_state(&state_path).unwrap();
+    assert_eq!(state.last_green_commit.as_deref(), Some(sha1));
+    assert_eq!(state.merges_since_last_green, 1);
+    assert_eq!(state.merges_since_last_green_fuzz, 3);
+    assert_eq!(state.last_green_fuzz_commit, None);
+    assert_eq!(state.last_green_fuzz_tier, None);
 
     // `quick` and `deep` reset fuzz debt and record their respective tiers.
     let sha3 = "3333333333333333333333333333333333333333";
@@ -4771,7 +4796,7 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
         BudgetOverrides::default(),
     );
     let expected_quiet_budget = format!(
-        "fail-fast=false, cores={}, memory_high={}G",
+        "fail-fast=false, schedule=serial, cores={}, memory_high={}G",
         expected_quiet.allocated_cpus, expected_quiet.memory_high_gib
     );
     assert!(
@@ -4790,7 +4815,7 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
         BudgetOverrides::default(),
     );
     let expected_budget = format!(
-        "fail-fast=false, cores={}, memory_high={}G",
+        "fail-fast=false, schedule=serial, cores={}, memory_high={}G",
         expected_disjoint.allocated_cpus, expected_disjoint.memory_high_gib
     );
     assert!(
@@ -4990,7 +5015,7 @@ fn t3_preflight_honors_explicit_overrides() {
     let expected_cores = capacity.total_cpus.min(4);
     assert!(
         stdout.contains(&format!(
-            "fail-fast=false, cores={expected_cores}, memory_high=16G"
+            "fail-fast=false, schedule=serial, cores={expected_cores}, memory_high=16G"
         )),
         "expected T3 overrides in:\n{stdout}"
     );

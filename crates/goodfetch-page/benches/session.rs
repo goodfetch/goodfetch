@@ -2887,6 +2887,7 @@ async fn daemon(
     engine: &Engine,
     (listener, live_view): (DaemonListener, DaemonListener),
     dependencies: Dependencies,
+    holds: Holds,
 ) {
     let address: SocketAddr = ADDRESS.parse().expect("invariant: a literal address");
     let options = DaemonOptions {
@@ -2895,7 +2896,7 @@ async fn daemon(
         pid: 1,
         idle_timeout: IDLE,
         keep_alive: false,
-        holds: Holds::new(),
+        holds,
         succession: Arc::new(Pick),
         drain: Drain {
             asked: None,
@@ -3842,18 +3843,7 @@ pub(crate) fn counted(
         .enable_all()
         .build()
         .expect("invariant: the runtime starts");
-    let gate = (armed == Armed::GatedObserver).then(|| {
-        let gate = RecordingGate::new();
-        gate.refuse(GATE_REFUSED_PAGE, SitePreference::RobotsTxt);
-        gate.observe(Kept {
-            urls: PAGES[..4]
-                .iter()
-                .map(|url| UrlPattern::glob(url).expect("invariant: literal URL glob"))
-                .collect(),
-            byte_cap: 1024,
-        });
-        gate
-    });
+    let gate = recording_gate(armed);
     let programmed = runtime.block_on(async {
         let (listener, cdp_url) = devtools_listener().await;
         // The pool reads its loopback CDP endpoint's memory from this process's.
@@ -3873,6 +3863,11 @@ pub(crate) fn counted(
         let (watch, watched) = oneshot::channel();
         let watch = (viewer == Viewer::On).then_some(watch);
         let (leave, left) = oneshot::channel();
+        let holds = Holds::new();
+        // Hold off the 200 ms idle timer until the benchmark client finishes and
+        // closes, so ptrace contention (e.g. `strace -f`) cannot let the Daemon
+        // exit idle before `hello` registers client presence.
+        let client_hold = holds.hold();
         let client = async {
             let mut client = Client::connected(&dialer).await;
             let driven = async {
@@ -3894,12 +3889,18 @@ pub(crate) fn counted(
             // The screencast stops once its viewer left.
             quiet(&heard.units, &work).await;
             client.close().await;
+            drop(client_hold);
             programmed
         };
         let dependencies = dependencies(home);
         let ran = async {
             tokio::join!(
-                daemon(&engine, (daemon_listener, live_view_listener), dependencies),
+                daemon(
+                    &engine,
+                    (daemon_listener, live_view_listener),
+                    dependencies,
+                    holds,
+                ),
                 client
             )
         };
@@ -3919,6 +3920,22 @@ pub(crate) fn counted(
         (observed_responses, lease_checks),
         (during_reads, by_fields),
     )
+}
+
+/// Builds the [`RecordingGate`] configured for B2's `gated_observer` cell (#2381).
+fn recording_gate(armed: Armed) -> Option<RecordingGate> {
+    (armed == Armed::GatedObserver).then(|| {
+        let gate = RecordingGate::new();
+        gate.refuse(GATE_REFUSED_PAGE, SitePreference::RobotsTxt);
+        gate.observe(Kept {
+            urls: PAGES[..4]
+                .iter()
+                .map(|url| UrlPattern::glob(url).expect("invariant: literal URL glob"))
+                .collect(),
+            byte_cap: 1024,
+        });
+        gate
+    })
 }
 
 /// Verifies the [`RecordingGate`]'s recorded admissions, permit releases,

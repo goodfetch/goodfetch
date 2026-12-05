@@ -286,15 +286,10 @@ pub(in crate::executable) fn launched(
             version: identity.product_version.clone(),
             pid,
         };
-        files
-            .publish(&published)
-            .map_err(unavailable("the Daemon's runtime file cannot be written"))?;
-        output::json(&published);
-        tracing::info!(%endpoint, pid, "the Daemon serves");
         let live_view = live_view_at(settings).await;
         let options = DaemonOptions {
             token,
-            endpoint,
+            endpoint: endpoint.clone(),
             pid,
             idle_timeout,
             keep_alive: keep_alive || activated || installed,
@@ -316,10 +311,17 @@ pub(in crate::executable) fn launched(
             accounts,
             http_listener,
         };
-        Ok::<_, Failure>((
-            engine.run_daemon(listener, dependencies, options).await,
-            activated,
-        ))
+        let ended = engine
+            .run_daemon_announcing(listener, dependencies, options, || {
+                files
+                    .publish(&published)
+                    .map_err(unavailable("the Daemon's runtime file cannot be written"))?;
+                output::json(&published);
+                tracing::info!(%endpoint, pid, "the Daemon serves");
+                Ok(())
+            })
+            .await?;
+        Ok::<_, Failure>((ended, activated))
     });
     runtime.shutdown_background();
     match ended {

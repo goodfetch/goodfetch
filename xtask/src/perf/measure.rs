@@ -758,11 +758,24 @@ fn resolve_head_target(
     unique_name_to_target.get(bench_name).and_then(Clone::clone)
 }
 
+/// Returns `true` when `tree` is a valid Git worktree whose `.git` pointer
+/// resolves cleanly to a live worktree admin directory.
+fn has_valid_worktree(tree: &Path) -> bool {
+    tree.join(".git").exists()
+        && git::text(tree, &["rev-parse", "--is-inside-work-tree"])
+            .is_ok_and(|out| out.trim() == "true")
+}
+
 /// Moves the kept worktree at `tree` to `commit`, leaving none of an
 /// earlier build's files in it, or checks `commit` out there when no
-/// worktree is (a first build, or a folder deleted without Git).
+/// worktree is (a first build, a folder deleted without Git, or a parked
+/// worktree whose `.git/worktrees/<name>` metadata was pruned).
 fn move_tree(root: &Path, tree: &Path, commit: &str) -> Result<()> {
-    if !tree.join(".git").exists() {
+    if !has_valid_worktree(tree) {
+        if tree.exists() {
+            std::fs::remove_dir_all(tree)
+                .with_context(|| format!("removing stale perf worktree `{}`", tree.display()))?;
+        }
         return check_out(root, tree, commit);
     }
     git::text(
@@ -2287,11 +2300,21 @@ fn bench_targets(cargo: &OsStr, root: &Path) -> Result<BTreeSet<String>> {
 /// every other unlocked worktree, whose folders it cannot see.
 fn remove_reference_tree(root: &Path) -> Result<()> {
     let tree = reference_tree(root);
-    if tree.exists() {
+    if !tree.exists() {
+        return Ok(());
+    }
+    if has_valid_worktree(&tree) {
         git::text(
             root,
             &["worktree", "remove", "--force", &tree.to_string_lossy()],
         )?;
+    } else {
+        std::fs::remove_dir_all(&tree).with_context(|| {
+            format!(
+                "removing stale perf reference worktree `{}`",
+                tree.display()
+            )
+        })?;
     }
     Ok(())
 }

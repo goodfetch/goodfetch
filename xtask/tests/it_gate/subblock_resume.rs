@@ -1765,6 +1765,15 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
     let _ = std::fs::remove_file(&fx.just_log);
     let _ = std::fs::remove_file(&fx.nextest_log);
     let mut cmd = Command::new("bash");
+    for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars() {
+        if key.starts_with("GOODFETCH_") || key.starts_with("NEXTEST_") || key.starts_with("INSTA_")
+        {
+            cmd.env_remove(&key);
+        }
+    }
     cmd.current_dir(&fx.root)
         .args([
             "ci/t3-run.sh",
@@ -1784,21 +1793,6 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
         .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.stand_in_nextest)
         .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
         .env("GOODFETCH_LAZYFS", "");
-    for key in [
-        "GOODFETCH_GATE_IN_CGROUP",
-        "GOODFETCH_GATE_CORES",
-        "GOODFETCH_T3_CORES",
-        "GOODFETCH_TEST_QUARANTINE_FILE",
-        "GATE_CGROUP_ROOT",
-        "GATE_PROC_CGROUP",
-    ] {
-        cmd.env_remove(key);
-    }
-    for (key, _) in std::env::vars() {
-        if key.starts_with("GOODFETCH_GATE_RUNTIME_") {
-            cmd.env_remove(&key);
-        }
-    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

@@ -28,24 +28,12 @@ fn xtask_bin() -> PathBuf {
 }
 
 fn strip_gate_runtime_env(cmd: &mut Command) {
-    for key in [
-        "GOODFETCH_GATE_IN_CGROUP",
-        "GOODFETCH_GATE_CGROUP",
-        "GOODFETCH_GATE_CORES",
-        "GOODFETCH_GATE_CPUS",
-        "GOODFETCH_T3_CORES",
-        "GOODFETCH_TEST_QUARANTINE_FILE",
-        "GOODFETCH_QUIET_SHARE_LOCK",
-        "GOODFETCH_QUIET_SHARE_LOCK_HELD",
-        "GOODFETCH_FUZZ_TARGET_SECONDS",
-        "GOODFETCH_T3_PHASE_TIMEOUT_S",
-        "GATE_CGROUP_ROOT",
-        "GATE_PROC_CGROUP",
-    ] {
+    for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
         cmd.env_remove(key);
     }
     for (key, _) in std::env::vars() {
-        if key.starts_with("GOODFETCH_GATE_RUNTIME_") || key.starts_with("GOODFETCH_T3_TIMEOUT_") {
+        if key.starts_with("GOODFETCH_") || key.starts_with("NEXTEST_") || key.starts_with("INSTA_")
+        {
             cmd.env_remove(&key);
         }
     }
@@ -125,12 +113,12 @@ fn setup_scheduler_fixture() -> SchedulerFixture {
 
 fn schedule_command(fx: &SchedulerFixture, extra_args: &[&str]) -> Command {
     let mut cmd = Command::new(xtask_bin());
+    strip_gate_runtime_env(&mut cmd);
     cmd.current_dir(&fx.root)
         .args(["gate", "t3", "schedule"])
         .args(extra_args)
         .env("PATH", path_with_stand_in(&fx.stand_in))
         .env("GOODFETCH_GATE_MIN_FREE_GB", "0");
-    strip_gate_runtime_env(&mut cmd);
     cmd
 }
 
@@ -828,11 +816,11 @@ fn constrained_t3_avoids_double_halving_and_forwards_slice_and_allowed_cpus() {
         let _ = std::fs::remove_file(&systemd_log);
         let _ = std::fs::remove_file(&just_env_log);
         let mut cmd = Command::new("bash");
+        strip_gate_runtime_env(&mut cmd);
         cmd.arg(&script)
             .args(args)
             .env("PATH", path_with_stand_in(&stand_in))
             .env("GOODFETCH_ORDER_SEED", "42");
-        strip_gate_runtime_env(&mut cmd);
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -912,13 +900,13 @@ fn t3_run_sh_lanes_fold_print_plan_smoke() {
     let script = repo_root().join("ci/t3-run.sh");
 
     let mut serial_cmd = Command::new("bash");
+    strip_gate_runtime_env(&mut serial_cmd);
     serial_cmd
         .current_dir(repo_root())
         .arg(&script)
         .args(["--serial", "--print-plan"])
         .env("PATH", path_with_stand_in(&fx.stand_in))
         .env("GOODFETCH_XTASK_BIN", xtask_bin());
-    strip_gate_runtime_env(&mut serial_cmd);
     let serial_out = serial_cmd.output().unwrap();
     assert!(
         serial_out.status.success(),
@@ -935,6 +923,7 @@ fn t3_run_sh_lanes_fold_print_plan_smoke() {
     #[cfg(target_os = "linux")]
     {
         let mut fold_cmd = Command::new("bash");
+        strip_gate_runtime_env(&mut fold_cmd);
         fold_cmd
             .current_dir(repo_root())
             .arg(&script)
@@ -942,8 +931,6 @@ fn t3_run_sh_lanes_fold_print_plan_smoke() {
             .env("PATH", path_with_stand_in(&fx.stand_in))
             .env("GOODFETCH_XTASK_BIN", xtask_bin())
             .env("GOODFETCH_GATE_CPUS", "0-31");
-        strip_gate_runtime_env(&mut fold_cmd);
-        fold_cmd.env("GOODFETCH_GATE_CPUS", "0-31");
         let fold_out = fold_cmd.output().unwrap();
         assert!(
             fold_out.status.success(),
@@ -1072,6 +1059,7 @@ fn invoke_run_phase(fx: &RunPhaseFixture, phase: &str, extra_env: &[(&str, &str)
     let _ = std::fs::remove_file(&fx.defer_file);
     let _ = std::fs::remove_file(&fx.meta_file);
     let mut cmd = Command::new("bash");
+    strip_gate_runtime_env(&mut cmd);
     cmd.current_dir(&fx.root)
         .args([
             "ci/t3-run.sh",
@@ -1088,14 +1076,13 @@ fn invoke_run_phase(fx: &RunPhaseFixture, phase: &str, extra_env: &[(&str, &str)
         .arg(&fx.records)
         .env("GOODFETCH_XTASK_BIN", fx.stand_in.join("xtask"))
         .env("JUST", fx.stand_in.join("just"))
-        .env("GOODFETCH_FUZZ_USER", "");
-    strip_gate_runtime_env(&mut cmd);
-    cmd.env(
-        "GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE",
-        &fx.defer_file,
-    )
-    .env("GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE", &fx.meta_file)
-    .env("GOODFETCH_GATE_RUNTIME_T3_META_DIR", &fx.meta_dir);
+        .env("GOODFETCH_FUZZ_USER", "")
+        .env(
+            "GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE",
+            &fx.defer_file,
+        )
+        .env("GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE", &fx.meta_file)
+        .env("GOODFETCH_GATE_RUNTIME_T3_META_DIR", &fx.meta_dir);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1228,6 +1215,7 @@ fn spawn_real_sigterm_scheduler(
         .trim()
         .to_owned();
     let mut cmd = Command::new(xtask_bin());
+    strip_gate_runtime_env(&mut cmd);
     cmd.current_dir(&fx.root)
         .args([
             "gate",
@@ -1259,9 +1247,8 @@ fn spawn_real_sigterm_scheduler(
         .env("PATH", path_with_stand_in(&fx.stand_in))
         .env("JUST", fx.stand_in.join("just"))
         .env("GOODFETCH_FUZZ_USER", "")
-        .env("GOODFETCH_GATE_MIN_FREE_GB", "0");
-    strip_gate_runtime_env(&mut cmd);
-    cmd.env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS", "1500");
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+        .env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS", "1500");
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1374,6 +1361,7 @@ fn t3_run_sh_closes_fd8_lock_before_spawning_scheduler() {
         ),
     );
     let mut fd8_cmd = Command::new("bash");
+    strip_gate_runtime_env(&mut fd8_cmd);
     fd8_cmd
         .current_dir(&fx.root)
         .args([
@@ -1392,10 +1380,6 @@ fn t3_run_sh_closes_fd8_lock_before_spawning_scheduler() {
         .env("PATH", path_with_stand_in(&fx.stand_in))
         .env("JUST", fx.stand_in.join("just"))
         .env("GOODFETCH_XTASK_BIN", &fd8_xtask)
-        .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
-        .env("GOODFETCH_GATE_CGROUP", "off");
-    strip_gate_runtime_env(&mut fd8_cmd);
-    fd8_cmd
         .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .env("GOODFETCH_GATE_CGROUP", "off");
     let fd8_out = fd8_cmd.output().unwrap();
@@ -1527,17 +1511,17 @@ fn constrained_t3_updates_existing_scope_in_place_without_nested_systemd_run() {
 
     let script = repo_root().join("ci/test-health/constrained.sh");
     let mut cmd = Command::new("bash");
+    strip_gate_runtime_env(&mut cmd);
     cmd.arg(&script)
         .args(["--t3"])
         .env("PATH", path_with_stand_in(&stand_in))
-        .env("GOODFETCH_ORDER_SEED", "42");
-    strip_gate_runtime_env(&mut cmd);
-    cmd.env(
-        "GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT",
-        "goodfetch-t3-123-0-constrained-shuffled.scope",
-    )
-    .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS", "0-7")
-    .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS", "32");
+        .env("GOODFETCH_ORDER_SEED", "42")
+        .env(
+            "GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT",
+            "goodfetch-t3-123-0-constrained-shuffled.scope",
+        )
+        .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS", "0-7")
+        .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS", "32");
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
@@ -1580,12 +1564,11 @@ fn constrained_t3_exports_docs_axe_separate_to_avoid_duplicating_ts_python_axe_s
 
     let script = repo_root().join("ci/test-health/constrained.sh");
     let mut cmd = Command::new("bash");
+    strip_gate_runtime_env(&mut cmd);
     cmd.arg(&script)
         .args(["--t3"])
         .env("PATH", path_with_stand_in(&stand_in))
-        .env("GOODFETCH_ORDER_SEED", "42")
-        .env_remove("GOODFETCH_DOCS_AXE_SEPARATE");
-    strip_gate_runtime_env(&mut cmd);
+        .env("GOODFETCH_ORDER_SEED", "42");
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),

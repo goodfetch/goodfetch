@@ -1356,6 +1356,32 @@ if [[ -n $merged ]] && git cat-file -e "${merged}^{commit}" 2>/dev/null; then
     merged_verified=true
   fi
 fi
+prune_stress_listings() {
+  local dir=$1 keep_merged=$2 keep_base=${3:-} max_extra=${4:-5}
+  [[ -d $dir ]] || return 0
+  perl -MFile::Path=remove_tree -e '
+    use strict;
+    use warnings;
+    my ($dir, $keep_merged, $keep_base, $max_extra) = @ARGV;
+    opendir(my $dh, $dir) or exit 0;
+    my @others;
+    while (defined(my $name = readdir($dh))) {
+      next if $name eq "." || $name eq "..";
+      next if $name eq $keep_merged || ($keep_base ne "" && $name eq $keep_base);
+      my $path = "$dir/$name";
+      next unless -d $path && !-l $path;
+      my @st = lstat($path);
+      my $mtime = @st ? $st[9] : 0;
+      push @others, [$mtime, $name, $path];
+    }
+    closedir($dh);
+    @others = sort { $b->[0] <=> $a->[0] || $b->[1] cmp $a->[1] } @others;
+    for my $i ($max_extra .. $#others) {
+      remove_tree($others[$i][2]);
+    }
+  ' "$dir" "$keep_merged" "$keep_base" "$max_extra"
+}
+
 listings="$worktree/target/stress-listings"
 if [[ $gate == quick && $affected == full ]]; then
   # A quick merge of a change a test reads may have added, renamed or removed
@@ -1373,9 +1399,11 @@ elif [[ $gate == quick || $gate == docs ]]; then
     echo "warning: no stress listings of $merged were saved; the next stress run lists its base from a checkout" >&2
   fi
 elif $merged_verified &&
-  (cd "$worktree" && rm -rf "$listings" &&
+  (cd "$worktree" && mkdir -p "$listings" &&
+    rm -rf "${listings:?}/${head:?}" "${listings:?}/${merged:?}" &&
     run_gate_xtask stress listings --cargo-profile test --out "$listings" &&
-    mv "$listings/$head" "$listings/$merged"); then
+    mv "${listings:?}/${head:?}" "${listings:?}/${merged:?}" &&
+    prune_stress_listings "$listings" "$merged" "${base_tip:-}" 5); then
   echo "Saved the stress listings of $merged for the next gate"
 else
   rm -rf "$listings"

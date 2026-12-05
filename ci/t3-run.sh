@@ -326,6 +326,13 @@ if [[ -n $run_phase_only ]]; then
   fi
   t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
 else
+  # E4 defense-in-depth: a top-level `ci/t3-run.sh` (without `--run-phase`)
+  # must never inherit an enclosing scheduler's deferred-record sink, phase
+  # metadata file, or prior verdict.
+  unset GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE \
+    GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE \
+    GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT
+
   # 1. Fail closed on < 65 GB free disk (GOODFETCH_GATE_MIN_FREE_GB).
   gate_check_free_disk "$target_dir" "The T3 target/"
 

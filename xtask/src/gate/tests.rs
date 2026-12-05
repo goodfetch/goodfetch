@@ -1498,6 +1498,7 @@ fn run_codegen_tests_hermetic(
         "GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE",
         "GOODFETCH_GATE_RUNTIME_NEXTEST_LISTING_PROFILE",
         "GOODFETCH_GATE_RUNTIME_NEXTEST_LPT_CONFIG",
+        "GOODFETCH_REAL_CARGO_NEXTEST",
         "CI",
     ] {
         cmd.env_remove(var);
@@ -4523,13 +4524,14 @@ fn t3_run_cli_validates_fuzz_and_perf_flags() {
         ][..],
         &["--dry-run", "--allow-non-main", "--fuzz=deep"][..],
     ] {
-        let out = Command::new(&script)
+        let mut cmd = Command::new(&script);
+        strip_ambient_t3_env(&mut cmd);
+        let out = cmd
             .args(args)
             .args(["--records", records.to_str().unwrap()])
             .current_dir(repo_root)
             .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
             .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
             .output()
             .unwrap();
         assert!(
@@ -4749,7 +4751,9 @@ fn t3_run_and_debt_fail_loudly_on_corrupt_t3_state_json() {
         "shell fallback must fail loudly on corrupt t3-state.json"
     );
 
-    let corrupt_t3 = Command::new(&t3_script)
+    let mut corrupt_t3_cmd = Command::new(&t3_script);
+    strip_ambient_t3_env(&mut corrupt_t3_cmd);
+    let corrupt_t3 = corrupt_t3_cmd
         .args([
             "--dry-run",
             "--allow-non-main",
@@ -4759,7 +4763,6 @@ fn t3_run_and_debt_fail_loudly_on_corrupt_t3_state_json() {
         .current_dir(repo_root)
         .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
         .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
         .output()
         .unwrap();
     assert!(
@@ -4909,15 +4912,15 @@ fn t3_run_refuses_reversed_parent_head_and_allow_non_main_never_records_green() 
     let records = dir.path().join("records");
     let lock_path = dir.path().join("host.lock");
     let run_t3 = |extra_args: &[&str]| {
-        Command::new("bash")
-            .current_dir(&work)
+        let mut cmd = Command::new("bash");
+        strip_ambient_t3_env(&mut cmd);
+        cmd.current_dir(&work)
             .arg("ci/t3-run.sh")
             .args(extra_args)
             .args(["--records", records.to_str().unwrap()])
             .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
             .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
             .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
-            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
             .output()
             .unwrap()
     };
@@ -4966,7 +4969,9 @@ fn t3_run_refuses_reversed_parent_head_and_allow_non_main_never_records_green() 
     std::fs::set_permissions(&stub_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&stub_just, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let green_out = Command::new("bash")
+    let mut green_cmd = Command::new("bash");
+    strip_ambient_t3_env(&mut green_cmd);
+    let green_out = green_cmd
         .current_dir(&work)
         .args([
             "ci/t3-run.sh",
@@ -4982,7 +4987,6 @@ fn t3_run_refuses_reversed_parent_head_and_allow_non_main_never_records_green() 
         .env("GOODFETCH_XTASK_BIN", &stub_xtask)
         .env("JUST", &stub_just)
         .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
-        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
         .output()
         .unwrap();
     assert!(
@@ -5012,13 +5016,14 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
     let lock_path = dir.path().join("goodfetch-bench-host.lock");
 
     // Low disk (setting floor to an unreachable 999999 GB) fails closed.
-    let low_disk = Command::new(&script)
+    let mut low_disk_cmd = Command::new(&script);
+    strip_ambient_t3_env(&mut low_disk_cmd);
+    let low_disk = low_disk_cmd
         .args(["--dry-run", "--records"])
         .arg(&records)
         .current_dir(repo_root)
         .env("GOODFETCH_GATE_MIN_FREE_GB", "999999")
         .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
         .output()
         .unwrap();
     assert!(!low_disk.status.success(), "low disk must fail closed");
@@ -5040,13 +5045,14 @@ fn t3_preflight_fails_closed_on_low_disk_and_held_quiet_share_lock() {
         .unwrap();
     lock_file.lock().unwrap();
 
-    let held = Command::new(&script)
+    let mut held_cmd = Command::new(&script);
+    strip_ambient_t3_env(&mut held_cmd);
+    let held = held_cmd
         .args(["--mode", "disjoint-cores", "--dry-run", "--records"])
         .arg(&records)
         .current_dir(repo_root)
         .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
         .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
         .output()
         .unwrap();
     assert!(!held.status.success(), "held lock must fail closed");
@@ -5074,23 +5080,13 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
     // Passing dry-run in both modes verifies fail-fast=false and mode phase/resource splits.
     let run_dry = |mode: &str, extra_args: &[&str]| {
         let mut cmd = Command::new(&script);
+        strip_ambient_t3_env(&mut cmd);
         cmd.args(["--mode", mode, "--dry-run", "--allow-non-main", "--records"])
             .arg(&records)
             .args(extra_args)
             .current_dir(repo_root)
             .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
             .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path);
-        for var in [
-            "GOODFETCH_QUIET_SHARE_LOCK_HELD",
-            "GOODFETCH_GATE_CORES",
-            "GOODFETCH_GATE_CPUS",
-            "GOODFETCH_GATE_MEMORY_HIGH_GB",
-            "GOODFETCH_GATE_IN_CGROUP",
-            "GOODFETCH_T3_CORES",
-            "GOODFETCH_T3_MEMORY_HIGH_GB",
-        ] {
-            cmd.env_remove(var);
-        }
         let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -5316,6 +5312,7 @@ fn t3_preflight_honors_explicit_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let capacity = detect_host_capacity();
     let mut cmd = Command::new(repo_root.join("ci/t3-run.sh"));
+    strip_ambient_t3_env(&mut cmd);
     cmd.args([
         "--mode",
         "disjoint-cores",
@@ -5328,12 +5325,7 @@ fn t3_preflight_honors_explicit_overrides() {
     .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
     .env("GOODFETCH_QUIET_SHARE_LOCK", dir.path().join("host.lock"))
     .env("GOODFETCH_T3_CORES", "4")
-    .env("GOODFETCH_T3_MEMORY_HIGH_GB", "16")
-    .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-    .env_remove("GOODFETCH_GATE_CORES")
-    .env_remove("GOODFETCH_GATE_CPUS")
-    .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
-    .env_remove("GOODFETCH_GATE_IN_CGROUP");
+    .env("GOODFETCH_T3_MEMORY_HIGH_GB", "16");
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -5348,6 +5340,23 @@ fn t3_preflight_honors_explicit_overrides() {
         )),
         "expected T3 overrides in:\n{stdout}"
     );
+}
+
+/// Strips ambient T3, gate, nextest, insta, cgroup, and `CARGO_TARGET_DIR`
+/// variables before a test applies its explicit `.env(...)` overrides so nested
+/// `ci/t3-run.sh` test runs never inherit enclosing T3 runtime state (such as
+/// `GOODFETCH_GATE_NO_RESUME` or `GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE`).
+#[cfg(unix)]
+fn strip_ambient_t3_env(cmd: &mut std::process::Command) {
+    for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars() {
+        if key.starts_with("GOODFETCH_") || key.starts_with("NEXTEST_") || key.starts_with("INSTA_")
+        {
+            cmd.env_remove(&key);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -5382,6 +5391,7 @@ impl T3N06Fixture {
         let _ = std::fs::remove_file(&self.just_log);
         let _ = std::fs::remove_file(self.records.join("t3-state.json"));
         let mut cmd = std::process::Command::new("bash");
+        strip_ambient_t3_env(&mut cmd);
         cmd.current_dir(&self.work)
             .args(["ci/t3-run.sh", "--mode", "quiet-window", "--serial"]);
         if no_resume {
@@ -5398,10 +5408,7 @@ impl T3N06Fixture {
             .env("GOODFETCH_REAL_CARGO_NEXTEST", &self.stub_nextest)
             .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
             .env("GOODFETCH_LAZYFS", &self.fake_lazyfs)
-            .env("GOODFETCH_T3_FUSE_DEV", &self.fake_fuse)
-            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-            .env_remove("GOODFETCH_TEST_QUARANTINE_FILE")
-            .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS");
+            .env("GOODFETCH_T3_FUSE_DEV", &self.fake_fuse);
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -5609,7 +5616,9 @@ esac
 
 #[cfg(unix)]
 fn assert_d7_checkpoint_env(work: &Path, base_sha: &str) {
-    let ck_out = std::process::Command::new("bash")
+    let mut ck_cmd = std::process::Command::new("bash");
+    strip_ambient_t3_env(&mut ck_cmd);
+    let ck_out = ck_cmd
         .current_dir(work)
         .args([
             "-c",

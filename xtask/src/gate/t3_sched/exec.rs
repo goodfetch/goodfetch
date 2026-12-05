@@ -567,6 +567,32 @@ enum DeferredRecord {
     },
 }
 
+impl DeferredRecord {
+    fn phase(&self) -> &str {
+        match self {
+            Self::PhaseRecord { phase, .. } | Self::PhaseCheckpoint { phase, .. } => phase,
+        }
+    }
+}
+
+/// Returns whether a deferred record's `phase` belongs to the T3 scheduler
+/// phase currently being flushed (`E4` defense-in-depth against foreign-phase
+/// records written by nested `ci/t3-run.sh` invocations).
+///
+/// Exact phase matches are always accepted, plus the three multi-record
+/// sub-phase mappings emitted by `ci/t3-run.sh`:
+/// - `visual-docs` -> `visual`, `lint-docs` (`run_visual_docs`)
+/// - `fuzz-run` -> `fuzz-32` (`checkpoint_name_for_phase`)
+fn deferred_record_belongs_to_phase(executed_phase: &str, record_phase: &str) -> bool {
+    if record_phase == executed_phase {
+        return true;
+    }
+    matches!(
+        (executed_phase, record_phase),
+        ("visual-docs", "visual" | "lint-docs") | ("fuzz-run", "fuzz-32")
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 struct PhaseMetaFile {
     reused: bool,
@@ -761,6 +787,14 @@ impl SystemdPhaseRunner {
             }
             match serde_json::from_str::<DeferredRecord>(trimmed) {
                 Ok(entry) => {
+                    if !deferred_record_belongs_to_phase(phase, entry.phase()) {
+                        all_ok = false;
+                        output::error(&format!(
+                            "warning: ignoring foreign-phase deferred record '{}' while flushing T3 phase {phase}",
+                            entry.phase()
+                        ));
+                        continue;
+                    }
                     if !self.apply_deferred_record(phase, &entry) {
                         all_ok = false;
                     }
@@ -2136,4 +2170,171 @@ fn build_systemd_runner(
         phase_states: Mutex::new(BTreeMap::new()),
         summary_rows: Mutex::new(Vec::new()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_record_phase_ownership_allows_exact_and_known_subphases_only() {
+        for (executed, record) in [
+            ("nextest-t3", "nextest-t3"),
+            ("ts-python", "ts-python"),
+            ("docker-sinks", "docker-sinks"),
+            ("heavy-stress", "heavy-stress"),
+            ("counts-deep", "counts-deep"),
+            ("perf", "perf"),
+            ("daemon-soak", "daemon-soak"),
+            ("fuzz-32", "fuzz-32"),
+            ("swarm-dst-proptest", "swarm-dst-proptest"),
+            ("constrained-shuffled", "constrained-shuffled"),
+            ("visual-docs", "visual"),
+            ("visual-docs", "lint-docs"),
+            ("fuzz-run", "fuzz-32"),
+        ] {
+            assert!(
+                deferred_record_belongs_to_phase(executed, record),
+                "expected ({executed}, {record}) to be accepted"
+            );
+        }
+
+        for (executed, record) in [
+            ("nextest-t3", "ts-python"),
+            ("nextest-t3", "visual"),
+            ("nextest-t3", "lint-docs"),
+            ("nextest-t3", "fuzz-32"),
+            ("nextest-t3", "heavy-stress"),
+            ("fuzz-build", "fuzz-32"),
+            ("visual-docs", "nextest-t3"),
+            ("fuzz-run", "ts-python"),
+        ] {
+            assert!(
+                !deferred_record_belongs_to_phase(executed, record),
+                "expected foreign ({executed}, {record}) to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_stub_phase_runner(dir: &Path) -> (SystemdPhaseRunner, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = dir.join("repo");
+        let records = dir.join("records");
+        let logs_dir = dir.join("logs");
+        let junit_dir = dir.join("junit");
+        let meta_dir = dir.join("meta");
+        for p in [&root, &records, &logs_dir, &junit_dir, &meta_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let calls_log = dir.join("xtask-calls.log");
+        let stub_xtask = dir.join("stub-xtask");
+        std::fs::write(
+            &stub_xtask,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\nprintf 'recorded=true\\n'\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = SystemdPhaseRunner {
+            root: root.clone(),
+            target_dir: root.join("target"),
+            target_root: root.join("target"),
+            records,
+            commit: "1111111111111111111111111111111111111111".to_owned(),
+            mode: T3Mode::QuietWindow,
+            fuzz_mode: FuzzScope::Deep,
+            perf_mode: PerfScope::Full,
+            effective_schedule: ScheduleMode::LanesFold,
+            slice: "goodfetch-gate.slice".to_owned(),
+            parent_scope_unit: None,
+            no_resume: false,
+            last_green: None,
+            gate_vars: String::new(),
+            gate_key: None,
+            phase_runner: root.join("ci/t3-run.sh"),
+            xtask_bin: stub_xtask,
+            logs_dir,
+            junit_dir,
+            meta_dir,
+            timings_file: dir.join("timings.jsonl"),
+            active: ActiveNodeRegistry::new(None),
+            phase_states: Mutex::new(BTreeMap::new()),
+            summary_rows: Mutex::new(Vec::new()),
+        };
+        (runner, calls_log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_deferred_records_rejects_foreign_phase_and_accepts_legitimate_subphases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runner, calls_log) = make_stub_phase_runner(dir.path());
+
+        // 1. Foreign records during `nextest-t3` are skipped; own `nextest-t3` record applies.
+        let mixed = dir.path().join("mixed.jsonl");
+        std::fs::write(
+            &mixed,
+            concat!(
+                r#"{"kind":"phase-record","phase":"ts-python","exit_status":0}"#,
+                "\n",
+                r#"{"kind":"phase-checkpoint","phase":"fuzz-32"}"#,
+                "\n",
+                r#"{"kind":"phase-record","phase":"nextest-t3","exit_status":0}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        runner.flush_deferred_records(&mixed, "nextest-t3");
+        let calls = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(
+            calls.contains("--phase nextest-t3"),
+            "own phase record must apply:\n{calls}"
+        );
+        assert!(
+            !calls.contains("--phase ts-python") && !calls.contains("--phase fuzz-32"),
+            "foreign phase records must be rejected:\n{calls}"
+        );
+        assert!(
+            mixed.exists(),
+            "defer file with rejected foreign records should be retained for inspection"
+        );
+
+        // 2. Legitimate `visual-docs` sub-phases (`visual`, `lint-docs`) apply and clean up.
+        let _ = std::fs::remove_file(&calls_log);
+        let vdocs = dir.path().join("visual-docs.jsonl");
+        std::fs::write(
+            &vdocs,
+            concat!(
+                r#"{"kind":"phase-record","phase":"visual","exit_status":0}"#,
+                "\n",
+                r#"{"kind":"phase-record","phase":"lint-docs","exit_status":0}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        runner.flush_deferred_records(&vdocs, "visual-docs");
+        let vcalls = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(
+            vcalls.contains("--phase visual") && vcalls.contains("--phase lint-docs"),
+            "visual-docs sub-phases must apply:\n{vcalls}"
+        );
+        assert!(!vdocs.exists(), "clean defer file must be removed");
+
+        // 3. Legitimate `fuzz-run` -> `fuzz-32` checkpoint applies and cleans up.
+        let _ = std::fs::remove_file(&calls_log);
+        let fuzz = dir.path().join("fuzz-run.jsonl");
+        std::fs::write(&fuzz, r#"{"kind":"phase-checkpoint","phase":"fuzz-32"}"#).unwrap();
+        runner.flush_deferred_records(&fuzz, "fuzz-run");
+        let fcalls = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(
+            fcalls.contains("phase-checkpoint record") && fcalls.contains("--phase fuzz-32"),
+            "fuzz-run -> fuzz-32 checkpoint must apply:\n{fcalls}"
+        );
+        assert!(!fuzz.exists(), "clean defer file must be removed");
+    }
 }

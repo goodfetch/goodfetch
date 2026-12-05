@@ -444,6 +444,8 @@ fn formal_just_simulation_runs_parallel_seeds_in_disjoint_trace_dirs_and_uses_xt
         .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.fake_nextest)
         .env("GOODFETCH_SIMULATION_JOBS", "4")
         .env("CARGO_TARGET_DIR", root.join("target"))
+        .env_remove("GOODFETCH_SWARM_T3")
+        .env_remove("GOODFETCH_SWARM_BASE_SEED")
         .output()
         .unwrap();
 

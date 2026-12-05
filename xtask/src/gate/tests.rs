@@ -5369,19 +5369,25 @@ struct T3N06Fixture {
 #[cfg(unix)]
 impl T3N06Fixture {
     fn run_t3(&self, extra_args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
+        self.run_t3_mode(true, extra_args, extra_env)
+    }
+
+    fn run_t3_mode(
+        &self,
+        no_resume: bool,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
         let _ = std::fs::remove_file(&self.xtask_log);
         let _ = std::fs::remove_file(&self.just_log);
         let _ = std::fs::remove_file(self.records.join("t3-state.json"));
         let mut cmd = std::process::Command::new("bash");
         cmd.current_dir(&self.work)
-            .args([
-                "ci/t3-run.sh",
-                "--mode",
-                "quiet-window",
-                "--serial",
-                "--no-resume",
-                "--records",
-            ])
+            .args(["ci/t3-run.sh", "--mode", "quiet-window", "--serial"]);
+        if no_resume {
+            cmd.arg("--no-resume");
+        }
+        cmd.arg("--records")
             .arg(&self.records)
             .args(extra_args)
             .env("PATH", &self.path_with_tools)
@@ -5572,7 +5578,7 @@ esac
     std::fs::write(&fake_fuse, "").unwrap();
     let fake_tools = dir.join("fake-tools");
     std::fs::create_dir_all(&fake_tools).unwrap();
-    for tool in ["valgrind", "fusermount3"] {
+    for tool in ["valgrind", "gungraun-runner", "fusermount3"] {
         let p = fake_tools.join(tool);
         std::fs::write(&p, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5639,21 +5645,17 @@ fn assert_d7_checkpoint_env(work: &Path, base_sha: &str) {
     );
 }
 
-/// Proof #6 (`N-06`) + `D7` + `H1-B` `--stress-base` + `D3`:
-/// - Failed `results ingest` fails `junit-scan` and blocks `record-green`.
-/// - Missing `/dev/fuse` (or `lazyfs`) in Linux `quiet-window` fails closed
-///   unless `--allow-partial` is passed; `--allow-partial` skips cleanly and
-///   refuses `record-green`.
-/// - `--fuzz=off` and `--perf=quick` refuse `record-green` on canonical `origin/main`.
+/// Proof #6 (`N-06` + `D7` + `SPEC-1`):
+/// - Failed `results ingest` fails `junit-scan` and blocks `record-green`, while
+///   still emitting `target/t3-junit/manifest.json` before `results ingest`.
 /// - `checkpoint_env` includes resolved `GOODFETCH_PERF_BASE` and realized
-///   `GOODFETCH_FUZZ_TARGET_SECONDS`, and `--stress-base` overrides `heavy-stress` base.
+///   `GOODFETCH_FUZZ_TARGET_SECONDS`.
 #[cfg(unix)]
 #[test]
-fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
+fn t3_n06_fail_closed_ingest_and_d7_checkpoint_env() {
     let dir = tempfile::tempdir().unwrap();
     let fx = build_t3_n06_fixture(dir.path());
 
-    // 1. Failed `xtask results ingest` fails `junit-scan` and blocks `record-green`.
     let bad_ingest = fx.run_t3(&[], &[("TEST_FAIL_INGEST", "1")]);
     assert!(
         !bad_ingest.status.success(),
@@ -5666,43 +5668,59 @@ fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
         !log_1.contains("record-green"),
         "failed results ingest must never call record-green:\n{log_1}"
     );
+    assert_manifest_precedes_ingest(&log_1, "failed ingest run");
+    assert_d7_checkpoint_env(&fx.work, &fx.base_sha);
+}
 
-    // 2. Missing /dev/fuse in Linux quiet-window fails closed without --allow-partial;
-    //    with --allow-partial it skips cleanly AND refuses record-green.
-    #[cfg(target_os = "linux")]
-    {
-        let missing_fuse_fail = fx.run_t3(
-            &[],
-            &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
-        );
-        assert!(
-            !missing_fuse_fail.status.success(),
-            "missing /dev/fuse in Linux quiet-window must fail closed"
-        );
-        let missing_fuse_err = String::from_utf8_lossy(&missing_fuse_fail.stderr);
-        assert!(
-            missing_fuse_err.contains("lazyfs-smoke"),
-            "expected lazyfs-smoke failure:\n{missing_fuse_err}"
-        );
+/// Proof #6 (`N-06`): missing `/dev/fuse` in Linux `quiet-window` fails closed
+/// without `--allow-partial`; with `--allow-partial` it skips cleanly and refuses
+/// `record-green`.
+#[cfg(target_os = "linux")]
+#[test]
+fn t3_n06_missing_fuse_fails_closed_and_skips_with_allow_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
 
-        let allow_partial = fx.run_t3(
-            &["--allow-partial"],
-            &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
-        );
-        assert!(
-            allow_partial.status.success(),
-            "--allow-partial should succeed:\nstdout:{}\nstderr:{}",
-            String::from_utf8_lossy(&allow_partial.stdout),
-            String::from_utf8_lossy(&allow_partial.stderr)
-        );
-        let partial_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
-        assert!(
-            !partial_log.contains("record-green"),
-            "--allow-partial must refuse record-green:\n{partial_log}"
-        );
-    }
+    let missing_fuse_fail = fx.run_t3(
+        &[],
+        &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
+    );
+    assert!(
+        !missing_fuse_fail.status.success(),
+        "missing /dev/fuse in Linux quiet-window must fail closed"
+    );
+    let missing_fuse_err = String::from_utf8_lossy(&missing_fuse_fail.stderr);
+    assert!(
+        missing_fuse_err.contains("lazyfs-smoke"),
+        "expected lazyfs-smoke failure:\n{missing_fuse_err}"
+    );
 
-    // 3. --fuzz=off and --perf=quick refuse record-green even on canonical origin/main.
+    let allow_partial = fx.run_t3(
+        &["--allow-partial"],
+        &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
+    );
+    assert!(
+        allow_partial.status.success(),
+        "--allow-partial should succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&allow_partial.stdout),
+        String::from_utf8_lossy(&allow_partial.stderr)
+    );
+    let partial_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        !partial_log.contains("record-green"),
+        "--allow-partial must refuse record-green:\n{partial_log}"
+    );
+}
+
+/// Proof #6 (`N-06` + `H1-B` `--stress-base` + `D3`): `--fuzz=off` and
+/// `--perf=quick` refuse `record-green` on canonical `origin/main` while
+/// forwarding `--stress-base` to `just stress`.
+#[cfg(unix)]
+#[test]
+fn t3_n06_partial_scope_flags_refuse_record_green_and_pass_stress_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+
     for flag in ["--fuzz=off", "--perf=quick"] {
         let partial_run = fx.run_t3(&[flag, "--stress-base", &fx.base_sha], &[]);
         assert!(
@@ -5721,7 +5739,6 @@ fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
             !xlog.contains("record-green"),
             "{flag} must NEVER invoke record-green:\n{xlog}"
         );
-        // Verify H1-B --stress-base override reached `just stress <base_sha>`.
         let jlog = std::fs::read_to_string(&fx.just_log).unwrap();
         assert!(
             jlog.contains(&format!("just stress {}", fx.base_sha)),
@@ -5729,9 +5746,159 @@ fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
             fx.base_sha
         );
     }
+}
 
-    // 4. D7: checkpoint_env includes resolved GOODFETCH_PERF_BASE and realized GOODFETCH_FUZZ_TARGET_SECONDS.
-    assert_d7_checkpoint_env(&fx.work, &fx.base_sha);
+#[cfg(unix)]
+fn path_without_tool(base_path: &str, excluded: &str, scratch: &Path) -> String {
+    let mut kept = Vec::new();
+    for (idx, dir) in std::env::split_paths(base_path).enumerate() {
+        if !dir.join(excluded).exists() {
+            kept.push(dir);
+            continue;
+        }
+        let filtered = scratch.join(format!("bin-{idx}"));
+        std::fs::create_dir_all(&filtered).unwrap();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == excluded {
+                    continue;
+                }
+                let _ = std::os::unix::fs::symlink(entry.path(), filtered.join(name));
+            }
+        }
+        kept.push(filtered);
+    }
+    std::env::join_paths(kept)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(unix)]
+fn assert_manifest_precedes_ingest(xtask_log: &str, label: &str) {
+    let manifest_pos = xtask_log.find("xtask gate t3 write-junit-manifest ");
+    let ingest_pos = xtask_log.find("xtask results ingest ");
+    assert!(
+        manifest_pos.is_some() && ingest_pos.is_some(),
+        "{label}: expected both write-junit-manifest and results ingest in xtask log:\n{xtask_log}"
+    );
+    assert!(
+        manifest_pos.unwrap() < ingest_pos.unwrap(),
+        "{label}: write-junit-manifest must run BEFORE results ingest:\n{xtask_log}"
+    );
+}
+
+#[cfg(unix)]
+fn assert_metrology_outputs_and_checkpoints(
+    fx: &T3N06Fixture,
+    xtask_log: &str,
+    expect_present: bool,
+    label: &str,
+) {
+    for phase in ["counts-deep", "perf"] {
+        let xml = fx
+            .work
+            .join(format!("target/t3-junit/{phase}/metrology-{phase}.xml"));
+        assert_eq!(
+            xml.exists(),
+            expect_present,
+            "{label}: unexpected metrology XML state for {phase}: {}",
+            xml.display()
+        );
+    }
+    let records: Vec<&str> = xtask_log
+        .lines()
+        .filter(|line| line.starts_with("xtask gate phase-checkpoint record "))
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|line| line.contains(" --phase daemon-soak ")),
+        "{label}: expected non-skipped checkpoint phase to record:\n{xtask_log}"
+    );
+    for phase in ["counts-deep", "perf"] {
+        let flag = format!(" --phase {phase} ");
+        assert_eq!(
+            records.iter().any(|line| line.contains(&flag)),
+            expect_present,
+            "{label}: unexpected PhaseCheckpoint record state for {phase}:\n{xtask_log}"
+        );
+    }
+    assert_manifest_precedes_ingest(xtask_log, label);
+}
+
+/// Proof #6 (`SPEC-3`): missing `gungraun-runner` (with `valgrind` present)
+/// fails closed in Linux `quiet-window` without `--allow-partial`.
+#[cfg(target_os = "linux")]
+#[test]
+fn t3_n06_missing_gungraun_fails_closed_in_linux_quiet_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+    let path_no_gungraun = path_without_tool(
+        &fx.path_with_tools,
+        "gungraun-runner",
+        &dir.path().join("no-gungraun"),
+    );
+
+    let fail_out = fx.run_t3(&[], &[("PATH", &path_no_gungraun)]);
+    assert!(
+        !fail_out.status.success(),
+        "missing gungraun-runner in Linux quiet-window must fail closed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        stderr.contains("gungraun-runner") && stderr.contains("counts-deep"),
+        "expected gungraun-runner fail-closed diagnostic:\n{stderr}"
+    );
+    let fail_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        !fail_log.contains("record-green"),
+        "missing gungraun-runner must never call record-green:\n{fail_log}"
+    );
+}
+
+/// Proof #6 (`SPEC-1` / `SPEC-2` / `SPEC-3` / `SPEC-5` / `STD-1`):
+/// - With `--allow-partial` and missing `gungraun-runner`, skipped
+///   `counts-deep`/`perf` (`phase_was_skipped=true`) emit NO synthetic passing
+///   metrology JUnit XML and record NO signed green `PhaseCheckpoint`.
+/// - Positive control: with `gungraun-runner` present and resume enabled,
+///   metrology XMLs and `PhaseCheckpoint`s ARE recorded.
+/// - In both cases, `run_junit_scan` writes `target/t3-junit/manifest.json`
+///   BEFORE `results ingest`.
+#[cfg(unix)]
+#[test]
+fn t3_n06_gungraun_skipped_checkpoints_and_manifest_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+    let path_no_gungraun = path_without_tool(
+        &fx.path_with_tools,
+        "gungraun-runner",
+        &dir.path().join("no-gungraun"),
+    );
+
+    let skip_out = fx.run_t3_mode(false, &["--allow-partial"], &[("PATH", &path_no_gungraun)]);
+    assert!(
+        skip_out.status.success(),
+        "--allow-partial with missing gungraun-runner must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&skip_out.stdout),
+        String::from_utf8_lossy(&skip_out.stderr)
+    );
+    let skip_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(!skip_log.contains("record-green"));
+    assert_metrology_outputs_and_checkpoints(&fx, &skip_log, false, "allow-partial skipped");
+
+    let full_out = fx.run_t3_mode(false, &["--fuzz=off"], &[]);
+    assert!(
+        full_out.status.success(),
+        "positive control run failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&full_out.stdout),
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+    let full_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert_metrology_outputs_and_checkpoints(&fx, &full_log, true, "positive control");
 }
 
 #[cfg(unix)]

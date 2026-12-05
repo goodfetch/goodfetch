@@ -43,12 +43,13 @@ use goodfetch_protocol::foxhound::dataset_view::{
 };
 use goodfetch_protocol::foxhound::usage::PARTITIONED_CRAWL;
 use goodfetch_protocol::group::{LeadEpoch, PlacementRequest};
+use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::run::{
-    Checkpoint, Lifecycle, LimitScope, RUN_ABORT, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP,
-    RUN_USAGE, RunAbortParams, RunId, RunParams, RunProgress, RunProgressParams, RunReport,
-    RunStarted, RunStopParams, RunUsage, StartedAs,
+    Checkpoint, Lifecycle, LimitScope, RUN_ABORT, RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT,
+    RUN_STOP, RUN_USAGE, RunAbortParams, RunId, RunParams, RunProgress, RunProgressParams,
+    RunReport, RunStarted, RunStopParams, RunUsage, StartedAs,
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, TIMEOUT_RUN};
@@ -69,9 +70,9 @@ use crate::handoff::{
     PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PartitionAdoptHook,
     PublishMapRequest, RemoveMemberMapRequest, RemoveMemberMapResponse, TransferredRefetchStop,
     compute_moves, distinct_domains_in_run_file, map_with_added_member, map_without_member,
-    trace_ack_handoff, trace_admit_domain, trace_assign_initial, trace_drain_inflight,
-    trace_fence_domain, trace_finish_fetch, trace_publish_map, trace_reroute_forward,
-    trace_send_handoff, trace_start_fetch,
+    read_ended_domain_snapshots, remove_ended_domain_state, trace_ack_handoff, trace_admit_domain,
+    trace_assign_initial, trace_drain_inflight, trace_fence_domain, trace_finish_fetch,
+    trace_publish_map, trace_reroute_forward, trace_send_handoff, trace_start_fetch,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
@@ -144,6 +145,27 @@ struct ReadRecordsRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReadRecordsResponse {
     records: Vec<DatasetRecord>,
+}
+
+/// Result of installing a transferred domain snapshot on a receiving Partition.
+enum HandoffInstall {
+    /// Snapshot was durably committed into the live Partition's run state.
+    Installed(usize),
+    /// Target Partition is no longer live; nothing was written.
+    TargetNotLive,
+}
+
+/// Origin of exported domain snapshots during `execute_domain_handoffs`.
+enum HandoffSource {
+    Live {
+        run_epoch: u64,
+        snapshots: Vec<DomainHandoffSnapshot>,
+    },
+    Ended {
+        run_file: PathBuf,
+        run_epoch: u64,
+        snapshots: Vec<DomainHandoffSnapshot>,
+    },
 }
 
 /// Lazily populated handles to the host engine, grouped under one lock so
@@ -353,6 +375,20 @@ impl State {
         host.store_path.clone()
     }
 
+    fn remember_membership_context(&self, ctx: &GroupMembershipContext) {
+        let mut host = self.host.lock();
+        if host.store_path.is_none() {
+            host.store_path = Some(ctx.home.per_major(&ctx.product_version).join(STORE.file()));
+        }
+        if host.blocking.is_none() {
+            host.blocking = Some(ctx.task_starter.blocking_threads());
+        }
+        host.peer_weak = Some(Arc::downgrade(&ctx.peer));
+        if host.run_index.is_none() {
+            host.run_index = Some(ctx.run_index.clone());
+        }
+    }
+
     /// Ensures `known` is hydrated from the local `partitioned-crawls.sqlite`
     /// after a Daemon restart so guards see persisted Partitioned crawl IDs
     /// synchronously.
@@ -450,11 +486,11 @@ impl State {
         &self,
         run_id: &RunId,
         snapshot: DomainHandoffSnapshot,
-    ) -> Result<usize, CallError> {
-        if self.runtime.is_live(run_id).await {
-            self.runtime.install_domain_handoff(run_id, snapshot).await
-        } else {
-            Ok(0)
+    ) -> Result<HandoffInstall, CallError> {
+        match self.runtime.install_domain_handoff(run_id, snapshot).await {
+            Ok(installed) => Ok(HandoffInstall::Installed(installed)),
+            Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(HandoffInstall::TargetNotLive),
+            Err(error) => Err(error),
         }
     }
 
@@ -504,11 +540,23 @@ impl State {
             .live_run_epoch(source_run_id)
             .await
             .unwrap_or(1);
-        let snapshots = self
+        match self
             .runtime
             .fence_and_drain_domains(source_run_id, domains)
-            .await?;
-        Ok(Some((run_epoch, snapshots)))
+            .await
+        {
+            Ok(snapshots) => Ok(Some((run_epoch, snapshots))),
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                for _ in 0..40_u32 {
+                    if !self.runtime.is_live(source_run_id).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn flush_run_state(&self, run_id: &RunId) {
@@ -523,7 +571,7 @@ impl State {
         }
         let folder = match self.live_folder(run_id).await {
             Some(folder) => Some(folder),
-            None => self.run_folder(run_id),
+            None => self.resolve_run_folder(run_id),
         };
         let Some(folder) = folder else {
             return Vec::new();
@@ -612,6 +660,18 @@ impl State {
 
     fn run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
         self.registry.read().run_folders.get(run_id).cloned()
+    }
+
+    fn resolve_run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
+        if let Some(folder) = self.run_folder(run_id) {
+            return Some(folder);
+        }
+        self.host
+            .lock()
+            .store_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(|per_major| per_major.join("runs").join(run_id.as_str()))
     }
 
     async fn run_blocking<T: Send + 'static>(
@@ -1492,20 +1552,59 @@ impl PeerExtensionHandler for HandoffDomainHandler {
                     format!("invalid `partition.handoff_domain` payload: {error}"),
                 )
             })?;
-            // Install Wall allowance refetch stops in the receiving member's
-            // Run index (ADR 0052 and 0054).
-            if let Some(run_index) = state.run_index() {
-                for stop in req.refetch_stops {
-                    let _ = run_index
-                        .record_transferred_refetch_stop(stop.into_index(req.to_run_id.clone()))
-                        .await;
-                }
+            let run_index = state.run_index();
+            if !req.refetch_stops.is_empty() && run_index.is_none() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "cannot record {} transferred refetch stop(s) on `{}` without a Run index handle",
+                        req.refetch_stops.len(),
+                        req.to_run_id
+                    ),
+                ));
             }
             let domain_key = req.snapshot.domain_key.clone();
-            state.record_domains(&req.crawl_id, [domain_key.clone()]);
-            let installed = state
+            let installed = match state
                 .install_domain_handoff_if_live(&req.to_run_id, req.snapshot)
-                .await?;
+                .await?
+            {
+                HandoffInstall::TargetNotLive => {
+                    tracing::warn!(
+                        crawl_id = %req.crawl_id,
+                        target_run_id = %req.to_run_id,
+                        domain = %domain_key,
+                        map_epoch = req.map_epoch,
+                        "declining domain handoff because target Partition is not live"
+                    );
+                    return Ok(serde_json::to_value(HandoffDomainResponse {
+                        acked: false,
+                        map_epoch: req.map_epoch,
+                        installed: 0,
+                    })
+                    .expect("invariant: HandoffDomainResponse encodes"));
+                }
+                HandoffInstall::Installed(installed) => installed,
+            };
+            // Install Wall allowance refetch stops in the receiving member's
+            // Run index (ADR 0052 and 0054). Domain stays fenced until
+            // `activate_domain`, and snapshot install is idempotent on retry.
+            if let Some(run_index) = run_index {
+                for stop in req.refetch_stops {
+                    run_index
+                        .record_transferred_refetch_stop(stop.into_index(req.to_run_id.clone()))
+                        .await
+                        .map_err(|error| {
+                            CallError::protocol(
+                                ProtocolFailure::InternalError,
+                                format!(
+                                    "failed recording transferred refetch stop on `{}` for domain `{domain_key}`: {error}",
+                                    req.to_run_id
+                                ),
+                            )
+                        })?;
+                }
+            }
+            state.record_domains(&req.crawl_id, [domain_key.clone()]);
             if !req.adopted {
                 trace_ack_handoff(&domain_key, &req.from_member, &req.to_member, req.map_epoch);
             }
@@ -1737,6 +1836,115 @@ async fn send_handoff_with_retry(
     })
 }
 
+async fn export_handoff_source(
+    state: &State,
+    source_run_id: &RunId,
+    domains: Vec<String>,
+) -> Result<HandoffSource, CallError> {
+    if let Some((run_epoch, snapshots)) = state
+        .drain_live_domains(source_run_id, domains.clone())
+        .await?
+    {
+        return Ok(HandoffSource::Live {
+            run_epoch,
+            snapshots,
+        });
+    }
+    let folder = state.resolve_run_folder(source_run_id).ok_or_else(|| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("cannot resolve run folder for ended Partition `{source_run_id}`"),
+        )
+    })?;
+    let run_file = folder.join(RUN_FILE);
+    let export_path = run_file.clone();
+    let export = state
+        .run_blocking(move || read_ended_domain_snapshots(&export_path, &domains))
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "failed exporting ended Partition `{source_run_id}` (`{}`): {error}",
+                    run_file.display()
+                ),
+            )
+        })?;
+    Ok(HandoffSource::Ended {
+        run_file,
+        run_epoch: export.run_epoch,
+        snapshots: export.snapshots,
+    })
+}
+
+async fn read_source_refetch_stops(
+    run_index: Option<&RunIndex>,
+    source_run_id: &RunId,
+    domain_key: &str,
+) -> Result<Vec<TransferredRefetchStop>, CallError> {
+    let Some(ri) = run_index else {
+        return Ok(Vec::new());
+    };
+    ri.refetch_stops_for_run_domain(source_run_id, domain_key)
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "failed reading refetch stops for `{source_run_id}` domain `{domain_key}`: {error}"
+                ),
+            )
+        })
+        .map(|stops| {
+            stops
+                .into_iter()
+                .map(TransferredRefetchStop::from_index)
+                .collect()
+        })
+}
+
+async fn cleanup_acked_source_domain(
+    state: &State,
+    run_index: Option<&RunIndex>,
+    source_run_id: &RunId,
+    domain_key: &str,
+    had_refetch_stops: bool,
+    ended_run_file: Option<&PathBuf>,
+    transferred_areas: Vec<String>,
+) {
+    if had_refetch_stops
+        && let Some(ri) = run_index
+        && let Err(error) = ri.remove_refetch_stop(source_run_id, domain_key).await
+    {
+        tracing::warn!(
+            run_id = %source_run_id,
+            domain = %domain_key,
+            %error,
+            "failed removing transferred refetch stop from source after ack"
+        );
+    }
+    if let Some(run_file) = ended_run_file
+        && !transferred_areas.is_empty()
+    {
+        let cleanup_path = run_file.clone();
+        let domain = domain_key.to_owned();
+        if let Err(error) = state
+            .run_blocking(move || {
+                remove_ended_domain_state(&cleanup_path, &domain, &transferred_areas)
+            })
+            .await
+        {
+            tracing::warn!(
+                run_id = %source_run_id,
+                domain = %domain_key,
+                path = %run_file.display(),
+                %error,
+                "failed removing transferred partition_domain_state from ended source after ack"
+            );
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "handoff coordinator helper passing peer, run_index, crawl/run ids, epoch and domain moves"
@@ -1765,12 +1973,18 @@ async fn execute_domain_handoffs(
     for mv in &moves {
         trace_fence_domain(&mv.domain_key, &from_member, &mv.to_member, map_epoch);
     }
-    let Some((run_epoch, snapshots)) = state.drain_live_domains(source_run_id, domains).await?
-    else {
-        return Ok(
-            activate_ended_source_moves(peer, &from_member, crawl_id, map_epoch, moves).await,
-        );
-    };
+    let (ended_run_file, run_epoch, snapshots) =
+        match export_handoff_source(state, source_run_id, domains).await? {
+            HandoffSource::Live {
+                run_epoch,
+                snapshots,
+            } => (None, run_epoch, snapshots),
+            HandoffSource::Ended {
+                run_file,
+                run_epoch,
+                snapshots,
+            } => (Some(run_file), run_epoch, snapshots),
+        };
     let mut by_domain: BTreeMap<String, _> = snapshots
         .into_iter()
         .map(|s| (s.domain_key.clone(), s))
@@ -1781,16 +1995,10 @@ async fn execute_domain_handoffs(
         let Some(snapshot) = by_domain.remove(&mv.domain_key) else {
             continue;
         };
-        let refetch_stops = if let Some(ri) = run_index {
-            ri.refetch_stops_for_run_domain(source_run_id, &mv.domain_key)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(TransferredRefetchStop::from_index)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let refetch_stops =
+            read_source_refetch_stops(run_index, source_run_id, &mv.domain_key).await?;
+        let had_refetch_stops = !refetch_stops.is_empty();
+        let transferred_areas: Vec<String> = snapshot.domain_state.keys().cloned().collect();
         trace_send_handoff(&mv.domain_key, &from_member, &mv.to_member, map_epoch);
         let req = HandoffDomainRequest {
             crawl_id: crawl_id.clone(),
@@ -1808,9 +2016,16 @@ async fn execute_domain_handoffs(
         let payload = serde_json::to_value(&req).expect("invariant: HandoffDomainRequest encodes");
         let ack = send_handoff_with_retry(peer, &mv, &payload).await?;
         if ack.acked {
-            if let Some(ri) = run_index {
-                let _ = ri.remove_refetch_stop(source_run_id, &mv.domain_key).await;
-            }
+            cleanup_acked_source_domain(
+                state,
+                run_index,
+                source_run_id,
+                &mv.domain_key,
+                had_refetch_stops,
+                ended_run_file.as_ref(),
+                transferred_areas,
+            )
+            .await;
             let activate = ActivateDomainRequest {
                 crawl_id: crawl_id.clone(),
                 target_run_id: mv.to_run_id.clone(),
@@ -1828,41 +2043,18 @@ async fn execute_domain_handoffs(
                 )
                 .await?;
             handed_off.push(mv.domain_key);
+        } else {
+            tracing::warn!(
+                crawl_id = %crawl_id,
+                source_run_id = %source_run_id,
+                target_run_id = %mv.to_run_id,
+                domain = %mv.domain_key,
+                map_epoch,
+                "receiver returned acked=false for domain handoff; retaining source state"
+            );
         }
     }
     Ok(handed_off)
-}
-
-async fn activate_ended_source_moves(
-    peer: &Arc<dyn GroupPeer>,
-    from_member: &str,
-    crawl_id: &RunId,
-    map_epoch: u64,
-    moves: Vec<crate::handoff::DomainMove>,
-) -> Vec<String> {
-    let mut activated = Vec::with_capacity(moves.len());
-    for mv in moves {
-        trace_drain_inflight(&mv.domain_key, from_member, map_epoch);
-        trace_send_handoff(&mv.domain_key, from_member, &mv.to_member, map_epoch);
-        trace_ack_handoff(&mv.domain_key, from_member, &mv.to_member, map_epoch);
-        let activate = ActivateDomainRequest {
-            crawl_id: crawl_id.clone(),
-            target_run_id: mv.to_run_id.clone(),
-            member: mv.to_member.clone(),
-            domain_key: mv.domain_key.clone(),
-            map_epoch,
-        };
-        let _ = peer
-            .call_member_extension(
-                mv.to_member.clone(),
-                mv.to_peer_address.clone(),
-                PEER_ACTIVATE_DOMAIN.to_owned(),
-                serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
-            )
-            .await;
-        activated.push(mv.domain_key);
-    }
-    activated
 }
 
 async fn broadcast_publish_map(
@@ -2134,7 +2326,18 @@ impl GroupMembershipHook for PartitionMembershipHook {
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
+            state.remember_membership_context(&ctx);
+            let local_member = ctx.peer.member_name();
+            let runs_root = ctx.home.runs(&ctx.product_version);
             for record in state.all_known_crawls() {
+                for slot in &record.map.slots {
+                    if slot.member == local_member {
+                        state.ensure_run_folder(
+                            slot.run_id.clone(),
+                            runs_root.join(slot.run_id.as_str()),
+                        );
+                    }
+                }
                 rebalance_crawl_for_added_member(&state, record, &member, &peer_address, &ctx)
                     .await;
             }
@@ -2180,10 +2383,13 @@ impl GroupMembershipHook for PartitionMembershipHook {
     ) -> Pin<Box<dyn Future<Output = Vec<RunId>> + Send>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
+            state.remember_membership_context(&ctx);
+            let runs_root = ctx.home.runs(&ctx.product_version);
             let local_partitions = state.local_partitions_for_member(&member);
 
             let mut handled_runs = Vec::with_capacity(local_partitions.len());
             for (crawl_id, part_run_id, part_idx) in local_partitions {
+                state.ensure_run_folder(part_run_id.clone(), runs_root.join(part_run_id.as_str()));
                 handled_runs.push(part_run_id.clone());
                 let Some(record) = state.get_known(&crawl_id) else {
                     continue;
@@ -2244,6 +2450,7 @@ impl GroupMembershipHook for PartitionMembershipHook {
                     continue;
                 }
                 let remaining = deadline.saturating_duration_since(now);
+                let expected_moves = moves.len();
                 let handoff_fut = execute_domain_handoffs(
                     &state,
                     &ctx.peer,
@@ -2258,33 +2465,80 @@ impl GroupMembershipHook for PartitionMembershipHook {
                     res = handoff_fut => Some(res),
                     () = ctx.clock.sleep(remaining) => None,
                 };
-                if matches!(timed, Some(Ok(_))) {
-                    // Wait (bounded by `deadline`) for the emptied Partition
-                    // to reach `Lifecycle::Finished` before returning to
-                    // `runs.drain`, then archive its final outputs on Lead
-                    // (ADR 0054).
-                    state
-                        .wait_until_not_live(&part_run_id, &ctx.clock, deadline)
-                        .await;
-                    archive_departing_partition(
-                        &state,
-                        &ctx.peer,
-                        &crawl_id,
-                        part_idx,
-                        &member,
-                        &part_run_id,
-                        old_map.slot(part_idx).map(|s| s.peer_address.as_str()),
-                    )
-                    .await;
-                } else {
-                    // Grace period expired before every domain finished:
-                    // seal Run state so `runs adopt` completes the rest from
-                    // the kept volume (ADR 0054).
-                    state.flush_run_state(&part_run_id).await;
-                }
+                finish_removal_drain(
+                    &state,
+                    &ctx,
+                    &crawl_id,
+                    &member,
+                    part_idx,
+                    &part_run_id,
+                    &old_map,
+                    deadline,
+                    expected_moves,
+                    timed,
+                )
+                .await;
             }
             handled_runs
         })
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "removal drain archival helper receiving state, membership context, partition identifiers and handoff result"
+)]
+async fn finish_removal_drain(
+    state: &State,
+    ctx: &GroupMembershipContext,
+    crawl_id: &RunId,
+    member: &str,
+    part_idx: u32,
+    part_run_id: &RunId,
+    old_map: &PartitionMap,
+    deadline: tokio::time::Instant,
+    expected_moves: usize,
+    timed: Option<Result<Vec<String>, CallError>>,
+) {
+    if matches!(timed, Some(Ok(ref handed_off)) if handed_off.len() == expected_moves) {
+        // Wait (bounded by `deadline`) for the emptied Partition to reach
+        // `Lifecycle::Finished` before returning to `runs.drain`, then archive
+        // its final outputs on Lead (ADR 0054).
+        state
+            .wait_until_not_live(part_run_id, &ctx.clock, deadline)
+            .await;
+        archive_departing_partition(
+            state,
+            &ctx.peer,
+            crawl_id,
+            part_idx,
+            member,
+            part_run_id,
+            old_map.slot(part_idx).map(|s| s.peer_address.as_str()),
+        )
+        .await;
+    } else {
+        match timed {
+            Some(Err(ref error)) => {
+                tracing::warn!(
+                    run_id = %part_run_id,
+                    %error,
+                    "removal drain handoff failed; skipping archival for `runs adopt`"
+                );
+            }
+            Some(Ok(ref handed_off)) => {
+                tracing::warn!(
+                    run_id = %part_run_id,
+                    handed_off = handed_off.len(),
+                    expected_moves,
+                    "removal drain did not ack all domain moves; skipping archival for `runs adopt`"
+                );
+            }
+            None => {}
+        }
+        // Grace period expired or handoff was incomplete: seal Run state so
+        // `runs adopt` completes the rest from the kept volume (ADR 0054).
+        state.flush_run_state(part_run_id).await;
     }
 }
 

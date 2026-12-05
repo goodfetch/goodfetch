@@ -290,3 +290,62 @@ fn chosen_sdk_handler_key_detects_single_key_and_map_valued_handlers() {
         Some("secrets.placeholders.otp.code_source")
     );
 }
+
+/// Clearing or overriding a connection-level map-valued SDK handler entry in
+/// `run_settings` lets the Run detach instead of keeping the stale connection
+/// selection (ADR 0104).
+#[test]
+fn map_valued_sdk_handler_cleared_or_overridden_in_run_settings_allows_detach() {
+    let kinds: &[&PluginKind] = &[&NOTIFICATION_CHANNEL];
+    let map_only = handlers(&[("notification", &["own-chan"])]);
+    let mut connection_settings = Map::new();
+    connection_settings.insert(
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "own-chan": { "url": "https://example.test" } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &map_only,
+            kinds,
+            &Map::new(),
+            &Map::new(),
+            &connection_settings
+        )
+        .as_deref(),
+        Some("notifications.channels.own-chan")
+    );
+
+    // Clearing the entry with `null` in run_settings removes the SDK handler.
+    let mut cleared = Map::new();
+    cleared.insert(
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "own-chan": null }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &map_only,
+            kinds,
+            &Map::new(),
+            &cleared,
+            &connection_settings
+        ),
+        None
+    );
+
+    // Overriding the entry to a built-in `type` in run_settings removes the SDK handler.
+    let mut overridden = Map::new();
+    overridden.insert(
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "own-chan": { "type": "webhook", "url": "https://example.test" } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &map_only,
+            kinds,
+            &Map::new(),
+            &overridden,
+            &connection_settings
+        ),
+        None
+    );
+}

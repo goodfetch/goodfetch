@@ -16,6 +16,12 @@ Leaving the scope or `close()` stops the Run with a Checkpoint. `finish()` ends 
 - **Only `finish()` ends it finished.** Finishing also judges the Run's Verdict and promotes its Plan versions, so it is never a side effect of a block ending; and only Python's scope could tell a normal exit from an error (ADR 0117). Rust's `RunReport` is `#[must_use]`, so a program that drops `finish()`'s report is warned.
 - **Closing is idempotent.** Closing again does nothing, and every later call on the Run, or on a value it opened, fails with `closed`.
 
+## Attached and detached Runs
+
+A Run whose work needs the program to stay connected — `start()` and `startCrawl()` with handlers — stays attached and takes no `detached` option in TypeScript or Python (ADRs 0078, 0102). Only a code-free Run on a Daemon (`startRecipe`, `startCatalogRun`, or a code-free `startCrawl` given `extraction` or a `CrawlDeclaration` and no handler) accepts `detached`: closing its handle then frees only the handle while the Run keeps going on the Daemon.
+
+A Hook in code or a registered SDK handler (`fetchBackends`, `sinks`, `extractors`, or any other Plugin kind) chosen by settings or by `registered` makes the Run non-detachable: starting it with `detached` fails with `detach_unsupported`, whose `fix` names the key that chose the handler (ADRs 0102, 0104). On edge runtimes (`workerd`, Vercel's edge runtime and Deno Deploy), whose request-scoped WebSocket connection ends with the request, starting a crawl with handlers, a Hook in code, `fetchBackends` or `sinks` fails at once with `edge_handlers_unsupported` and a `fix` naming a Recipe on the Daemon (ADR 0049).
+
 ## Signals
 
 In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK installs no signal handler, and a signal the program does not handle ends it as a crash would (ADRs 0078, 0093).

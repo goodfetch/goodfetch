@@ -422,6 +422,13 @@ export class Foxhound implements Connection {
     warnEntry(foxhoundOperations, "crawl.start");
     options.signal?.throwIfAborted();
     const crawl = target instanceof Crawl ? target : undefined;
+    if (crawl !== undefined) {
+      refuseHandlersOnEdge({
+        operation: "crawl.start",
+        names: foxhound.operationNames,
+        handlers: "the crawl's handlers",
+      });
+    }
     const workerPlan = await prepareWorkers(options.workers);
     if (crawl === undefined && workerPlan !== undefined) {
       throw new CrawlNotImportableError(
@@ -443,11 +450,6 @@ export class Foxhound implements Connection {
       );
     }
     if (crawl !== undefined) {
-      refuseHandlersOnEdge({
-        operation: "crawl.start",
-        names: foxhound.operationNames,
-        handlers: "the crawl's handlers",
-      });
       checkCrawlStartable(crawl, options.seeds);
       await checkSeedPayloads(crawl, options.seeds);
     }

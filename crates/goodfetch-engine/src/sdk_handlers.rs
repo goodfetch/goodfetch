@@ -284,22 +284,29 @@ pub(crate) fn chosen_sdk_handler_key(
             && let Some(setting) = kind.chosen_by
         {
             if matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)) {
-                for map in [run_settings, connection_settings] {
+                let mut effective: BTreeMap<&str, &Value> = BTreeMap::new();
+                for map in [connection_settings, run_settings] {
                     if let Some(Value::Object(entries)) = lookup_dotted(map, setting.name) {
                         for (entry_name, entry) in entries {
-                            let chosen_type = entry
-                                .as_object()
-                                .and_then(|obj| obj.get("type"))
-                                .filter(|v| !v.is_null());
-                            let selected_by_name =
-                                chosen_type.is_none() && names.contains(entry_name);
-                            let selected_by_type = chosen_type
-                                .and_then(Value::as_str)
-                                .is_some_and(|t| names.contains(t));
-                            if selected_by_name || selected_by_type {
-                                return Some(format!("{}.{entry_name}", setting.name));
+                            if entry.is_null() {
+                                effective.remove(entry_name.as_str());
+                            } else {
+                                effective.insert(entry_name.as_str(), entry);
                             }
                         }
+                    }
+                }
+                for (entry_name, entry) in effective {
+                    let chosen_type = entry
+                        .as_object()
+                        .and_then(|obj| obj.get("type"))
+                        .filter(|v| !v.is_null());
+                    let selected_by_name = chosen_type.is_none() && names.contains(entry_name);
+                    let selected_by_type = chosen_type
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| names.contains(t));
+                    if selected_by_name || selected_by_type {
+                        return Some(format!("{}.{entry_name}", setting.name));
                     }
                 }
             } else {

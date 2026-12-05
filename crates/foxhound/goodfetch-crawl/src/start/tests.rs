@@ -678,6 +678,17 @@ pub(crate) fn connected_on<T>(
     dependencies: impl FnOnce() -> Dependencies,
     talk: impl AsyncFnOnce(&mut Client) -> T,
 ) -> (T, Vec<Value>) {
+    connected_with_handlers(engine, settings, &json!({}), dependencies, talk)
+}
+
+/// [`crawl_on`], on a Connection whose `hello` sets `settings` and `handlers`.
+pub(crate) fn connected_with_handlers<T>(
+    engine: &Engine,
+    settings: &Value,
+    handlers: &Value,
+    dependencies: impl FnOnce() -> Dependencies,
+    talk: impl AsyncFnOnce(&mut Client) -> T,
+) -> (T, Vec<Value>) {
     let (layer, transitions) = Transitions::new();
     let answer = goodfetch_test_support::runtime().block_on(async {
         let dependencies = dependencies();
@@ -697,6 +708,7 @@ pub(crate) fn connected_on<T>(
                         "needs": "foxhound",
                         "product_version": "1.4.0",
                         "settings": settings,
+                        "handlers": handlers,
                     }),
                     &mut |_| Reply::Silent,
                 )

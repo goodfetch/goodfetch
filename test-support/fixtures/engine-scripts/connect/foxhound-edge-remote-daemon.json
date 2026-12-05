@@ -1,0 +1,58 @@
+{
+  "description": "A Foxhound edge Client connects to a remote Daemon over WebSocket with a token, refuses handlers, Hooks in code, fetchBackends and sinks locally before sending anything, then starts one detached code-free crawl and closes without sending run.abort.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "off",
+          "token": "edge-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "seeds": [
+            {
+              "url": "https://example.com/",
+              "label": "page"
+            }
+          ],
+          "extraction": {
+            "formats": {
+              "markdown": true
+            }
+          },
+          "detached": true
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "edge-code-free",
+          "lifecycle": "running",
+          "started_as": "new",
+          "needs": "foxhound"
+        }
+      }
+    }
+  ]
+}

@@ -58,7 +58,7 @@ use goodfetch_engine::runs::{
     CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
     Started,
 };
-use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
+use goodfetch_engine::settings::{Opening, Resolved, RunSettings, beneath_connection};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
@@ -753,11 +753,20 @@ fn seed_inputs(
 }
 
 fn check_client_start(params: &CrawlStartParams, context: &CallContext) -> Result<(), CallError> {
+    let merged = params
+        .detached
+        .then_some(params.declaration.as_ref())
+        .flatten()
+        .filter(|decl| !decl.settings.is_empty())
+        .and_then(|decl| {
+            beneath_connection(&decl.settings, &params.settings, context.identity().product).ok()
+        });
+    let settings = merged.as_ref().unwrap_or(&params.settings);
     client_start(
         &params.tags,
         params.detached,
         in_program(params),
-        &params.settings,
+        settings,
         context,
     )
 }

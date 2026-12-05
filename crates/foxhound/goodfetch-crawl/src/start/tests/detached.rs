@@ -9,7 +9,7 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{Reply, crawl, dependencies, seeds};
+use super::{Reply, connected_with_handlers, crawl, dependencies, engine, seeds};
 
 /// A code-free crawl's `extraction`, which the engine reads each page with.
 fn extraction() -> Value {
@@ -166,5 +166,71 @@ fn a_detached_crawl_start_the_run_cannot_outlive_is_detach_unsupported_naming_wh
         ),
         (&json!("detach_unsupported"), &json!(key), true, false),
         "{refused}"
+    );
+}
+
+/// A detached `CrawlDeclaration` whose own `settings` chooses a registered SDK
+/// handler (such as `fetch.backend` or `sinks.<name>`) is refused with
+/// `detach_unsupported` naming that choosing key before the Run begins
+/// (ADRs 0102 and 0104).
+///
+/// Covers: story:3-174, error:detach_unsupported
+#[test]
+fn a_detached_declaration_whose_settings_choose_an_sdk_handler_names_the_choosing_key() {
+    let env = TestEnv::new();
+    let (reply, _) = connected_with_handlers(
+        &engine(),
+        &json!({}),
+        &json!({ "sink": ["own-sink"] }),
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "refused-decl-sink",
+                        "detached": true,
+                        "seeds": seeds(1),
+                        "declaration": {
+                            "labels": [{ "name": "page" }],
+                            "datasets": [{ "name": "pages" }],
+                            "settings": {
+                                "sinks": {
+                                    "own-sink": {
+                                        "datasets": ["pages"],
+                                        "mode": "append"
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    let begun = env
+        .home()
+        .join("1")
+        .join("runs")
+        .join("refused-decl-sink")
+        .exists();
+
+    assert_eq!(
+        (
+            &reply["error"]["data"]["code"],
+            &reply["error"]["data"]["key"],
+            reply["error"]["data"]["fix"]
+                .as_str()
+                .is_some_and(|fix| fix.contains("sinks.own-sink")),
+            begun,
+        ),
+        (
+            &json!("detach_unsupported"),
+            &json!("sinks.own-sink"),
+            true,
+            false
+        ),
+        "{reply}"
     );
 }

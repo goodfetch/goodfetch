@@ -19,5 +19,7 @@ expectTypeOf(
 
 // @ts-expect-error a program's crawl waits on its handlers, so it never detaches
 void foxhound.startCrawl(crawl, { seeds, detached: true });
+// @ts-expect-error `start` runs code in the program, so it never detaches
+void foxhound.start({ detached: true });
 // @ts-expect-error a start names a declaration or an extraction, not both
 void foxhound.startCrawl({ ...declaration, extraction: { formats: {} } }, { seeds });

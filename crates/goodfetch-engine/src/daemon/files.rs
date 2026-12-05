@@ -93,6 +93,17 @@ pub struct DaemonFiles {
 #[derive(Debug)]
 pub struct FileLock(#[expect(dead_code, reason = "held for its lock, which drops with it")] File);
 
+/// Outcome of a non-blocking attempt to take an existing lock file.
+#[derive(Debug)]
+pub enum ExistingLock {
+    /// The lock file does not exist.
+    Missing,
+    /// The lock was acquired and is held until this value drops.
+    Acquired(FileLock),
+    /// Another holder currently owns the lock.
+    Held,
+}
+
 impl DaemonFiles {
     /// The files of the major of `version` in `home`.
     pub fn of(home: &Home, version: &ProductVersion) -> Self {
@@ -154,16 +165,10 @@ impl DaemonFiles {
 
     /// Whether a Daemon of this major holds the serving lock.
     fn serving(&self) -> io::Result<bool> {
-        let lock = match File::open(self.folder.join(SERVING_LOCK)) {
-            Ok(lock) => lock,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        match lock.try_lock() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
+        Ok(matches!(
+            self.try_existing_serving_lock()?,
+            ExistingLock::Held
+        ))
     }
 
     /// Publishes `file`, readable and writable by its owner alone, in one
@@ -423,14 +428,25 @@ impl DaemonFiles {
         self.lock(START_LOCK)
     }
 
-    /// Takes the serving lock if its file already exists, waiting while a
-    /// Daemon holds it; `Ok(None)` when the lock file does not exist.
+    /// Tries to take the serving lock without blocking if its file already
+    /// exists, leaving empty and read-only homes untouched.
     ///
     /// # Errors
     ///
-    /// When the existing lock file cannot be opened or locked.
-    pub fn existing_serving_lock(&self) -> io::Result<Option<FileLock>> {
-        self.existing_lock(SERVING_LOCK)
+    /// When the existing lock file cannot be opened or probed.
+    pub fn try_existing_serving_lock(&self) -> io::Result<ExistingLock> {
+        let file = match File::open(self.folder.join(SERVING_LOCK)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ExistingLock::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(ExistingLock::Acquired(FileLock(file))),
+            Err(TryLockError::WouldBlock) => Ok(ExistingLock::Held),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
     }
 
     /// Takes the start lock if its file already exists, waiting while another
@@ -441,7 +457,13 @@ impl DaemonFiles {
     ///
     /// When the existing lock file cannot be opened or locked.
     pub fn existing_start_lock(&self) -> io::Result<Option<FileLock>> {
-        self.existing_lock(START_LOCK)
+        let file = match File::open(self.folder.join(START_LOCK)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        file.lock()?;
+        Ok(Some(FileLock(file)))
     }
 
     fn lock(&self, name: &str) -> io::Result<FileLock> {
@@ -453,16 +475,6 @@ impl DaemonFiles {
             .open(self.folder.join(name))?;
         file.lock()?;
         Ok(FileLock(file))
-    }
-
-    fn existing_lock(&self, name: &str) -> io::Result<Option<FileLock>> {
-        let file = match File::open(self.folder.join(name)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        file.lock()?;
-        Ok(Some(FileLock(file)))
     }
 
     /// Where the socket goes: in the per-major folder, or, when that path

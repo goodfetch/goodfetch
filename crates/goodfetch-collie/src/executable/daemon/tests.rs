@@ -317,13 +317,13 @@ fn stop_on_empty_home_returns_none_without_creating_start_lock() {
     );
 }
 
-/// Serves one JSON-RPC client (`hello` then `daemon.stop`) on `listener`,
-/// either replying with `live_runs` or dropping the socket before replying.
+/// Accepts one JSON-RPC client (`hello` then `daemon.stop`) on `listener`
+/// and returns its stream and `daemon.stop` request before replying or closing.
 #[expect(
     clippy::disallowed_types,
     reason = "unit test stands in for a loopback Daemon without spawning a subprocess"
 )]
-fn serve_one_stop(listener: &std::net::TcpListener, reply_live_runs: Option<u64>) {
+fn accept_stop_request(listener: &std::net::TcpListener) -> (std::net::TcpStream, Value) {
     let (mut stream, _) = listener.accept().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -346,6 +346,20 @@ fn serve_one_stop(listener: &std::net::TcpListener, reply_live_runs: Option<u64>
     reader.read_line(&mut line).unwrap();
     let stop: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(stop["method"], "daemon.stop");
+    (stream, stop)
+}
+
+/// Finishes a `daemon.stop` request by replying with `live_runs` or dropping
+/// the socket without replying.
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test stands in for a loopback Daemon without spawning a subprocess"
+)]
+fn finish_stop_request(
+    mut stream: std::net::TcpStream,
+    stop: &Value,
+    reply_live_runs: Option<u64>,
+) {
     if let Some(live_runs) = reply_live_runs {
         writeln!(
             stream,
@@ -355,6 +369,17 @@ fn serve_one_stop(listener: &std::net::TcpListener, reply_live_runs: Option<u64>
         .unwrap();
         stream.flush().unwrap();
     }
+}
+
+/// Serves one JSON-RPC client (`hello` then `daemon.stop`) on `listener`,
+/// either replying with `live_runs` or dropping the socket before replying.
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test stands in for a loopback Daemon without spawning a subprocess"
+)]
+fn serve_one_stop(listener: &std::net::TcpListener, reply_live_runs: Option<u64>) {
+    let (stream, stop) = accept_stop_request(listener);
+    finish_stop_request(stream, &stop, reply_live_runs);
 }
 
 #[expect(
@@ -438,6 +463,171 @@ fn stop_retries_when_handover_replacement_publishes(#[case] old_reply: Option<u6
             .stop()
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 3 }));
+    });
+
+    assert!(
+        files.running().unwrap().is_none(),
+        "replacement Daemon should be stopped before Machine::stop returns"
+    );
+}
+
+/// Deterministic fast-handover ordering: the replacement Daemon already holds
+/// `serving_lock`, has published its new runtime file, and `start_lock` has
+/// dropped *before* `Machine::stop` finishes receiving the old Daemon's reply
+/// or `connection_lost`. `Machine::stop` must detect the replacement instead
+/// of deadlocking on the replacement's `serving_lock`.
+#[rstest]
+#[case::after_stop_reply(Some(0))]
+#[case::after_connection_lost(None)]
+fn stop_does_not_deadlock_when_replacement_already_holds_serving_lock(
+    #[case] old_reply: Option<u64>,
+) {
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().to_owned());
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("2.6.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let settings =
+        SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
+    let environment = BTreeMap::new();
+    let machine = Machine {
+        identity: &identity,
+        home: &home,
+        environment: &environment,
+        executable: Some(std::env::current_exe().unwrap()),
+        clock: Clock::system(),
+        settings: &settings,
+    };
+    let files = DaemonFiles::of(&home, &identity.product_version);
+    let pid = std::process::id();
+
+    let old_listener = bind_loopback_listener();
+    let old_serving_lock = files.serving_lock().unwrap();
+    let handover_start_lock = files.start_lock().unwrap();
+    files
+        .publish(&DaemonRuntimeFile {
+            endpoint: DaemonEndpoint::Tcp(old_listener.local_addr().unwrap()),
+            token: DaemonToken::new("old-token"),
+            version: identity.product_version.clone(),
+            pid,
+        })
+        .unwrap();
+
+    let daemon_files = files.clone();
+    let replacement_version = identity.product_version.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Hold `Machine::stop` inside its `daemon.stop` RPC until the
+            // replacement has already taken `serving_lock` and published.
+            let (old_stream, stop_request) = accept_stop_request(&old_listener);
+            daemon_files.unpublish(pid).unwrap();
+            drop(old_serving_lock);
+
+            let new_listener = bind_loopback_listener();
+            let new_serving_lock = daemon_files.serving_lock().unwrap();
+            daemon_files
+                .publish(&DaemonRuntimeFile {
+                    endpoint: DaemonEndpoint::Tcp(new_listener.local_addr().unwrap()),
+                    token: DaemonToken::new("replacement-token"),
+                    version: replacement_version,
+                    pid,
+                })
+                .unwrap();
+            drop(handover_start_lock);
+
+            finish_stop_request(old_stream, &stop_request, old_reply);
+
+            serve_one_stop(&new_listener, Some(4));
+            daemon_files.unpublish(pid).unwrap();
+            drop(new_serving_lock);
+        });
+
+        let stopped = machine
+            .stop()
+            .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
+        assert_eq!(stopped, Some(DaemonStopping { live_runs: 4 }));
+    });
+
+    assert!(
+        files.running().unwrap().is_none(),
+        "replacement Daemon should be stopped before Machine::stop returns"
+    );
+}
+
+/// When a replacement Daemon acquires `serving_lock` mid-handover before
+/// publishing its runtime file (so `serving_lock` is held while `running()` is
+/// `None`), `Machine::stop` keeps waiting until the replacement publishes and
+/// then stops it instead of returning early or deadlocking.
+#[test]
+fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().to_owned());
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("2.6.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let settings =
+        SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
+    let environment = BTreeMap::new();
+    let machine = Machine {
+        identity: &identity,
+        home: &home,
+        environment: &environment,
+        executable: Some(std::env::current_exe().unwrap()),
+        clock: Clock::system(),
+        settings: &settings,
+    };
+    let files = DaemonFiles::of(&home, &identity.product_version);
+    let pid = std::process::id();
+
+    let old_listener = bind_loopback_listener();
+    let old_serving_lock = files.serving_lock().unwrap();
+    let handover_start_lock = files.start_lock().unwrap();
+    files
+        .publish(&DaemonRuntimeFile {
+            endpoint: DaemonEndpoint::Tcp(old_listener.local_addr().unwrap()),
+            token: DaemonToken::new("old-token"),
+            version: identity.product_version.clone(),
+            pid,
+        })
+        .unwrap();
+
+    let daemon_files = files.clone();
+    let replacement_version = identity.product_version.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let (old_stream, stop_request) = accept_stop_request(&old_listener);
+            daemon_files.unpublish(pid).unwrap();
+            drop(old_serving_lock);
+
+            // Replacement holds `serving_lock` before publishing its runtime file.
+            let new_listener = bind_loopback_listener();
+            let new_serving_lock = daemon_files.serving_lock().unwrap();
+            finish_stop_request(old_stream, &stop_request, None);
+
+            std::thread::sleep(Duration::from_millis(40));
+            daemon_files
+                .publish(&DaemonRuntimeFile {
+                    endpoint: DaemonEndpoint::Tcp(new_listener.local_addr().unwrap()),
+                    token: DaemonToken::new("replacement-token"),
+                    version: replacement_version,
+                    pid,
+                })
+                .unwrap();
+            drop(handover_start_lock);
+
+            serve_one_stop(&new_listener, Some(5));
+            daemon_files.unpublish(pid).unwrap();
+            drop(new_serving_lock);
+        });
+
+        let stopped = machine
+            .stop()
+            .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
+        assert_eq!(stopped, Some(DaemonStopping { live_runs: 5 }));
     });
 
     assert!(

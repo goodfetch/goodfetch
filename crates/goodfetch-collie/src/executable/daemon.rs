@@ -54,7 +54,7 @@ use std::time::{Duration, SystemTime};
 use goodfetch_engine::Identity;
 use goodfetch_engine::browser_cache::{self, CacheLocation, HOME_FOLDER, MaxUnusedAge};
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::files::DaemonFiles;
+use goodfetch_engine::daemon::files::{DaemonFiles, ExistingLock};
 use goodfetch_engine::daemon::{RefusedClient, RefusedExecutable, refusal_fix};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::installed::{InstalledList, Seen, fingerprint, pick, stores_floor};
@@ -138,6 +138,10 @@ const STOPPING: Duration = Duration::from_secs(30);
 /// How often a Client that waits for a stopping Daemon looks at its
 /// runtime file.
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// How often `Machine::stop` re-probes the serving lock while waiting for
+/// the Daemon it asked to stop to release it or hand over.
+const STOP_POLL: Duration = Duration::from_millis(10);
 
 /// What every `daemon` command and every Client of the Daemon works with:
 /// the executable's machine, as `main` read it once, and the one Daemon
@@ -387,13 +391,16 @@ impl Machine<'_> {
         self.majors_pick().is_this_executable()
     }
 
+    /// The running Daemon's runtime file.
+    fn running_file(&self) -> Result<Option<DaemonRuntimeFile>, Failure> {
+        self.files()
+            .running()
+            .map_err(unavailable("the Daemon's runtime file cannot be read"))
+    }
+
     /// The running Daemon, from its runtime file.
     fn running(&self) -> Result<Option<Reach>, Failure> {
-        Ok(self
-            .files()
-            .running()
-            .map_err(unavailable("the Daemon's runtime file cannot be read"))?
-            .map(Reach::from))
+        Ok(self.running_file()?.map(Reach::from))
     }
 
     /// The socket of the major's installed service and its persistent
@@ -432,24 +439,30 @@ impl Machine<'_> {
     /// only on machine settings it can read, so where none runs it fails
     /// first with their Error code when they cannot be: the service's
     /// Daemon would stop at its first lines, its reason only in its log.
-    fn running_or_started(&self, keep_alive: bool) -> Result<(Reach, bool), Failure> {
-        if let Some(found) = self.running()? {
-            return Ok((found, false));
+    fn running_or_started(&self, keep_alive: bool) -> Result<(FoundDaemon, bool), Failure> {
+        if let Some(found) = self.running_file()? {
+            return Ok((FoundDaemon::from(found), false));
         }
         self.settings()?;
         if let Some(service) = self.activated_service()? {
-            return Ok((service, true));
+            return Ok((
+                FoundDaemon {
+                    reach: service,
+                    pid: None,
+                },
+                true,
+            ));
         }
         let start = self
             .files()
             .start_lock()
             .map_err(unavailable("the Daemon's start lock cannot be taken"))?;
-        if let Some(found) = self.running()? {
-            return Ok((found, false));
+        if let Some(found) = self.running_file()? {
+            return Ok((FoundDaemon::from(found), false));
         }
         let started = self.start_pick(keep_alive)?;
         drop(start);
-        Ok((Reach::from(started), true))
+        Ok((FoundDaemon::from(started), true))
     }
 
     /// The pick when it is not this executable, which a service's
@@ -550,11 +563,13 @@ impl Machine<'_> {
             remote: false,
             needs,
         };
-        match self.open_daemon(&runtime, &wanted, Interrupts::none) {
+        match self.open_daemon_found(&runtime, &wanted, Interrupts::none) {
             Ok(Some((connection, found))) => Ok(Some(Connected {
                 runtime,
                 connection,
-                target: found.target,
+                target: found.reach.target,
+                token: found.reach.token,
+                pid: found.pid,
                 next: 1,
             })),
             Ok(None) => Ok(None),
@@ -575,21 +590,35 @@ impl Machine<'_> {
         wanted: &Wanted,
         interrupts: fn() -> Interrupts,
     ) -> Result<Option<(Link, Reach)>, NotOpened> {
+        Ok(self
+            .open_daemon_found(runtime, wanted, interrupts)?
+            .map(|(link, found)| (link, found.reach)))
+    }
+
+    /// Opens a Link via [`Self::find`], preserving the local runtime file's
+    /// process ID when the Daemon came from one.
+    fn open_daemon_found(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        wanted: &Wanted,
+        interrupts: fn() -> Interrupts,
+    ) -> Result<Option<(Link, FoundDaemon)>, NotOpened> {
         for _ in 0..ATTEMPTS {
             // Found and started outside the runtime, which this blocking
             // work would stall.
             let Some(found) = self.find(wanted).map_err(NotOpened::Failed)? else {
                 return Ok(None);
             };
-            let hello = hello(self.identity, wanted.needs, Some(&found.token));
-            let opening = match runtime.block_on(Link::open(&found.target, &hello, interrupts)) {
+            let reach = &found.reach;
+            let hello = hello(self.identity, wanted.needs, Some(&reach.token));
+            let opening = match runtime.block_on(Link::open(&reach.target, &hello, interrupts)) {
                 Ok(link) => return Ok(Some((link, found))),
                 Err(opening) => opening,
             };
             match opening {
                 Opening::Interrupted(interrupt) => return Err(NotOpened::Interrupted(interrupt)),
-                Opening::Refused(error) => return Err(self.refusal(error, found.remote)),
-                Opening::HandOver(error) if found.remote => return Err(NotOpened::Refused(error)),
+                Opening::Refused(error) => return Err(self.refusal(error, reach.remote)),
+                Opening::HandOver(error) if reach.remote => return Err(NotOpened::Refused(error)),
                 // It hands over: once the start lock is free, the pick runs.
                 Opening::HandOver(_) => drop(
                     self.files()
@@ -597,36 +626,36 @@ impl Machine<'_> {
                         .map_err(unavailable("the Daemon's start lock cannot be taken"))
                         .map_err(NotOpened::Failed)?,
                 ),
-                Opening::Gone if found.remote => {
+                Opening::Gone if reach.remote => {
                     return Err(NotOpened::Failed(Failure::of(unreachable(
                         format!(
                             "The Daemon at {} closed the Connection before it answered `hello`, as it does for a token it does not take.",
-                            found.target
+                            reach.target
                         ),
                         "Set `GOODFETCH_TOKEN` to the token the Daemon `GOODFETCH_URL` names takes, then run the command again.",
                     ))));
                 }
-                Opening::Unreachable if found.remote => {
+                Opening::Unreachable if reach.remote => {
                     return Err(NotOpened::Failed(Failure::of(unreachable(
                         format!(
                             "Nothing answers at {}, the Daemon `GOODFETCH_URL` names.",
-                            found.target
+                            reach.target
                         ),
                         "Start the Daemon `GOODFETCH_URL` names, or unset `GOODFETCH_URL` to use this machine's, then run the command again.",
                     ))));
                 }
                 // The service's socket answers no connection: its service
                 // manager does not listen there.
-                Opening::Unreachable if found.service => {
+                Opening::Unreachable if reach.service => {
                     return Err(NotOpened::Failed(Failure::Unavailable(format!(
                         "the service of major {} does not answer at {}: run `daemon install` again to repair it, or `daemon uninstall`",
                         self.major(),
-                        found.target
+                        reach.target
                     ))));
                 }
                 // It went away in between: once it stopped, look again.
                 Opening::Gone | Opening::Unreachable => {
-                    if let Some(endpoint) = found.target.plain_endpoint() {
+                    if let Some(endpoint) = reach.target.plain_endpoint() {
                         self.stopped(endpoint).map_err(NotOpened::Failed)?;
                     }
                 }
@@ -649,7 +678,9 @@ impl Machine<'_> {
             remote: true,
             needs: self.identity.product,
         };
-        Ok(self.find(&wanted)?.map(|found| (found.target, found.token)))
+        Ok(self
+            .find(&wanted)?
+            .map(|found| (found.reach.target, found.reach.token)))
     }
 
     /// The Daemon `wanted` asks for: the remote one `GOODFETCH_URL` names,
@@ -657,16 +688,19 @@ impl Machine<'_> {
     /// of the major, the installed service's socket, or, when it asks to
     /// start one, the pick this starts; `None` when none runs and none is
     /// to be started.
-    fn find(&self, wanted: &Wanted) -> Result<Option<Reach>, Failure> {
+    fn find(&self, wanted: &Wanted) -> Result<Option<FoundDaemon>, Failure> {
         if wanted.remote
             && let Some(remote) = self.remote().map_err(Failure::of)?
         {
-            return Ok(Some(remote));
+            return Ok(Some(FoundDaemon {
+                reach: remote,
+                pid: None,
+            }));
         }
         if wanted.start {
             Ok(Some(self.running_or_started(false)?.0))
         } else {
-            self.running()
+            Ok(self.running_file()?.map(FoundDaemon::from))
         }
     }
 
@@ -775,6 +809,7 @@ impl Machine<'_> {
                 }
                 return Ok(last_stopping);
             };
+            let stopped_daemon = connected.identity();
             let stopped: Result<DaemonStopping, Failure> =
                 connected.call("daemon.stop", &serde_json::json!({}));
             connected.close();
@@ -786,27 +821,54 @@ impl Machine<'_> {
                 Err(failure) => return Err(failure),
             }
             // The Daemon holds its serving lock until it has stopped or
-            // handed off to start its replacement under `start_lock`.
-            drop(
-                self.files()
-                    .existing_serving_lock()
-                    .map_err(unavailable("the Daemon's serving lock cannot be taken"))?,
-            );
-            // If the Daemon we connected to had already committed to a
-            // handover, `daemon.stop` either replied `live_runs: 0` without
-            // stopping the handover or dropped the connection when handover
-            // closed connections; `launched` drops `serving_lock` before
-            // starting the replacement under `start_lock`. Sync on the
-            // existing `start_lock` (if any) and retry if a replacement runs.
-            if self.wait_for_handover_replacement()? {
-                continue;
+            // handed off to start its replacement under `start_lock`. Poll
+            // non-blockingly so a fast handover that already gave the serving
+            // lock to a replacement Daemon never deadlocks on that replacement.
+            match self.wait_for_stopped_daemon(&stopped_daemon)? {
+                StopWait::Released => {
+                    // If the Daemon we connected to had already committed to a
+                    // handover, `daemon.stop` either replied `live_runs: 0` without
+                    // stopping the handover or dropped the connection when handover
+                    // closed connections; `launched` drops `serving_lock` before
+                    // starting the replacement under `start_lock`. Sync on the
+                    // existing `start_lock` (if any) and retry if a replacement runs.
+                    if !self.wait_for_handover_replacement()? {
+                        return Ok(last_stopping);
+                    }
+                }
+                StopWait::Replaced => {}
             }
-            return Ok(last_stopping);
         }
         Err(Failure::Unavailable(format!(
             "the Daemon of major {} went away {ATTEMPTS} times while stopping it",
             self.major()
         )))
+    }
+
+    /// Waits for `stopped` to release its serving lock without blocking
+    /// unconditionally on a fast-handover replacement's serving lock.
+    fn wait_for_stopped_daemon(&self, stopped: &StoppedDaemon) -> Result<StopWait, Failure> {
+        let files = self.files();
+        loop {
+            match files
+                .try_existing_serving_lock()
+                .map_err(unavailable("the Daemon's serving lock cannot be probed"))?
+            {
+                ExistingLock::Missing => return Ok(StopWait::Released),
+                ExistingLock::Acquired(lock) => {
+                    drop(lock);
+                    return Ok(StopWait::Released);
+                }
+                ExistingLock::Held => {
+                    if let Some(current) = self.running_file()?
+                        && !stopped.matches(&current)
+                    {
+                        return Ok(StopWait::Replaced);
+                    }
+                    std::thread::sleep(STOP_POLL);
+                }
+            }
+        }
     }
 
     /// Waits for any in-flight start or handover holding an existing
@@ -831,12 +893,12 @@ impl Machine<'_> {
     /// the per-install layout relays its Client to (ADR 0002).
     pub(super) fn reach_for_relay(&self) -> Result<(DaemonEndpoint, DaemonToken), Failure> {
         let (found, _) = self.running_or_started(false)?;
-        let DaemonTarget::Plain(endpoint) = found.target else {
+        let DaemonTarget::Plain(endpoint) = found.reach.target else {
             return Err(Failure::Unavailable(
                 "local relay requires a local Daemon endpoint".to_owned(),
             ));
         };
-        Ok((endpoint, found.token))
+        Ok((endpoint, found.reach.token))
     }
 
     /// What the remote Daemon (`GOODFETCH_URL`), else the running Daemon of
@@ -895,6 +957,8 @@ impl Machine<'_> {
             runtime,
             connection,
             target: found.target,
+            token: found.token,
+            pid: None,
             next: 1,
         }))
     }
@@ -966,6 +1030,48 @@ impl From<DaemonRuntimeFile> for Reach {
     }
 }
 
+/// A Daemon found on the machine (or remotely) and its process ID when
+/// discovered through a local runtime file.
+struct FoundDaemon {
+    reach: Reach,
+    pid: Option<u32>,
+}
+
+impl From<DaemonRuntimeFile> for FoundDaemon {
+    fn from(found: DaemonRuntimeFile) -> Self {
+        let pid = found.pid;
+        Self {
+            reach: Reach::from(found),
+            pid: Some(pid),
+        }
+    }
+}
+
+/// Identity of the Daemon instance `Machine::stop` just asked to stop.
+struct StoppedDaemon {
+    target: DaemonTarget,
+    token: DaemonToken,
+    pid: Option<u32>,
+}
+
+impl StoppedDaemon {
+    /// Whether `current` names the same Daemon instance.
+    fn matches(&self, current: &DaemonRuntimeFile) -> bool {
+        self.pid == Some(current.pid)
+            && self.token == current.token
+            && self.target.plain_endpoint() == Some(&current.endpoint)
+    }
+}
+
+/// Outcome of waiting for the Daemon `Machine::stop` just asked to stop.
+enum StopWait {
+    /// The stopped Daemon released its serving lock (or no lock file exists).
+    Released,
+    /// A different Daemon already holds the serving lock and published its
+    /// runtime file after a fast handover.
+    Replaced,
+}
+
 /// Which Daemon a Client looks for.
 pub(super) struct Wanted {
     /// Whether it starts the major's pick when no Daemon runs.
@@ -1012,10 +1118,20 @@ pub(super) struct Connected {
     runtime: tokio::runtime::Runtime,
     connection: Link,
     target: DaemonTarget,
+    token: DaemonToken,
+    pid: Option<u32>,
     next: i64,
 }
 
 impl Connected {
+    /// Identity of the connected Daemon instance for stop-wait comparison.
+    fn identity(&self) -> StoppedDaemon {
+        StoppedDaemon {
+            target: self.target.clone(),
+            token: self.token.clone(),
+            pid: self.pid,
+        }
+    }
     /// Calls `method` with `params`, and reads its result.
     pub(super) fn call<R: DeserializeOwned>(
         &mut self,

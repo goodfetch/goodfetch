@@ -70,6 +70,7 @@ pub(crate) fn handle_entries(root: &Path) -> Result<BTreeSet<String>> {
             members
                 .chain(reads)
                 .chain(listeners)
+                .chain(handle.explains)
                 .map(|operation| operation.name.clone()),
         );
     }
@@ -94,6 +95,12 @@ pub(crate) fn handle_members(root: &Path) -> Result<Vec<HandleMember>> {
                     .reads()
                     .iter()
                     .map(|read| (read.operation, read.name)),
+            )
+            .chain(
+                handle
+                    .explains
+                    .iter()
+                    .map(|operation| (*operation, "explain_settings")),
             );
         for (operation, name) in written {
             members.push(HandleMember {

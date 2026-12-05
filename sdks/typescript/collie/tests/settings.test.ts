@@ -8,6 +8,7 @@
 // configuration-only key passed in code naming the file that sets it.
 import { Collie } from "@goodfetch/collie";
 import {
+  ClosedError,
   type ExplainedSetting,
   ProgramError,
   RefusedError,
@@ -16,7 +17,14 @@ import {
   SettingNotApplicableError,
   SettingUnknownError,
 } from "@goodfetch/collie-client";
-import { failure, recordingLogger, scriptedEngineEnv, test } from "@goodfetch/test-support";
+import {
+  type ClientCaseRecord,
+  failure,
+  recordingLogger,
+  scriptedEngineEnv,
+  startScriptedDaemon,
+  test,
+} from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 
 const KEYS = ["checkpoint.interval", "timeout.navigation", "timeout.wait"];
@@ -56,6 +64,75 @@ function underTheLock(wait: number): unknown[] {
     ["run_state.durability", "full", "operator_policy", null, null, "operator_policy"],
     ["timeout.wait", wait, "run", "settings", null, null],
   ];
+}
+
+const SESSION_EXPLAIN_KEYS = [
+  "browser.color_scheme",
+  "browser.headless",
+  "browser.locale",
+  "browser.timezone_id",
+  "session.source",
+  "timeout.wait",
+];
+
+/**
+ * Each explained setting of a Session as its key, value, layer, origin, lock
+ * and `yieldsTo`.
+ */
+function sessionExplained(settings: readonly ExplainedSetting[]): unknown[] {
+  return settings.map(({ key, value, layer, origin, lockedBy, yieldsTo }) => [
+    key,
+    value,
+    layer,
+    origin ?? null,
+    lockedBy ?? null,
+    yieldsTo ?? null,
+  ]);
+}
+
+async function playSessionExplain(
+  open: (logger: ReturnType<typeof recordingLogger>["logger"]) => Promise<Collie>,
+  clientCase: ClientCaseRecord,
+): Promise<void> {
+  const { logger, warned } = recordingLogger();
+  const collie = await open(logger);
+  const run = await collie.start({
+    settings: {
+      browser: { colorScheme: "light", locale: "fr-FR", timezoneId: "Europe/Paris" },
+    },
+  });
+  const session = await run.newSession({
+    source: { kind: "state_file", path: "auth.json" },
+    settings: { browser: { colorScheme: "dark" } },
+  });
+  const explained = await session.explainSettings(SESSION_EXPLAIN_KEYS);
+  await session.close();
+  const afterClose = await failure(session.explainSettings(SESSION_EXPLAIN_KEYS));
+  await run.finish();
+  await collie.close();
+
+  const source = { kind: "state_file", path: "auth.json" };
+  const yieldsTo = { key: "session.source", value: source, layer: "run", origin: "argument" };
+  await clientCase.check(
+    "Session explainSettings() names its own values over its Run's and Connection's, locks, and the identity-fixing setting inherited browser.* values yielded to",
+    () =>
+      expect(sessionExplained(explained.settings)).toEqual([
+        ["browser.color_scheme", "dark", "run", "settings", null, null],
+        ["browser.headless", true, "operator_policy", null, "operator_policy", null],
+        ["browser.locale", "fr-FR", "run", "settings", null, yieldsTo],
+        ["browser.timezone_id", "Europe/Paris", "run", "settings", null, yieldsTo],
+        ["session.source", source, "run", "argument", null, null],
+        ["timeout.wait", 3_000, "run", "settings", null, null],
+      ]),
+  );
+  await clientCase.check("a closed Session refuses explainSettings() with closed unsent", () => {
+    expect(afterClose).toBeInstanceOf(ClosedError);
+    expect(afterClose).toBeInstanceOf(ProgramError);
+  });
+  await clientCase.check(
+    "the Scripted engine saw every call as expected, so it wrote no warning",
+    () => expect(warned).toEqual([]),
+  );
 }
 
 describe(
@@ -134,6 +211,47 @@ describe(
         );
         await clientCase.check("the Run explains the same sources over its own value", () =>
           expect(sourced(own.settings)).toEqual(underTheLock(5_000)),
+        );
+      },
+    );
+
+    test(
+      "Session explainSettings() reports value, layer, origin, lock and the identity-fixing setting",
+      { tags: ["client_case/session-settings-explained", "attached", "story:11-74"] },
+      async ({ testEnv, clientCase }) => {
+        const env = scriptedEngineEnv(testEnv, "collie", "run/session-settings-explained.json");
+        await playSessionExplain(
+          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+          (logger) => Collie.connect({ env, logger, settings: { timeout: { wait: 3_000 } } }),
+          clientCase,
+        );
+      },
+    );
+
+    test(
+      "Session explainSettings() reports value, layer, origin, lock and the identity-fixing setting (daemon)",
+      { tags: ["client_case/session-settings-explained", "daemon", "story:11-74"] },
+      async ({ testEnv, processes, clientCase }) => {
+        const daemon = await startScriptedDaemon(
+          testEnv,
+          processes,
+          "run/session-settings-explained-from-a-daemon.json",
+          "socket",
+        );
+        await playSessionExplain(
+          (logger) =>
+            // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+            Collie.connect({
+              engine: "daemon",
+              env: testEnv.env,
+              logger,
+              settings: { timeout: { wait: 3_000 } },
+            }),
+          clientCase,
+        );
+        const exit = await daemon.exit;
+        await clientCase.check("the Daemon played its script through", () =>
+          expect(exit).toMatchObject({ code: 0 }),
         );
       },
     );

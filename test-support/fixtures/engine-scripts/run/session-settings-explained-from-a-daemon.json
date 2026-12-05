@@ -1,0 +1,237 @@
+{
+  "description": "A Collie Client connects to a Daemon with Connection-level `timeout.wait`, starts a Run with `browser.locale`, `browser.timezone_id` and `browser.color_scheme`, opens a Session from an identity-fixing `state_file` source with its own `browser.color_scheme`, and calls `config.explain` naming that Session: the reply returns value, layer, origin, `locked_by` (Operator policy on `browser.headless`), and `yields_to` naming `session.source`, its value and its layer on the inherited `browser.locale` and `browser.timezone_id`; the Session closes and refuses another explain without a message; the Run finishes. The `session-settings-explained` client conformance case (daemon).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "token": "scripted-daemon-token",
+          "log_level": "off",
+          "settings": {
+            "timeout": {
+              "wait": 3000
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {
+          "settings": {
+            "browser": {
+              "color_scheme": "light",
+              "locale": "fr-FR",
+              "timezone_id": "Europe/Paris"
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_session",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "source": {
+            "kind": "state_file",
+            "path": "auth.json"
+          },
+          "settings": {
+            "browser": {
+              "color_scheme": "dark"
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "session_id": "01ke6p4ym0j8x3v5wq2rtbn7hc.session-1"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "config.explain",
+        "params": {
+          "session_id": "01ke6p4ym0j8x3v5wq2rtbn7hc.session-1",
+          "keys": [
+            "browser.color_scheme",
+            "browser.headless",
+            "browser.locale",
+            "browser.timezone_id",
+            "session.source",
+            "timeout.wait"
+          ]
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "files": [
+            {
+              "layer": "operator_policy",
+              "path": "/home/user/.config/goodfetch/1/operator-policy.toml",
+              "found": true
+            },
+            {
+              "layer": "user_configuration",
+              "path": "/home/user/.config/goodfetch/1/configuration.toml",
+              "found": false
+            }
+          ],
+          "settings": [
+            {
+              "key": "browser.color_scheme",
+              "value": "dark",
+              "layer": "run",
+              "origin": "settings",
+              "applied": true,
+              "products": ["collie", "foxhound"],
+              "weakens": false,
+              "user_settable": true
+            },
+            {
+              "key": "browser.headless",
+              "value": true,
+              "layer": "operator_policy",
+              "locked_by": "operator_policy",
+              "applied": true,
+              "products": ["collie", "foxhound"],
+              "weakens": false
+            },
+            {
+              "key": "browser.locale",
+              "value": "fr-FR",
+              "layer": "run",
+              "origin": "settings",
+              "yields_to": {
+                "key": "session.source",
+                "value": { "kind": "state_file", "path": "auth.json" },
+                "layer": "run",
+                "origin": "argument"
+              },
+              "applied": true,
+              "products": ["collie", "foxhound"],
+              "weakens": false,
+              "user_settable": true
+            },
+            {
+              "key": "browser.timezone_id",
+              "value": "Europe/Paris",
+              "layer": "run",
+              "origin": "settings",
+              "yields_to": {
+                "key": "session.source",
+                "value": { "kind": "state_file", "path": "auth.json" },
+                "layer": "run",
+                "origin": "argument"
+              },
+              "applied": true,
+              "products": ["collie", "foxhound"],
+              "weakens": false,
+              "user_settable": true
+            },
+            {
+              "key": "session.source",
+              "value": { "kind": "state_file", "path": "auth.json" },
+              "layer": "run",
+              "origin": "argument",
+              "applied": true,
+              "products": ["collie", "foxhound"],
+              "weakens": false,
+              "user_settable": true
+            },
+            {
+              "key": "timeout.wait",
+              "value": 3000,
+              "layer": "run",
+              "origin": "settings",
+              "applied": true,
+              "products": ["collie", "foxhound"],
+              "weakens": false,
+              "user_settable": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "session.close",
+        "params": {
+          "session_id": "01ke6p4ym0j8x3v5wq2rtbn7hc.session-1"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

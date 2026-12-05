@@ -955,6 +955,7 @@ impl Core {
             timeout: deadline,
             reply,
             notified: Some(notified),
+            on_sent: None,
             streams_itself: true,
         });
         let result = loop {
@@ -994,6 +995,7 @@ impl Core {
                     timeout: deadline,
                     reply,
                     notified: Some(notified),
+                    on_sent: None,
                     streams_itself: true,
                 });
                 let redir_result = loop {
@@ -1131,6 +1133,7 @@ impl Core {
             timeout: None,
             reply,
             notified: None,
+            on_sent: None,
             streams_itself: false,
         });
     }

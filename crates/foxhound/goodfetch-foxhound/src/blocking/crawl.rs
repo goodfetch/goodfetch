@@ -961,7 +961,11 @@ impl CrawlRun {
     ///
     /// Once sent, as [`crate::CrawlRun::stop`].
     pub fn stop(&self) -> Call<Answer<CrawlRunReport>, RunStopParams> {
-        self.run.stop().typed()
+        let run = self.inner.clone();
+        self.run
+            .stop()
+            .typed()
+            .while_waiting(move || run.drain_unserved_on_stop())
     }
 
     /// Reads a Run's report: at once for a Run that ended, and at its end for a

@@ -779,3 +779,658 @@ mod kept_response_surface {
         let _ = peer.await;
     }
 }
+
+/// Dropping `crawl.serve(&run)` enqueues `call_cancelled { by: "program" }`
+/// before `run.stop()` is called. If the engine processes that release and
+/// immediately re-leases the item (`lease_epoch = 2`) before `run.stop` arrives,
+/// `CrawlRun::stop()` must drain and reject the unread re-leased request
+/// (strictly after `run.stop` is written) instead of hanging until
+/// `timeout.close`, while keeping the stream usable for a later resume on the
+/// same connection.
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline JSON-RPC mock peer reproduces drop(serve) -> re-lease -> stop -> resume end to end"
+)]
+#[test]
+fn stop_drains_released_request_after_dropping_serve_and_allows_resume() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+    use goodfetch_protocol::run::Lifecycle;
+    use tokio::sync::Notify;
+
+    use super::{Seed, StartCrawl};
+    use crate::crawl_requests::CrawlRequests;
+
+    let (network, mut lines, mut writer) = scripted_network();
+    let runtime = goodfetch_test_support::runtime();
+    let released_epoch_2 = Arc::new(Notify::new());
+    let released_epoch_2_peer = Arc::clone(&released_epoch_2);
+
+    let events = runtime.block_on(async {
+        let peer = async move {
+            let mut events = Vec::new();
+            let mut starts = 0_u32;
+            let mut stop_id: Option<Value> = None;
+            let mut epoch_2_cancelled = false;
+            let mut resumed_handled = false;
+            let mut report_id: Option<Value> = None;
+
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let id = message["id"].clone();
+                match message["method"].as_str() {
+                    Some("hello") => {
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "protocol_version": "0.1", "product": "foxhound",
+                                "product_version": "0.0.0", "engine_instance": "01J0000000000000000000000",
+                            }),
+                        )
+                        .await;
+                    }
+                    Some("crawl.start") => {
+                        starts += 1;
+                        let started_as = if starts == 1 { "new" } else { "resumed" };
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "run_id": "run-stop-race", "lifecycle": "running", "needs": "foxhound",
+                                "started_as": started_as, "seeds": [],
+                            }),
+                        )
+                        .await;
+                        if starts == 1 {
+                            write_json(
+                                &mut writer,
+                                &crawl_handle_request("run-stop-race", "item-1", 1),
+                            )
+                            .await;
+                        } else {
+                            write_json(
+                                &mut writer,
+                                &crawl_handle_request("run-stop-race", "item-resumed", 3),
+                            )
+                            .await;
+                        }
+                    }
+                    Some("run.stop") => {
+                        events.push("run.stop".to_owned());
+                        if epoch_2_cancelled {
+                            let mut stopped = finished_crawl_report("run-stop-race");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &id, &stopped).await;
+                        } else {
+                            stop_id = Some(id);
+                        }
+                    }
+                    Some("run.report") => {
+                        if resumed_handled {
+                            write_result(
+                                &mut writer,
+                                &id,
+                                &finished_crawl_report("run-stop-race"),
+                            )
+                            .await;
+                        } else {
+                            report_id = Some(id);
+                        }
+                    }
+                    Some("run.abort") => {
+                        let mut stopped = finished_crawl_report("run-stop-race");
+                        stopped["lifecycle"] = json!("stopped");
+                        write_result(&mut writer, &id, &stopped).await;
+                    }
+                    None if id == json!("handle-item-1") => {
+                        assert_eq!(message["error"]["data"]["code"], json!("call_cancelled"));
+                        assert_eq!(message["error"]["data"]["by"], json!("program"));
+                        events.push("cancel-epoch-1".to_owned());
+                        // Simulate the engine re-leasing item-1 at lease_epoch=2 before
+                        // `run.stop` is sent.
+                        let mut req2 = crawl_handle_request("run-stop-race", "item-1", 2);
+                        req2["id"] = json!("handle-item-1-epoch-2");
+                        write_json(&mut writer, &req2).await;
+                        released_epoch_2_peer.notify_one();
+                    }
+                    None if id == json!("handle-item-1-epoch-2") => {
+                        assert_eq!(message["error"]["data"]["code"], json!("call_cancelled"));
+                        assert_eq!(message["error"]["data"]["by"], json!("program"));
+                        events.push("cancel-epoch-2".to_owned());
+                        epoch_2_cancelled = true;
+                        if let Some(pending) = stop_id.take() {
+                            let mut stopped = finished_crawl_report("run-stop-race");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &pending, &stopped).await;
+                        }
+                    }
+                    None if id == json!("handle-item-resumed") => {
+                        assert!(message.get("error").is_none(), "{message}");
+                        events.push("handled-resumed".to_owned());
+                        resumed_handled = true;
+                        if let Some(pending) = report_id.take() {
+                            write_result(
+                                &mut writer,
+                                &pending,
+                                &finished_crawl_report("run-stop-race"),
+                            )
+                            .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            events
+        };
+
+        let program = async {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                foxhound_hello(),
+            )
+            .await
+            .unwrap();
+            let requests = Arc::new(CrawlRequests::default());
+            let entered = Arc::new(Notify::new());
+            let entered_h = Arc::clone(&entered);
+
+            let mut crawl = Crawl::new();
+            let page = crawl.label::<Value>("page").unwrap();
+            crawl
+                .handle(&page, move |_ctx: CrawlContext<Value>| {
+                    let entered = Arc::clone(&entered_h);
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                })
+                .unwrap();
+
+            let run = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl,
+                [Seed::new("https://shop.test/item-1", &page, Value::Null)],
+            )
+            .await
+            .unwrap();
+
+            tokio::select! {
+                served = crawl.serve(&run) => panic!("serve ended unexpectedly: {served:?}"),
+                () = entered.notified() => {}
+            }
+            // Wait deterministically until the engine has re-leased at lease_epoch=2.
+            released_epoch_2.notified().await;
+
+            let stopped = tokio::time::timeout(Duration::from_secs(2), run.stop())
+                .await
+                .expect("run.stop must not hang on unread re-leased request")
+                .unwrap()
+                .into_inner();
+            assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
+
+            // Resume on the same connection: the stream stays open and stopping is cleared.
+            let mut resumed_crawl = Crawl::new();
+            let resumed_page = resumed_crawl.label::<Value>("page").unwrap();
+            resumed_crawl
+                .handle(&resumed_page, |_ctx: CrawlContext<Value>| async { Ok(()) })
+                .unwrap();
+            let resumed = StartCrawl::new(
+                &connection,
+                &requests,
+                &resumed_crawl,
+                [Seed::new("https://shop.test/item-1", &resumed_page, Value::Null)],
+            )
+            .await
+            .unwrap();
+            let finished = tokio::time::timeout(Duration::from_secs(2), resumed_crawl.serve(&resumed))
+                .await
+                .expect("resumed serve must receive requests")
+                .unwrap();
+            assert_eq!(finished.report.lifecycle, Lifecycle::Finished);
+            connection.close().await.unwrap();
+        };
+
+        let (events, ()) = tokio::join!(peer, program);
+        events
+    });
+
+    assert_eq!(
+        events,
+        vec![
+            "cancel-epoch-1",
+            "run.stop",
+            "cancel-epoch-2",
+            "handled-resumed",
+        ]
+    );
+}
+
+/// Stopping a Run while another Run is actively serving on the same connection
+/// drains only the unserved stopping Run's requests; stopping while a Run's own
+/// `serve` is active never steals its in-flight request.
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline JSON-RPC mock peer verifies concurrent unserved and active runs under run.stop"
+)]
+#[test]
+fn stop_drains_only_unserved_stopping_run_with_concurrent_active_serves() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+    use goodfetch_protocol::run::Lifecycle;
+    use tokio::sync::Notify;
+
+    use super::{Seed, StartCrawl};
+    use crate::crawl_requests::CrawlRequests;
+
+    let (network, mut lines, mut writer) = scripted_network();
+    let runtime = goodfetch_test_support::runtime();
+    let release_b = Arc::new(Notify::new());
+    let release_b_handler = Arc::clone(&release_b);
+    let b_entered = Arc::new(Notify::new());
+    let b_entered_handler = Arc::clone(&b_entered);
+
+    let events = runtime.block_on(async {
+        let peer = async move {
+            let mut events = Vec::new();
+            let mut start_count = 0_u32;
+            let mut stop_first_id: Option<Value> = None;
+            let mut stop_second_id: Option<Value> = None;
+            let mut report_b_id: Option<Value> = None;
+            let mut a_cancelled = false;
+            let mut b_handled = false;
+
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let id = message["id"].clone();
+                match message["method"].as_str() {
+                    Some("hello") => {
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "protocol_version": "0.1", "product": "foxhound",
+                                "product_version": "0.0.0", "engine_instance": "01J0000000000000000000000",
+                            }),
+                        )
+                        .await;
+                    }
+                    Some("crawl.start") => {
+                        start_count += 1;
+                        let run_id = if start_count == 1 { "run-a" } else { "run-b" };
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "run_id": run_id, "lifecycle": "running", "needs": "foxhound",
+                                "started_as": "new", "seeds": [],
+                            }),
+                        )
+                        .await;
+                        if start_count == 2 {
+                            // Emit run-a's unserved request while run-b is actively reading.
+                            write_json(&mut writer, &crawl_handle_request("run-a", "a-1", 1)).await;
+                            write_json(&mut writer, &crawl_handle_request("run-b", "b-1", 1)).await;
+                        }
+                    }
+                    Some("run.stop") => {
+                        let target = message["params"]["run_id"].as_str().unwrap_or("");
+                        if target == "run-a" {
+                            events.push("stop-a".to_owned());
+                            if a_cancelled {
+                                let mut stopped = finished_crawl_report("run-a");
+                                stopped["lifecycle"] = json!("stopped");
+                                write_result(&mut writer, &id, &stopped).await;
+                            } else {
+                                stop_first_id = Some(id);
+                            }
+                        } else {
+                            events.push("stop-b".to_owned());
+                            // Send a second request for run-b while run-b is actively serving AND stopping.
+                            write_json(&mut writer, &crawl_handle_request("run-b", "b-2", 1)).await;
+                            if b_handled {
+                                let mut stopped = finished_crawl_report("run-b");
+                                stopped["lifecycle"] = json!("stopped");
+                                write_result(&mut writer, &id, &stopped).await;
+                            } else {
+                                stop_second_id = Some(id);
+                            }
+                        }
+                    }
+                    Some("run.report") => {
+                        if message["params"]["run_id"] == json!("run-b") {
+                            if b_handled {
+                                let mut stopped = finished_crawl_report("run-b");
+                                stopped["lifecycle"] = json!("stopped");
+                                write_result(&mut writer, &id, &stopped).await;
+                            } else {
+                                report_b_id = Some(id);
+                            }
+                        }
+                    }
+                    None if id == json!("handle-a-1") => {
+                        assert_eq!(message["error"]["data"]["code"], json!("call_cancelled"));
+                        events.push("cancel-a-1".to_owned());
+                        a_cancelled = true;
+                        if let Some(pending) = stop_first_id.take() {
+                            let mut stopped = finished_crawl_report("run-a");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &pending, &stopped).await;
+                        }
+                    }
+                    None if id == json!("handle-b-1") => {
+                        assert!(message.get("error").is_none(), "{message}");
+                        events.push("handled-b-1".to_owned());
+                    }
+                    None if id == json!("handle-b-2") => {
+                        assert!(message.get("error").is_none(), "{message}");
+                        events.push("handled-b-2".to_owned());
+                        b_handled = true;
+                        let mut stopped = finished_crawl_report("run-b");
+                        stopped["lifecycle"] = json!("stopped");
+                        if let Some(pending) = stop_second_id.take() {
+                            write_result(&mut writer, &pending, &stopped).await;
+                        }
+                        if let Some(pending) = report_b_id.take() {
+                            write_result(&mut writer, &pending, &stopped).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            events
+        };
+
+        let program = async {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                foxhound_hello(),
+            )
+            .await
+            .unwrap();
+            let requests = Arc::new(CrawlRequests::default());
+
+            let mut crawl_a = Crawl::new();
+            let page_a = crawl_a.label::<Value>("page").unwrap();
+            crawl_a
+                .handle(&page_a, |_ctx: CrawlContext<Value>| async { Ok(()) })
+                .unwrap();
+
+            let mut crawl_b = Crawl::new();
+            let page_b = crawl_b.label::<Value>("page").unwrap();
+            crawl_b
+                .handle(&page_b, move |ctx: CrawlContext<Value>| {
+                    let b_entered = Arc::clone(&b_entered_handler);
+                    let release_b = Arc::clone(&release_b_handler);
+                    async move {
+                        if ctx.url().ends_with("/b-1") {
+                            b_entered.notify_one();
+                            release_b.notified().await;
+                        }
+                        Ok(())
+                    }
+                })
+                .unwrap();
+
+            let run_a = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl_a,
+                [Seed::new("https://shop.test/a-1", &page_a, Value::Null)],
+            )
+            .await
+            .unwrap();
+            let run_b = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl_b,
+                [Seed::new("https://shop.test/b-1", &page_b, Value::Null)],
+            )
+            .await
+            .unwrap();
+
+            let (served_b, ()) = tokio::join!(crawl_b.serve(&run_b), async {
+                // Wait until run-b's active reader has buffered run-a's request into `kept`
+                // and entered `b-1`.
+                b_entered.notified().await;
+                let stopped_a = tokio::time::timeout(Duration::from_secs(2), run_a.stop())
+                    .await
+                    .expect("unserved run-a stop must drain kept request")
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(stopped_a.report.lifecycle, Lifecycle::Stopped);
+
+                // Now stop run-b WHILE crawl_b.serve(&run_b) is actively serving: b-1 and b-2
+                // must both complete cleanly without being cancelled.
+                release_b.notify_one();
+                let stopped_b = tokio::time::timeout(Duration::from_secs(2), run_b.stop())
+                    .await
+                    .expect("active run-b stop must settle once handler finishes")
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(stopped_b.report.lifecycle, Lifecycle::Stopped);
+            });
+            assert_eq!(served_b.unwrap().report.lifecycle, Lifecycle::Stopped);
+            connection.close().await.unwrap();
+        };
+
+        let (events, ()) = tokio::join!(peer, program);
+        events
+    });
+
+    let mut stop_a_pos = None;
+    let mut cancel_a_pos = None;
+    for (idx, event) in events.iter().enumerate() {
+        if event == "stop-a" {
+            stop_a_pos = Some(idx);
+        }
+        if event == "cancel-a-1" {
+            cancel_a_pos = Some(idx);
+        }
+    }
+    assert!(
+        stop_a_pos < cancel_a_pos && stop_a_pos.is_some(),
+        "run.stop must precede cancelling run-a's buffered call: {events:?}"
+    );
+    assert!(events.contains(&"handled-b-1".to_owned()), "{events:?}");
+    assert!(events.contains(&"handled-b-2".to_owned()), "{events:?}");
+}
+
+/// An exhausted `CrawlRun::crawl_requests()` stream kept in local scope must
+/// release its `ReaderGuard` on EOF so a same-connection resume that drops
+/// `serve` and calls `stop()` still drains unserved requests instead of
+/// hanging behind a stale reader count.
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline JSON-RPC mock peer reproduces exhausted crawl_requests stream -> resume -> drop(serve) -> stop"
+)]
+#[test]
+fn exhausted_crawl_requests_stream_kept_in_scope_does_not_block_resumed_stop_drain() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+    use goodfetch_protocol::run::Lifecycle;
+    use tokio::sync::Notify;
+
+    use super::{Seed, StartCrawl};
+    use crate::crawl_requests::CrawlRequests;
+
+    let (network, mut lines, mut writer) = scripted_network();
+    let runtime = goodfetch_test_support::runtime();
+    let entered = Arc::new(Notify::new());
+    let entered_handler = Arc::clone(&entered);
+
+    let cancelled_after_resume = runtime.block_on(async {
+        let peer = async move {
+            let mut starts = 0_u32;
+            let mut reports = 0_u32;
+            let mut stop_id: Option<Value> = None;
+            let mut epoch_2_cancelled = false;
+
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let id = message["id"].clone();
+                match message["method"].as_str() {
+                    Some("hello") => {
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "protocol_version": "0.1", "product": "foxhound",
+                                "product_version": "0.0.0", "engine_instance": "01J0000000000000000000000",
+                            }),
+                        )
+                        .await;
+                    }
+                    Some("crawl.start") => {
+                        starts += 1;
+                        let started_as = if starts == 1 { "new" } else { "resumed" };
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "run_id": "run-eof-leak", "lifecycle": "running", "needs": "foxhound",
+                                "started_as": started_as, "seeds": [],
+                            }),
+                        )
+                        .await;
+                        if starts == 2 {
+                            write_json(
+                                &mut writer,
+                                &crawl_handle_request("run-eof-leak", "item-1", 1),
+                            )
+                            .await;
+                        }
+                    }
+                    Some("run.report") => {
+                        reports += 1;
+                        if reports == 1 {
+                            // End the first `crawl_requests()` stream cleanly at EOF.
+                            let mut stopped = finished_crawl_report("run-eof-leak");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &id, &stopped).await;
+                        }
+                    }
+                    Some("run.stop") => {
+                        if starts == 1 || epoch_2_cancelled {
+                            let mut stopped = finished_crawl_report("run-eof-leak");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &id, &stopped).await;
+                        } else {
+                            stop_id = Some(id);
+                        }
+                    }
+                    None if id == json!("handle-item-1") => {
+                        assert_eq!(message["error"]["data"]["code"], json!("call_cancelled"));
+                        // Re-lease as epoch 2 after `serve` dropped.
+                        write_json(
+                            &mut writer,
+                            &crawl_handle_request("run-eof-leak", "item-2", 2),
+                        )
+                        .await;
+                    }
+                    None if id == json!("handle-item-2") => {
+                        assert_eq!(message["error"]["data"]["code"], json!("call_cancelled"));
+                        epoch_2_cancelled = true;
+                        if let Some(pending) = stop_id.take() {
+                            let mut stopped = finished_crawl_report("run-eof-leak");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &pending, &stopped).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            epoch_2_cancelled
+        };
+
+        let program = async {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                foxhound_hello(),
+            )
+            .await
+            .unwrap();
+            let requests = Arc::new(CrawlRequests::default());
+
+            let mut crawl = Crawl::new();
+            let page = crawl.label::<Value>("page").unwrap();
+            crawl
+                .handle(&page, move |_ctx: CrawlContext<Value>| {
+                    let entered = Arc::clone(&entered_handler);
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                })
+                .unwrap();
+
+            let run1 = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl,
+                [Seed::new("https://shop.test/item-1", &page, Value::Null)],
+            )
+            .await
+            .unwrap();
+
+            // Exhaust `crawl_requests()` to EOF on stop and intentionally keep it in scope.
+            let mut exhausted_stream = run1.crawl_requests();
+            let first_stopped = run1.stop().await.unwrap().into_inner();
+            assert_eq!(first_stopped.report.lifecycle, Lifecycle::Stopped);
+            assert!(exhausted_stream.next().await.is_none());
+
+            // Resume the same Run on the same connection, drop `serve`, then call `stop()`.
+            let resumed = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl,
+                [Seed::new("https://shop.test/item-1", &page, Value::Null)],
+            )
+            .run_id(run1.id())
+            .await
+            .unwrap();
+            {
+                let serve = crawl.serve(&resumed);
+                tokio::pin!(serve);
+                tokio::select! {
+                    biased;
+                    () = entered.notified() => {}
+                    result = &mut serve => panic!("serve should not finish before drop: {result:?}"),
+                }
+            }
+
+            let stopped = tokio::time::timeout(Duration::from_secs(2), resumed.stop())
+                .await
+                .expect("resumed.stop() must drain unserved requests even while exhausted_stream is in scope")
+                .unwrap()
+                .into_inner();
+            assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
+
+            drop(exhausted_stream);
+            connection.close().await.unwrap();
+        };
+
+        let (cancelled, ()) = tokio::join!(peer, program);
+        cancelled
+    });
+
+    assert!(cancelled_after_resume);
+}

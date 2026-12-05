@@ -409,6 +409,19 @@ impl<T, P> Call<T, P> {
             ..self
         }
     }
+
+    /// Polls the future returned by `start` once the request has been written
+    /// to the connection, stopping as soon as the call's reply arrives.
+    #[doc(hidden)]
+    pub fn while_waiting<F>(self, start: impl FnOnce() -> F + Send + 'static) -> Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            call: self.call.while_waiting(start),
+            ..self
+        }
+    }
 }
 
 impl<T: Send + 'static, P: Serialize + Send + 'static> Call<T, P> {

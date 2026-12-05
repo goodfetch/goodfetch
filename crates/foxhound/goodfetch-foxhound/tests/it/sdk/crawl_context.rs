@@ -544,7 +544,8 @@ fn record_jsonrpc_line(
 
 #[cfg(unix)]
 pub(super) fn format_frames(frames: &[WireFrame]) -> String {
-    let mut grouped: Vec<(String, usize, usize)> = Vec::new();
+    let mut grouped: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
     let mut sent_requests = 0usize;
     let mut received_answers = 0usize;
     let mut received_events = 0usize;
@@ -570,17 +571,13 @@ pub(super) fn format_frames(frames: &[WireFrame]) -> String {
         } else {
             format!("{} {} {}", frame.direction, frame.kind, frame.method)
         };
-        match grouped.iter_mut().find(|(seen, ..)| *seen == key) {
-            Some((_, count, total)) => {
-                *count += 1;
-                *total += frame.bytes;
-            }
-            None => grouped.push((key, 1, frame.bytes)),
-        }
+        let entry = grouped.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += frame.bytes;
     }
 
     let mut out = String::new();
-    for (key, count, bytes) in grouped {
+    for (key, (count, bytes)) in grouped {
         let _ = writeln!(out, "{count} x {key}, {bytes} bytes");
     }
     let _ = writeln!(

@@ -29,10 +29,12 @@ from goodfetch_test_support import (
     play_script,
     protocol_counts,
 )
+from goodfetch_test_support.play_script import CORPUS as ENGINE_SCRIPT_CORPUS
 from inline_snapshot import snapshot
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
 
     from goodfetch_collie_client.generated.models import PageRead
     from goodfetch_collie_client.json_values import JSONObject
@@ -479,7 +481,7 @@ async def test_add_seeds_100_protocol_counts() -> None:
 
 
 @pytest.mark.anyio
-async def test_export_save_as_protocol_counts() -> None:
+async def test_export_save_as_protocol_counts(tmp_path: Path) -> None:
     """Export and save_as on the Scripted engine."""
     crawl = AsyncCrawl()
     page = crawl.label("page")
@@ -490,17 +492,26 @@ async def test_export_save_as_protocol_counts() -> None:
         del ctx
 
     del _handle
-    played = play_script("sdk-python/counted/foxhound-export-save-as.json")
+    save_path = (tmp_path / "export-snapshot.jsonl").resolve()
+    source = ENGINE_SCRIPT_CORPUS / "sdk-python/counted/foxhound-export-save-as.json"
+    rewritten = source.read_text("utf-8").replace(
+        json.dumps("/work/out/export-snapshot.jsonl"),
+        json.dumps(str(save_path)),
+    )
+    script_file = tmp_path / "foxhound-export-save-as.json"
+    script_file.write_text(rewritten, encoding="utf-8")
+
+    played = play_script(script_file)
     foxhound = await async_connect_over(played.transport)
     run = await foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/0", page)])
     exported = await run.export(items, format="jsonl")
-    saved = await exported.save_as("/tmp/export-snapshot.jsonl")
+    saved = await exported.save_as(save_path)
     await foxhound.close()
 
     assert exported.id.root == "exp-1"
     assert saved.size == 12
     assert played.done() == Finished()
-    assert protocol_counts(played.messages) == snapshot(
+    assert protocol_counts(played.messages, folder=save_path) == snapshot(
         {
             "requests": [
                 "hello",
@@ -514,6 +525,6 @@ async def test_export_save_as_protocol_counts() -> None:
             "events": 0,
             "served": [],
             "replies": 0,
-            "bytes": {"sent": 713, "received": 843},
+            "bytes": {"sent": 695, "received": 843},
         }
     )

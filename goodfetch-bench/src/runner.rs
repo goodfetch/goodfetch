@@ -129,7 +129,7 @@ pub(crate) fn run_micro_with_backend_locked(
         let lock_path = request
             .lock_path
             .clone()
-            .unwrap_or_else(|| HostLockManager::lock_path_in(&std::env::temp_dir()));
+            .unwrap_or_else(HostLockManager::default_lock_path);
         Some(HostLockManager::acquire(
             &lock_path,
             &format!("micro:{}", request.target),

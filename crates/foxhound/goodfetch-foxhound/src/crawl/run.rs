@@ -23,8 +23,8 @@ use super::export::ExportDataset;
 use super::outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 use super::records::{Reach, ReadRecords, ReadRejectedRecords};
 use super::seeds::{AddSeed, AddSeeds};
-use super::{CrawlContext, CrawlId, Dataset, Forget, Seed, delivered, params_unread, sent};
-use crate::crawl_requests::CrawlRequests;
+use super::{CrawlContext, CrawlId, Dataset, Seed, delivered, params_unread, sent};
+use crate::crawl_requests::{CrawlRequests, ReaderGuard};
 use crate::sync::Mutex;
 
 /// A crawl's Run, which [`Crawl::serve`](super::Crawl::serve) serves: the [`Run`] it is, and
@@ -207,7 +207,19 @@ impl CrawlRun {
     ///
     /// Once sent, as [`Run::stop`].
     pub fn stop(&self) -> Call<Answer<CrawlRunReport>, RunStopParams> {
-        self.run.stop().typed()
+        let run = self.clone();
+        self.run
+            .stop()
+            .typed()
+            .while_waiting(move || run.drain_unserved_on_stop())
+    }
+
+    /// Drains unserved Crawl requests for this Run while `run.stop` awaits its
+    /// reply; shared with [`crate::blocking::CrawlRun::stop`].
+    pub(crate) fn drain_unserved_on_stop(self) -> impl Future<Output = ()> + Send + 'static {
+        let requests = Arc::clone(&self.requests);
+        let run_id = self.id().clone();
+        async move { requests.drain_while_unserved(&run_id).await }
     }
 
     /// Reads a Run's report: at once for a Run that ended, and at its end for a
@@ -319,10 +331,7 @@ impl CrawlRun {
         EventStream::from_items(Reading {
             next: None,
             ended: Some(Mutex::new(self.ended())),
-            forget: Forget {
-                requests: Arc::clone(&self.requests),
-                run_id: self.id().clone(),
-            },
+            reader: Some(self.requests.enter(self.id())),
             connection: self.connection.clone(),
             run: self.run.clone(),
             crawl: self.crawl,
@@ -586,13 +595,15 @@ type NextRequest = Pin<Box<dyn Future<Output = Option<HandlerCall>> + Send + Syn
 /// The stream of a Run's Crawl requests, which ends with the Run.
 struct Reading {
     /// The read of the Run's next request, once one was asked for: dropped
-    /// before `forget`, so no request it read stays kept for the Run.
+    /// before `reader`, so no request it read stays kept for the Run.
     next: Option<NextRequest>,
     /// The Run's report, whose answer ends the stream, or `None` once the
     /// stream ended. The lock only makes the stream `Sync`: the report is
     /// polled through `get_mut`, never locked.
     ended: Option<Mutex<Reply<Answer<CrawlRunReport>>>>,
-    forget: Forget,
+    /// Active reader guard, released when the stream reaches EOF or drops so
+    /// an exhausted stream kept in scope does not hold `readers[run_id] > 0`.
+    reader: Option<ReaderGuard>,
     connection: ClientConnection,
     run: Run,
     crawl: CrawlId,
@@ -611,18 +622,22 @@ impl Stream for Reading {
         if report.as_mut().poll(context).is_ready() {
             reading.next = None;
             reading.ended = None;
+            reading.reader = None;
             return Poll::Ready(None);
         }
-        let forget = &reading.forget;
+        let Some(reader) = reading.reader.as_ref() else {
+            return Poll::Ready(None);
+        };
         let next = reading.next.get_or_insert_with(|| {
-            let requests = Arc::clone(&forget.requests);
-            let run_id = forget.run_id.clone();
+            let requests = Arc::clone(reader.requests());
+            let run_id = reader.run_id().clone();
             Box::pin(async move { requests.next(&run_id).await })
         });
         let call = ready!(next.as_mut().poll(context));
         reading.next = None;
         let Some(call) = call else {
             reading.ended = None;
+            reading.reader = None;
             return Poll::Ready(None);
         };
         Poll::Ready(Some(reading.call_of(call)))

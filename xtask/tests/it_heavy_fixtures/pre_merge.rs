@@ -2541,6 +2541,13 @@ fn pre_merge_wraps_t1_and_t2_in_linux_cgroup_v2_scope_with_12_cores_and_memory_h
         std::fs::set_permissions(&fake_systemd, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    let cg_root = workspace.path().join("cg");
+    std::fs::create_dir_all(&cg_root).unwrap();
+    std::fs::write(cg_root.join("cpuset.cpus.effective"), "0-31\n").unwrap();
+    std::fs::write(cg_root.join("memory.high"), format!("{}\n", 122u64 << 30)).unwrap();
+    let proc_cg = workspace.path().join("proc-cgroup");
+    std::fs::write(&proc_cg, "0::/\n").unwrap();
+
     let run = pre_merge_with_env(
         &workspace,
         &stand_in,
@@ -2549,6 +2556,8 @@ fn pre_merge_wraps_t1_and_t2_in_linux_cgroup_v2_scope_with_12_cores_and_memory_h
             ("GOODFETCH_GATE_CORES", "12"),
             ("GOODFETCH_GATE_MEMORY_HIGH_GB", "45"),
             ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GATE_CGROUP_ROOT", cg_root.to_str().unwrap()),
+            ("GATE_PROC_CGROUP", proc_cg.to_str().unwrap()),
         ],
     );
 

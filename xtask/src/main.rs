@@ -88,6 +88,7 @@ mod owners;
 mod package_dependencies;
 mod perf;
 mod pgo;
+mod phase_env;
 mod pinned;
 mod probes;
 mod product_version;

@@ -330,6 +330,9 @@ fn a_foxhound_program_on_auto_links_its_own_engine_past_a_busy_collie_daemon() {
         })
     });
     let after = running(&env);
+    // Stop the Collie Daemon while `busy` still holds off handover so teardown
+    // does not trigger a pointless handover copy to Foxhound.
+    json_of(&collie(), &env, &["daemon", "stop", "--json"]);
     drop(busy);
 
     let fallback = engine.fallback.clone().expect("the fallback is reported");
@@ -370,6 +373,9 @@ fn a_foxhound_program_on_daemon_fails_past_a_busy_collie_daemon_with_its_daemon_
                 .err()
         })
     });
+    // Stop the Collie Daemon while `busy` still holds off handover so teardown
+    // does not trigger a pointless handover copy to Foxhound.
+    json_of(&collie(), &env, &["daemon", "stop", "--json"]);
     drop(busy);
 
     let error = refused.expect("the connect fails");

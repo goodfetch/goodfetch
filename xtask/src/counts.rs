@@ -1871,14 +1871,21 @@ struct BuildPlan {
     valgrind_bench_prebuilds: Vec<(&'static Family, Vec<&'static str>)>,
 }
 
+/// Minimum core budget required before splitting Build 1 and Build 2 into two
+/// concurrent Cargo invocations. Below 16 cores (for example Lane M's 8 cores),
+/// halving `CARGO_BUILD_JOBS` slows both builds via linker/cache contention, so
+/// we run Build 2 then Build 1 sequentially at full width.
+const MIN_CORES_FOR_PARALLEL_CARGO_BUILDS: usize = 16;
+
 /// Splits the available Cargo job budget evenly across Build 1 and Build 2 when
-/// both run concurrently so two Cargo invocations never oversubscribe granted
-/// cores (for example Lane M's 8 cores -> 4 jobs each).
+/// the total budget is at least `MIN_CORES_FOR_PARALLEL_CARGO_BUILDS` (16),
+/// returning `None` below that threshold so callers run Build 2 then Build 1
+/// sequentially at full width.
 fn parallel_cargo_build_jobs(
     cargo_build_jobs_env: Option<&str>,
     gate_cores: Option<usize>,
     available_parallelism: usize,
-) -> usize {
+) -> Option<usize> {
     let parsed_env = cargo_build_jobs_env
         .map(str::trim)
         .and_then(|raw| raw.parse::<usize>().ok())
@@ -1889,13 +1896,86 @@ fn parallel_cargo_build_jobs(
         (None, Some(cores)) => cores,
         (None, None) => available_parallelism.max(1),
     };
-    (total / 2).max(1)
+    if total < MIN_CORES_FOR_PARALLEL_CARGO_BUILDS {
+        return None;
+    }
+    Some((total / 2).max(1))
 }
 
-fn concurrent_cargo_build_jobs(environment: &Environment) -> usize {
+fn concurrent_cargo_build_jobs(environment: &Environment) -> Option<usize> {
     let env_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
     let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     parallel_cargo_build_jobs(env_jobs.as_deref(), environment.gate_cores, available)
+}
+
+type BuiltExecutables = Vec<(&'static str, PathBuf)>;
+
+fn build_valgrind_and_bench_targets(
+    valgrind_example_families: &[&'static Family],
+    bench_families: &[&'static Family],
+    environment: &Environment,
+) -> Result<(BuiltExecutables, BuiltExecutables)> {
+    let has_valgrind_examples = !valgrind_example_families.is_empty();
+    let has_bench_batch = !bench_families.is_empty();
+    match (has_valgrind_examples, has_bench_batch) {
+        (true, true) => {
+            let callgrind_names_dir =
+                crate::metadata::target_directory(&environment.cargo, &environment.root)?
+                    .join(CALLGRIND_NAMES_FOLDER);
+            if let Some(per_build_jobs) = concurrent_cargo_build_jobs(environment) {
+                run_parallel_builds(
+                    |cancel| {
+                        build_valgrind_examples(
+                            valgrind_example_families,
+                            &callgrind_names_dir,
+                            Some(per_build_jobs),
+                            environment,
+                            cancel,
+                        )
+                    },
+                    |cancel| {
+                        build_bench_batch(bench_families, Some(per_build_jobs), environment, cancel)
+                    },
+                )
+            } else {
+                let never_cancel = AtomicBool::new(false);
+                let bench_built =
+                    build_bench_batch(bench_families, None, environment, &never_cancel)?;
+                let valgrind_built = build_valgrind_examples(
+                    valgrind_example_families,
+                    &callgrind_names_dir,
+                    None,
+                    environment,
+                    &never_cancel,
+                )?;
+                Ok((valgrind_built, bench_built))
+            }
+        }
+        (true, false) => {
+            let callgrind_names_dir =
+                crate::metadata::target_directory(&environment.cargo, &environment.root)?
+                    .join(CALLGRIND_NAMES_FOLDER);
+            let never_cancel = AtomicBool::new(false);
+            Ok((
+                build_valgrind_examples(
+                    valgrind_example_families,
+                    &callgrind_names_dir,
+                    None,
+                    environment,
+                    &never_cancel,
+                )?,
+                Vec::new(),
+            ))
+        }
+        (false, true) => {
+            let never_cancel = AtomicBool::new(false);
+            Ok((
+                Vec::new(),
+                build_bench_batch(bench_families, None, environment, &never_cancel)?,
+            ))
+        }
+        (false, false) => Ok((Vec::new(), Vec::new())),
+    }
 }
 
 fn run_selected_rows(
@@ -2175,6 +2255,13 @@ fn valgrind_cells(
         .collect())
 }
 
+fn gungraun_home_dir(root: &Path) -> Result<PathBuf> {
+    // Absolute: `cargo bench` runs the benchmark in its package's folder,
+    // where a relative path would make a `target/` of the package's own.
+    std::path::absolute(root.join(VALGRIND_OUT).join("gungraun"))
+        .context("resolving gungraun's folder")
+}
+
 /// The merged `cargo bench --no-run` command that prebuilds all selected
 /// Valgrind bench `targets` for `family` in one Cargo invocation after Build 2,
 /// using the exact same package selection (`family.package` +
@@ -2183,6 +2270,7 @@ fn valgrind_cells(
 fn valgrind_bench_prebuild_command(
     family: &Family,
     targets: &[&str],
+    gungraun_home: &Path,
     root: &Path,
     cargo: &OsStr,
 ) -> Command {
@@ -2201,6 +2289,7 @@ fn valgrind_bench_prebuild_command(
     command
         .arg("--no-run")
         .current_dir(root)
+        .env("GUNGRAUN_HOME", gungraun_home)
         // Its rows are read in the build `just perf` measures, with the
         // wire's functions inlined, whatever the shell exports.
         .env_remove(CALLGRIND_NAMES_VARIABLE)
@@ -2220,16 +2309,22 @@ fn prebuild_valgrind_benches(
     if targets.is_empty() {
         return Ok(());
     }
+    let gungraun_home = gungraun_home_dir(&environment.root)?;
     let label = targets.join(", ");
-    let status =
-        valgrind_bench_prebuild_command(family, targets, &environment.root, &environment.cargo)
-            .status()
-            .with_context(|| {
-                format!(
-                    "prebuilding {}'s Valgrind benchmarks ({label})",
-                    family.name
-                )
-            })?;
+    let status = valgrind_bench_prebuild_command(
+        family,
+        targets,
+        &gungraun_home,
+        &environment.root,
+        &environment.cargo,
+    )
+    .status()
+    .with_context(|| {
+        format!(
+            "prebuilding {}'s Valgrind benchmarks ({label})",
+            family.name
+        )
+    })?;
     if !status.success() {
         bail!(
             "prebuilding {}'s Valgrind benchmarks ({label}) failed",
@@ -2289,10 +2384,7 @@ fn run_valgrind_target(
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let report = out.join(format!("{}-{target}.jsonl", family.name));
     std::fs::File::create(&report).with_context(|| format!("creating {}", report.display()))?;
-    // Absolute: `cargo bench` runs the benchmark in its package's folder,
-    // where a relative path would make a `target/` of the package's own.
-    let gungraun_home =
-        std::path::absolute(out.join("gungraun")).context("resolving gungraun's folder")?;
+    let gungraun_home = gungraun_home_dir(&environment.root)?;
     let mut command = valgrind_bench_command(
         family,
         benchmark,
@@ -2534,54 +2626,11 @@ impl Arguments {
                 executable,
             );
         }
-        let has_valgrind_examples = !plan.valgrind_example_families.is_empty();
-        let has_bench_batch = !plan.bench_families.is_empty();
-        let (valgrind_built, bench_built) = match (has_valgrind_examples, has_bench_batch) {
-            (true, true) => {
-                let callgrind_names_dir =
-                    crate::metadata::target_directory(&environment.cargo, &environment.root)?
-                        .join(CALLGRIND_NAMES_FOLDER);
-                let per_build_jobs = Some(concurrent_cargo_build_jobs(environment));
-                run_parallel_builds(
-                    |cancel| {
-                        build_valgrind_examples(
-                            &plan.valgrind_example_families,
-                            &callgrind_names_dir,
-                            per_build_jobs,
-                            environment,
-                            cancel,
-                        )
-                    },
-                    |cancel| {
-                        build_bench_batch(&plan.bench_families, per_build_jobs, environment, cancel)
-                    },
-                )?
-            }
-            (true, false) => {
-                let callgrind_names_dir =
-                    crate::metadata::target_directory(&environment.cargo, &environment.root)?
-                        .join(CALLGRIND_NAMES_FOLDER);
-                let never_cancel = AtomicBool::new(false);
-                (
-                    build_valgrind_examples(
-                        &plan.valgrind_example_families,
-                        &callgrind_names_dir,
-                        None,
-                        environment,
-                        &never_cancel,
-                    )?,
-                    Vec::new(),
-                )
-            }
-            (false, true) => {
-                let never_cancel = AtomicBool::new(false);
-                (
-                    Vec::new(),
-                    build_bench_batch(&plan.bench_families, None, environment, &never_cancel)?,
-                )
-            }
-            (false, false) => (Vec::new(), Vec::new()),
-        };
+        let (valgrind_built, bench_built) = build_valgrind_and_bench_targets(
+            &plan.valgrind_example_families,
+            &plan.bench_families,
+            environment,
+        )?;
         for (family_name, executable) in valgrind_built {
             executables.insert(
                 ExecutableKey {

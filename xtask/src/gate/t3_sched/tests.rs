@@ -7,11 +7,12 @@ use rstest::rstest;
 
 use super::{
     CpuSet, DEFAULT_FUZZ_DEEP_TARGET_SECS, DEFAULT_FUZZ_QUICK_TARGET_SECS,
-    DEFAULT_MIN_TWO_LANE_MEM_GIB, DemandDowngradeEvent, FuzzScope, Lane, LaneMOverride,
-    MemoryHighLimit, PerfScope, PhaseExecOutput, PhaseRunner, PlanInput, ResolvedNodeGrant,
-    ResourceProbe, ResourceSample, ScheduleMode, T3NodeSpec, T3ScheduledExecutor, VetoOutcome,
-    VetoPolicy, VetoTracker, build_t3_plan, constrained_target_cpus, default_lane_m_count,
-    execute_t3_plan, legacy_serial_phases, parse_hundredths, parse_mem_available_gib,
+    DEFAULT_FUZZ_TARGET_COUNT, DEFAULT_MIN_TWO_LANE_MEM_GIB, DemandDowngradeEvent, FuzzScope, Lane,
+    LaneMOverride, MemoryHighLimit, PerfScope, PhaseExecOutput, PhaseRunner, PlanInput,
+    ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleMode, T3NodeSpec,
+    T3ScheduledExecutor, VetoOutcome, VetoPolicy, VetoTracker, build_t3_plan,
+    constrained_target_cpus, default_lane_m_count, execute_t3_plan, fuzz_runs_shared_single_round,
+    legacy_serial_phases, parse_hundredths, parse_mem_available_gib,
     parse_psi_some_avg10_hundredths, render_plan, resolve_runtime_grant, scale_fuzz_target_seconds,
     scale_lane_m_timeout_seconds,
 };
@@ -74,15 +75,16 @@ fn proportional_lanes_split(
 }
 
 #[rstest]
-#[case::c8(8, ScheduleMode::Serial, false, None, None, None)]
-#[case::c12(12, ScheduleMode::Lanes, false, None, None, None)]
+#[case::c8(8, ScheduleMode::Serial, false, None, None, None, false)]
+#[case::c12(12, ScheduleMode::Lanes, false, None, None, None, false)]
 #[case::c16(
     16,
     ScheduleMode::LanesFold,
     true,
     Some("0-7"),
     Some("8-15"),
-    Some(3600)
+    Some(1800),
+    false
 )]
 #[case::c24(
     24,
@@ -90,7 +92,8 @@ fn proportional_lanes_split(
     true,
     Some("0-7"),
     Some("8-23"),
-    Some(2700)
+    Some(1800),
+    false
 )]
 #[case::c32(
     32,
@@ -98,7 +101,8 @@ fn proportional_lanes_split(
     true,
     Some("0-7"),
     Some("8-31"),
-    Some(2400)
+    Some(2400),
+    true
 )]
 #[case::c48(
     48,
@@ -106,7 +110,8 @@ fn proportional_lanes_split(
     true,
     Some("0-7"),
     Some("8-47"),
-    Some(2160)
+    Some(1800),
+    false
 )]
 #[case::c64(
     64,
@@ -114,7 +119,8 @@ fn proportional_lanes_split(
     true,
     Some("0-7"),
     Some("8-63"),
-    Some(2058)
+    Some(1800),
+    false
 )]
 fn proportional_lanes_fold_split_and_deep_scaling(
     #[case] cpus: usize,
@@ -123,6 +129,7 @@ fn proportional_lanes_fold_split_and_deep_scaling(
     #[case] expected_constrained: Option<&str>,
     #[case] expected_fuzz: Option<&str>,
     #[case] expected_fuzz_secs: Option<u64>,
+    #[case] expected_single_round: bool,
 ) {
     let plan = build_t3_plan(&base_input(cpus, ScheduleMode::LanesFold)).unwrap();
     assert_eq!(plan.effective_schedule, expected_effective);
@@ -137,11 +144,15 @@ fn proportional_lanes_fold_split_and_deep_scaling(
         assert_eq!(fc.len() + ff.len(), cpus);
         let fuzz_node = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
         assert_eq!(fuzz_node.fuzz_target_seconds, expected_fuzz_secs);
-        let scaled = fuzz_node.fuzz_target_seconds.unwrap();
-        let fuzz_cores = u64::try_from(cpus - 8).unwrap();
-        let total_cpu_s = DEFAULT_FUZZ_DEEP_TARGET_SECS * u64::try_from(cpus).unwrap();
-        assert!(scaled * fuzz_cores >= total_cpu_s);
-        assert!((scaled - 1) * fuzz_cores < total_cpu_s);
+        assert_eq!(fuzz_node.fuzz_allow_single_round, expected_single_round);
+        if expected_single_round {
+            let scaled = fuzz_node.fuzz_target_seconds.unwrap();
+            let fuzz_cores = u64::try_from(cpus - 8).unwrap();
+            let ref_cpus = u64::try_from(cpus.min(DEFAULT_FUZZ_TARGET_COUNT)).unwrap();
+            let total_cpu_s = DEFAULT_FUZZ_DEEP_TARGET_SECS * ref_cpus;
+            assert!(scaled * fuzz_cores >= total_cpu_s);
+            assert!((scaled - 1) * fuzz_cores < total_cpu_s);
+        }
     } else if cpus >= 12 {
         assert!(
             plan.fallback_notes
@@ -152,27 +163,56 @@ fn proportional_lanes_fold_split_and_deep_scaling(
 }
 
 #[rstest]
-#[case::c16_quick(16, DEFAULT_FUZZ_QUICK_TARGET_SECS, 1200)]
-#[case::c24_quick(24, DEFAULT_FUZZ_QUICK_TARGET_SECS, 900)]
-#[case::c32_quick(32, DEFAULT_FUZZ_QUICK_TARGET_SECS, 800)]
-#[case::c48_quick(48, DEFAULT_FUZZ_QUICK_TARGET_SECS, 720)]
-#[case::c64_quick(64, DEFAULT_FUZZ_QUICK_TARGET_SECS, 686)]
-#[case::c32_deep(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, 2400)]
-#[case::c32_custom(32, 900, 1200)]
+#[case::c16_quick(16, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c20_deep_dedicated(20, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 1800)]
+#[case::c24_quick(24, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c32_quick(32, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 800)]
+#[case::c32_deep(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 2400)]
+#[case::c32_custom(32, 900, true, 1200)]
+#[case::c32_deep_no_single_round(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, false, 1800)]
+#[case::c36_deep_shared(36, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 2122)]
+#[case::c48_quick(48, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c64_quick(64, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
 fn fuzz_target_seconds_ceil_invariant(
     #[case] total_cpus: usize,
     #[case] base_secs: u64,
+    #[case] allow_single_round: bool,
     #[case] expected_secs: u64,
 ) {
     let fuzz_cpus = total_cpus - 8;
-    let scaled = scale_fuzz_target_seconds(base_secs, total_cpus, fuzz_cpus);
+    let scaled = scale_fuzz_target_seconds(
+        base_secs,
+        total_cpus,
+        fuzz_cpus,
+        DEFAULT_FUZZ_TARGET_COUNT,
+        allow_single_round,
+    );
     assert_eq!(scaled, expected_secs);
-    let lhs = scaled * u64::try_from(fuzz_cpus).unwrap();
-    let rhs = base_secs * u64::try_from(total_cpus).unwrap();
-    assert!(lhs >= rhs, "lost CPU-seconds: {lhs} < {rhs}");
-    assert!(
-        (scaled - 1) * u64::try_from(fuzz_cpus).unwrap() < rhs,
-        "over-scaled by >= 1s: {scaled}"
+    if fuzz_runs_shared_single_round(fuzz_cpus, DEFAULT_FUZZ_TARGET_COUNT, allow_single_round) {
+        let ref_cpus = u64::try_from(total_cpus.min(DEFAULT_FUZZ_TARGET_COUNT)).unwrap();
+        let lhs = scaled * u64::try_from(fuzz_cpus).unwrap();
+        let rhs = base_secs * ref_cpus;
+        assert!(lhs >= rhs, "lost CPU-seconds: {lhs} < {rhs}");
+        assert!(
+            (scaled - 1) * u64::try_from(fuzz_cpus).unwrap() < rhs,
+            "over-scaled by >= 1s: {scaled}"
+        );
+    } else {
+        assert_eq!(scaled, base_secs, "dedicated-core rounds must not inflate");
+    }
+}
+
+#[test]
+fn low_ram_32c_fold_disables_single_round_oversub_and_does_not_inflate_share() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.mem_available_gib = 32;
+    let plan = build_t3_plan(&input).unwrap();
+    assert!(plan.fold_active);
+    let fuzz = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+    assert!(!fuzz.fuzz_allow_single_round);
+    assert_eq!(
+        fuzz.fuzz_target_seconds,
+        Some(DEFAULT_FUZZ_DEEP_TARGET_SECS)
     );
 }
 
@@ -191,7 +231,11 @@ fn non_zero_offset_granted_cpuset_splits_without_hardcoding() {
     );
     assert_eq!(split.fold_fuzz.as_ref().unwrap().format_spec(), "24-31");
     let fuzz = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
-    assert_eq!(fuzz.fuzz_target_seconds, Some(1200));
+    assert!(!fuzz.fuzz_allow_single_round);
+    assert_eq!(
+        fuzz.fuzz_target_seconds,
+        Some(DEFAULT_FUZZ_QUICK_TARGET_SECS)
+    );
 }
 
 #[test]
@@ -798,6 +842,12 @@ fn lanes_fold_overlaps_constrained_and_fuzz_run_and_keeps_going_on_failure() {
         Some("2400")
     );
     assert_eq!(
+        envs["fuzz-run"]
+            .get("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
         envs["constrained-shuffled"]
             .get("GOODFETCH_GATE_RUNTIME_CONSTRAINED_CPUS")
             .map(String::as_str),
@@ -950,4 +1000,84 @@ fn ensure_valid_commit_label_handles_multibyte_utf8_safely() {
         "éééééééééé"
     );
     assert_eq!(super::ensure_valid_commit_label("short"), "short");
+}
+
+#[test]
+fn parse_user_scope_unit_extracts_only_user_manager_scopes() {
+    use super::exec::parse_user_scope_unit_from_proc_cgroup;
+
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/goodfetch-gate.slice/goodfetch-gate-42.scope\n"
+        ),
+        Some("goodfetch-gate-42.scope".to_owned())
+    );
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/session-1108.scope\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_user_scope_unit_from_proc_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/worker.service\n"
+        ),
+        None
+    );
+    assert_eq!(parse_user_scope_unit_from_proc_cgroup("0::/\n"), None);
+}
+
+#[test]
+fn swarm_dst_proptest_snapshot_sweeps_simulation_seed_junits_and_writes_phase_env() {
+    use super::exec::{snapshot_phase_junit_files, write_phase_env_json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let target_root = dir.path().join("target");
+    let junit_dir = dir.path().join("t3-junit");
+    let seed_dir = target_root.join("nextest/simulation-seed-42");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    std::fs::write(
+        seed_dir.join("junit.xml"),
+        "<testsuites><testsuite name=\"sim\"/></testsuites>\n",
+    )
+    .unwrap();
+
+    snapshot_phase_junit_files("swarm-dst-proptest", &root, &target_root, &junit_dir);
+    assert!(
+        junit_dir
+            .join("swarm-dst-proptest/nextest-simulation-seed-42.xml")
+            .is_file(),
+        "simulation-seed-42 junit must be swept into t3-junit/swarm-dst-proptest"
+    );
+    assert!(!seed_dir.join("junit.xml").exists());
+
+    // Pre-existing order_seed written by the phase is preserved when exec writes cgroup limits.
+    let phase_dir = junit_dir.join("constrained-shuffled");
+    std::fs::create_dir_all(&phase_dir).unwrap();
+    std::fs::write(phase_dir.join("phase-env.json"), r#"{"order_seed": 999}"#).unwrap();
+    write_phase_env_json(&phase_dir, "0-7", "24G", None);
+    let parsed: crate::phase_env::PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(parsed.allowed_cpus.as_deref(), Some("0-7"));
+    assert_eq!(parsed.memory_high.as_deref(), Some("24G"));
+    assert_eq!(parsed.cpu_quota, None);
+    assert_eq!(parsed.order_seed, Some(999));
+
+    // When `constrained-shuffled` records its own inner `cpu_quota` + `memory_high`,
+    // `write_phase_env_json` preserves those stricter limits instead of overwriting with lane defaults.
+    std::fs::write(
+        phase_dir.join("phase-env.json"),
+        r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "order_seed": 777}"#,
+    )
+    .unwrap();
+    write_phase_env_json(&phase_dir, "0-23", "100G", None);
+    let constrained: crate::phase_env::PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(constrained.allowed_cpus.as_deref(), Some("0-7"));
+    assert_eq!(constrained.memory_high.as_deref(), Some("32G"));
+    assert_eq!(constrained.cpu_quota.as_deref(), Some("800%"));
+    assert_eq!(constrained.order_seed, Some(777));
 }

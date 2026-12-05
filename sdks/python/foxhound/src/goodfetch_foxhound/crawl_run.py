@@ -128,6 +128,8 @@ from goodfetch_foxhound.generated.models import (
     CrawlRequestOutcomes,
     CrawlRunHandlerParams,
     CrawlRunHandlerResult,
+    CrawlRunHookParams,
+    CrawlRunHookResult,
     CrawlRunProgress,
     CrawlRunReport,
     CrawlStartParams,
@@ -1123,6 +1125,8 @@ class AsyncCrawlRun(AsyncRun):
                 raise _hook_failed(
                     str(request.stage), request.hook, label, error
                 ) from error
+            finally:
+                ending.close(request.crawl_request.id)
             if ending.wire is not None:
                 return {"ending": ending.wire}
             return encode_hook_result(str(request.stage), returned, initial_record_json)
@@ -2307,6 +2311,10 @@ class CrawlRuns:
             str, tuple[AsyncCrawl | Crawl, PrivateLoop | None]
         ] = {}
         self._next_run_handler_id = 0
+        self._pending_run_hooks: dict[
+            str, tuple[AsyncCrawl | Crawl, PrivateLoop | None]
+        ] = {}
+        self._next_run_hook_id = 0
         self._reading: tuple[anyio.CancelScope, anyio.Event] | None = None
         """What stops the read its crawls' Runs hold, and when it stopped."""
         connection.serve("crawl_request.handle", self._served)
@@ -2329,6 +2337,24 @@ class CrawlRuns:
             return await operations.crawl_run_handler(wire_params)
         finally:
             self._pending_run_handlers.pop(request_id, None)
+
+    async def run_hook(
+        self,
+        crawl: AsyncCrawl | Crawl,
+        params: CrawlRunHookParams,
+        *,
+        loop: PrivateLoop | None = None,
+    ) -> CrawlRunHookResult:
+        """Runs one ephemeral `crawl.run_hook` call on this Connection."""
+        self._next_run_hook_id += 1
+        request_id = f"run-hook-{self._next_run_hook_id}"
+        wire_params = params.model_copy(update={"request_id": request_id})
+        self._pending_run_hooks[request_id] = (crawl, loop)
+        try:
+            operations = AsyncFoxhoundOperations(self._connection)
+            return await operations.crawl_run_hook(wire_params)
+        finally:
+            self._pending_run_hooks.pop(request_id, None)
 
     async def start(
         self,
@@ -2684,6 +2710,29 @@ class CrawlRuns:
     ) -> dict[str, object]:
         """Hands a `crawl_hook.handle` call to the Run it names."""
         request = result_of(CrawlHookHandleParams, params)
+        pending = self._pending_run_hooks.pop(request.crawl_request.id, None)
+        if pending is not None:
+            crawl, loop = pending
+            started = RunStarted(
+                run_id=request.run_id,
+                started_as=StartedAs.new,
+                lifecycle=Lifecycle.running,
+                needs=Product.foxhound,
+            )
+            ephemeral = AsyncCrawlRun(
+                self._connection,
+                started,
+                crawl,
+                self,
+                seeds=[],
+                detached=True,
+                hold=False,
+            )
+            sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
+            try:
+                return await ephemeral._handle_hook(request, attempt)  # pyright: ignore[reportPrivateUsage]
+            finally:
+                del sync_wrapper
         run_id = request.run_id.root
         if run_id not in self._runs:
             for starting in list(self._starting):

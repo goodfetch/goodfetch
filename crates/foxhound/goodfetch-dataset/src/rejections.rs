@@ -28,6 +28,12 @@ pub struct Rejection {
 }
 
 impl Rejection {
+    /// Why the Record was rejected.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.why.reason
+    }
+
     /// A Record rejected explicitly by a `before_record_commit` Hook via
     /// `reject(reason)` (ADRs 0103 and 0104).
     #[must_use]

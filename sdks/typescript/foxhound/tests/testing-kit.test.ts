@@ -6,8 +6,10 @@
 import { access, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  AttemptEndedError,
   Crawl,
   Foxhound,
+  HookUnknownError,
   LabelUnhandledError,
   LabelUnknownError,
   PayloadInvalidError,
@@ -539,6 +541,268 @@ describe(
         expect(metaRes.ended).toEqual({ kind: "returned" });
         expect(metaRes.records(metaOut)).toEqual([{ attempt: 3, depth: 2, text: "ok" }]);
         expect(metaRes.usage.model.calls).toBe(0);
+      },
+    );
+
+    test(
+      "runHook runs every stage on a built context, returns changes/endings/hook_failed, and throws hook_unknown naming closest",
+      { tags: ["attached", "story:11-1114"] },
+      async ({ env }) => {
+        await using engine = await TestEngine.start({ env });
+        const crawl = new Crawl();
+        const item = crawl.label("item", {
+          payload: z.object({ page: z.number() }),
+        });
+        const items = crawl.dataset("items", {
+          schema: z.object({ id: z.string(), price: z.string() }),
+        });
+
+        let leakedCtx: { skip(message: string): never } | undefined;
+        crawl.beforeRequest(
+          (ctx) => {
+            leakedCtx = ctx;
+            expect(ctx.request.payload.page).toBe(3);
+            expect(ctx.request.attempt).toBe(2);
+            expect(ctx.previousError?.code).toBe("response_unavailable");
+            return {
+              url: "https://shop.test/items?page=3&signed=1",
+              headers: { "x-token": "ok", "x-drop": null },
+            };
+          },
+          { labels: [item], name: "addToken" },
+        );
+        crawl.beforeRequest(
+          (ctx) => {
+            ctx.skip("too old");
+          },
+          { labels: [item], name: "skipOld" },
+        );
+        crawl.beforeRequest(
+          () => ({
+            headers: { host: "evil.test" },
+          }),
+          { labels: [item], name: "badHeader" },
+        );
+        crawl.afterResponse(
+          async (ctx) => {
+            const text = await ctx.response.text();
+            return { body: text.replace("raw", "clean") };
+          },
+          { labels: [item], name: "rewriteBody" },
+        );
+        crawl.afterResponse(
+          (ctx) => {
+            ctx.block("captcha", "captcha detected");
+          },
+          { labels: [item], name: "detectBlock" },
+        );
+        crawl.afterResponse(
+          (ctx) => {
+            ctx.retry("stale cache");
+          },
+          { labels: [item], name: "askRetry" },
+        );
+        crawl.beforeNavigation(() => {}, { labels: [item], name: "beforeNav" });
+        crawl.afterNavigation(() => {}, { labels: [item], name: "afterNav" });
+        crawl.pageReady(
+          async (ctx) => {
+            const read = await ctx.page.read({
+              title: { locator: { kind: "css", selector: "h1" } },
+            });
+            expect(read.values.title).toBe("Shop");
+          },
+          { labels: [item], name: "readPage" },
+        );
+        crawl.beforeRecordCommit(
+          (ctx) => {
+            const rec = ctx.record;
+            return { ...rec, price: String(rec.price).trim() };
+          },
+          { labels: [item], datasets: [items], name: "normalizePrice" },
+        );
+        crawl.beforeRecordCommit(
+          (ctx) => {
+            ctx.drop("empty");
+          },
+          { labels: [item], datasets: [items], name: "dropEmpty" },
+        );
+        crawl.beforeRecordCommit(
+          (ctx) => {
+            ctx.reject("bad price");
+          },
+          { labels: [item], datasets: [items], name: "rejectBad" },
+        );
+        crawl.beforeRecordCommit(
+          () => {
+            throw new Error("boom");
+          },
+          { labels: [item], datasets: [items], name: "boomHook" },
+        );
+
+        const r1 = await engine.runHook(crawl, "addToken", {
+          label: item,
+          url: "https://shop.test/items",
+          payload: { page: 3 },
+          attempt: 2,
+          headers: { "x-drop": "old" },
+          previousError: { attempt: 1, code: "response_unavailable", message: "503" },
+        });
+        expect(r1.stage).toBe("before_request");
+        expect(r1.ended).toMatchObject({
+          kind: "answered",
+          url: "https://shop.test/items?page=3&signed=1",
+          headers: { "x-token": "ok", "x-drop": null },
+        });
+        // Using the Hook context after the Hook returned fails with attempt_ended.
+        expect(() => leakedCtx?.skip("late")).toThrow(AttemptEndedError);
+
+        expect(
+          (
+            await engine.runHook(crawl, "skipOld", {
+              label: item,
+              url: "https://shop.test/items",
+              payload: { page: 1 },
+            })
+          ).ended,
+        ).toEqual({ kind: "skipped", reason: "hook", message: "too old" });
+
+        const forbidden = await engine.runHook(crawl, "badHeader", {
+          label: item,
+          url: "https://shop.test/items",
+          payload: { page: 1 },
+        });
+        expect(forbidden.ended).toMatchObject({
+          kind: "failed",
+          error: { code: "hook_failed", details: { wrapped_code: "header_forbidden" } },
+        });
+
+        const htmlDoc = {
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          body: "<html><body><h1>Shop</h1><p>raw</p></body></html>",
+        };
+        const rBody = await engine.runHook(crawl, "rewriteBody", {
+          label: item,
+          url: "https://shop.test/items",
+          payload: { page: 1 },
+          response: htmlDoc,
+        });
+        expect(rBody.stage).toBe("after_response");
+        expect(rBody.ended.kind).toBe("answered");
+        if (rBody.ended.kind === "answered" && typeof rBody.ended.body === "string") {
+          expect(Buffer.from(rBody.ended.body, "base64").toString("utf8")).toContain("clean");
+        } else {
+          throw new Error("expected replacement body");
+        }
+
+        expect(
+          (
+            await engine.runHook(crawl, "detectBlock", {
+              label: item,
+              url: "https://shop.test/items",
+              payload: { page: 1 },
+              response: htmlDoc,
+            })
+          ).ended,
+        ).toEqual({ kind: "blocked", cause: "captcha", message: "captcha detected" });
+
+        expect(
+          (
+            await engine.runHook(crawl, "askRetry", {
+              label: item,
+              url: "https://shop.test/items",
+              payload: { page: 1 },
+              response: htmlDoc,
+            })
+          ).ended,
+        ).toEqual({ kind: "retry_requested", message: "stale cache" });
+
+        for (const [hookName, stage] of [
+          ["beforeNav", "before_navigation"],
+          ["afterNav", "after_navigation"],
+          ["readPage", "page_ready"],
+        ] as const) {
+          const pageRes = await engine.runHook(crawl, hookName, {
+            label: item,
+            url: "https://shop.test/items",
+            payload: { page: 1 },
+            response: htmlDoc,
+          });
+          expect(pageRes.stage).toBe(stage);
+          expect(pageRes.ended.kind).toBe("answered");
+        }
+
+        const rNorm = await engine.runHook(crawl, "normalizePrice", {
+          label: item,
+          url: "https://shop.test/items",
+          payload: { page: 1 },
+          dataset: items,
+          record: { id: "sku-1", price: "  $12.50  " },
+        });
+        expect(rNorm.stage).toBe("before_record_commit");
+        expect(rNorm.ended).toMatchObject({
+          kind: "answered",
+          record: { id: "sku-1", price: "$12.50" },
+        });
+
+        expect(
+          (
+            await engine.runHook(crawl, "dropEmpty", {
+              label: item,
+              url: "https://shop.test/items",
+              payload: { page: 1 },
+              dataset: items,
+              record: { id: "sku-1", price: "$12.50" },
+            })
+          ).ended,
+        ).toEqual({ kind: "dropped", reason: "empty" });
+
+        expect(
+          (
+            await engine.runHook(crawl, "rejectBad", {
+              label: item,
+              url: "https://shop.test/items",
+              payload: { page: 1 },
+              dataset: items,
+              record: { id: "sku-1", price: "$12.50" },
+            })
+          ).ended,
+        ).toEqual({ kind: "rejected", reason: "bad price" });
+
+        expect(
+          (
+            await engine.runHook(crawl, "boomHook", {
+              label: item,
+              url: "https://shop.test/items",
+              payload: { page: 1 },
+              dataset: items,
+              record: { id: "sku-1", price: "$12.50" },
+            })
+          ).ended,
+        ).toMatchObject({
+          kind: "failed",
+          error: {
+            code: "hook_failed",
+            details: { hook: "boomHook", stage: "before_record_commit", exception_message: "boom" },
+          },
+        });
+
+        // Unknown Hook name throws HookUnknownError naming the closest Hook.
+        const unknown = await failure(
+          engine.runHook(crawl, "addTokn", { url: "https://shop.test/items" }),
+        );
+        expect(unknown).toBeInstanceOf(HookUnknownError);
+        if (!(unknown instanceof HookUnknownError)) throw new Error("expected HookUnknownError");
+        expect(unknown.details).toEqual({ hook: "addTokn", closest: "addToken" });
+
+        // Crawl with no Hooks reports closest: null.
+        const empty = new Crawl();
+        const none = await failure(
+          engine.runHook(empty, "addTokn", { url: "https://shop.test/items" }),
+        );
+        expect(none).toBeInstanceOf(HookUnknownError);
+        if (!(none instanceof HookUnknownError)) throw new Error("expected HookUnknownError");
+        expect(none.details).toEqual({ hook: "addTokn", closest: null });
       },
     );
   },

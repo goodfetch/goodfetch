@@ -21,6 +21,8 @@ export type {
   AttemptEffect,
   AttemptEnd,
   AttemptEndError,
+  CrawlHookStage,
+  HookEnd,
   PriorEffectAnswer,
   SavedResponse,
   StagedEnqueue,
@@ -33,6 +35,8 @@ export {
   type FileSavedResponse,
   type HandlerInput,
   type HandlerInputBase,
+  type HookInput,
+  type HookResult,
   type InlineSavedResponse,
   type SavedResponseInput,
 } from "./test-engine.ts";

@@ -4752,6 +4752,15 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "testing::TestEngine"
+member = "run_hook"
+entry = "crawl.run_hook"
+reason = "Builds one Hook's stage context from `HookInput`, runs that Hook by name in an ephemeral Run, and returns how it ended with its change or ending call (ADRs 0104 and 0105)."
+words = ["run", "hook"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
 member = "close"
 entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
@@ -4947,6 +4956,251 @@ member = "usage"
 entry = "none"
 reason = "Resource and model usage of the attempt's Run."
 words = ["usage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "HookInput"
+entry = "none"
+reason = "Builder of the inputs to `TestEngine::run_hook` (ADRs 0104 and 0105)."
+only = "Rust input builder (ADR 0099); TypeScript takes the `HookInput` options object and Python takes keyword arguments on `run_hook`."
+words = ["hook", "input"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "new"
+entry = "none"
+reason = "Creates a `HookInput` for the given request URL."
+only = "Rust constructor (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "label"
+entry = "none"
+reason = "Sets the target Label for `run_hook`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "payload"
+entry = "none"
+reason = "Sets the request Payload for `run_hook`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "attempt"
+entry = "none"
+reason = "Sets the 1-based attempt number."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "depth"
+entry = "none"
+reason = "Sets the crawl depth."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "method"
+entry = "none"
+reason = "Sets the HTTP method for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["method"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "header"
+entry = "none"
+reason = "Adds one request header for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "headers"
+entry = "none"
+reason = "Sets the request headers map for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["headers"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "body"
+entry = "none"
+reason = "Sets the request body for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["body"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "secret_header"
+entry = "none"
+reason = "Adds a Secret placeholder header already present before `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["secret", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "tier"
+entry = "none"
+reason = "Sets the fetch tier (`http` by default, or the Label's forced `fetch.tier`)."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "previous_error"
+entry = "none"
+reason = "Sets the previous attempt's error for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["previous", "error"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "response"
+entry = "none"
+reason = "Sets the inline saved document response for `after_response` and page stages."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "response_file"
+entry = "none"
+reason = "Reads the saved document body from a file on the program's machine."
+only = "Rust builder method (ADR 0099); TypeScript passes `{ path }` on `response` and Python passes `SavedResponse(path=...)`."
+words = ["response", "file"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "recording"
+entry = "none"
+reason = "Sets a Response recording file replayed for further requests and missing documents."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["recording"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "dataset"
+entry = "none"
+reason = "Sets the target Dataset for `before_record_commit`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["dataset"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "record"
+entry = "none"
+reason = "Sets the staged Record for `before_record_commit`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "settings"
+entry = "none"
+reason = "Sets Run-layer settings layered beneath Label settings."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["settings"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "HookResult"
+entry = "none"
+reason = "What `TestEngine::run_hook` returns: how the Hook ended, its change or ending call, stage, tier and Run usage (ADRs 0104 and 0105)."
+words = ["hook", "result"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "ended"
+entry = "none"
+reason = "How the Hook ended (`HookEnd`)."
+words = ["ended"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "stage"
+entry = "none"
+reason = "The stage the Hook ran at."
+words = ["stage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "tier"
+entry = "none"
+reason = "The fetch tier the Hook ran on."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "usage"
+entry = "none"
+reason = "Resource and model usage of the ephemeral Run."
+words = ["usage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "record"
+entry = "none"
+reason = "Parses a replacement Record returned by `before_record_commit` as the Dataset's Rust type."
+only = "Rust typed deserializer for `HookEnd::Answered { record }`; TypeScript and Python read `ended.record` directly."
+words = ["record"]
 form = "read"
 
 [[unreached]]

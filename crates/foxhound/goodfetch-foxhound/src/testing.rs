@@ -48,6 +48,10 @@ use goodfetch_protocol::foxhound::dataset::{
 };
 use goodfetch_protocol::foxhound::error_code;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
+use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
+use goodfetch_protocol::foxhound::hook::CrawlHookStage;
+use goodfetch_protocol::foxhound::outcomes::AttemptError;
+use goodfetch_protocol::foxhound::record::RecordData;
 pub use goodfetch_protocol::foxhound::run_handler::{
     AttemptEffect, AttemptEnd, AttemptEndError, PriorEffectAnswer, SavedResponse, StagedEnqueue,
     StagedKeyValueWrite, StagedSeed,
@@ -55,6 +59,11 @@ pub use goodfetch_protocol::foxhound::run_handler::{
 use goodfetch_protocol::foxhound::run_handler::{
     CRAWL_RUN_HANDLER, CrawlRunHandlerParams, CrawlRunHandlerResult,
 };
+pub use goodfetch_protocol::foxhound::run_hook::HookEnd;
+use goodfetch_protocol::foxhound::run_hook::{
+    CRAWL_RUN_HOOK, CrawlRunHookParams, CrawlRunHookResult,
+};
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::{Recording, RunId, RunUsage};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -70,6 +79,12 @@ use crate::settings::Settings;
     reason = "const static monotonic correlation ID counter is outside loom"
 )]
 static NEXT_RUN_HANDLER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "const static monotonic correlation ID counter is outside loom"
+)]
+static NEXT_RUN_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A real Foxhound engine for a test, linked in its process: in a temporary
 /// Goodfetch home, removed when it closes or drops, with a cleared
@@ -186,37 +201,8 @@ impl TestEngine {
 
         let payload = input.payload.transpose()?;
         let settings = input.settings.within(SettingScope::Run)?;
-        let response = match (input.response, input.response_file) {
-            (base, Some(path)) => {
-                let mut saved = base.unwrap_or_default();
-                let bytes = client
-                    .run_blocking_in_test(move || read_saved_file(&path))
-                    .await?;
-                if saved.content_type.is_none()
-                    && !saved
-                        .headers
-                        .keys()
-                        .any(|key| key.eq_ignore_ascii_case("content-type"))
-                    && let Some(content_type) = inferred_content_type(&bytes.0)
-                {
-                    saved.content_type = Some(content_type.to_owned());
-                }
-                saved.body = None;
-                saved.body_base64 = Some(BASE64.encode(&bytes.1));
-                Some(saved)
-            }
-            (saved, None) => saved,
-        };
-
-        let (recording, recording_bytes) = match input.recording {
-            Some(path) => {
-                let path_str = path.to_string_lossy().into_owned();
-                client
-                    .prepare_recording(Some(Recording::replay(path_str)))
-                    .await?
-            }
-            None => (Some(Recording::replay("")), Some(String::new())),
-        };
+        let response = prepare_saved_response(client, input.response, input.response_file).await?;
+        let (recording, recording_bytes) = prepare_recording(client, input.recording).await?;
 
         let request_id = format!(
             "run-handler-{}",
@@ -269,6 +255,119 @@ impl TestEngine {
 
         Ok(AttemptResult {
             crawl: crawl_id,
+            result,
+        })
+    }
+
+    /// Builds one Hook's stage context from its input (request fields, `tier`,
+    /// `previous_error`, `response`, `recording`, and `dataset` with `record`
+    /// for the Record stage), serves one `crawl_hook.handle` call to the
+    /// calling Connection in an ephemeral Run, and returns how the Hook ended
+    /// (`answered` with its change, `skipped`, `retry_requested`, `dropped`,
+    /// `rejected`, `blocked`, or `failed`). An unknown Hook name fails with
+    /// `hook_unknown` naming the closest (ADRs 0104 and 0105).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the Hook cannot run: `hook_unknown` naming the closest when
+    /// `crawl` holds no Hook named `name`, `label_unknown` or `dataset_unknown`
+    /// for a handle of another crawl, `value_invalid` for a Label or Dataset
+    /// outside the Hook's scope or a missing Record-stage input,
+    /// `payload_invalid` for an invalid Payload, `setting_invalid` when `tier`
+    /// disagrees with a forced `fetch.tier`, `response_not_recorded` when a
+    /// document stage lacks its document, and `recording_invalid` for an
+    /// unreadable recording.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the in-flight `crawl.run_hook` RPC and
+    /// unregisters its correlation ID on drop; any side effect the Hook's own
+    /// code already ran is not rolled back.
+    pub async fn run_hook(
+        &self,
+        crawl: &Crawl<'_>,
+        name: &str,
+        input: HookInput,
+    ) -> Result<HookResult, Error> {
+        let label_arg = input
+            .label
+            .as_ref()
+            .map(|(name, crawl_id)| (name.as_str(), *crawl_id));
+        let dataset_arg = input
+            .dataset
+            .as_ref()
+            .map(|(name, crawl_id)| (name.as_str(), *crawl_id));
+        let decls = crawl.run_hook_declarations(name, label_arg, dataset_arg)?;
+        let client = self.connection.as_ref();
+        let crawl_requests = self.connection.crawl_requests();
+
+        let payload = input.payload.transpose()?;
+        let record = input.record.transpose()?;
+        let settings = input.settings.within(SettingScope::Run)?;
+        let response = prepare_saved_response(client, input.response, input.response_file).await?;
+        let (recording, recording_bytes) = prepare_recording(client, input.recording).await?;
+
+        let request_id = format!(
+            "run-hook-{}",
+            NEXT_RUN_HOOK_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let params = CrawlRunHookParams {
+            labels: decls.labels,
+            datasets: decls.datasets,
+            hooks: decls.hooks,
+            hook: name.to_owned(),
+            label: decls.label,
+            url: input.url,
+            payload,
+            attempt: input.attempt,
+            depth: input.depth,
+            method: input.method,
+            headers: input.headers,
+            body: input.body,
+            secret_headers: input.secret_headers,
+            tier: input.tier,
+            previous_error: input.previous_error,
+            response,
+            recording,
+            recording_bytes,
+            dataset: decls.dataset,
+            record,
+            request_id: Some(request_id.clone()),
+            settings,
+        };
+
+        crawl_requests.open(client)?;
+        let _registration = crawl_requests.register_run_hook(request_id.clone());
+        let rpc = std::future::IntoFuture::into_future(
+            client.call::<CrawlRunHookResult>(CRAWL_RUN_HOOK.name, &params),
+        );
+        tokio::pin!(rpc);
+
+        let result = loop {
+            tokio::select! {
+                biased;
+                rpc_result = &mut rpc => break rpc_result?,
+                maybe_call = crawl_requests.next_run_hook(&request_id) => {
+                    if let Some(call) = maybe_call {
+                        let run_id_text = call.param_str("run_id").unwrap_or("run-hook");
+                        let run_id = RunId::parse(run_id_text).unwrap_or_else(|_| {
+                            RunId::parse("run-hook").expect("invariant: valid fallback RunId")
+                        });
+                        let ephemeral = client.ephemeral_run(run_id, Product::Foxhound);
+                        crawl
+                            .hook_ephemeral(call, client, &ephemeral, &decls.declared)
+                            .await;
+                    } else {
+                        break rpc.await?;
+                    }
+                }
+            }
+        };
+
+        Ok(HookResult {
+            crawl: decls.crawl_id,
             result,
         })
     }
@@ -543,6 +642,321 @@ impl AttemptResult {
     #[must_use]
     pub fn usage(&self) -> &RunUsage {
         &self.result.usage
+    }
+}
+
+/// What [`TestEngine::run_hook`] builds a Hook's stage context from (ADRs 0104
+/// and 0105): request fields, `tier`, `previous_error`, `response` /
+/// `response_file`, `recording`, and `dataset` with `record` for the Record
+/// stage.
+#[derive(Debug)]
+pub struct HookInput {
+    url: String,
+    label: Option<(String, CrawlId)>,
+    payload: Option<Result<Value, Error>>,
+    attempt: Option<u32>,
+    depth: Option<u32>,
+    method: Option<HttpMethod>,
+    headers: BTreeMap<String, String>,
+    body: Option<HttpBody>,
+    secret_headers: BTreeMap<String, SecretHeader>,
+    tier: Option<FetchTier>,
+    previous_error: Option<AttemptError>,
+    response: Option<SavedResponse>,
+    response_file: Option<PathBuf>,
+    recording: Option<PathBuf>,
+    dataset: Option<(String, CrawlId)>,
+    record: Option<Result<RecordData, Error>>,
+    settings: Settings,
+}
+
+impl HookInput {
+    /// Creates an input for `url` with default attempt (1), depth (0), method
+    /// (`GET`), tier (`http`, or the Label's forced `fetch.tier`), and empty
+    /// replay recording.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            label: None,
+            payload: None,
+            attempt: None,
+            depth: None,
+            method: None,
+            headers: BTreeMap::new(),
+            body: None,
+            secret_headers: BTreeMap::new(),
+            tier: None,
+            previous_error: None,
+            response: None,
+            response_file: None,
+            recording: None,
+            dataset: None,
+            record: None,
+            settings: Settings::new(),
+        }
+    }
+
+    /// Sets the target Label, one the Hook is scoped to.
+    #[must_use]
+    pub fn label<P>(mut self, label: &Label<P>) -> Self {
+        self.label = Some((label.name().to_owned(), label.crawl_id()));
+        self
+    }
+
+    /// Sets the request Payload for the target Label.
+    #[must_use]
+    pub fn payload<P: Serialize>(mut self, payload: &P) -> Self {
+        self.payload = Some(
+            serde_json::to_value(payload)
+                .map_err(|error| Error::of_program(Box::new(error), error_code::PAYLOAD_INVALID)),
+        );
+        self
+    }
+
+    /// Sets the 1-based attempt number seen on `ctx.request().attempt` (1 by default).
+    #[must_use]
+    pub fn attempt(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
+        self
+    }
+
+    /// Sets the crawl depth seen on `ctx.request().depth` (0 by default).
+    #[must_use]
+    pub fn depth(mut self, depth: u32) -> Self {
+        self.depth = Some(depth);
+        self
+    }
+
+    /// Sets the HTTP method for `before_request` (`GET` by default).
+    #[must_use]
+    pub fn method(mut self, method: HttpMethod) -> Self {
+        self.method = Some(method);
+        self
+    }
+
+    /// Adds one request header for `before_request`.
+    #[must_use]
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Sets the request headers map for `before_request`.
+    #[must_use]
+    pub fn headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Sets the request body for `before_request`.
+    #[must_use]
+    pub fn body(mut self, body: HttpBody) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Adds a Secret placeholder header already present before `before_request`.
+    #[must_use]
+    pub fn secret_header(mut self, name: impl Into<String>, header: SecretHeader) -> Self {
+        self.secret_headers.insert(name.into(), header);
+        self
+    }
+
+    /// Sets the fetch tier (`http` by default, or the Label's forced `fetch.tier`).
+    #[must_use]
+    pub fn tier(mut self, tier: FetchTier) -> Self {
+        self.tier = Some(tier);
+        self
+    }
+
+    /// Sets the previous attempt's error for `before_request`.
+    #[must_use]
+    pub fn previous_error(mut self, error: AttemptError) -> Self {
+        self.previous_error = Some(error);
+        self
+    }
+
+    /// Sets the inline saved document response for `after_response` and page stages.
+    #[must_use]
+    pub fn response(mut self, response: SavedResponse) -> Self {
+        self.response = Some(response);
+        self
+    }
+
+    /// Reads the saved document body from `path` on the program's machine.
+    #[must_use]
+    pub fn response_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.response_file = Some(path.into());
+        self
+    }
+
+    /// Sets a Response recording file replayed for anything else the Hook reaches,
+    /// and for the document when `response` is omitted on document stages.
+    #[must_use]
+    pub fn recording(mut self, path: impl Into<PathBuf>) -> Self {
+        self.recording = Some(path.into());
+        self
+    }
+
+    /// Sets the target Dataset for `before_record_commit`.
+    #[must_use]
+    pub fn dataset<T>(mut self, dataset: &Dataset<T>) -> Self {
+        self.dataset = Some((dataset.name().to_owned(), dataset.crawl_id()));
+        self
+    }
+
+    /// Sets the staged Record for `before_record_commit`.
+    #[must_use]
+    pub fn record<T: Serialize>(mut self, record: &T) -> Self {
+        self.record = Some(
+            serde_json::to_value(record)
+                .map_err(|error| Error::of_program(Box::new(error), error_code::RECORD_INVALID))
+                .and_then(|value| {
+                    serde_json::from_value::<RecordData>(value).map_err(|error| {
+                        Error::of_program(Box::new(error), error_code::RECORD_INVALID)
+                    })
+                }),
+        );
+        self
+    }
+
+    /// Sets Run-layer settings layered beneath Label settings.
+    #[must_use]
+    pub fn settings(mut self, settings: Settings) -> Self {
+        self.settings = settings;
+        self
+    }
+}
+
+/// What [`TestEngine::run_hook`] returns: how the Hook ended, its change or
+/// ending call, stage, tier and Run usage (ADRs 0104 and 0105).
+#[derive(Clone, Debug)]
+pub struct HookResult {
+    crawl: CrawlId,
+    result: CrawlRunHookResult,
+}
+
+impl HookResult {
+    /// How the Hook ended (`answered`, `skipped`, `retry_requested`, `dropped`,
+    /// `rejected`, `blocked`, `failed`, or an unknown kind kept as received).
+    #[must_use]
+    pub fn ended(&self) -> &HookEnd {
+        &self.result.ended
+    }
+
+    /// The stage the Hook ran at.
+    #[must_use]
+    pub fn stage(&self) -> &CrawlHookStage {
+        &self.result.stage
+    }
+
+    /// The fetch tier the Hook ran on.
+    #[must_use]
+    pub fn tier(&self) -> &FetchTier {
+        &self.result.tier
+    }
+
+    /// Resource and model usage of the ephemeral Run.
+    #[must_use]
+    pub fn usage(&self) -> &RunUsage {
+        &self.result.usage
+    }
+
+    /// Parses the replacement Record returned by a `before_record_commit` Hook
+    /// as `I`, or `Ok(None)` when the Hook returned no replacement Record.
+    ///
+    /// # Errors
+    ///
+    /// `dataset_unknown` when `dataset` belongs to another crawl, or
+    /// `record_invalid` when the returned Record does not deserialize as `I`.
+    pub fn record<I: DeserializeOwned>(&self, dataset: &Dataset<I>) -> Result<Option<I>, Error> {
+        if dataset.crawl_id() != self.crawl {
+            return Err(Error::of_sdk(
+                &DATASET_UNKNOWN,
+                &format!(
+                    "the crawl does not declare the Dataset `{}`",
+                    dataset.name()
+                ),
+                "Use a Dataset declared on the same Crawl passed to `run_hook`.",
+                &DatasetUnknownDetails {
+                    dataset: dataset.name().to_owned(),
+                    declared: Vec::new(),
+                },
+            ));
+        }
+        let HookEnd::Answered {
+            record: Some(data), ..
+        } = &self.result.ended
+        else {
+            return Ok(None);
+        };
+        serde_json::from_value::<I>(data.clone())
+            .map(Some)
+            .map_err(|error| {
+                Error::of_sdk(
+                    &RECORD_INVALID,
+                    &format!(
+                        "replacement Record of Dataset `{}` does not read as its Rust type: {error}",
+                        dataset.name()
+                    ),
+                    "Match the Dataset's Rust type to the Record returned by the Hook.",
+                    &RecordInvalidDetails {
+                        dataset: dataset.name().to_owned(),
+                        records: vec![InvalidRecord {
+                            position: 0,
+                            issues: vec![RecordIssue {
+                                path: String::new(),
+                                message: error.to_string(),
+                            }],
+                        }],
+                        number: None,
+                    },
+                )
+            })
+    }
+}
+
+async fn prepare_saved_response(
+    client: &goodfetch_collie_client::ClientConnection,
+    response: Option<SavedResponse>,
+    response_file: Option<PathBuf>,
+) -> Result<Option<SavedResponse>, Error> {
+    match (response, response_file) {
+        (base, Some(path)) => {
+            let mut saved = base.unwrap_or_default();
+            let bytes = client
+                .run_blocking_in_test(move || read_saved_file(&path))
+                .await?;
+            if saved.content_type.is_none()
+                && !saved
+                    .headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("content-type"))
+                && let Some(content_type) = inferred_content_type(&bytes.0)
+            {
+                saved.content_type = Some(content_type.to_owned());
+            }
+            saved.body = None;
+            saved.body_base64 = Some(BASE64.encode(&bytes.1));
+            Ok(Some(saved))
+        }
+        (saved, None) => Ok(saved),
+    }
+}
+
+async fn prepare_recording(
+    client: &goodfetch_collie_client::ClientConnection,
+    recording: Option<PathBuf>,
+) -> Result<(Option<Recording>, Option<String>), Error> {
+    match recording {
+        Some(path) => {
+            let path_str = path.to_string_lossy().into_owned();
+            client
+                .prepare_recording(Some(Recording::replay(path_str)))
+                .await
+        }
+        None => Ok((Some(Recording::replay("")), Some(String::new()))),
     }
 }
 

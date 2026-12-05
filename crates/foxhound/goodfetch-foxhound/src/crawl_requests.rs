@@ -239,6 +239,27 @@ impl CrawlRequests {
     pub(crate) async fn next_run_handler(&self, request_id: &str) -> Option<HandlerCall> {
         self.requests.next_run_handler(request_id).await
     }
+
+    /// Registers a `crawl.run_hook` correlation `request_id` before sending
+    /// the RPC so incoming `crawl_hook.handle` deliveries route strictly to
+    /// this caller; dropping the returned guard unregisters it and discards
+    /// any unclaimed delivery.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn register_run_hook(&self, request_id: String) -> RunHandlerRegistration<'_> {
+        self.hooks.register_run_handler(request_id)
+    }
+
+    /// The next `crawl.run_hook` Hook call matching `request_id`, or `None`
+    /// once the connection has ended (ADR 0105).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses no call: the stream it read is given back,
+    /// and any calls read for other Runs or `run_hook` callers are kept aside.
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn next_run_hook(&self, request_id: &str) -> Option<HandlerCall> {
+        self.hooks.next_run_handler(request_id).await
+    }
 }
 
 impl Demux {

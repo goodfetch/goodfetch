@@ -13,16 +13,22 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_foxhound::settings::{Settings, egress, fetch, politeness};
 use goodfetch_foxhound::testing::{
-    AttemptEnd, HandlerInput, SavedResponse, StagedKeyValueWrite, TestEngine, TestEngineOptions,
+    AttemptEnd, HandlerInput, HookEnd, HookInput, SavedResponse, StagedKeyValueWrite, TestEngine,
+    TestEngineOptions,
 };
 use goodfetch_foxhound::{
-    ConnectOptions, Crawl, CrawlContext, DatasetDeclaration, ErrorCode, FetchTier, FieldLocator,
-    FieldTransform, Foxhound, LabelDeclaration, ListField, PageField, Recording, Schema, Seed,
-    SkipReason, ValueField, blocking, error_code, schemars,
+    AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, ConnectOptions, Crawl,
+    CrawlContext, DatasetDeclaration, ErrorCode, FetchTier, FieldLocator, FieldTransform, Foxhound,
+    HookOn, LabelDeclaration, ListField, PageField, PageHookContext, RecordHookOn, Recording,
+    RequestChange, ResponseChange, Schema, Seed, SkipReason, ValueField, blocking, error_code,
+    schemars,
 };
-use goodfetch_protocol::foxhound::outcomes::Ending;
+use goodfetch_protocol::foxhound::block::BlockCause;
+use goodfetch_protocol::foxhound::hook::{CrawlHookStage, HookUnknownDetails};
+use goodfetch_protocol::foxhound::outcomes::{AttemptError, Ending};
 use goodfetch_protocol::result_document::OracleOutcome;
 use goodfetch_protocol::run::Lifecycle;
+use goodfetch_protocol::settings::SettingInvalidDetails;
 use goodfetch_test_support::{
     ProvingGround, ReceivedRequests, TestEnv, ToolStatus, real_time_runtime,
 };
@@ -1481,4 +1487,499 @@ fn run_handler_raw_rpc_effects_and_open_handler_replay_validation() {
     }));
     let res = read_response(&mut engine, 31)["result"].clone();
     assert_eq!(res["ended"]["kind"], "returned", "{res}");
+}
+
+/// Covers: story:11-1114, operation:crawl.run_hook, error:hook_unknown
+#[test]
+fn run_hook_covers_all_six_stages_endings_failures_and_hook_unknown() {
+    let env = TestEnv::new();
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+
+        let mut crawl = Crawl::new();
+        let item = crawl
+            .label::<PagePayload>(
+                LabelDeclaration::<PagePayload>::new("item").payload(&Schema::derived()),
+            )
+            .unwrap();
+        let forced_http = crawl
+            .label::<()>(
+                LabelDeclaration::<()>::new("forced_http")
+                    .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+            )
+            .unwrap();
+        let products = crawl
+            .dataset(DatasetDeclaration::<Product>::new("products").schema(&Schema::derived()))
+            .unwrap();
+
+        // 1. before_request: answered with URL + header change + reading previous_error & payload
+        crawl
+            .before_request(
+                HookOn::from(&item).named("addToken"),
+                |ctx: BeforeRequestContext<PagePayload>| async move {
+                    assert_eq!(ctx.payload().page, 3);
+                    assert_eq!(ctx.attempt(), 2);
+                    assert_eq!(
+                        ctx.previous_error().map(|e| e.code.as_str()),
+                        Some("response_unavailable")
+                    );
+                    Ok(RequestChange::none()
+                        .url("https://shop.test/items?page=3&signed=1")
+                        .header("x-token", "ok")
+                        .remove_header("x-drop"))
+                },
+            )
+            .unwrap();
+
+        // 2. before_request: skip ending
+        crawl
+            .before_request(
+                HookOn::from(&item).named("skipOld"),
+                |ctx: BeforeRequestContext<PagePayload>| async move { Err(ctx.skip("too old")) },
+            )
+            .unwrap();
+
+        // 3. before_request: forbidden header -> failed with hook_failed wrapping header_forbidden
+        crawl
+            .before_request(
+                HookOn::from(&item).named("badHeader"),
+                |_ctx: BeforeRequestContext<PagePayload>| async move {
+                    Ok(RequestChange::none().header("host", "evil.test"))
+                },
+            )
+            .unwrap();
+
+        // 4. after_response: answered with body replacement
+        crawl
+            .after_response(
+                HookOn::from(&item).named("rewriteBody"),
+                |ctx: AfterResponseContext<PagePayload>| async move {
+                    let text = ctx.response().text().await?;
+                    Ok(ResponseChange::none().body(text.replace("raw", "clean").into_bytes()))
+                },
+            )
+            .unwrap();
+
+        // 5. after_response: block ending
+        crawl
+            .after_response(
+                HookOn::from(&item).named("detectBlock"),
+                |ctx: AfterResponseContext<PagePayload>| async move {
+                    Err(ctx.block(BlockCause::Captcha, Some("captcha detected")))
+                },
+            )
+            .unwrap();
+
+        // 6. after_response: retry ending
+        crawl
+            .after_response(
+                HookOn::from(&item).named("askRetry"),
+                |ctx: AfterResponseContext<PagePayload>| async move {
+                    Err(ctx.retry("stale cache"))
+                },
+            )
+            .unwrap();
+
+        // 7. page stages: before_navigation, after_navigation, page_ready
+        crawl
+            .before_navigation(
+                HookOn::from(&item).named("beforeNav"),
+                |ctx: PageHookContext<PagePayload>| async move {
+                    assert_eq!(ctx.stage(), &CrawlHookStage::BeforeNavigation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        crawl
+            .after_navigation(
+                HookOn::from(&item).named("afterNav"),
+                |ctx: PageHookContext<PagePayload>| async move {
+                    assert_eq!(ctx.stage(), &CrawlHookStage::AfterNavigation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        crawl
+            .page_ready(
+                HookOn::from(&item).named("readPage"),
+                |ctx: PageHookContext<PagePayload>| async move {
+                    assert_eq!(ctx.stage(), &CrawlHookStage::PageReady);
+                    let mut fields = BTreeMap::new();
+                    fields.insert(
+                        "title".to_owned(),
+                        PageField::Value(ValueField {
+                            locator: FieldLocator::Css {
+                                selector: "h1".to_owned(),
+                            },
+                            fallbacks: Vec::new(),
+                            attribute: None,
+                            matched: None,
+                            transform: FieldTransform::default(),
+                        }),
+                    );
+                    let read = ctx.page().read(fields).await?;
+                    assert_eq!(
+                        read.values.get("title"),
+                        Some(&Value::String("Shop".to_owned()))
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        crawl
+            .page_ready(
+                HookOn::from(&forced_http).named("forcedReady"),
+                |ctx: PageHookContext<()>| async move {
+                    let _ = ctx.page().evaluate("() => 1").await?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        // 8. before_record_commit: answered (mutated), dropped, rejected, and failed (BoxError)
+        crawl
+            .before_record_commit(
+                RecordHookOn::from(&products)
+                    .only(&item)
+                    .named("normalizePrice"),
+                |ctx: BeforeRecordCommitContext<Product>| async move {
+                    let mut rec = ctx.into_record();
+                    rec.price = rec.price.trim().to_owned();
+                    Ok(rec)
+                },
+            )
+            .unwrap();
+        crawl
+            .before_record_commit(
+                RecordHookOn::from(&products).only(&item).named("dropEmpty"),
+                |ctx: BeforeRecordCommitContext<Product>| async move {
+                    Err(ctx.drop_record("empty"))
+                },
+            )
+            .unwrap();
+        crawl
+            .before_record_commit(
+                RecordHookOn::from(&products).only(&item).named("rejectBad"),
+                |ctx: BeforeRecordCommitContext<Product>| async move {
+                    Err(ctx.reject("bad price"))
+                },
+            )
+            .unwrap();
+        crawl
+            .before_record_commit(
+                RecordHookOn::from(&products).only(&item).named("boomHook"),
+                |ctx: BeforeRecordCommitContext<Product>| async move {
+                    let _: i32 = "nope".parse()?;
+                    Ok(ctx.into_record())
+                },
+            )
+            .unwrap();
+
+        let prev_err = AttemptError {
+            attempt: 1,
+            code: "response_unavailable".to_owned(),
+            message: "503".to_owned(),
+            details: serde_json::Map::new(),
+        };
+        let res = engine
+            .run_hook(
+                &crawl,
+                "addToken",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 3 })
+                    .attempt(2)
+                    .header("x-drop", "old")
+                    .previous_error(prev_err),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.stage(), &CrawlHookStage::BeforeRequest);
+        match res.ended() {
+            HookEnd::Answered { url, headers, .. } => {
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://shop.test/items?page=3&signed=1")
+                );
+                let map = headers.as_ref().expect("headers present");
+                assert_eq!(map.get("x-token"), Some(&Some("ok".to_owned())));
+                assert_eq!(map.get("x-drop"), Some(&None));
+            }
+            other => panic!("expected Answered, got {other:?}"),
+        }
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "skipOld",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.ended(),
+            &HookEnd::Skipped {
+                reason: SkipReason::Hook,
+                message: Some("too old".to_owned()),
+            }
+        );
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "badHeader",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 }),
+            )
+            .await
+            .unwrap();
+        match res.ended() {
+            HookEnd::Failed { error } => {
+                assert_eq!(error.code, ErrorCode::HOOK_FAILED.as_str());
+                assert_eq!(
+                    error.details.get("wrapped_code").and_then(Value::as_str),
+                    Some("header_forbidden")
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        let html_doc = SavedResponse {
+            status: 200,
+            content_type: Some("text/html; charset=utf-8".to_owned()),
+            body: Some("<html><body><h1>Shop</h1><p>raw</p></body></html>".to_owned()),
+            ..SavedResponse::default()
+        };
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "rewriteBody",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 })
+                    .response(html_doc.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.stage(), &CrawlHookStage::AfterResponse);
+        match res.ended() {
+            HookEnd::Answered {
+                body: Some(body), ..
+            } => {
+                assert!(String::from_utf8_lossy(body.bytes()).contains("clean"));
+            }
+            other => panic!("expected Answered with body, got {other:?}"),
+        }
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "detectBlock",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 })
+                    .response(html_doc.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.ended(),
+            &HookEnd::Blocked {
+                cause: BlockCause::Captcha,
+                message: Some("captcha detected".to_owned()),
+            }
+        );
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "askRetry",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 })
+                    .response(html_doc.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.ended(),
+            &HookEnd::RetryRequested {
+                message: Some("stale cache".to_owned()),
+            }
+        );
+
+        for (hook_name, expected_stage) in [
+            ("beforeNav", CrawlHookStage::BeforeNavigation),
+            ("afterNav", CrawlHookStage::AfterNavigation),
+            ("readPage", CrawlHookStage::PageReady),
+        ] {
+            let res = engine
+                .run_hook(
+                    &crawl,
+                    hook_name,
+                    HookInput::new("https://shop.test/items")
+                        .label(&item)
+                        .payload(&PagePayload { page: 1 })
+                        .response(html_doc.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.stage(), &expected_stage);
+            assert_eq!(res.ended().kind(), "answered");
+        }
+
+        // Forced-tier browser call fails with hook_failed wrapping browser_required.
+        let res = engine
+            .run_hook(
+                &crawl,
+                "forcedReady",
+                HookInput::new("https://shop.test/items")
+                    .label(&forced_http)
+                    .response(html_doc.clone()),
+            )
+            .await
+            .unwrap();
+        match res.ended() {
+            HookEnd::Failed { error } => {
+                assert_eq!(error.code, ErrorCode::HOOK_FAILED.as_str());
+                assert_eq!(
+                    error.details.get("wrapped_code").and_then(Value::as_str),
+                    Some("browser_required")
+                );
+            }
+            other => panic!("expected Failed wrapping browser_required, got {other:?}"),
+        }
+
+        // Tier disagreeing with forced fetch.tier fails with setting_invalid naming fetch.tier.
+        let tier_err = engine
+            .run_hook(
+                &crawl,
+                "forcedReady",
+                HookInput::new("https://shop.test/items")
+                    .label(&forced_http)
+                    .tier(FetchTier::Browser)
+                    .response(html_doc),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(tier_err.code(), ErrorCode::SETTING_INVALID);
+        assert_eq!(
+            tier_err.details::<SettingInvalidDetails>().unwrap().key,
+            "fetch.tier"
+        );
+
+        let sample = Product {
+            id: "sku-1".to_owned(),
+            name: "Alpha".to_owned(),
+            price: "  $12.50  ".to_owned(),
+        };
+        let res = engine
+            .run_hook(
+                &crawl,
+                "normalizePrice",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 })
+                    .dataset(&products)
+                    .record(&sample),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.stage(), &CrawlHookStage::BeforeRecordCommit);
+        assert_eq!(res.ended().kind(), "answered");
+        let updated = res.record(&products).unwrap().expect("replacement record");
+        assert_eq!(updated.price, "$12.50");
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "dropEmpty",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 })
+                    .dataset(&products)
+                    .record(&sample),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.ended(),
+            &HookEnd::Dropped {
+                reason: "empty".to_owned()
+            }
+        );
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "rejectBad",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 })
+                    .dataset(&products)
+                    .record(&sample),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.ended(),
+            &HookEnd::Rejected {
+                reason: "bad price".to_owned()
+            }
+        );
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "boomHook",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .payload(&PagePayload { page: 1 })
+                    .dataset(&products)
+                    .record(&sample),
+            )
+            .await
+            .unwrap();
+        match res.ended() {
+            HookEnd::Failed { error } => {
+                assert_eq!(error.code, ErrorCode::HOOK_FAILED.as_str());
+                assert_eq!(error.details["hook"], "boomHook");
+                assert_eq!(error.details["stage"], "before_record_commit");
+                assert_eq!(error.details["exception_type"], "BoxError");
+                assert!(error.details["wrapped_code"].is_null());
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        // Unknown Hook name throws hook_unknown naming the closest registered Hook.
+        let err = engine
+            .run_hook(&crawl, "addTokn", HookInput::new("https://shop.test/items"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), error_code::HOOK_UNKNOWN);
+        let details = err.details::<HookUnknownDetails>().unwrap();
+        assert_eq!(details.hook, "addTokn");
+        assert_eq!(details.closest.as_deref(), Some("addToken"));
+
+        // Unknown Hook name on a crawl with no Hooks reports closest: null.
+        let empty_crawl = Crawl::new();
+        let err = engine
+            .run_hook(
+                &empty_crawl,
+                "addTokn",
+                HookInput::new("https://shop.test/items"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), error_code::HOOK_UNKNOWN);
+        let details = err.details::<HookUnknownDetails>().unwrap();
+        assert_eq!(details.hook, "addTokn");
+        assert_eq!(details.closest, None);
+
+        engine.close().await.unwrap();
+    });
 }

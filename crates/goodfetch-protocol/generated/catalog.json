@@ -4661,6 +4661,25 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
+      "description": "Builds one Hook's stage context from its input (request fields, `tier`, `previous_error`, `response`, `recording`, and `dataset` with `record` for the Record stage), serves one `crawl_hook.handle` call to the calling Connection in an ephemeral Run, and returns how the Hook ended (`answered` with its change, `skipped`, `retry_requested`, `dropped`, `rejected`, `blocked`, or `failed`). An unknown Hook name fails with `hook_unknown` naming the closest (ADRs 0104 and 0105).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.run_hook",
+      "params": {
+        "$ref": "#/$defs/CrawlRunHookParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/CrawlRunHookResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
       "description": "Offers this Connection's handler to a live crawl another Connection started, as each of `workers=N` handler processes does (ADR 0024): the engine leases the crawl's work items to it as `crawl_request.handle` requests too, as many at once as `crawl.handler.concurrency` allows on each Connection. Answers the crawl's Run report once the Run ends; cancelling the call stops new work items, while those already sent still expect their answers. A Run this engine does not run as a crawl fails with `run_not_found`.",
       "events": [],
       "kind": "round_trip",

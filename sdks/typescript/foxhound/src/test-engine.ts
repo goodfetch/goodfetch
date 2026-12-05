@@ -7,7 +7,7 @@
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { ValueInvalidError } from "@goodfetch/collie-client";
-import type { RunUsage } from "@goodfetch/collie-client/generated";
+import type { RunUsage, SecretHeader } from "@goodfetch/collie-client/generated";
 import type {
   ReconciliationAnswer,
   TestEngine as ProductTestEngine,
@@ -26,18 +26,31 @@ import {
   hasPayloadSchema,
   parseStagedRecord,
   runHandlerDeclaration,
+  runHookDeclaration,
   type Crawl,
   type Dataset,
   type Label,
 } from "./crawl.ts";
-import { connectTestEngine, Foxhound, prepareRecordingOn, runHandlerOn } from "./foxhound.ts";
+import {
+  connectTestEngine,
+  Foxhound,
+  prepareRecordingOn,
+  runHandlerOn,
+  runHookOn,
+} from "./foxhound.ts";
 import { FOXHOUND_ENGINE_PATH_VARIABLE } from "./generated/connection.ts";
 import { PayloadInvalidError } from "./generated/errors.ts";
 import type {
   AttemptEffect,
   AttemptEnd,
+  AttemptError,
+  CrawlHookStage,
   CrawlRunHandlerParams,
+  CrawlRunHookParams,
   FetchTier,
+  HookEnd,
+  HttpBody,
+  HttpMethod,
   PriorEffectAnswer,
   SavedResponse,
   StagedEnqueue,
@@ -115,6 +128,54 @@ export interface AttemptResult {
   /** Every Effect declared during the attempt. */
   readonly effects: readonly AttemptEffect[];
   /** Resource and model usage of the attempt's Run. */
+  readonly usage: RunUsage;
+}
+
+/** What `TestEngine.runHook` builds a Hook's stage context from (ADRs 0104 and 0105). */
+export interface HookInput {
+  /** The request URL. */
+  readonly url: string;
+  /** The target Label, one the Hook is scoped to (inferred when unambiguous). */
+  readonly label?: Label<object | undefined> | undefined;
+  /** The request Payload, required when `label` declares a payload schema. */
+  readonly payload?: unknown;
+  /** 1-based attempt number seen on `ctx.request.attempt` (1 by default). */
+  readonly attempt?: number | undefined;
+  /** Crawl depth seen on `ctx.request.depth` (0 by default). */
+  readonly depth?: number | undefined;
+  /** HTTP method for `beforeRequest` (`"GET"` by default). */
+  readonly method?: HttpMethod | undefined;
+  /** Request headers for `beforeRequest`. */
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+  /** Request body for `beforeRequest`. */
+  readonly body?: string | Uint8Array | HttpBody | undefined;
+  /** Secret placeholder headers already present before `beforeRequest`. */
+  readonly secretHeaders?: Readonly<Record<string, SecretHeader>> | undefined;
+  /** Fetch tier (`http` by default, or the Label's forced `fetch.tier`). */
+  readonly tier?: FetchTier | undefined;
+  /** Error of the previous attempt for `beforeRequest`. */
+  readonly previousError?: AttemptError | undefined;
+  /** Inline or file-backed saved document for `afterResponse` and page stages. */
+  readonly response?: SavedResponseInput | undefined;
+  /** Path to a Response recording replayed for further requests and missing documents. */
+  readonly recording?: string | undefined;
+  /** Target Dataset for `beforeRecordCommit` (inferred when unambiguous). */
+  readonly dataset?: Dataset<object, unknown> | undefined;
+  /** Staged Record for `beforeRecordCommit`. */
+  readonly record?: Readonly<Record<string, unknown>> | undefined;
+  /** Run-layer settings layered beneath Label settings. */
+  readonly settings?: CrawlSettings | undefined;
+}
+
+/** What `TestEngine.runHook` returns: how the Hook ended, its change or ending call, stage, tier and usage (ADRs 0104 and 0105). */
+export interface HookResult {
+  /** How the Hook ended (`answered`, `skipped`, `retry_requested`, `dropped`, `rejected`, `blocked`, `failed`, or an unknown kind kept as received). */
+  readonly ended: HookEnd;
+  /** The stage the Hook ran at. */
+  readonly stage: CrawlHookStage;
+  /** The fetch tier the Hook ran on. */
+  readonly tier: FetchTier;
+  /** Resource and model usage of the ephemeral Run. */
   readonly usage: RunUsage;
 }
 
@@ -246,6 +307,71 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
   }
 
   /**
+   * Builds one Hook's stage context from its input (request fields, `tier`,
+   * `previous_error`, `response`, `recording`, and `dataset` with `record` for
+   * the Record stage), serves one `crawl_hook.handle` call to the calling
+   * Connection in an ephemeral Run, and returns how the Hook ended (`answered`
+   * with its change, `skipped`, `retry_requested`, `dropped`, `rejected`,
+   * `blocked`, or `failed`). An unknown Hook name fails with `hook_unknown`
+   * naming the closest (ADRs 0104 and 0105).
+   *
+   * @experimental
+   */
+  async runHook(crawl: Crawl, name: string, input: HookInput): Promise<HookResult> {
+    const { label, labelName, datasetName, labels, datasets, hooks } = runHookDeclaration(
+      crawl,
+      name,
+      input.label,
+      input.dataset,
+    );
+    const payload = await prepareHandlerPayload(label, labelName, input.payload);
+    const response =
+      input.response === undefined ? undefined : await prepareSavedResponse(input.response);
+    const preparedRecording = await prepareRecordingOn(
+      this.#connection,
+      input.recording === undefined ? undefined : { mode: "replay", path: input.recording },
+    );
+    const wireSettings = settingsOnWire(input.settings);
+    const body = prepareHookBody(input.body);
+
+    const params: CrawlRunHookParams = {
+      labels: { ...labels },
+      datasets: { ...datasets },
+      hooks: [...hooks],
+      hook: name,
+      label: labelName,
+      url: input.url,
+      ...(payload === undefined ? {} : { payload }),
+      ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+      ...(input.depth === undefined ? {} : { depth: input.depth }),
+      ...(input.method === undefined ? {} : { method: input.method }),
+      ...(input.headers === undefined ? {} : { headers: { ...input.headers } }),
+      ...(body === undefined ? {} : { body }),
+      ...(input.secretHeaders === undefined ? {} : { secretHeaders: { ...input.secretHeaders } }),
+      ...(input.tier === undefined ? {} : { tier: input.tier }),
+      ...(input.previousError === undefined ? {} : { previousError: input.previousError }),
+      ...(response === undefined ? {} : { response }),
+      ...(preparedRecording.recording === undefined
+        ? {}
+        : { recording: preparedRecording.recording }),
+      ...(preparedRecording.recordingBytes === undefined
+        ? {}
+        : { recordingBytes: preparedRecording.recordingBytes }),
+      ...(datasetName === undefined ? {} : { dataset: datasetName }),
+      ...(input.record === undefined ? {} : { record: { ...input.record } }),
+      ...(wireSettings === undefined ? {} : { settings: wireSettings }),
+    };
+
+    const raw = await runHookOn(this.#connection, crawl, params);
+    return {
+      ended: raw.ended,
+      stage: raw.stage,
+      tier: raw.tier,
+      usage: raw.usage,
+    };
+  }
+
+  /**
    * Closes the connection, then removes the temporary Goodfetch home, even
    * when closing the connection rejects.
    */
@@ -331,6 +457,14 @@ async function prepareSavedResponse(input: SavedResponseInput): Promise<SavedRes
     ...(input.contentType === undefined ? {} : { contentType: input.contentType }),
     ...bodyFields,
   };
+}
+
+function prepareHookBody(body: string | Uint8Array | HttpBody | undefined): HttpBody | undefined {
+  if (body === undefined) return undefined;
+  if (typeof body === "string") {
+    return Buffer.from(body, "utf8").toString("base64");
+  }
+  return Buffer.from(body).toString("base64");
 }
 
 function hasContentTypeHeader(headers: Readonly<Record<string, string>> | undefined): boolean {

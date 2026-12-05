@@ -1480,6 +1480,98 @@ class HeldDomain(BaseModel):
     """When it is next admitted; none until a request in flight ends."""
 
 
+class HookEnd2(BaseModel):
+    """
+    A `before_request` Hook called `skip(message)` or rewrote the URL out
+    of scope or domain policy.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    kind: Literal["skipped"]
+    message: str | None = None
+    """The Hook's own message, if any."""
+    reason: SkipReason
+    """Why it was skipped (`hook`, `out_of_scope`, or `domain_policy`)."""
+
+
+class HookEnd3(BaseModel):
+    """An `after_response` Hook called `retry(message)`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["retry_requested"]
+    message: str | None = None
+    """The Hook's own message, if any."""
+
+
+class HookEnd4(BaseModel):
+    """A `before_record_commit` Hook called `drop(reason)`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["dropped"]
+    reason: str
+    """Why the Hook dropped the Record."""
+
+
+class HookEnd5(BaseModel):
+    """
+    A `before_record_commit` Hook called `reject(reason)`, or returned a
+    replacement Record that failed its Dataset's schema.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["rejected"]
+    reason: str
+    """Why the Record was rejected."""
+
+
+class HookEnd6(BaseModel):
+    """An `after_response` Hook called `block(cause, message?)`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    cause: BlockCause
+    """The Block cause the Hook diagnosed."""
+    kind: Literal["blocked"]
+    message: str | None = None
+    """Optional diagnostic message."""
+
+
+class HookEnd7(BaseModel):
+    """
+    The Hook failed (its own exception or a Goodfetch error wrapped in
+    `hook_failed`, or `deadline_exceeded`).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    error: AttemptEndError
+    """The failure details."""
+    kind: Literal["failed"]
+
+
+class HookEnd8(UnknownMember):
+    """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["unknown"]
+    tag: str
+    """The tag the engine sent."""
+
+
 class HookIneffectiveDetails(BaseModel):
     """What `hook_ineffective` details."""
 
@@ -4067,6 +4159,82 @@ class CrawlRunHandlerResult(BaseModel):
     """Resource and model usage of the attempt's Run."""
 
 
+class CrawlRunHookParams(BaseModel):
+    """What `crawl.run_hook` takes (ADRs 0104 and 0105)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    attempt: Annotated[int | None, Field(ge=0)] = None
+    """Which attempt number this is (1 by default)."""
+    body: HttpBody | None = None
+    """Request body for `before_request`."""
+    dataset: str | None = None
+    """Target Dataset name for `before_record_commit`."""
+    datasets: dict[str, DatasetDeclaration] | None = None
+    """The crawl's declared Datasets, by name."""
+    depth: Annotated[int | None, Field(ge=0)] = None
+    """Request depth (0 by default)."""
+    headers: dict[str, str] | None = None
+    """Request headers for `before_request`."""
+    hook: str
+    """The name of the Hook to run."""
+    hooks: list[CrawlHookDeclaration] | None = None
+    """The crawl's declared Hooks in code."""
+    label: str
+    """The target Label, one the Hook is scoped to."""
+    labels: dict[str, LabelDeclaration] | None = None
+    """The crawl's declared Labels, by name."""
+    method: HttpMethod | None = None
+    """HTTP method for `before_request` (`GET` by default)."""
+    payload: Any | None = None
+    """
+    The request Payload, required when the Label declares a payload schema
+    and forbidden when it does not.
+    """
+    previous_error: AttemptError | None = None
+    """
+    Error of the previous attempt for `before_request`; absent on a first
+    attempt.
+    """
+    record: Any | None = None
+    """Staged Record data for `before_record_commit`."""
+    recording: Recording | None = None
+    """
+    Optional Response recording replayed for anything else the Hook reaches,
+    and for the document when `response` is absent on `after_response` or a
+    page stage.
+    """
+    recording_bytes: str | None = None
+    """
+    Base64 bytes of `recording` read on the program's machine (or empty
+    string for an empty replay recording).
+    """
+    request_id: str | None = None
+    """
+    Client-supplied correlation ID echoed in `crawl_request.id` on the
+    `crawl_hook.handle` request, so concurrent `crawl.run_hook` calls on
+    one Connection route strictly to their own Hook (ADR 0105).
+    """
+    response: SavedResponse | None = None
+    """
+    Inline saved document response for `after_response` and the page stages;
+    when absent on those stages, looked up from `recording`.
+    """
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    Secret placeholder headers already present before a `before_request`
+    Hook runs.
+    """
+    settings: dict[str, Any] | None = None
+    """Optional Run settings layered beneath Label settings."""
+    tier: FetchTier | None = None
+    """The fetch tier (`http` by default, or the Label's forced `fetch.tier`)."""
+    url: str
+    """The request URL."""
+
+
 class CrawlStarted(BaseModel):
     """
     What `crawl.start` answers: the Run it started or reopened, and each
@@ -4315,6 +4483,59 @@ class FreshnessReport(BaseModel):
     """Hosts whose sitemap `<lastmod>` claims are currently trusted, sorted."""
     unchanged: Annotated[int, Field(ge=0)]
     """How many revisits ended `unchanged`."""
+
+
+class HookEnd1(BaseModel):
+    """The Hook returned normally, with its stage-specific change (if any)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    body: HttpBody | None = None
+    """
+    Replacement response body returned by an `after_response` Hook, if
+    any.
+    """
+    headers: dict[str, Any] | None = None
+    """Plain header edits returned by a `before_request` Hook, if any."""
+    kind: Literal["answered"]
+    record: Any | None = None
+    """
+    Replacement Record returned by a `before_record_commit` Hook, if
+    any.
+    """
+    secret_headers: dict[str, Any] | None = None
+    """
+    Secret placeholder headers returned by a `before_request` Hook, if
+    any.
+    """
+    url: str | None = None
+    """Rewritten URL returned by a `before_request` Hook, if any."""
+
+
+class HookEnd(
+    RootModel[
+        HookEnd1
+        | HookEnd2
+        | HookEnd3
+        | HookEnd4
+        | HookEnd5
+        | HookEnd6
+        | HookEnd7
+        | HookEnd8
+    ]
+):
+    root: (
+        HookEnd1
+        | HookEnd2
+        | HookEnd3
+        | HookEnd4
+        | HookEnd5
+        | HookEnd6
+        | HookEnd7
+        | HookEnd8
+    )
+    """How a `crawl.run_hook` call ended (ADRs 0079, 0104 and 0105)."""
 
 
 class InFlightRequest(BaseModel):
@@ -4802,6 +5023,23 @@ class CrawlHookHandleParams(BaseModel):
     The Fetch tier running this attempt (`before_request`, and the page
     stages when known; ADR 0104).
     """
+
+
+class CrawlRunHookResult(BaseModel):
+    """What `crawl.run_hook` answers (ADRs 0104 and 0105)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    ended: HookEnd
+    """How the Hook ended, carrying any returned change or failure details."""
+    stage: CrawlHookStage
+    """The stage the Hook ran at."""
+    tier: FetchTier
+    """The fetch tier the Hook ran on."""
+    usage: RunUsage
+    """Resource and model usage of the ephemeral Run."""
 
 
 class CrawlRunProgress(RunProgress):

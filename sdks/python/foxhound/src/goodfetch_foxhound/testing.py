@@ -31,7 +31,12 @@ import anyio
 import anyio.to_thread
 from goodfetch_collie_client.connection import closed_error, prepare_recording_sync
 from goodfetch_collie_client.generated.errors import ValueInvalidError
-from goodfetch_collie_client.generated.models import Recording, RecordingMode, RunUsage
+from goodfetch_collie_client.generated.models import (
+    Recording,
+    RecordingMode,
+    RunUsage,
+    SecretHeader,
+)
 from goodfetch_collie_client.portal import LoopStopped
 from goodfetch_collie_client.settings import settings_on_wire
 from goodfetch_collie_client.testing import (
@@ -43,6 +48,7 @@ from goodfetch_collie_client.testing import (
     reconcile_run_effect,
     remove_home,
 )
+from pydantic import BaseModel
 
 from goodfetch_foxhound.crawl import (
     AsyncCrawl,
@@ -53,6 +59,7 @@ from goodfetch_foxhound.crawl import (
     encode_handler_payload,
     parse_staged_record,
     run_handler_declaration,
+    run_hook_declaration,
 )
 from goodfetch_foxhound.foxhound import (
     AsyncFoxhound,
@@ -72,8 +79,22 @@ from goodfetch_foxhound.generated.models import (
     AttemptEnd6,
     AttemptEnd7,
     AttemptEndError,
+    AttemptError,
     CrawlRunHandlerParams,
     CrawlRunHandlerResult,
+    CrawlRunHookParams,
+    CrawlRunHookResult,
+    HookEnd,
+    HookEnd1,
+    HookEnd2,
+    HookEnd3,
+    HookEnd4,
+    HookEnd5,
+    HookEnd6,
+    HookEnd7,
+    HookEnd8,
+    HttpBody,
+    HttpMethod,
     PriorEffectAnswer,
     StagedEnqueue,
     StagedKeyValueWrite,
@@ -87,7 +108,10 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
     from typing import Self, Unpack
 
-    from goodfetch_foxhound.generated.open_values import FetchTier
+    from goodfetch_foxhound.generated.open_values import (
+        CrawlHookStage,
+        FetchTier,
+    )
     from goodfetch_foxhound.generated.settings import CrawlSettings, FoxhoundSettings
 
 __all__ = [
@@ -96,6 +120,8 @@ __all__ = [
     "AttemptEnd",
     "AttemptEndError",
     "AttemptResult",
+    "HookEnd",
+    "HookResult",
     "PriorEffectAnswer",
     "ReconciliationAnswer",
     "SavedResponse",
@@ -120,6 +146,17 @@ AttemptEndValue: TypeAlias = (
     | AttemptEnd5
     | AttemptEnd6
     | AttemptEnd7
+)
+
+HookEndValue: TypeAlias = (
+    HookEnd1
+    | HookEnd2
+    | HookEnd3
+    | HookEnd4
+    | HookEnd5
+    | HookEnd6
+    | HookEnd7
+    | HookEnd8
 )
 
 
@@ -211,6 +248,37 @@ class AttemptResult:
     @property
     def usage(self) -> RunUsage:
         """Resource and model usage of the attempt's Run."""
+        return self._usage
+
+
+class HookResult:
+    """What `run_hook` returns: how the Hook ended, change, stage, tier and usage."""
+
+    def __init__(self, raw: CrawlRunHookResult) -> None:
+        """Wraps a `crawl.run_hook` wire result."""
+        self._ended: HookEndValue = raw.ended.root
+        self._stage: CrawlHookStage = raw.stage
+        self._tier: FetchTier = raw.tier
+        self._usage: RunUsage = raw.usage
+
+    @property
+    def ended(self) -> HookEndValue:
+        """How the Hook ended (`answered`, `skipped`, `blocked`, `failed`, etc.)."""
+        return self._ended
+
+    @property
+    def stage(self) -> CrawlHookStage:
+        """The stage the Hook ran at."""
+        return self._stage
+
+    @property
+    def tier(self) -> FetchTier:
+        """The fetch tier the Hook ran on."""
+        return self._tier
+
+    @property
+    def usage(self) -> RunUsage:
+        """Resource and model usage of the ephemeral Run."""
         return self._usage
 
 
@@ -307,6 +375,66 @@ class AsyncTestEngine:
         )
         raw = await self._connection._crawls.run_handler(crawl, params)  # pyright: ignore[reportPrivateUsage]
         return AttemptResult(raw, dataset_handles)
+
+    async def run_hook(
+        self,
+        crawl: AsyncCrawl,
+        name: str,
+        *,
+        url: str,
+        label: Label[Any] | None = None,
+        payload: object = None,
+        attempt: int | None = None,
+        depth: int | None = None,
+        method: HttpMethod | None = None,
+        headers: Mapping[str, str] | None = None,
+        body: str | bytes | HttpBody | None = None,
+        secret_headers: Mapping[str, SecretHeader] | None = None,
+        tier: FetchTier | None = None,
+        previous_error: AttemptError | None = None,
+        response: SavedResponse | WireSavedResponse | None = None,
+        recording: str | os.PathLike[str] | None = None,
+        dataset: Dataset[Any] | None = None,
+        record: object = None,
+        settings: CrawlSettings | None = None,
+    ) -> HookResult:
+        """Builds one Hook's stage context, runs it by `name`, and returns how it ended.
+
+        Builds one Hook's stage context from its input (request fields, `tier`,
+        `previous_error`, `response`, `recording`, and `dataset` with `record`
+        for the Record stage), serves one `crawl_hook.handle` call to the
+        calling Connection in an ephemeral Run, and returns how the Hook ended
+        (`answered` with its change, `skipped`, `retry_requested`, `dropped`,
+        `rejected`, `blocked`, or `failed`). An unknown Hook name fails with
+        `hook_unknown` naming the closest (ADRs 0104 and 0105).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        params = await anyio.to_thread.run_sync(
+            functools.partial(
+                _build_run_hook_params,
+                crawl,
+                name,
+                url=url,
+                label=label,
+                payload=payload,
+                attempt=attempt,
+                depth=depth,
+                method=method,
+                headers=headers,
+                body=body,
+                secret_headers=secret_headers,
+                tier=tier,
+                previous_error=previous_error,
+                response=response,
+                recording=recording,
+                dataset=dataset,
+                record=record,
+                settings=settings,
+            )
+        )
+        raw = await self._connection._crawls.run_hook(crawl, params)  # pyright: ignore[reportPrivateUsage]
+        return HookResult(raw)
 
     async def close(self) -> None:
         """Closes the connection, then removes the temporary Goodfetch home.
@@ -470,6 +598,72 @@ class TestEngine:
             raise closed_error("crawl.run_handler") from None
         return AttemptResult(raw, dataset_handles)
 
+    def run_hook(
+        self,
+        crawl: Crawl,
+        name: str,
+        *,
+        url: str,
+        label: Label[Any] | None = None,
+        payload: object = None,
+        attempt: int | None = None,
+        depth: int | None = None,
+        method: HttpMethod | None = None,
+        headers: Mapping[str, str] | None = None,
+        body: str | bytes | HttpBody | None = None,
+        secret_headers: Mapping[str, SecretHeader] | None = None,
+        tier: FetchTier | None = None,
+        previous_error: AttemptError | None = None,
+        response: SavedResponse | WireSavedResponse | None = None,
+        recording: str | os.PathLike[str] | None = None,
+        dataset: Dataset[Any] | None = None,
+        record: object = None,
+        settings: CrawlSettings | None = None,
+    ) -> HookResult:
+        """Builds one Hook's stage context, runs it by `name`, and returns how it ended.
+
+        Builds one Hook's stage context from its input (request fields, `tier`,
+        `previous_error`, `response`, `recording`, and `dataset` with `record`
+        for the Record stage), serves one `crawl_hook.handle` call to the
+        calling Connection in an ephemeral Run, and returns how the Hook ended
+        (`answered` with its change, `skipped`, `retry_requested`, `dropped`,
+        `rejected`, `blocked`, or `failed`). An unknown Hook name fails with
+        `hook_unknown` naming the closest (ADRs 0104 and 0105).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        params = _build_run_hook_params(
+            crawl,
+            name,
+            url=url,
+            label=label,
+            payload=payload,
+            attempt=attempt,
+            depth=depth,
+            method=method,
+            headers=headers,
+            body=body,
+            secret_headers=secret_headers,
+            tier=tier,
+            previous_error=previous_error,
+            response=response,
+            recording=recording,
+            dataset=dataset,
+            record=record,
+            settings=settings,
+        )
+        running = functools.partial(
+            self._connection._crawls.run_hook,  # pyright: ignore[reportPrivateUsage]
+            crawl,
+            params,
+            loop=self._connection._loop,  # pyright: ignore[reportPrivateUsage]
+        )
+        try:
+            raw = self._connection._loop.call(running)  # pyright: ignore[reportPrivateUsage]
+        except LoopStopped:
+            raise closed_error("crawl.run_hook") from None
+        return HookResult(raw)
+
     def close(self) -> None:
         """Closes the connection, then removes the temporary Goodfetch home.
 
@@ -541,6 +735,102 @@ def _build_run_handler_params(
     if settings is not None:
         fields["settings"] = settings_on_wire(settings)
     return CrawlRunHandlerParams.model_construct(None, **fields), dataset_handles
+
+
+def _build_run_hook_params(
+    crawl: AsyncCrawl | Crawl,
+    name: str,
+    *,
+    url: str,
+    label: Label[Any] | None,
+    payload: object,
+    attempt: int | None,
+    depth: int | None,
+    method: HttpMethod | None,
+    headers: Mapping[str, str] | None,
+    body: str | bytes | HttpBody | None,
+    secret_headers: Mapping[str, SecretHeader] | None,
+    tier: FetchTier | None,
+    previous_error: AttemptError | None,
+    response: SavedResponse | WireSavedResponse | None,
+    recording: str | os.PathLike[str] | None,
+    dataset: Dataset[Any] | None,
+    record: object,
+    settings: CrawlSettings | None,
+) -> CrawlRunHookParams:
+    (
+        resolved_label,
+        label_name,
+        dataset_name,
+        labels,
+        datasets,
+        hooks,
+        _,
+    ) = run_hook_declaration(crawl, name, label, dataset)
+    encoded_payload = encode_handler_payload(resolved_label, label_name, payload)
+    wire_response = None if response is None else _prepare_saved_response(response)
+    recording_input = (
+        None
+        if recording is None
+        else Recording(mode=RecordingMode.replay, path=os.fspath(recording))
+    )
+    wire_recording, recording_bytes = prepare_recording_sync(
+        recording_input, default_empty_replay=True
+    )
+    fields: dict[str, Any] = {
+        "labels": labels,
+        "datasets": datasets,
+        "hooks": hooks,
+        "hook": name,
+        "label": label_name,
+        "url": url,
+    }
+    if wire_recording is not None:
+        fields["recording"] = wire_recording
+    if recording_bytes is not None:
+        fields["recording_bytes"] = recording_bytes
+    if encoded_payload is not None:
+        fields["payload"] = encoded_payload
+    if attempt is not None:
+        fields["attempt"] = attempt
+    if depth is not None:
+        fields["depth"] = depth
+    if method is not None:
+        fields["method"] = method
+    if headers:
+        fields["headers"] = dict(headers)
+    if body is not None:
+        fields["body"] = _prepare_hook_body(body)
+    if secret_headers:
+        fields["secret_headers"] = dict(secret_headers)
+    if tier is not None:
+        fields["tier"] = tier
+    if previous_error is not None:
+        fields["previous_error"] = previous_error
+    if wire_response is not None:
+        fields["response"] = wire_response
+    if dataset_name is not None:
+        fields["dataset"] = dataset_name
+    if record is not None:
+        if isinstance(record, BaseModel):
+            fields["record"] = record.model_dump(mode="json")
+        elif isinstance(record, dict):
+            fields["record"] = dict(cast("dict[str, Any]", record))
+        else:
+            raise ValueInvalidError(
+                "`record` must be a dict or Pydantic model.",
+                details={"field": "record", "hook": name},
+            )
+    if settings is not None:
+        fields["settings"] = settings_on_wire(settings)
+    return CrawlRunHookParams.model_construct(None, **fields)
+
+
+def _prepare_hook_body(body: str | bytes | HttpBody) -> HttpBody:
+    if isinstance(body, HttpBody):
+        return body
+    raw = body.encode("utf-8") if isinstance(body, str) else body
+    return HttpBody(base64.b64encode(raw).decode("ascii"))
 
 
 def _prepare_saved_response(

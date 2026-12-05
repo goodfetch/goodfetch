@@ -3160,6 +3160,15 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1114
+title = "As a developer, I want `runHook(crawl, name, input)` to build one Hook's stage context, run that Hook and return its change, its ending call or `hook_failed`, an unknown name throwing `HookUnknownError` naming the closest, so that a Hook is a unit test by the name it carries (ADRs 0104, 0105; K12)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1115
 title = "As a developer, I want `startCrawl(crawl, { seeds, recording: { mode: \"replay\", path } })` on the test engine to answer every request from the recording, with an empty recording when none is named, a request it lacks failing `response_not_recorded` with method, URL and the nearest recorded URLs, and the report's `recording.misses` empty on success, so that a test that would reach the network fails saying which address (ADR 0105; P55)."
 milestone = "M2 Client surfaces"

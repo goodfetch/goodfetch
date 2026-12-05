@@ -580,6 +580,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let starting = tiers.clone();
     let serving = crawls.clone();
     let run_handler_crawls = crawls.clone();
+    let run_hook_crawls = crawls.clone();
     let enqueuing = crawls.clone();
     let pushing = crawls.clone();
     let retrying = crawls.clone();
@@ -618,6 +619,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
             run_handler_crawls,
             tiers.clone(),
         ))
+        .with_handler(crate::run_hook::handler(run_hook_crawls, tiers.clone()))
         .with_handler(enqueue::handler(enqueuing, tiers.clone()))
         .with_handler(push::handler(pushing))
         .with_handler(read_links)

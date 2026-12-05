@@ -532,6 +532,11 @@ kind = "operation"
 prefix = "crawl.run_handler"
 
 [[area]]
+number = 11
+kind = "operation"
+prefix = "crawl.run_hook"
+
+[[area]]
 number = 3
 kind = "error"
 prefix = "lease_lost"

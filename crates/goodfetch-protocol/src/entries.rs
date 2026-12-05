@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 92] = [
+pub const MODULES: [&Entries; 93] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -100,6 +100,7 @@ pub const MODULES: [&Entries; 92] = [
     &foxhound::rejections::ENTRIES,
     &foxhound::report::ENTRIES,
     &foxhound::run_handler::ENTRIES,
+    &foxhound::run_hook::ENTRIES,
     &foxhound::session_pool::ENTRIES,
     &foxhound::settings::ENTRIES,
     &foxhound::sink::ENTRIES,

@@ -355,6 +355,37 @@ pub struct HookUnknownDetails {
     pub closest: Option<String>,
 }
 
+/// The name in `candidates` closest by character edit distance to `asked`, or
+/// `None` when `candidates` is empty (ADR 0105, `hook_unknown`). Ties break
+/// lexicographically so the suggestion is deterministic.
+pub fn closest_hook_name<'a>(
+    asked: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    candidates
+        .into_iter()
+        .map(|candidate| (edit_distance(asked, candidate), candidate))
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right_chars: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right_chars.len()).collect();
+    for (row, left_char) in left.chars().enumerate() {
+        let mut current = Vec::with_capacity(right_chars.len() + 1);
+        current.push(row + 1);
+        for (column, right_char) in right_chars.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != *right_char);
+            let insertion = current[column] + 1;
+            let deletion = previous[column + 1] + 1;
+            current.push(substitution.min(insertion).min(deletion));
+        }
+        previous = current;
+    }
+    previous[right_chars.len()]
+}
+
 /// A reopen with no start of a Run whose crawl declared Hooks in code
 /// (ADR 0104's note of #2912 and #3541).
 pub const HOOK_UNDECLARED: ErrorCodeDefinition = ErrorCodeDefinition {

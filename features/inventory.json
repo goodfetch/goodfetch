@@ -5684,6 +5684,16 @@
       ]
     },
     {
+      "id": "operation:crawl.run_hook",
+      "kind": "operation",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:crawl.serve",
       "kind": "operation",
       "area": 3,
@@ -19120,6 +19130,16 @@
     },
     {
       "id": "story:11-1113",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1114",
       "kind": "story",
       "area": 11,
       "milestone": "M2 Client surfaces",

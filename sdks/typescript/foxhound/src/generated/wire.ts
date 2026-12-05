@@ -29,6 +29,8 @@ export type FoxhoundWireType =
   | "CrawlRequestPushParams"
   | "CrawlRunHandlerParams"
   | "CrawlRunHandlerResult"
+  | "CrawlRunHookParams"
+  | "CrawlRunHookResult"
   | "CrawlRunProgress"
   | "CrawlRunReport"
   | "CrawlStartParams"
@@ -55,6 +57,7 @@ export type FoxhoundWireType =
   | "FreshnessReport"
   | "HandlerFailedDetails"
   | "HeldDomain"
+  | "HookEnd"
   | "InFlightRequest"
   | "LastmodTrustHost"
   | "LearnedRule"
@@ -137,6 +140,8 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "CrawlRequestPushParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "run_id": "runId" } },
     "CrawlRunHandlerParams": { fields: { "recording_bytes": "recordingBytes", "request_id": "requestId", "response": ["response", { type: "SavedResponse" }] } },
     "CrawlRunHandlerResult": { fields: { "ended": ["ended", { type: "AttemptEnd" }], "key_value_writes": ["keyValueWrites", { items: { type: "StagedKeyValueWrite" } }], "usage": ["usage", { type: "RunUsage" }] } },
+    "CrawlRunHookParams": { fields: { "previous_error": "previousError", "recording_bytes": "recordingBytes", "request_id": "requestId", "response": ["response", { type: "SavedResponse" }], "secret_headers": "secretHeaders" } },
+    "CrawlRunHookResult": { fields: { "ended": ["ended", { type: "HookEnd" }], "usage": ["usage", { type: "RunUsage" }] } },
     "CrawlRunProgress": { fields: { "at": ["at", "time"], "checkpoint_at": ["checkpointAt", "time"], "concurrency": ["concurrency", { type: "CrawlConcurrency" }], "in_flight": ["inFlight", { items: { type: "InFlightRequest" } }], "next_due_at": ["nextDueAt", "time"], "pauses": ["pauses", { items: { type: "HumanPause" } }], "requests": ["requests", { type: "RequestProgress" }], "run_id": "runId", "sitemaps": ["sitemaps", { items: { type: "SitemapReport" } }], "sources": ["sources", { items: { type: "SourceReport" } }], "stop_reason": ["stopReason", { type: "StopReason" }], "storage": ["storage", { type: "RunStorage" }], "waiting": ["waiting", { items: { type: "WaitGroup" } }] } },
     "CrawlRunReport": { fields: { "cache_mode": "cacheMode", "checkpoint": ["checkpoint", { type: "Checkpoint" }], "clean_up_rules": ["cleanUpRules", { type: "CleanUpRulesReport" }], "completeness_reasons": ["completenessReasons", { items: { type: "AxisReason" } }], "ended_at": ["endedAt", "time"], "freshness": ["freshness", { type: "FreshnessReport" }], "learned_rules": ["learnedRules", { items: { type: "LearnedRule" } }], "nothing_done": ["nothingDone", { type: "NothingDone" }], "plan": ["plan", { type: "PlanReport" }], "plugins": ["plugins", { items: { type: "PluginRun" } }], "policy_version": "policyVersion", "recording": ["recording", { type: "RecordingReport" }], "records": ["records", { items: { type: "DatasetRecords" } }], "redone": ["redone", { type: "RedoneReport" }], "requests": ["requests", { type: "RequestCounts" }], "revisits_at_min": "revisitsAtMin", "run_id": "runId", "settings": ["settings", { items: { type: "ExplainedSetting" } }], "sinks": ["sinks", { items: { type: "SinkReport" } }], "sitemaps": ["sitemaps", { items: { type: "SitemapReport" } }], "sources": ["sources", { items: { type: "SourceReport" } }], "started_at": ["startedAt", "time"], "stop_reason": ["stopReason", { type: "StopReason" }], "uncertain_effects": ["uncertainEffects", { items: { type: "UncertainEffect" } }], "usage": ["usage", { type: "RunUsage" }], "verdict_reasons": ["verdictReasons", { items: { type: "AxisReason" } }] } },
     "CrawlStartParams": { fields: { "declaration": ["declaration", { type: "CrawlDeclaration" }], "extraction": ["extraction", { type: "CrawlExtraction" }], "group_member": "groupMember", "limits": ["limits", { items: { type: "RunLimit" } }], "recording_bytes": "recordingBytes", "run_id": "runId", "seeds": ["seeds", { type: "Seeds" }] } },
@@ -163,6 +168,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "FreshnessReport": { fields: { "domains": ["domains", { items: { type: "DomainFreshness" } }], "largest_lag": "largestLag", "lastmod_trust": ["lastmodTrust", { items: { type: "LastmodTrustHost" } }], "median_lag": "medianLag", "news_false_claims": "newsFalseClaims", "trusted_lastmod_hosts": "trustedLastmodHosts" } },
     "HandlerFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType" } },
     "HeldDomain": { fields: { "next_admitted_at": ["nextAdmittedAt", "time"] } },
+    "HookEnd": { union: { tag: "kind", known: ["answered", "skipped", "retry_requested", "dropped", "rejected", "blocked", "failed"], path: { fields: { "secret_headers": "secretHeaders" } } } },
     "InFlightRequest": { fields: { "request_id": "requestId", "started_at": ["startedAt", "time"] } },
     "LastmodTrustHost": { fields: { "claims_judged": "claimsJudged", "false_claims": "falseClaims" } },
     "LearnedRule": { fields: { "merged_total": "mergedTotal" } },
@@ -221,6 +227,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
   },
   params: {
     "crawl.run_handler": { type: "CrawlRunHandlerParams" },
+    "crawl.run_hook": { type: "CrawlRunHookParams" },
     "crawl.serve": { type: "RunParams" },
     "crawl.start": { type: "CrawlStartParams" },
     "crawl_request.enqueue": { type: "CrawlRequestEnqueueParams" },
@@ -250,6 +257,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
   },
   results: {
     "crawl.run_handler": { type: "CrawlRunHandlerResult" },
+    "crawl.run_hook": { type: "CrawlRunHookResult" },
     "crawl.serve": { type: "CrawlRunReport" },
     "crawl.start": { type: "CrawlStarted" },
     "crawl_request.kept_response": { type: "PageResponse" },

@@ -30,12 +30,22 @@ from goodfetch_collie_client.generated.models import (
     Recording,
     RecordingMode,
 )
-from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, Crawl, seed
+from goodfetch_foxhound import (
+    AsyncCrawl,
+    AsyncFoxhound,
+    Crawl,
+    RequestChange,
+    ResponseChange,
+    seed,
+)
 from goodfetch_foxhound.generated.errors import (
+    AttemptEndedError,
+    HookUnknownError,
     LabelUnhandledError,
     LabelUnknownError,
     PayloadInvalidError,
 )
+from goodfetch_foxhound.generated.models import AttemptError
 from goodfetch_foxhound.testing import (
     AsyncTestEngine,
     AttemptEnd,
@@ -49,7 +59,15 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from goodfetch_foxhound import AsyncCrawlContext, CrawlContext
+    from goodfetch_foxhound import (
+        AsyncAfterResponseContext,
+        AsyncBeforeRecordCommitContext,
+        AsyncBeforeRequestContext,
+        AsyncCrawlContext,
+        AsyncPageHookContext,
+        BeforeRequestContext,
+        CrawlContext,
+    )
     from goodfetch_foxhound.generated.models import CrawlRunReport
     from goodfetch_foxhound.generated.settings import CrawlSettings
 
@@ -696,3 +714,304 @@ async def test_empty_default_replay_missing_url_nearest_and_old_recording_report
             PageRecord(url="attempt=3;depth=2;text=ok")
         ]
         assert meta_res.usage.model.calls == 0
+
+
+class _HookItemPayload(BaseModel):
+    page: int
+
+
+class _HookItemRecord(BaseModel):
+    id: str
+    price: str
+
+
+@pytest.mark.covers("story:11-1114")
+@pytest.mark.anyio
+async def test_run_hook_all_six_stages_endings_and_hook_unknown(
+    env: Mapping[str, str],
+) -> None:
+    """run_hook covers all six stages, endings, hook_failed, and hook_unknown."""
+    crawl = AsyncCrawl()
+    item = crawl.label("item", payload=_HookItemPayload)
+    items = crawl.dataset("items", schema=_HookItemRecord)
+
+    leaked: list[AsyncBeforeRequestContext[_HookItemPayload]] = []
+
+    @crawl.before_request(labels=[item], name="addToken")
+    async def _add_token(
+        ctx: AsyncBeforeRequestContext[_HookItemPayload],
+    ) -> RequestChange:
+        leaked.append(ctx)
+        assert ctx.request.payload.page == 3
+        assert ctx.request.attempt == 2
+        prev = ctx.previous_error
+        assert prev is not None
+        assert prev.code == "response_unavailable"
+        return {
+            "url": "https://shop.test/items?page=3&signed=1",
+            "headers": {"x-token": "ok", "x-drop": None},
+        }
+
+    @crawl.before_request(labels=[item], name="skipOld")
+    async def _skip_old(ctx: AsyncBeforeRequestContext[_HookItemPayload]) -> None:
+        ctx.skip("too old")
+
+    @crawl.before_request(labels=[item], name="badHeader")
+    async def _bad_header(
+        _ctx: AsyncBeforeRequestContext[_HookItemPayload],
+    ) -> RequestChange:
+        return {"headers": {"host": "evil.test"}}
+
+    @crawl.after_response(labels=[item], name="rewriteBody")
+    async def _rewrite_body(
+        ctx: AsyncAfterResponseContext[_HookItemPayload],
+    ) -> ResponseChange:
+        text = await ctx.response.text()
+        return {"body": text.replace("raw", "clean")}
+
+    @crawl.after_response(labels=[item], name="detectBlock")
+    async def _detect_block(
+        ctx: AsyncAfterResponseContext[_HookItemPayload],
+    ) -> None:
+        ctx.block("captcha", "captcha detected")
+
+    @crawl.after_response(labels=[item], name="askRetry")
+    async def _ask_retry(ctx: AsyncAfterResponseContext[_HookItemPayload]) -> None:
+        ctx.retry("stale cache")
+
+    @crawl.before_navigation(labels=[item], name="beforeNav")
+    async def _before_nav(_ctx: AsyncPageHookContext[_HookItemPayload]) -> None:
+        return None
+
+    @crawl.after_navigation(labels=[item], name="afterNav")
+    async def _after_nav(_ctx: AsyncPageHookContext[_HookItemPayload]) -> None:
+        return None
+
+    @crawl.page_ready(labels=[item], name="readPage")
+    async def _read_page(ctx: AsyncPageHookContext[_HookItemPayload]) -> None:
+        read = await ctx.page.read(
+            {
+                "title": PageField.model_validate(
+                    {"locator": {"kind": "css", "selector": "h1"}}
+                )
+            }
+        )
+        assert read.values["title"] == "Shop"
+
+    @crawl.before_record_commit(labels=[item], datasets=[items], name="normalizePrice")
+    async def _normalize_price(
+        ctx: AsyncBeforeRecordCommitContext[_HookItemRecord],
+    ) -> _HookItemRecord:
+        rec = ctx.record
+        return _HookItemRecord(id=rec.id, price=rec.price.strip())
+
+    @crawl.before_record_commit(labels=[item], datasets=[items], name="dropEmpty")
+    async def _drop_empty(
+        ctx: AsyncBeforeRecordCommitContext[_HookItemRecord],
+    ) -> None:
+        ctx.drop("empty")
+
+    @crawl.before_record_commit(labels=[item], datasets=[items], name="rejectBad")
+    async def _reject_bad(
+        ctx: AsyncBeforeRecordCommitContext[_HookItemRecord],
+    ) -> None:
+        ctx.reject("bad price")
+
+    @crawl.before_record_commit(labels=[item], datasets=[items], name="boomHook")
+    async def _boom_hook(
+        _ctx: AsyncBeforeRecordCommitContext[_HookItemRecord],
+    ) -> None:
+        raise RuntimeError("boom")
+
+    html_doc = SavedResponse(
+        status=200,
+        content_type="text/html; charset=utf-8",
+        body="<html><body><h1>Shop</h1><p>raw</p></body></html>",
+    )
+
+    async with AsyncTestEngine.start(env=env) as engine:
+        r1 = await engine.run_hook(
+            crawl,
+            "addToken",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=3),
+            attempt=2,
+            headers={"x-drop": "old"},
+            previous_error=AttemptError(
+                attempt=1, code="response_unavailable", message="503"
+            ),
+        )
+        assert r1.stage == "before_request"
+        assert r1.ended.kind == "answered"
+        assert r1.ended.url == "https://shop.test/items?page=3&signed=1"
+        assert r1.ended.headers == {"x-token": "ok", "x-drop": None}
+
+        with pytest.raises(AttemptEndedError):
+            leaked[0].skip("late")
+
+        r_skip = await engine.run_hook(
+            crawl,
+            "skipOld",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+        )
+        assert r_skip.ended.kind == "skipped"
+        assert r_skip.ended.reason == "hook"
+        assert r_skip.ended.message == "too old"
+
+        r_forbid = await engine.run_hook(
+            crawl,
+            "badHeader",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+        )
+        assert r_forbid.ended.kind == "failed"
+        assert r_forbid.ended.error.code == "hook_failed"
+        assert r_forbid.ended.error.details is not None
+        assert r_forbid.ended.error.details.get("wrapped_code") == "header_forbidden"
+
+        r_body = await engine.run_hook(
+            crawl,
+            "rewriteBody",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+            response=html_doc,
+        )
+        assert r_body.stage == "after_response"
+        assert r_body.ended.kind == "answered"
+        assert r_body.ended.body is not None
+
+        r_block = await engine.run_hook(
+            crawl,
+            "detectBlock",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+            response=html_doc,
+        )
+        assert r_block.ended.kind == "blocked"
+        assert r_block.ended.cause == "captcha"
+        assert r_block.ended.message == "captcha detected"
+
+        r_retry = await engine.run_hook(
+            crawl,
+            "askRetry",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+            response=html_doc,
+        )
+        assert r_retry.ended.kind == "retry_requested"
+        assert r_retry.ended.message == "stale cache"
+
+        for hook_name, expected_stage in (
+            ("beforeNav", "before_navigation"),
+            ("afterNav", "after_navigation"),
+            ("readPage", "page_ready"),
+        ):
+            r_page = await engine.run_hook(
+                crawl,
+                hook_name,
+                label=item,
+                url="https://shop.test/items",
+                payload=_HookItemPayload(page=1),
+                response=html_doc,
+            )
+            assert r_page.stage == expected_stage
+            assert r_page.ended.kind == "answered"
+
+        r_norm = await engine.run_hook(
+            crawl,
+            "normalizePrice",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+            dataset=items,
+            record=_HookItemRecord(id="sku-1", price="  $12.50  "),
+        )
+        assert r_norm.stage == "before_record_commit"
+        assert r_norm.ended.kind == "answered"
+        assert r_norm.ended.record == {"id": "sku-1", "price": "$12.50"}
+
+        r_drop = await engine.run_hook(
+            crawl,
+            "dropEmpty",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+            dataset=items,
+            record={"id": "sku-1", "price": "$12.50"},
+        )
+        assert r_drop.ended.kind == "dropped"
+        assert r_drop.ended.reason == "empty"
+
+        r_reject = await engine.run_hook(
+            crawl,
+            "rejectBad",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+            dataset=items,
+            record={"id": "sku-1", "price": "$12.50"},
+        )
+        assert r_reject.ended.kind == "rejected"
+        assert r_reject.ended.reason == "bad price"
+
+        r_boom = await engine.run_hook(
+            crawl,
+            "boomHook",
+            label=item,
+            url="https://shop.test/items",
+            payload=_HookItemPayload(page=1),
+            dataset=items,
+            record={"id": "sku-1", "price": "$12.50"},
+        )
+        assert r_boom.ended.kind == "failed"
+        assert r_boom.ended.error.code == "hook_failed"
+        assert r_boom.ended.error.details is not None
+        assert r_boom.ended.error.details.get("hook") == "boomHook"
+        assert r_boom.ended.error.details.get("exception_message") == "boom"
+
+        # Unknown Hook name raises HookUnknownError naming closest.
+        with pytest.raises(HookUnknownError) as unknown:
+            await engine.run_hook(crawl, "addTokn", url="https://shop.test/items")
+        assert unknown.value.details == {"hook": "addTokn", "closest": "addToken"}
+
+        # Empty crawl reports closest=None.
+        empty = AsyncCrawl()
+        with pytest.raises(HookUnknownError) as none_held:
+            await engine.run_hook(empty, "addTokn", url="https://shop.test/items")
+        assert none_held.value.details == {"hook": "addTokn", "closest": None}
+
+    # Sync TestEngine.run_hook twin.
+    def _sync_check() -> None:
+        sync_crawl = Crawl()
+        sync_label = sync_crawl.label("item")
+
+        @sync_crawl.before_request(labels=[sync_label], name="syncHeader")
+        def _sync_header(_ctx: BeforeRequestContext[None]) -> RequestChange:
+            return {"headers": {"x-sync": "1"}}
+
+        with TestEngine.start(env=env) as sync_engine:
+            res = sync_engine.run_hook(
+                sync_crawl,
+                "syncHeader",
+                label=sync_label,
+                url="https://shop.test/items",
+            )
+            assert res.ended.kind == "answered"
+            assert res.ended.headers == {"x-sync": "1"}
+            with pytest.raises(HookUnknownError) as sync_unknown:
+                sync_engine.run_hook(
+                    sync_crawl, "syncHead", url="https://shop.test/items"
+                )
+            assert sync_unknown.value.details == {
+                "hook": "syncHead",
+                "closest": "syncHeader",
+            }
+
+    await anyio.to_thread.run_sync(_sync_check)

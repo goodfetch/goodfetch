@@ -56,6 +56,8 @@ import {
   type CrawlRequestHandled,
   type CrawlRunHandlerParams,
   type CrawlRunHandlerResult,
+  type CrawlRunHookParams,
+  type CrawlRunHookResult,
   type CrawlStartParams,
   type FoxhoundOperationTypes,
   type Seed,
@@ -183,6 +185,11 @@ let runHandlerVia: (
   crawl: Crawl,
   params: CrawlRunHandlerParams,
 ) => Promise<CrawlRunHandlerResult>;
+let runHookVia: (
+  connection: Foxhound,
+  crawl: Crawl,
+  params: CrawlRunHookParams,
+) => Promise<CrawlRunHookResult>;
 let prepareRecordingVia: (
   connection: Foxhound,
   recording: Recording | undefined,
@@ -199,6 +206,7 @@ export class Foxhound implements Connection {
   static {
     open = (connection) => new Foxhound(connection);
     runHandlerVia = (connection, crawl, params) => connection.#runHandler(crawl, params);
+    runHookVia = (connection, crawl, params) => connection.#runHook(crawl, params);
     prepareRecordingVia = (connection, recording) =>
       connection.#connection.prepareRecording(recording);
   }
@@ -212,6 +220,9 @@ export class Foxhound implements Connection {
   /** Ephemeral `crawl.run_handler` calls currently in flight on this Connection, keyed by correlation request ID. */
   readonly #pendingRunHandlers = new Map<string, Crawl>();
   #nextRunHandlerId = 0;
+  /** Ephemeral `crawl.run_hook` calls currently in flight on this Connection, keyed by correlation request ID. */
+  readonly #pendingRunHooks = new Map<string, Crawl>();
+  #nextRunHookId = 0;
   /**
    * The Schedules of the engine's major: create, list and get each one
    * (spec 589). Reached without a round trip.
@@ -560,9 +571,20 @@ export class Foxhound implements Connection {
     const requestId = `run-handler-${++this.#nextRunHandlerId}`;
     this.#pendingRunHandlers.set(requestId, crawl);
     try {
-      return await this.#crawlHost.calls.call("crawl.run_handler", { ...params, requestId });
+      return await this.#crawlHost.calls.call("crawl.run_handler", { ...params, requestId }, {});
     } finally {
       this.#pendingRunHandlers.delete(requestId);
+    }
+  }
+
+  /** Runs one ephemeral `crawl.run_hook` call on this Connection (ADR 0105). */
+  async #runHook(crawl: Crawl, params: CrawlRunHookParams): Promise<CrawlRunHookResult> {
+    const requestId = `run-hook-${++this.#nextRunHookId}`;
+    this.#pendingRunHooks.set(requestId, crawl);
+    try {
+      return await this.#crawlHost.calls.call("crawl.run_hook", { ...params, requestId }, {});
+    } finally {
+      this.#pendingRunHooks.delete(requestId);
     }
   }
 
@@ -601,6 +623,18 @@ export class Foxhound implements Connection {
     request: CrawlHookHandleParams,
     signal: AbortSignal,
   ): Promise<CrawlHookHandled> {
+    const pendingCrawl = this.#pendingRunHooks.get(request.crawlRequest.id);
+    if (pendingCrawl !== undefined) {
+      this.#pendingRunHooks.delete(request.crawlRequest.id);
+      const ephemeral = new CrawlRun(
+        this.#connection.runHost(),
+        { runId: request.runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
+        pendingCrawl,
+        this.#crawlHost,
+        true,
+      );
+      return handleHook(ephemeral, request, signal);
+    }
     if (!this.#crawlRuns.has(request.runId)) {
       await Promise.allSettled(this.#starting);
     }
@@ -661,6 +695,18 @@ export function runHandlerOn(
   params: CrawlRunHandlerParams,
 ): Promise<CrawlRunHandlerResult> {
   return runHandlerVia(connection, crawl, params);
+}
+
+/**
+ * Sends `crawl.run_hook` on `connection` while routing the engine's single
+ * `crawl_hook.handle` call to `crawl` (ADR 0105). Internal to `test-engine.ts`.
+ */
+export function runHookOn(
+  connection: Foxhound,
+  crawl: Crawl,
+  params: CrawlRunHookParams,
+): Promise<CrawlRunHookResult> {
+  return runHookVia(connection, crawl, params);
 }
 
 /**

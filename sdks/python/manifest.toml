@@ -3096,6 +3096,15 @@ form = "round_trip"
 [[member]]
 package = "goodfetch_foxhound.testing"
 receiver = "AsyncTestEngine"
+member = "run_hook"
+entry = "crawl.run_hook"
+reason = "Builds one Hook's stage context, runs that Hook by name in an ephemeral Run, and returns how it ended with its change or ending call (ADRs 0104 and 0105)."
+words = ["run", "hook"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "AsyncTestEngine"
 member = "close"
 entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
@@ -3155,6 +3164,15 @@ member = "run_handler"
 entry = "crawl.run_handler"
 reason = "Runs one Label's handler on a saved document or Response recording in an ephemeral Run of its own and returns how the attempt ended and everything it staged (ADR 0105)."
 words = ["run", "handler"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "TestEngine"
+member = "run_hook"
+entry = "crawl.run_hook"
+reason = "Builds one Hook's stage context, runs that Hook by name in an ephemeral Run, and returns how it ended with its change or ending call (ADRs 0104 and 0105)."
+words = ["run", "hook"]
 form = "round_trip"
 
 [[member]]
@@ -3272,6 +3290,51 @@ receiver = "AttemptResult"
 member = "usage"
 entry = "none"
 reason = "Resource and model usage of the attempt's Run."
+words = ["usage"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "(module)"
+member = "HookResult"
+entry = "none"
+reason = "What `run_hook` returns: how the Hook ended, its change or ending call, stage, tier and Run usage (ADRs 0104 and 0105)."
+words = ["hook", "result"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "HookResult"
+member = "ended"
+entry = "none"
+reason = "How the Hook ended (`HookEnd` member)."
+words = ["ended"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "HookResult"
+member = "stage"
+entry = "none"
+reason = "The stage the Hook ran at."
+words = ["stage"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "HookResult"
+member = "tier"
+entry = "none"
+reason = "The fetch tier the Hook ran on."
+words = ["tier"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound.testing"
+receiver = "HookResult"
+member = "usage"
+entry = "none"
+reason = "Resource and model usage of the ephemeral Run."
 words = ["usage"]
 form = "read"
 

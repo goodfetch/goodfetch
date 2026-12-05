@@ -112,3 +112,5 @@ Every Hook declared in code is a round trip to the program per Crawl request of 
 When a crawl cannot afford a round trip per request, declare a Script Hook in settings instead: it runs in the engine's Script sandbox with no round trip to the program and keeps a code-free crawl detachable (ADR 0051, ADR 0104).
 
 There is no failed-request handler in code and no `request_ended` Hook on any SDK: read endings from committed state with `run.outcomes({ kinds, labels, after: "now" })` and `failedRequests()` without slowing the crawl; the observe-only stage `request_ended` reaches only Plugins and Script Hooks (ADRs 0102, 0104).
+
+Give every Hook in code an explicit name (`{ name }` in TypeScript, `name=...` in Python, `.named(...)` in Rust): unnamed Hooks fall back to positional `stage#position` names that shift when another Hook is added, whereas explicit names stay stable in `hook_failed`, the Run trace, and unit tests calling `runHook` / `run_hook` (ADRs 0104, 0105).

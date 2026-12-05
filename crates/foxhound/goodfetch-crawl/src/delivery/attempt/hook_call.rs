@@ -501,28 +501,49 @@ fn forbidden_header_in_hook(hook: &CrawlHookDeclaration, label: &str, name: &str
     ))
 }
 
-/// Wraps an invalid Hook change or wrong-stage ending in `hook_failed`.
-pub(super) fn invalid_hook_change(
+/// Validates and applies a `before_request` Hook's returned plain and secret
+/// headers using the canonical crawl rule (ADR 0104), returning an
+/// [`AttemptFailure`] on forbidden or malformed headers.
+pub(crate) fn validate_before_request_headers(
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    handled: CrawlHookHandled,
+    plain_headers: &mut BTreeMap<String, String>,
+    secret_headers: &mut BTreeMap<String, SecretHeader>,
+) -> Result<(), Box<AttemptFailure>> {
+    match apply_before_request_headers(hook, label, handled, plain_headers, secret_headers) {
+        Ok(()) => Ok(()),
+        Err(Answer::Failed(failure)) => Err(failure),
+        Err(_) => Err(Box::new(invalid_hook_change_failure(
+            hook,
+            label,
+            "Invalid header change from `before_request` Hook.",
+        ))),
+    }
+}
+
+/// Wraps an invalid Hook change message as `hook_failed` [`AttemptFailure`].
+pub(crate) fn invalid_hook_change_failure(
     hook: &CrawlHookDeclaration,
     label: &str,
     message: &str,
-) -> Answer {
+) -> AttemptFailure {
     let empty = Map::new();
-    Answer::failed(raised(
+    raised(
         &hook.stage,
         (&hook.name, label),
         ("invalid_params".to_owned(), false),
         message,
         &empty,
-    ))
+    )
 }
 
-/// Wraps a wrong-stage ending call in `hook_failed`.
-pub(super) fn unexpected_ending_in_hook(
+/// Wraps a wrong-stage Hook ending call as `hook_failed` [`AttemptFailure`].
+pub(crate) fn unexpected_ending_failure(
     hook: &CrawlHookDeclaration,
     label: &str,
     ending: &CrawlHookEnding,
-) -> Answer {
+) -> AttemptFailure {
     let kind = match ending {
         CrawlHookEnding::Skip { .. } => "skip",
         CrawlHookEnding::Block { .. } => "block",
@@ -530,7 +551,7 @@ pub(super) fn unexpected_ending_in_hook(
         CrawlHookEnding::Drop { .. } => "drop",
         CrawlHookEnding::Reject { .. } => "reject",
     };
-    invalid_hook_change(
+    invalid_hook_change_failure(
         hook,
         label,
         &format!(
@@ -539,6 +560,36 @@ pub(super) fn unexpected_ending_in_hook(
             hook.name
         ),
     )
+}
+
+/// Wraps a Hook failure (`hook_failed`, `handler_failed`, or a Goodfetch error
+/// raised inside a Hook) into the canonical `hook_failed` [`AttemptFailure`].
+pub(crate) fn hook_raised_failure(
+    stage: &CrawlHookStage,
+    (hook, label): (&str, &str),
+    (code, retryable): (String, bool),
+    message: &str,
+    details: &Map<String, Value>,
+) -> AttemptFailure {
+    raised(stage, (hook, label), (code, retryable), message, details)
+}
+
+/// Wraps an invalid Hook change or wrong-stage ending in `hook_failed`.
+pub(super) fn invalid_hook_change(
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    message: &str,
+) -> Answer {
+    Answer::failed(invalid_hook_change_failure(hook, label, message))
+}
+
+/// Wraps a wrong-stage ending call in `hook_failed`.
+pub(super) fn unexpected_ending_in_hook(
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    ending: &CrawlHookEnding,
+) -> Answer {
+    Answer::failed(unexpected_ending_failure(hook, label, ending))
 }
 
 /// Builds the `blocked` [`AttemptFailure`] of an `after_response` Hook's

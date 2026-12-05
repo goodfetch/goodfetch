@@ -36,7 +36,13 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::dataset::{
     DATASET_DUPLICATE, DatasetDeclaration as WireDataset, DatasetDuplicateDetails,
 };
+#[cfg(feature = "test-util")]
+use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails};
 use goodfetch_protocol::foxhound::error_code;
+#[cfg(feature = "test-util")]
+use goodfetch_protocol::foxhound::hook::{
+    CrawlHookDeclaration, HOOK_UNKNOWN, HookUnknownDetails, closest_hook_name,
+};
 use goodfetch_protocol::foxhound::hook::{CrawlHookHandleParams, CrawlHookHandled, CrawlHookStage};
 use goodfetch_protocol::foxhound::report::CrawlRunReport;
 use goodfetch_protocol::run::{RunId, RunParams, Tags};
@@ -192,6 +198,18 @@ pub(crate) type RunHandlerDeclarations = (
     BTreeMap<String, WireDataset>,
     Arc<[String]>,
 );
+
+/// Wire declarations returned for `crawl.run_hook` (ADR 0105).
+#[cfg(feature = "test-util")]
+pub(crate) struct RunHookDeclarations {
+    pub(crate) crawl_id: CrawlId,
+    pub(crate) labels: BTreeMap<String, WireLabel>,
+    pub(crate) datasets: BTreeMap<String, WireDataset>,
+    pub(crate) hooks: Vec<CrawlHookDeclaration>,
+    pub(crate) label: String,
+    pub(crate) dataset: Option<String>,
+    pub(crate) declared: Arc<[String]>,
+}
 
 impl<'a> Crawl<'a> {
     /// A crawl that declares nothing yet.
@@ -675,6 +693,30 @@ impl<'a> Crawl<'a> {
     /// Runs one `crawl_hook.handle` call with its declared Hook and answers
     /// the engine, catching panics as `hook_failed` (ADRs 0104 and 0109).
     async fn hook_call(&self, call: HandlerCall, run: &CrawlRun, declared: &Arc<[String]>) {
+        self.hook_call_on(call, &run.connection, &run.run, declared)
+            .await;
+    }
+
+    /// Runs one ephemeral `crawl.run_hook` call on `run` (ADR 0105).
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn hook_ephemeral(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
+        self.hook_call_on(call, connection, run, declared).await;
+    }
+
+    /// Shared Hook executor for both `Crawl::serve` and `TestEngine::run_hook`.
+    async fn hook_call_on(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
         let params: CrawlHookHandleParams = match call.deserialize_params() {
             Ok(params) => params,
             Err(error) => {
@@ -700,8 +742,8 @@ impl<'a> Crawl<'a> {
         };
         let hook_fn = Arc::clone(&declared_hook.run);
         let delivered = DeliveredHook::new(
-            run.connection.clone(),
-            &run.run,
+            connection.clone(),
+            run,
             params,
             self.id,
             Arc::clone(declared),
@@ -828,6 +870,170 @@ impl<'a> Crawl<'a> {
             .collect();
         let declared: Arc<[String]> = self.declared().into();
         Ok((self.id, labels, datasets, declared))
+    }
+
+    /// Validates that `hook_name` exists on this crawl, resolves the target
+    /// Label and optional Dataset, and returns wire declarations for
+    /// `crawl.run_hook` (ADR 0105).
+    #[cfg(feature = "test-util")]
+    pub(crate) fn run_hook_declarations(
+        &self,
+        hook_name: &str,
+        label: Option<(&str, CrawlId)>,
+        dataset: Option<(&str, CrawlId)>,
+    ) -> Result<RunHookDeclarations, Error> {
+        let target = self
+            .hooks
+            .iter()
+            .find(|declared| declared.wire.name == hook_name)
+            .ok_or_else(|| self.hook_unknown(hook_name))?;
+
+        let resolved_label = self.resolve_hook_label(hook_name, &target.wire, label)?;
+        let resolved_dataset = self.resolve_hook_dataset(hook_name, &target.wire, dataset)?;
+
+        let labels = self
+            .labels
+            .iter()
+            .map(|declared| (declared.name.to_string(), declared.wire.clone()))
+            .collect();
+        let datasets = self
+            .datasets
+            .iter()
+            .map(|dataset| (dataset.name.clone(), dataset.clone()))
+            .collect();
+        let hooks = self.hooks.iter().map(|hook| hook.wire.clone()).collect();
+        let declared: Arc<[String]> = self.declared().into();
+        Ok(RunHookDeclarations {
+            crawl_id: self.id,
+            labels,
+            datasets,
+            hooks,
+            label: resolved_label,
+            dataset: resolved_dataset,
+            declared,
+        })
+    }
+
+    #[cfg(feature = "test-util")]
+    fn hook_unknown(&self, hook_name: &str) -> Error {
+        let closest = closest_hook_name(
+            hook_name,
+            self.hooks
+                .iter()
+                .map(|declared| declared.wire.name.as_str()),
+        )
+        .map(str::to_owned);
+        let message = match closest.as_deref() {
+            Some(suggestion) => {
+                format!("the crawl holds no Hook named `{hook_name}`; did you mean `{suggestion}`?")
+            }
+            None => {
+                format!("the crawl holds no Hook named `{hook_name}` (the crawl declares no Hooks)")
+            }
+        };
+        let fix = match closest.as_deref() {
+            Some(suggestion) => {
+                format!("Pass `{suggestion}` or name the Hook explicitly with `.named(...)`.")
+            }
+            None => "Declare a Hook on the Crawl before calling `run_hook`.".to_owned(),
+        };
+        Error::of_sdk(
+            &HOOK_UNKNOWN,
+            &message,
+            &fix,
+            &HookUnknownDetails {
+                hook: hook_name.to_owned(),
+                closest,
+            },
+        )
+    }
+
+    #[cfg(feature = "test-util")]
+    fn resolve_hook_label(
+        &self,
+        hook_name: &str,
+        wire: &CrawlHookDeclaration,
+        label: Option<(&str, CrawlId)>,
+    ) -> Result<String, Error> {
+        match label {
+            Some((name, crawl_id)) => {
+                if crawl_id != self.id
+                    || !self.labels.iter().any(|declared| *declared.name == *name)
+                {
+                    return Err(self.label_unknown(name));
+                }
+                if let Some(scoped) = &wire.labels
+                    && !scoped.iter().any(|allowed| allowed == name)
+                {
+                    return Err(Error::of_sdk(
+                        &goodfetch_protocol::key_value_store::VALUE_INVALID,
+                        &format!("Hook `{hook_name}` is scoped to Labels {scoped:?}, not `{name}`"),
+                        "Pass a Label that this Hook is scoped to.",
+                        &json!({ "field": "label", "hook": hook_name, "label": name }),
+                    ));
+                }
+                Ok(name.to_owned())
+            }
+            None => match wire.labels.as_deref() {
+                Some([single]) => Ok(single.clone()),
+                _ if self.labels.len() == 1 => Ok(self.labels[0].name.to_string()),
+                _ => Err(Error::of_sdk(
+                    &goodfetch_protocol::key_value_store::VALUE_INVALID,
+                    &format!(
+                        "`run_hook` for `{hook_name}` requires a `.label(&label)` when multiple or no Labels match"
+                    ),
+                    "Pass `.label(&label)` on `HookInput` naming one of the Labels this Hook is scoped to.",
+                    &json!({ "field": "label", "hook": hook_name }),
+                )),
+            },
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    fn resolve_hook_dataset(
+        &self,
+        hook_name: &str,
+        wire: &CrawlHookDeclaration,
+        dataset: Option<(&str, CrawlId)>,
+    ) -> Result<Option<String>, Error> {
+        match dataset {
+            Some((name, crawl_id)) => {
+                if crawl_id != self.id
+                    || !self.datasets.iter().any(|declared| declared.name == name)
+                {
+                    return Err(Error::of_sdk(
+                        &DATASET_UNKNOWN,
+                        &format!("the crawl does not declare the Dataset `{name}`"),
+                        "Use a Dataset declared on the same Crawl passed to `run_hook`.",
+                        &DatasetUnknownDetails {
+                            dataset: name.to_owned(),
+                            declared: self.declared_datasets(),
+                        },
+                    ));
+                }
+                if let Some(scoped) = &wire.datasets
+                    && !scoped.iter().any(|allowed| allowed == name)
+                {
+                    return Err(Error::of_sdk(
+                        &goodfetch_protocol::key_value_store::VALUE_INVALID,
+                        &format!(
+                            "Hook `{hook_name}` is scoped to Datasets {scoped:?}, not `{name}`"
+                        ),
+                        "Pass a Dataset that this Hook is scoped to.",
+                        &json!({ "field": "dataset", "hook": hook_name, "dataset": name }),
+                    ));
+                }
+                Ok(Some(name.to_owned()))
+            }
+            None if wire.stage == CrawlHookStage::BeforeRecordCommit => {
+                match wire.datasets.as_deref() {
+                    Some([single]) => Ok(Some(single.clone())),
+                    _ if self.datasets.len() == 1 => Ok(Some(self.datasets[0].name.clone())),
+                    _ => Ok(None),
+                }
+            }
+            None => Ok(None),
+        }
     }
 
     /// The `label_unhandled` of the crawl's first Label with no handler,

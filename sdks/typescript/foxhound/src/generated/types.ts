@@ -586,6 +586,103 @@ export type StagedSeed1 =
       url: string;
     };
 /**
+ * How a `crawl.run_hook` call ended (ADRs 0079, 0104 and 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "HookEnd".
+ */
+export type HookEnd =
+  | {
+      /**
+       * Replacement response body returned by an `after_response` Hook, if
+       * any.
+       */
+      body?: HttpBody | null;
+      /**
+       * Plain header edits returned by a `before_request` Hook, if any.
+       */
+      headers?: {
+        [k: string]: string | null;
+      } | null;
+      kind: "answered";
+      /**
+       * Replacement Record returned by a `before_record_commit` Hook, if
+       * any.
+       */
+      record?: {
+        [k: string]: unknown;
+      };
+      /**
+       * Secret placeholder headers returned by a `before_request` Hook, if
+       * any.
+       */
+      secretHeaders?: {
+        [k: string]: SecretHeader;
+      } | null;
+      /**
+       * Rewritten URL returned by a `before_request` Hook, if any.
+       */
+      url?: string | null;
+    }
+  | {
+      kind: "skipped";
+      /**
+       * The Hook's own message, if any.
+       */
+      message?: string | null;
+      /**
+       * Why it was skipped (`hook`, `out_of_scope`, or `domain_policy`).
+       */
+      reason: SkipReason;
+    }
+  | {
+      kind: "retry_requested";
+      /**
+       * The Hook's own message, if any.
+       */
+      message?: string | null;
+    }
+  | {
+      kind: "dropped";
+      /**
+       * Why the Hook dropped the Record.
+       */
+      reason: string;
+    }
+  | {
+      kind: "rejected";
+      /**
+       * Why the Record was rejected.
+       */
+      reason: string;
+    }
+  | {
+      /**
+       * The Block cause the Hook diagnosed.
+       */
+      cause: BlockCause;
+      kind: "blocked";
+      /**
+       * Optional diagnostic message.
+       */
+      message?: string | null;
+    }
+  | {
+      /**
+       * The failure details.
+       */
+      error: AttemptEndError;
+      kind: "failed";
+    }
+  | {
+      kind: "unknown";
+      /**
+       * The tag the engine sent.
+       */
+      tag: string;
+      [k: string]: unknown;
+    };
+/**
  * Where a request in flight is.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
@@ -2548,6 +2645,149 @@ export interface CrawlRunHandlerResult {
   tier: FetchTier;
   /**
    * Resource and model usage of the attempt's Run.
+   */
+  usage: RunUsage;
+}
+/**
+ * What `crawl.run_hook` takes (ADRs 0104 and 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlRunHookParams".
+ */
+export interface CrawlRunHookParams {
+  /**
+   * Which attempt number this is (1 by default).
+   */
+  attempt?: number | null;
+  /**
+   * Request body for `before_request`.
+   */
+  body?: HttpBody | null;
+  /**
+   * Target Dataset name for `before_record_commit`.
+   */
+  dataset?: string | null;
+  /**
+   * The crawl's declared Datasets, by name.
+   */
+  datasets?: {
+    [k: string]: DatasetDeclaration;
+  };
+  /**
+   * Request depth (0 by default).
+   */
+  depth?: number | null;
+  /**
+   * Request headers for `before_request`.
+   */
+  headers?: {
+    [k: string]: string;
+  };
+  /**
+   * The name of the Hook to run.
+   */
+  hook: string;
+  /**
+   * The crawl's declared Hooks in code.
+   */
+  hooks?: CrawlHookDeclaration[];
+  /**
+   * The target Label, one the Hook is scoped to.
+   */
+  label: string;
+  /**
+   * The crawl's declared Labels, by name.
+   */
+  labels?: {
+    [k: string]: LabelDeclaration;
+  };
+  /**
+   * HTTP method for `before_request` (`GET` by default).
+   */
+  method?: HttpMethod | null;
+  /**
+   * The request Payload, required when the Label declares a payload schema
+   * and forbidden when it does not.
+   */
+  payload?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Error of the previous attempt for `before_request`; absent on a first
+   * attempt.
+   */
+  previousError?: AttemptError | null;
+  /**
+   * Staged Record data for `before_record_commit`.
+   */
+  record?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Optional Response recording replayed for anything else the Hook reaches,
+   * and for the document when `response` is absent on `after_response` or a
+   * page stage.
+   */
+  recording?: Recording | null;
+  /**
+   * Base64 bytes of `recording` read on the program's machine (or empty
+   * string for an empty replay recording).
+   */
+  recordingBytes?: string | null;
+  /**
+   * Client-supplied correlation ID echoed in `crawl_request.id` on the
+   * `crawl_hook.handle` request, so concurrent `crawl.run_hook` calls on
+   * one Connection route strictly to their own Hook (ADR 0105).
+   */
+  requestId?: string | null;
+  /**
+   * Inline saved document response for `after_response` and the page stages;
+   * when absent on those stages, looked up from `recording`.
+   */
+  response?: SavedResponse | null;
+  /**
+   * Secret placeholder headers already present before a `before_request`
+   * Hook runs.
+   */
+  secretHeaders?: {
+    [k: string]: SecretHeader;
+  };
+  /**
+   * Optional Run settings layered beneath Label settings.
+   */
+  settings?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The fetch tier (`http` by default, or the Label's forced `fetch.tier`).
+   */
+  tier?: FetchTier | null;
+  /**
+   * The request URL.
+   */
+  url: string;
+}
+/**
+ * What `crawl.run_hook` answers (ADRs 0104 and 0105).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "CrawlRunHookResult".
+ */
+export interface CrawlRunHookResult {
+  /**
+   * How the Hook ended, carrying any returned change or failure details.
+   */
+  ended: HookEnd;
+  /**
+   * The stage the Hook ran at.
+   */
+  stage: CrawlHookStage;
+  /**
+   * The fetch tier the Hook ran on.
+   */
+  tier: FetchTier;
+  /**
+   * Resource and model usage of the ephemeral Run.
    */
   usage: RunUsage;
 }

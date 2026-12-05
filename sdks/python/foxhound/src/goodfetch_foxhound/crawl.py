@@ -37,7 +37,10 @@ from typing import (
 )
 
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.generated.errors import HookDuplicateError
+from goodfetch_collie_client.generated.errors import (
+    HookDuplicateError,
+    ValueInvalidError,
+)
 from goodfetch_collie_client.generated.models import (
     KeyValueStoreAttempt,
     PageResponse,
@@ -66,6 +69,7 @@ from goodfetch_foxhound.generated.errors import (
     DatasetKeyInvalidError,
     DatasetUnknownError,
     HookIneffectiveError,
+    HookUnknownError,
     LabelDuplicateError,
     LabelUnhandledError,
     LabelUnknownError,
@@ -283,11 +287,32 @@ class HookEnding:
 
     wire: dict[str, object] | None = None
     reason: str | None = None
+    _closed: bool = False
+    _request_id: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def close(self, request_id: str, reason: str = "returned") -> None:
+        """Marks the Hook call finished so later context calls fail `attempt_ended`."""
+        with self._lock:
+            self._closed = True
+            self._request_id = request_id
+            if self.reason is None:
+                self.reason = reason
 
     def end(self, wire: dict[str, object], reason: str) -> NoReturn:
         """Records `wire` if not yet ended and aborts Hook execution."""
         with self._lock:
+            if self._closed:
+                closed_reason = self.reason or "returned"
+                raise AttemptEndedError(
+                    f"the Hook call for crawl request `{self._request_id}` "
+                    "already ended",
+                    fix="Make the call before the Hook returns.",
+                    details={
+                        "crawl_request_id": self._request_id,
+                        "reason": closed_reason,
+                    },
+                )
             if self.wire is None:
                 self.wire = wire
                 self.reason = reason
@@ -3793,3 +3818,140 @@ def dataset_unknown_error(
         fix="Use a Dataset declared on the same Crawl passed to `run_handler`.",
         details={"dataset": dataset.name, "declared": list(declared)},
     )
+
+
+def run_hook_declaration(
+    crawl: AsyncCrawl | Crawl,
+    hook_name: str,
+    label: Label[Any] | None,
+    dataset: Dataset[Any] | None,
+) -> tuple[
+    Label[Any],
+    str,
+    str | None,
+    dict[str, LabelDeclaration],
+    dict[str, DatasetDeclaration],
+    list[CrawlHookDeclaration],
+    dict[str, Dataset[Any]],
+]:
+    """Validates `hook_name` on `crawl` and returns wire maps for `crawl.run_hook`.
+
+    Raises:
+        HookUnknownError: `crawl` holds no Hook named `hook_name`, naming the closest.
+        LabelUnknownError: `label` does not belong to `crawl`.
+        DatasetUnknownError: `dataset` does not belong to `crawl`.
+        ValueInvalidError: `label` or `dataset` is out of scope or ambiguous.
+    """
+    state = _crawls[crawl]
+    hooks = [declared.wire for declared in state.hooks]
+    target = next((item for item in state.hooks if item.wire.name == hook_name), None)
+    if target is None:
+        closest = _closest_hook_name(hook_name, [item.name for item in hooks])
+        if closest is None:
+            message = (
+                f"the Crawl holds no Hook named `{hook_name}` "
+                "(the Crawl declares no Hooks)"
+            )
+            fix = "Declare a Hook on the Crawl before calling `run_hook`."
+        else:
+            message = (
+                f"the Crawl holds no Hook named `{hook_name}`; "
+                f"did you mean `{closest}`?"
+            )
+            fix = f"Pass `{closest}` or name the Hook explicitly with `name=...`."
+        raise HookUnknownError(
+            message,
+            fix=fix,
+            details={"hook": hook_name, "closest": closest},
+        )
+
+    if label is not None:
+        declared_label = state.declared(label)
+        if target.wire.labels is not None and label.name not in target.wire.labels:
+            raise ValueInvalidError(
+                f"Hook `{hook_name}` is scoped to Labels {target.wire.labels!r}, "
+                f"not `{label.name}`.",
+                fix="Pass a Label that this Hook is scoped to.",
+                details={"field": "label", "hook": hook_name, "label": label.name},
+            )
+        resolved_label = declared_label.label
+    elif target.wire.labels is not None and len(target.wire.labels) == 1:
+        only_name = target.wire.labels[0]
+        entry = state.labels.get(only_name)
+        if entry is None:
+            raise ValueInvalidError(
+                f"`run_hook` for `{hook_name}` requires `label`.",
+                fix="Pass `label=` naming one of the Labels this Hook is scoped to.",
+                details={"field": "label", "hook": hook_name},
+            )
+        resolved_label = entry.label
+    elif len(state.labels) == 1:
+        resolved_label = next(iter(state.labels.values())).label
+    else:
+        raise ValueInvalidError(
+            f"`run_hook` for `{hook_name}` requires `label` when multiple or "
+            "no Labels match.",
+            fix="Pass `label=` naming one of the Labels this Hook is scoped to.",
+            details={"field": "label", "hook": hook_name},
+        )
+
+    dataset_name: str | None = None
+    if dataset is not None:
+        state.declared_dataset(dataset)
+        if (
+            target.wire.datasets is not None
+            and dataset.name not in target.wire.datasets
+        ):
+            raise ValueInvalidError(
+                f"Hook `{hook_name}` is scoped to Datasets {target.wire.datasets!r}, "
+                f"not `{dataset.name}`.",
+                fix="Pass a Dataset that this Hook is scoped to.",
+                details={
+                    "field": "dataset",
+                    "hook": hook_name,
+                    "dataset": dataset.name,
+                },
+            )
+        dataset_name = dataset.name
+    elif target.wire.stage == "before_record_commit":
+        if target.wire.datasets is not None and len(target.wire.datasets) == 1:
+            dataset_name = target.wire.datasets[0]
+        elif len(state.dataset_handles) == 1:
+            dataset_name = next(iter(state.dataset_handles.keys()))
+
+    labels, dataset_list = crawl_declaration(crawl)
+    datasets = {ds.name: ds for ds in dataset_list}
+    return (
+        resolved_label,
+        resolved_label.name,
+        dataset_name,
+        labels,
+        datasets,
+        hooks,
+        dict(state.dataset_handles),
+    )
+
+
+def _closest_hook_name(asked: str, candidates: Sequence[str]) -> str | None:
+    best: tuple[int, str] | None = None
+    for candidate in candidates:
+        edits = _edit_distance(asked, candidate)
+        if best is None or (edits, candidate) < best:
+            best = (edits, candidate)
+    return None if best is None else best[1]
+
+
+def _edit_distance(left: str, right: str) -> int:
+    previous = list(range(len(right) + 1))
+    for row, left_char in enumerate(left):
+        current = [row + 1]
+        for column, right_char in enumerate(right):
+            current.append(
+                min(
+                    previous[column] + (0 if left_char == right_char else 1),
+                    current[column] + 1,
+                    previous[column + 1] + 1,
+                )
+            )
+        previous = current
+    return previous[-1]

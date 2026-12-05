@@ -909,7 +909,11 @@ export class CrawlRun extends Run {
       );
     let finishReason = "returned";
     let hookEnding: CrawlHookEnding | undefined;
+    let hookClosed = false;
     const endHook = (ending: CrawlHookEnding, reason: string): never => {
+      if (hookClosed) {
+        throw attemptEnded(finishReason);
+      }
       if (hookEnding === undefined) {
         hookEnding = ending;
         finishReason = reason;
@@ -949,6 +953,7 @@ export class CrawlRun extends Run {
       }
       throw hookFailed(request.stage, request.hook, label, error);
     } finally {
+      hookClosed = true;
       if (!attempt.signal.aborted) attempt.abort(attemptEnded(finishReason));
       this.#attempts.delete(attempt);
     }

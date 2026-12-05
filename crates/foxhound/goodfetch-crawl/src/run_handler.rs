@@ -28,7 +28,7 @@ use goodfetch_engine::staging::StagedWrite;
 use goodfetch_engine::{CallContext, CallError, EngineContext, Handler};
 use goodfetch_fetch_tier::{
     AttemptBytes, BrowserChain, BrowserStop, Choosing, ContentTypes, FetchAdmission, FetchTiers,
-    HandOver, HeldPlace, LabelSettings, PooledSession, ReservedSend, Stop, TierChoice,
+    HandOver, HeldPlace, LabelSettings, PooledSession, ReservedSend, RunTier, Stop, TierChoice,
     UntouchedDemand, UntouchedReaders,
 };
 use goodfetch_frontier::payload::Payload;
@@ -88,7 +88,399 @@ use crate::staging::Staging;
     reason = "const static monotonic fallback request ID counter is outside loom"
 )]
 static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-const SYNTHETIC_LEASE_EPOCH: u64 = 1;
+pub(crate) const SYNTHETIC_LEASE_EPOCH: u64 = 1;
+
+/// Resolves the fetch tier for a single-attempt test call (`crawl.run_handler`
+/// or `crawl.run_hook`, ADR 0105): defaults to `http` or the Label's forced
+/// `fetch.tier`, refusing a mismatched `requested` tier with `setting_invalid`
+/// naming `fetch.tier`.
+pub(crate) fn resolve_tier(
+    label_settings: &LabelSettings,
+    label: &str,
+    run_tier: RunTier,
+    requested: Option<&FetchTier>,
+) -> Result<(FetchTier, TierChoice), CallError> {
+    match label_settings.choose(label, run_tier) {
+        Choosing::Forced(forced_choice) => {
+            if let Some(requested) = requested
+                && requested != &forced_choice.tier
+            {
+                return Err(CallError::new(
+                    &SETTING_INVALID,
+                    format!(
+                        "Label `{label}` forces `fetch.tier` to `{}`, so `tier: {}` cannot be used.",
+                        forced_choice.tier.as_str(),
+                        requested.as_str()
+                    ),
+                    &SettingInvalidDetails {
+                        key: FETCH_TIER.name.to_owned(),
+                        layer: Some(SettingsLayer::Run),
+                        reason: format!(
+                            "tier `{}` conflicts with forced `fetch.tier` `{}`",
+                            requested.as_str(),
+                            forced_choice.tier.as_str()
+                        ),
+                        limit: None,
+                        fix: Some(format!(
+                            "Omit `tier` or pass `tier: {}` to match the Label's forced `fetch.tier`.",
+                            forced_choice.tier.as_str()
+                        )),
+                    },
+                ));
+            }
+            Ok((forced_choice.tier.clone(), forced_choice))
+        }
+        Choosing::Engine => {
+            let tier = requested.cloned().unwrap_or(FetchTier::Http);
+            let choice = TierChoice {
+                tier: tier.clone(),
+                forced: None,
+            };
+            Ok((tier, choice))
+        }
+    }
+}
+
+pub(crate) struct EphemeralSetup {
+    pub(crate) parsed_url: Url,
+    pub(crate) settings: RunSettings,
+    pub(crate) label_settings: LabelSettings,
+    pub(crate) datasets: Datasets,
+    pub(crate) invariants: Invariants,
+    pub(crate) effective_tier: FetchTier,
+    pub(crate) choice: TierChoice,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared validation and setup for crawl.run_handler and crawl.run_hook"
+)]
+pub(crate) async fn prepare_ephemeral_setup(
+    context: &CallContext,
+    url: &str,
+    labels: &BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    datasets_map: &BTreeMap<String, goodfetch_protocol::foxhound::dataset::DatasetDeclaration>,
+    label: &str,
+    label_decl: &goodfetch_protocol::foxhound::crawl::LabelDeclaration,
+    payload: Option<&Value>,
+    requested_tier: Option<&FetchTier>,
+    raw_settings: &Map<String, Value>,
+) -> Result<EphemeralSetup, CallError> {
+    let parsed_url = Url::parse(url).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("`url` `{url}` is not a valid absolute URL: {error}"),
+        )
+    })?;
+    if label_decl.payload.is_none() && payload.is_some() {
+        return Err(CallError::new(
+            &PAYLOAD_INVALID,
+            format!("The Label `{label}` declares no Payload, so passing a payload is invalid."),
+            &PayloadInvalidDetails {
+                label: label.to_owned(),
+                issues: Vec::new(),
+                limit: None,
+                size: None,
+                max_size: None,
+            },
+        ));
+    }
+
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Foxhound),
+            project: None,
+            recipe: None,
+            settings: run_layer(raw_settings, context)?,
+            origin: Some(RunOrigin::Settings),
+            registered: context.registered_settings().clone(),
+            acting_for_model: context.surface().acts_for_model(),
+            exposed: context.exposed(),
+        })
+        .await
+        .map_err(|error| settings_error(&error, context))?;
+
+    let work = context.runs().counted_work();
+    let label_settings = LabelSettings::of(labels)?;
+    FetchTiers::check(settings.resolved(), &label_settings, context)?;
+    let dataset_list: Vec<_> = datasets_map.values().cloned().collect();
+    let datasets = Datasets::declare(&dataset_list)?;
+    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
+    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
+    let invariants =
+        Invariants::of_settings(settings.resolved(), labels, fragments, avoid_trap_links)?;
+
+    let checked_payload = payload.map(|value| Payload::of(value.clone(), &work));
+    invariants
+        .payloads()
+        .check(label, checked_payload.as_ref(), &work)?;
+
+    let run_tier = FetchTiers::run_tier(settings.resolved());
+    let (effective_tier, choice) = resolve_tier(&label_settings, label, run_tier, requested_tier)?;
+
+    Ok(EphemeralSetup {
+        parsed_url,
+        settings,
+        label_settings,
+        datasets,
+        invariants,
+        effective_tier,
+        choice,
+    })
+}
+
+pub(crate) struct StartedEphemeral {
+    pub(crate) run_id: RunId,
+    pub(crate) send_window: RunSendWindow,
+    pub(crate) run: Arc<CrawlRun>,
+    pub(crate) run_guard: EphemeralRunGuard,
+    pub(crate) opened: Opened,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "initializes synthetic ephemeral Run database state"
+)]
+fn build_ephemeral_initializer(
+    labels: BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    datasets: Datasets,
+    invariants: Invariants,
+    request_id: String,
+    url: String,
+    parsed_url: Url,
+    label: String,
+    (attempt_num, depth): (u32, u32),
+    effects: BTreeMap<String, PriorEffectAnswer>,
+    now: SystemTime,
+) -> goodfetch_engine::runs::Initialize {
+    Box::new(move |connection| {
+        invariants.record(connection)?;
+        Scope::widen(connection, &parsed_url)?;
+        labels::record(connection, &labels)?;
+        datasets.record(connection)?;
+        seed_synthetic_work_item(
+            connection,
+            &request_id,
+            &url,
+            &label,
+            depth,
+            attempt_num,
+            SYNTHETIC_LEASE_EPOCH,
+        )?;
+        if !effects.is_empty() {
+            seed_prior_effects(connection, &request_id, &url, &label, &effects, now)?;
+        }
+        Ok(())
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared ephemeral Run launcher for crawl.run_handler and crawl.run_hook"
+)]
+pub(crate) async fn start_ephemeral_run(
+    context: &CallContext,
+    crawls: &Crawls,
+    settings: &RunSettings,
+    labels: &BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    datasets: &Datasets,
+    invariants: &Invariants,
+    request_id: &str,
+    url: &str,
+    parsed_url: &Url,
+    label: &str,
+    (attempt_num, depth): (u32, u32),
+    effects: &BTreeMap<String, PriorEffectAnswer>,
+    attached_replay: Replayed,
+    operation: &str,
+) -> Result<StartedEphemeral, CallError> {
+    let request_ref = CrawlRequestRef {
+        id: request_id.to_owned(),
+        url: url.to_owned(),
+        label: label.to_owned(),
+    };
+    let egress = crawl_domain_policy(settings.resolved(), true)?;
+    let initialize = build_ephemeral_initializer(
+        labels.clone(),
+        datasets.clone(),
+        invariants.clone(),
+        request_id.to_owned(),
+        url.to_owned(),
+        parsed_url.clone(),
+        label.to_owned(),
+        (attempt_num, depth),
+        effects.clone(),
+        context.engine().clock().wall(),
+    );
+
+    let started = context
+        .runs()
+        .start(Start {
+            run_id: None,
+            tags: Tags::default(),
+            kind: RunKind::Crawl,
+            needs: Product::Foxhound,
+            inputs: BTreeMap::new(),
+            ended_by: EndedBy::Driver,
+            initialize: Some(initialize),
+            policy_version: settings.resolved().policy_version().map(str::to_owned),
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(settings.clone()),
+            detached: false,
+        })
+        .await
+        .map_err(start_error)?;
+
+    let parts: RunParts = match started {
+        Started::New(parts) => parts,
+        Started::Interrupted(_) | Started::Ended(_) => {
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("{operation} unexpectedly opened a non-new Run"),
+            ));
+        }
+    };
+    let run_id = parts.identity.id().clone();
+    let send_window = parts.send_window.clone();
+    context
+        .engine()
+        .recordings()
+        .attach(run_id.clone(), attached_replay);
+
+    let run = CrawlRun::of(
+        &parts,
+        context,
+        (Sinks::new(), settings.resolved()),
+        None,
+        &BTreeSet::new(),
+    );
+    let mut run_guard = EphemeralRunGuard::new(
+        run_id.clone(),
+        crawls.clone(),
+        context.engine().clone(),
+        send_window.clone(),
+        Arc::clone(&run),
+    );
+    let opened = crawls
+        .open(&run, egress, invariants.clone(), datasets.clone())
+        .await;
+    run_guard.mark_crawls_opened();
+    opened.staging.open(request_ref, SYNTHETIC_LEASE_EPOCH);
+
+    Ok(StartedEphemeral {
+        run_id,
+        send_window,
+        run,
+        run_guard,
+        opened,
+    })
+}
+
+pub(crate) struct EphemeralHandOver {
+    pub(crate) http_tier: goodfetch_fetch_tier::HttpTier,
+    pub(crate) hand_over: Arc<HandOver>,
+    pub(crate) handle_statuses: BTreeSet<u16>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared HTTP tier and HandOver builder for crawl.run_handler and crawl.run_hook"
+)]
+pub(crate) async fn build_ephemeral_hand_over(
+    run: &Arc<CrawlRun>,
+    context: &CallContext,
+    tiers: &FetchTiers,
+    opened: &Opened,
+    settings: &RunSettings,
+    label_settings: &LabelSettings,
+    label: &str,
+    request_id: &str,
+    parsed_url: &Url,
+    operation: &str,
+) -> Result<EphemeralHandOver, CallError> {
+    let run_id = run.identity().id().clone();
+    let http_tier = run
+        .build_http_tier(tiers, context, settings.resolved(), None)
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("{operation} failed to build HTTP tier: {error:?}"),
+            )
+        })?;
+    let of_run = delivery::run_hand_over(
+        run,
+        settings.resolved(),
+        Some(&http_tier),
+        (&opened.egress, Arc::new(opened.asking.clone())),
+    )
+    .await;
+    let run_encoding = settings.resolved().get::<Option<&str>>(&FETCH_ENCODING);
+    let run_content_types =
+        ContentTypes::of(settings.resolved().value(&CRAWL_CONTENT_TYPES)).unwrap_or_default();
+    let handle_statuses = label_settings.handle_statuses(label, &of_run.following.handled);
+    let second_copies = run
+        .admission(settings.resolved())
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("{operation} failed to build admission: {error}"),
+            )
+        })?
+        .ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("{operation}: Run closed before admission opened"),
+            )
+        })?
+        .second_copies();
+    let lease_check = Arc::new(StaticLeaseCheck {
+        request_id: request_id.to_owned(),
+        lease_epoch: SYNTHETIC_LEASE_EPOCH,
+        run_id,
+    });
+    let work = run.identity().metrics().counted_work();
+    let hand_over = Arc::new(HandOver {
+        of_run: Arc::clone(&of_run),
+        crawl_request: request_id.to_owned(),
+        lease_epoch: SYNTHETIC_LEASE_EPOCH,
+        domain_key: parsed_url.host_str().unwrap_or_default().to_owned(),
+        second_copies,
+        lease: lease_check,
+        fetch_admission: FetchAdmission::default(),
+        reserved_send: ReservedSend::default(),
+        page_check: label_settings.page_check(label).cloned(),
+        extractor: label_settings.extractor(label),
+        encoding: label_settings.encoding(label, run_encoding),
+        content_types: label_settings.content_types(label, &run_content_types),
+        handle_statuses: handle_statuses.clone(),
+        untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
+        capture: None,
+        kept_config: None,
+        kept_responses: None,
+        site_files: None,
+        conditional_revisit: None,
+        label_settings: label_settings.session_values(label),
+        secret_headers: BTreeMap::new(),
+        browser_stop: BrowserStop::default(),
+        browser_chain: BrowserChain::default(),
+        attempt_bytes: AttemptBytes::default(),
+        navigation_cancelled: None,
+        warc: None,
+    });
+    Ok(EphemeralHandOver {
+        http_tier,
+        hand_over,
+        handle_statuses,
+    })
+}
 
 /// The handler of `crawl.run_handler`.
 pub(crate) fn handler(crawls: Crawls, tiers: FetchTiers) -> Handler {
@@ -132,117 +524,26 @@ async fn run_handler(
         ),
     };
 
-    let parsed_url = Url::parse(&params.url).map_err(|error| {
-        CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!(
-                "`url` `{}` is not a valid absolute URL: {error}",
-                params.url
-            ),
-        )
-    })?;
-
-    // Validate payload presence against Label declaration: passing a payload
-    // for a Label that declares none is `payload_invalid` (ADR 0105, #1501).
-    if label_decl.payload.is_none() && params.payload.is_some() {
-        return Err(CallError::new(
-            &PAYLOAD_INVALID,
-            format!(
-                "The Label `{}` declares no Payload, so passing a payload is invalid.",
-                params.label
-            ),
-            &PayloadInvalidDetails {
-                label: params.label.clone(),
-                issues: Vec::new(),
-                limit: None,
-                size: None,
-                max_size: None,
-            },
-        ));
-    }
-
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: Some(Product::Foxhound),
-            project: None,
-            recipe: None,
-            settings: run_layer(&params.settings, &context)?,
-            origin: Some(RunOrigin::Settings),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, &context))?;
-
-    let work = context.runs().counted_work();
-    let label_settings = LabelSettings::of(&params.labels)?;
-    FetchTiers::check(settings.resolved(), &label_settings, &context)?;
-    let dataset_list: Vec<_> = params.datasets.values().cloned().collect();
-    let datasets = Datasets::declare(&dataset_list)?;
-    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
-    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
-    let invariants = Invariants::of_settings(
-        settings.resolved(),
+    let EphemeralSetup {
+        parsed_url,
+        settings,
+        label_settings,
+        datasets,
+        invariants,
+        effective_tier,
+        choice,
+    } = prepare_ephemeral_setup(
+        &context,
+        &params.url,
         &params.labels,
-        fragments,
-        avoid_trap_links,
-    )?;
-
-    let checked_payload = params
-        .payload
-        .as_ref()
-        .map(|value| Payload::of(value.clone(), &work));
-    invariants
-        .payloads()
-        .check(&params.label, checked_payload.as_ref(), &work)?;
-
-    // Resolve tier: default is `http`, or the Label's forced `fetch.tier`.
-    // Passing a `tier` other than a forced one fails `setting_invalid` naming
-    // `fetch.tier` (ADR 0105, #1501).
-    let run_tier = FetchTiers::run_tier(settings.resolved());
-    let (effective_tier, choice) = match label_settings.choose(&params.label, run_tier) {
-        Choosing::Forced(forced_choice) => {
-            if let Some(requested) = &params.tier
-                && requested != &forced_choice.tier
-            {
-                return Err(CallError::new(
-                    &SETTING_INVALID,
-                    format!(
-                        "Label `{}` forces `fetch.tier` to `{}`, so `tier: {}` cannot be used.",
-                        params.label,
-                        forced_choice.tier.as_str(),
-                        requested.as_str()
-                    ),
-                    &SettingInvalidDetails {
-                        key: FETCH_TIER.name.to_owned(),
-                        layer: Some(SettingsLayer::Run),
-                        reason: format!(
-                            "tier `{}` conflicts with forced `fetch.tier` `{}`",
-                            requested.as_str(),
-                            forced_choice.tier.as_str()
-                        ),
-                        limit: None,
-                        fix: Some(format!(
-                            "Omit `tier` or pass `tier: {}` to match the Label's forced `fetch.tier`.",
-                            forced_choice.tier.as_str()
-                        )),
-                    },
-                ));
-            }
-            (forced_choice.tier.clone(), forced_choice)
-        }
-        Choosing::Engine => {
-            let tier = params.tier.clone().unwrap_or(FetchTier::Http);
-            let choice = TierChoice {
-                tier: tier.clone(),
-                forced: None,
-            };
-            (tier, choice)
-        }
-    };
+        &params.datasets,
+        &params.label,
+        label_decl,
+        params.payload.as_ref(),
+        params.tier.as_ref(),
+        &params.settings,
+    )
+    .await?;
 
     // Open the Response recording (or an empty replay recording so no
     // secondary request reaches the network).
@@ -289,114 +590,37 @@ async fn run_handler(
         )
     };
 
-    // Start an ephemeral Run of its own with the crawl's Datasets, Labels,
-    // scope widened for the input URL, synthetic leased work item, and seeded
-    // prior Effect answers.
     let attempt_num = params.attempt.unwrap_or(1).max(1);
     let depth = params.depth.unwrap_or(0);
-    let request_ref = CrawlRequestRef {
-        id: request_id.clone(),
-        url: params.url.clone(),
-        label: params.label.clone(),
-    };
-    let egress = crawl_domain_policy(settings.resolved(), true)?;
-    let init_labels = params.labels.clone();
-    let init_datasets = datasets.clone();
-    let init_invariants = invariants.clone();
-    let init_request_id = request_id.clone();
-    let init_url = params.url.clone();
-    let init_parsed_url = parsed_url.clone();
-    let init_label = params.label.clone();
-    let init_effects = params.effects.clone();
-    let init_now = context.engine().clock().wall();
-
-    let started = context
-        .runs()
-        .start(Start {
-            run_id: None,
-            tags: Tags::default(),
-            kind: RunKind::Crawl,
-            needs: Product::Foxhound,
-            inputs: BTreeMap::new(),
-            ended_by: EndedBy::Driver,
-            initialize: Some(Box::new(move |connection| {
-                init_invariants.record(connection)?;
-                Scope::widen(connection, &init_parsed_url)?;
-                labels::record(connection, &init_labels)?;
-                init_datasets.record(connection)?;
-                seed_synthetic_work_item(
-                    connection,
-                    &init_request_id,
-                    &init_url,
-                    &init_label,
-                    depth,
-                    attempt_num,
-                    SYNTHETIC_LEASE_EPOCH,
-                )?;
-                seed_prior_effects(
-                    connection,
-                    &init_request_id,
-                    &init_url,
-                    &init_label,
-                    &init_effects,
-                    init_now,
-                )?;
-                Ok(())
-            })),
-            policy_version: settings.resolved().policy_version().map(str::to_owned),
-            weakened: Vec::new(),
-            binding: None,
-            clean_up_digest: None,
-            checkpoint_interval: None,
-            timeout: None,
-            settings: Some(settings.clone()),
-            detached: false,
-        })
-        .await
-        .map_err(start_error)?;
-
-    let parts: RunParts = match started {
-        Started::New(parts) => parts,
-        Started::Interrupted(_) | Started::Ended(_) => {
-            return Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                "crawl.run_handler unexpectedly opened a non-new Run",
-            ));
-        }
-    };
-    let run_id = parts.identity.id().clone();
-    let send_window = parts.send_window.clone();
     let attached_replay = if effective_tier == FetchTier::Browser {
         browser_replayed
     } else {
         base_replayed
     };
-    context
-        .engine()
-        .recordings()
-        .attach(run_id.clone(), attached_replay);
-
-    let run = CrawlRun::of(
-        &parts,
+    let StartedEphemeral {
+        run_id,
+        send_window,
+        run,
+        run_guard,
+        mut opened,
+    } = start_ephemeral_run(
         &context,
-        (Sinks::new(), settings.resolved()),
-        None,
-        &BTreeSet::new(),
-    );
-    let mut run_guard = EphemeralRunGuard::new(
-        run_id.clone(),
-        crawls.clone(),
-        context.engine().clone(),
-        send_window.clone(),
-        Arc::clone(&run),
-    );
+        &crawls,
+        &settings,
+        &params.labels,
+        &datasets,
+        &invariants,
+        &request_id,
+        &params.url,
+        &parsed_url,
+        &params.label,
+        (attempt_num, depth),
+        &params.effects,
+        attached_replay,
+        "crawl.run_handler",
+    )
+    .await?;
     send_window.record_effects().await;
-
-    let mut opened = crawls
-        .open(&run, egress, invariants.clone(), datasets.clone())
-        .await;
-    run_guard.mark_crawls_opened();
-    opened.staging.open(request_ref, SYNTHETIC_LEASE_EPOCH);
 
     let attempt_outcome = execute_attempt(
         &run,
@@ -431,7 +655,7 @@ async fn run_handler(
 /// or disconnect, [`Drop`] detaches the recording synchronously and spawns
 /// crawl/Run/effect cleanup on the engine's tracked `TaskOwner` so nothing
 /// leaks.
-struct EphemeralRunGuard {
+pub(crate) struct EphemeralRunGuard {
     run_id: RunId,
     crawls: Crawls,
     engine: EngineContext,
@@ -442,7 +666,7 @@ struct EphemeralRunGuard {
 }
 
 impl EphemeralRunGuard {
-    fn new(
+    pub(crate) fn new(
         run_id: RunId,
         crawls: Crawls,
         engine: EngineContext,
@@ -460,11 +684,11 @@ impl EphemeralRunGuard {
         }
     }
 
-    fn mark_crawls_opened(&mut self) {
+    pub(crate) fn mark_crawls_opened(&mut self) {
         self.crawls_opened = true;
     }
 
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         self.disarmed = true;
         if self.crawls_opened {
             self.crawls.close(&self.run_id).await;
@@ -502,21 +726,21 @@ impl Drop for EphemeralRunGuard {
 
 /// Cancel-safe and error-safe guard for the opened served or browser page of
 /// a `crawl.run_handler` attempt.
-struct PageGuard {
-    tiers: FetchTiers,
-    staging: Staging,
-    request_id: String,
-    lease_epoch: u64,
-    run_id: RunId,
-    session_id: SessionId,
-    page_id: PageId,
-    is_browser: bool,
-    context: CallContext,
-    disarmed: bool,
+pub(crate) struct PageGuard {
+    pub(crate) tiers: FetchTiers,
+    pub(crate) staging: Staging,
+    pub(crate) request_id: String,
+    pub(crate) lease_epoch: u64,
+    pub(crate) run_id: RunId,
+    pub(crate) session_id: SessionId,
+    pub(crate) page_id: PageId,
+    pub(crate) is_browser: bool,
+    pub(crate) context: CallContext,
+    pub(crate) disarmed: bool,
 }
 
 impl PageGuard {
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         self.disarmed = true;
         self.staging
             .clear_active_page(&self.request_id, self.lease_epoch);
@@ -596,80 +820,23 @@ async fn execute_attempt(
         body: None,
     };
 
-    let http_tier = run
-        .build_http_tier(tiers, context, settings.resolved(), None)
-        .await
-        .map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("crawl.run_handler failed to build HTTP tier: {error:?}"),
-            )
-        })?;
-
-    let of_run = delivery::run_hand_over(
+    let EphemeralHandOver {
+        http_tier,
+        hand_over,
+        handle_statuses,
+    } = build_ephemeral_hand_over(
         run,
-        settings.resolved(),
-        Some(&http_tier),
-        (&opened.egress, Arc::new(opened.asking.clone())),
+        context,
+        tiers,
+        opened,
+        settings,
+        label_settings,
+        label,
+        request_id,
+        &parsed_url,
+        "crawl.run_handler",
     )
-    .await;
-
-    let run_encoding = settings.resolved().get::<Option<&str>>(&FETCH_ENCODING);
-    let run_content_types =
-        ContentTypes::of(settings.resolved().value(&CRAWL_CONTENT_TYPES)).unwrap_or_default();
-    let handle_statuses = label_settings.handle_statuses(label, &of_run.following.handled);
-    let attempt_bytes = AttemptBytes::default();
-    let second_copies = run
-        .admission(settings.resolved())
-        .await
-        .map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("crawl.run_handler failed to build admission: {error}"),
-            )
-        })?
-        .ok_or_else(|| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                "crawl.run_handler: Run closed before admission opened",
-            )
-        })?
-        .second_copies();
-    let lease_check = Arc::new(StaticLeaseCheck {
-        request_id: request_id.to_owned(),
-        lease_epoch: SYNTHETIC_LEASE_EPOCH,
-        run_id: run_id.clone(),
-    });
-    let work = run.identity().metrics().counted_work();
-
-    let hand_over = Arc::new(HandOver {
-        of_run: Arc::clone(&of_run),
-        crawl_request: request_id.to_owned(),
-        lease_epoch: SYNTHETIC_LEASE_EPOCH,
-        domain_key: parsed_url.host_str().unwrap_or_default().to_owned(),
-        second_copies,
-        lease: lease_check,
-        fetch_admission: FetchAdmission::default(),
-        reserved_send: ReservedSend::default(),
-        page_check: label_settings.page_check(label).cloned(),
-        extractor: label_settings.extractor(label),
-        encoding: label_settings.encoding(label, run_encoding),
-        content_types: label_settings.content_types(label, &run_content_types),
-        handle_statuses: handle_statuses.clone(),
-        untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
-        capture: None,
-        kept_config: None,
-        kept_responses: None,
-        site_files: None,
-        conditional_revisit: None,
-        label_settings: label_settings.session_values(label),
-        secret_headers: BTreeMap::new(),
-        browser_stop: BrowserStop::default(),
-        browser_chain: BrowserChain::default(),
-        attempt_bytes,
-        navigation_cancelled: None,
-        warc: None,
-    });
+    .await?;
     let _attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
 
     let (page_id, response, initial_escalated, is_browser) = if effective_tier == FetchTier::Browser
@@ -1362,9 +1529,11 @@ fn convert_staged_write(write: &StagedWrite) -> StagedKeyValueWrite {
     }
 }
 
-type DecodedSavedResponse = (u16, Vec<(String, String)>, Bytes);
+pub(crate) type DecodedSavedResponse = (u16, Vec<(String, String)>, Bytes);
 
-fn decode_saved_response(saved: &SavedResponse) -> Result<DecodedSavedResponse, CallError> {
+pub(crate) fn decode_saved_response(
+    saved: &SavedResponse,
+) -> Result<DecodedSavedResponse, CallError> {
     let body = if let Some(b64) = &saved.body_base64 {
         let decoded = BASE64.decode(b64.as_bytes()).map_err(|error| {
             CallError::protocol(
@@ -1391,7 +1560,7 @@ fn decode_saved_response(saved: &SavedResponse) -> Result<DecodedSavedResponse, 
     Ok((saved.status, headers, body))
 }
 
-async fn open_handler_replay(
+pub(crate) async fn open_handler_replay(
     recording: Option<&goodfetch_protocol::run::Recording>,
     recording_bytes: Option<&str>,
     settings: &goodfetch_engine::settings::Resolved,
@@ -1412,7 +1581,7 @@ async fn open_handler_replay(
     Ok(context.engine().empty_replay())
 }
 
-fn seed_synthetic_work_item(
+pub(crate) fn seed_synthetic_work_item(
     connection: &Connection,
     id: &str,
     url: &str,
@@ -1484,10 +1653,10 @@ fn seed_prior_effects(
 }
 
 #[derive(Debug)]
-struct StaticLeaseCheck {
-    request_id: String,
-    lease_epoch: u64,
-    run_id: goodfetch_protocol::run::RunId,
+pub(crate) struct StaticLeaseCheck {
+    pub(crate) request_id: String,
+    pub(crate) lease_epoch: u64,
+    pub(crate) run_id: goodfetch_protocol::run::RunId,
 }
 
 impl LeaseCheck for StaticLeaseCheck {

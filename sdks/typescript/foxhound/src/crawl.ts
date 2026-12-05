@@ -7,6 +7,7 @@
 // through its `CrawlContext`.
 import {
   HookDuplicateError,
+  ValueInvalidError,
   type CallOptions,
   type JSONObject,
   type JSONSchema,
@@ -50,6 +51,7 @@ import {
   DatasetKeyInvalidError,
   DatasetUnknownError,
   HookIneffectiveError,
+  HookUnknownError,
   LabelDuplicateError,
   LabelUnhandledError,
   LabelUnknownError,
@@ -1423,6 +1425,170 @@ export function runHandlerDeclaration(
     datasets,
     datasetHandles: datasetsIn(crawl),
   };
+}
+
+/**
+ * Validates that `hookName` belongs to `crawl`, resolves its target Label and
+ * optional Dataset, and returns wire declarations for `crawl.run_hook`
+ * (ADRs 0104 and 0105).
+ */
+export function runHookDeclaration(
+  crawl: Crawl,
+  hookName: string,
+  label: Label<object | undefined> | undefined,
+  dataset: Dataset<object, unknown> | undefined,
+): {
+  readonly label: Label<object | undefined>;
+  readonly labelName: string;
+  readonly datasetName: string | undefined;
+  readonly labels: Readonly<Record<string, LabelDeclaration>>;
+  readonly datasets: Readonly<Record<string, DatasetDeclaration>>;
+  readonly hooks: readonly CrawlHookDeclaration[];
+  readonly datasetHandles: ReadonlyMap<string, Dataset<object, unknown>>;
+} {
+  const declared = declarationOf(crawl);
+  const hooks = declared.hooks ?? [];
+  const target = hookIn(crawl, hookName);
+  if (target === undefined) {
+    const closest = closestHookName(
+      hookName,
+      hooks.map((item) => item.name),
+    );
+    const message =
+      closest === undefined
+        ? `the Crawl holds no Hook named \`${hookName}\` (the Crawl declares no Hooks)`
+        : `the Crawl holds no Hook named \`${hookName}\`; did you mean \`${closest}\`?`;
+    const fix =
+      closest === undefined
+        ? "Declare a Hook on the Crawl before calling `runHook`."
+        : `Pass \`${closest}\` or name the Hook explicitly with \`{ name: ... }\`.`;
+    throw new HookUnknownError(message, {
+      fix,
+      details: { hook: hookName, closest: closest ?? null },
+    });
+  }
+
+  const labelNames = Object.keys(declared.labels ?? {});
+  const scopedLabels = target.wire.labels ?? undefined;
+  let labelName: string;
+  let resolvedLabel: Label<object | undefined>;
+  if (label !== undefined) {
+    labelName = declaredIn(crawl, label);
+    if (scopedLabels !== undefined && !scopedLabels.includes(labelName)) {
+      throw new ValueInvalidError(
+        `Hook \`${hookName}\` is scoped to Labels ${JSON.stringify(scopedLabels)}, not \`${labelName}\`.`,
+        {
+          fix: "Pass a Label that this Hook is scoped to.",
+          details: { field: "label", hook: hookName, label: labelName },
+        },
+      );
+    }
+    resolvedLabel = label;
+  } else if (scopedLabels !== undefined && scopedLabels.length === 1) {
+    const only = scopedLabels[0];
+    const handle = only === undefined ? undefined : labelNamed(crawl, only);
+    if (only === undefined || handle === undefined) {
+      throw new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
+        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+        details: { field: "label", hook: hookName },
+      });
+    }
+    labelName = only;
+    resolvedLabel = handle;
+  } else if (labelNames.length === 1) {
+    const only = labelNames[0];
+    const handle = only === undefined ? undefined : labelNamed(crawl, only);
+    if (only === undefined || handle === undefined) {
+      throw new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
+        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+        details: { field: "label", hook: hookName },
+      });
+    }
+    labelName = only;
+    resolvedLabel = handle;
+  } else {
+    throw new ValueInvalidError(
+      `\`runHook\` for \`${hookName}\` requires \`label\` when multiple or no Labels match.`,
+      {
+        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+        details: { field: "label", hook: hookName },
+      },
+    );
+  }
+
+  const datasetHandles = datasetsIn(crawl);
+  const declaredDatasetNames = [...datasetHandles.keys()];
+  const scopedDatasets = target.wire.datasets ?? undefined;
+  let datasetName: string | undefined;
+  if (dataset !== undefined) {
+    if (datasetHandles.get(dataset.name) !== dataset) {
+      throw datasetUnknown(dataset, declaredDatasetNames);
+    }
+    if (scopedDatasets !== undefined && !scopedDatasets.includes(dataset.name)) {
+      throw new ValueInvalidError(
+        `Hook \`${hookName}\` is scoped to Datasets ${JSON.stringify(scopedDatasets)}, not \`${dataset.name}\`.`,
+        {
+          fix: "Pass a Dataset that this Hook is scoped to.",
+          details: { field: "dataset", hook: hookName, dataset: dataset.name },
+        },
+      );
+    }
+    datasetName = dataset.name;
+  } else if (target.wire.stage === "before_record_commit") {
+    if (scopedDatasets !== undefined && scopedDatasets.length === 1) {
+      datasetName = scopedDatasets[0];
+    } else if (declaredDatasetNames.length === 1) {
+      datasetName = declaredDatasetNames[0];
+    }
+  }
+
+  const datasets: Record<string, DatasetDeclaration> = {};
+  for (const ds of declared.datasets ?? []) {
+    datasets[ds.name] = ds;
+  }
+  return {
+    label: resolvedLabel,
+    labelName,
+    datasetName,
+    labels: declared.labels ?? {},
+    datasets,
+    hooks,
+    datasetHandles,
+  };
+}
+
+function closestHookName(asked: string, candidates: readonly string[]): string | undefined {
+  let best: { readonly edits: number; readonly name: string } | undefined;
+  for (const candidate of candidates) {
+    const edits = editDistance(asked, candidate);
+    if (
+      best === undefined ||
+      edits < best.edits ||
+      (edits === best.edits && candidate < best.name)
+    ) {
+      best = { edits, name: candidate };
+    }
+  }
+  return best?.name;
+}
+
+function editDistance(left: string, right: string): number {
+  const rightChars = Array.from(right);
+  let previous = Array.from({ length: rightChars.length + 1 }, (_, column) => column);
+  for (const [row, leftChar] of Array.from(left).entries()) {
+    const current = [row + 1];
+    for (const [column, rightChar] of rightChars.entries()) {
+      current.push(
+        Math.min(
+          (previous[column] ?? 0) + (leftChar === rightChar ? 0 : 1),
+          (current[column] ?? 0) + 1,
+          (previous[column + 1] ?? 0) + 1,
+        ),
+      );
+    }
+    previous = current;
+  }
+  return previous[rightChars.length] ?? 0;
 }
 
 /** Whether `label` declares a Payload schema. */

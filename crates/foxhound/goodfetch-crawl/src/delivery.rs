@@ -176,12 +176,16 @@ use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuc
 use goodfetch_protocol::foxhound::progress::{HELD_DOMAINS, InFlightPhase, InFlightRequest};
 
 mod attempt;
-pub(crate) use attempt::status_failure;
+pub(crate) use attempt::{
+    hook_raised_failure, invalid_hook_change_failure, status_failure, unexpected_ending_failure,
+    validate_before_request_headers,
+};
 mod document_answer;
 mod failure;
 mod merged;
 
-use failure::{AttemptFailure, RETRY_AFTER_FIX, Why, kept_failure, retried_or_failed};
+pub(crate) use failure::AttemptFailure;
+use failure::{RETRY_AFTER_FIX, Why, kept_failure, retried_or_failed};
 mod pages;
 mod politeness;
 mod watch;

@@ -614,6 +614,17 @@ mod tests {
         assert_eq!(candidate.failures, 1);
     }
 
+    fn find_archives(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                find_archives(&path, out);
+            } else if path.to_string_lossy().ends_with(".tar.gz") {
+                out.push(path);
+            }
+        }
+    }
+
     /// N-03: bounded `MonthAndPrevious` window skips archives older than two
     /// months while `ScanWindow::All` (`--all`) includes them.
     #[test]
@@ -641,16 +652,6 @@ mod tests {
 
         // Move the ingested archive into an older month folder (2024/01) so
         // only ScanWindow::All reads it when scanning as of 2026-12-05.
-        fn find_archives(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    find_archives(&path, out);
-                } else if path.to_string_lossy().ends_with(".tar.gz") {
-                    out.push(path);
-                }
-            }
-        }
         let runs_dir = store.join("runs");
         let mut archives = Vec::new();
         find_archives(&runs_dir, &mut archives);

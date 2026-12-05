@@ -1132,7 +1132,10 @@ fn t3_run_sh_run_phase_emits_deferred_records_meta_and_honors_fuzz_checkpoint_co
     let rec: serde_json::Value = serde_json::from_str(defer_text.trim()).expect("valid JSONL");
     assert_eq!(rec["kind"], "phase-checkpoint");
     assert_eq!(rec["phase"], "fuzz-32");
-    assert_eq!(rec["extra_env"], "GOODFETCH_FUZZ_MODE=deep");
+    assert_eq!(
+        rec["extra_env"],
+        "GOODFETCH_FUZZ_MODE=deep\nGOODFETCH_FUZZ_TARGET_SECONDS=1800"
+    );
 
     let nt = invoke_run_phase(&fx, "nextest-t3", &[]);
     assert!(
@@ -1353,6 +1356,10 @@ fn t3_run_sh_closes_fd8_lock_before_spawning_scheduler() {
         &fd8_xtask,
         &format!(
             "#!/usr/bin/env bash\n\
+             if [[ $1 == quarantine ]]; then\n\
+               printf '{{\"nextest\":[],\"vitest\":[],\"playwright\":[],\"pytest\":[]}}\\n'\n\
+               exit 0\n\
+             fi\n\
              if [[ $1 == gate && $2 == t3 && $3 == schedule ]]; then\n\
                if [[ -e /proc/$$/fd/8 ]]; then\n\
                  printf 'LEAKED\\n' >\"{marker}\"\n\

@@ -1309,6 +1309,49 @@ mod tests {
         );
     }
 
+    fn legacy_startup_cache_store(
+        driver_sha: &str,
+        engine_sha: &str,
+        fp: &HostFingerprint,
+    ) -> CacheStore {
+        CacheStore {
+            schema_version: SCHEMA_VERSION,
+            next_seq: 3,
+            commit_targets: vec![CommitTargetRecord {
+                commit: "1111111111111111111111111111111111111111".to_owned(),
+                target: "goodfetch-collie/startup".to_owned(),
+                tree_position: TreePosition::Head,
+                fingerprint: fp.clone(),
+                gungraun_jsonl: "{\"id\":\"clean-commit-startup\"}\n".to_owned(),
+                last_used_seq: 1,
+            }],
+            commit_sides: Vec::new(),
+            head_executables: vec![
+                HeadExecutableRecord {
+                    target: "goodfetch-collie/startup".to_owned(),
+                    exe_sha256: driver_sha.to_owned(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"stale-collie-startup\"}\n".to_owned(),
+                    last_used_seq: 2,
+                },
+                HeadExecutableRecord {
+                    target: "goodfetch-foxhound/startup".to_owned(),
+                    exe_sha256: driver_sha.to_owned(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"stale-foxhound-startup\"}\n".to_owned(),
+                    last_used_seq: 2,
+                },
+                HeadExecutableRecord {
+                    target: "goodfetch-engine/instructions".to_owned(),
+                    exe_sha256: engine_sha.to_owned(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"valid-engine\"}\n".to_owned(),
+                    last_used_seq: 3,
+                },
+            ],
+        }
+    }
+
     /// Proof #1 (`#4474` N-01): startup binary-benchmark drivers invoke external
     /// `CARGO_BIN_EXE_*` binaries and `hello.jsonl` fixtures, so keeping the
     /// bench driver bytes identical while changing the tested binary or fixture
@@ -1334,42 +1377,7 @@ mod tests {
 
         // Seed a legacy v3 store containing startup head_executables entries
         // alongside a normal head_executables entry and a clean-commit startup entry.
-        let legacy = CacheStore {
-            schema_version: SCHEMA_VERSION,
-            next_seq: 3,
-            commit_targets: vec![CommitTargetRecord {
-                commit: "1111111111111111111111111111111111111111".to_owned(),
-                target: "goodfetch-collie/startup".to_owned(),
-                tree_position: TreePosition::Head,
-                fingerprint: fp.clone(),
-                gungraun_jsonl: "{\"id\":\"clean-commit-startup\"}\n".to_owned(),
-                last_used_seq: 1,
-            }],
-            commit_sides: Vec::new(),
-            head_executables: vec![
-                HeadExecutableRecord {
-                    target: "goodfetch-collie/startup".to_owned(),
-                    exe_sha256: driver_sha.clone(),
-                    fingerprint: fp.clone(),
-                    gungraun_jsonl: "{\"id\":\"stale-collie-startup\"}\n".to_owned(),
-                    last_used_seq: 2,
-                },
-                HeadExecutableRecord {
-                    target: "goodfetch-foxhound/startup".to_owned(),
-                    exe_sha256: driver_sha.clone(),
-                    fingerprint: fp.clone(),
-                    gungraun_jsonl: "{\"id\":\"stale-foxhound-startup\"}\n".to_owned(),
-                    last_used_seq: 2,
-                },
-                HeadExecutableRecord {
-                    target: "goodfetch-engine/instructions".to_owned(),
-                    exe_sha256: engine_sha.clone(),
-                    fingerprint: fp.clone(),
-                    gungraun_jsonl: "{\"id\":\"valid-engine\"}\n".to_owned(),
-                    last_used_seq: 3,
-                },
-            ],
-        };
+        let legacy = legacy_startup_cache_store(&driver_sha, &engine_sha, &fp);
         save_store(&cache_path, &legacy).unwrap();
 
         // Mutate CARGO_BIN_EXE_* and hello.jsonl while leaving driver bytes unchanged.

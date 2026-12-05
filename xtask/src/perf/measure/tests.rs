@@ -681,15 +681,9 @@ fn move_tree_rejects_empty_git_dir_without_detaching_parent_repo() {
     assert_eq!(parent_branch_after.trim(), parent_branch_before.trim());
 }
 
-/// Proof #1 (`#4474` N-01): `hash_head_executables_from_messages` excludes
-/// `goodfetch-collie/startup` and `goodfetch-foxhound/startup`, and
-/// `plan_head_jobs` forces a cache MISS on a startup bench even when the
-/// driver executable bytes are unchanged and a legacy `head_executables`
-/// record exists in `perf-reference-cache.json`.
-#[test]
-fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
-    let temp = tempfile::tempdir().expect("invariant: tempdir");
-    let root = temp.path();
+fn build_proof1_startup_fixture(root: &Path) -> (Vec<metadata::Package>, PathBuf, String) {
+    use std::fmt::Write as _;
+
     let collie_src = root.join("crates/goodfetch-collie/benches/startup.rs");
     let foxhound_src = root.join("crates/foxhound/goodfetch-foxhound/benches/startup.rs");
     let engine_src = root.join("crates/goodfetch-engine/benches/instructions.rs");
@@ -732,12 +726,7 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
         }
     ]))
     .expect("deserialize packages");
-    let targets = vec![
-        "goodfetch-collie/startup".to_owned(),
-        "goodfetch-foxhound/startup".to_owned(),
-        "goodfetch-engine/instructions".to_owned(),
-    ];
-    let stdout = [
+    let messages = [
         serde_json::json!({
             "reason": "compiler-artifact",
             "executable": collie_driver,
@@ -753,10 +742,64 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
             "executable": engine_exe,
             "target": { "name": "instructions", "kind": ["bench"], "src_path": engine_src }
         }),
-    ]
-    .iter()
-    .map(|v| format!("{v}\n"))
-    .collect::<String>();
+    ];
+    let mut stdout = String::new();
+    for entry in &messages {
+        writeln!(stdout, "{entry}").expect("write compiler-artifact json line");
+    }
+    (packages, collie_driver, stdout)
+}
+
+fn write_proof1_legacy_cache(
+    cache_path: &Path,
+    driver_sha: &str,
+    engine_sha: &str,
+    fp: &HostFingerprint,
+) {
+    let legacy_json = serde_json::json!({
+        "schema_version": reference_cache::SCHEMA_VERSION,
+        "next_seq": 2,
+        "commit_targets": [],
+        "commit_sides": [],
+        "head_executables": [
+            {
+                "target": "goodfetch-collie/startup",
+                "exe_sha256": driver_sha,
+                "fingerprint": fp,
+                "gungraun_jsonl": "{\"id\":\"stale-startup\"}\n",
+                "last_used_seq": 1
+            },
+            {
+                "target": "goodfetch-engine/instructions",
+                "exe_sha256": engine_sha,
+                "fingerprint": fp,
+                "gungraun_jsonl": "{\"id\":\"cached-engine\"}\n",
+                "last_used_seq": 2
+            }
+        ]
+    });
+    std::fs::write(
+        cache_path,
+        serde_json::to_vec_pretty(&legacy_json).expect("serialize legacy cache"),
+    )
+    .expect("write legacy cache");
+}
+
+/// Proof #1 (`#4474` N-01): `hash_head_executables_from_messages` excludes
+/// `goodfetch-collie/startup` and `goodfetch-foxhound/startup`, and
+/// `plan_head_jobs` forces a cache MISS on a startup bench even when the
+/// driver executable bytes are unchanged and a legacy `head_executables`
+/// record exists in `perf-reference-cache.json`.
+#[test]
+fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let root = temp.path();
+    let (packages, collie_driver, stdout) = build_proof1_startup_fixture(root);
+    let targets = vec![
+        "goodfetch-collie/startup".to_owned(),
+        "goodfetch-foxhound/startup".to_owned(),
+        "goodfetch-engine/instructions".to_owned(),
+    ];
 
     let hashes = hash_head_executables_from_messages(&packages, root, &targets, stdout.as_bytes())
         .expect("hashing messages");
@@ -785,33 +828,7 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
         ..HostFingerprint::default()
     };
     let driver_sha = reference_cache::sha256_file(&collie_driver).expect("hash driver");
-    let legacy_json = serde_json::json!({
-        "schema_version": reference_cache::SCHEMA_VERSION,
-        "next_seq": 2,
-        "commit_targets": [],
-        "commit_sides": [],
-        "head_executables": [
-            {
-                "target": "goodfetch-collie/startup",
-                "exe_sha256": driver_sha,
-                "fingerprint": fp,
-                "gungraun_jsonl": "{\"id\":\"stale-startup\"}\n",
-                "last_used_seq": 1
-            },
-            {
-                "target": "goodfetch-engine/instructions",
-                "exe_sha256": engine_sha,
-                "fingerprint": fp,
-                "gungraun_jsonl": "{\"id\":\"cached-engine\"}\n",
-                "last_used_seq": 2
-            }
-        ]
-    });
-    std::fs::write(
-        &cache_path,
-        serde_json::to_vec_pretty(&legacy_json).expect("serialize legacy cache"),
-    )
-    .expect("write legacy cache");
+    write_proof1_legacy_cache(&cache_path, &driver_sha, &engine_sha, &fp);
 
     let mut plan_hashes = BTreeMap::new();
     plan_hashes.insert("goodfetch-collie/startup".to_owned(), driver_sha);

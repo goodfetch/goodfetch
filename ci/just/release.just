@@ -175,9 +175,9 @@ warm:
 fuzz-nightly ref="origin/main":
     ci/fuzz-nightly.sh {{ ref }}
 
-# The daily Feature and Journey reports (ADRs 0063 and 0072), from the
-# server's cron on `main`'s head while the hosted workflows are off (ADR
-# 0135): every runner's listings on this build, then `xtask features report`
+# The Feature and Journey reports (ADRs 0063 and 0072), run by hand on
+# `main`'s head while the hosted workflows are off (zero server test crons;
+# ADR 0135's note of 2026-11-26): every runner's listings on this build, then `xtask features report`
 # at the gate of `milestone`, the milestone whose owner test comes next, and
 # `xtask journeys report` with that owner test's "Journeys to try", both from
 # `main`'s latest Release run in the results store checked out at `store`.

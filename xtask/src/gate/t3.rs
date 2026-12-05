@@ -401,6 +401,16 @@ pub(crate) enum Command {
     /// Plans or executes the `T3` phase DAG (`serial`, `lanes`, or `lanes-fold`
     /// with `PR-E` `fuzz-run` fold; ADR 0135 / ADR 0067, spec W2-D).
     Schedule(super::t3_sched::ScheduleArguments),
+    /// Emits a canonical `manifest.json` in `target/t3-junit/` listing merged
+    /// runner XMLs while excluding `raw-attempts/` (`F-06`).
+    WriteJunitManifest {
+        /// JUnit root directory (`target/t3-junit`).
+        #[arg(long)]
+        junit_dir: PathBuf,
+        /// Overall exit status recorded in the manifest.
+        #[arg(long, default_value_t = 0)]
+        exit_status: i32,
+    },
 }
 
 /// Companion advisory lock filename for `t3-state.json` RMW serialization (`N-09`).
@@ -621,6 +631,13 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         }
         Command::Schedule(args) => {
             return super::t3_sched::run_schedule(&args, environment);
+        }
+        Command::WriteJunitManifest {
+            junit_dir,
+            exit_status,
+        } => {
+            let resolved = environment.path(&junit_dir);
+            crate::junit::manifest::write_canonical_t3_manifest(&resolved, exit_status)?;
         }
     }
     Ok(ExitCode::SUCCESS)

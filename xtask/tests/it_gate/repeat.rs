@@ -459,17 +459,18 @@ fn until_red_uses_native_nextest_stress_count_with_fail_fast() {
 /// `--randomly-seed`, does NOT clamp `-n` to raw selected ID count before `20x`
 /// expansion, and executes 1 unparametrized + 1 parametrized ID x 20 = 40 cases.
 #[cfg(unix)]
-#[test]
-fn h2a_repeat_pytest_xdist_loadgroup_shared_seed_and_no_raw_id_clamp() {
+fn write_h2a_pytest_fixture(
+    dir: &std::path::Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use std::process::Command;
 
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
-    let dir = tempfile::tempdir().unwrap();
-    let test_file = dir.path().join("test_h2a_proof.py");
+    let test_file = dir.join("test_h2a_proof.py");
     std::fs::write(
         &test_file,
         r#"import pytest
@@ -485,14 +486,12 @@ def test_param(label: str) -> None:
 "#,
     )
     .unwrap();
-
     let real_uv = Command::new("which").arg("uv").output().expect("locate uv");
     assert!(real_uv.status.success(), "uv must be on PATH");
     let real_uv_path = String::from_utf8_lossy(&real_uv.stdout).trim().to_owned();
-
-    let uv_log = dir.path().join("uv-args.log");
-    let junit_out = dir.path().join("pytest-h2a.xml");
-    let bin_dir = dir.path().join("bin");
+    let uv_log = dir.join("uv-args.log");
+    let junit_out = dir.join("pytest-h2a.xml");
+    let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let stand_in_uv = bin_dir.join("uv");
     std::fs::write(
@@ -513,6 +512,20 @@ exec '{}' "$@" --junitxml='{}'
     )
     .unwrap();
     std::fs::set_permissions(&stand_in_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (test_file, bin_dir, uv_log, junit_out)
+}
+
+#[cfg(unix)]
+#[test]
+fn h2a_repeat_pytest_xdist_loadgroup_shared_seed_and_no_raw_id_clamp() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().unwrap();
+    let (test_file, bin_dir, uv_log, junit_out) = write_h2a_pytest_fixture(dir.path());
 
     let xtask_bin = env!("CARGO_BIN_EXE_xtask");
     let path_env = format!(

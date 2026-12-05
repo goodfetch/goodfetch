@@ -1036,6 +1036,44 @@ impl SystemdPhaseRunner {
         ));
         output::line(&format!("Timings JSONL: {}", self.timings_file.display()));
     }
+    fn snapshot_and_record_phase_env(
+        &self,
+        request: &StepExecutionRequest,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+    ) {
+        snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir);
+        let order_seed = request
+            .node
+            .env_overrides
+            .iter()
+            .find_map(|(k, v)| (k == "GOODFETCH_ORDER_SEED").then_some(v.as_str()))
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .or_else(|| {
+                std::env::var("GOODFETCH_ORDER_SEED")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+            });
+        let detect_async_leaks = request
+            .node
+            .env_overrides
+            .iter()
+            .find_map(|(k, v)| (k == "GOODFETCH_DETECT_ASYNC_LEAKS").then_some(v.as_str()))
+            .and_then(parse_bool_flag)
+            .or_else(|| {
+                std::env::var("GOODFETCH_DETECT_ASYNC_LEAKS")
+                    .ok()
+                    .and_then(|raw| parse_bool_flag(&raw))
+            });
+        write_phase_env_json(
+            &self.junit_dir.join(&spec.name),
+            &grant.cpus.format_spec(),
+            &grant.memory_high.systemd_value(),
+            order_seed,
+            detect_async_leaks,
+        );
+    }
+
     fn log_phase_start(
         spec: &T3NodeSpec,
         grant: &ResolvedNodeGrant,
@@ -1126,24 +1164,7 @@ impl PhaseRunner for SystemdPhaseRunner {
             let _ = std::fs::remove_dir_all(self.target_root.join("stress-base"));
         }
         if spec.name != "junit-scan" {
-            snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir);
-            let order_seed = request
-                .node
-                .env_overrides
-                .iter()
-                .find_map(|(k, v)| (k == "GOODFETCH_ORDER_SEED").then_some(v.as_str()))
-                .and_then(|raw| raw.parse::<u64>().ok())
-                .or_else(|| {
-                    std::env::var("GOODFETCH_ORDER_SEED")
-                        .ok()
-                        .and_then(|raw| raw.parse::<u64>().ok())
-                });
-            write_phase_env_json(
-                &self.junit_dir.join(&spec.name),
-                &grant.cpus.format_spec(),
-                &grant.memory_high.systemd_value(),
-                order_seed,
-            );
+            self.snapshot_and_record_phase_env(request, spec, grant);
         }
         let elapsed_secs = started.elapsed().as_secs();
         let end_utc = utc_now_iso();
@@ -1617,15 +1638,25 @@ pub(super) fn snapshot_phase_junit_files(
     }
 }
 
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// Persists `<t3_junit_dir>/<phase>/phase-env.json` with the phase's
-/// authoritative cgroup CPU/memory limits and optional `order_seed`, preserving
-/// any `order_seed` or inner enforced `cpu_quota` / `memory_high` already
+/// authoritative cgroup CPU/memory limits, optional `order_seed`, and
+/// `detect_async_leaks` (`F-11`), preserving any `order_seed`,
+/// `detect_async_leaks`, or inner enforced `cpu_quota` / `memory_high` already
 /// recorded by the phase (for example `constrained-shuffled`).
 pub(super) fn write_phase_env_json(
     phase_junit_dir: &Path,
     allowed_cpus: &str,
     memory_high: &str,
     order_seed: Option<u64>,
+    detect_async_leaks: Option<bool>,
 ) {
     let env_path = phase_junit_dir.join("phase-env.json");
     let existing = std::fs::read_to_string(&env_path)
@@ -1644,13 +1675,17 @@ pub(super) fn write_phase_env_json(
             memory_high: prev.memory_high.or(grant_mem),
             cpu_quota: prev.cpu_quota,
             order_seed: order_seed.or(prev.order_seed),
+            detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
         }
     } else {
+        let prev_order = existing.as_ref().and_then(|env| env.order_seed);
+        let prev_leaks = existing.as_ref().and_then(|env| env.detect_async_leaks);
         crate::phase_env::PhaseEnv {
             allowed_cpus: grant_cpus,
             memory_high: grant_mem,
             cpu_quota: None,
-            order_seed: order_seed.or_else(|| existing.and_then(|env| env.order_seed)),
+            order_seed: order_seed.or(prev_order),
+            detect_async_leaks: prev_leaks.or(detect_async_leaks),
         }
     };
     if std::fs::create_dir_all(phase_junit_dir).is_ok()
@@ -1983,6 +2018,7 @@ pub(super) fn run_schedule_cli(
     } else {
         summary.first_red_status.unwrap_or(0)
     };
+    write_t3_junit_manifest_best_effort(&executor.runner.junit_dir, verdict);
     executor.runner.print_summary_table(verdict);
     if !summary.red.is_empty() {
         let failed: Vec<String> = summary
@@ -1996,6 +2032,14 @@ pub(super) fn run_schedule_cli(
         ));
     }
     Ok(exit_code_from_status(verdict))
+}
+
+fn write_t3_junit_manifest_best_effort(junit_dir: &Path, verdict: i32) {
+    if let Err(err) = crate::junit::manifest::write_canonical_t3_manifest(junit_dir, verdict) {
+        output::error(&format!(
+            "warning: failed to write canonical T3 JUnit manifest: {err:#}"
+        ));
+    }
 }
 
 fn build_systemd_runner(

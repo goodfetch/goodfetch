@@ -28,7 +28,7 @@ const FIRST_LINES: usize = 15;
 const LISTED_AT_MOST: usize = 100;
 
 /// The line test support prints when it creates a test's seed.
-const SEED_PREFIX: &str = "goodfetch-test-seed=";
+pub(crate) const SEED_PREFIX: &str = "goodfetch-test-seed=";
 
 /// `xtask junit-summary`'s arguments.
 #[derive(clap::Args)]
@@ -214,6 +214,44 @@ fn seeds(case: &TestCase) -> Vec<&str> {
     seeds
 }
 
+/// Extracts the first `goodfetch-test-seed=<u64>` value from a JUnit test case's
+/// captured output, failure text, or failure message (`F-04`).
+pub(crate) fn extract_test_seed(case: &TestCase) -> Option<u64> {
+    if let Some(exact) = seeds(case)
+        .into_iter()
+        .find_map(|line| line.strip_prefix(SEED_PREFIX)?.parse::<u64>().ok())
+    {
+        return Some(exact);
+    }
+    let failure_text = case
+        .first_failure
+        .as_ref()
+        .map_or("", |failure| failure.text.as_str());
+    let failure_message = case
+        .first_failure
+        .as_ref()
+        .and_then(|failure| failure.message.as_deref())
+        .unwrap_or("");
+    extract_test_seed_from_text(&case.output)
+        .or_else(|| extract_test_seed_from_text(failure_text))
+        .or_else(|| extract_test_seed_from_text(failure_message))
+}
+
+fn extract_test_seed_from_text(text: &str) -> Option<u64> {
+    let mut rest = text;
+    while let Some(idx) = rest.find(SEED_PREFIX) {
+        let after = &rest[idx + SEED_PREFIX.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty()
+            && let Ok(seed) = digits.parse::<u64>()
+        {
+            return Some(seed);
+        }
+        rest = after;
+    }
+    None
+}
+
 /// The failure's first lines: its message, unless its text's first line
 /// already says it, then its text, without the common indent.
 fn first_lines(case: &TestCase) -> Vec<String> {
@@ -263,4 +301,55 @@ fn fence(lines: &[String]) -> String {
         .max()
         .unwrap_or(0);
     "`".repeat((longest + 1).max(3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_test_seed;
+    use crate::junit::{Ending, Failure, TestCase};
+
+    fn case_with(output: &str, msg: Option<&str>, text: &str) -> TestCase {
+        TestCase {
+            test: "pkg::it seeded".to_owned(),
+            suite: "pkg::it".to_owned(),
+            classname: String::new(),
+            ending: Ending::Failed,
+            failures: 1,
+            duration_seconds: 0.01,
+            first_failure: Some(Failure {
+                message: msg.map(str::to_owned),
+                text: text.to_owned(),
+            }),
+            output: output.to_owned(),
+            stdout: output.to_owned(),
+        }
+    }
+
+    #[test]
+    fn extract_test_seed_reads_from_output_failure_text_and_message() {
+        assert_eq!(
+            extract_test_seed(&case_with("goodfetch-test-seed=42424242\n", None, "")),
+            Some(42_424_242)
+        );
+        assert_eq!(
+            extract_test_seed(&case_with(
+                "",
+                None,
+                "panic at line 10 (goodfetch-test-seed=987654321)"
+            )),
+            Some(987_654_321)
+        );
+        assert_eq!(
+            extract_test_seed(&case_with("", Some("failed goodfetch-test-seed=777"), "")),
+            Some(777)
+        );
+        assert_eq!(
+            extract_test_seed(&case_with("goodfetch-test-seed=notanumber", None, "")),
+            None
+        );
+        assert_eq!(
+            extract_test_seed(&case_with("no seed here", None, "")),
+            None
+        );
+    }
 }

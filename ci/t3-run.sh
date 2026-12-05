@@ -975,14 +975,18 @@ write_phase_env_json() {
   if ! [[ $order_seed =~ ^[0-9]+$ ]]; then
     order_seed=""
   fi
-  if [[ -z $allowed_cpus && -z $mem_high && -z $order_seed ]]; then
+  local detect_async_leaks="${GOODFETCH_DETECT_ASYNC_LEAKS:-}"
+  if [[ $detect_async_leaks != 1 && $detect_async_leaks != 0 ]]; then
+    detect_async_leaks=""
+  fi
+  if [[ -z $allowed_cpus && -z $mem_high && -z $order_seed && -z $detect_async_leaks ]]; then
     return 0
   fi
   mkdir -p "$dest"
   perl -e '
     use strict;
     use warnings;
-    my ($cpus, $mem, $seed) = @ARGV;
+    my ($cpus, $mem, $seed, $detect_leaks) = @ARGV;
     sub json_str {
       my ($s) = @_;
       $s =~ s/\\/\\\\/g;
@@ -996,8 +1000,13 @@ write_phase_env_json() {
     push @parts, "  \"allowed_cpus\": " . json_str($cpus) if defined $cpus && $cpus ne "";
     push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
     push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
+    if (defined $detect_leaks && $detect_leaks eq "1") {
+      push @parts, "  \"detect_async_leaks\": true";
+    } elsif (defined $detect_leaks && $detect_leaks eq "0") {
+      push @parts, "  \"detect_async_leaks\": false";
+    }
     print "{\n" . join(",\n", @parts) . "\n}\n";
-  ' "$allowed_cpus" "$mem_high" "$order_seed" >"$dest/phase-env.json"
+  ' "$allowed_cpus" "$mem_high" "$order_seed" "$detect_async_leaks" >"$dest/phase-env.json"
 }
 
 # Snapshots ONLY the expected runner/profile JUnit XMLs produced by `<phase>`
@@ -2265,12 +2274,23 @@ if [[ $schedule == serial ]]; then
 else
   echo "T3 safety net ($mode, schedule=$schedule) failed at $commit (exit $verdict)" >&2
 fi
+if [[ -d $t3_junit_dir ]] && find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
+  run_xtask gate t3 write-junit-manifest --junit-dir "$t3_junit_dir" --exit-status "$verdict" ||
+    echo "warning: failed to write canonical $t3_junit_dir/manifest.json" >&2
+fi
 if [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO_TRIAGE:-1} != 0 ]]; then
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
+    mkdir -p "$t3_logs_dir"
+    triage_args=(triage-from-junit --junit "$t3_junit_dir" --records "$records")
+    if [[ ${GOODFETCH_T3_AUTO_TRIAGE_BISECT:-0} != 1 ]]; then
+      triage_args+=(--no-bisect)
+    fi
     triage_rc=0
-    run_xtask triage-from-junit --junit "$t3_junit_dir" --records "$records" || triage_rc=$?
+    t3_run_cmd "${GOODFETCH_T3_TRIAGE_TIMEOUT_S:-900}" \
+      "$GOODFETCH_XTASK_BIN" "${triage_args[@]}" 2>&1 \
+      | tee "$t3_logs_dir/triage.log" || triage_rc=$?
     if ((triage_rc != 0)); then
-      echo "warning: xtask triage-from-junit failed with exit code $triage_rc" >&2
+      echo "warning: xtask triage-from-junit failed with exit code $triage_rc (see $t3_logs_dir/triage.log)" >&2
     fi
   fi
 fi

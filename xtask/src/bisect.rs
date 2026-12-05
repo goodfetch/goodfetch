@@ -34,12 +34,13 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::environment::Environment;
-use crate::flake_check;
+use crate::flake_check::{self, ReplayOutcome};
 use crate::gate::t3;
 use crate::git;
 use crate::github;
 use crate::issues::{Issues, Label};
-use crate::junit::{self, Ending};
+use crate::junit::{self, Ending, manifest};
+use crate::junit_summary;
 use crate::output;
 use crate::owners::Owners;
 use crate::phase_env::{self, PhaseEnv};
@@ -48,6 +49,10 @@ use crate::scan;
 
 /// CLI arguments for `xtask t3-triage`.
 #[derive(clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct with independent boolean flags"
+)]
 pub(crate) struct T3TriageArguments {
     /// Runner owning the failing test (`nextest`, `vitest`, `playwright`, `pytest`).
     #[arg(long, value_enum)]
@@ -86,10 +91,20 @@ pub(crate) struct T3TriageArguments {
     /// JUnit report (`nextest-simulation-seed-<SEED>.xml`) for deterministic replay.
     #[arg(long)]
     simulation_seed: Option<u64>,
+    /// Optional `GOODFETCH_TEST_SEED` extracted from JUnit failure/output
+    /// (`goodfetch-test-seed=<SEED>`) and replayed on iteration 1 (`F-04`).
+    #[arg(long)]
+    test_seed: Option<u64>,
     /// Set `GOODFETCH_SWARM_T3=1` during replay/bisect (automatically enabled
     /// by `triage-from-junit` for `swarm-dst-proptest` simulation JUnit files).
     #[arg(long)]
     swarm_t3: bool,
+    /// Skip `git bisect --first-parent` even when all targeted replays fail (`N-16a`).
+    #[arg(long)]
+    no_bisect: bool,
+    /// Require fresh JUnit positive proof even when `--test-command` is used (`F-12`).
+    #[arg(long, hide = true)]
+    require_replay_junit: bool,
     /// Optional failure severity override (`normal`, `compile`, `safety`, `durability`).
     #[arg(long, value_enum, default_value = "normal")]
     severity: FailureSeverity,
@@ -115,9 +130,18 @@ pub(crate) struct TriageFromJunitArguments {
     /// Maximum number of failing tests to triage automatically (default 5).
     #[arg(long, default_value_t = 5)]
     max_failures: usize,
+    /// Skip `git bisect --first-parent` during automated triage (`N-16a`).
+    #[arg(long)]
+    no_bisect: bool,
     /// Skip filing GitHub issues when offline.
     #[arg(long)]
     local_only: bool,
+    /// Optional single-test shell command override for deterministic fixture tests.
+    #[arg(long, hide = true)]
+    test_command: Option<String>,
+    /// Require fresh JUnit positive proof even when `--test-command` is used.
+    #[arg(long, hide = true)]
+    require_replay_junit: bool,
     #[command(flatten)]
     github: github::Arguments,
 }
@@ -139,6 +163,8 @@ pub(crate) enum TriageOutcome {
     NotReproduced,
     DeterministicRegression,
     BisectUnavailable,
+    NonReplayable,
+    Inconclusive,
 }
 
 /// Mandatory action for a deterministic `T3` regression (`D1`/`D3`, `#4217`).
@@ -171,6 +197,8 @@ pub(crate) struct TriageReport {
     pub(crate) count: u32,
     pub(crate) passed: u32,
     pub(crate) failed: u32,
+    #[serde(default)]
+    pub(crate) inconclusive: u32,
     pub(crate) bisect_skipped: bool,
     pub(crate) flaky_issue_action: Option<String>,
     pub(crate) quarantine_command: Option<String>,
@@ -240,15 +268,55 @@ pub(crate) fn run(arguments: &T3TriageArguments, environment: &Environment) -> R
     Ok(ExitCode::SUCCESS)
 }
 
-fn collect_junit_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// One canonical JUnit XML input for `triage-from-junit`, with optional
+/// explicit runner name from `manifest.json` (`F-06`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct JunitInput {
+    path: PathBuf,
+    manifest_runner: Option<String>,
+}
+
+fn collect_manifest_inputs(dir: &Path, out: &mut Vec<JunitInput>) -> Result<()> {
+    let manifest = manifest::read_manifest(dir)?;
+    for runner_ev in manifest.runners {
+        for rel in runner_ev.junit_paths {
+            let rel_path = Path::new(&rel);
+            if manifest::is_raw_attempts_path(rel_path) {
+                continue;
+            }
+            let full = dir.join(rel_path);
+            if full
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            {
+                out.push(JunitInput {
+                    path: full,
+                    manifest_runner: Some(runner_ev.runner.clone()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_junit_files_fallback(path: &Path, out: &mut Vec<JunitInput>) -> Result<()> {
     if path.is_file() {
-        if path.extension().is_some_and(|ext| ext == "xml") {
-            out.push(path.to_path_buf());
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+        {
+            out.push(JunitInput {
+                path: path.to_path_buf(),
+                manifest_runner: None,
+            });
         }
         return Ok(());
     }
     if !path.is_dir() {
         return Ok(());
+    }
+    if path.join(manifest::MANIFEST_FILE).is_file() {
+        return collect_manifest_inputs(path, out);
     }
     let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
         .with_context(|| format!("reading JUnit directory `{}`", path.display()))?
@@ -257,21 +325,53 @@ fn collect_junit_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         .collect();
     entries.sort();
     for entry in entries {
-        collect_junit_files(&entry, out)?;
+        if entry
+            .file_name()
+            .is_some_and(|name| name == manifest::RAW_ATTEMPTS_DIR)
+        {
+            continue;
+        }
+        collect_junit_files_fallback(&entry, out)?;
     }
     Ok(())
 }
 
-/// One failing test discovered from a phase's JUnit XML snapshot.
+fn collect_triage_junit_inputs(root_path: &Path) -> Result<Vec<JunitInput>> {
+    let mut inputs = Vec::new();
+    collect_junit_files_fallback(root_path, &mut inputs)?;
+    inputs.sort();
+    inputs.dedup_by(|a, b| a.path == b.path);
+    Ok(inputs)
+}
+
+/// One failing test discovered from a phase's canonical JUnit XML snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PhaseFailure {
-    #[cfg(test)]
     phase_key: String,
     runner: Runner,
     test_id: String,
     phase_env_path: Option<PathBuf>,
     simulation_seed: Option<u64>,
+    test_seed: Option<u64>,
     swarm_t3: bool,
+    non_replayable_reason: Option<String>,
+}
+
+/// Balanced failure selection across `(phase, runner)` buckets (`F-05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FailureSelection {
+    all: Vec<PhaseFailure>,
+    selected: Vec<PhaseFailure>,
+    omitted: Vec<PhaseFailure>,
+}
+
+fn vitest_unhandled_error_reason(runner: Runner, classname: &str) -> Option<String> {
+    flake_check::is_vitest_unhandled_error(runner, classname).then(|| {
+        format!(
+            "non-replayable synthetic Vitest unhandled error (classname == {:?}); inspect phase log instead of replaying",
+            flake_check::VITEST_UNHANDLED_ERRORS_CLASSNAME
+        )
+    })
 }
 
 /// Extracts `<SEED>` from a simulation JUnit path of the form
@@ -302,38 +402,39 @@ fn is_swarm_t3_simulation(phase_key: &str, simulation_seed: Option<u64>) -> bool
     phase_key == "swarm-dst-proptest" && simulation_seed.is_some()
 }
 
-/// Selects up to `max_failures` unique `(runner, test_id)` failures using
-/// round-robin across sorted phase buckets so an alphabetically early phase
-/// (such as `constrained-shuffled`) cannot starve later phases (`nextest-t3`).
+/// Orders every unique `(runner, test_id)` failure by round-robin across sorted
+/// `(phase, runner)` buckets (`F-05`) and splits into `selected` (up to
+/// `max_failures`) and `omitted` so no phase or runner can starve another.
 fn select_balanced_failures(
-    by_phase: BTreeMap<String, VecDeque<PhaseFailure>>,
+    by_bucket: BTreeMap<(String, Runner), VecDeque<PhaseFailure>>,
     max_failures: usize,
-) -> Vec<PhaseFailure> {
-    if max_failures == 0 {
-        return Vec::new();
-    }
-    let mut queues: Vec<VecDeque<PhaseFailure>> = by_phase.into_values().collect();
+) -> FailureSelection {
+    let mut queues: Vec<VecDeque<PhaseFailure>> = by_bucket.into_values().collect();
     let mut seen: BTreeSet<(Runner, String)> = BTreeSet::new();
-    let mut selected = Vec::with_capacity(max_failures);
+    let mut all = Vec::new();
     loop {
         let mut progressed = false;
         for queue in &mut queues {
             while let Some(candidate) = queue.pop_front() {
                 if seen.insert((candidate.runner, candidate.test_id.clone())) {
-                    selected.push(candidate);
+                    all.push(candidate);
                     progressed = true;
                     break;
                 }
-            }
-            if selected.len() >= max_failures {
-                return selected;
             }
         }
         if !progressed {
             break;
         }
     }
-    selected
+    let split_at = max_failures.min(all.len());
+    let selected = all[..split_at].to_vec();
+    let omitted = all[split_at..].to_vec();
+    FailureSelection {
+        all,
+        selected,
+        omitted,
+    }
 }
 
 fn phase_dir_for_junit(root: &Path, file: &Path) -> (String, Option<PathBuf>) {
@@ -354,22 +455,22 @@ fn phase_dir_for_junit(root: &Path, file: &Path) -> (String, Option<PathBuf>) {
     (key, parent)
 }
 
-pub(crate) fn run_from_junit(
+fn collect_phase_failures(
     arguments: &TriageFromJunitArguments,
     environment: &Environment,
-) -> Result<ExitCode> {
-    let mut by_phase: BTreeMap<String, VecDeque<PhaseFailure>> = BTreeMap::new();
+) -> Result<BTreeMap<(String, Runner), VecDeque<PhaseFailure>>> {
+    let mut by_bucket: BTreeMap<(String, Runner), VecDeque<PhaseFailure>> = BTreeMap::new();
     for raw_path in &arguments.junit {
         let root_path = environment.path(raw_path);
-        let mut files = Vec::new();
-        collect_junit_files(&root_path, &mut files)?;
-        files.sort();
-        files.dedup();
-        for path in files {
+        for input in collect_triage_junit_inputs(&root_path)? {
+            let path = input.path;
             let (phase_key, phase_dir) = phase_dir_for_junit(&root_path, &path);
-            let inferred_runner = junit::infer_runner(&path);
+            let raw_runner = input
+                .manifest_runner
+                .as_deref()
+                .or_else(|| junit::infer_runner_strict(&path));
             if matches!(phase_key.as_str(), "counts-deep" | "perf")
-                || inferred_runner == "metrology"
+                || raw_runner == Some("metrology")
                 || path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -377,36 +478,119 @@ pub(crate) fn run_from_junit(
             {
                 continue;
             }
+            let Some(runner) = raw_runner.and_then(Runner::from_name) else {
+                let label = raw_runner.unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .map_or("<unknown>", junit::runner)
+                });
+                output::error(&format!(
+                    "warning: rejecting JUnit `{}` with unknown runner `{label}` (expected nextest, vitest, playwright, or pytest); not falling back to nextest",
+                    path.display()
+                ));
+                continue;
+            };
             let xml = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading JUnit `{}`", path.display()))?;
-            let runner = Runner::from_name(inferred_runner).unwrap_or(Runner::Nextest);
             let phase_env_path = phase_dir
                 .map(|dir| dir.join("phase-env.json"))
                 .filter(|p| p.is_file());
             let simulation_seed = parse_simulation_seed_from_junit(&path);
             let swarm_t3 = is_swarm_t3_simulation(&phase_key, simulation_seed);
-            let queue = by_phase.entry(phase_key).or_default();
+            let queue = by_bucket.entry((phase_key.clone(), runner)).or_default();
             for case in junit::test_cases(runner.name(), &xml)? {
                 if case.ending == Ending::Failed {
+                    let test_seed = junit_summary::extract_test_seed(&case);
+                    let non_replayable_reason =
+                        vitest_unhandled_error_reason(runner, &case.classname);
                     queue.push_back(PhaseFailure {
-                        #[cfg(test)]
-                        phase_key: String::new(),
+                        phase_key: phase_key.clone(),
                         runner,
                         test_id: case.test,
                         phase_env_path: phase_env_path.clone(),
                         simulation_seed,
+                        test_seed,
                         swarm_t3,
+                        non_replayable_reason,
                     });
                 }
             }
         }
     }
-    let failures = select_balanced_failures(by_phase, arguments.max_failures);
-    if failures.is_empty() {
+    Ok(by_bucket)
+}
+
+fn render_failure_inventory(selection: &FailureSelection, max_failures: usize) -> String {
+    let mut out = String::new();
+    let total = selection.all.len();
+    let _ = writeln!(
+        out,
+        "t3-triage: failure inventory ({total} canonical failing test(s)):"
+    );
+    for (idx, failure) in selection.all.iter().enumerate() {
+        let status = if idx < selection.selected.len() {
+            if failure.non_replayable_reason.is_some() {
+                "selected, non-replayable"
+            } else {
+                "selected"
+            }
+        } else {
+            "omitted"
+        };
+        let seed_note = failure
+            .test_seed
+            .map(|seed| format!(" [goodfetch-test-seed={seed}]"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  {}. [{}] ({}) {}{} ({})",
+            idx + 1,
+            failure.phase_key,
+            failure.runner.name(),
+            failure.test_id,
+            seed_note,
+            status
+        );
+    }
+    if !selection.omitted.is_empty() {
+        let _ = writeln!(
+            out,
+            "t3-triage: capped at {max_failures}: {} omitted of {total} failure(s):",
+            selection.omitted.len()
+        );
+        for failure in &selection.omitted {
+            let _ = writeln!(
+                out,
+                "  - [{}] ({}) {}",
+                failure.phase_key,
+                failure.runner.name(),
+                failure.test_id
+            );
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+pub(crate) fn run_from_junit(
+    arguments: &TriageFromJunitArguments,
+    environment: &Environment,
+) -> Result<ExitCode> {
+    let by_bucket = collect_phase_failures(arguments, environment)?;
+    let selection = select_balanced_failures(by_bucket, arguments.max_failures);
+    if selection.all.is_empty() {
         output::line("t3-triage: no failing test cases found in provided JUnit file(s)");
         return Ok(ExitCode::SUCCESS);
     }
-    for failure in failures {
+    output::line(&render_failure_inventory(
+        &selection,
+        arguments.max_failures,
+    ));
+    for failure in selection.selected {
+        if let Some(reason) = &failure.non_replayable_reason {
+            let report = non_replayable_report(failure.runner, &failure.test_id, reason);
+            output::line(&render_report(&report));
+            continue;
+        }
         let single = T3TriageArguments {
             runner: failure.runner,
             test_id: failure.test_id,
@@ -416,10 +600,13 @@ pub(crate) fn run_from_junit(
             count: NonZeroU32::new(flake_check::DEFAULT_REPETITIONS)
                 .expect("invariant: DEFAULT_REPETITIONS is 5"),
             cargo_profile: None,
-            test_command: None,
+            test_command: arguments.test_command.clone(),
             phase_env: failure.phase_env_path,
             simulation_seed: failure.simulation_seed,
+            test_seed: failure.test_seed,
             swarm_t3: failure.swarm_t3,
+            no_bisect: arguments.no_bisect,
+            require_replay_junit: arguments.require_replay_junit,
             severity: FailureSeverity::Normal,
             local_only: arguments.local_only,
             json: false,
@@ -432,6 +619,132 @@ pub(crate) fn run_from_junit(
         output::line(&render_report(&report));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn non_replayable_report(runner: Runner, test_id: &str, reason: &str) -> TriageReport {
+    TriageReport {
+        runner: runner.name().to_owned(),
+        test_id: test_id.to_owned(),
+        outcome: TriageOutcome::NonReplayable,
+        count: 0,
+        passed: 0,
+        failed: 0,
+        inconclusive: 0,
+        bisect_skipped: true,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: None,
+        bad_commit: None,
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: None,
+        bisect_steps: 0,
+        note: Some(reason.to_owned()),
+    }
+}
+
+fn inconclusive_report(
+    runner: Runner,
+    test: &TestId,
+    count: u32,
+    passed: u32,
+    failed: u32,
+    inconclusive: u32,
+    reason: Option<String>,
+) -> TriageReport {
+    let detail = reason.unwrap_or_else(|| {
+        "replay could not positively prove the intended test case executed in fresh JUnit XML"
+            .to_owned()
+    });
+    TriageReport {
+        runner: runner.name().to_owned(),
+        test_id: test.to_string(),
+        outcome: TriageOutcome::Inconclusive,
+        count,
+        passed,
+        failed,
+        inconclusive,
+        bisect_skipped: true,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: None,
+        bad_commit: None,
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: None,
+        bisect_steps: 0,
+        note: Some(format!(
+            "inconclusive replay ({inconclusive}/{count} iteration(s) lacked fresh JUnit positive proof; never classified as passed or flaky): {detail}"
+        )),
+    }
+}
+
+fn no_bisect_report(
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    count: u32,
+    passed: u32,
+    failed: u32,
+) -> TriageReport {
+    TriageReport {
+        runner: arguments.runner.name().to_owned(),
+        test_id: test.to_string(),
+        outcome: TriageOutcome::DeterministicRegression,
+        count,
+        passed,
+        failed,
+        inconclusive: 0,
+        bisect_skipped: true,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: None,
+        bad_commit: None,
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: Some(classify_action(arguments.severity, test.as_str(), "")),
+        bisect_steps: 0,
+        note: Some(format!(
+            "deterministic failure reproduced ({failed}/{count} failed); bisect skipped (--no-bisect) — run `just t3-triage {} {:?}` to bisect",
+            arguments.runner.name(),
+            test.as_str()
+        )),
+    }
+}
+
+fn bisect_unavailable_report(
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    count: u32,
+    passed: u32,
+    failed: u32,
+    bad_commit: String,
+) -> TriageReport {
+    TriageReport {
+        runner: arguments.runner.name().to_owned(),
+        test_id: test.to_string(),
+        outcome: TriageOutcome::BisectUnavailable,
+        count,
+        passed,
+        failed,
+        inconclusive: 0,
+        bisect_skipped: true,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: None,
+        bad_commit: Some(bad_commit),
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: Some(classify_action(arguments.severity, test.as_str(), "")),
+        bisect_steps: 0,
+        note: Some(
+            "no last green T3 commit recorded; pass `--good <commit>` to run `git bisect --first-parent`"
+                .to_owned(),
+        ),
+    }
 }
 
 fn not_reproduced_report(
@@ -448,6 +761,7 @@ fn not_reproduced_report(
         count,
         passed,
         failed,
+        inconclusive: 0,
         bisect_skipped: true,
         flaky_issue_action: None,
         quarantine_command: None,
@@ -485,6 +799,7 @@ fn flaky_report(
         count,
         passed,
         failed,
+        inconclusive: 0,
         bisect_skipped: true,
         flaky_issue_action,
         quarantine_command: Some(quarantine_cmd),
@@ -499,7 +814,21 @@ fn flaky_report(
     })
 }
 
+struct FlakeFilterSummary {
+    passed: u32,
+    failed: u32,
+    inconclusive: u32,
+    inconclusive_reason: Option<String>,
+}
+
 fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Result<TriageReport> {
+    if let Some(reason) = vitest_unhandled_error_reason(arguments.runner, &arguments.test_id) {
+        return Ok(non_replayable_report(
+            arguments.runner,
+            &arguments.test_id,
+            &reason,
+        ));
+    }
     let root = environment.root.as_path();
     let test = TestId::parse(arguments.runner, &arguments.test_id)?;
     let count = arguments.count.get();
@@ -508,56 +837,96 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
         None => None,
     };
 
-    let (passed, failed) =
-        run_flake_filter(arguments, &test, root, environment, phase_env.as_ref())?;
-    if passed == count {
+    let summary = run_flake_filter(arguments, &test, root, environment, phase_env.as_ref())?;
+    if summary.inconclusive > 0 {
+        return Ok(inconclusive_report(
+            arguments.runner,
+            &test,
+            count,
+            summary.passed,
+            summary.failed,
+            summary.inconclusive,
+            summary.inconclusive_reason,
+        ));
+    }
+    if summary.passed == count {
         return Ok(not_reproduced_report(
             arguments.runner,
             &test,
             count,
-            passed,
-            failed,
+            summary.passed,
+            summary.failed,
         ));
     }
-    if passed > 0 {
-        return flaky_report(arguments, &test, count, passed, failed, environment);
+    if summary.passed > 0 {
+        return flaky_report(
+            arguments,
+            &test,
+            count,
+            summary.passed,
+            summary.failed,
+            environment,
+        );
+    }
+    if arguments.no_bisect {
+        return Ok(no_bisect_report(
+            arguments,
+            &test,
+            count,
+            summary.passed,
+            summary.failed,
+        ));
     }
 
     let bad_commit = git::commit(root, &arguments.bad)?;
     let good_commit = resolve_good_commit(root, arguments, environment)?;
     let Some(good_commit) = good_commit else {
-        return Ok(TriageReport {
-            runner: arguments.runner.name().to_owned(),
-            test_id: test.to_string(),
-            outcome: TriageOutcome::BisectUnavailable,
+        return Ok(bisect_unavailable_report(
+            arguments,
+            &test,
             count,
-            passed,
-            failed,
-            bisect_skipped: true,
-            flaky_issue_action: None,
-            quarantine_command: None,
-            good_commit: None,
-            bad_commit: Some(bad_commit),
-            culprit_commit: None,
-            culprit_subject: None,
-            introducing_pr: None,
-            mandatory_action: Some(classify_action(arguments.severity, test.as_str(), "")),
-            bisect_steps: 0,
-            note: Some(
-                "no last green T3 commit recorded; pass `--good <commit>` to run `git bisect --first-parent`"
-                    .to_owned(),
-            ),
-        });
+            summary.passed,
+            summary.failed,
+            bad_commit,
+        ));
     };
 
-    let (culprit_commit, bisect_steps) = bisect_first_parent(
+    bisect_and_build_report(
         root,
         &good_commit,
         &bad_commit,
         arguments,
         &test,
+        count,
+        &summary,
         environment,
         phase_env.as_ref(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bisect report builder takes distinct resolved triage inputs"
+)]
+fn bisect_and_build_report(
+    root: &Path,
+    good_commit: &str,
+    bad_commit: &str,
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    count: u32,
+    summary: &FlakeFilterSummary,
+    environment: &Environment,
+    phase_env: Option<&PhaseEnv>,
+) -> Result<TriageReport> {
+    let (culprit_commit, bisect_steps) = bisect_first_parent(
+        root,
+        good_commit,
+        bad_commit,
+        arguments,
+        test,
+        environment,
+        phase_env,
     )?;
     let subject = git::line(root, &["show", "-s", "--format=%s", &culprit_commit])
         .unwrap_or_else(|_| String::new());
@@ -571,13 +940,14 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
         test_id: test.to_string(),
         outcome: TriageOutcome::DeterministicRegression,
         count,
-        passed,
-        failed,
+        passed: summary.passed,
+        failed: summary.failed,
+        inconclusive: 0,
         bisect_skipped: false,
         flaky_issue_action: None,
         quarantine_command: None,
-        good_commit: Some(good_commit),
-        bad_commit: Some(bad_commit),
+        good_commit: Some(good_commit.to_owned()),
+        bad_commit: Some(bad_commit.to_owned()),
         culprit_commit: Some(culprit_commit),
         culprit_subject: Some(subject),
         introducing_pr,
@@ -593,7 +963,7 @@ fn run_flake_filter(
     work_dir: &Path,
     environment: &Environment,
     phase_env: Option<&PhaseEnv>,
-) -> Result<(u32, u32)> {
+) -> Result<FlakeFilterSummary> {
     let count = arguments.count.get();
     // When `phase-env.json` captured an `order_seed`, align iteration 1 with
     // that exact seed (`base_seed = seed - 1`, since `iteration_seeds` adds
@@ -603,13 +973,20 @@ fn run_flake_filter(
         |seed| seed.wrapping_sub(1),
     );
     let mut passed = 0_u32;
+    let mut failed = 0_u32;
+    let mut inconclusive = 0_u32;
+    let mut inconclusive_reason = None;
     for iteration in 1..=count {
         let flake_check::IterationSeeds {
             order_seed,
             entropy_seed,
-        } = flake_check::iteration_seeds(base_seed, iteration);
+        } = flake_check::iteration_seeds_with_captured_test_seed(
+            base_seed,
+            iteration,
+            arguments.test_seed,
+        );
         let entropy_seed = arguments.simulation_seed.unwrap_or(entropy_seed);
-        let code = execute_single_test(
+        match execute_single_test(
             arguments,
             test,
             work_dir,
@@ -619,12 +996,23 @@ fn run_flake_filter(
             iteration,
             None,
             phase_env,
-        )?;
-        if code == 0 {
-            passed += 1;
+        )? {
+            ReplayOutcome::Passed => passed += 1,
+            ReplayOutcome::Failed { .. } => failed += 1,
+            ReplayOutcome::Inconclusive { reason, .. } => {
+                inconclusive += 1;
+                if inconclusive_reason.is_none() {
+                    inconclusive_reason = Some(reason);
+                }
+            }
         }
     }
-    Ok((passed, count.saturating_sub(passed)))
+    Ok(FlakeFilterSummary {
+        passed,
+        failed,
+        inconclusive,
+        inconclusive_reason,
+    })
 }
 
 #[expect(
@@ -641,8 +1029,12 @@ fn execute_single_test(
     iteration: u32,
     test_tools: Option<&Path>,
     phase_env: Option<&PhaseEnv>,
-) -> Result<i32> {
+) -> Result<ReplayOutcome> {
     if let Some(cmd_text) = &arguments.test_command {
+        let junit_dir = tempfile::tempdir().context("creating temporary probe JUnit folder")?;
+        let replay_junit = junit_dir
+            .path()
+            .join(format!("{}.xml", arguments.runner.name()));
         let mut cmd = Command::new("sh");
         cmd.args(["-c", cmd_text])
             .current_dir(work_dir)
@@ -650,7 +1042,8 @@ fn execute_single_test(
             .env("GOODFETCH_TEST_SEED", entropy_seed.to_string())
             .env("GOODFETCH_FLAKE_CHECK_ITERATION", iteration.to_string())
             .env("GOODFETCH_TRIAGE_RUNNER", arguments.runner.name())
-            .env("GOODFETCH_TRIAGE_TEST_ID", test.as_str());
+            .env("GOODFETCH_TRIAGE_TEST_ID", test.as_str())
+            .env("GOODFETCH_TRIAGE_REPLAY_JUNIT", &replay_junit);
         if arguments.swarm_t3 {
             cmd.env("GOODFETCH_SWARM_T3", "1");
         }
@@ -662,9 +1055,22 @@ fn execute_single_test(
         let status = cmd
             .status()
             .with_context(|| format!("running custom triage probe `{cmd_text}`"))?;
-        return Ok(status.code().unwrap_or(1));
+        let exit_code = status.code().unwrap_or(1);
+        if arguments.require_replay_junit || replay_junit.is_file() {
+            return Ok(flake_check::verify_replay_junit(
+                arguments.runner,
+                test,
+                &replay_junit,
+                exit_code,
+            ));
+        }
+        return Ok(if exit_code == 0 {
+            ReplayOutcome::Passed
+        } else {
+            ReplayOutcome::Failed { exit_code }
+        });
     }
-    flake_check::run_once_with_tools_and_env(
+    flake_check::run_once_verified(
         arguments.runner,
         test,
         work_dir,
@@ -873,9 +1279,12 @@ fn bisect_first_parent(
     loop {
         steps += 1;
         let bisect_order_seed = phase_env.and_then(|env| env.order_seed).unwrap_or(1);
-        let bisect_entropy_seed = arguments.simulation_seed.unwrap_or(1);
+        let bisect_entropy_seed = arguments
+            .simulation_seed
+            .or(arguments.test_seed)
+            .unwrap_or(1);
         let code = if arguments.test_command.is_some() {
-            execute_single_test(
+            match execute_single_test(
                 arguments,
                 test,
                 &worktree.path,
@@ -885,7 +1294,11 @@ fn bisect_first_parent(
                 1,
                 None,
                 phase_env,
-            )?
+            )? {
+                ReplayOutcome::Passed => 0,
+                ReplayOutcome::Failed { exit_code } => exit_code,
+                ReplayOutcome::Inconclusive { .. } => 125,
+            }
         } else {
             match prepare_bisect_worktree(
                 arguments.runner,
@@ -894,26 +1307,29 @@ fn bisect_first_parent(
                 arguments.cargo_profile.as_deref(),
                 &mut deps,
             ) {
-                Ok(test_tools) => {
-                    let raw = execute_single_test(
-                        arguments,
-                        test,
-                        &worktree.path,
-                        environment,
-                        bisect_order_seed,
-                        bisect_entropy_seed,
-                        1,
-                        test_tools.as_deref(),
-                        phase_env,
-                    )?;
-                    // cargo-nextest exits 100 on test failure and 101/other on
-                    // compilation or harness errors; skip unbuildable commits.
-                    if arguments.runner == Runner::Nextest && raw != 0 && raw != 100 {
-                        125
-                    } else {
-                        raw
+                Ok(test_tools) => match execute_single_test(
+                    arguments,
+                    test,
+                    &worktree.path,
+                    environment,
+                    bisect_order_seed,
+                    bisect_entropy_seed,
+                    1,
+                    test_tools.as_deref(),
+                    phase_env,
+                )? {
+                    ReplayOutcome::Passed => 0,
+                    ReplayOutcome::Inconclusive { .. } => 125,
+                    ReplayOutcome::Failed { exit_code } => {
+                        // cargo-nextest exits 100 on test failure and 101/other on
+                        // compilation or harness errors; skip unbuildable commits.
+                        if arguments.runner == Runner::Nextest && exit_code != 100 {
+                            125
+                        } else {
+                            exit_code
+                        }
                     }
-                }
+                },
                 Err(_) => 125,
             }
         };
@@ -1001,17 +1417,33 @@ fn classify_action(severity: FailureSeverity, test_id: &str, subject: &str) -> M
 
 fn render_report(report: &TriageReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "T3 triage ({}) {}: {}/{} passed, {}/{} failed [outcome={:?}]",
-        report.runner,
-        report.test_id,
-        report.passed,
-        report.count,
-        report.failed,
-        report.count,
-        report.outcome
-    );
+    if report.inconclusive > 0 {
+        let _ = writeln!(
+            out,
+            "T3 triage ({}) {}: {}/{} passed, {}/{} failed, {}/{} inconclusive [outcome={:?}]",
+            report.runner,
+            report.test_id,
+            report.passed,
+            report.count,
+            report.failed,
+            report.count,
+            report.inconclusive,
+            report.count,
+            report.outcome
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "T3 triage ({}) {}: {}/{} passed, {}/{} failed [outcome={:?}]",
+            report.runner,
+            report.test_id,
+            report.passed,
+            report.count,
+            report.failed,
+            report.count,
+            report.outcome
+        );
+    }
     if report.bisect_skipped {
         let _ = writeln!(out, "  bisect: skipped");
     }
@@ -1054,15 +1486,21 @@ mod tests {
     };
     use crate::runners::Runner;
 
-    fn failure(phase: &str, test_id: &str) -> PhaseFailure {
+    fn failure_for(phase: &str, runner: Runner, test_id: &str) -> PhaseFailure {
         PhaseFailure {
             phase_key: phase.to_owned(),
-            runner: Runner::Nextest,
+            runner,
             test_id: test_id.to_owned(),
             phase_env_path: None,
             simulation_seed: None,
+            test_seed: None,
             swarm_t3: false,
+            non_replayable_reason: None,
         }
+    }
+
+    fn failure(phase: &str, test_id: &str) -> PhaseFailure {
+        failure_for(phase, Runner::Nextest, test_id)
     }
 
     #[test]
@@ -1108,9 +1546,9 @@ mod tests {
 
     #[test]
     fn select_balanced_failures_round_robins_across_phases_without_alphabetical_starvation() {
-        let mut by_phase = BTreeMap::new();
-        by_phase.insert(
-            "constrained-shuffled".to_owned(),
+        let mut by_bucket = BTreeMap::new();
+        by_bucket.insert(
+            ("constrained-shuffled".to_owned(), Runner::Nextest),
             VecDeque::from([
                 failure("constrained-shuffled", "pkg::it c1"),
                 failure("constrained-shuffled", "pkg::it c2"),
@@ -1119,21 +1557,22 @@ mod tests {
                 failure("constrained-shuffled", "pkg::it c5"),
             ]),
         );
-        by_phase.insert(
-            "nextest-t3".to_owned(),
+        by_bucket.insert(
+            ("nextest-t3".to_owned(), Runner::Nextest),
             VecDeque::from([
                 failure("nextest-t3", "pkg::it n1"),
                 failure("nextest-t3", "pkg::it n2"),
                 failure("nextest-t3", "pkg::it n3"),
             ]),
         );
-        by_phase.insert(
-            "ts-python".to_owned(),
+        by_bucket.insert(
+            ("ts-python".to_owned(), Runner::Nextest),
             VecDeque::from([failure("ts-python", "pkg::it t1")]),
         );
 
-        let selected = select_balanced_failures(by_phase, 5);
-        let ids: Vec<(&str, &str)> = selected
+        let selection = select_balanced_failures(by_bucket, 5);
+        let ids: Vec<(&str, &str)> = selection
+            .selected
             .iter()
             .map(|f| (f.phase_key.as_str(), f.test_id.as_str()))
             .collect();
@@ -1147,31 +1586,76 @@ mod tests {
                 ("nextest-t3", "pkg::it n2"),
             ]
         );
+        assert_eq!(selection.all.len(), 9);
+        assert_eq!(selection.omitted.len(), 4);
+    }
+
+    #[test]
+    fn select_balanced_failures_round_robins_across_runners_within_same_phase() {
+        let mut by_bucket = BTreeMap::new();
+        by_bucket.insert(
+            ("ts-python".to_owned(), Runner::Vitest),
+            VecDeque::from([
+                failure_for("ts-python", Runner::Vitest, "suite > v1"),
+                failure_for("ts-python", Runner::Vitest, "suite > v2"),
+                failure_for("ts-python", Runner::Vitest, "suite > v3"),
+            ]),
+        );
+        by_bucket.insert(
+            ("ts-python".to_owned(), Runner::Pytest),
+            VecDeque::from([
+                failure_for("ts-python", Runner::Pytest, "tests/test_a.py::test_1"),
+                failure_for("ts-python", Runner::Pytest, "tests/test_a.py::test_2"),
+            ]),
+        );
+
+        let selection = select_balanced_failures(by_bucket, 3);
+        let picked: Vec<(Runner, &str)> = selection
+            .selected
+            .iter()
+            .map(|f| (f.runner, f.test_id.as_str()))
+            .collect();
+        assert_eq!(
+            picked,
+            vec![
+                (Runner::Vitest, "suite > v1"),
+                (Runner::Pytest, "tests/test_a.py::test_1"),
+                (Runner::Vitest, "suite > v2"),
+            ]
+        );
+        assert_eq!(selection.omitted.len(), 2);
+        let inventory = super::render_failure_inventory(&selection, 3);
+        assert!(inventory.contains("2 omitted of 5"), "{inventory}");
     }
 
     #[test]
     fn select_balanced_failures_deduplicates_across_phases() {
-        let mut by_phase = BTreeMap::new();
-        by_phase.insert(
-            "constrained-shuffled".to_owned(),
+        let mut by_bucket = BTreeMap::new();
+        by_bucket.insert(
+            ("constrained-shuffled".to_owned(), Runner::Nextest),
             VecDeque::from([
                 failure("constrained-shuffled", "pkg::it shared"),
                 failure("constrained-shuffled", "pkg::it only_c"),
             ]),
         );
-        by_phase.insert(
-            "nextest-t3".to_owned(),
+        by_bucket.insert(
+            ("nextest-t3".to_owned(), Runner::Nextest),
             VecDeque::from([
                 failure("nextest-t3", "pkg::it shared"),
                 failure("nextest-t3", "pkg::it only_n"),
             ]),
         );
 
-        let selected = select_balanced_failures(by_phase, 5);
-        let ids: Vec<&str> = selected.iter().map(|f| f.test_id.as_str()).collect();
+        let selection = select_balanced_failures(by_bucket, 5);
+        let ids: Vec<&str> = selection
+            .selected
+            .iter()
+            .map(|f| f.test_id.as_str())
+            .collect();
         assert_eq!(
             ids,
             vec!["pkg::it shared", "pkg::it only_n", "pkg::it only_c"]
         );
+        assert_eq!(selection.omitted.len(), 0);
     }
 }

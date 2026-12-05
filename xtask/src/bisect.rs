@@ -78,6 +78,10 @@ pub(crate) struct T3TriageArguments {
     /// (`allowed_cpus`, `memory_high`) and `order_seed` for matching replays.
     #[arg(long)]
     phase_env: Option<PathBuf>,
+    /// Optional fixed `GOODFETCH_TEST_SEED` captured from a failing simulation
+    /// JUnit report (`nextest-simulation-seed-<SEED>.xml`) for deterministic replay.
+    #[arg(long)]
+    simulation_seed: Option<u64>,
     /// Optional failure severity override (`normal`, `compile`, `safety`, `durability`).
     #[arg(long, value_enum, default_value = "normal")]
     severity: FailureSeverity,
@@ -258,6 +262,17 @@ struct PhaseFailure {
     runner: Runner,
     test_id: String,
     phase_env_path: Option<PathBuf>,
+    simulation_seed: Option<u64>,
+}
+
+/// Extracts `<SEED>` from a simulation JUnit filename of the form
+/// `nextest-simulation-seed-<SEED>.xml`.
+fn parse_simulation_seed_from_junit(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let seed = name
+        .strip_prefix("nextest-simulation-seed-")?
+        .strip_suffix(".xml")?;
+    seed.parse::<u64>().ok()
 }
 
 /// Selects up to `max_failures` unique `(runner, test_id)` failures using
@@ -341,6 +356,7 @@ pub(crate) fn run_from_junit(
             let phase_env_path = phase_dir
                 .map(|dir| dir.join("phase-env.json"))
                 .filter(|p| p.is_file());
+            let simulation_seed = parse_simulation_seed_from_junit(&path);
             let queue = by_phase.entry(phase_key).or_default();
             for case in junit::test_cases(runner.name(), &xml)? {
                 if case.ending == Ending::Failed {
@@ -350,6 +366,7 @@ pub(crate) fn run_from_junit(
                         runner,
                         test_id: case.test,
                         phase_env_path: phase_env_path.clone(),
+                        simulation_seed,
                     });
                 }
             }
@@ -372,6 +389,7 @@ pub(crate) fn run_from_junit(
             cargo_profile: None,
             test_command: None,
             phase_env: failure.phase_env_path,
+            simulation_seed: failure.simulation_seed,
             severity: FailureSeverity::Normal,
             local_only: arguments.local_only,
             json: false,
@@ -560,6 +578,7 @@ fn run_flake_filter(
             order_seed,
             entropy_seed,
         } = flake_check::iteration_seeds(base_seed, iteration);
+        let entropy_seed = arguments.simulation_seed.unwrap_or(entropy_seed);
         let code = execute_single_test(
             arguments,
             test,
@@ -820,6 +839,7 @@ fn bisect_first_parent(
     loop {
         steps += 1;
         let bisect_order_seed = phase_env.and_then(|env| env.order_seed).unwrap_or(1);
+        let bisect_entropy_seed = arguments.simulation_seed.unwrap_or(1);
         let code = if arguments.test_command.is_some() {
             execute_single_test(
                 arguments,
@@ -827,7 +847,7 @@ fn bisect_first_parent(
                 &worktree.path,
                 environment,
                 bisect_order_seed,
-                1,
+                bisect_entropy_seed,
                 1,
                 None,
                 phase_env,
@@ -847,7 +867,7 @@ fn bisect_first_parent(
                         &worktree.path,
                         environment,
                         bisect_order_seed,
-                        1,
+                        bisect_entropy_seed,
                         1,
                         test_tools.as_deref(),
                         phase_env,
@@ -992,8 +1012,9 @@ fn render_report(report: &TriageReport) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::path::Path;
 
-    use super::{PhaseFailure, select_balanced_failures};
+    use super::{PhaseFailure, parse_simulation_seed_from_junit, select_balanced_failures};
     use crate::runners::Runner;
 
     fn failure(phase: &str, test_id: &str) -> PhaseFailure {
@@ -1002,7 +1023,32 @@ mod tests {
             runner: Runner::Nextest,
             test_id: test_id.to_owned(),
             phase_env_path: None,
+            simulation_seed: None,
         }
+    }
+
+    #[test]
+    fn parse_simulation_seed_from_junit_extracts_seed_from_simulation_xml() {
+        assert_eq!(
+            parse_simulation_seed_from_junit(Path::new(
+                "/tmp/t3-junit/swarm-dst-proptest/nextest-simulation-seed-42.xml"
+            )),
+            Some(42)
+        );
+        assert_eq!(
+            parse_simulation_seed_from_junit(Path::new(
+                "nextest-simulation-seed-9007199254740991.xml"
+            )),
+            Some(9_007_199_254_740_991)
+        );
+        assert_eq!(
+            parse_simulation_seed_from_junit(Path::new("nextest-t3.xml")),
+            None
+        );
+        assert_eq!(
+            parse_simulation_seed_from_junit(Path::new("nextest-simulation-seed-notanumber.xml")),
+            None
+        );
     }
 
     #[test]

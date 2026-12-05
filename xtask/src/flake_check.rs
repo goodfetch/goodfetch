@@ -11,9 +11,10 @@
     reason = "xtask is synchronous; the blocking-process ban targets async crates (STYLE.md)"
 )]
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
@@ -280,7 +281,7 @@ pub(crate) fn run_once_with_tools_and_env(
     test_tools: Option<&Path>,
     phase_env: Option<&PhaseEnv>,
 ) -> Result<i32> {
-    let mut command = build_command(runner, test, cargo, cargo_profile, order_seed);
+    let mut command = build_command(runner, test, root, cargo, cargo_profile, order_seed);
     command
         .current_dir(root)
         .env("GOODFETCH_ORDER_SEED", order_seed.to_string())
@@ -304,9 +305,44 @@ pub(crate) fn run_once_with_tools_and_env(
     Ok(status.code().unwrap_or(1))
 }
 
+/// Whether a `nextest` test ID targets a deterministic simulation scenario
+/// compiled only under `--cfg tokio_unstable` in `target/simulation/`.
+pub(crate) fn is_simulation_test(test: &TestId) -> bool {
+    test.nextest_name().starts_with("simulation::")
+}
+
+/// Appends `--cfg tokio_unstable` to `RUSTFLAGS` unless already present.
+fn simulation_rustflags(existing: Option<&str>) -> String {
+    let trimmed = existing.map_or("", str::trim);
+    if trimmed.is_empty() {
+        "--cfg tokio_unstable".to_owned()
+    } else if trimmed
+        .split_whitespace()
+        .any(|token| token == "tokio_unstable")
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed} --cfg tokio_unstable")
+    }
+}
+
+/// Resolves the isolated `simulation` Cargo target directory matching
+/// `just simulate` (`${CARGO_TARGET_DIR:-<root>/target}/simulation`).
+fn simulation_target_dir(root: &Path, existing_target_dir: Option<&Path>) -> PathBuf {
+    let base = existing_target_dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(|| root.join("target"), Path::to_path_buf);
+    if base.file_name() == Some(OsStr::new("simulation")) {
+        base
+    } else {
+        base.join("simulation")
+    }
+}
+
 fn build_command(
     runner: Runner,
     test: &TestId,
+    root: &Path,
     cargo: &std::ffi::OsStr,
     cargo_profile: Option<&str>,
     order_seed: u64,
@@ -325,6 +361,13 @@ fn build_command(
             }
             if test.nextest_name().starts_with("lazyfs::") {
                 cmd.arg("--ignore-default-filter");
+            }
+            if is_simulation_test(test) {
+                let rustflags = simulation_rustflags(std::env::var("RUSTFLAGS").ok().as_deref());
+                let existing_target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+                let sim_target = simulation_target_dir(root, existing_target.as_deref());
+                cmd.env("RUSTFLAGS", rustflags)
+                    .env("CARGO_TARGET_DIR", sim_target);
             }
             cmd.args(["-E", &filter]);
             cmd
@@ -407,12 +450,15 @@ fn render_text(report: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use rstest::rstest;
 
     use super::{
-        IterationSeeds, MAX_SAFE_SEED, PhaseEnv, iteration_seeds, wrap_command_for_phase_env,
+        IterationSeeds, MAX_SAFE_SEED, PhaseEnv, Runner, TestId, build_command, is_simulation_test,
+        iteration_seeds, simulation_rustflags, simulation_target_dir, wrap_command_for_phase_env,
     };
 
     #[test]
@@ -523,5 +569,99 @@ mod tests {
                 "duplicate entropy_seed={entropy_seed} for base_seed={base_seed}"
             );
         }
+    }
+
+    #[test]
+    fn simulation_rustflags_appends_tokio_unstable_without_duplicating() {
+        assert_eq!(simulation_rustflags(None), "--cfg tokio_unstable");
+        assert_eq!(simulation_rustflags(Some("   ")), "--cfg tokio_unstable");
+        assert_eq!(
+            simulation_rustflags(Some("-C target-cpu=native")),
+            "-C target-cpu=native --cfg tokio_unstable"
+        );
+        assert_eq!(
+            simulation_rustflags(Some("--cfg tokio_unstable")),
+            "--cfg tokio_unstable"
+        );
+        assert_eq!(
+            simulation_rustflags(Some("-D warnings --cfg tokio_unstable")),
+            "-D warnings --cfg tokio_unstable"
+        );
+    }
+
+    #[test]
+    fn simulation_target_dir_uses_simulation_subdir_without_nesting() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            simulation_target_dir(root, None),
+            PathBuf::from("/repo/target/simulation")
+        );
+        assert_eq!(
+            simulation_target_dir(root, Some(Path::new(""))),
+            PathBuf::from("/repo/target/simulation")
+        );
+        assert_eq!(
+            simulation_target_dir(root, Some(Path::new("/vol/slot-6"))),
+            PathBuf::from("/vol/slot-6/simulation")
+        );
+        assert_eq!(
+            simulation_target_dir(root, Some(Path::new("/vol/slot-6/simulation"))),
+            PathBuf::from("/vol/slot-6/simulation")
+        );
+    }
+
+    #[test]
+    fn build_command_configures_tokio_unstable_and_target_dir_for_simulation_tests() {
+        let sim_test = TestId::parse(
+            Runner::Nextest,
+            "goodfetch-engine::it simulation::control_state::fault_plans",
+        )
+        .expect("valid simulation test id");
+        assert!(is_simulation_test(&sim_test));
+
+        let cmd = build_command(
+            Runner::Nextest,
+            &sim_test,
+            Path::new("/repo"),
+            OsStr::new("cargo"),
+            None,
+            42,
+        );
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.iter().any(|(k, v)| {
+                *k == OsStr::new("RUSTFLAGS")
+                    && v.and_then(OsStr::to_str)
+                        .is_some_and(|flags| flags.contains("--cfg tokio_unstable"))
+            }),
+            "simulation test command must enable --cfg tokio_unstable: {envs:?}"
+        );
+        assert!(
+            envs.iter().any(|(k, v)| {
+                *k == OsStr::new("CARGO_TARGET_DIR")
+                    && v.is_some_and(|dir| {
+                        Path::new(dir).file_name() == Some(OsStr::new("simulation"))
+                    })
+            }),
+            "simulation test command must set CARGO_TARGET_DIR to .../simulation: {envs:?}"
+        );
+
+        let regular_test = TestId::parse(Runner::Nextest, "goodfetch-engine::it governor::basic")
+            .expect("valid regular test id");
+        assert!(!is_simulation_test(&regular_test));
+        let regular_cmd = build_command(
+            Runner::Nextest,
+            &regular_test,
+            Path::new("/repo"),
+            OsStr::new("cargo"),
+            None,
+            42,
+        );
+        assert!(
+            !regular_cmd
+                .get_envs()
+                .any(|(k, _)| k == OsStr::new("RUSTFLAGS")),
+            "non-simulation nextest command must not override RUSTFLAGS"
+        );
     }
 }

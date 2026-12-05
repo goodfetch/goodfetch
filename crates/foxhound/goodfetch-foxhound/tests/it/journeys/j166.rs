@@ -40,7 +40,9 @@ const NOTHING_RUN_ID: &str = "catalog-dataset-scenario-05-nothing";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 struct ListingPayload {
+    #[schemars(length(min = 1))]
     category: String,
+    #[schemars(range(min = 1))]
     page: u32,
 }
 
@@ -54,9 +56,13 @@ struct ProductPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 struct ProductRecord {
+    #[schemars(length(min = 1))]
     id: String,
+    #[schemars(length(min = 1))]
     name: String,
+    #[schemars(length(min = 1))]
     price: String,
+    #[schemars(length(min = 1))]
     category: String,
 }
 
@@ -81,7 +87,7 @@ struct CrawlSetup {
     product_label: Label<ProductPayload>,
     backoff_label: Label<()>,
     products: Dataset<ProductRecord>,
-    obs_rx: mpsc::UnboundedReceiver<ListingObservations>,
+    obs_rx: mpsc::Receiver<ListingObservations>,
 }
 
 #[derive(Default)]
@@ -93,7 +99,8 @@ struct JourneyResults {
     exported_records: Vec<ProductRecord>,
     unwritable_code: Option<ErrorCode>,
     unwritable_retryable: Option<bool>,
-    partial_files: Vec<String>,
+    export_dir_entries: Vec<String>,
+    unwritable_dir_entries: Vec<String>,
     nothing_done: Option<NothingDone>,
     url_404: String,
     url_500: String,
@@ -163,7 +170,7 @@ fn settings_for(proving_ground: &ProvingGround) -> Settings {
 async fn handle_listing(
     ctx: CrawlContext<ListingPayload>,
     product_label: Label<ProductPayload>,
-    obs_tx: mpsc::UnboundedSender<ListingObservations>,
+    obs_tx: mpsc::Sender<ListingObservations>,
 ) -> Result<(), goodfetch_foxhound::BoxError> {
     let payload = ctx.payload().clone();
     let links = ctx.page()?.locator("li.product a");
@@ -231,12 +238,14 @@ async fn handle_listing(
         .enqueue("/catalog/2", &product_label, valid_payload)
         .await?;
 
-    let _ = obs_tx.send(ListingObservations {
-        added_links,
-        duplicate_reason,
-        offsite_reason,
-        bad_payload_code,
-    });
+    let _ = obs_tx
+        .send(ListingObservations {
+            added_links,
+            duplicate_reason,
+            offsite_reason,
+            bad_payload_code,
+        })
+        .await;
     Ok(())
 }
 
@@ -270,7 +279,7 @@ async fn handle_product(
 }
 
 fn build_crawl() -> CrawlSetup {
-    let (obs_tx, obs_rx) = mpsc::unbounded_channel();
+    let (obs_tx, obs_rx) = mpsc::channel(1);
     let mut crawl = Crawl::new();
     let listing_label = crawl
         .label(LabelDeclaration::<ListingPayload>::new("listing").payload(&Schema::derived()))
@@ -351,7 +360,7 @@ async fn run_export_step(
     results.unwritable_code = Some(refused.code());
     results.unwritable_retryable = Some(refused.retryable());
 
-    results.partial_files = std::fs::read_dir(out_dir)
+    let mut export_dir_entries: Vec<String> = std::fs::read_dir(out_dir)
         .expect("reads export directory")
         .map(|entry| {
             entry
@@ -360,7 +369,18 @@ async fn run_export_step(
                 .to_string_lossy()
                 .into_owned()
         })
-        .filter(|name| name.contains(".partial"))
+        .collect();
+    export_dir_entries.sort();
+    results.export_dir_entries = export_dir_entries;
+    results.unwritable_dir_entries = std::fs::read_dir(&dir_target)
+        .expect("reads unwritable directory")
+        .map(|entry| {
+            entry
+                .expect("reads unwritable dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
 }
 
@@ -408,6 +428,12 @@ fn verify_dataset_and_status_checks<C>(run: &mut JourneyRun<C>, results: &Journe
                     .records
                     .iter()
                     .all(|r| r.value.category == "catalog")
+            );
+            assert!(
+                results
+                    .records
+                    .iter()
+                    .all(|r| !r.value.name.is_empty() && !r.value.price.is_empty())
             );
         },
     );
@@ -488,7 +514,11 @@ fn verify_remaining_checks<C>(run: &mut JourneyRun<C>, results: &JourneyResults)
             assert_eq!(results.exported_records, committed_values);
             assert_eq!(results.unwritable_code, Some(ErrorCode::PATH_NOT_WRITABLE));
             assert_eq!(results.unwritable_retryable, Some(false));
-            assert_eq!(results.partial_files, Vec::<String>::new());
+            assert_eq!(
+                results.export_dir_entries,
+                vec!["products.json".to_owned(), "unwritable-dir".to_owned()]
+            );
+            assert_eq!(results.unwritable_dir_entries, Vec::<String>::new());
         },
     );
 

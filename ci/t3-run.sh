@@ -935,11 +935,51 @@ snapshot_phase_junit() {
       done
       move_dir_junits "$root/target/junit" "$dest"
       ;;
-    journeys | conformance | counts-deep | perf | fuzz-32 | fuzz-build | fuzz-run | junit-scan)
+    counts-deep | perf)
+      move_dir_junits "$xtask_target_root/junit/$phase" "$dest"
+      move_dir_junits "$root/target/junit/$phase" "$dest"
+      ;;
+    journeys | conformance | fuzz-32 | fuzz-build | fuzz-run | junit-scan)
       ;;
   esac
   if [[ $phase != junit-scan ]]; then
     write_phase_env_json "$phase"
+  fi
+}
+
+# Emits a minimal JUnit XML for metrology phases (`counts-deep`, `perf`) when
+# the phase did not emit its own JUnit report, so `results ingest` records the
+# metrology outcome (#4457).
+emit_metrology_junit_if_missing() {
+  local phase=$1
+  local status=$2
+  case "$phase" in
+    counts-deep | perf) ;;
+    *) return 0 ;;
+  esac
+  local dest="$t3_junit_dir/$phase"
+  if [[ -d $dest ]] && find "$dest" -type f -name '*.xml' -print -quit | grep -q .; then
+    return 0
+  fi
+  mkdir -p "$dest"
+  if ((status == 0)); then
+    cat >"$dest/metrology-$phase.xml" <<EOF
+<testsuites tests="1" failures="0">
+  <testsuite name="t3.metrology" tests="1" failures="0">
+    <testcase classname="t3.metrology" name="$phase" time="0"/>
+  </testsuite>
+</testsuites>
+EOF
+  else
+    cat >"$dest/metrology-$phase.xml" <<EOF
+<testsuites tests="1" failures="1">
+  <testsuite name="t3.metrology" tests="1" failures="1">
+    <testcase classname="t3.metrology" name="$phase" time="0">
+      <failure message="T3 metrology phase $phase exited with status $status"/>
+    </testcase>
+  </testsuite>
+</testsuites>
+EOF
   fi
 }
 
@@ -1719,9 +1759,13 @@ run_junit_scan() {
     ingest_status="fail"
   fi
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
+    local ingest_rc=0
     run_xtask results ingest --local \
       --form t3 --tier t3 --status "$ingest_status" \
-      --store "$results_dir" --junit "$t3_junit_dir" || true
+      --store "$results_dir" --junit "$t3_junit_dir" || ingest_rc=$?
+    if ((ingest_rc != 0)); then
+      echo "warning: xtask results ingest failed with exit code $ingest_rc" >&2
+    fi
   fi
   local scan_args=(results scan --store "$results_dir" --summary "$results_dir/t3-health-summary.md")
   if [[ -z ${GITHUB_TOKEN:-}${GH_TOKEN:-} ]]; then
@@ -1800,6 +1844,7 @@ run_phase() {
   mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
     snapshot_phase_junit "$name"
+    emit_metrology_junit_if_missing "$name" "$status"
   fi
   active_phase=""
   if should_record_checkpoint_phase "$name" && ((status == 0)) && ! $interrupted && ! $no_resume; then
@@ -1877,6 +1922,7 @@ run_single_phase() {
   mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
     snapshot_phase_junit "$name"
+    emit_metrology_junit_if_missing "$name" "$status"
   fi
   active_phase=""
 
@@ -1977,6 +2023,9 @@ if ((verdict == 0)); then
   elif [[ $fuzz_mode == replay ]]; then
     scope_notes+=("fuzz-32 replay-only (--fuzz=replay; fuzz debt not reset)")
   fi
+  if [[ $mode == disjoint-cores ]]; then
+    scope_notes+=("disjoint-cores mode (quiet-window T3 debt not reset)")
+  fi
   if [[ $mode == quiet-window && $perf_mode == quick ]]; then
     scope_notes+=("perf quick (--perf=quick)")
   fi
@@ -1999,7 +2048,11 @@ else
 fi
 if [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO_TRIAGE:-1} != 0 ]]; then
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
-    run_xtask triage-from-junit --junit "$t3_junit_dir" --records "$records" || true
+    triage_rc=0
+    run_xtask triage-from-junit --junit "$t3_junit_dir" --records "$records" || triage_rc=$?
+    if ((triage_rc != 0)); then
+      echo "warning: xtask triage-from-junit failed with exit code $triage_rc" >&2
+    fi
   fi
 fi
 exit "$verdict"

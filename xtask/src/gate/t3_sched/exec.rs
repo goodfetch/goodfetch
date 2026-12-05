@@ -1603,6 +1603,10 @@ pub(super) fn snapshot_phase_junit_files(
             }
             move_dir_junits(&root.join("target/junit"), &dest);
         }
+        "counts-deep" | "perf" => {
+            move_dir_junits(&target_root.join("junit").join(phase), &dest);
+            move_dir_junits(&root.join("target/junit").join(phase), &dest);
+        }
         _ => {}
     }
 }

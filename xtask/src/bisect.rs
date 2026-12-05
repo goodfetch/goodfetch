@@ -320,6 +320,13 @@ pub(crate) fn run_from_junit(
         files.sort();
         files.dedup();
         for path in files {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("metrology-"))
+            {
+                continue;
+            }
             let xml = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading JUnit `{}`", path.display()))?;
             let runner = Runner::from_name(junit::infer_runner(&path)).unwrap_or(Runner::Nextest);

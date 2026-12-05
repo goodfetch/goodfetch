@@ -67,6 +67,7 @@ fn a_record_goes_through_the_hooks_its_label_and_dataset_reach_in_declared_order
         ],
         &resolved(json!({})),
         LabelSettings::default().hook_timeouts(),
+        &goodfetch_counted_work::CountedWork::default(),
     );
 
     let names = |label, dataset| {
@@ -95,6 +96,7 @@ fn a_hook_waits_under_its_labels_timeout_else_the_runs() {
         Vec::new(),
         &resolved(json!({ "timeout": { "hook": 2_000 } })),
         declared.hook_timeouts(),
+        &goodfetch_counted_work::CountedWork::default(),
     );
 
     let limit = |label| {
@@ -126,6 +128,7 @@ fn each_request_and_page_stage_keeps_its_hooks_in_order_scoped_by_label() {
         ],
         &resolved(json!({})),
         LabelSettings::default().hook_timeouts(),
+        &goodfetch_counted_work::CountedWork::default(),
     );
     let names = |stage, label| -> Vec<_> {
         hooks
@@ -162,6 +165,7 @@ fn a_navigation_or_after_response_hook_keeps_its_labels_from_racing() {
             declared,
             &resolved(json!({})),
             LabelSettings::default().hook_timeouts(),
+            &goodfetch_counted_work::CountedWork::default(),
         )
     };
     let scoped = hooks(vec![

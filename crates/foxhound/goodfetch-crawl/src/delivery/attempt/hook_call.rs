@@ -757,14 +757,17 @@ async fn call_hook(
     record: Option<&PushedRecord>,
     stage_ctx: StageContext<'_>,
 ) -> Result<CrawlHookHandled, Answer> {
-    target
-        .run
-        .identity()
-        .metrics()
-        .counted_work()
-        .count(Row::HookCalls);
+    let work = target.run.identity().metrics().counted_work();
+    work.count(Row::HookCalls);
     let label = target.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
+    if !target.hooks.has_matching_code_hook(
+        stage,
+        label,
+        record.map(|pushed| pushed.dataset.as_str()),
+    ) {
+        work.count(Row::HookMessagesNoHook);
+    }
     let calling = Calling {
         run_id: target.run.identity().id(),
         hook: &hook.name,

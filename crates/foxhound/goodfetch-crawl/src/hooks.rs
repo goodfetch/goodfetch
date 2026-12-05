@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Deadline;
@@ -216,12 +217,16 @@ fn validate_navigation_hook(
 
 impl Hooks {
     /// The chains of `declared`, under the Run's `resolved` settings and
-    /// its Labels' `hook_timeouts`.
+    /// its Labels' `hook_timeouts`. Counts one `F5.builds` (`Row::HookBuilds`)
+    /// per build so B1 proves the Hook chain is built once per Run, never at a
+    /// stage (ADR 0140, issue 1481).
     pub(crate) fn of<'a>(
         declared: Vec<CrawlHookDeclaration>,
         resolved: &Resolved,
         hook_timeouts: impl IntoIterator<Item = (&'a str, u64)>,
+        work: &CountedWork,
     ) -> Self {
+        work.count(Row::HookBuilds);
         let mut chains: [Vec<CrawlHookDeclaration>; STAGES] = Default::default();
         for hook in declared {
             // A declaration reads only the stages this engine knows.
@@ -312,6 +317,19 @@ impl Hooks {
     /// Whether any code Hook runs at `stage` for `label`.
     pub(crate) fn has_code_hook(&self, stage: &CrawlHookStage, label: &str) -> bool {
         self.on_request(stage, label).next().is_some()
+    }
+
+    /// Whether any Hook in code matches `stage`, `label`, and optional `dataset`.
+    pub(crate) fn has_matching_code_hook(
+        &self,
+        stage: &CrawlHookStage,
+        label: &str,
+        dataset: Option<&str>,
+    ) -> bool {
+        match dataset {
+            Some(dataset) => self.on_record(label, dataset).next().is_some(),
+            None => self.on_request(stage, label).next().is_some(),
+        }
     }
 
     /// Whether a request of `label` may race its tiers: no navigation

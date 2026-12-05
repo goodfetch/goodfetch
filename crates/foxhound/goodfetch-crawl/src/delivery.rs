@@ -300,8 +300,9 @@ pub(crate) async fn drive(
     ),
 ) {
     let resolved = settings.resolved();
-    // Each stage's chain is built once, as the Run opens (ADR 0104).
-    let hooks = std::sync::Arc::new(Hooks::of(hooks, resolved, labels.hook_timeouts()));
+    let work = run.identity().metrics().counted_work();
+    // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
+    let hooks = std::sync::Arc::new(Hooks::of(hooks, resolved, labels.hook_timeouts(), work));
     let mut servers = vec![Serving {
         context,
         left: None,

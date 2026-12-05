@@ -412,6 +412,7 @@ class AsyncFoxhound(AsyncConnection):
         limits: Limits | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         workers: int = 1,
     ) -> AsyncCrawlRun: ...
     @overload
@@ -426,6 +427,7 @@ class AsyncFoxhound(AsyncConnection):
         limits: Limits | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
     ) -> AsyncCrawlRun: ...
     async def start_crawl(
@@ -439,6 +441,7 @@ class AsyncFoxhound(AsyncConnection):
         limits: Limits | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
     ) -> AsyncCrawlRun:
@@ -479,6 +482,7 @@ class AsyncFoxhound(AsyncConnection):
             timeout: How long the Run may last, overriding `timeout.run` for
                 this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 
@@ -519,6 +523,7 @@ class AsyncFoxhound(AsyncConnection):
             limits=limits,
             timeout=timeout,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )
@@ -885,6 +890,7 @@ class Foxhound(Connection):
         limits: Limits | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         workers: int = 1,
     ) -> CrawlRun: ...
     @overload
@@ -899,6 +905,7 @@ class Foxhound(Connection):
         limits: Limits | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
     ) -> CrawlRun: ...
     def start_crawl(
@@ -912,6 +919,7 @@ class Foxhound(Connection):
         limits: Limits | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         settings: CrawlSettings | None = None,
+        recording: Recording | None = None,
         detached: bool = False,
         workers: int = 1,
     ) -> CrawlRun:
@@ -952,6 +960,7 @@ class Foxhound(Connection):
             timeout: How long the Run may last, overriding `timeout.run` for
                 this Run; `None` for no timeout (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
+            recording: The Response recording the crawl replays or records (ADR 0105).
             detached: On a Daemon, lets a code-free crawl outlive its program.
             workers: Total handler processes serving the crawl (default 1, ADR 0024).
 
@@ -980,6 +989,7 @@ class Foxhound(Connection):
             limits=limits,
             timeout=timeout,
             settings=settings,
+            recording=recording,
             detached=detached,
             workers=workers,
         )

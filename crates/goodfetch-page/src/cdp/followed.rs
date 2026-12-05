@@ -202,6 +202,11 @@ impl RequestSent {
         is_navigation(self.0.r#type)
     }
 
+    /// The frame whose request this is, when the browser reported one.
+    pub(crate) fn frame_id(&self) -> Option<&str> {
+        self.0.frame_id.as_deref()
+    }
+
     /// Whether it is a stream that stays open, a WebSocket's or a
     /// server-sent-event stream's connection.
     pub(crate) fn streams(&self) -> bool {

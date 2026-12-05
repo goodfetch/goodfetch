@@ -425,6 +425,16 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "StartCrawl"
+member = "recording"
+entry = "none"
+reason = "Sets the Response recording the crawl replays or records, sent with `crawl.start` (ADR 0105)."
+only = "TypeScript's `startCrawl` takes it as its options' `recording`, and Python's `start_crawl` as `recording`."
+words = ["recording"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "StartCrawl"
 member = "settings"
 entry = "none"
 reason = "Sets the Run's own settings, in place of any given before, as `Start::settings` does; its Labels' own settings override them for their requests (ADRs 0083 and 0093)."
@@ -1964,6 +1974,16 @@ entry = "none"
 reason = "Starts a code-free crawl's Run detached, as `crate::StartCrawl::detached` does."
 only = "TypeScript's `startCrawl` takes it as its options' `detached`."
 words = ["detached"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::StartCrawl"
+member = "recording"
+entry = "none"
+reason = "Sets the Response recording the crawl replays or records, as `crate::StartCrawl::recording` does (ADR 0105)."
+only = "TypeScript's `startCrawl` takes it as its options' `recording`, and Python's `start_crawl` as `recording`."
+words = ["recording"]
 form = "read"
 
 [[member]]

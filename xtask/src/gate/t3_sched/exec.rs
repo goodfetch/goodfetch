@@ -1,0 +1,1901 @@
+//! OS execution adapter for `xtask gate t3 schedule`:
+//! - Linux `systemd-run --user --scope --slice=goodfetch-gate.slice` sibling
+//!   scope isolation (probed up front; clean fallback to `serial` when
+//!   unavailable — no `taskset -c` fallback).
+//! - Own Unix process group per phase via `crate::child_cargo::set_own_process_group`.
+//! - `SIGTERM`/`SIGINT` teardown signaling every active process group (with
+//!   per-node grace windows — 360 s for fuzz phases, 5 s default — and
+//!   `systemctl --user kill -s KILL --kill-who=all` scope escalation), removing
+//!   `target/stress-base` and snapshotting JUnit XML strictly after child exit,
+//!   flushing interrupted deferred records, and releasing the quiet-share lock.
+//! - Live `perf` output tee detecting `goodfetch-perf-tail-active <=2` and
+//!   narrowing `perf`'s scope via `systemctl --user set-property` at most once.
+//! - Strictly serialized deferred `phase-record` (`subblocks.tsv`),
+//!   `phase-checkpoint record` (`t3-checkpoints/*.tsv`), and
+//!   `goodfetch-t3-timings.jsonl` appends inside `StepExecutor::record()`.
+//!
+//! Size: one cohesive concern — the OS process-group, cgroup v2 scope, signal
+//! teardown, and serialized recording adapter for `xtask gate t3 schedule`.
+
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use jiff::Timestamp;
+use serde::Deserialize;
+
+use super::{
+    CpuSet, DEFAULT_MIN_TWO_LANE_MEM_GIB, DemandDowngradeEvent, FuzzScope, LANE_PSI_FRESHNESS,
+    Lane, MemoryHighLimit, PERF_TAIL_ACTIVE_MARKER, PERF_TAIL_CORES, PerfScope, PhaseExecOutput,
+    PhaseRunner, PlanInput, ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleArguments,
+    ScheduleMode, T3NodeSpec, T3SchedulePlan, T3ScheduledExecutor, build_t3_plan,
+    check_print_plan_or_records, collect_per_phase_timeout_overrides, ensure_valid_commit_label,
+    execute_t3_plan, exit_code_from_status, format_realized_order, parse_mem_available_gib,
+    parse_optional_pos_u64_env, parse_optional_u64_env, read_lane_m_override, read_memory_high_env,
+    read_veto_policy, render_plan,
+};
+use crate::child_cargo;
+use crate::environment::Environment;
+use crate::gate::dag::{
+    DagNode, FailureClass, FatalGateError, HaltKind, RawExecutionResult, RecordStatus,
+    StepExecutionRequest,
+};
+use crate::gate::t3_common::{T3Mode, no_resume_enabled};
+use crate::{git, output, sweep_target};
+
+const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
+const HOST_PROBE_TTL: Duration = Duration::from_secs(1);
+const PERF_TEE_SHUTDOWN_DRAIN: Duration = Duration::from_millis(250);
+
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "install async-signal-safe SIGTERM/SIGINT handler and signal child process groups"
+)]
+mod signals {
+    use super::{AtomicI32, Ordering, STOP_SIGNAL};
+
+    extern "C" fn handle_signal(sig: libc::c_int) {
+        let _ = STOP_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    pub(super) fn install() {
+        STOP_SIGNAL.store(0, Ordering::SeqCst);
+        // SAFETY: `handle_signal` performs only an atomic store on a static
+        // `AtomicI32`, which is strictly async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_signal as *const () as usize;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            action.sa_flags = 0;
+            libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &raw const action, std::ptr::null_mut());
+        }
+    }
+
+    pub(super) fn read_stop(slot: &AtomicI32) -> Option<i32> {
+        let sig = slot.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
+    }
+
+    pub(super) fn signal_group(pgid: i32, sig: i32) -> bool {
+        if pgid <= 0 {
+            return false;
+        }
+        // SAFETY: `pgid > 0` targets a child process group created by this
+        // process via `child_cargo::set_own_process_group`.
+        unsafe { libc::kill(-pgid, sig) == 0 }
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    use super::{AtomicI32, Ordering, STOP_SIGNAL};
+    pub(super) fn install() {
+        STOP_SIGNAL.store(0, Ordering::SeqCst);
+    }
+    pub(super) fn read_stop(slot: &AtomicI32) -> Option<i32> {
+        let sig = slot.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
+    }
+    pub(super) fn signal_group(_pgid: i32, _sig: i32) -> bool {
+        false
+    }
+}
+
+/// Exclusive `quiet share` host lock guard released automatically on `Drop`.
+struct QuietShareLockGuard {
+    file: File,
+    holder_path: PathBuf,
+}
+
+impl QuietShareLockGuard {
+    fn acquire(lock_path: &Path, owner_label: &str) -> Result<Self> {
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("creating quiet-share lock folder {}", parent.display())
+            })?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .with_context(|| format!("opening quiet-share lock {}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let holder_path = holder_path_for(lock_path);
+                let holder = std::fs::read_to_string(&holder_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown holder".to_owned());
+                bail!(
+                    "the shared quiet-share host lock ({}) is held ({holder})",
+                    lock_path.display()
+                );
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(err).with_context(|| {
+                    format!("acquiring quiet-share lock {}", lock_path.display())
+                });
+            }
+        }
+        let holder_path = holder_path_for(lock_path);
+        let _ = std::fs::write(
+            &holder_path,
+            format!("pid={} owner={owner_label}\n", std::process::id()),
+        );
+        Ok(Self { file, holder_path })
+    }
+}
+
+impl Drop for QuietShareLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.holder_path);
+        let _ = self.file.unlock();
+    }
+}
+
+fn holder_path_for(lock_path: &Path) -> PathBuf {
+    let mut raw = lock_path.as_os_str().to_os_string();
+    raw.push(".holder");
+    PathBuf::from(raw)
+}
+
+#[derive(Clone, Debug)]
+struct ActiveNode {
+    phase: String,
+    pgid: i32,
+    unit_name: Option<String>,
+    is_fuzz: bool,
+    grace: Duration,
+}
+
+struct ActiveNodeRegistry {
+    nodes: Mutex<BTreeMap<String, ActiveNode>>,
+    terminating: AtomicBool,
+    terminated: AtomicBool,
+    fuzz_user: String,
+    grace_override: Option<Duration>,
+}
+
+impl ActiveNodeRegistry {
+    fn new(grace_override: Option<Duration>) -> Self {
+        let fuzz_user = match std::env::var("GOODFETCH_FUZZ_USER") {
+            Ok(val) => val,
+            Err(_) => "goodfetch-fuzz".to_owned(),
+        };
+        Self {
+            nodes: Mutex::new(BTreeMap::new()),
+            terminating: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
+            fuzz_user,
+            grace_override,
+        }
+    }
+
+    fn grace_for(&self, spec: &T3NodeSpec) -> Duration {
+        if let Some(override_grace) = self.grace_override {
+            return override_grace;
+        }
+        if matches!(spec.name.as_str(), "fuzz-build" | "fuzz-run" | "fuzz-32") {
+            Duration::from_secs(spec.kill_after_s)
+        } else {
+            Duration::from_millis(DEFAULT_SHUTDOWN_GRACE_MS)
+        }
+    }
+
+    fn register(&self, phase: &str, pgid: i32, unit_name: Option<String>, grace: Duration) {
+        let is_fuzz = matches!(phase, "fuzz-build" | "fuzz-run" | "fuzz-32");
+        let entry = ActiveNode {
+            phase: phase.to_owned(),
+            pgid,
+            unit_name,
+            is_fuzz,
+            grace,
+        };
+        let (terminating, terminated) = {
+            let mut map = self
+                .nodes
+                .lock()
+                .expect("invariant: active nodes lock not poisoned");
+            map.insert(phase.to_owned(), entry.clone());
+            (
+                self.terminating.load(Ordering::SeqCst),
+                self.terminated.load(Ordering::SeqCst),
+            )
+        };
+        if terminated {
+            self.signal_entry(&entry, false);
+        } else if terminating {
+            self.signal_entry(&entry, true);
+        }
+    }
+
+    fn unregister(&self, phase: &str) {
+        self.nodes
+            .lock()
+            .expect("invariant: active nodes lock not poisoned")
+            .remove(phase);
+    }
+
+    fn terminate_all(&self) {
+        {
+            let _guard = self
+                .nodes
+                .lock()
+                .expect("invariant: active nodes lock not poisoned");
+            self.terminating.store(true, Ordering::SeqCst);
+        }
+        let mut tracked: BTreeMap<String, (ActiveNode, Instant)> = BTreeMap::new();
+        let mut handled: BTreeMap<String, i32> = BTreeMap::new();
+        loop {
+            let pending_new = self.collect_untracked_nodes(&tracked, &handled);
+            for entry in pending_new {
+                self.signal_entry(&entry, true);
+                let deadline = Instant::now() + entry.grace;
+                tracked.insert(entry.phase.clone(), (entry, deadline));
+            }
+            if tracked.is_empty() {
+                let guard = self
+                    .nodes
+                    .lock()
+                    .expect("invariant: active nodes lock not poisoned");
+                let has_more = guard
+                    .values()
+                    .any(|node| handled.get(&node.phase) != Some(&node.pgid));
+                if !has_more {
+                    self.terminated.store(true, Ordering::SeqCst);
+                    break;
+                }
+                drop(guard);
+                continue;
+            }
+            let now = Instant::now();
+            let mut finished = Vec::new();
+            for (phase, (entry, deadline)) in &tracked {
+                let pgid_alive = signals::signal_group(entry.pgid, 0);
+                if !pgid_alive {
+                    if entry.unit_name.as_deref().is_some_and(is_scope_active) {
+                        self.signal_entry(entry, false);
+                    }
+                    finished.push((phase.clone(), entry.pgid));
+                } else if now >= *deadline {
+                    self.signal_entry(entry, false);
+                    finished.push((phase.clone(), entry.pgid));
+                }
+            }
+            for (phase, pgid) in finished {
+                tracked.remove(&phase);
+                handled.insert(phase, pgid);
+            }
+            if !tracked.is_empty() {
+                let only_fuzz = tracked.values().all(|(entry, _)| entry.is_fuzz);
+                std::thread::sleep(Duration::from_millis(if only_fuzz { 100 } else { 50 }));
+            }
+        }
+    }
+
+    fn collect_untracked_nodes(
+        &self,
+        tracked: &BTreeMap<String, (ActiveNode, Instant)>,
+        handled: &BTreeMap<String, i32>,
+    ) -> Vec<ActiveNode> {
+        self.nodes
+            .lock()
+            .expect("invariant: active nodes lock not poisoned")
+            .values()
+            .filter(|node| {
+                !tracked.contains_key(&node.phase) && handled.get(&node.phase) != Some(&node.pgid)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn is_terminating(&self) -> bool {
+        self.terminating.load(Ordering::SeqCst)
+    }
+
+    fn signal_entry(&self, entry: &ActiveNode, term: bool) {
+        #[cfg(unix)]
+        let sig = if term { libc::SIGTERM } else { libc::SIGKILL };
+        #[cfg(not(unix))]
+        let sig = if term { 15 } else { 9 };
+        let _ = signals::signal_group(entry.pgid, sig);
+        if !term {
+            if let Some(ref unit) = entry.unit_name {
+                kill_scope_unit(unit);
+            } else if entry.is_fuzz && !self.fuzz_user.is_empty() && entry.pgid > 0 {
+                let target = format!("-{}", entry.pgid);
+                let _ = Command::new("sudo")
+                    .args(["-n", "-u", &self.fuzz_user, "kill", "-KILL", "--", &target])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
+fn kill_scope_unit(unit: &str) {
+    let _ = Command::new("systemctl")
+        .args(["--user", "kill", "-s", "KILL", "--kill-who=all", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn is_scope_active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+type CachedHostMetrics = (Instant, Option<u64>, Option<u64>, Option<u64>);
+
+struct HostResourceProbe {
+    started: Instant,
+    target_root: PathBuf,
+    lane_psi_cache: Mutex<BTreeMap<Lane, (Instant, u32)>>,
+    cached_host_sample: Mutex<Option<CachedHostMetrics>>,
+}
+
+impl HostResourceProbe {
+    fn new(started: Instant, target_root: PathBuf) -> Self {
+        Self {
+            started,
+            target_root,
+            lane_psi_cache: Mutex::new(BTreeMap::new()),
+            cached_host_sample: Mutex::new(None),
+        }
+    }
+
+    fn read_lane_psi(&self, lane: Lane) -> Option<u32> {
+        // Only consult this lane's own recently observed scope cgroup PSI —
+        // NEVER fall back to system-wide `/proc/pressure/memory`.
+        let guard = self
+            .lane_psi_cache
+            .lock()
+            .expect("invariant: lane_psi_cache lock not poisoned");
+        guard
+            .get(&lane)
+            .filter(|(at, _)| at.elapsed() <= LANE_PSI_FRESHNESS)
+            .map(|(_, val)| *val)
+    }
+
+    fn read_host_metrics(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let mut guard = self
+            .cached_host_sample
+            .lock()
+            .expect("invariant: cached_host_sample lock not poisoned");
+        if let Some((at, mem, root_gb, target_gb)) = *guard
+            && at.elapsed() < HOST_PROBE_TTL
+        {
+            return (mem, root_gb, target_gb);
+        }
+        let mem_available_gib = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| parse_mem_available_gib(&text));
+        let free_root_disk_gb = free_disk_gib(Path::new("/"));
+        let free_target_disk_gb = free_disk_gib(&existing_ancestor(&self.target_root));
+        *guard = Some((
+            Instant::now(),
+            mem_available_gib,
+            free_root_disk_gb,
+            free_target_disk_gb,
+        ));
+        (mem_available_gib, free_root_disk_gb, free_target_disk_gb)
+    }
+}
+
+impl ResourceProbe for HostResourceProbe {
+    fn sample(&self, lane: Lane) -> ResourceSample {
+        let (mem_available_gib, free_root_disk_gb, free_target_disk_gb) = self.read_host_metrics();
+        let lane_psi_some_avg10_hundredths = self.read_lane_psi(lane);
+        ResourceSample {
+            mem_available_gib,
+            lane_psi_some_avg10_hundredths,
+            free_root_disk_gb,
+            free_target_disk_gb,
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn observe_lane_psi(&self, lane: Lane, psi_hundredths: Option<u32>) {
+        if let Some(val) = psi_hundredths {
+            self.lane_psi_cache
+                .lock()
+                .expect("invariant: lane_psi_cache lock not poisoned")
+                .insert(lane, (Instant::now(), val));
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum DeferredRecord {
+    PhaseRecord {
+        phase: String,
+        exit_status: i32,
+        #[serde(default)]
+        interrupted: bool,
+        #[serde(default)]
+        junit_dir: Option<PathBuf>,
+        #[serde(default)]
+        crates: Option<String>,
+        #[serde(default)]
+        targets: Option<String>,
+        #[serde(default)]
+        stress_base: Option<String>,
+    },
+    PhaseCheckpoint {
+        phase: String,
+        #[serde(default)]
+        junit_dir: Option<PathBuf>,
+        #[serde(default)]
+        extra_env: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct PhaseMetaFile {
+    reused: bool,
+    skipped: bool,
+    cgroup_json: String,
+    memory_stat_json: String,
+    lane_psi_avg10: Option<u32>,
+}
+
+struct TimingRecord<'a> {
+    phase: &'a str,
+    start_utc: &'a str,
+    end_utc: &'a str,
+    duration_s: u64,
+    exit_code: i32,
+    log_file: Option<&'a Path>,
+    meta: &'a PhaseMetaFile,
+}
+
+#[derive(Clone, Debug)]
+struct TimingSummaryRow {
+    phase: String,
+    duration_s: u64,
+    exit_code: i32,
+    reused: bool,
+    skipped: bool,
+}
+
+struct PhaseTimingState {
+    start_utc: String,
+    end_utc: String,
+    elapsed_secs: u64,
+    exit_code: i32,
+    log_file: PathBuf,
+    defer_record_file: PathBuf,
+    meta_file: PathBuf,
+    meta: PhaseMetaFile,
+}
+
+struct SystemdPhaseRunner {
+    root: PathBuf,
+    target_dir: PathBuf,
+    target_root: PathBuf,
+    records: PathBuf,
+    commit: String,
+    mode: T3Mode,
+    fuzz_mode: FuzzScope,
+    perf_mode: PerfScope,
+    effective_schedule: ScheduleMode,
+    slice: String,
+    no_resume: bool,
+    last_green: Option<String>,
+    gate_vars: String,
+    gate_key: Option<String>,
+    phase_runner: PathBuf,
+    xtask_bin: PathBuf,
+    logs_dir: PathBuf,
+    junit_dir: PathBuf,
+    meta_dir: PathBuf,
+    timings_file: PathBuf,
+    active: ActiveNodeRegistry,
+    phase_states: Mutex<BTreeMap<String, PhaseTimingState>>,
+    summary_rows: Mutex<Vec<TimingSummaryRow>>,
+}
+
+impl SystemdPhaseRunner {
+    fn uses_systemd_scope(&self) -> bool {
+        self.effective_schedule != ScheduleMode::Serial
+    }
+
+    fn build_command(
+        &self,
+        request: &StepExecutionRequest,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        defer_file: &Path,
+        meta_file: &Path,
+    ) -> (Command, Option<String>) {
+        let mut runner_args = vec![
+            "--run-phase".to_owned(),
+            spec.name.clone(),
+            "--mode".to_owned(),
+            self.mode.as_str().to_owned(),
+            "--fuzz".to_owned(),
+            self.fuzz_mode.as_str().to_owned(),
+            "--perf".to_owned(),
+            self.perf_mode.as_str().to_owned(),
+            "--records".to_owned(),
+            self.records.display().to_string(),
+            "--target-dir".to_owned(),
+            self.target_dir.display().to_string(),
+        ];
+        if self.no_resume {
+            runner_args.push("--no-resume".to_owned());
+        }
+        let (mut cmd, unit_name) = if self.uses_systemd_scope() {
+            let seq = UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let unit = format!(
+                "goodfetch-t3-{}-{seq}-{}.scope",
+                std::process::id(),
+                spec.name
+            );
+            let mut c = Command::new("systemd-run");
+            c.args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--same-dir",
+                &format!("--slice={}", self.slice),
+                &format!("--unit={unit}"),
+                "-p",
+                &format!("AllowedCPUs={}", grant.cpus.format_spec()),
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                &format!("MemoryHigh={}", grant.memory_high.systemd_value()),
+                "--",
+            ]);
+            c.arg(&self.phase_runner);
+            c.args(&runner_args);
+            (c, Some(unit))
+        } else {
+            let mut c = Command::new(&self.phase_runner);
+            c.args(&runner_args);
+            (c, None)
+        };
+        cmd.current_dir(&self.root);
+        cmd.stdin(Stdio::null());
+        child_cargo::set_own_process_group(&mut cmd);
+        cmd.env("GOODFETCH_XTASK_BIN", &self.xtask_bin);
+        cmd.env("GOODFETCH_QUIET_SHARE_LOCK_HELD", "1");
+        cmd.env("GOODFETCH_GATE_IN_CGROUP", "1");
+        cmd.env("GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE", defer_file);
+        cmd.env("GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE", meta_file);
+        cmd.env("GOODFETCH_GATE_RUNTIME_T3_COMMIT", &self.commit);
+        cmd.env("GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR", &self.junit_dir);
+        cmd.env("GOODFETCH_GATE_RUNTIME_T3_META_DIR", &self.meta_dir);
+        cmd.env("GOODFETCH_GATE_RUNTIME_T3_LOGS_DIR", &self.logs_dir);
+        if let Some(ref unit) = unit_name {
+            cmd.env("GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT", unit);
+        }
+        if let Some(ref lg) = self.last_green {
+            cmd.env("GOODFETCH_GATE_RUNTIME_T3_LAST_GREEN", lg);
+        }
+        for (k, v) in &request.node.env_overrides {
+            cmd.env(k, v);
+        }
+        (cmd, unit_name)
+    }
+
+    fn narrow_perf_scope(unit: Option<&str>, grant: &ResolvedNodeGrant) -> Option<CpuSet> {
+        let unit = unit?;
+        if grant.cores <= PERF_TAIL_CORES {
+            return None;
+        }
+        let top = grant.cpus.top_n(PERF_TAIL_CORES)?;
+        let ok = Command::new("systemctl")
+            .args([
+                "--user",
+                "set-property",
+                unit,
+                &format!("AllowedCPUs={}", top.format_spec()),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then_some(top)
+    }
+
+    fn flush_deferred_records(&self, defer_file: &Path, phase: &str) {
+        let Ok(raw) = std::fs::read_to_string(defer_file) else {
+            return;
+        };
+        let mut all_ok = true;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<DeferredRecord>(trimmed) {
+                Ok(entry) => {
+                    if !self.apply_deferred_record(phase, &entry) {
+                        all_ok = false;
+                    }
+                }
+                Err(err) => {
+                    all_ok = false;
+                    output::error(&format!(
+                        "warning: ignoring malformed deferred record line for {phase}: {err}"
+                    ));
+                }
+            }
+        }
+        if all_ok {
+            let _ = std::fs::remove_file(defer_file);
+        } else {
+            output::error(&format!(
+                "warning: retaining deferred record file {} for {phase} after record failure",
+                defer_file.display()
+            ));
+        }
+    }
+
+    fn apply_deferred_record(&self, phase: &str, entry: &DeferredRecord) -> bool {
+        let mut cmd = self.build_deferred_record_command(entry);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let recorded = kv_output_value(&stdout, "recorded");
+                let reason = kv_output_value(&stdout, "reason");
+                match recorded {
+                    Some("true") => true,
+                    Some(other) => {
+                        if !self.no_resume {
+                            let detail = reason.unwrap_or("unknown reason");
+                            output::error(&format!(
+                                "warning: serialized record skipped for T3 phase {phase} (recorded={other}): {detail}"
+                            ));
+                            return false;
+                        }
+                        true
+                    }
+                    None => {
+                        if !self.no_resume {
+                            output::error(&format!(
+                                "warning: serialized record for T3 phase {phase} returned unexpected output: {}",
+                                stdout.trim()
+                            ));
+                        }
+                        false
+                    }
+                }
+            }
+            Ok(out) => {
+                let code = out.status.code().unwrap_or(1);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                output::error(&format!(
+                    "warning: serialized record for T3 phase {phase} failed (exit {code}): {}",
+                    stderr.trim()
+                ));
+                false
+            }
+            Err(err) => {
+                output::error(&format!(
+                    "warning: failed spawning xtask for serialized record of {phase}: {err}"
+                ));
+                false
+            }
+        }
+    }
+
+    fn flush_unrecorded_phases(&self) {
+        let leftover: BTreeMap<String, PhaseTimingState> = {
+            let mut guard = self
+                .phase_states
+                .lock()
+                .expect("invariant: phase_states lock not poisoned");
+            std::mem::take(&mut *guard)
+        };
+        for (phase, state) in leftover {
+            self.flush_deferred_records(&state.defer_record_file, &phase);
+            let _ = std::fs::remove_file(&state.meta_file);
+            self.append_timing_line(&TimingRecord {
+                phase: &phase,
+                start_utc: &state.start_utc,
+                end_utc: &state.end_utc,
+                duration_s: state.elapsed_secs,
+                exit_code: state.exit_code,
+                log_file: Some(&state.log_file),
+                meta: &state.meta,
+            });
+        }
+    }
+
+    fn build_deferred_record_command(&self, entry: &DeferredRecord) -> Command {
+        let mut cmd = Command::new(&self.xtask_bin);
+        cmd.current_dir(&self.root);
+        match entry {
+            DeferredRecord::PhaseRecord {
+                phase: rec_phase,
+                exit_status,
+                interrupted,
+                junit_dir,
+                crates,
+                targets,
+                stress_base,
+            } => {
+                cmd.args([
+                    "gate",
+                    "t3",
+                    "phase-record",
+                    "--records",
+                    &self.records.display().to_string(),
+                    "--head",
+                    &self.commit,
+                    "--phase",
+                    rec_phase,
+                    "--exit-status",
+                    &exit_status.to_string(),
+                    "--environment",
+                    &self.gate_vars,
+                    "--target-dir",
+                    &self.target_dir.display().to_string(),
+                ]);
+                if *interrupted {
+                    cmd.arg("--interrupted");
+                }
+                if let Some(dir) = junit_dir
+                    && dir.is_dir()
+                {
+                    cmd.arg("--junit-dir").arg(dir);
+                }
+                if let Some(c) = crates
+                    && !c.is_empty()
+                {
+                    cmd.args(["--crates", c]);
+                }
+                if let Some(t) = targets
+                    && !t.is_empty()
+                {
+                    cmd.args(["--targets", t]);
+                }
+                if let Some(base) = stress_base
+                    && !base.is_empty()
+                {
+                    cmd.args(["--stress-base", base]);
+                }
+            }
+            DeferredRecord::PhaseCheckpoint {
+                phase: ck_phase,
+                junit_dir,
+                extra_env,
+            } => {
+                let ck_env = match extra_env {
+                    Some(extra) if !extra.is_empty() && !self.gate_vars.is_empty() => {
+                        format!("{}\n{extra}\n", self.gate_vars)
+                    }
+                    Some(extra) if !extra.is_empty() => format!("{extra}\n"),
+                    _ => self.gate_vars.clone(),
+                };
+                cmd.args([
+                    "gate",
+                    "phase-checkpoint",
+                    "record",
+                    "--records",
+                    &self.records.display().to_string(),
+                    "--head",
+                    &self.commit,
+                    "--mode",
+                    self.mode.as_str(),
+                    "--phase",
+                    ck_phase,
+                    "--environment",
+                    &ck_env,
+                ]);
+                if let Some(dir) = junit_dir
+                    && dir.is_dir()
+                {
+                    cmd.arg("--junit-dir").arg(dir);
+                }
+            }
+        }
+        if self.no_resume {
+            cmd.arg("--no-resume");
+        }
+        if let Some(ref key) = self.gate_key {
+            cmd.args(["--key", key]);
+        }
+        cmd
+    }
+
+    fn append_timing_line(&self, rec: &TimingRecord<'_>) {
+        let cgroup = serde_json::from_str::<serde_json::Value>(&rec.meta.cgroup_json)
+            .unwrap_or(serde_json::Value::Null);
+        let memory_stat = serde_json::from_str::<serde_json::Value>(&rec.meta.memory_stat_json)
+            .unwrap_or(serde_json::Value::Null);
+        let payload = serde_json::json!({
+            "phase": rec.phase,
+            "commit": self.commit,
+            "start_utc": rec.start_utc,
+            "end_utc": rec.end_utc,
+            "duration_s": rec.duration_s,
+            "exit_code": rec.exit_code,
+            "reused": rec.meta.reused,
+            "skipped": rec.meta.skipped,
+            "log_file": rec.log_file.map(|path| path.display().to_string()),
+            "cgroup": cgroup,
+            "memory_stat": memory_stat,
+        });
+        let line = format!("{payload}\n");
+        if let Some(parent) = self.timings_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = output::append(&self.timings_file, &line);
+        self.summary_rows
+            .lock()
+            .expect("invariant: summary_rows lock not poisoned")
+            .push(TimingSummaryRow {
+                phase: rec.phase.to_owned(),
+                duration_s: rec.duration_s,
+                exit_code: rec.exit_code,
+                reused: rec.meta.reused,
+                skipped: rec.meta.skipped,
+            });
+    }
+
+    fn print_summary_table(&self, verdict: i32) {
+        let rows = self
+            .summary_rows
+            .lock()
+            .expect("invariant: summary_rows lock not poisoned");
+        if rows.is_empty() {
+            return;
+        }
+        let mut total_s: u64 = 0;
+        output::line("");
+        output::line(&format!(
+            "=== T3 Phase Summary ({} @ {}) ===",
+            self.mode.as_str(),
+            ensure_valid_commit_label(&self.commit)
+        ));
+        output::line(&format!(
+            "{:<22} {:>10} {:>8} {:>8}",
+            "Phase", "Duration", "Exit", "Reused"
+        ));
+        output::line(&format!(
+            "{:<22} {:>10} {:>8} {:>8}",
+            "----------------------", "----------", "--------", "--------"
+        ));
+        for row in rows.iter() {
+            total_s = total_s.saturating_add(row.duration_s);
+            let status_label = if row.skipped {
+                "skipped".to_owned()
+            } else {
+                row.exit_code.to_string()
+            };
+            let reused_label = if row.reused && !row.skipped {
+                "yes"
+            } else {
+                "no"
+            };
+            output::line(&format!(
+                "{:<22} {:>9}s {:>8} {:>8}",
+                row.phase, row.duration_s, status_label, reused_label
+            ));
+        }
+        output::line(&format!(
+            "{:<22} {:>10} {:>8} {:>8}",
+            "----------------------", "----------", "--------", "--------"
+        ));
+        output::line(&format!(
+            "{:<22} {:>9}s {:>8} {:>8}",
+            "TOTAL", total_s, verdict, "-"
+        ));
+        output::line(&format!("Timings JSONL: {}", self.timings_file.display()));
+    }
+    fn log_phase_start(
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        start_utc: &str,
+        log_file: &Path,
+    ) {
+        let fuzz_note = grant
+            .fuzz_target_seconds
+            .map_or_else(String::new, |s| format!(", fuzz_target_s={s}"));
+        let mode_note = if grant.folded {
+            ", folded"
+        } else if grant.expanded {
+            ", expanded"
+        } else {
+            ""
+        };
+        output::line(&format!(
+            "=== T3 phase {} (lane={}, cpus={}, cores={}, timeout={}s{fuzz_note}{mode_note}): started at {start_utc} (log: {}) ===",
+            spec.name,
+            spec.lane.as_str(),
+            grant.cpus,
+            grant.cores,
+            grant.timeout_s,
+            log_file.display()
+        ));
+    }
+
+    fn spawn_phase_process(
+        &self,
+        cmd: &mut Command,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        unit_name: Option<String>,
+        log_file: &Path,
+        on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
+    ) -> Result<i32, FatalGateError> {
+        let grace = self.active.grace_for(spec);
+        if spec.name == "perf" {
+            let narrow_unit = unit_name.clone();
+            spawn_and_tee_perf(
+                cmd,
+                log_file,
+                &spec.name,
+                unit_name,
+                grace,
+                &self.active,
+                || {
+                    let narrowed = Self::narrow_perf_scope(narrow_unit.as_deref(), grant);
+                    on_perf_tail(narrowed);
+                },
+            )
+        } else {
+            spawn_logged(cmd, log_file, &spec.name, unit_name, grace, &self.active)
+        }
+    }
+}
+
+impl PhaseRunner for SystemdPhaseRunner {
+    fn run_phase(
+        &self,
+        request: &StepExecutionRequest,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
+    ) -> Result<PhaseExecOutput, FatalGateError> {
+        let start_utc = utc_now_iso();
+        let started = Instant::now();
+        let log_file = self.logs_dir.join(format!("{}.log", spec.name));
+        let defer_file = self.meta_dir.join(format!("defer-{}.jsonl", spec.name));
+        let meta_file = self.meta_dir.join(format!("meta-{}.kv", spec.name));
+        let _ = std::fs::remove_file(&defer_file);
+        let _ = std::fs::remove_file(&meta_file);
+
+        Self::log_phase_start(spec, grant, &start_utc, &log_file);
+
+        let (mut cmd, unit_name) =
+            self.build_command(request, spec, grant, &defer_file, &meta_file);
+        let raw_exit_status =
+            self.spawn_phase_process(&mut cmd, spec, grant, unit_name, &log_file, on_perf_tail)?;
+
+        let interrupted = self.active.is_terminating() || self.stop_signal().is_some();
+        if spec.name == "heavy-stress" {
+            let _ = std::fs::remove_dir_all(self.target_root.join("stress-base"));
+        }
+        if spec.name != "junit-scan" {
+            snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir);
+        }
+        let elapsed_secs = started.elapsed().as_secs();
+        let end_utc = utc_now_iso();
+        let meta = read_phase_meta_file(&meta_file);
+        let lane_psi = meta.lane_psi_avg10;
+        let _ = std::fs::remove_file(&meta_file);
+
+        output::line(&format!(
+            "=== T3 phase {}: ended after {elapsed_secs}s with exit status {raw_exit_status} ===",
+            spec.name
+        ));
+        if raw_exit_status != 0
+            && !interrupted
+            && let Ok(text) = std::fs::read_to_string(&log_file)
+            && !text.is_empty()
+        {
+            output::error(text.trim_end_matches('\n'));
+        }
+
+        self.phase_states
+            .lock()
+            .expect("invariant: phase_states lock not poisoned")
+            .insert(
+                spec.name.clone(),
+                PhaseTimingState {
+                    start_utc,
+                    end_utc,
+                    elapsed_secs,
+                    exit_code: raw_exit_status,
+                    log_file: log_file.clone(),
+                    defer_record_file: defer_file,
+                    meta_file,
+                    meta,
+                },
+            );
+
+        let record_status = if raw_exit_status == 0 {
+            RecordStatus::Pass
+        } else {
+            RecordStatus::Fail
+        };
+        Ok(PhaseExecOutput {
+            result: RawExecutionResult {
+                raw_exit_status,
+                effective_status: raw_exit_status,
+                record_status,
+                elapsed_secs,
+                failure_class: if raw_exit_status == 0 {
+                    FailureClass::None
+                } else {
+                    FailureClass::StepFailed
+                },
+                log_path: Some(log_file),
+                junit_path: Some(self.junit_dir.join(&spec.name)),
+                halt_kind: HaltKind::None,
+                breaker_reason: None,
+                record_evidence: Vec::new(),
+                ran_test_step: true,
+                interrupted,
+            },
+            lane_psi_some_avg10_hundredths: lane_psi,
+        })
+    }
+
+    fn record_phase(
+        &self,
+        _node: &DagNode,
+        spec: &T3NodeSpec,
+        _grant: &ResolvedNodeGrant,
+        result: &RawExecutionResult,
+    ) -> Result<(), FatalGateError> {
+        let state = self
+            .phase_states
+            .lock()
+            .expect("invariant: phase_states lock not poisoned")
+            .remove(&spec.name);
+        let Some(state) = state else {
+            return Ok(());
+        };
+        self.flush_deferred_records(&state.defer_record_file, &spec.name);
+        let _ = std::fs::remove_file(&state.meta_file);
+        self.append_timing_line(&TimingRecord {
+            phase: &spec.name,
+            start_utc: &state.start_utc,
+            end_utc: &state.end_utc,
+            duration_s: result.elapsed_secs,
+            exit_code: result.raw_exit_status,
+            log_file: Some(&state.log_file),
+            meta: &state.meta,
+        });
+        Ok(())
+    }
+
+    fn on_skipped_phase(&self, spec: &T3NodeSpec, reason: &str) {
+        let now = utc_now_iso();
+        output::line(&format!("PARTIAL T3: {reason}"));
+        let meta = PhaseMetaFile {
+            reused: false,
+            skipped: true,
+            cgroup_json: "null".to_owned(),
+            memory_stat_json: "null".to_owned(),
+            lane_psi_avg10: None,
+        };
+        self.append_timing_line(&TimingRecord {
+            phase: &spec.name,
+            start_utc: &now,
+            end_utc: &now,
+            duration_s: 0,
+            exit_code: 0,
+            log_file: None,
+            meta: &meta,
+        });
+    }
+
+    fn terminate_all(&self) {
+        self.active.terminate_all();
+    }
+
+    fn stop_signal(&self) -> Option<i32> {
+        signals::read_stop(&STOP_SIGNAL)
+    }
+}
+
+fn spawn_logged(
+    cmd: &mut Command,
+    log_file: &Path,
+    phase: &str,
+    unit_name: Option<String>,
+    grace: Duration,
+    active: &ActiveNodeRegistry,
+) -> Result<i32, FatalGateError> {
+    if active.is_terminating() {
+        return Ok(143);
+    }
+    let out_file = File::create(log_file).map_err(|err| FatalGateError {
+        exit_code: 1,
+        message: format!("creating log file {}: {err}", log_file.display()),
+    })?;
+    let err_file = out_file.try_clone().map_err(|err| FatalGateError {
+        exit_code: 1,
+        message: format!("cloning log handle {}: {err}", log_file.display()),
+    })?;
+    cmd.stdout(Stdio::from(out_file));
+    cmd.stderr(Stdio::from(err_file));
+    if active.is_terminating() {
+        return Ok(143);
+    }
+    let mut child = cmd.spawn().map_err(|err| FatalGateError {
+        exit_code: 1,
+        message: format!("spawning T3 phase {phase}: {err}"),
+    })?;
+    let pgid = i32::try_from(child.id()).unwrap_or(0);
+    active.register(phase, pgid, unit_name, grace);
+    let status = wait_child(&mut child, phase)?;
+    active.unregister(phase);
+    Ok(status)
+}
+
+enum TeeSignal {
+    Marker,
+    ChildExited,
+}
+
+fn spawn_tee_thread<R: std::io::Read + Send + 'static>(
+    reader: R,
+    log: &Arc<Mutex<File>>,
+    seen: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<TeeSignal>,
+    done: &Arc<(Mutex<usize>, Condvar)>,
+) -> std::thread::JoinHandle<()> {
+    let log = Arc::clone(log);
+    let seen = Arc::clone(seen);
+    let tx = tx.clone();
+    let done = Arc::clone(done);
+    std::thread::spawn(move || {
+        tee_stream(reader, &log, &seen, &tx);
+        let (lock, cv) = &*done;
+        let mut count = lock.lock().expect("invariant: tee done lock not poisoned");
+        *count += 1;
+        cv.notify_all();
+    })
+}
+
+fn drain_tee_threads(
+    handles: Vec<std::thread::JoinHandle<()>>,
+    done: &Arc<(Mutex<usize>, Condvar)>,
+    expected: usize,
+    terminating: bool,
+) {
+    if !terminating {
+        for handle in handles {
+            let _ = handle.join();
+        }
+        return;
+    }
+    let (lock, cv) = &**done;
+    let deadline = Instant::now() + PERF_TEE_SHUTDOWN_DRAIN;
+    let mut count = lock.lock().expect("invariant: tee done lock not poisoned");
+    while *count < expected {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (guard, timeout) = cv
+            .wait_timeout(count, remaining)
+            .expect("invariant: tee done lock not poisoned");
+        count = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+    if *count >= expected {
+        drop(count);
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_and_tee_perf<F: Fn() + Send + Sync>(
+    cmd: &mut Command,
+    log_file: &Path,
+    phase: &str,
+    unit_name: Option<String>,
+    grace: Duration,
+    active: &ActiveNodeRegistry,
+    on_marker: F,
+) -> Result<i32, FatalGateError> {
+    if active.is_terminating() {
+        return Ok(143);
+    }
+    let file = Arc::new(Mutex::new(File::create(log_file).map_err(|err| {
+        FatalGateError {
+            exit_code: 1,
+            message: format!("creating log file {}: {err}", log_file.display()),
+        }
+    })?));
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    if active.is_terminating() {
+        return Ok(143);
+    }
+    let mut child = cmd.spawn().map_err(|err| FatalGateError {
+        exit_code: 1,
+        message: format!("spawning T3 phase {phase}: {err}"),
+    })?;
+    let pgid = i32::try_from(child.id()).unwrap_or(0);
+    active.register(phase, pgid, unit_name, grace);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let seen = Arc::new(AtomicBool::new(false));
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let (tx, rx) = mpsc::channel::<TeeSignal>();
+    let mut handles = Vec::new();
+    let mut spawned = 0usize;
+    if let Some(out) = stdout {
+        spawned += 1;
+        handles.push(spawn_tee_thread(out, &file, &seen, &tx, &done));
+    }
+    if let Some(err) = stderr {
+        spawned += 1;
+        handles.push(spawn_tee_thread(err, &file, &seen, &tx, &done));
+    }
+    let status = std::thread::scope(|scope| {
+        let on_marker = &on_marker;
+        scope.spawn(move || {
+            while let Ok(sig) = rx.recv() {
+                match sig {
+                    TeeSignal::Marker => on_marker(),
+                    TeeSignal::ChildExited => break,
+                }
+            }
+        });
+        let waited = wait_child(&mut child, phase);
+        active.unregister(phase);
+        drain_tee_threads(handles, &done, spawned, active.is_terminating());
+        let _ = tx.send(TeeSignal::ChildExited);
+        waited
+    })?;
+    Ok(status)
+}
+
+fn tee_stream<R: std::io::Read>(
+    reader: R,
+    log: &Mutex<File>,
+    seen: &AtomicBool,
+    tx: &mpsc::Sender<TeeSignal>,
+) {
+    let mut buf = BufReader::new(reader);
+    let mut bytes = Vec::new();
+    let marker = PERF_TAIL_ACTIVE_MARKER.as_bytes();
+    loop {
+        bytes.clear();
+        match buf.read_until(b'\n', &mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(mut fh) = log.lock() {
+                    let _ = fh.write_all(&bytes);
+                }
+                if !marker.is_empty()
+                    && bytes.windows(marker.len()).any(|w| w == marker)
+                    && !seen.swap(true, Ordering::SeqCst)
+                {
+                    let _ = tx.send(TeeSignal::Marker);
+                }
+            }
+        }
+    }
+}
+
+fn wait_child(child: &mut Child, phase: &str) -> Result<i32, FatalGateError> {
+    let status = child.wait().map_err(|err| FatalGateError {
+        exit_code: 1,
+        message: format!("waiting for T3 phase {phase}: {err}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(code) = status.code() {
+            return Ok(code);
+        }
+        if let Some(sig) = status.signal() {
+            return Ok(128 + sig);
+        }
+        Ok(1)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+/// Probes Linux rootless `systemd-run --user --scope` `cpuset` delegation
+/// under `slice` (matching `ci/gate-host.sh:824-829`). Never falls back to
+/// `taskset -c`.
+pub(super) fn probe_systemd_cpuset_delegation(
+    slice: &str,
+    probe_cpus: &CpuSet,
+    mem_high: MemoryHighLimit,
+) -> std::result::Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("cgroup v2 cpuset delegation is Linux-only".to_owned());
+    }
+    if std::env::var("GOODFETCH_GATE_CGROUP")
+        .ok()
+        .as_deref()
+        .is_some_and(|v| v == "off")
+    {
+        return Err("GOODFETCH_GATE_CGROUP=off".to_owned());
+    }
+    let test_cpu = probe_cpus
+        .top_n(1)
+        .unwrap_or_else(|| probe_cpus.clone())
+        .format_spec();
+    let out = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            &format!("--slice={slice}"),
+            "-p",
+            &format!("AllowedCPUs={test_cpu}"),
+            "-p",
+            "MemoryAccounting=yes",
+            "-p",
+            &format!("MemoryHigh={}", mem_high.systemd_value()),
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match out {
+        Ok(result) if result.status.success() => Ok(()),
+        Ok(result) => {
+            let err = String::from_utf8_lossy(&result.stderr).trim().to_owned();
+            if err.is_empty() {
+                Err(format!(
+                    "systemd-run cpuset delegation probe failed under {slice} (exit {})",
+                    result.status.code().unwrap_or(1)
+                ))
+            } else {
+                Err(format!(
+                    "systemd-run cpuset delegation probe failed under {slice}: {err}"
+                ))
+            }
+        }
+        Err(err) => Err(format!("systemd-run unavailable: {err}")),
+    }
+}
+
+/// Snapshots transient runner JUnit XML files produced by `phase` into
+/// `<t3_junit_dir>/<phase>/` and deletes the transient originals (exact parity
+/// with `snapshot_phase_junit` in `ci/t3-run.sh`).
+pub(super) fn snapshot_phase_junit_files(
+    phase: &str,
+    root: &Path,
+    target_root: &Path,
+    t3_junit_dir: &Path,
+) {
+    let dest = t3_junit_dir.join(phase);
+    match phase {
+        "nextest-t3" | "daemon-soak" => {
+            move_nextest_profile_junit(root, target_root, "t3", &dest);
+        }
+        "docker-sinks" => {
+            move_nextest_profile_junit(root, target_root, "container", &dest);
+        }
+        "lazyfs-smoke" => {
+            move_nextest_profile_junit(root, target_root, "ci", &dest);
+        }
+        "ts-python" => {
+            move_dir_junits(&root.join("target/junit"), &dest);
+        }
+        "visual-docs" => {
+            move_dir_junits(&root.join("target/visual-image/junit"), &dest);
+            move_dir_junits(&root.join("target/junit"), &dest);
+        }
+        "swarm-dst-proptest" => {
+            for profile in ["t3", "quick", "default", "ci"] {
+                move_nextest_profile_junit(root, target_root, profile, &dest);
+            }
+            move_dir_junits(&root.join("target/junit"), &dest);
+        }
+        "heavy-stress" => {
+            move_nextest_profile_junit(root, target_root, "ci", &dest);
+            move_dir_junits(&root.join("target/junit"), &dest);
+        }
+        "constrained-shuffled" => {
+            for base in [target_root.join("nextest"), root.join("target/nextest")] {
+                let Ok(entries) = std::fs::read_dir(&base) else {
+                    continue;
+                };
+                let mut profiles: Vec<String> = entries
+                    .filter_map(Result::ok)
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                profiles.sort();
+                for profile in profiles {
+                    move_nextest_profile_junit(root, target_root, &profile, &dest);
+                }
+            }
+            move_dir_junits(&root.join("target/junit"), &dest);
+        }
+        _ => {}
+    }
+}
+
+fn move_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let tmp = dst.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        UNIT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::copy(src, &tmp)?;
+    if let Err(err) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+fn move_nextest_profile_junit(root: &Path, target_root: &Path, profile: &str, dest: &Path) {
+    let candidates = [
+        target_root.join("nextest").join(profile).join("junit.xml"),
+        root.join("target/nextest").join(profile).join("junit.xml"),
+    ];
+    for report in candidates {
+        if !report.is_file() {
+            continue;
+        }
+        if std::fs::create_dir_all(dest).is_ok() {
+            let _ = move_file_atomic(&report, &dest.join(format!("nextest-{profile}.xml")));
+        }
+    }
+}
+
+fn move_dir_junits(src_dir: &Path, dest: &Path) {
+    if !src_dir.is_dir() {
+        return;
+    }
+    let mut files = Vec::new();
+    collect_xml_files(src_dir, &mut files);
+    files.sort();
+    for report in files {
+        let Ok(rel) = report.strip_prefix(src_dir) else {
+            continue;
+        };
+        let target = dest.join(rel);
+        if let Some(parent) = target.parent()
+            && std::fs::create_dir_all(parent).is_ok()
+        {
+            let _ = move_file_atomic(&report, &target);
+        }
+    }
+}
+
+fn collect_xml_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_xml_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "xml") {
+            out.push(path);
+        }
+    }
+}
+
+fn read_phase_meta_file(path: &Path) -> PhaseMetaFile {
+    let mut meta = PhaseMetaFile {
+        cgroup_json: "null".to_owned(),
+        memory_stat_json: "null".to_owned(),
+        ..PhaseMetaFile::default()
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return meta;
+    };
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("reused=") {
+            meta.reused = v.trim() == "true";
+        } else if let Some(v) = line.strip_prefix("skipped=") {
+            meta.skipped = v.trim() == "true";
+        } else if let Some(v) = line.strip_prefix("cgroup_json=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                t.clone_into(&mut meta.cgroup_json);
+            }
+        } else if let Some(v) = line.strip_prefix("memory_stat_json=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                t.clone_into(&mut meta.memory_stat_json);
+            }
+        } else if let Some(v) = line.strip_prefix("lane_psi_avg10=") {
+            meta.lane_psi_avg10 = super::parse_hundredths(v);
+        }
+    }
+    meta
+}
+
+fn detect_granted_cpus(cli_cpus: Option<&str>) -> Result<CpuSet> {
+    if let Some(raw) = cli_cpus {
+        return CpuSet::parse(raw);
+    }
+    if let Ok(raw) = std::env::var("GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS")
+        && !raw.trim().is_empty()
+    {
+        return CpuSet::parse(&raw);
+    }
+    if let Ok(raw) = std::env::var("GOODFETCH_GATE_CPUS")
+        && !raw.trim().is_empty()
+    {
+        return CpuSet::parse(&raw);
+    }
+    if let Some(count) = parse_optional_pos_u64_env("GOODFETCH_T3_CORES")?
+        .or(parse_optional_pos_u64_env("GOODFETCH_GATE_CORES")?)
+    {
+        return CpuSet::zero_to(usize::try_from(count).unwrap_or(1));
+    }
+    if let Some(effective) = read_self_cgroup_effective_cpus() {
+        return Ok(effective);
+    }
+    let count = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    CpuSet::zero_to(count.max(1))
+}
+
+fn kv_output_value<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
+    stdout.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then_some(v.trim())
+    })
+}
+
+fn read_self_cgroup_effective_cpus() -> Option<CpuSet> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let limits = crate::gate::budget::read_linux_cgroup_limits(Path::new("/sys/fs/cgroup"), &raw);
+    CpuSet::from_cpus(limits.effective_cpus?)
+}
+
+fn detect_mem_available_gib(cli_override: Option<u64>) -> u64 {
+    if let Some(v) = cli_override {
+        return v;
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        if let Some(gib) = parse_mem_available_gib(&text) {
+            return gib;
+        }
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kib) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+            {
+                return kib / 1_048_576;
+            }
+        }
+    }
+    0
+}
+
+fn free_disk_gib(path: &Path) -> Option<u64> {
+    sweep_target::free_bytes(path)
+        .ok()
+        .map(|bytes| bytes / 1_073_741_824)
+}
+
+fn existing_ancestor(path: &Path) -> PathBuf {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            return PathBuf::from("/");
+        };
+        probe = parent.to_path_buf();
+    }
+    probe
+}
+
+fn utc_now_iso() -> String {
+    Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
+    let requested_schedule = if args.serial {
+        ScheduleMode::Serial
+    } else {
+        args.schedule
+    };
+    let universe = detect_granted_cpus(args.cpus.as_deref())?;
+    let mem_available_gib = detect_mem_available_gib(args.mem_available_gib);
+    let min_two_lane_mem_gib =
+        parse_optional_u64_env("GOODFETCH_GATE_RUNTIME_T3_MIN_TWO_LANE_MEM_GIB")?
+            .unwrap_or(DEFAULT_MIN_TWO_LANE_MEM_GIB);
+    let lane_m_override = read_lane_m_override()?;
+    let mem_high_lane_t = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_T_MEMORY_HIGH_GB")?;
+    let mem_high_lane_m = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_M_MEMORY_HIGH_GB")?;
+    let caller_fuzz_target_seconds = parse_optional_pos_u64_env("GOODFETCH_FUZZ_TARGET_SECONDS")?;
+    let global_timeout_override_s = parse_optional_pos_u64_env("GOODFETCH_T3_PHASE_TIMEOUT_S")?;
+    let per_phase_timeout_overrides_s = collect_per_phase_timeout_overrides()?;
+
+    let (cgroup_cpuset_available, cgroup_unavailable_reason) =
+        if requested_schedule == ScheduleMode::Serial {
+            (true, None)
+        } else {
+            match probe_systemd_cpuset_delegation(&args.slice, &universe, mem_high_lane_m) {
+                Ok(()) => (true, None),
+                Err(reason) => (false, Some(reason)),
+            }
+        };
+
+    Ok(PlanInput {
+        mode: args.mode,
+        requested_schedule,
+        fuzz_mode: args.fuzz_mode,
+        perf_mode: args.perf_mode,
+        universe,
+        mem_available_gib,
+        min_two_lane_mem_gib,
+        cgroup_cpuset_available,
+        cgroup_unavailable_reason,
+        lane_m_override,
+        lane_t_memory_high: mem_high_lane_t,
+        lane_m_memory_high: mem_high_lane_m,
+        caller_fuzz_target_seconds,
+        global_timeout_override_s,
+        per_phase_timeout_overrides_s,
+        slice: args.slice.clone(),
+    })
+}
+
+pub(super) fn run_schedule_cli(
+    args: &ScheduleArguments,
+    environment: &Environment,
+    started: Instant,
+) -> Result<ExitCode> {
+    check_print_plan_or_records(args)?;
+    let input = resolve_plan_input(args)?;
+    let plan = build_t3_plan(&input)?;
+    if args.print_plan {
+        output::line(render_plan(&plan).trim_end_matches('\n'));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let root = environment.root.clone();
+    let records = environment.path(
+        args.records
+            .as_deref()
+            .expect("invariant: checked by check_print_plan_or_records"),
+    );
+    let _lock_guard = if let Some(ref lock_path) = args.quiet_share_lock
+        && std::env::var("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+            .ok()
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        let resolved = environment.path(lock_path);
+        Some(QuietShareLockGuard::acquire(
+            &resolved,
+            &format!("t3-schedule:{}", args.mode.as_str()),
+        )?)
+    } else {
+        None
+    };
+
+    for note in &plan.fallback_notes {
+        output::line(&format!("T3 schedule notice: {note}"));
+    }
+    if let Some(ref split) = plan.split {
+        output::line(&format!(
+            "T3 schedule active: {} (slice={}, Lane T={} [{} cores, MemoryHigh={}], Lane M={} [{} cores, MemoryHigh={}], fold={})",
+            plan.effective_schedule.as_str(),
+            plan.slice,
+            split.lane_t,
+            split.lane_t.len(),
+            plan.lane_t_memory_high.display_value(),
+            split.lane_m,
+            split.lane_m.len(),
+            plan.lane_m_memory_high.display_value(),
+            plan.fold_active,
+        ));
+    }
+
+    let runner = build_systemd_runner(args, environment, &root, &records, &plan)?;
+    let probe = HostResourceProbe::new(started, runner.target_root.clone());
+    let veto_policy = read_veto_policy(args.min_free_gb)?;
+    let downgrade_cb = Arc::new(|ev: &DemandDowngradeEvent| {
+        let narrowed = ev
+            .narrowed_cpus
+            .as_ref()
+            .map_or_else(|| "unchanged".to_owned(), CpuSet::format_spec);
+        output::line(&format!(
+            "=== T3 demand downgrade: {} emitted '{}' ({} -> {} cores, scope AllowedCPUs={narrowed}) ===",
+            ev.phase, PERF_TAIL_ACTIVE_MARKER, ev.from_cores, ev.to_cores
+        ));
+    });
+
+    signals::install();
+    let executor = Arc::new(T3ScheduledExecutor::new(
+        plan.clone(),
+        runner,
+        probe,
+        veto_policy,
+        Some(downgrade_cb),
+        true,
+    ));
+    let summary = match execute_t3_plan(&plan, Arc::clone(&executor)) {
+        Ok(s) => s,
+        Err(fatal) => {
+            executor.runner.flush_unrecorded_phases();
+            output::error(&format!("error: T3 scheduler aborted: {}", fatal.message));
+            return Ok(exit_code_from_status(fatal.exit_code));
+        }
+    };
+    executor.runner.flush_unrecorded_phases();
+
+    let realized = executor.realized_order();
+    output::line(&format!(
+        "Realized schedule order: {}",
+        format_realized_order(&realized)
+    ));
+    let verdict = if let Some(sig) = summary.interrupted_signal {
+        128 + sig
+    } else {
+        summary.first_red_status.unwrap_or(0)
+    };
+    executor.runner.print_summary_table(verdict);
+    if !summary.red.is_empty() {
+        let failed: Vec<String> = summary
+            .red
+            .iter()
+            .map(|(name, code)| format!("{name}:{code}"))
+            .collect();
+        output::error(&format!(
+            "T3 scheduled failing phases: {}",
+            failed.join(" ")
+        ));
+    }
+    Ok(exit_code_from_status(verdict))
+}
+
+fn build_systemd_runner(
+    args: &ScheduleArguments,
+    environment: &Environment,
+    root: &Path,
+    records: &Path,
+    plan: &T3SchedulePlan,
+) -> Result<SystemdPhaseRunner> {
+    let commit = match &args.commit {
+        Some(c) if !c.trim().is_empty() => c.trim().to_owned(),
+        _ => git::line(root, &["rev-parse", "--verify", "HEAD"])?,
+    };
+    let target_root = match std::env::var("CARGO_TARGET_DIR") {
+        Ok(raw) if !raw.trim().is_empty() => environment.path(Path::new(&raw)),
+        _ => environment.path(&args.target_dir),
+    };
+    let common_dir = git::line(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map_or_else(|_| target_root.clone(), PathBuf::from);
+    let timings_file = args.timings_file.as_deref().map_or_else(
+        || common_dir.join("goodfetch-t3-timings.jsonl"),
+        |p| environment.path(p),
+    );
+    let logs_dir = args.logs_dir.as_deref().map_or_else(
+        || records.join("t3-logs").join(&commit),
+        |p| environment.path(p),
+    );
+    let junit_dir = args
+        .junit_dir
+        .as_deref()
+        .map_or_else(|| root.join("target/t3-junit"), |p| environment.path(p));
+    let meta_dir = args.meta_dir.as_deref().map_or_else(
+        || root.join("target/t3-nextest-metadata"),
+        |p| environment.path(p),
+    );
+    std::fs::create_dir_all(&logs_dir)
+        .with_context(|| format!("creating T3 logs folder {}", logs_dir.display()))?;
+    std::fs::create_dir_all(&junit_dir)
+        .with_context(|| format!("creating T3 JUnit folder {}", junit_dir.display()))?;
+    std::fs::create_dir_all(&meta_dir)
+        .with_context(|| format!("creating T3 metadata folder {}", meta_dir.display()))?;
+    let phase_runner = args
+        .phase_runner
+        .as_deref()
+        .map_or_else(|| root.join("ci/t3-run.sh"), |p| environment.path(p));
+    let xtask_bin = match &args.xtask_bin {
+        Some(p) => environment.path(p),
+        None => std::env::current_exe().context("resolving current xtask executable")?,
+    };
+    let gate_vars = match &args.gate_vars_file {
+        Some(path) => {
+            let resolved = environment.path(path);
+            std::fs::read_to_string(&resolved)
+                .with_context(|| format!("reading gate vars file {}", resolved.display()))?
+        }
+        None => String::new(),
+    };
+    let gate_key = std::env::var("GOODFETCH_GATE_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let grace_override = parse_optional_u64_env("GOODFETCH_GATE_RUNTIME_T3_SHUTDOWN_GRACE_MS")?
+        .map(Duration::from_millis);
+
+    Ok(SystemdPhaseRunner {
+        root: root.to_path_buf(),
+        target_dir: args.target_dir.clone(),
+        target_root,
+        records: records.to_path_buf(),
+        commit,
+        mode: plan.mode,
+        fuzz_mode: plan.fuzz_mode,
+        perf_mode: plan.perf_mode,
+        effective_schedule: plan.effective_schedule,
+        slice: plan.slice.clone(),
+        no_resume: no_resume_enabled(args.no_resume, environment),
+        last_green: args.last_green.clone(),
+        gate_vars,
+        gate_key,
+        phase_runner,
+        xtask_bin,
+        logs_dir,
+        junit_dir,
+        meta_dir,
+        timings_file,
+        active: ActiveNodeRegistry::new(grace_override),
+        phase_states: Mutex::new(BTreeMap::new()),
+        summary_rows: Mutex::new(Vec::new()),
+    })
+}

@@ -858,10 +858,7 @@ fn classes(
         "\n    def __init__(self, host: {host}) -> None:\n        \"\"\"Takes what it reaches its engine through; a program never constructs one.\"\"\"\n        self._host = host\n"
     );
     let mut text = String::new();
-    // The async classes come first, so the listener's map precedes both.
-    if mode.prefix == ASYNC.prefix {
-        text.push_str(&listeners::declarations(handle, imports));
-    }
+    text.push_str(&listeners::declarations(layer, handle, mode, imports)?);
     for sub_object in &handle.sub_objects {
         let _ = write!(
             text,

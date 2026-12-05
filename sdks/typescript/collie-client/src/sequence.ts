@@ -30,9 +30,30 @@ export interface SequenceOptions<Item> {
 /** What the stream's notifications reach: never the iterator, so releasing it unread lets it go. */
 interface Reading<Item> {
   received: (Item | Promise<Item>)[];
+  head: number;
   ended: boolean;
   /** The reads waiting for an item or the stream's end. */
   waiting: (() => void)[];
+}
+
+/** Advances the read cursor past the oldest buffered item in amortized O(1) time. */
+function advanceReceived(reading: Reading<unknown>): void {
+  reading.head += 1;
+  if (reading.head === reading.received.length) {
+    reading.received.length = 0;
+    reading.head = 0;
+  } else if (reading.head >= 64 && reading.head * 2 >= reading.received.length) {
+    reading.received = reading.received.slice(reading.head);
+    reading.head = 0;
+  }
+}
+
+/** Dequeues the oldest buffered item in amortized O(1) time. */
+function shiftReceived<Item>(reading: Reading<Item>): Item | Promise<Item> | undefined {
+  if (reading.head >= reading.received.length) return undefined;
+  const item = reading.received[reading.head];
+  advanceReceived(reading);
+  return item;
 }
 
 /** Wakes every read `reading` keeps waiting. */
@@ -49,7 +70,7 @@ const released = new FinalizationRegistry<AbortController>((stop) => {
 
 /** A stream read to its end with `for await`, which closes at once however the reading stops. */
 export class Sequence<Item> implements AsyncIterableIterator<Item, undefined>, Disposable {
-  readonly #reading: Reading<Item> = { received: [], ended: false, waiting: [] };
+  readonly #reading: Reading<Item> = { received: [], head: 0, ended: false, waiting: [] };
   readonly #stop = new AbortController();
   readonly #stream: Stream;
   readonly #options: SequenceOptions<Item>;
@@ -58,8 +79,8 @@ export class Sequence<Item> implements AsyncIterableIterator<Item, undefined>, D
   /** Whether the last read handed out an item, which the next read counts toward credits. */
   #handedOut = false;
   #closed = false;
-  /** The last read asked for: each read starts once the one before it is answered. */
-  #reads: Promise<unknown> = Promise.resolve();
+  /** Tail of any pending async reads: `undefined` while idle so synchronous buffered reads avoid extra Promise chains. */
+  #reads: Promise<unknown> | undefined;
 
   /** @internal A Product's package makes it, for the method that reads the sequence. */
   constructor(options: SequenceOptions<Item>) {
@@ -92,26 +113,67 @@ export class Sequence<Item> implements AsyncIterableIterator<Item, undefined>, D
 
   /** Reads the next item, or ends once the stream has ended and every item is read. */
   next(): Promise<IteratorResult<Item, undefined>> {
-    const read = this.#reads.then(async () => await this.#next());
-    this.#reads = read.catch(() => undefined);
+    if (this.#reads === undefined) {
+      const fast = this.#tryNextSync();
+      if (fast !== undefined) return fast;
+      const read = this.#nextFromCurrent();
+      this.#trackPending(read);
+      return read;
+    }
+    const read = this.#reads.then(() => this.#next());
+    this.#trackPending(read);
     return read;
   }
 
-  async #next(): Promise<IteratorResult<Item, undefined>> {
-    const reading = this.#reading;
+  #trackPending(read: Promise<IteratorResult<Item, undefined>>): void {
+    const clear = (): void => {
+      if (this.#reads === pending) this.#reads = undefined;
+    };
+    const pending = read.then(clear, clear);
+    this.#reads = pending;
+  }
+
+  #accountHandedOut(): void {
     if (this.#handedOut) {
       this.#handedOut = false;
       this.#read += 1;
-      if (this.#read >= this.#options.regrant && !reading.ended && !this.#closed) {
+      if (this.#read >= this.#options.regrant && !this.#reading.ended && !this.#closed) {
         this.#stream.grant(this.#read);
         this.#read = 0;
       }
     }
+  }
+
+  #tryNextSync(): Promise<IteratorResult<Item, undefined>> | undefined {
+    this.#accountHandedOut();
+    if (this.#closed) return Promise.resolve({ done: true, value: undefined });
+    if (this.#options.signal?.aborted === true) {
+      return Promise.reject(this.#options.signal.reason);
+    }
+    const reading = this.#reading;
+    if (reading.head < reading.received.length) {
+      const nextItem = reading.received[reading.head];
+      if (nextItem !== undefined && !(nextItem instanceof Promise)) {
+        advanceReceived(reading);
+        this.#handedOut = true;
+        return Promise.resolve({ done: false, value: nextItem });
+      }
+    }
+    return undefined;
+  }
+
+  async #next(): Promise<IteratorResult<Item, undefined>> {
+    this.#accountHandedOut();
+    return this.#nextFromCurrent();
+  }
+
+  async #nextFromCurrent(): Promise<IteratorResult<Item, undefined>> {
+    const reading = this.#reading;
     for (;;) {
       if (this.#closed) return { done: true, value: undefined };
       // Items already received are not read once the program stops reading.
       this.#options.signal?.throwIfAborted();
-      const received = reading.received.shift();
+      const received = shiftReceived(reading);
       if (received !== undefined) {
         let item: Item;
         if (received instanceof Promise) {
@@ -176,6 +238,7 @@ export class Sequence<Item> implements AsyncIterableIterator<Item, undefined>, D
   #finish(): void {
     this.#closed = true;
     this.#reading.received = [];
+    this.#reading.head = 0;
     released.unregister(this);
   }
 }

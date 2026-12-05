@@ -11,6 +11,7 @@ import json
 import logging
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 from urllib.parse import parse_qs, urlsplit
@@ -18,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 import anyio
 import anyio.to_thread
 import pytest
+from foxhound_catalog import LISTING_FIELDS, PRODUCT_FIELDS
 from goodfetch_collie_client.generated.models import (
     Completeness,
     Lifecycle,
@@ -68,52 +70,6 @@ class BookRecord(BaseModel):
     name: str
     price: Annotated[str, Field(pattern=r"^[0-9]+\.[0-9]{2}$")]
 
-
-LISTING_FIELDS: dict[str, PageField] = {
-    "ids": PageField.model_validate(
-        {
-            "list": {
-                "locator": {"kind": "css", "selector": "li.product"},
-                "attribute": "data-id",
-            }
-        }
-    ),
-    "names": PageField.model_validate(
-        {"list": {"locator": {"kind": "css", "selector": "li.product a"}}}
-    ),
-    "prices": PageField.model_validate(
-        {
-            "list": {
-                "locator": {"kind": "css", "selector": "li.product span.price"},
-                "match": {"pattern": r"([0-9]+\.[0-9]{2})"},
-            }
-        }
-    ),
-    "next": PageField.model_validate(
-        {
-            "locator": {"kind": "css", "selector": "a[rel=next]"},
-            "attribute": "href",
-        }
-    ),
-}
-
-PRODUCT_FIELDS: dict[str, PageField] = {
-    "id": PageField.model_validate(
-        {
-            "locator": {"kind": "css", "selector": "article.product"},
-            "attribute": "data-id",
-        }
-    ),
-    "name": PageField.model_validate(
-        {"locator": {"kind": "css", "selector": "article.product h1.name"}}
-    ),
-    "price": PageField.model_validate(
-        {
-            "locator": {"kind": "css", "selector": "article.product span.price"},
-            "attribute": "data-price",
-        }
-    ),
-}
 
 COOKIE_FIELDS: dict[str, PageField] = {
     "text": PageField.model_validate({"locator": {"kind": "css", "selector": "main"}}),
@@ -322,12 +278,22 @@ class _KernelClient(Protocol):
 
     def get_shell_msg(self, *, timeout: float) -> dict[str, Any]: ...
 
+    def get_iopub_msg(self, *, timeout: float) -> dict[str, Any]: ...
 
-def _execute_notebook_cell(kc: _KernelClient, code: str) -> None:
+
+def _remaining_seconds(deadline: float, stage: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        msg = f"notebook kernel timed out after {KERNEL_TIMEOUT_SECONDS}s ({stage})"
+        raise TimeoutError(msg)
+    return remaining
+
+
+def _execute_notebook_cell(kc: _KernelClient, code: str) -> tuple[str, str]:
     msg_id = kc.execute(code)
-    deadline = KERNEL_TIMEOUT_SECONDS
+    deadline = time.monotonic() + KERNEL_TIMEOUT_SECONDS
     while True:
-        reply = kc.get_shell_msg(timeout=deadline)
+        reply = kc.get_shell_msg(timeout=_remaining_seconds(deadline, "shell reply"))
         parent = cast("dict[str, object]", reply.get("parent_header", {}))
         if parent.get("msg_id") == msg_id:
             content = cast("dict[str, object]", reply.get("content", {}))
@@ -336,7 +302,26 @@ def _execute_notebook_cell(kc: _KernelClient, code: str) -> None:
                 tb = "\n".join(raw_tb)
                 msg = f"notebook cell failed: {content}\n{tb}"
                 raise AssertionError(msg)
-            return
+            break
+
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    while True:
+        msg_obj = kc.get_iopub_msg(timeout=_remaining_seconds(deadline, "iopub drain"))
+        parent = cast("dict[str, object]", msg_obj.get("parent_header", {}))
+        if parent.get("msg_id") != msg_id:
+            continue
+        msg_type = msg_obj.get("msg_type")
+        content = cast("dict[str, object]", msg_obj.get("content", {}))
+        if msg_type == "stream":
+            text = str(content.get("text", ""))
+            if content.get("name") == "stdout":
+                stdout_parts.append(text)
+            elif content.get("name") == "stderr":
+                stderr_parts.append(text)
+        elif msg_type == "status" and content.get("execution_state") == "idle":
+            break
+    return "".join(stdout_parts), "".join(stderr_parts)
 
 
 def _run_notebook_cell_sync(
@@ -344,7 +329,7 @@ def _run_notebook_cell_sync(
     resolve_map: dict[str, list[str]],
     featured_url: str,
     work_dir: Path,
-) -> dict[str, object]:
+) -> tuple[str, str, dict[str, object]]:
     out_file = work_dir / "py-j168-notebook.json"
     jupyter_dir = work_dir / "jupyter"
     ipython_dir = work_dir / "ipython"
@@ -370,18 +355,36 @@ def _run_notebook_cell_sync(
         "-f",
         "{connection_file}",
     ]
-    km.start_kernel(env=kernel_env)
-    kc = km.client()
-    kc.start_channels()
+    kc: Any = None
+    kernel_started = False
+    nb_stdout = ""
+    nb_stderr = ""
     try:
+        km.start_kernel(env=kernel_env)
+        kernel_started = True
+        kc = km.client()
+        kc.start_channels()
         kc.wait_for_ready(timeout=KERNEL_TIMEOUT_SECONDS)
         cell_code = f"""
 import asyncio
 import json
+import logging
+import warnings
 from datetime import timedelta
 from pathlib import Path
 from goodfetch_collie_client.generated.models import PageField
-from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, seed
+from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, ExperimentalWarning, seed
+
+warnings.filterwarnings("ignore", category=ExperimentalWarning)
+
+captured = []
+class Capture(logging.Handler):
+    def emit(self, record):
+        captured.append({{"logger": record.name, "level": record.levelno}})
+
+logger = logging.getLogger("goodfetch")
+logger.setLevel(logging.DEBUG)
+logger.addHandler(Capture())
 
 loop_before = asyncio.get_running_loop()
 env_map = {json.dumps(env)}
@@ -427,15 +430,29 @@ Path({json.dumps(str(out_file))}).write_text(
         "lifecycle": report.lifecycle,
         "same_loop": loop_before is loop_after,
         "books": recs,
+        "log_count": len(captured),
     }}),
     encoding="utf-8",
 )
 """
-        _execute_notebook_cell(cast("_KernelClient", kc), cell_code)
+        nb_stdout, nb_stderr = _execute_notebook_cell(
+            cast("_KernelClient", kc), cell_code
+        )
     finally:
-        kc.stop_channels()
-        km.shutdown_kernel(now=False)
-    return cast("dict[str, object]", json.loads(out_file.read_text("utf-8")))
+        try:
+            if kc is not None:
+                kc.stop_channels()
+        finally:
+            if kernel_started:
+                try:
+                    km.shutdown_kernel(now=False)
+                except Exception:
+                    km.shutdown_kernel(now=True)
+    return (
+        nb_stdout,
+        nb_stderr,
+        cast("dict[str, object]", json.loads(out_file.read_text("utf-8"))),
+    )
 
 
 def _run_plain_script_sync(
@@ -452,10 +469,13 @@ def _run_plain_script_sync(
     script_code = f"""
 import json
 import logging
+import warnings
 from datetime import timedelta
 from pathlib import Path
 from goodfetch_collie_client.generated.models import PageField
-from goodfetch_foxhound import Crawl, Foxhound, seed
+from goodfetch_foxhound import Crawl, ExperimentalWarning, Foxhound, seed
+
+warnings.filterwarnings("ignore", category=ExperimentalWarning)
 
 captured = []
 class Capture(logging.Handler):
@@ -512,7 +532,7 @@ Path({json.dumps(str(out_file))}).write_text(
 )
 """
     proc = subprocess.run(
-        [sys.executable, "-W", "ignore", "-c", script_code],
+        [sys.executable, "-c", script_code],
         capture_output=True,
         env=env,
         timeout=60,
@@ -532,7 +552,7 @@ Path({json.dumps(str(out_file))}).write_text(
 
 
 @pytest.mark.covers("story:11-1119", "story:11-1123")
-@journey("J-168", "sdk-python")
+@journey("J-168", "sdk-python", browser=True)
 async def test_j168(run: JourneyRun) -> None:
     """J-168 on `sdk-python`."""
     proving_ground = run.proving_ground
@@ -551,8 +571,6 @@ async def test_j168(run: JourneyRun) -> None:
     goodfetch_logger = logging.getLogger("goodfetch")
     prev_level = goodfetch_logger.level
     service_log_handler = _CapturingLogHandler()
-    goodfetch_logger.setLevel(logging.DEBUG)
-    goodfetch_logger.addHandler(service_log_handler)
 
     slow_handler_settled = anyio.Event()
 
@@ -577,198 +595,226 @@ async def test_j168(run: JourneyRun) -> None:
         with contextlib.suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
             await client.send(response)
 
-    foxhound = await AsyncFoxhound.connect(env=run.env)
+    async with contextlib.AsyncExitStack() as stack:
+        goodfetch_logger.setLevel(logging.DEBUG)
+        goodfetch_logger.addHandler(service_log_handler)
 
-    async def handle_client(client: SocketStream) -> None:
-        category = ""
-        async with client:
-            buf = b""
-            while b"\r\n\r\n" not in buf:
-                try:
-                    chunk = await client.receive(4096)
-                except anyio.EndOfStream:
+        def _restore_logger() -> None:
+            goodfetch_logger.removeHandler(service_log_handler)
+            goodfetch_logger.setLevel(prev_level)
+
+        stack.callback(_restore_logger)
+        stack.callback(_COOKIE_TEXT_BY_RUN.clear)
+        stack.callback(_SLOW_PAGE_TWO_HOOKS.clear)
+
+        foxhound = await stack.enter_async_context(
+            await AsyncFoxhound.connect(env=run.env)
+        )
+        listener = await stack.enter_async_context(
+            await anyio.create_tcp_listener(local_host="127.0.0.1", local_port=0)
+        )
+        port = cast(
+            "tuple[str, int]", listener.extra(anyio.abc.SocketAttribute.local_address)
+        )[1]
+
+        async def handle_client(client: SocketStream) -> None:
+            category = ""
+            async with client:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    try:
+                        chunk = await client.receive(4096)
+                    except anyio.EndOfStream:
+                        return
+                    if not chunk:
+                        return
+                    buf += chunk
+                request_line = buf.split(b"\r\n", 1)[0].decode("ascii")
+                raw_target = request_line.split(" ", 2)[1]
+                parsed = urlsplit(raw_target)
+                if parsed.path != "/books":
+                    await send_json(client, 404, {"error": "not_found"})
                     return
-                if not chunk:
-                    return
-                buf += chunk
-            request_line = buf.split(b"\r\n", 1)[0].decode("ascii")
-            raw_target = request_line.split(" ", 2)[1]
-            parsed = urlsplit(raw_target)
-            if parsed.path != "/books":
-                await send_json(client, 404, {"error": "not_found"})
-                return
-            params = parse_qs(parsed.query)
-            category = params.get("category", [""])[0]
-            cookie_tag = params.get("cookie", [None])[0]
+                params = parse_qs(parsed.query)
+                category = params.get("category", [""])[0]
+                cookie_tag = params.get("cookie", [None])[0]
 
-            tier: Literal["http", "browser"] = (
-                "browser" if category == "slow" else "http"
-            )
-            run_id: str | None = None
-            if category == "listing":
-                seeds = [seed(listing_url, HOME_LABEL, HomePayload(category="listing"))]
-                if cookie_tag == "set":
-                    seeds.append(seed(set_cookie_url, COOKIE_LABEL))
-                elif cookie_tag == "three":
-                    seeds.append(seed(check_cookie_three, COOKIE_LABEL))
-            elif category == "featured":
-                seeds = [
-                    seed(featured_url, HOME_LABEL, HomePayload(category="featured"))
-                ]
-                if cookie_tag == "two":
-                    seeds.append(seed(check_cookie_two, COOKIE_LABEL))
-            elif category == "slow":
-                run_id = SLOW_RUN_ID
-                seeds = [seed(listing_url, HOME_LABEL, HomePayload(category="slow"))]
-            elif category == "missing":
-                seeds = [
-                    seed(featured_url, HOME_LABEL, HomePayload(category="missing"))
-                ]
-            elif category == "upstream-error":
-                seeds = [
-                    seed(error_url, HOME_LABEL, HomePayload(category="upstream-error"))
-                ]
-            elif category == "bad-schema":
-                seeds = [
-                    seed(featured_url, HOME_LABEL, HomePayload(category="bad-schema"))
-                ]
-            else:
-                await send_json(client, 400, {"error": "invalid_category"})
-                return
-
-            crawl_scope = anyio.CancelScope()
-
-            async def watch_disconnect() -> None:
-                with contextlib.suppress(
-                    anyio.EndOfStream,
-                    anyio.ClosedResourceError,
-                    anyio.BrokenResourceError,
-                ):
-                    while True:
-                        data = await client.receive(1)
-                        if not data:
-                            break
-                crawl_scope.cancel()
-
-            async def run_endpoint() -> None:
-                with crawl_scope:
-                    async with await foxhound.start_crawl(
-                        BOOKS_CRAWL,
-                        seeds=seeds,
-                        run_id=run_id,
-                        settings=_site_settings(proving_ground, tier),
-                    ) as crawl_run:
-                        report = await crawl_run.finish()
-                        reqs = report.requests
-                        handler_skipped = reqs is not None and any(
-                            entry.name == "handler" and entry.count > 0
-                            for entry in (reqs.by_skip_reason or [])
+                tier: Literal["http", "browser"] = (
+                    "browser" if category == "slow" else "http"
+                )
+                run_id: str | None = None
+                if category == "listing":
+                    seeds = [
+                        seed(listing_url, HOME_LABEL, HomePayload(category="listing"))
+                    ]
+                    if cookie_tag == "set":
+                        seeds.append(seed(set_cookie_url, COOKIE_LABEL))
+                    elif cookie_tag == "three":
+                        seeds.append(seed(check_cookie_three, COOKIE_LABEL))
+                elif category == "featured":
+                    seeds = [
+                        seed(featured_url, HOME_LABEL, HomePayload(category="featured"))
+                    ]
+                    if cookie_tag == "two":
+                        seeds.append(seed(check_cookie_two, COOKIE_LABEL))
+                elif category == "slow":
+                    run_id = SLOW_RUN_ID
+                    seeds = [
+                        seed(listing_url, HOME_LABEL, HomePayload(category="slow"))
+                    ]
+                elif category == "missing":
+                    seeds = [
+                        seed(featured_url, HOME_LABEL, HomePayload(category="missing"))
+                    ]
+                elif category == "upstream-error":
+                    seeds = [
+                        seed(
+                            error_url,
+                            HOME_LABEL,
+                            HomePayload(category="upstream-error"),
                         )
-                        if handler_skipped:
-                            await send_json(
-                                client,
-                                404,
-                                {
-                                    "error": "category_not_found",
-                                    "skipReason": "handler",
-                                    "runId": crawl_run.id,
-                                },
-                            )
-                            return
+                    ]
+                elif category == "bad-schema":
+                    seeds = [
+                        seed(
+                            featured_url, HOME_LABEL, HomePayload(category="bad-schema")
+                        )
+                    ]
+                else:
+                    await send_json(client, 400, {"error": "invalid_category"})
+                    return
 
-                        if reqs is not None and reqs.failed > 0:
-                            failed = await crawl_run.failed_requests()
-                            failed_codes = [
-                                item.root.error.code
-                                for item in failed
-                                if item.root.kind == "failed"
-                            ]
-                            is_record_invalid = "record_invalid" in failed_codes or any(
-                                entry.name == "record_invalid" and entry.count > 0
-                                for entry in (reqs.by_error_code or [])
+                crawl_scope = anyio.CancelScope()
+
+                async def watch_disconnect() -> None:
+                    with contextlib.suppress(
+                        anyio.EndOfStream,
+                        anyio.ClosedResourceError,
+                        anyio.BrokenResourceError,
+                    ):
+                        while True:
+                            data = await client.receive(1)
+                            if not data:
+                                break
+                    crawl_scope.cancel()
+
+                async def run_endpoint() -> None:
+                    with crawl_scope:
+                        async with await foxhound.start_crawl(
+                            BOOKS_CRAWL,
+                            seeds=seeds,
+                            run_id=run_id,
+                            settings=_site_settings(proving_ground, tier),
+                        ) as crawl_run:
+                            report = await crawl_run.finish()
+                            reqs = report.requests
+                            handler_skipped = reqs is not None and any(
+                                entry.name == "handler" and entry.count > 0
+                                for entry in (reqs.by_skip_reason or [])
                             )
-                            if is_record_invalid:
+                            if handler_skipped:
                                 await send_json(
                                     client,
-                                    422,
+                                    404,
                                     {
-                                        "error": "record_invalid",
-                                        "code": "record_invalid",
+                                        "error": "category_not_found",
+                                        "skipReason": "handler",
                                         "runId": crawl_run.id,
                                     },
                                 )
                                 return
-                            first_code = (
-                                failed_codes[0]
-                                if failed_codes
-                                else (
-                                    reqs.by_error_code[0].name
-                                    if reqs.by_error_code
-                                    else "unknown"
+
+                            if reqs is not None and reqs.failed > 0:
+                                failed = await crawl_run.failed_requests()
+                                failed_codes = [
+                                    item.root.error.code
+                                    for item in failed
+                                    if item.root.kind == "failed"
+                                ]
+                                is_record_invalid = (
+                                    "record_invalid" in failed_codes
+                                    or any(
+                                        entry.name == "record_invalid"
+                                        and entry.count > 0
+                                        for entry in (reqs.by_error_code or [])
+                                    )
                                 )
-                            )
+                                if is_record_invalid:
+                                    await send_json(
+                                        client,
+                                        422,
+                                        {
+                                            "error": "record_invalid",
+                                            "code": "record_invalid",
+                                            "runId": crawl_run.id,
+                                        },
+                                    )
+                                    return
+                                if failed_codes:
+                                    first_code = failed_codes[0]
+                                elif reqs.by_error_code:
+                                    first_code = reqs.by_error_code[0].name
+                                else:
+                                    msg = "failed request carried no typed error code"
+                                    raise AssertionError(msg)
+                                await send_json(
+                                    client,
+                                    502,
+                                    {
+                                        "error": "upstream_failed",
+                                        "code": first_code,
+                                        "runId": crawl_run.id,
+                                    },
+                                )
+                                return
+
+                            books = await _collect_books(crawl_run)
                             await send_json(
                                 client,
-                                502,
+                                200,
                                 {
-                                    "error": "upstream_failed",
-                                    "code": first_code,
+                                    "category": category,
                                     "runId": crawl_run.id,
+                                    "books": books,
                                 },
                             )
-                            return
 
-                        books = await _collect_books(crawl_run)
-                        await send_json(
-                            client,
-                            200,
-                            {
-                                "category": category,
-                                "runId": crawl_run.id,
-                                "books": books,
-                            },
-                        )
+                try:
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(watch_disconnect)
+                        await run_endpoint()
+                        group.cancel_scope.cancel()
+                finally:
+                    if category == "slow":
+                        slow_handler_settled.set()
 
-            try:
-                async with anyio.create_task_group() as group:
-                    group.start_soon(watch_disconnect)
-                    await run_endpoint()
-                    group.cancel_scope.cancel()
-            finally:
-                if category == "slow":
-                    slow_handler_settled.set()
+        first_resp: tuple[int, dict[str, object]] | None = None
+        second_resp: tuple[int, dict[str, object]] | None = None
+        third_resp: tuple[int, dict[str, object]] | None = None
+        first_books: list[dict[str, str]] = []
+        second_books: list[dict[str, str]] = []
+        third_books: list[dict[str, str]] = []
 
-    listener = await anyio.create_tcp_listener(local_host="127.0.0.1", local_port=0)
-    port = cast(
-        "tuple[str, int]", listener.extra(anyio.abc.SocketAttribute.local_address)
-    )[1]
+        saw_browser_during_slow = False
+        stopped_lifecycle: Lifecycle | None = None
+        stopped_completeness: Completeness | None = None
+        stopped_has_checkpoint = False
+        stopped_reason_kind = ""
+        live_runs_after_disconnect = -1
+        browsers_after_disconnect: list[str] = []
 
-    first_resp: tuple[int, dict[str, object]] | None = None
-    second_resp: tuple[int, dict[str, object]] | None = None
-    third_resp: tuple[int, dict[str, object]] | None = None
-    first_books: list[dict[str, str]] = []
-    second_books: list[dict[str, str]] = []
-    third_books: list[dict[str, str]] = []
+        missing_resp: tuple[int, dict[str, object]] | None = None
+        upstream_resp: tuple[int, dict[str, object]] | None = None
+        bad_schema_resp: tuple[int, dict[str, object]] | None = None
 
-    saw_browser_during_slow = False
-    stopped_lifecycle: Lifecycle | None = None
-    stopped_completeness: Completeness | None = None
-    stopped_has_checkpoint = False
-    stopped_reason_kind = ""
-    live_runs_after_disconnect = -1
-    browsers_after_disconnect: list[str] = []
+        script_exit = -1
+        script_stdout = ""
+        script_stderr = ""
+        script_data: dict[str, object] = {}
+        notebook_stdout = ""
+        notebook_stderr = ""
+        notebook_data: dict[str, object] = {}
 
-    missing_resp: tuple[int, dict[str, object]] | None = None
-    upstream_resp: tuple[int, dict[str, object]] | None = None
-    bad_schema_resp: tuple[int, dict[str, object]] | None = None
-
-    script_exit = -1
-    script_stdout = ""
-    script_stderr = ""
-    script_data: dict[str, object] = {}
-    notebook_data: dict[str, object] = {}
-
-    try:
         async with anyio.create_task_group() as server_group:
             server_group.start_soon(listener.serve, handle_client)
             try:
@@ -909,7 +955,8 @@ async def test_j168(run: JourneyRun) -> None:
 
                 async def step_script_and_notebook() -> None:
                     nonlocal script_exit, script_stdout, script_stderr
-                    nonlocal script_data, notebook_data
+                    nonlocal script_data, notebook_stdout, notebook_stderr
+                    nonlocal notebook_data
                     resolve_map = {
                         host: [address]
                         for host, address in proving_ground.resolve.items()
@@ -927,7 +974,11 @@ async def test_j168(run: JourneyRun) -> None:
                         featured_url,
                         work_dir,
                     )
-                    notebook_data = await anyio.to_thread.run_sync(
+                    (
+                        notebook_stdout,
+                        notebook_stderr,
+                        notebook_data,
+                    ) = await anyio.to_thread.run_sync(
                         _run_notebook_cell_sync,
                         env_dict,
                         resolve_map,
@@ -998,8 +1049,9 @@ async def test_j168(run: JourneyRun) -> None:
                     assert missing_resp[1].get("skipReason") == "handler"
                     assert upstream_resp is not None
                     assert upstream_resp[0] == 502
-                    upstream_code = upstream_resp[1].get("code")
-                    assert isinstance(upstream_code, str) and upstream_code
+                    assert upstream_resp[1].get("code") == "response_unavailable", (
+                        upstream_resp
+                    )
                     assert bad_schema_resp is not None
                     assert bad_schema_resp[0] == 422
                     assert bad_schema_resp[1].get("code") == "record_invalid"
@@ -1021,9 +1073,13 @@ async def test_j168(run: JourneyRun) -> None:
                     log_count = script_data.get("log_count")
                     assert isinstance(log_count, int) and log_count > 0
                     assert len(service_log_handler.records) > 0
+                    assert notebook_stdout == "", notebook_stdout
+                    assert notebook_stderr == "", notebook_stderr
                     assert notebook_data.get("lifecycle") == "finished"
                     assert notebook_data.get("same_loop") is True
                     assert notebook_data.get("books") == second_books
+                    nb_log_count = notebook_data.get("log_count")
+                    assert isinstance(nb_log_count, int) and nb_log_count > 0
 
                 await run.check(
                     "The same crawl runs from a plain script (and a Python notebook "
@@ -1033,9 +1089,3 @@ async def test_j168(run: JourneyRun) -> None:
                 )
             finally:
                 server_group.cancel_scope.cancel()
-    finally:
-        _SLOW_PAGE_TWO_HOOKS.clear()
-        await listener.aclose()
-        await foxhound.close()
-        goodfetch_logger.removeHandler(service_log_handler)
-        goodfetch_logger.setLevel(prev_level)

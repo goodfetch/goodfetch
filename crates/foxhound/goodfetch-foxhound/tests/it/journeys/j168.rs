@@ -7,10 +7,9 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::Cursor;
-use std::path::Path;
-#[cfg(unix)]
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,9 +19,8 @@ use goodfetch_foxhound::settings::{
     Settings, consent, crawl as crawl_settings, egress, fetch, network, politeness,
 };
 use goodfetch_foxhound::{
-    BoxError, ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, FieldLocator,
-    FieldMatch, FieldTransform, Foxhound, Label, ListField, PageField, RunId, Schema, Seed,
-    ValueField, error_code,
+    BoxError, ConnectOptions, Crawl, CrawlContext, Dataset, DatasetDeclaration, EngineChoice,
+    Foxhound, Label, PageField, RunId, Schema, Seed, ValueField, error_code,
 };
 use goodfetch_protocol::foxhound::outcomes::Ending;
 use goodfetch_protocol::result_document::ResultDocument;
@@ -30,7 +28,8 @@ use goodfetch_protocol::run::{
     Completeness, Lifecycle, RUN_LIST, RunList, RunListParams, StopReason,
 };
 use goodfetch_test_support::{
-    JourneyRun, ProvingGround, StrictStdout, TestEnv, capturing, real_time_runtime, run_host_test,
+    DAEMON_DEADLINE, Daemon, JourneyRun, ProvingGround, StrictStdout, browser_cache_in_home,
+    capturing, real_time_runtime, run_host_test,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -40,13 +39,16 @@ use tokio::sync::Notify;
 use tracing::Level;
 use tracing::subscriber::set_default;
 
+use crate::sdk::catalog::{ProductPage, css, listing_fields, product_fields};
+#[cfg(unix)]
+use crate::sdk::service_crawl::browser_processes;
+
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 const SLOW_RUN_ID: &str = "rs-j168-slow-disconnect";
 
-const HOST_RESOLVE: &str = "GF_TEST_1506_RESOLVE";
-const HOST_LISTING_URL: &str = "GF_TEST_1506_LISTING_URL";
-const HOST_PRODUCT_URL: &str = "GF_TEST_1506_PRODUCT_URL";
-const HOST_OUT: &str = "GF_TEST_1506_OUT";
+const HOST_RESOLVE: &str = "GF_TEST_J168_RESOLVE";
+const HOST_FEATURED_URL: &str = "GF_TEST_J168_FEATURED_URL";
+const HOST_OUT: &str = "GF_TEST_J168_OUT";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(transparent)]
@@ -86,13 +88,6 @@ struct ListingPage {
 }
 
 #[derive(Debug, Deserialize)]
-struct ProductPage {
-    id: Option<String>,
-    name: Option<String>,
-    price: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct NextOnlyPage {
     next: Option<String>,
 }
@@ -102,88 +97,12 @@ struct CookieEcho {
     text: Option<String>,
 }
 
-fn css(selector: &str) -> ValueField {
-    ValueField {
-        locator: FieldLocator::Css {
-            selector: selector.to_owned(),
-        },
-        fallbacks: Vec::new(),
-        attribute: None,
-        matched: None,
-        transform: FieldTransform::Text,
-    }
-}
-
-fn listing_fields() -> BTreeMap<String, PageField> {
-    BTreeMap::from([
-        (
-            "ids".to_owned(),
-            PageField::List(ListField {
-                list: ValueField {
-                    attribute: Some("data-id".to_owned()),
-                    ..css("li.product")
-                },
-            }),
-        ),
-        (
-            "names".to_owned(),
-            PageField::List(ListField {
-                list: css("li.product a"),
-            }),
-        ),
-        (
-            "prices".to_owned(),
-            PageField::List(ListField {
-                list: ValueField {
-                    matched: Some(FieldMatch {
-                        pattern: r"([0-9]+\.[0-9]{2})".to_owned(),
-                        group: 1,
-                    }),
-                    ..css("li.product span.price")
-                },
-            }),
-        ),
-        (
-            "next".to_owned(),
-            PageField::Value(ValueField {
-                attribute: Some("href".to_owned()),
-                ..css("a[rel=next]")
-            }),
-        ),
-    ])
-}
-
-fn product_fields() -> BTreeMap<String, PageField> {
-    BTreeMap::from([
-        (
-            "id".to_owned(),
-            PageField::Value(ValueField {
-                attribute: Some("data-id".to_owned()),
-                ..css("article.product")
-            }),
-        ),
-        (
-            "name".to_owned(),
-            PageField::Value(css("article.product h1.name")),
-        ),
-        (
-            "price".to_owned(),
-            PageField::Value(ValueField {
-                attribute: Some("data-price".to_owned()),
-                ..css("article.product span.price")
-            }),
-        ),
-    ])
-}
-
 fn cookie_fields() -> BTreeMap<String, PageField> {
     BTreeMap::from([("text".to_owned(), PageField::Value(css("main")))])
 }
 
-fn site_settings(proving_ground: &ProvingGround, tier: fetch::Tier) -> Settings {
-    let resolve: BTreeMap<String, Vec<String>> = proving_ground
-        .description()
-        .resolve
+fn settings_from_resolve(raw_resolve: &BTreeMap<String, String>, tier: fetch::Tier) -> Settings {
+    let resolve: BTreeMap<String, Vec<String>> = raw_resolve
         .iter()
         .map(|(host, address)| (host.clone(), vec![address.clone()]))
         .collect();
@@ -205,26 +124,8 @@ fn site_settings(proving_ground: &ProvingGround, tier: fetch::Tier) -> Settings 
         .set(crawl_settings::retry::MAX, 0)
 }
 
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Journey test resource census inspects OS browser processes via ps"
-)]
-fn browser_processes(env: &TestEnv) -> Vec<(u32, String)> {
-    let name = env.folder().file_name().unwrap().to_string_lossy();
-    let marker = name.rsplit(' ').next().unwrap().to_owned();
-    let listed = Command::new("ps")
-        .args(["-axww", "-o", "pid=,args="])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&listed.stdout)
-        .lines()
-        .filter(|line| line.contains(&marker) && line.contains("--user-data-dir="))
-        .map(|line| {
-            let (pid, args) = line.trim_start().split_once(' ').unwrap();
-            (pid.parse().unwrap(), args.trim_start().to_owned())
-        })
-        .collect()
+fn site_settings(proving_ground: &ProvingGround, tier: fetch::Tier) -> Settings {
+    settings_from_resolve(&proving_ground.description().resolve, tier)
 }
 
 fn assert_strict_stdout_empty(stdout: &str, stderr: &str) {
@@ -259,6 +160,33 @@ struct ServiceHooks {
     hold_listing_url: Arc<Mutex<Option<String>>>,
     slow_page_two: Arc<Notify>,
     slow_settled: Arc<Notify>,
+}
+
+impl ServiceHooks {
+    fn new() -> Self {
+        Self {
+            cookie_text_by_run: Arc::new(Mutex::new(BTreeMap::new())),
+            cookie_set: Arc::new(Notify::new()),
+            second_done: Arc::new(Notify::new()),
+            hold_listing_url: Arc::new(Mutex::new(None)),
+            slow_page_two: Arc::new(Notify::new()),
+            slow_settled: Arc::new(Notify::new()),
+        }
+    }
+}
+
+struct SlowGuard {
+    hooks: ServiceHooks,
+    active: bool,
+}
+
+impl Drop for SlowGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.hooks.slow_page_two.notify_one();
+            self.hooks.slow_settled.notify_one();
+        }
+    }
 }
 
 async fn crawl_listing_page<P>(
@@ -533,6 +461,10 @@ async fn handle_http_connection(
     }
     let category = params.get("category").cloned().unwrap_or_default();
     let cookie_tag = params.get("cookie").cloned();
+    let _slow_guard = SlowGuard {
+        hooks: hooks.clone(),
+        active: category == "slow",
+    };
 
     let (crawl, home, cookie, books_dataset) = build_books_crawl(hooks.clone());
     let (seeds, run_id, settings) = match category.as_str() {
@@ -622,9 +554,6 @@ async fn handle_http_connection(
         Ok(run) => run,
         Err(error) => {
             write_json_response(&mut stream, 500, &json!({ "error": error.to_string() })).await;
-            if category == "slow" {
-                hooks.slow_settled.notify_one();
-            }
             return;
         }
     };
@@ -641,10 +570,7 @@ async fn handle_http_connection(
     };
 
     let Some(report_result) = served else {
-        let _ = crawl_run.run().close().await;
-        if category == "slow" {
-            hooks.slow_settled.notify_one();
-        }
+        crawl_run.run().close().await.unwrap();
         return;
     };
 
@@ -680,7 +606,14 @@ async fn handle_http_connection(
     }
 
     if reqs.is_some_and(|r| r.failed > 0) {
-        let failed = crawl_run.failed_requests().await.unwrap_or_default();
+        let failed = match crawl_run.failed_requests().await {
+            Ok(failed) => failed,
+            Err(error) => {
+                let _ = crawl_run.run().close().await;
+                write_json_response(&mut stream, 500, &json!({ "error": error.to_string() })).await;
+                return;
+            }
+        };
         let failed_codes: Vec<String> = failed
             .iter()
             .filter_map(|item| match &item.ending {
@@ -714,7 +647,7 @@ async fn handle_http_connection(
             .first()
             .cloned()
             .or_else(|| reqs.and_then(|r| r.by_error_code.first().map(|entry| entry.name.clone())))
-            .unwrap_or_else(|| "unknown".to_owned());
+            .expect("failed request must carry a typed error code");
         write_json_response(
             &mut stream,
             502,
@@ -779,6 +712,72 @@ async fn live_runs_on(foxhound: &Foxhound) -> usize {
         .count()
 }
 
+/// Child host test for J-168 Step 4: runs J-168's `books` crawl outside the
+/// web service against the running Daemon with a capturing `goodfetch`
+/// `tracing` subscriber attached.
+#[test]
+#[ignore = "run as a child by journeys::j168::sdk_rust"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "host test reads its parent-provided environment and writes its JSON result file"
+)]
+fn plain_script_crawl_host() {
+    let environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    let resolve: BTreeMap<String, String> =
+        serde_json::from_str(&std::env::var(HOST_RESOLVE).unwrap()).unwrap();
+    let featured_url = std::env::var(HOST_FEATURED_URL).unwrap();
+    let out_file = PathBuf::from(std::env::var(HOST_OUT).unwrap());
+
+    let (sub, log) = capturing(&[("goodfetch", Level::INFO)]);
+    let _log_guard = set_default(sub);
+
+    let settings = settings_from_resolve(&resolve, fetch::Tier::Http);
+    let hooks = ServiceHooks::new();
+    let (crawl, home, _cookie, books_dataset) = build_books_crawl(hooks);
+
+    let (lifecycle, books) = real_time_runtime().block_on(async {
+        let options = ConnectOptions::default()
+            .engine(EngineChoice::Daemon)
+            .environment(environment);
+        let foxhound = Foxhound::connect(options).await.unwrap();
+        let crawl_run = foxhound
+            .start_crawl(
+                &crawl,
+                [Seed::new(
+                    &featured_url,
+                    &home,
+                    HomePayload {
+                        category: "featured".to_owned(),
+                    },
+                )],
+            )
+            .settings(settings)
+            .await
+            .unwrap();
+        let report = crawl.serve(&crawl_run).await.unwrap();
+        let mut books = Vec::new();
+        let mut records = crawl_run.records(&books_dataset);
+        while let Some(record) = records.next().await {
+            books.push(record.unwrap().value);
+        }
+        crawl_run.run().close().await.unwrap();
+        foxhound.close().await.unwrap();
+        (report.report.lifecycle, books)
+    });
+
+    let captured_logs = String::from_utf8(log.written()).unwrap();
+    std::fs::write(
+        &out_file,
+        serde_json::to_vec(&json!({
+            "lifecycle": lifecycle,
+            "books": books,
+            "captured_logs": captured_logs,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 /// Runs J-168 ("Run a crawl inside a web service") on `sdk-rust`.
 /// Covers: story:11-1119, story:11-1123
 #[test]
@@ -798,6 +797,7 @@ fn sdk_rust() {
         ResultDocument::journey,
     )
     .expect("J-168's sdk-rust variant starts");
+    browser_cache_in_home(run.env()).expect("Playwright's Chrome for Testing is installed");
     run.surface_package("goodfetch-foxhound", env!("CARGO_PKG_VERSION"));
     let runtime = real_time_runtime();
 
@@ -816,19 +816,15 @@ fn sdk_rust() {
     let http_settings = site_settings(proving_ground, fetch::Tier::Http);
     let browser_settings = site_settings(proving_ground, fetch::Tier::Browser);
 
-    let hooks = ServiceHooks {
-        cookie_text_by_run: Arc::new(Mutex::new(BTreeMap::new())),
-        cookie_set: Arc::new(Notify::new()),
-        second_done: Arc::new(Notify::new()),
-        hold_listing_url: Arc::new(Mutex::new(None)),
-        slow_page_two: Arc::new(Notify::new()),
-        slow_settled: Arc::new(Notify::new()),
-    };
+    let hooks = ServiceHooks::new();
+
+    let daemon = Daemon::start_program(run.env(), run.engine(), DAEMON_DEADLINE)
+        .expect("J-168's Foxhound Daemon starts");
 
     let (foxhound, listener, port) = runtime.block_on(async {
         let options = ConnectOptions::default()
-            .environment(run.env().env_os())
-            .settings(http_settings.clone());
+            .engine(EngineChoice::Daemon)
+            .environment(run.env().env_os());
         let foxhound = Arc::new(Foxhound::connect(options).await.unwrap());
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -931,7 +927,9 @@ fn sdk_rust() {
                 raw.write_all(b"GET /books?category=slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                     .await
                     .unwrap();
-                hooks.slow_page_two.notified().await;
+                tokio::time::timeout(Duration::from_secs(30), hooks.slow_page_two.notified())
+                    .await
+                    .expect("slow crawl reaches /catalog/2 within 30s");
                 #[cfg(unix)]
                 {
                     saw_browser_during_slow = !browser_processes(env).is_empty();
@@ -941,7 +939,9 @@ fn sdk_rust() {
                     saw_browser_during_slow = true;
                 }
                 drop(raw);
-                hooks.slow_settled.notified().await;
+                tokio::time::timeout(Duration::from_secs(30), hooks.slow_settled.notified())
+                    .await
+                    .expect("slow handler settles after caller disconnect within 30s");
 
                 let slow_id = RunId::parse(SLOW_RUN_ID).unwrap();
                 let stopped = foxhound
@@ -982,9 +982,9 @@ fn sdk_rust() {
     let mut script_success = false;
     let mut script_stdout = String::new();
     let mut script_stderr = String::new();
-    let mut script_async_lifecycle = String::new();
-    let mut script_blocking_lifecycle = String::new();
-    let mut script_blocking_records: Vec<Value> = Vec::new();
+    let mut script_lifecycle = String::new();
+    let mut script_books: Vec<Value> = Vec::new();
+    let mut script_captured_logs = String::new();
 
     run.step(
         "Run the same crawl outside the web service from a plain script (and in Python also from a Jupyter notebook cell) with a custom logger attached and inspect stdout and captured logs",
@@ -994,11 +994,10 @@ fn sdk_rust() {
             let out_file = run.env().folder().join("rust-j168-plain-script.json");
             let host = run_host_test(
                 run.env(),
-                "sdk::notebooks_and_forks::plain_script_crawl_host",
+                "journeys::j168::plain_script_crawl_host",
                 &[
                     (HOST_RESOLVE, resolve_json.as_ref()),
-                    (HOST_LISTING_URL, urls.listing.as_ref()),
-                    (HOST_PRODUCT_URL, urls.featured.as_ref()),
+                    (HOST_FEATURED_URL, urls.featured.as_ref()),
                     (HOST_OUT, out_file.as_os_str()),
                 ],
             )
@@ -1006,20 +1005,16 @@ fn sdk_rust() {
             script_success = host.status.success();
             script_stdout = host.stdout;
             script_stderr = host.stderr;
-            let parsed: Value =
-                serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
-            script_async_lifecycle = parsed["async_lifecycle"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            script_blocking_lifecycle = parsed["blocking_lifecycle"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            script_blocking_records = parsed["blocking_records"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            if script_success {
+                let parsed: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+                script_lifecycle = parsed["lifecycle"].as_str().unwrap_or_default().to_owned();
+                script_books = parsed["books"].as_array().cloned().unwrap_or_default();
+                script_captured_logs = parsed["captured_logs"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+            }
         },
     );
 
@@ -1085,10 +1080,7 @@ fn sdk_rust() {
 
             let (s_up, b_up) = upstream_resp.as_ref().unwrap();
             assert_eq!(*s_up, 502);
-            assert!(
-                b_up["code"].as_str().is_some_and(|c| !c.is_empty()),
-                "{b_up:?}"
-            );
+            assert_eq!(b_up["code"], "response_unavailable", "{b_up:?}");
 
             let (s_bad, b_bad) = bad_schema_resp.as_ref().unwrap();
             assert_eq!(*s_bad, 422);
@@ -1104,9 +1096,16 @@ fn sdk_rust() {
                 "plain script failed: stdout={script_stdout:?} stderr={script_stderr:?}"
             );
             assert_strict_stdout_empty(&script_stdout, &script_stderr);
-            assert_eq!(script_async_lifecycle, "finished");
-            assert_eq!(script_blocking_lifecycle, "finished");
-            assert_eq!(script_blocking_records, second_books);
+            assert!(
+                script_stderr.is_empty(),
+                "expected empty stderr from plain script: {script_stderr:?}"
+            );
+            assert_eq!(script_lifecycle, "finished");
+            assert_eq!(script_books, second_books);
+            assert!(
+                script_captured_logs.contains("goodfetch::"),
+                "expected goodfetch:: tracing logs in plain script logger: {script_captured_logs}"
+            );
             let captured_service_logs = String::from_utf8(service_log.written()).unwrap();
             assert!(
                 captured_service_logs.contains("goodfetch::"),
@@ -1116,9 +1115,10 @@ fn sdk_rust() {
     );
 
     drop(listener);
-    if let Ok(foxhound) = Arc::try_unwrap(foxhound) {
-        let _ = runtime.block_on(foxhound.close());
-    }
+    let foxhound = Arc::try_unwrap(foxhound)
+        .expect("all service handler clones of Foxhound dropped before teardown");
+    runtime.block_on(foxhound.close()).unwrap();
+    drop(daemon);
     run.finish()
         .expect("J-168's document is written")
         .assert_proved();

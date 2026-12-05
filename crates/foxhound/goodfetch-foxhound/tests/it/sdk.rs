@@ -16,7 +16,7 @@ use goodfetch_test_support::{TestEnv, real_time_runtime};
 
 mod attempt_run;
 mod blocked;
-mod catalog;
+pub(crate) mod catalog;
 mod code_free;
 mod connect_options;
 mod crawl;
@@ -40,7 +40,7 @@ mod progress;
 mod public_items;
 mod resume;
 mod seeds;
-mod service_crawl;
+pub(crate) mod service_crawl;
 mod settings;
 mod sinks;
 mod test_values;

@@ -584,7 +584,7 @@ fn cdp_session_frames_are_bound_to_lease_check() {
                     .iter()
                     .filter(|m| *m == "Emulation.setCPUThrottlingRate")
                     .count();
-                if count == 1 || Instant::now() >= deadline {
+                if count >= 1 || Instant::now() >= deadline {
                     break count;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

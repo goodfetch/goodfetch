@@ -791,7 +791,7 @@ corpus_bytes() {
   }
   perl -MFile::Find -e '
     my $sum = 0;
-    find(sub { return unless -f $_ && !-l $_; $sum += (-s _) // 0; }, $ARGV[0]);
+    find(sub { return unless !-l $_ && -f _; $sum += (-s _) // 0; }, $ARGV[0]);
     print "$sum\n";
   ' "$1"
 }

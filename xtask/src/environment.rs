@@ -310,9 +310,12 @@ pub(crate) fn parse_mem_available_gib(meminfo: &str) -> Option<u64> {
 
 /// Reads currently available host memory in whole GiB from `/proc/meminfo` on
 /// Linux; returns `None` on other operating systems or if unreadable.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "xtask is a synchronous CLI binary reading /proc/meminfo"
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "xtask is a synchronous CLI binary reading /proc/meminfo"
+    )
 )]
 pub(crate) fn read_mem_available_gib() -> Option<u64> {
     #[cfg(target_os = "linux")]

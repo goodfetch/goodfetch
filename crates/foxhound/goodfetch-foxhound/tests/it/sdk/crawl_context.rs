@@ -223,7 +223,7 @@ fn run_book_crawl_on(
 /// `ctx.response().text()` on `http` and `browser` with identical Records,
 /// reporting each tier as an open string and keeping all calls in one Run.
 ///
-/// Covers: story:11-1026, story:11-1027, operation:page.content, operation:response.body
+/// Covers: story:11-1026, story:11-1027, operation:page.content, command:page.content, operation:response.body
 #[test]
 fn same_handler_reads_book_title_on_http_and_browser_with_identical_records_and_one_run() {
     let (http_records, http_tiers, http_runs) = run_book_crawl_on(fetch::Tier::Http, "ctx-http");

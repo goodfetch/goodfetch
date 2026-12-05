@@ -83,6 +83,12 @@ class PagePayload(BaseModel):
     page: int
 
 
+class PageRecord(BaseModel):
+    """Sample Dataset record schema for replay tests."""
+
+    url: str
+
+
 @pytest.mark.covers("story:11-1111")
 @three_ways
 async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
@@ -543,11 +549,11 @@ async def test_empty_default_replay_missing_url_nearest_and_old_recording_report
 
     crawl = AsyncCrawl()
     page = crawl.label("page")
-    pages = crawl.dataset("pages")
+    pages = crawl.dataset("pages", schema=PageRecord)
 
     @crawl.handle(page)
     async def _handle(ctx: AsyncCrawlContext[None]) -> None:
-        await ctx.push(pages, {"url": ctx.request.url})
+        await ctx.push(pages, PageRecord(url=ctx.request.url))
 
     async with AsyncTestEngine.start(env=env) as engine:
         # 1. Default empty replay on AsyncTestEngine fails any site.

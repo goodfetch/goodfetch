@@ -25,7 +25,7 @@ catalog.handle(listing, (context) => crawlListing(context, listing, products));
 
 /** Pushes what the listing page of `context` lists into `into`, and enqueues its next page under `label`. */
 export async function crawlListing(
-  context: CrawlContext,
+  context: CrawlContext<unknown>,
   label: Label,
   into: Dataset<Product>,
 ): Promise<void> {

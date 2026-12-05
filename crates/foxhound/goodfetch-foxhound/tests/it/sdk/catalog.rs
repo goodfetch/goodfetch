@@ -43,10 +43,10 @@ pub(super) struct Product {
 
 /// A single-product page's fields (`catalog/2`).
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct ProductPage {
-    pub(super) id: Option<String>,
-    pub(super) name: Option<String>,
-    pub(super) price: Option<String>,
+pub(crate) struct ProductPage {
+    pub(crate) id: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) price: Option<String>,
 }
 
 /// A listing page's fields, as the catalog program reads them.
@@ -93,7 +93,7 @@ fn texts(field: &str, list: Vec<Option<String>>) -> Result<Vec<String>, BoxError
 
 /// A value field of the element the CSS selector `selector` finds, read
 /// as its text.
-fn css(selector: &str) -> ValueField {
+pub(crate) fn css(selector: &str) -> ValueField {
     ValueField {
         locator: FieldLocator::Css {
             selector: selector.to_owned(),
@@ -106,7 +106,7 @@ fn css(selector: &str) -> ValueField {
 }
 
 /// The fields of a `catalog/2` single-product page.
-pub(super) fn product_fields() -> BTreeMap<String, PageField> {
+pub(crate) fn product_fields() -> BTreeMap<String, PageField> {
     BTreeMap::from([
         (
             "id".to_owned(),
@@ -131,7 +131,7 @@ pub(super) fn product_fields() -> BTreeMap<String, PageField> {
 
 /// The fields of a listing page: each product's ID, name and price, and
 /// where its Next link leads.
-fn listing_fields() -> BTreeMap<String, PageField> {
+pub(crate) fn listing_fields() -> BTreeMap<String, PageField> {
     BTreeMap::from([
         (
             "ids".to_owned(),

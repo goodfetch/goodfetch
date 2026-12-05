@@ -63,7 +63,7 @@ use goodfetch_engine::settings::{Resolved, SettingsError};
 use goodfetch_protocol::browser_cache::MAX_UNUSED_AGE;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{
-    NOT_IN_PRODUCT, PROTOCOL_VERSION_UNSUPPORTED, ProductVersion,
+    CONNECTION_LOST, NOT_IN_PRODUCT, PROTOCOL_VERSION_UNSUPPORTED, ProductVersion,
 };
 use goodfetch_protocol::daemon::{
     DaemonEndpoint, DaemonHealth, DaemonHealthOutput, DaemonRuntimeFile, DaemonState, DaemonStatus,
@@ -233,6 +233,14 @@ impl Failure {
             Self::Refused { error, .. } | Self::DaemonRefused(error) => error,
             Self::Unavailable(problem) => unreachable(problem, UNAVAILABLE_FIX),
         }
+    }
+
+    /// Whether this failure is a dropped connection mid-call.
+    fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused { error, .. } if error.data.code == CONNECTION_LOST.name
+        )
     }
 
     /// What it says, for people: its message and its `fix`.
@@ -756,39 +764,66 @@ impl Machine<'_> {
     /// Asks the running Daemon to stop and waits until it has; `None` when
     /// none runs.
     pub(super) fn stop(&self) -> Result<Option<DaemonStopping>, Failure> {
+        let mut last_stopping: Option<DaemonStopping> = None;
         for _ in 0..ATTEMPTS {
             let Some(mut connected) = self.connect(false, Product::Collie)? else {
                 // A Daemon that is handing over or starting unpublishes its
                 // runtime file while holding the start lock; wait for that
                 // transition to finish before concluding that none runs.
-                // Never hold `start_lock` across `connect()`, RPC, or
-                // `serving_lock()` because `begin_handover()` takes
-                // `start_lock` while holding `serving_lock`.
-                let start = self
-                    .files()
-                    .start_lock()
-                    .map_err(unavailable("the Daemon's start lock cannot be taken"))?;
-                let running = self.running()?;
-                drop(start);
-                if running.is_none() {
-                    return Ok(None);
+                if self.wait_for_handover_replacement()? {
+                    continue;
                 }
-                continue;
+                return Ok(last_stopping);
             };
-            let stopping: DaemonStopping = connected.call("daemon.stop", &serde_json::json!({}))?;
+            let stopped: Result<DaemonStopping, Failure> =
+                connected.call("daemon.stop", &serde_json::json!({}));
             connected.close();
-            // The Daemon holds its serving lock until it has stopped.
+            match stopped {
+                Ok(stopping) => {
+                    last_stopping = Some(stopping);
+                }
+                Err(failure) if failure.is_connection_lost() => {}
+                Err(failure) => return Err(failure),
+            }
+            // The Daemon holds its serving lock until it has stopped or
+            // handed off to start its replacement under `start_lock`.
             drop(
                 self.files()
-                    .serving_lock()
+                    .existing_serving_lock()
                     .map_err(unavailable("the Daemon's serving lock cannot be taken"))?,
             );
-            return Ok(Some(stopping));
+            // If the Daemon we connected to had already committed to a
+            // handover, `daemon.stop` either replied `live_runs: 0` without
+            // stopping the handover or dropped the connection when handover
+            // closed connections; `launched` drops `serving_lock` before
+            // starting the replacement under `start_lock`. Sync on the
+            // existing `start_lock` (if any) and retry if a replacement runs.
+            if self.wait_for_handover_replacement()? {
+                continue;
+            }
+            return Ok(last_stopping);
         }
         Err(Failure::Unavailable(format!(
             "the Daemon of major {} went away {ATTEMPTS} times while stopping it",
             self.major()
         )))
+    }
+
+    /// Waits for any in-flight start or handover holding an existing
+    /// `start_lock` to finish (without creating `daemon-start.lock`), then
+    /// reports whether a Daemon is now running.
+    ///
+    /// Never holds `start_lock` across `connect()`, RPC, or `serving_lock()`
+    /// because `begin_handover()` takes `start_lock` while holding
+    /// `serving_lock`.
+    fn wait_for_handover_replacement(&self) -> Result<bool, Failure> {
+        let start = self
+            .files()
+            .existing_start_lock()
+            .map_err(unavailable("the Daemon's start lock cannot be taken"))?;
+        let running = self.running()?;
+        drop(start);
+        Ok(running.is_some())
     }
 
     /// Where the running Daemon is reached and the token its `hello`

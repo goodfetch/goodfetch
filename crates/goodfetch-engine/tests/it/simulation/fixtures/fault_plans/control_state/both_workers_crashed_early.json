@@ -1,0 +1,16 @@
+{
+  "seed": 5492690319152678,
+  "generator_version": 1,
+  "steps": [
+    {
+      "at": 25,
+      "host": "worker-b",
+      "action": "crash"
+    },
+    {
+      "at": 96,
+      "host": "worker-a",
+      "action": "crash"
+    }
+  ]
+}

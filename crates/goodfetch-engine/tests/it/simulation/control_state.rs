@@ -62,9 +62,10 @@ const MEMBERS: [&str; 3] = [LEAD, WORKERS[0], WORKERS[1]];
 const OPERATOR: &str = "operator";
 const PORT: u16 = 9553;
 const TOTAL_REVISIONS: u64 = 5;
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(150);
 const HEAL_ALL_AT: Duration = Duration::from_millis(1200);
 const SETTLED: Duration = Duration::from_millis(2200);
-const RPC_TIMEOUT: Duration = Duration::from_millis(80);
+const RPC_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Wire envelope exchanged between simulated Group members on turmoil.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,33 +330,40 @@ async fn host_lead(host: Host, world: World) -> turmoil::Result {
         }
     });
 
-    // Publish revisions v1..=TOTAL_REVISIONS and push to both workers,
-    // including deliberate stale reordered pushes alongside fresh ones.
-    let mut acked: BTreeMap<&'static str, BTreeMap<String, u64>> =
-        WORKERS.into_iter().map(|w| (w, BTreeMap::new())).collect();
-    let mut stale_history: Vec<ControlStateSnapshot> = Vec::new();
-    let mut published_revisions = state.borrow().version(STORE_OPERATOR_POLICY);
-
-    for tick in 0..45_u64 {
-        if published_revisions < TOTAL_REVISIONS && tick.is_multiple_of(3) {
+    // Publish revisions v1..=TOTAL_REVISIONS on Lead Daemon's own schedule so
+    // crashed or partitioned worker push timeouts never stall publication past
+    // HEAL_ALL_AT / SETTLED.
+    let stale_sample: Rc<RefCell<Option<ControlStateSnapshot>>> = Rc::new(RefCell::new(None));
+    let publish_state = Rc::clone(&state);
+    let publish_world = world.clone();
+    let publish_stale = Rc::clone(&stale_sample);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "turmoil host tasks run inside turmoil's single-threaded LocalSet and are dropped when turmoil crashes the host"
+    )]
+    tokio::task::spawn_local(async move {
+        let mut published_revisions = publish_state.borrow().version(STORE_OPERATOR_POLICY);
+        while published_revisions < TOTAL_REVISIONS {
             published_revisions += 1;
-            let pol = state
-                .borrow_mut()
-                .publish(
-                    STORE_OPERATOR_POLICY,
-                    Some(policy_toml(published_revisions)),
-                )
-                .unwrap();
-            let cfg = state
-                .borrow_mut()
-                .publish(
-                    STORE_USER_CONFIGURATION,
-                    Some(config_toml(published_revisions)),
-                )
-                .unwrap();
+            let (pol, cfg) = {
+                let mut guard = publish_state.borrow_mut();
+                let pol = guard
+                    .publish(
+                        STORE_OPERATOR_POLICY,
+                        Some(policy_toml(published_revisions)),
+                    )
+                    .unwrap();
+                let cfg = guard
+                    .publish(
+                        STORE_USER_CONFIGURATION,
+                        Some(config_toml(published_revisions)),
+                    )
+                    .unwrap();
+                (pol, cfg)
+            };
             for snapshot in [pol, cfg].into_iter().flatten() {
-                world.persist_snapshot(LEAD, &snapshot);
-                world.record(
+                publish_world.persist_snapshot(LEAD, &snapshot);
+                publish_world.record(
                     clock,
                     LEAD,
                     Seen::Published {
@@ -363,10 +371,23 @@ async fn host_lead(host: Host, world: World) -> turmoil::Result {
                         version: snapshot.version,
                     },
                 );
-                stale_history.push(snapshot);
+                let mut sample = publish_stale.borrow_mut();
+                if sample.is_none() {
+                    *sample = Some(snapshot);
+                }
+            }
+            if published_revisions < TOTAL_REVISIONS {
+                clock.sleep(PUBLISH_INTERVAL).await;
             }
         }
+    });
 
+    // Push newly published snapshots to both workers, including a deliberate
+    // stale reordered snapshot alongside fresh ones.
+    let mut acked: BTreeMap<&'static str, BTreeMap<String, u64>> =
+        WORKERS.into_iter().map(|w| (w, BTreeMap::new())).collect();
+
+    loop {
         for worker in WORKERS {
             let mut batch = {
                 let member_acked = acked.get(worker).unwrap();
@@ -374,7 +395,7 @@ async fn host_lead(host: Host, world: World) -> turmoil::Result {
             };
             // Deliberately append a stale older snapshot to test out-of-order
             // and duplicate arrival on the receiving Group member.
-            if let Some(old) = stale_history.first().cloned()
+            if let Some(old) = stale_sample.borrow().clone()
                 && !batch.is_empty()
             {
                 batch.push(old);
@@ -395,7 +416,6 @@ async fn host_lead(host: Host, world: World) -> turmoil::Result {
 
         clock.sleep(Duration::from_millis(50)).await;
     }
-    Ok(())
 }
 
 async fn host_worker(host: Host, name: &'static str, world: World) -> turmoil::Result {

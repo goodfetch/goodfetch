@@ -549,7 +549,7 @@ fn t3_run_script_dry_run_honors_no_resume_flag_and_env() {
 
     let run = |extra_args: &[&str], env_no_resume: Option<&str>| {
         let mut cmd = Command::new(&script);
-        cmd.args(["--dry-run", "--records"])
+        cmd.args(["--dry-run", "--allow-non-main", "--records"])
             .arg(&records)
             .args(extra_args)
             .current_dir(repo_root)

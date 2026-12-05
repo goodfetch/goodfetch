@@ -63,7 +63,7 @@ if [[ -z $records ]]; then
   fi
 fi
 
-xtask_bin=${explicit_xtask:-${CARGO_TARGET_DIR:-target}/debug/xtask}
+xtask_bin=${explicit_xtask:-${GOODFETCH_XTASK_BIN:-${CARGO_TARGET_DIR:-target}/debug/xtask}}
 if [[ -x $xtask_bin && -z ${GOODFETCH_T3_SHELL_ONLY:-} ]]; then
   case "$cmd" in
     status)
@@ -90,11 +90,57 @@ if [[ -x $xtask_bin && -z ${GOODFETCH_T3_SHELL_ONLY:-} ]]; then
 fi
 
 state_file="$records/t3-state.json"
+state_lock="$state_file.lock"
+
+acquire_state_lock() {
+  mkdir -p "$records"
+  exec 7>>"$state_lock"
+  perl -MFcntl=:flock -e 'open(my $fh, ">>&=", 7) or die "error: opening t3-state.json.lock: $!\n"; flock($fh, LOCK_EX) or die "error: acquiring t3-state.json.lock: $!\n";'
+}
+
+release_state_lock() {
+  exec 7>&- 2>/dev/null || true
+}
+
+# Distinguishes missing vs unreadable/corrupt `t3-state.json` (N-04a):
+# missing returns 0; an existing unreadable or malformed JSON file fails loudly.
+validate_state_file() {
+  local file=$1
+  if [[ ! -e $file ]]; then
+    return 0
+  fi
+  if [[ ! -f $file || ! -r $file ]]; then
+    echo "error: T3 state file is unreadable: $file" >&2
+    return 1
+  fi
+  if ! perl -MJSON::PP -0777 -e '
+    my $path = shift @ARGV;
+    open(my $fh, "<", $path) or die "reading $path: $!\n";
+    local $/;
+    my $raw = <$fh>;
+    my $data = JSON::PP::decode_json($raw);
+    die "expected JSON object in $path\n" unless ref($data) eq "HASH";
+  ' "$file"; then
+    echo "error: corrupt T3 state JSON: $file" >&2
+    return 1
+  fi
+}
 
 read_field() {
   local key=$1 file=$2
-  [[ -f $file ]] || return 0
-  perl -ne "if (/\"$key\"\\s*:\\s*\"([^\"]*)\"/) { print \$1; exit } elsif (/\"$key\"\\s*:\\s*([0-9]+)/) { print \$1; exit }" "$file" 2>/dev/null || true
+  [[ -e $file ]] || return 0
+  perl -MJSON::PP -0777 -e '
+    my ($key, $path) = @ARGV;
+    open(my $fh, "<", $path) or die "reading $path: $!\n";
+    local $/;
+    my $raw = <$fh>;
+    my $data = JSON::PP::decode_json($raw);
+    die "expected JSON object in $path\n" unless ref($data) eq "HASH";
+    my $val = $data->{$key};
+    if (defined $val && !ref($val)) {
+      print $val;
+    }
+  ' "$key" "$file"
 }
 
 write_state() {
@@ -154,6 +200,7 @@ print_debt() {
 
 case "$cmd" in
   status)
+    validate_state_file "$state_file"
     last_commit=$(read_field last_green_commit "$state_file")
     merges=$(read_field merges_since_last_green "$state_file")
     [[ $merges =~ ^[0-9]+$ ]] || merges=0
@@ -170,6 +217,9 @@ case "$cmd" in
     print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
     ;;
   record-merge)
+    acquire_state_lock
+    trap release_state_lock EXIT
+    validate_state_file "$state_file"
     last_commit=$(read_field last_green_commit "$state_file")
     last_at=$(read_field last_green_at "$state_file")
     last_mode=$(read_field last_mode "$state_file")
@@ -183,9 +233,13 @@ case "$cmd" in
     [[ $fuzz_merges =~ ^[0-9]+$ ]] || fuzz_merges=0
     fuzz_merges=$((fuzz_merges + 1))
     write_state "$last_commit" "$last_at" "$merges" "$last_mode" "$fuzz_commit" "$fuzz_at" "$fuzz_tier" "$fuzz_merges"
+    release_state_lock
     print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
     ;;
   record-green)
+    acquire_state_lock
+    trap release_state_lock EXIT
+    validate_state_file "$state_file"
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     last_commit=$(read_field last_green_commit "$state_file")
     last_at=$(read_field last_green_at "$state_file")
@@ -210,9 +264,11 @@ case "$cmd" in
       fuzz_merges=0
     fi
     write_state "$last_commit" "$last_at" "$merges" "$last_mode" "$fuzz_commit" "$fuzz_at" "$fuzz_tier" "$fuzz_merges"
+    release_state_lock
     print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
     ;;
   last-green)
+    validate_state_file "$state_file"
     read_field last_green_commit "$state_file"
     ;;
   *)

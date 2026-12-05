@@ -1323,19 +1323,39 @@ merged_pr=1
 echo "Merged #$number at $head"
 t3_debt_args=()
 [[ -z $gate_xtask_bin ]] || t3_debt_args+=(--xtask "$gate_xtask_bin")
-"$here/t3-debt.sh" record-merge ${t3_debt_args[@]+"${t3_debt_args[@]}"} 8>&- || true
+if ! "$here/t3-debt.sh" record-merge ${t3_debt_args[@]+"${t3_debt_args[@]}"} 8>&-; then
+  echo "error: t3-debt.sh record-merge failed after merging #$number (t3-state.json may be stale or corrupt)" >&2
+fi
 span_end 0
 
-# The next gate's stress run reads its base's listings from here, the base
-# being the tip of the base branch it must contain: this merge, whose tree is
-# the head's when the head contained the base's tip, as the gate made it. Saved
-# only then; otherwise the next stress run lists its base from a checkout of
-# it, as it does without them. The head's test binaries are built, so listing
-# them takes seconds.
+# Resolve the exact GitHub merge commit (H1-A), verify its parents and tree
+# against `$base_tip` and `$head`, file the merge's stress listings, and
+# CAS-advance the `merge-gate` worktree's detached HEAD under the gate lock so
+# subsequent `just t3-run` invocations inspect the canonical `origin/main`
+# merge commit rather than the PR's reversed-parent head.
 span_begin tail stress-listings
 base_tip=$(git rev-parse "origin/$base")
+merge_commit=$(gh pr view "$number" --json mergeCommit --jq '.mergeCommit.oid // empty' 2>/dev/null || true)
+if [[ ! $merge_commit =~ ^[0-9a-fA-F]{40}$ ]]; then
+  merge_commit=""
+fi
 git fetch --quiet origin "$base" || true
-merged=$(git rev-parse "origin/$base")
+if [[ -n $merge_commit ]] && ! git cat-file -e "${merge_commit}^{commit}" 2>/dev/null; then
+  git fetch --quiet origin "$merge_commit" || true
+fi
+if [[ -n $merge_commit ]] && git cat-file -e "${merge_commit}^{commit}" 2>/dev/null; then
+  merged=$merge_commit
+else
+  merged=$(git rev-parse "origin/$base")
+fi
+merged_verified=false
+if [[ -n $merged ]] && git cat-file -e "${merged}^{commit}" 2>/dev/null; then
+  read -r _mc _p1 _p2 _p_extra <<<"$(git rev-list --parents -n 1 "$merged" 2>/dev/null || true)"
+  if [[ -n ${_p1:-} && -n ${_p2:-} && -z ${_p_extra:-} && $_p1 == "$base_tip" && $_p2 == "$head" ]] &&
+    [[ $(git rev-parse "$merged^{tree}") == $(git rev-parse "$head^{tree}") ]]; then
+    merged_verified=true
+  fi
+fi
 listings="$worktree/target/stress-listings"
 if [[ $gate == quick && $affected == full ]]; then
   # A quick merge of a change a test reads may have added, renamed or removed
@@ -1352,7 +1372,7 @@ elif [[ $gate == quick || $gate == docs ]]; then
     rm -rf "$listings"
     echo "warning: no stress listings of $merged were saved; the next stress run lists its base from a checkout" >&2
   fi
-elif [[ $(git rev-parse "$merged^{tree}") == $(git rev-parse "$head^{tree}") ]] &&
+elif $merged_verified &&
   (cd "$worktree" && rm -rf "$listings" &&
     run_gate_xtask stress listings --cargo-profile test --out "$listings" &&
     mv "$listings/$head" "$listings/$merged"); then
@@ -1360,5 +1380,16 @@ elif [[ $(git rev-parse "$merged^{tree}") == $(git rev-parse "$head^{tree}") ]] 
 else
   rm -rf "$listings"
   echo "warning: the stress listings of $merged were not saved; the next stress run lists its base from a checkout" >&2
+fi
+if $merged_verified; then
+  if git -C "$worktree" update-ref --no-deref \
+    -m "merge-pr #$number: advance merge-gate to $merged" \
+    HEAD "$merged" "$head"; then
+    echo "Advanced merge-gate HEAD from $head to $merged"
+  else
+    echo "warning: could not CAS-advance merge-gate HEAD from $head to $merged" >&2
+  fi
+elif [[ -n $merge_commit ]]; then
+  echo "warning: merge commit $merged failed parent/tree verification against $base_tip and $head; merge-gate HEAD left at $head" >&2
 fi
 span_end 0

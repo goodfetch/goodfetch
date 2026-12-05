@@ -1376,6 +1376,7 @@ fn t3_run_sh_closes_fd8_lock_before_spawning_scheduler() {
             "lanes",
             "--fuzz",
             "off",
+            "--allow-non-main",
             "--no-resume",
             "--records",
         ])

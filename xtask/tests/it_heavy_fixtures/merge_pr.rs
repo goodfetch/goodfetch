@@ -58,8 +58,18 @@ const WRITTEN: &str = "output.json";
 fn gh_stand_in(folder: &Path, calls: &Path, head: &str) -> String {
     let viewed = format!(
         "#!/bin/sh\necho \"gh $*\" >>\"{calls}\"\n\
-         if [ \"$1 $2\" = \"pr view\" ]; then printf '%s\\t%s\\tmain\\t%s\\tA change\\n' \"$(cat \"{state}\" 2>/dev/null || printf 'OPEN\\tfalse')\" \"$(cat \"{pushed}\" 2>/dev/null || echo {head})\" \"$(cat \"{branch}\" 2>/dev/null || echo change)\"; fi\n",
+         if [ \"$1 $2\" = \"pr view\" ]; then\n\
+           case \" $* \" in\n\
+             *\" --json mergeCommit \"*)\n\
+               if [ -f \"{merged_oid}\" ]; then cat \"{merged_oid}\"; fi\n\
+               ;;\n\
+             *)\n\
+               printf '%s\\t%s\\tmain\\t%s\\tA change\\n' \"$(cat \"{state}\" 2>/dev/null || printf 'OPEN\\tfalse')\" \"$(cat \"{pushed}\" 2>/dev/null || echo {head})\" \"$(cat \"{branch}\" 2>/dev/null || echo change)\"\n\
+               ;;\n\
+           esac\n\
+         fi\n",
         calls = calls.display(),
+        merged_oid = folder.join("merged-oid").display(),
         state = folder.join("state").display(),
         pushed = folder.join("pushed").display(),
         branch = folder.join("branch").display(),
@@ -75,8 +85,10 @@ fn gh_stand_in(folder: &Path, calls: &Path, head: &str) -> String {
          if [ \"$1 $2\" = \"pr merge\" ] && [ -f \"{merges_as}\" ]; then\n\
            merged=$(git -c user.name=GitHub -c user.email=noreply@example.test commit-tree \"$(cat \"{merges_as}\")^{{tree}}\" -p refs/heads/main -p {head} -m merged)\n\
            git update-ref refs/heads/main \"$merged\"\n\
+           printf '%s\\n' \"$merged\" >\"{merged_oid}\"\n\
          fi\n",
             merges_as = folder.join("merges-as").display(),
+            merged_oid = folder.join("merged-oid").display(),
             closing_unreadable = folder.join("closing-unreadable").display(),
             default_branch = folder.join("default-branch").display(),
             closes = folder.join("closes").display(),
@@ -1282,6 +1294,24 @@ fn a_full_gate_files_its_listings_under_the_merge_it_made() {
         run.stdout
     );
     assert!(!listings(&workspace).join(&head).exists());
+    // H1-A: verified merge commit CAS-advances merge-gate HEAD from PR head to merged commit.
+    let gate_head = Command::new("git")
+        .args([
+            "-C",
+            gate_worktree(&workspace).to_str().unwrap(),
+            "rev-parse",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(gate_head.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&gate_head.stdout).trim(),
+        merged,
+        "merge-gate HEAD must CAS-advance to the verified merge commit:\n{}{}",
+        run.stdout,
+        run.stderr
+    );
 }
 
 /// A base that moved during the gate gives the merge a tree the listing never
@@ -1307,6 +1337,24 @@ fn a_merge_with_another_tree_than_the_head_gets_no_listings() {
             .contains("the next stress run lists its base from a checkout"),
         "{}",
         run.stdout
+    );
+    // H1-A: merge commit whose tree diverges from $head must NOT advance merge-gate HEAD.
+    let gate_head = Command::new("git")
+        .args([
+            "-C",
+            gate_worktree(&workspace).to_str().unwrap(),
+            "rev-parse",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(gate_head.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&gate_head.stdout).trim(),
+        head,
+        "merge-gate HEAD must remain at $head when merge commit tree mismatches:\n{}{}",
+        run.stdout,
+        run.stderr
     );
 }
 

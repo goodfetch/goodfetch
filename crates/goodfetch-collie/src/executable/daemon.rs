@@ -756,18 +756,39 @@ impl Machine<'_> {
     /// Asks the running Daemon to stop and waits until it has; `None` when
     /// none runs.
     pub(super) fn stop(&self) -> Result<Option<DaemonStopping>, Failure> {
-        let Some(mut connected) = self.connect(false, Product::Collie)? else {
-            return Ok(None);
-        };
-        let stopping: DaemonStopping = connected.call("daemon.stop", &serde_json::json!({}))?;
-        connected.close();
-        // The Daemon holds its serving lock until it has stopped.
-        drop(
-            self.files()
-                .serving_lock()
-                .map_err(unavailable("the Daemon's serving lock cannot be taken"))?,
-        );
-        Ok(Some(stopping))
+        for _ in 0..ATTEMPTS {
+            let Some(mut connected) = self.connect(false, Product::Collie)? else {
+                // A Daemon that is handing over or starting unpublishes its
+                // runtime file while holding the start lock; wait for that
+                // transition to finish before concluding that none runs.
+                // Never hold `start_lock` across `connect()`, RPC, or
+                // `serving_lock()` because `begin_handover()` takes
+                // `start_lock` while holding `serving_lock`.
+                let start = self
+                    .files()
+                    .start_lock()
+                    .map_err(unavailable("the Daemon's start lock cannot be taken"))?;
+                let running = self.running()?;
+                drop(start);
+                if running.is_none() {
+                    return Ok(None);
+                }
+                continue;
+            };
+            let stopping: DaemonStopping = connected.call("daemon.stop", &serde_json::json!({}))?;
+            connected.close();
+            // The Daemon holds its serving lock until it has stopped.
+            drop(
+                self.files()
+                    .serving_lock()
+                    .map_err(unavailable("the Daemon's serving lock cannot be taken"))?,
+            );
+            return Ok(Some(stopping));
+        }
+        Err(Failure::Unavailable(format!(
+            "the Daemon of major {} went away {ATTEMPTS} times while stopping it",
+            self.major()
+        )))
     }
 
     /// Where the running Daemon is reached and the token its `hello`

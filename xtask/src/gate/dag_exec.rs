@@ -2915,6 +2915,7 @@ impl ProcessStepExecutor {
                 subblock_suite,
                 nextest_profile,
                 raw_scope,
+                docs_site_prebuilt,
                 paths,
                 l1_state,
             )?
@@ -3135,6 +3136,7 @@ impl ProcessStepExecutor {
                 step_name,
                 subblock_suite,
                 nextest_profile,
+                docs_site_prebuilt,
                 paths,
                 &state,
                 l1_state,
@@ -4170,6 +4172,7 @@ impl ProcessStepExecutor {
         let sub_exec: Arc<dyn StepExecutor> = Arc::new(NonRustSubExecutor {
             parent: self.clone(),
             step_name: step_name.to_owned(),
+            docs_site_prebuilt,
             extra_env: build_non_rust_extra_env(extra_env, paths, docs_site_prebuilt),
             step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
             scope: scope.clone(),
@@ -4708,6 +4711,7 @@ struct StressPartition {
 struct NonRustSubExecutor {
     parent: ProcessStepExecutor,
     step_name: String,
+    docs_site_prebuilt: bool,
     extra_env: Vec<(String, String)>,
     step_evidence_dirs: Arc<Mutex<Vec<String>>>,
     scope: NonRustScope,
@@ -4872,6 +4876,7 @@ impl NonRustSubExecutor {
                 nextest_profile,
                 runner,
                 packages,
+                Some(self.docs_site_prebuilt),
                 xml_path,
                 exit_status,
                 interrupted,
@@ -4920,12 +4925,14 @@ impl NonRustSubExecutor {
         let session = guard.as_ref()?;
         let target_pkgs = self.non_rust_target_packages(session, runner);
         let any_prior = target_pkgs.iter().any(|pkg_opt| {
-            let spec = session.spec_for(
-                &self.step_name,
-                non_rust_kind(runner, pkg_opt.clone()),
-                suite,
-                Some(nextest_profile),
-            );
+            let spec = session
+                .spec_for(
+                    &self.step_name,
+                    non_rust_kind(runner, pkg_opt.clone()),
+                    suite,
+                    Some(nextest_profile),
+                )
+                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
             session
                 .load_valid_prior_journal(&spec, jrunner)
                 .ok()
@@ -4960,12 +4967,14 @@ impl NonRustSubExecutor {
             {
                 continue;
             }
-            let spec = session.spec_for(
-                &self.step_name,
-                non_rust_kind(runner, pkg_opt.clone()),
-                suite,
-                Some(nextest_profile),
-            );
+            let spec = session
+                .spec_for(
+                    &self.step_name,
+                    non_rust_kind(runner, pkg_opt.clone()),
+                    suite,
+                    Some(nextest_profile),
+                )
+                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
             let pkg_slug = pkg_opt.as_deref().unwrap_or("unowned").replace('/', "_");
             let filter_dir = self
                 .parent
@@ -5462,6 +5471,7 @@ impl NonRustSubExecutor {
                 "t2",
                 runner,
                 packages,
+                Some(self.docs_site_prebuilt),
                 xml_path,
                 &filter_root,
                 &retried_snapshot,
@@ -6725,6 +6735,7 @@ impl ProcessStepExecutor {
         nextest_profile: &str,
         runner: Runner,
         pkg: Option<&str>,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         reused_ts: &mut ReusedTimestamps,
         now: u64,
@@ -6734,12 +6745,14 @@ impl ProcessStepExecutor {
             docs_samples_run_id: Some(paths.docs_run_id),
             ..SideDestinations::default()
         };
-        let spec = session.spec_for(
-            step_name,
-            non_rust_kind(runner, pkg.map(str::to_owned)),
-            suite,
-            Some(nextest_profile),
-        );
+        let spec = session
+            .spec_for(
+                step_name,
+                non_rust_kind(runner, pkg.map(str::to_owned)),
+                suite,
+                Some(nextest_profile),
+            )
+            .with_docs_site_prebuilt(Some(docs_site_prebuilt));
         let pkg_slug = pkg.unwrap_or("unowned").replace(['/', ':'], "_");
         let slug = format!("reused-{}-{pkg_slug}", runner.name());
         let ev_rel = self.next_evidence_dir_rel(step_name, Some(&slug));
@@ -6769,12 +6782,17 @@ impl ProcessStepExecutor {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal L1 non-Rust scope partitioner threads step coordinates, latched docs-site prebuilt flag, and evidence paths"
+    )]
     fn partition_non_rust_scope(
         &self,
         step_name: &str,
         suite: super::subblock_key::SubblockSuite,
         nextest_profile: &str,
         scope: &NonRustScope,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         l1_state: &mut SuiteL1State,
     ) -> Result<NonRustScope, FatalGateError> {
@@ -6804,6 +6822,7 @@ impl ProcessStepExecutor {
                                 nextest_profile,
                                 runner,
                                 pkg,
+                                docs_site_prebuilt,
                                 paths,
                                 &mut l1_state.reused_ts,
                                 now,
@@ -6824,6 +6843,7 @@ impl ProcessStepExecutor {
                 step_name,
                 suite,
                 nextest_profile,
+                docs_site_prebuilt,
                 paths,
                 &mut l1_state.reused_ts,
                 now,
@@ -6841,6 +6861,7 @@ impl ProcessStepExecutor {
         step_name: &str,
         suite: super::subblock_key::SubblockSuite,
         nextest_profile: &str,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         reused_ts: &mut ReusedTimestamps,
         now: u64,
@@ -6855,6 +6876,7 @@ impl ProcessStepExecutor {
                 nextest_profile,
                 runner,
                 None,
+                docs_site_prebuilt,
                 paths,
                 reused_ts,
                 now,
@@ -6871,6 +6893,7 @@ impl ProcessStepExecutor {
                     nextest_profile,
                     runner,
                     Some(pkg.as_str()),
+                    docs_site_prebuilt,
                     paths,
                     reused_ts,
                     now,
@@ -6897,11 +6920,16 @@ impl ProcessStepExecutor {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal L1 suite recorder threads step coordinates, latched docs-site prebuilt flag, paths, and L1 state"
+    )]
     fn record_suite_l1_subblocks(
         &self,
         step_name: &str,
         suite: super::subblock_key::SubblockSuite,
         nextest_profile: &str,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         state: &ChunkedSuiteState,
         l1_state: &SuiteL1State,
@@ -6968,6 +6996,7 @@ impl ProcessStepExecutor {
                 nextest_profile,
                 runner,
                 packages.as_deref(),
+                Some(docs_site_prebuilt),
                 &self.root.join(&ev_dir),
                 paths.docs_counts_dir,
                 now,
@@ -7109,6 +7138,7 @@ impl ProcessStepExecutor {
                     "quick",
                     runner,
                     Some(pkgs),
+                    None,
                     &xml_path,
                     raw_status,
                     interrupted,
@@ -7235,6 +7265,7 @@ impl ProcessStepExecutor {
                     "quick",
                     runner,
                     Some(pkgs),
+                    None,
                     &self.root.join(ev_dir),
                     &docs_dir,
                     SubblockSession::current_unix_secs(),

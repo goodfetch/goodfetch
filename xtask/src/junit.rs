@@ -465,11 +465,11 @@ fn strip_pytest_xdist_group(name: &str) -> &str {
     }
 }
 
-/// pytest's node ID from its JUnit class name: `tests.test_page` gives
-/// `tests/test_page.py::<name>`, and a last part in `CamelCase` is a class,
-/// so `tests.test_page.TestTitle` gives `tests/test_page.py::TestTitle::<name>`.
-fn pytest_node_id(class: &str, name: &str) -> String {
-    let clean_name = strip_pytest_xdist_group(name);
+/// Splits a pytest JUnit `<testcase classname="...">` into its
+/// repository-relative `.py` module path and any trailing `CamelCase`
+/// test class names (`tests.test_page.TestTitle` gives
+/// `("tests/test_page.py", vec!["TestTitle"])`).
+fn split_pytest_classname(class: &str) -> (String, Vec<&str>) {
     let mut parts: Vec<&str> = class.split('.').collect();
     let mut classes = Vec::new();
     while parts.len() > 1
@@ -480,7 +480,21 @@ fn pytest_node_id(class: &str, name: &str) -> String {
         classes.extend(parts.pop());
     }
     classes.reverse();
-    let mut id = format!("{}.py", parts.join("/"));
+    (format!("{}.py", parts.join("/")), classes)
+}
+
+/// Extracts the repository-relative `.py` module path from a pytest JUnit
+/// `<testcase classname="...">` attribute.
+pub(crate) fn pytest_module_file_path(class: &str) -> String {
+    split_pytest_classname(class).0
+}
+
+/// pytest's node ID from its JUnit class name: `tests.test_page` gives
+/// `tests/test_page.py::<name>`, and a last part in `CamelCase` is a class,
+/// so `tests.test_page.TestTitle` gives `tests/test_page.py::TestTitle::<name>`.
+fn pytest_node_id(class: &str, name: &str) -> String {
+    let clean_name = strip_pytest_xdist_group(name);
+    let (mut id, classes) = split_pytest_classname(class);
     for class in classes {
         id.push_str("::");
         id.push_str(class);

@@ -543,6 +543,25 @@ pub(crate) struct SubblockSpec {
     pub(crate) docs_axe_separate: Option<String>,
     /// `GOODFETCH_DOCS_LINKS_SEPARATE` for Playwright `website` sub-blocks.
     pub(crate) docs_links_separate: Option<String>,
+    /// Latched `GOODFETCH_DOCS_SITE_PREBUILT` (`true` = `"1"`, `false` = `"0"`)
+    /// for Playwright `website` sub-blocks.
+    pub(crate) docs_site_prebuilt: Option<bool>,
+}
+
+impl SubblockSpec {
+    /// Sets `docs_site_prebuilt` when this spec targets Playwright `website`
+    /// (`Playwright` or `T3Playwright`), leaving all other sub-blocks untouched.
+    pub(crate) fn with_docs_site_prebuilt(mut self, docs_site_prebuilt: Option<bool>) -> Self {
+        if matches!(
+            &self.kind,
+            SubblockKind::Playwright { package: Some(pkg) }
+                | SubblockKind::T3Playwright { package: Some(pkg) }
+                if strip_runner_prefix(pkg) == "website"
+        ) {
+            self.docs_site_prebuilt = docs_site_prebuilt;
+        }
+        self
+    }
 }
 
 /// Sorted snapshot of every tracked `(repo_path, git_blob_oid)` in `HEAD^{tree}`,
@@ -2003,6 +2022,12 @@ fn hash_playwright_subblock(
             "docs_links_separate",
             spec.docs_links_separate.as_deref(),
         );
+        hash_opt_field(
+            hasher,
+            "docs_site_prebuilt",
+            spec.docs_site_prebuilt
+                .map(|prebuilt| if prebuilt { "1" } else { "0" }),
+        );
     }
 
     hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
@@ -2015,6 +2040,15 @@ fn hash_pytest_subblock(
     package: Option<&str>,
     spec: &SubblockSpec,
 ) -> Result<()> {
+    // Scoped format bump for per-testcase pytest JUnit splitting so earlier
+    // empty 112B pytest L1 entries cleanly miss without perturbing Nextest,
+    // Vitest, Playwright, or Stress keys.
+    if matches!(
+        spec.kind,
+        SubblockKind::Pytest { .. } | SubblockKind::T3Pytest { .. }
+    ) {
+        hash_field(hasher, "pytest_junit_split", "v2");
+    }
     for path in ["uv.lock", "pyproject.toml"] {
         hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, path);
     }
@@ -2316,12 +2350,13 @@ fn hash_stress_subblock(
 }
 
 fn resolve_member_key(workspace: &WorkspaceMembers, member: &str, prefix_hint: &str) -> String {
-    if workspace.kind(member).is_some() {
-        return member.to_owned();
-    }
-    let prefixed = format!("{prefix_hint}{member}");
+    let bare = strip_runner_prefix(member);
+    let prefixed = format!("{prefix_hint}{bare}");
     if workspace.kind(&prefixed).is_some() {
         return prefixed;
+    }
+    if workspace.kind(member).is_some() {
+        return member.to_owned();
     }
     member.to_owned()
 }
@@ -3029,6 +3064,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         }
     }
 
@@ -3435,6 +3471,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         };
         let vitest_t3 = SubblockSpec {
             step: "pre-merge".to_owned(),
@@ -3472,6 +3509,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         };
         let ts_before = compute_subblock_key(&ctx1, &vitest_t2).unwrap();
         let py_before = compute_subblock_key(&ctx1, &py_spec).unwrap();
@@ -3570,6 +3608,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         };
         let smoke2 = SubblockSpec {
             kind: SubblockKind::Smoke {
@@ -3632,6 +3671,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         };
         let stress_rust_count = SubblockSpec {
             kind: SubblockKind::Stress {
@@ -3671,6 +3711,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         };
         assert_ne!(
             compute_subblock_key(&ctx1, &stress_vitest).unwrap(),
@@ -3697,6 +3738,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         };
         write(root, "extra-tests/unowned.test.ts", "export const a = 1;\n");
         write(root, "extra-tests/helper.ts", "export const h = 1;\n");
@@ -3851,6 +3893,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         };
         let smoke_pytest = SubblockSpec {
             kind: SubblockKind::Smoke {
@@ -4214,6 +4257,7 @@ edition = "2021"
             docs_samples_expected_products: None,
             docs_axe_separate: None,
             docs_links_separate: None,
+            docs_site_prebuilt: None,
         }
     }
 
@@ -4435,5 +4479,170 @@ edition = "2021"
                     .pinned_to_tree
             );
         }
+    }
+
+    #[test]
+    fn website_playwright_key_separates_docs_site_prebuilt_without_perturbing_other_runners() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let ctx = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+
+        let website_base = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Playwright {
+                package: Some("website".to_owned()),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
+            docs_samples_expected_products: None,
+            docs_axe_separate: Some("1".to_owned()),
+            docs_links_separate: Some("1".to_owned()),
+            docs_site_prebuilt: None,
+        };
+        let website_prebuilt_false = website_base.clone().with_docs_site_prebuilt(Some(false));
+        let website_prebuilt_true = website_base.clone().with_docs_site_prebuilt(Some(true));
+
+        let k_false = compute_subblock_key(&ctx, &website_prebuilt_false).unwrap();
+        let k_true = compute_subblock_key(&ctx, &website_prebuilt_true).unwrap();
+        let k_none = compute_subblock_key(&ctx, &website_base).unwrap();
+        assert_ne!(
+            k_false, k_true,
+            "playwright:website key must separate docs_site_prebuilt=false from true"
+        );
+        assert_ne!(k_false, k_none);
+        assert_ne!(k_true, k_none);
+
+        // Non-website Playwright, Vitest, and Nextest must ignore with_docs_site_prebuilt.
+        let other_pw = SubblockSpec {
+            kind: SubblockKind::Playwright {
+                package: Some("packages/ts-pkg".to_owned()),
+            },
+            ..website_base.clone()
+        };
+        assert_eq!(
+            compute_subblock_key(&ctx, &other_pw.clone().with_docs_site_prebuilt(Some(false)))
+                .unwrap(),
+            compute_subblock_key(&ctx, &other_pw.clone().with_docs_site_prebuilt(Some(true)))
+                .unwrap(),
+            "non-website Playwright key must not depend on docs_site_prebuilt"
+        );
+
+        let vitest_spec = SubblockSpec {
+            kind: SubblockKind::Vitest {
+                package: Some("packages/ts-pkg".to_owned()),
+            },
+            ..website_base.clone()
+        };
+        assert_eq!(
+            compute_subblock_key(
+                &ctx,
+                &vitest_spec.clone().with_docs_site_prebuilt(Some(false))
+            )
+            .unwrap(),
+            compute_subblock_key(
+                &ctx,
+                &vitest_spec.clone().with_docs_site_prebuilt(Some(true))
+            )
+            .unwrap(),
+            "Vitest key must not depend on docs_site_prebuilt"
+        );
+
+        let nextest_spec = base_rust_spec("app-b", SubblockSuite::T2);
+        assert_eq!(
+            compute_subblock_key(
+                &ctx,
+                &nextest_spec.clone().with_docs_site_prebuilt(Some(false))
+            )
+            .unwrap(),
+            compute_subblock_key(
+                &ctx,
+                &nextest_spec.clone().with_docs_site_prebuilt(Some(true))
+            )
+            .unwrap(),
+            "Nextest key must not depend on docs_site_prebuilt"
+        );
+    }
+
+    #[test]
+    fn dual_manifest_pytest_key_matches_prefixed_and_unprefixed_package_names() {
+        let (dir, _ws, _head, _tree, _idx) = make_fixture_repo();
+        let root = dir.path();
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'packages/*'\n  - 'adapters/dual'\n",
+        );
+        write(
+            root,
+            "adapters/dual/package.json",
+            r#"{"name":"@fixture/dual","version":"0.0.0"}"#,
+        );
+        write(
+            root,
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"packages/py-pkg\", \"adapters/dual\"]\n",
+        );
+        write(
+            root,
+            "adapters/dual/pyproject.toml",
+            "[project]\nname = \"fixture-dual\"\nversion = \"0.1.0\"\ndependencies = [\"py-pkg\"]\n",
+        );
+        let (head2, tree2, idx2) = commit_all(root, "add dual-manifest package");
+        let workspace = WorkspaceMembers::read(OsStr::new("cargo"), root).unwrap();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+        let ctx = make_ctx(
+            root,
+            &head2,
+            &tree2,
+            &idx2,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+
+        let bare = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Pytest {
+                package: Some("adapters/dual".to_owned()),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+            docs_site_prebuilt: None,
+        };
+        let prefixed = SubblockSpec {
+            kind: SubblockKind::Pytest {
+                package: Some("pytest:adapters/dual".to_owned()),
+            },
+            ..bare.clone()
+        };
+        assert_eq!(
+            compute_subblock_key(&ctx, &bare).unwrap(),
+            compute_subblock_key(&ctx, &prefixed).unwrap(),
+            "dual-manifest pytest key must match whether caller passes bare or pytest:-prefixed package"
+        );
     }
 }

@@ -688,6 +688,7 @@ fn t3_base_spec(kind: SubblockKind, nextest_profile: Option<&str>) -> SubblockSp
         docs_samples_expected_products: None,
         docs_axe_separate: None,
         docs_links_separate: None,
+        docs_site_prebuilt: None,
     }
 }
 

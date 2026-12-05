@@ -281,7 +281,7 @@ fn collect_manifest_inputs(dir: &Path, out: &mut Vec<JunitInput>) -> Result<()> 
     for runner_ev in manifest.runners {
         for rel in runner_ev.junit_paths {
             let rel_path = Path::new(&rel);
-            if manifest::is_raw_attempts_path(rel_path) {
+            if manifest::is_non_canonical_t3_path(rel_path) {
                 continue;
             }
             let full = dir.join(rel_path);
@@ -327,7 +327,7 @@ fn collect_junit_files_fallback(path: &Path, out: &mut Vec<JunitInput>) -> Resul
     for entry in entries {
         if entry
             .file_name()
-            .is_some_and(|name| name == manifest::RAW_ATTEMPTS_DIR)
+            .is_some_and(|name| name == manifest::RAW_ATTEMPTS_DIR || name == manifest::MERGED_DIR)
         {
             continue;
         }
@@ -1067,7 +1067,10 @@ fn execute_single_test(
         return Ok(if exit_code == 0 {
             ReplayOutcome::Passed
         } else {
-            ReplayOutcome::Failed { exit_code }
+            ReplayOutcome::Failed {
+                exit_code,
+                junit_failed: false,
+            }
         });
     }
     flake_check::run_once_verified(
@@ -1248,6 +1251,38 @@ fn prepare_bisect_worktree(
     }
 }
 
+/// Maps one bisect step's [`ReplayOutcome`] directly to a `git bisect` verdict
+/// (`"good"`, `"skip"`, or `"bad"`). A JUnit-proven failure (`junit_failed:
+/// true`) always maps to `"bad"` and can never invert to `"good"` or `"skip"`
+/// even when the wrapper exited `0` or `125` (`STD-3`).
+fn bisect_verdict(
+    outcome: &ReplayOutcome,
+    runner: Runner,
+    custom_test_command: bool,
+) -> &'static str {
+    match outcome {
+        ReplayOutcome::Passed => "good",
+        ReplayOutcome::Inconclusive { .. } => "skip",
+        ReplayOutcome::Failed {
+            junit_failed: true, ..
+        } => "bad",
+        ReplayOutcome::Failed {
+            exit_code,
+            junit_failed: false,
+        } => {
+            if custom_test_command {
+                if *exit_code == 125 { "skip" } else { "bad" }
+            } else if runner == Runner::Nextest && *exit_code != 100 {
+                // cargo-nextest exits 100 on test failure and 101/other on
+                // compilation or harness errors; skip unbuildable commits.
+                "skip"
+            } else {
+                "bad"
+            }
+        }
+    }
+}
+
 fn bisect_first_parent(
     repo_root: &Path,
     good_commit: &str,
@@ -1283,8 +1318,8 @@ fn bisect_first_parent(
             .simulation_seed
             .or(arguments.test_seed)
             .unwrap_or(1);
-        let code = if arguments.test_command.is_some() {
-            match execute_single_test(
+        let verdict = if arguments.test_command.is_some() {
+            let outcome = execute_single_test(
                 arguments,
                 test,
                 &worktree.path,
@@ -1294,11 +1329,8 @@ fn bisect_first_parent(
                 1,
                 None,
                 phase_env,
-            )? {
-                ReplayOutcome::Passed => 0,
-                ReplayOutcome::Failed { exit_code } => exit_code,
-                ReplayOutcome::Inconclusive { .. } => 125,
-            }
+            )?;
+            bisect_verdict(&outcome, arguments.runner, true)
         } else {
             match prepare_bisect_worktree(
                 arguments.runner,
@@ -1307,36 +1339,22 @@ fn bisect_first_parent(
                 arguments.cargo_profile.as_deref(),
                 &mut deps,
             ) {
-                Ok(test_tools) => match execute_single_test(
-                    arguments,
-                    test,
-                    &worktree.path,
-                    environment,
-                    bisect_order_seed,
-                    bisect_entropy_seed,
-                    1,
-                    test_tools.as_deref(),
-                    phase_env,
-                )? {
-                    ReplayOutcome::Passed => 0,
-                    ReplayOutcome::Inconclusive { .. } => 125,
-                    ReplayOutcome::Failed { exit_code } => {
-                        // cargo-nextest exits 100 on test failure and 101/other on
-                        // compilation or harness errors; skip unbuildable commits.
-                        if arguments.runner == Runner::Nextest && exit_code != 100 {
-                            125
-                        } else {
-                            exit_code
-                        }
-                    }
-                },
-                Err(_) => 125,
+                Ok(test_tools) => {
+                    let outcome = execute_single_test(
+                        arguments,
+                        test,
+                        &worktree.path,
+                        environment,
+                        bisect_order_seed,
+                        bisect_entropy_seed,
+                        1,
+                        test_tools.as_deref(),
+                        phase_env,
+                    )?;
+                    bisect_verdict(&outcome, arguments.runner, false)
+                }
+                Err(_) => "skip",
             }
-        };
-        let verdict = match code {
-            0 => "good",
-            125 => "skip",
-            _ => "bad",
         };
         let step_out = Command::new("git")
             .current_dir(&worktree.path)
@@ -1657,5 +1675,76 @@ mod tests {
             vec!["pkg::it shared", "pkg::it only_n", "pkg::it only_c"]
         );
         assert_eq!(selection.omitted.len(), 0);
+    }
+
+    #[test]
+    fn bisect_verdict_never_inverts_junit_proven_failure_to_good_or_skip() {
+        use super::{ReplayOutcome, bisect_verdict};
+
+        let junit_exit0 = ReplayOutcome::Failed {
+            exit_code: 0,
+            junit_failed: true,
+        };
+        assert_eq!(bisect_verdict(&junit_exit0, Runner::Nextest, false), "bad");
+        assert_eq!(bisect_verdict(&junit_exit0, Runner::Vitest, true), "bad");
+
+        let junit_exit125 = ReplayOutcome::Failed {
+            exit_code: 125,
+            junit_failed: true,
+        };
+        assert_eq!(
+            bisect_verdict(&junit_exit125, Runner::Nextest, false),
+            "bad"
+        );
+        assert_eq!(bisect_verdict(&junit_exit125, Runner::Pytest, true), "bad");
+
+        let custom_skip = ReplayOutcome::Failed {
+            exit_code: 125,
+            junit_failed: false,
+        };
+        assert_eq!(bisect_verdict(&custom_skip, Runner::Nextest, true), "skip");
+        assert_eq!(
+            bisect_verdict(
+                &ReplayOutcome::Failed {
+                    exit_code: 1,
+                    junit_failed: false,
+                },
+                Runner::Nextest,
+                true,
+            ),
+            "bad"
+        );
+
+        let nextest_compile_err = ReplayOutcome::Failed {
+            exit_code: 101,
+            junit_failed: false,
+        };
+        assert_eq!(
+            bisect_verdict(&nextest_compile_err, Runner::Nextest, false),
+            "skip"
+        );
+        let nextest_test_fail = ReplayOutcome::Failed {
+            exit_code: 100,
+            junit_failed: false,
+        };
+        assert_eq!(
+            bisect_verdict(&nextest_test_fail, Runner::Nextest, false),
+            "bad"
+        );
+        assert_eq!(
+            bisect_verdict(&ReplayOutcome::Passed, Runner::Nextest, false),
+            "good"
+        );
+        assert_eq!(
+            bisect_verdict(
+                &ReplayOutcome::Inconclusive {
+                    exit_code: 0,
+                    reason: "zero matching cases".to_owned(),
+                },
+                Runner::Nextest,
+                false,
+            ),
+            "skip"
+        );
     }
 }

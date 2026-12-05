@@ -976,8 +976,10 @@ fn write_proof4_single_failure_fixture(junit_root: &Path) {
 fn write_proof4_combined_fixture(junit_root: &Path) {
     let nextest_dir = junit_root.join("nextest-t3");
     let raw_dir = nextest_dir.join("raw-attempts/goodfetch_engine");
+    let merged_dir = nextest_dir.join("merged/t3-nextest_goodfetch-engine-deadbeef");
     let ts_dir = junit_root.join("ts-python");
     std::fs::create_dir_all(&raw_dir).unwrap();
+    std::fs::create_dir_all(&merged_dir).unwrap();
     std::fs::create_dir_all(&ts_dir).unwrap();
 
     std::fs::write(
@@ -1011,6 +1013,20 @@ fn write_proof4_combined_fixture(junit_root: &Path) {
             "  <testsuite name=\"goodfetch-engine::it\">\n",
             "    <testcase name=\"seeded::case\" time=\"0.01\"><failure message=\"attempt1\">a1</failure></testcase>\n",
             "    <testcase name=\"flaked::recovered\" time=\"0.01\"><failure message=\"attempt1\">a1</failure></testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    // Per-crate passing duplicate under `<phase>/merged/` must be excluded by
+    // canonical manifest.json so `results ingest` never double-counts it (SPEC-1).
+    std::fs::write(
+        merged_dir.join("nextest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"1\" failures=\"0\">\n",
+            "  <testsuite name=\"goodfetch-engine::it\">\n",
+            "    <testcase name=\"flaked::recovered\" time=\"0.01\"/>\n",
             "  </testsuite>\n",
             "</testsuites>\n",
         ),
@@ -1188,6 +1204,81 @@ fn assert_proof4_combined_assertions(stdout: &str, stderr: &str, probe_log: &Pat
     );
 }
 
+fn assert_proof4_ingest_and_direct_unhandled(ws: &Workspace, junit_root: &Path) {
+    // Canonical `manifest.json` excludes both `<phase>/merged/` and
+    // `<phase>/raw-attempts/`, so `results ingest --local` records each
+    // canonical testcase exactly once with zero double-counting (SPEC-1).
+    let results_store = ws.path().join("results-store");
+    let ingest = ws.xtask(&[
+        "results",
+        "ingest",
+        "--local",
+        "--store",
+        results_store.to_str().unwrap(),
+        "--form",
+        "t3",
+        "--status",
+        "fail",
+        "--junit",
+        junit_root.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        ingest.code, 0,
+        "results ingest --local failed:\nstdout:\n{}\nstderr:\n{}",
+        ingest.stdout, ingest.stderr
+    );
+    assert!(
+        ingest.stdout.contains("(4 files, 7 test runs)"),
+        "expected exactly 4 canonical XML files and 7 test runs (no merged/ or raw-attempts/ duplicates):\n{}",
+        ingest.stdout
+    );
+    let index_raw = std::fs::read_to_string(results_store.join("index.jsonl")).unwrap();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut row_count = 0_usize;
+    for line in index_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line).expect("valid index.jsonl row");
+        let id = row["test_id"].as_str().expect("test_id string").to_owned();
+        assert!(
+            seen_ids.insert(id.clone()),
+            "duplicate ingested testcase `{id}` in index.jsonl:\n{index_raw}"
+        );
+        row_count += 1;
+    }
+    assert_eq!(
+        row_count, 7,
+        "expected 7 unique ingested testcases:\n{index_raw}"
+    );
+
+    // Direct `xtask t3-triage` on a composite Vitest unhandled error test ID
+    // must return `NonReplayable` with 0 probe invocations (STD-6 / SPEC-4 Pt 2).
+    let direct_probe_log = ws.path().join("direct-unhandled.log");
+    let direct_probe = format!("echo invoked >>\"{}\"; exit 1", direct_probe_log.display());
+    let direct = ws.xtask(&[
+        "t3-triage",
+        "--runner",
+        "vitest",
+        "--test",
+        "vitest unhandled errors > Unhandled Rejection",
+        "--no-bisect",
+        "--local-only",
+        "--test-command",
+        &direct_probe,
+        "--json",
+    ]);
+    assert_eq!(
+        direct.code, 0,
+        "direct t3-triage failed:\nstdout:\n{}\nstderr:\n{}",
+        direct.stdout, direct.stderr
+    );
+    let direct_report: Value = serde_json::from_str(&direct.stdout).expect("valid JSON report");
+    assert_eq!(direct_report["outcome"], "non-replayable");
+    assert_eq!(direct_report["bisect_skipped"], true);
+    assert!(
+        !direct_probe_log.exists(),
+        "direct vitest unhandled error triage must invoke 0 probes"
+    );
+}
+
 #[test]
 fn proof4_triage_from_junit_manifest_seed_unhandled_cap_and_inconclusive_zero_match() {
     let ws = Workspace::from_fixture("empty");
@@ -1241,4 +1332,5 @@ exit 1"#,
         out.stdout, out.stderr
     );
     assert_proof4_combined_assertions(&out.stdout, &out.stderr, &probe_log);
+    assert_proof4_ingest_and_direct_unhandled(&ws, &junit_root);
 }

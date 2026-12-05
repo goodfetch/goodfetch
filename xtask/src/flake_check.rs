@@ -30,14 +30,20 @@ use crate::runners::{self, Runner, TestId};
 /// Synthetic Vitest JUnit classname emitted for unhandled rejections/errors
 /// outside any test case; cannot be replayed by test name (`F-12`).
 pub(crate) const VITEST_UNHANDLED_ERRORS_CLASSNAME: &str = "vitest unhandled errors";
+const VITEST_UNHANDLED_ERRORS_PREFIX: &str = "vitest unhandled errors > ";
 
-/// Returns `true` when a Vitest JUnit `<testcase>` represents a synthetic
-/// `vitest unhandled errors` entry that cannot be targeted by `--testNamePattern`.
+/// Returns `true` when a Vitest JUnit `<testcase>` classname or composite test
+/// ID represents a synthetic `vitest unhandled errors` entry that cannot be
+/// targeted by `--testNamePattern`.
 pub(crate) fn is_vitest_unhandled_error(runner: Runner, classname: &str) -> bool {
-    runner == Runner::Vitest
-        && classname
-            .trim()
-            .eq_ignore_ascii_case(VITEST_UNHANDLED_ERRORS_CLASSNAME)
+    if runner != Runner::Vitest {
+        return false;
+    }
+    let trimmed = classname.trim();
+    trimmed.eq_ignore_ascii_case(VITEST_UNHANDLED_ERRORS_CLASSNAME)
+        || trimmed
+            .get(..VITEST_UNHANDLED_ERRORS_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VITEST_UNHANDLED_ERRORS_PREFIX))
 }
 
 /// Outcome of a single replay iteration verified against fresh JUnit XML (`F-12`).
@@ -45,9 +51,10 @@ pub(crate) fn is_vitest_unhandled_error(runner: Runner, classname: &str) -> bool
 pub(crate) enum ReplayOutcome {
     /// Fresh JUnit XML positively proved the intended test executed and passed.
     Passed,
-    /// Replay failed (either intended test failed in JUnit or runner exited non-zero
-    /// after executing the intended test).
-    Failed { exit_code: i32 },
+    /// Replay failed (either intended test failed in JUnit with
+    /// `junit_failed: true`, or runner exited non-zero after executing the
+    /// intended test with `junit_failed: false`).
+    Failed { exit_code: i32, junit_failed: bool },
     /// Replay did not positively prove the intended test executed in fresh JUnit XML
     /// (zero matching cases, missing/malformed JUnit, or test was skipped).
     Inconclusive { exit_code: i32, reason: String },
@@ -450,14 +457,21 @@ pub(crate) fn run_once_verified(
     ))
 }
 
+/// Resolves Cargo's target directory anchored against `root` when
+/// `CARGO_TARGET_DIR` is relative, matching Cargo's own resolution in `root`.
+fn resolve_target_dir(root: &Path, existing_target_dir: Option<&Path>) -> PathBuf {
+    match existing_target_dir.filter(|path| !path.as_os_str().is_empty()) {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => root.join(path),
+        None => root.join("target"),
+    }
+}
+
 fn nextest_replay_junit_path(root: &Path, test: &TestId, cargo_env: CargoEnv<'_>) -> PathBuf {
     let target_dir = if is_simulation_test(test) {
         simulation_target_dir(root, cargo_env.target_dir)
     } else {
-        cargo_env
-            .target_dir
-            .filter(|path| !path.as_os_str().is_empty())
-            .map_or_else(|| root.join("target"), Path::to_path_buf)
+        resolve_target_dir(root, cargo_env.target_dir)
     };
     target_dir.join("nextest/ci/junit.xml")
 }
@@ -534,7 +548,10 @@ pub(crate) fn verify_replay_junit(
         };
     }
     if matched.iter().any(|case| case.ending == Ending::Failed) {
-        return ReplayOutcome::Failed { exit_code };
+        return ReplayOutcome::Failed {
+            exit_code: if exit_code == 0 { 1 } else { exit_code },
+            junit_failed: true,
+        };
     }
     if matched.iter().all(|case| case.ending == Ending::Skipped) {
         return ReplayOutcome::Inconclusive {
@@ -549,7 +566,10 @@ pub(crate) fn verify_replay_junit(
     if exit_code == 0 {
         ReplayOutcome::Passed
     } else {
-        ReplayOutcome::Failed { exit_code }
+        ReplayOutcome::Failed {
+            exit_code,
+            junit_failed: false,
+        }
     }
 }
 
@@ -657,9 +677,7 @@ fn simulation_encoded_rustflags(existing: &str) -> String {
 /// Resolves the isolated `simulation` Cargo target directory matching
 /// `just simulate` (`${CARGO_TARGET_DIR:-<root>/target}/simulation`).
 fn simulation_target_dir(root: &Path, existing_target_dir: Option<&Path>) -> PathBuf {
-    let base = existing_target_dir
-        .filter(|path| !path.as_os_str().is_empty())
-        .map_or_else(|| root.join("target"), Path::to_path_buf);
+    let base = resolve_target_dir(root, existing_target_dir);
     if base.file_name() == Some(OsStr::new("simulation")) {
         base
     } else {
@@ -1046,6 +1064,58 @@ mod tests {
             simulation_target_dir(root, Some(Path::new("/vol/slot-6/simulation"))),
             PathBuf::from("/vol/slot-6/simulation")
         );
+        assert_eq!(
+            simulation_target_dir(root, Some(Path::new("target-t3"))),
+            PathBuf::from("/repo/target-t3/simulation")
+        );
+        assert_eq!(
+            simulation_target_dir(root, Some(Path::new("target-t3/simulation"))),
+            PathBuf::from("/repo/target-t3/simulation")
+        );
+    }
+
+    #[test]
+    fn nextest_replay_junit_path_anchors_relative_target_dir_against_root() {
+        let root = Path::new("/repo/bisect-worktree");
+        let regular = TestId::parse(Runner::Nextest, "goodfetch-engine::it governor::basic")
+            .expect("valid regular test");
+        let sim = TestId::parse(
+            Runner::Nextest,
+            "goodfetch-engine::it simulation::control_state::fault_plans",
+        )
+        .expect("valid simulation test");
+        let rel_env = CargoEnv {
+            target_dir: Some(Path::new("target-t3")),
+            ..CargoEnv::default()
+        };
+        assert_eq!(
+            super::nextest_replay_junit_path(root, &regular, rel_env),
+            PathBuf::from("/repo/bisect-worktree/target-t3/nextest/ci/junit.xml")
+        );
+        assert_eq!(
+            super::nextest_replay_junit_path(root, &sim, rel_env),
+            PathBuf::from("/repo/bisect-worktree/target-t3/simulation/nextest/ci/junit.xml")
+        );
+    }
+
+    #[test]
+    fn is_vitest_unhandled_error_matches_exact_and_prefixed_but_not_bare_name() {
+        assert!(super::is_vitest_unhandled_error(
+            Runner::Vitest,
+            "vitest unhandled errors"
+        ));
+        assert!(super::is_vitest_unhandled_error(
+            Runner::Vitest,
+            "  Vitest Unhandled Errors > Unhandled Rejection "
+        ));
+        assert!(!super::is_vitest_unhandled_error(
+            Runner::Vitest,
+            "Unhandled Rejection"
+        ));
+        assert!(!super::is_vitest_unhandled_error(
+            Runner::Nextest,
+            "vitest unhandled errors > Unhandled Rejection"
+        ));
     }
 
     #[test]
@@ -1231,7 +1301,31 @@ mod tests {
         .unwrap();
         assert_eq!(
             super::verify_replay_junit(Runner::Pytest, &test, &failed_xml, 1),
-            super::ReplayOutcome::Failed { exit_code: 1 }
+            super::ReplayOutcome::Failed {
+                exit_code: 1,
+                junit_failed: true,
+            }
+        );
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &failed_xml, 0),
+            super::ReplayOutcome::Failed {
+                exit_code: 1,
+                junit_failed: true,
+            }
+        );
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &failed_xml, 125),
+            super::ReplayOutcome::Failed {
+                exit_code: 125,
+                junit_failed: true,
+            }
+        );
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &passed_xml, 101),
+            super::ReplayOutcome::Failed {
+                exit_code: 101,
+                junit_failed: false,
+            }
         );
 
         let unhandled = TestId::parse(Runner::Vitest, "Unhandled Rejection").unwrap();

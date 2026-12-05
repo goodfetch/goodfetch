@@ -1,0 +1,121 @@
+{
+  "description": "Counted scenario (ADR 0071; issue 1531): export and saveAs on the TypeScript SDK.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "labels": { "page": {} },
+          "datasets": [{ "name": "items" }],
+          "seeds": [{ "url": "https://shop.test/0", "label": "page" }]
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "foxhound",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.export",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "dataset": "items",
+          "format": "jsonl"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "export_id": "exp-1",
+          "format": "jsonl",
+          "compression": "none",
+          "records": 1,
+          "last_number": 1,
+          "size": 12,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "run_epoch": 1
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "export.save_as",
+        "params": {
+          "export_id": "exp-1",
+          "path": "/tmp/export-snapshot.jsonl"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 3,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "size": 12,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "run_epoch": 1,
+          "written": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.abort",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "stopped",
+          "stop_reason": { "kind": "abort", "by": "client" },
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "needs": "foxhound",
+          "completeness": "incomplete"
+        }
+      }
+    }
+  ]
+}

@@ -1000,9 +1000,16 @@ fn per_profile_tools_list_bytes_and_named_workload_results_are_snapshots() {
     use crate::projection::tools_list_wire_bytes;
 
     let mut profile_sizes = Map::new();
-    for (product_label, product) in [("collie", Product::Collie), ("foxhound", Product::Foxhound)] {
+    for (product_label, product, profiles) in [
+        ("collie", Product::Collie, ProfileName::ALL.as_slice()),
+        (
+            "foxhound",
+            Product::Foxhound,
+            ProfileName::FOXHOUND_ALL.as_slice(),
+        ),
+    ] {
         let mut per_profile = Map::new();
-        for profile_name in ProfileName::ALL {
+        for &profile_name in profiles {
             let resolved = ResolvedProfile::for_product(product, profile_name);
             let tools: Vec<_> = resolved.list_tools();
             let bytes = tools_list_wire_bytes(&tools);

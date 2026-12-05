@@ -794,3 +794,61 @@ fn collie_size_limit_entries_are_declared_and_trip_at_five_kb() {
     assert_eq!(accepted.findings(), vec![], "{}", accepted.stdout);
     assert_eq!(accepted.code, 0, "{}", accepted.stderr);
 }
+
+/// Every Foxhound TypeScript package entry (`@goodfetch/foxhound`,
+/// `@goodfetch/foxhound/testing`, each Foxhound adapter package and
+/// `@goodfetch/n8n-nodes-foxhound`) is declared in `.size-limit.json`, and a
+/// +5 kB brotli increase on any entry trips `xtask perf` without an accepted
+/// "Performance change" section (ADR 0071; issue 1531).
+/// Declares no story of its own (ADR 0072).
+#[test]
+fn foxhound_size_limit_entries_are_declared_and_trip_at_five_kb() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".size-limit.json")).expect("read .size-limit.json"),
+    )
+    .expect("parse .size-limit.json");
+    let declared: std::collections::BTreeSet<&str> = config
+        .as_array()
+        .expect(".size-limit.json array")
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+
+    for required in [
+        "foxhound",
+        "foxhound-testing",
+        "foxhound-ai-sdk",
+        "foxhound-langchain",
+        "foxhound-mastra",
+        "n8n-nodes-foxhound",
+    ] {
+        assert!(
+            declared.contains(required),
+            "missing Foxhound size-limit entry `{required}` in .size-limit.json"
+        );
+    }
+
+    let workspace = Workspace::from_fixture("empty");
+    write_bundles(
+        &workspace,
+        &[("foxhound", 100_000)],
+        &[("foxhound", 105_001)],
+    );
+    let outcome = compare(&workspace, &BUNDLES);
+    assert_eq!(
+        outcome.notes(),
+        vec![finding("performance-change", "size-limit/foxhound brotli")]
+    );
+
+    let github = pull_request(
+        "## Performance change\n\n- size-limit/foxhound brotli: +5.01 kB, foxhound bundle growth test\n",
+        &format!("Performance change accepted for {HEAD_SHA}."),
+    );
+    let accepted = compare_for_pull_request(&workspace, &github, &BUNDLES);
+    assert_eq!(accepted.notes(), vec![], "{}", accepted.stdout);
+    assert_eq!(accepted.findings(), vec![], "{}", accepted.stdout);
+    assert_eq!(accepted.code, 0, "{}", accepted.stderr);
+}

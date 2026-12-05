@@ -80,6 +80,13 @@ pub(crate) const DEFAULT_VETO_MAX_WAIT_SECS: u64 = 600;
 pub(crate) const DEFAULT_FUZZ_DEEP_TARGET_SECS: u64 = 1800;
 /// Default base `GOODFETCH_FUZZ_TARGET_SECONDS` for `quick` mode.
 pub(crate) const DEFAULT_FUZZ_QUICK_TARGET_SECS: u64 = 600;
+/// Default tracked fuzz target count used to predict single-round
+/// oversubscription in `ci/fuzz-nightly.sh` (`33` targets in this workspace).
+pub(crate) const DEFAULT_FUZZ_TARGET_COUNT: usize = 33;
+/// Minimum available host memory (GiB) required before `lanes-fold` opts into
+/// up-to-1.5x single-round `fuzz-run` oversubscription (`23.01 GiB` peak RSS
+/// across 33 targets + `constrained-shuffled` + headroom).
+pub(crate) const MIN_FUZZ_SINGLE_ROUND_MEM_GIB: u64 = 48;
 /// Reference host core count at which unscaled Lane M base timeouts apply.
 pub(crate) const REFERENCE_HOST_CORES: usize = 32;
 /// Tail-active marker emitted by `xtask::perf::measure::TAIL_ACTIVE_MARKER`.
@@ -439,6 +446,7 @@ pub(crate) struct T3NodeSpec {
     pub(crate) planned_cpus: CpuSet,
     pub(crate) pre_skipped_reason: Option<String>,
     pub(crate) fuzz_target_seconds: Option<u64>,
+    pub(crate) fuzz_allow_single_round: bool,
     pub(crate) is_exclusive_host: bool,
 }
 
@@ -493,6 +501,7 @@ pub(crate) struct ResolvedNodeGrant {
     pub(crate) timeout_s: u64,
     pub(crate) kill_after_s: u64,
     pub(crate) fuzz_target_seconds: Option<u64>,
+    pub(crate) fuzz_allow_single_round: bool,
     pub(crate) expanded: bool,
     pub(crate) folded: bool,
     pub(crate) constrained_cpus: Option<usize>,
@@ -704,16 +713,59 @@ pub(crate) fn default_lane_m_count(total_cpus: usize) -> usize {
     (total_cpus / 4).max(MIN_LANE_M_CPUS)
 }
 
-/// Scales `GOODFETCH_FUZZ_TARGET_SECONDS` as `ceil(base * C / fuzz_cpus)` so
-/// total CPU-seconds per fuzz target stay invariant across host sizes.
+/// Returns whether `ci/fuzz-nightly.sh`'s `compute_fuzz_schedule` runs all
+/// `target_count` fuzz targets in a single oversubscribed round sharing
+/// `fuzz_cpus` cores (`lanes = target_count > fuzz_cpus`, `rounds = 1`).
+pub(crate) fn fuzz_runs_shared_single_round(
+    fuzz_cpus: usize,
+    target_count: usize,
+    allow_single_round: bool,
+) -> bool {
+    let fuzz_cpus = fuzz_cpus.max(1);
+    if target_count <= fuzz_cpus {
+        return false;
+    }
+    let oversub_slack = (fuzz_cpus / 8).max(2);
+    if target_count <= fuzz_cpus.saturating_add(oversub_slack) {
+        return true;
+    }
+    allow_single_round && target_count.saturating_mul(2) <= fuzz_cpus.saturating_mul(3)
+}
+
+/// Scales `GOODFETCH_FUZZ_TARGET_SECONDS` only when `fuzz-run` shares
+/// `fuzz_cpus` across all `target_count` targets in one oversubscribed round
+/// (`lanes = target_count > fuzz_cpus`, `rounds = 1`).
+///
+/// When every active target gets a dedicated core (either `fuzz_cpus >=
+/// target_count` or a multi-round schedule where `lanes = fuzz_cpus`), scaling
+/// up would double-count wall time and burn extra CPU-seconds per target, so
+/// `base_secs` is returned unchanged.
 pub(crate) fn scale_fuzz_target_seconds(
     base_secs: u64,
     total_cpus: usize,
     fuzz_cpus: usize,
+    target_count: usize,
+    allow_single_round: bool,
+) -> u64 {
+    if !fuzz_runs_shared_single_round(fuzz_cpus, target_count, allow_single_round) {
+        return base_secs;
+    }
+    let ref_effective_cpus = total_cpus.min(target_count).max(1);
+    let denom = u64::try_from(fuzz_cpus.max(1)).unwrap_or(1);
+    let numerator = base_secs.saturating_mul(u64::try_from(ref_effective_cpus).unwrap_or(1));
+    numerator.div_ceil(denom).max(base_secs)
+}
+
+/// Scales the outer `fuzz-run` phase wall-clock timeout by `ceil(base * C / fuzz_cpus)`
+/// so both shared-round and multi-round folded runs retain headroom.
+pub(crate) fn scale_fuzz_phase_timeout_seconds(
+    base_timeout_s: u64,
+    total_cpus: usize,
+    fuzz_cpus: usize,
 ) -> u64 {
     let denom = u64::try_from(fuzz_cpus.max(1)).unwrap_or(1);
-    let numerator = base_secs.saturating_mul(u64::try_from(total_cpus.max(1)).unwrap_or(1));
-    numerator.div_ceil(denom)
+    let numerator = base_timeout_s.saturating_mul(u64::try_from(total_cpus.max(1)).unwrap_or(1));
+    numerator.div_ceil(denom).max(base_timeout_s)
 }
 
 /// Smoothly scales a Lane M phase timeout when granted fewer than
@@ -1087,6 +1139,7 @@ fn build_serial_nodes(input: &PlanInput) -> Vec<T3NodeSpec> {
             fuzz_target_seconds: (name == "fuzz-32")
                 .then_some(input.caller_fuzz_target_seconds)
                 .flatten(),
+            fuzz_allow_single_round: false,
             is_exclusive_host: true,
         });
         prev = Some(name.to_owned());
@@ -1139,6 +1192,7 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
             planned_cpus,
             pre_skipped_reason: None,
             fuzz_target_seconds: None,
+            fuzz_allow_single_round: false,
             is_exclusive_host: false,
         });
         prev_t = Some(name.to_owned());
@@ -1165,6 +1219,7 @@ fn build_lane_nodes(input: &PlanInput, split: &LaneSplit, fold_active: bool) -> 
             planned_cpus: split.lane_m.clone(),
             pre_skipped_reason,
             fuzz_target_seconds: None,
+            fuzz_allow_single_round: false,
             is_exclusive_host: false,
         });
         prev_m = Some(name.to_owned());
@@ -1190,11 +1245,22 @@ fn append_tail_nodes(
             .fold_fuzz
             .clone()
             .expect("invariant: fold_active sets fold_fuzz");
+        let allow_single_round = input.mem_available_gib >= MIN_FUZZ_SINGLE_ROUND_MEM_GIB
+            && fuzz_runs_shared_single_round(fold_fuzz.len(), DEFAULT_FUZZ_TARGET_COUNT, true);
         let scaled_secs =
-            base_fuzz_target_seconds(input.fuzz_mode, input.caller_fuzz_target_seconds)
-                .map(|base| scale_fuzz_target_seconds(base, total_cpus, fold_fuzz.len()));
+            base_fuzz_target_seconds(input.fuzz_mode, input.caller_fuzz_target_seconds).map(
+                |base| {
+                    scale_fuzz_target_seconds(
+                        base,
+                        total_cpus,
+                        fold_fuzz.len(),
+                        DEFAULT_FUZZ_TARGET_COUNT,
+                        allow_single_round,
+                    )
+                },
+            );
         let scaled_timeout =
-            scale_fuzz_target_seconds(fuzz_meta.base_timeout_s, total_cpus, fold_fuzz.len());
+            scale_fuzz_phase_timeout_seconds(fuzz_meta.base_timeout_s, total_cpus, fold_fuzz.len());
         let (scaled_timeout_s, has_timeout_override) =
             resolve_timeout(&fuzz_meta, input, scaled_timeout);
         nodes.push(T3NodeSpec {
@@ -1211,6 +1277,7 @@ fn append_tail_nodes(
             planned_cpus: fold_fuzz,
             pre_skipped_reason: fuzz_skipped,
             fuzz_target_seconds: scaled_secs,
+            fuzz_allow_single_round: allow_single_round,
             is_exclusive_host: false,
         });
     } else {
@@ -1232,6 +1299,7 @@ fn append_tail_nodes(
             planned_cpus: split.universe.clone(),
             pre_skipped_reason: fuzz_skipped,
             fuzz_target_seconds: input.caller_fuzz_target_seconds,
+            fuzz_allow_single_round: false,
             is_exclusive_host: true,
         });
     }
@@ -1253,6 +1321,7 @@ fn append_tail_nodes(
         planned_cpus: split.universe.clone(),
         pre_skipped_reason: None,
         fuzz_target_seconds: None,
+        fuzz_allow_single_round: false,
         is_exclusive_host: true,
     });
 }
@@ -1342,6 +1411,7 @@ fn static_universe_grant(
         timeout_s: spec.scaled_timeout_s,
         kill_after_s: spec.kill_after_s,
         fuzz_target_seconds: spec.fuzz_target_seconds,
+        fuzz_allow_single_round: spec.fuzz_allow_single_round,
         expanded: false,
         folded: false,
         constrained_cpus,
@@ -1371,6 +1441,7 @@ fn resolve_fold_grant(
             timeout_s: spec.scaled_timeout_s,
             kill_after_s: spec.kill_after_s,
             fuzz_target_seconds: None,
+            fuzz_allow_single_round: false,
             expanded: false,
             folded: true,
             constrained_cpus,
@@ -1389,6 +1460,7 @@ fn resolve_fold_grant(
                 timeout_s: spec.scaled_timeout_s,
                 kill_after_s: spec.kill_after_s,
                 fuzz_target_seconds: spec.fuzz_target_seconds,
+                fuzz_allow_single_round: spec.fuzz_allow_single_round,
                 expanded: false,
                 folded: true,
                 constrained_cpus: None,
@@ -1405,6 +1477,7 @@ fn resolve_fold_grant(
             },
             kill_after_s: spec.kill_after_s,
             fuzz_target_seconds: plan.caller_fuzz_target_seconds,
+            fuzz_allow_single_round: false,
             expanded: true,
             folded: false,
             constrained_cpus: None,
@@ -1438,6 +1511,21 @@ fn resolve_lane_expansion_grant(
             && remaining_set.contains(n.name.as_str())
     });
 
+    let grant = |cpus: CpuSet, timeout_s: u64, expanded: bool, constrained: Option<usize>| {
+        ResolvedNodeGrant {
+            cores: cpus.len(),
+            cpus,
+            timeout_s,
+            kill_after_s: spec.kill_after_s,
+            fuzz_target_seconds: None,
+            fuzz_allow_single_round: false,
+            expanded,
+            folded: false,
+            constrained_cpus: constrained,
+            memory_high,
+        }
+    };
+
     match spec.lane {
         Lane::T => {
             if !lane_m_core_active {
@@ -1446,46 +1534,26 @@ fn resolve_lane_expansion_grant(
                 } else {
                     spec.base_timeout_s
                 };
-                return ResolvedNodeGrant {
-                    cpus: split.universe.clone(),
-                    cores: host_cpus,
-                    timeout_s: expanded_timeout,
-                    kill_after_s: spec.kill_after_s,
-                    fuzz_target_seconds: None,
-                    expanded: true,
-                    folded: false,
+                return grant(
+                    split.universe.clone(),
+                    expanded_timeout,
+                    true,
                     constrained_cpus,
-                    memory_high,
-                };
+                );
             }
             if let Some(narrowed) = perf_narrowed_cpus
                 && remaining_set.contains("perf")
                 && let Some(expanded_t) = narrowed.complement_in(&split.universe)
                 && expanded_t.len() > split.lane_t.len()
             {
-                return ResolvedNodeGrant {
-                    cores: expanded_t.len(),
-                    cpus: expanded_t,
-                    timeout_s: spec.scaled_timeout_s,
-                    kill_after_s: spec.kill_after_s,
-                    fuzz_target_seconds: None,
-                    expanded: true,
-                    folded: false,
-                    constrained_cpus,
-                    memory_high,
-                };
+                return grant(expanded_t, spec.scaled_timeout_s, true, constrained_cpus);
             }
-            ResolvedNodeGrant {
-                cpus: spec.planned_cpus.clone(),
-                cores: spec.planned_cpus.len(),
-                timeout_s: spec.scaled_timeout_s,
-                kill_after_s: spec.kill_after_s,
-                fuzz_target_seconds: None,
-                expanded: false,
-                folded: false,
+            grant(
+                spec.planned_cpus.clone(),
+                spec.scaled_timeout_s,
+                false,
                 constrained_cpus,
-                memory_high,
-            }
+            )
         }
         Lane::M => {
             if !lane_t_active {
@@ -1494,29 +1562,14 @@ fn resolve_lane_expansion_grant(
                 } else {
                     scale_lane_m_timeout_seconds(spec.base_timeout_s, host_cpus)
                 };
-                return ResolvedNodeGrant {
-                    cpus: split.universe.clone(),
-                    cores: host_cpus,
-                    timeout_s: expanded_timeout,
-                    kill_after_s: spec.kill_after_s,
-                    fuzz_target_seconds: None,
-                    expanded: true,
-                    folded: false,
-                    constrained_cpus: None,
-                    memory_high,
-                };
+                return grant(split.universe.clone(), expanded_timeout, true, None);
             }
-            ResolvedNodeGrant {
-                cpus: spec.planned_cpus.clone(),
-                cores: spec.planned_cpus.len(),
-                timeout_s: spec.scaled_timeout_s,
-                kill_after_s: spec.kill_after_s,
-                fuzz_target_seconds: None,
-                expanded: false,
-                folded: false,
-                constrained_cpus: None,
-                memory_high,
-            }
+            grant(
+                spec.planned_cpus.clone(),
+                spec.scaled_timeout_s,
+                false,
+                None,
+            )
         }
         Lane::Exclusive => unreachable!("handled above"),
     }
@@ -1978,12 +2031,25 @@ fn populate_phase_env(
         "fuzz-run" => {
             env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str));
             env.push(("GOODFETCH_FUZZ_STAGE".to_owned(), "run".to_owned()));
+            env.push((
+                "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
+                if grant.fuzz_allow_single_round {
+                    "1"
+                } else {
+                    "0"
+                }
+                .to_owned(),
+            ));
             if let Some(secs) = grant.fuzz_target_seconds {
                 env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
             }
         }
         "fuzz-32" => {
             env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str));
+            env.push((
+                "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
+                "0".to_owned(),
+            ));
             if let Some(secs) = grant.fuzz_target_seconds {
                 env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
             }

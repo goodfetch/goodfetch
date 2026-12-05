@@ -281,8 +281,9 @@ _quick-record by head base form status:
 # `serial` until 3x3 A/A parity passes; `--serial` alias) selects strict serial
 # order, two disjoint-`cpuset` Linux sibling scopes (`lanes`), or `lanes` plus
 # `PR-E` folding `fuzz-run` on `8..C-1` beside `constrained-shuffled` on `0-7`
-# (`lanes-fold`, scaling `GOODFETCH_FUZZ_TARGET_SECONDS` by
-# `ceil(base * C / (C - 8))` when `C >= 16`); pass `--print-plan` to inspect
+# (`lanes-fold`, opting into up-to-1.5x single-round oversubscription when
+# memory headroom allows and scaling `GOODFETCH_FUZZ_TARGET_SECONDS` only when
+# all targets share that single oversubscribed round); pass `--print-plan` to inspect
 # the resolved deterministic schedule without running phases.
 t3-run *args:
     ci/t3-run.sh {{ args }}

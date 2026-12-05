@@ -127,6 +127,59 @@ fn nondeterministic_fixture_is_classified_flaky_files_issue_and_skips_bisect() {
 }
 
 #[test]
+fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() {
+    let (workspace, good_sha, _culprit) = synthetic_merge_history();
+    let records = workspace.path().join("gate-records");
+    std::fs::create_dir_all(&records).unwrap();
+    let record_out = workspace.xtask(&[
+        "gate",
+        "t3",
+        "record-green",
+        "--records",
+        records.to_str().unwrap(),
+        "--commit",
+        &good_sha,
+    ]);
+    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+
+    // Every replay passes -> must classify as `not-reproduced`, NOT `flaky`,
+    // and must emit no quarantine-triage command or flaky-test issue.
+    let phase_env_path = workspace.path().join("phase-env.json");
+    std::fs::write(&phase_env_path, r#"{"order_seed": 123456789}"#).unwrap();
+    let seed_probe = "test \"$GOODFETCH_FLAKE_CHECK_ITERATION\" != 1 || test \"$GOODFETCH_ORDER_SEED\" = 123456789";
+    let out = workspace.xtask(&[
+        "t3-triage",
+        "--runner",
+        "nextest",
+        "--test",
+        "goodfetch-engine::it env_only::passes_isolated",
+        "--records",
+        records.to_str().unwrap(),
+        "--test-command",
+        seed_probe,
+        "--phase-env",
+        phase_env_path.to_str().unwrap(),
+        "--local-only",
+        "--json",
+    ]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+
+    let report: Value = serde_json::from_str(&out.stdout).expect("valid JSON report");
+    assert_eq!(report["outcome"], "not-reproduced");
+    assert_eq!(report["bisect_skipped"], true);
+    assert_eq!(report["passed"], 5);
+    assert_eq!(report["failed"], 0);
+    assert!(report["quarantine_command"].is_null());
+    assert!(report["flaky_issue_action"].is_null());
+    assert!(
+        report["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("environment mismatch")),
+        "expected environment mismatch warning in note: {report}"
+    );
+}
+
+#[test]
 fn deterministic_regression_bisects_to_exact_introducing_first_parent_merge_commit() {
     let (workspace, good_sha, culprit_sha) = synthetic_merge_history();
     let records = workspace.path().join("gate-records");

@@ -279,7 +279,11 @@ discover_fuzz_targets() {
 # optional `GOODFETCH_FUZZ_TARGET_SECONDS`. Mild oversubscription when
 # `count <= cores + max(2, cores / 8)` runs all targets in one round to avoid a
 # nearly-idle straggler round while preserving the un-oversubscribed per-target
-# time budget.
+# time budget. When `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1` is passed by a caller
+# that verified memory headroom (e.g. `lanes-fold` on a high-RAM host), up to
+# `1.5x` single-round oversubscription (`count * 2 <= cores * 3`) is allowed so
+# a scaled per-target share keeps CPU-seconds per target invariant without
+# burning an extra dedicated-core round.
 compute_fuzz_schedule() {
   local oversub_slack rounds_without_oversub
   oversub_slack=$((cores / 8))
@@ -287,7 +291,10 @@ compute_fuzz_schedule() {
     oversub_slack=2
   fi
   rounds_without_oversub=$(((count + cores - 1) / cores))
-  if ((count <= cores + oversub_slack)); then
+  if [[ ${GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND:-0} == 1 ]] && ((count * 2 <= cores * 3)); then
+    lanes=$count
+    rounds=1
+  elif ((count <= cores + oversub_slack)); then
     lanes=$count
     rounds=1
   else
@@ -574,17 +581,41 @@ for checked_path in \
 done
 cmin_done_dir="$logs/.cmin-done-$day"
 rm -rf "$cmin_done_dir"
+# Purges stale cache-key entries under `$shared_target_root` while preserving
+# the `#2564` boundary (`$shared_target_root` stays traverse-only `u:$fuzz_user:x`
+# and never writable by `fuzz_user`). When `fuzz_user` is configured, clears
+# contents inside each validated non-symlink stale directory as `fuzz_user` first
+# so subtrees unpacked with restrictive modes (such as `libduckdb-sys`'s `0755`
+# `duckdb/`, which lowers POSIX ACL `mask` to `r-x`) do not block `dev`'s removal.
+purge_stale_shared_target_entries() {
+  local old base
+  [[ -n $worktree && $shared_target_root == "$worktree/target/fuzz/shared" && -d $shared_target_root && $cache_key =~ ^[0-9a-f]{16,64}$ ]] || return 0
+  while IFS= read -r -d '' old; do
+    reject_symlink_path "$old"
+    base=$(basename "$old")
+    if [[ $base == "." || $base == ".." || ! $base =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      echo "== refusing unexpected entry in fuzz shared target root: $old"
+      result "fail (unexpected entry in $shared_target_root: $base)"
+      exit 1
+    fi
+    if [[ -n $fuzz_user && -d $old ]]; then
+      untrusted find -P "$old" -mindepth 1 -type d -exec chmod 0775 -- {} \; 2>/dev/null || true
+      untrusted find -P "$old" -depth -mindepth 1 -delete 2>/dev/null || true
+    fi
+    rm -rf -- "$old"
+  done < <(find -P "$shared_target_root" -mindepth 1 -maxdepth 1 ! -name "$cache_key" -print0)
+}
+
+purge_stale_state_entries() {
+  [[ -n $worktree && $state_dir == "$worktree/target/fuzz/state" && -d $state_dir && $cache_key =~ ^[0-9a-f]{16,64}$ ]] || return 0
+  find "$state_dir" -mindepth 1 -maxdepth 1 ! -name "$cache_key.built-state" ! -name "$cache_key.manifest-hash" -exec rm -rf -- {} +
+}
+
 if [[ $fuzz_stage == run ]]; then
   # Keep `$night/build-*.log` written by `--stage build`.
   rm -rf "${night:?}/home" "${night:?}/tmp" "${night:?}/artifacts" "${night:?}/status" "${night:?}/logs"
 else
   rm -rf "$night"
-  if [[ -n $worktree && $shared_target_root == "$worktree/target/fuzz/shared" && -d $shared_target_root && $cache_key =~ ^[0-9a-f]{16,64}$ ]]; then
-    find "$shared_target_root" -mindepth 1 -maxdepth 1 ! -name "$cache_key" -exec rm -rf -- {} +
-  fi
-  if [[ -n $worktree && $state_dir == "$worktree/target/fuzz/state" && -d $state_dir && $cache_key =~ ^[0-9a-f]{16,64}$ ]]; then
-    find "$state_dir" -mindepth 1 -maxdepth 1 ! -name "$cache_key.built-state" ! -name "$cache_key.manifest-hash" -exec rm -rf -- {} +
-  fi
 fi
 mkdir -p "$night/home" "$night/tmp" "$logs/corpus" "$shared_target_root" "$shared_target_dir" "$state_dir"
 
@@ -615,6 +646,10 @@ chmod 0700 "$state_dir"
 # night that cannot run as `fuzz_user`, or whose untrusted steps can read one
 # of them, ends here, before anything builds.
 check_fuzz_credentials "$root" live || exit 1
+if [[ $fuzz_stage != run ]]; then
+  purge_stale_shared_target_entries
+  purge_stale_state_entries
+fi
 check_cargo_registry_readability || exit 1
 
 # The targets, from the fuzz crates' manifests: `crates[i]` is the fuzz

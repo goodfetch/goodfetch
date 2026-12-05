@@ -13,8 +13,9 @@
 //! or `<li>` left open, a table's content outside its cells, a second
 //! `<a>` inside one), the elements whose parse differs in lol-html
 //! (`<noscript>`, which the tree parses as markup, `<template>`,
-//! `<select>`, `<plaintext>`), HTML inside SVG or `MathML`, a NUL, or a
-//! match inside SVG or `MathML`. Its caller then reads the page's tree.
+//! `<select>`, `<plaintext>`), HTML inside SVG or `MathML`, a NUL, a
+//! UTF-8 BOM, or a match inside SVG or `MathML`. Its caller then reads the
+//! page's tree.
 //! Text and attribute values are decoded as the tokenizer decodes them
 //! (the `character_references` module); a selector that tests an
 //! attribute's value is not matched on a value lol-html reads undecoded.
@@ -155,6 +156,7 @@ impl Streaming {
             rewriter: Some(Box::new(HtmlRewriter::new(settings, discard as fn(&[u8])))),
             state,
             prefix: Prefix::Leading,
+            bom: Bom::None,
             end_tags: EndTags::default(),
         }
     }
@@ -173,6 +175,8 @@ pub struct Pass {
     state: Arc<Mutex<State>>,
     /// How far the text read so far starts with the doctype.
     prefix: Prefix,
+    /// Trailing UTF-8 BOM prefix bytes carried from the previous chunk.
+    bom: Bom,
     end_tags: EndTags,
 }
 
@@ -201,7 +205,7 @@ impl Pass {
             Some(text) => text.contains('\0'),
             None => chunk.contains(&0),
         };
-        if self.prefix == Prefix::Other || has_nul {
+        if self.prefix == Prefix::Other || has_nul || self.bom.read(chunk, text) {
             self.rewriter = None;
             return;
         }
@@ -284,6 +288,67 @@ impl Prefix {
         } else {
             Self::Doctype(matched + 1)
         }
+    }
+}
+
+/// Trailing prefix of a UTF-8 BOM (`U+FEFF`: `0xEF 0xBB 0xBF`) carried across
+/// chunk boundaries.
+///
+/// `lol_html` decodes attribute names/values, tag names, comments and doctypes
+/// via `encoding_rs::Encoding::decode`, which strips any leading UTF-8 BOM from
+/// each slice and diverges from `html5ever`. Refusing any document containing a
+/// UTF-8 BOM falls back cleanly to the parsed tree (issue 4462).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bom {
+    /// No pending UTF-8 BOM prefix bytes.
+    None,
+    /// Previous chunk ended with `0xEF`.
+    SawEf,
+    /// Previous chunk ended with `0xEF 0xBB`.
+    SawEfBb,
+}
+
+impl Bom {
+    /// Advances across `chunk`, returning `true` when `0xEF 0xBB 0xBF` occurs
+    /// within `chunk` or completes a prefix from an earlier chunk.
+    fn read(&mut self, chunk: &[u8], utf8: Option<&str>) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        match *self {
+            Self::None => {}
+            Self::SawEf => match chunk {
+                [0xBB] => {
+                    *self = Self::SawEfBb;
+                    return false;
+                }
+                [0xBB, 0xBF, ..] => return true,
+                _ => *self = Self::None,
+            },
+            Self::SawEfBb => {
+                if chunk[0] == 0xBF {
+                    return true;
+                }
+                *self = Self::None;
+            }
+        }
+        // Valid UTF-8 cannot end mid-codepoint (`0xEF` or `0xEF 0xBB`), and
+        // UTF-8 is self-synchronizing so `0xEF 0xBB 0xBF` matches `U+FEFF`.
+        if let Some(text) = utf8 {
+            *self = Self::None;
+            return text.contains('\u{FEFF}');
+        }
+        if chunk.windows(3).any(|window| window == [0xEF, 0xBB, 0xBF]) {
+            return true;
+        }
+        *self = if chunk.ends_with(&[0xEF, 0xBB]) {
+            Self::SawEfBb
+        } else if chunk.ends_with(&[0xEF]) {
+            Self::SawEf
+        } else {
+            Self::None
+        };
+        false
     }
 }
 

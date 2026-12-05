@@ -54,7 +54,7 @@ from goodfetch_foxhound.testing import (
 )
 from goodfetch_test_support import Product as ToolProduct
 from goodfetch_test_support import ProvingGround, Way, judge_task, three_ways
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -986,6 +986,36 @@ async def test_run_hook_all_six_stages_endings_and_hook_unknown(
         with pytest.raises(HookUnknownError) as none_held:
             await engine.run_hook(empty, "addTokn", url="https://shop.test/items")
         assert none_held.value.details == {"hook": "addTokn", "closest": None}
+
+        # Pydantic record with Field(alias=...) dumps by_alias=True on the wire.
+        class _AliasedRecord(BaseModel):
+            model_config = ConfigDict(populate_by_name=True)
+            item_id: str = Field(alias="itemId")
+            unit_price: str = Field(alias="unitPrice")
+
+        alias_crawl = AsyncCrawl()
+        alias_label = alias_crawl.label("item")
+        alias_ds = alias_crawl.dataset("aliased", schema=_AliasedRecord)
+
+        @alias_crawl.before_record_commit(
+            datasets=[alias_ds], labels=[alias_label], name="trimAliased"
+        )
+        async def _trim_aliased(
+            ctx: AsyncBeforeRecordCommitContext[_AliasedRecord],
+        ) -> _AliasedRecord:
+            rec = ctx.record
+            return _AliasedRecord(itemId=rec.item_id, unitPrice=rec.unit_price.strip())
+
+        r_alias = await engine.run_hook(
+            alias_crawl,
+            "trimAliased",
+            label=alias_label,
+            url="https://shop.test/items",
+            dataset=alias_ds,
+            record=_AliasedRecord(itemId="sku-9", unitPrice="  $9.99  "),
+        )
+        assert r_alias.ended.kind == "answered"
+        assert r_alias.ended.record == {"itemId": "sku-9", "unitPrice": "$9.99"}
 
     # Sync TestEngine.run_hook twin.
     def _sync_check() -> None:

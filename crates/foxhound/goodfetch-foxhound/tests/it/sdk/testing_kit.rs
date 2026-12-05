@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
-use goodfetch_foxhound::settings::{Settings, egress, fetch, politeness};
+use goodfetch_foxhound::settings::{Settings, egress, fetch, politeness, timeout};
 use goodfetch_foxhound::testing::{
     AttemptEnd, HandlerInput, HookEnd, HookInput, SavedResponse, StagedKeyValueWrite, TestEngine,
     TestEngineOptions,
@@ -24,8 +24,11 @@ use goodfetch_foxhound::{
     schemars,
 };
 use goodfetch_protocol::foxhound::block::BlockCause;
+use goodfetch_protocol::foxhound::dataset::DatasetUnknownDetails;
+use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::hook::{CrawlHookStage, HookUnknownDetails};
 use goodfetch_protocol::foxhound::outcomes::{AttemptError, Ending};
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::result_document::OracleOutcome;
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::SettingInvalidDetails;
@@ -1893,6 +1896,14 @@ fn run_hook_covers_all_six_stages_endings_failures_and_hook_unknown() {
         assert_eq!(res.ended().kind(), "answered");
         let updated = res.record(&products).unwrap().expect("replacement record");
         assert_eq!(updated.price, "$12.50");
+        // Foreign Dataset reports declared Datasets in DatasetUnknownDetails.
+        let mut foreign_crawl = Crawl::new();
+        let foreign_ds = foreign_crawl.dataset::<Product>("other").unwrap();
+        let ds_err = res.record(&foreign_ds).unwrap_err();
+        assert_eq!(ds_err.code(), error_code::DATASET_UNKNOWN);
+        let ds_details = ds_err.details::<DatasetUnknownDetails>().unwrap();
+        assert_eq!(ds_details.dataset, "other");
+        assert_eq!(ds_details.declared, vec!["products".to_owned()]);
 
         let res = engine
             .run_hook(
@@ -1980,6 +1991,273 @@ fn run_hook_covers_all_six_stages_endings_failures_and_hook_unknown() {
         assert_eq!(details.hook, "addTokn");
         assert_eq!(details.closest, None);
 
+        engine.close().await.unwrap();
+    });
+}
+
+/// Covers: story:11-1114, operation:crawl.run_hook
+#[test]
+fn run_hook_drains_asks_honors_label_timeout_strips_secret_headers_and_post_recording() {
+    let env = TestEnv::new();
+    let recording_dir = tempfile::tempdir().unwrap();
+    let post_warc = recording_dir.path().join("post.warc");
+    let req_bytes = b"POST /submit HTTP/1.1\r\nHost: shop.test\r\n\r\n";
+    let resp_bytes = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npost-ok";
+    let warc_body = format!(
+        concat!(
+            "WARC/1.1\r\n",
+            "WARC-Type: warcinfo\r\n",
+            "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000201>\r\n",
+            "WARC-Date: 2026-01-05T09:00:00Z\r\n",
+            "Content-Type: application/warc-fields\r\n",
+            "Content-Length: 23\r\n\r\n",
+            "software: goodfetch/0.1\r\n\r\n",
+            "WARC/1.1\r\n",
+            "WARC-Type: request\r\n",
+            "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000202>\r\n",
+            "WARC-Concurrent-To: <urn:uuid:00000000-0000-0000-0000-000000000203>\r\n",
+            "WARC-Date: 2026-01-05T09:00:01Z\r\n",
+            "WARC-Target-URI: https://shop.test/submit\r\n",
+            "Content-Type: application/http; msgtype=request\r\n",
+            "Content-Length: {}\r\n\r\n",
+            "{}\r\n\r\n",
+            "WARC/1.1\r\n",
+            "WARC-Type: response\r\n",
+            "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000203>\r\n",
+            "WARC-Date: 2026-01-05T09:00:01Z\r\n",
+            "WARC-Target-URI: https://shop.test/submit\r\n",
+            "Content-Type: application/http; msgtype=response\r\n",
+            "Content-Length: {}\r\n\r\n",
+            "{}\r\n\r\n",
+        ),
+        req_bytes.len(),
+        std::str::from_utf8(req_bytes).unwrap(),
+        resp_bytes.len(),
+        std::str::from_utf8(resp_bytes).unwrap(),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync test fixture write before starting the Tokio runtime"
+    )]
+    std::fs::write(&post_warc, warc_body).unwrap();
+
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+
+        let mut crawl = Crawl::new();
+        let item = crawl.label::<()>("item").unwrap();
+        let tight = crawl
+            .label::<()>(
+                LabelDeclaration::<()>::new("tight")
+                    .settings(Settings::new().set(timeout::HOOK, Duration::from_millis(100))),
+            )
+            .unwrap();
+
+        // 1. Finding #1: ctx.run().add_seed inside a Hook must not deadlock waiting on opened.asked.
+        let item_for_seed = item.clone();
+        crawl
+            .before_request(
+                HookOn::from(&item).named("seedFromHook"),
+                move |ctx: BeforeRequestContext<()>| {
+                    let target = item_for_seed.clone();
+                    async move {
+                        ctx.run()
+                            .add_seed(Seed::new("https://shop.test/next", &target, ()))
+                            .await?;
+                        Ok(RequestChange::none().header("x-seeded", "yes"))
+                    }
+                },
+            )
+            .unwrap();
+
+        // 2. Finding #2: Label-level nested timeout.hook override must fire deadline_exceeded.
+        crawl
+            .before_request(
+                HookOn::from(&tight).named("slowHook"),
+                |_ctx: BeforeRequestContext<()>| async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Ok(RequestChange::none())
+                },
+            )
+            .unwrap();
+
+        // 3. Finding #6: Protected initial secret_headers must be stripped from HookEnd::Answered.
+        crawl
+            .before_request(
+                HookOn::from(&item).named("touchSecret"),
+                |_ctx: BeforeRequestContext<()>| async move {
+                    Ok(RequestChange::none()
+                        .header("x-api-key", "plain-overwrite")
+                        .header("x-ok", "1")
+                        .secret_header(
+                            "X-API-KEY",
+                            SecretHeader::Value {
+                                placeholder: "{{other_secret}}".to_owned(),
+                                prefix: None,
+                            },
+                        ))
+                },
+            )
+            .unwrap();
+
+        // 4. Finding #9 (Rust): POST recording lookup uses params.method, not hardcoded GET.
+        crawl
+            .after_response(
+                HookOn::from(&item).named("readPost"),
+                |ctx: AfterResponseContext<()>| async move {
+                    let body = ctx.response().text().await?;
+                    Ok(ResponseChange::none().body(format!("{body}!").into_bytes()))
+                },
+            )
+            .unwrap();
+
+        // Assert Finding #1: add_seed completes cleanly without hitting timeout.hook.
+        let seeded = engine
+            .run_hook(
+                &crawl,
+                "seedFromHook",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .settings(Settings::new().set(timeout::HOOK, Duration::from_millis(2_000))),
+            )
+            .await
+            .unwrap();
+        match seeded.ended() {
+            HookEnd::Answered { headers, .. } => {
+                assert_eq!(
+                    headers.as_ref().and_then(|h| h.get("x-seeded")),
+                    Some(&Some("yes".to_owned()))
+                );
+            }
+            other => panic!("expected Answered from seedFromHook, got {other:?}"),
+        }
+
+        // Assert Finding #2: label timeout.hook=100ms fires deadline_exceeded.
+        let timed_out = engine
+            .run_hook(
+                &crawl,
+                "slowHook",
+                HookInput::new("https://shop.test/items").label(&tight),
+            )
+            .await
+            .unwrap();
+        match timed_out.ended() {
+            HookEnd::Failed { error } => {
+                assert_eq!(error.code, "deadline_exceeded", "{error:?}");
+            }
+            other => panic!("expected Failed(deadline_exceeded) from slowHook, got {other:?}"),
+        }
+
+        // Assert Finding #6: protected secret header edits are stripped (case-insensitively).
+        let stripped = engine
+            .run_hook(
+                &crawl,
+                "touchSecret",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .secret_header(
+                        "X-Api-Key",
+                        SecretHeader::Value {
+                            placeholder: "{{api_token}}".to_owned(),
+                            prefix: None,
+                        },
+                    ),
+            )
+            .await
+            .unwrap();
+        match stripped.ended() {
+            HookEnd::Answered {
+                headers,
+                secret_headers,
+                ..
+            } => {
+                let plain = headers.as_ref().expect("x-ok must remain");
+                assert_eq!(plain.get("x-ok"), Some(&Some("1".to_owned())));
+                assert!(
+                    !plain.keys().any(|k| k.eq_ignore_ascii_case("x-api-key")),
+                    "protected secret header must be stripped from headers: {plain:?}"
+                );
+                assert!(
+                    secret_headers.is_none(),
+                    "protected secret header must be stripped from secret_headers: {secret_headers:?}"
+                );
+            }
+            other => panic!("expected Answered from touchSecret, got {other:?}"),
+        }
+
+        // Assert Finding #9 (Rust): POST recording replay succeeds.
+        let replayed = engine
+            .run_hook(
+                &crawl,
+                "readPost",
+                HookInput::new("https://shop.test/submit")
+                    .label(&item)
+                    .method(HttpMethod::parse("POST").unwrap())
+                    .recording(&post_warc),
+            )
+            .await
+            .unwrap();
+        match replayed.ended() {
+            HookEnd::Answered { body, .. } => {
+                assert_eq!(
+                    body.as_ref().map(goodfetch_foxhound::HttpBody::bytes),
+                    Some(b"post-ok!".as_slice())
+                );
+            }
+            other => panic!("expected Answered from readPost, got {other:?}"),
+        }
+
+        engine.close().await.unwrap();
+    });
+}
+
+/// Covers: story:11-1114, operation:crawl.run_hook
+#[test]
+fn run_hook_before_navigation_browser_runs_before_page_goto() {
+    let env = TestEnv::new();
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let item = crawl.label::<()>("item").unwrap();
+        crawl
+            .before_navigation(
+                HookOn::from(&item).named("checkPreNav"),
+                |ctx: PageHookContext<()>| async move {
+                    let href = ctx.page().evaluate("() => window.location.href").await?;
+                    assert_eq!(
+                        href,
+                        Some(Value::String("about:blank".to_owned())),
+                        "before_navigation on browser tier must run before page.goto"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let res = engine
+            .run_hook(
+                &crawl,
+                "checkPreNav",
+                HookInput::new("https://shop.test/items")
+                    .label(&item)
+                    .tier(FetchTier::Browser)
+                    .response(SavedResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        content_type: Some("text/html; charset=utf-8".to_owned()),
+                        body: Some("<html><body><h1>Navigated</h1></body></html>".to_owned()),
+                        body_base64: None,
+                    }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.stage(), &CrawlHookStage::BeforeNavigation);
+        assert_eq!(res.tier(), &FetchTier::Browser);
+        assert!(
+            matches!(res.ended(), HookEnd::Answered { .. }),
+            "expected Answered, got {:?}",
+            res.ended()
+        );
         engine.close().await.unwrap();
     });
 }

@@ -341,6 +341,11 @@ fn plant(name: &str, work: &CountedWork, vfs: &str) -> Plant {
             let _ = goodfetch_dataset::counted_validator(&work, &json!({}));
         });
     }
+    if name == "F5.messages_no_hook" {
+        return Arc::new(move |_: &str| {
+            goodfetch_crawl::count_hook_wire_message(&work, false);
+        });
+    }
     if PREPARES.iter().any(|(row, _)| *row == name) {
         return Arc::new(move |_: &str| {
             let connection = rusqlite::Connection::open_in_memory()

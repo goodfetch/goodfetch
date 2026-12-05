@@ -176,6 +176,7 @@ use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuc
 use goodfetch_protocol::foxhound::progress::{HELD_DOMAINS, InFlightPhase, InFlightRequest};
 
 mod attempt;
+pub use attempt::count_hook_wire_message;
 pub(crate) use attempt::{
     hook_raised_failure, invalid_hook_change_failure, status_failure, unexpected_ending_failure,
     validate_before_request_headers,

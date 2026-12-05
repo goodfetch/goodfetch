@@ -813,7 +813,7 @@ def _build_run_hook_params(
         fields["dataset"] = dataset_name
     if record is not None:
         if isinstance(record, BaseModel):
-            fields["record"] = record.model_dump(mode="json")
+            fields["record"] = record.model_dump(mode="json", by_alias=True)
         elif isinstance(record, dict):
             fields["record"] = dict(cast("dict[str, Any]", record))
         else:

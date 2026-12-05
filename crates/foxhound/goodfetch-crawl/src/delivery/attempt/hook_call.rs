@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use goodfetch_counted_work::Row;
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::client::ClientRequestError;
 use goodfetch_engine::plugin_kinds::hook::{HookDriver, hook_failed};
 use goodfetch_engine::plugin_kinds::run_plugins::StartError;
@@ -798,6 +798,17 @@ pub(super) async fn call_record_hook(
     .await
 }
 
+/// Records one `crawl_hook.handle` wire message at the dispatch boundary:
+/// `F5.calls` when a matching Hook is called, or `F5.messages_no_hook` when a
+/// message is dispatched for a stage with no matching Hook (ADR 0140).
+pub fn count_hook_wire_message(work: &CountedWork, has_matching_hook: bool) {
+    if has_matching_hook {
+        work.count(Row::HookCalls);
+    } else {
+        work.count(Row::HookMessagesNoHook);
+    }
+}
+
 /// Sends one `crawl_hook.handle` call for `hook` with `crawl_request`,
 /// `secret_headers` (placeholders only) and optional `record`.
 async fn call_hook(
@@ -809,16 +820,9 @@ async fn call_hook(
     stage_ctx: StageContext<'_>,
 ) -> Result<CrawlHookHandled, Answer> {
     let work = target.run.identity().metrics().counted_work();
-    work.count(Row::HookCalls);
+    count_hook_wire_message(work, true);
     let label = target.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
-    if !target.hooks.has_matching_code_hook(
-        stage,
-        label,
-        record.map(|pushed| pushed.dataset.as_str()),
-    ) {
-        work.count(Row::HookMessagesNoHook);
-    }
     let calling = Calling {
         run_id: target.run.identity().id(),
         hook: &hook.name,

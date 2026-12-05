@@ -1181,7 +1181,7 @@ async fn drive_handler_and_asks(
     clippy::too_many_lines,
     reason = "single dispatch match handling every Crawl Ask variant during an ephemeral run_handler attempt"
 )]
-async fn handle_ask(
+pub(crate) async fn handle_ask(
     run: &Arc<CrawlRun>,
     opened: &Opened,
     request_id: &str,

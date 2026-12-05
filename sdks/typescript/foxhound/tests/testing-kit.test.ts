@@ -616,7 +616,7 @@ describe(
         crawl.beforeRecordCommit(
           (ctx) => {
             const rec = ctx.record;
-            return { ...rec, price: String(rec.price).trim() };
+            return { ...rec, price: rec.price.trim() };
           },
           { labels: [item], datasets: [items], name: "normalizePrice" },
         );
@@ -689,11 +689,10 @@ describe(
         });
         expect(rBody.stage).toBe("after_response");
         expect(rBody.ended.kind).toBe("answered");
-        if (rBody.ended.kind === "answered" && typeof rBody.ended.body === "string") {
-          expect(Buffer.from(rBody.ended.body, "base64").toString("utf8")).toContain("clean");
-        } else {
+        if (rBody.ended.kind !== "answered" || typeof rBody.ended.body !== "string") {
           throw new Error("expected replacement body");
         }
+        expect(Buffer.from(rBody.ended.body, "base64").toString("utf8")).toContain("clean");
 
         expect(
           (
@@ -803,6 +802,38 @@ describe(
         expect(none).toBeInstanceOf(HookUnknownError);
         if (!(none instanceof HookUnknownError)) throw new Error("expected HookUnknownError");
         expect(none.details).toEqual({ hook: "addTokn", closest: null });
+
+        // HookInput.body accepts UTF-8 string or raw Uint8Array and encodes once to wire HttpBody.
+        const bodyCrawl = new Crawl();
+        const postLabel = bodyCrawl.label("post");
+        let seenBody: string | null | undefined;
+        bodyCrawl.beforeRequest(
+          (ctx) => {
+            seenBody = ctx.request.body;
+            return {};
+          },
+          { labels: [postLabel], name: "inspectBody" },
+        );
+        const rUtf8 = await engine.runHook(bodyCrawl, "inspectBody", {
+          label: postLabel,
+          url: "https://shop.test/submit",
+          method: "POST",
+          body: "hello-utf8",
+        });
+        expect(rUtf8.ended.kind).toBe("answered");
+        expect(seenBody).toBeDefined();
+        expect(Buffer.from(seenBody ?? "", "base64").toString("utf8")).toBe("hello-utf8");
+
+        const rBytes = await engine.runHook(bodyCrawl, "inspectBody", {
+          label: postLabel,
+          url: "https://shop.test/submit",
+          method: "POST",
+          body: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+        });
+        expect(rBytes.ended.kind).toBe("answered");
+        expect(Buffer.from(seenBody ?? "", "base64")).toEqual(
+          Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+        );
       },
     );
   },

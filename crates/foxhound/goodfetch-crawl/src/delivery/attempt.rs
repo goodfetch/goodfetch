@@ -152,6 +152,7 @@ use crate::work_items::{Fetched, Leased};
 
 mod decoy;
 mod hook_call;
+pub use hook_call::count_hook_wire_message;
 pub(crate) use hook_call::{
     hook_raised_failure, invalid_hook_change_failure, unexpected_ending_failure,
     validate_before_request_headers,

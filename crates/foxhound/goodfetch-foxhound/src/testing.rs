@@ -6,6 +6,9 @@
 //! [`TestEngineOptions`] and [`ReconciliationAnswer`], and [`FakeError`],
 //! which builds `Error::fake`.
 //!
+//! Size: one concern, Foxhound's `test-util` testing kit (`TestEngine`,
+//! `HandlerInput`/`AttemptResult`, and `HookInput`/`HookResult`).
+//!
 //! ```no_run
 //! use goodfetch_foxhound::testing::{HandlerInput, SavedResponse, TestEngine, TestEngineOptions};
 //! use goodfetch_foxhound::{Crawl, CrawlContext};
@@ -309,6 +312,8 @@ impl TestEngine {
         let response = prepare_saved_response(client, input.response, input.response_file).await?;
         let (recording, recording_bytes) = prepare_recording(client, input.recording).await?;
 
+        let declared_datasets: Vec<String> = decls.datasets.keys().cloned().collect();
+        let target_dataset = decls.dataset.clone();
         let request_id = format!(
             "run-hook-{}",
             NEXT_RUN_HOOK_ID.fetch_add(1, Ordering::Relaxed)
@@ -368,6 +373,8 @@ impl TestEngine {
 
         Ok(HookResult {
             crawl: decls.crawl_id,
+            declared_datasets,
+            target_dataset,
             result,
         })
     }
@@ -834,6 +841,8 @@ impl HookInput {
 #[derive(Clone, Debug)]
 pub struct HookResult {
     crawl: CrawlId,
+    declared_datasets: Vec<String>,
+    target_dataset: Option<String>,
     result: CrawlRunHookResult,
 }
 
@@ -881,9 +890,16 @@ impl HookResult {
                 "Use a Dataset declared on the same Crawl passed to `run_hook`.",
                 &DatasetUnknownDetails {
                     dataset: dataset.name().to_owned(),
-                    declared: Vec::new(),
+                    declared: self.declared_datasets.clone(),
                 },
             ));
+        }
+        if self
+            .target_dataset
+            .as_deref()
+            .is_some_and(|target| target != dataset.name())
+        {
+            return Ok(None);
         }
         let HookEnd::Answered {
             record: Some(data), ..

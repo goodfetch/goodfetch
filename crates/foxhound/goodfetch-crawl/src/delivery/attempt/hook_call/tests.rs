@@ -221,3 +221,20 @@ fn check_rewritten_url_fails_closed_on_run_state_errors() {
         Some("https://other.test/secret")
     );
 }
+
+#[test]
+fn count_hook_wire_message_distinguishes_matched_and_unmatched_stages() {
+    let work = goodfetch_counted_work::CountedWork::default();
+    super::count_hook_wire_message(&work, true);
+    assert_eq!(work.read(goodfetch_counted_work::Row::HookCalls), 1);
+    assert_eq!(
+        work.read(goodfetch_counted_work::Row::HookMessagesNoHook),
+        0
+    );
+    super::count_hook_wire_message(&work, false);
+    assert_eq!(work.read(goodfetch_counted_work::Row::HookCalls), 1);
+    assert_eq!(
+        work.read(goodfetch_counted_work::Row::HookMessagesNoHook),
+        1
+    );
+}

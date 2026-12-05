@@ -147,8 +147,8 @@ export interface HookInput {
   readonly method?: HttpMethod | undefined;
   /** Request headers for `beforeRequest`. */
   readonly headers?: Readonly<Record<string, string>> | undefined;
-  /** Request body for `beforeRequest`. */
-  readonly body?: string | Uint8Array | HttpBody | undefined;
+  /** Request body for `beforeRequest`: UTF-8 `string` or raw `Uint8Array` bytes (encoded once to base64 on the wire). */
+  readonly body?: string | Uint8Array | undefined;
   /** Secret placeholder headers already present before `beforeRequest`. */
   readonly secretHeaders?: Readonly<Record<string, SecretHeader>> | undefined;
   /** Fetch tier (`http` by default, or the Label's forced `fetch.tier`). */
@@ -459,7 +459,7 @@ async function prepareSavedResponse(input: SavedResponseInput): Promise<SavedRes
   };
 }
 
-function prepareHookBody(body: string | Uint8Array | HttpBody | undefined): HttpBody | undefined {
+function prepareHookBody(body: string | Uint8Array | undefined): HttpBody | undefined {
   if (body === undefined) return undefined;
   if (typeof body === "string") {
     return Buffer.from(body, "utf8").toString("base64");

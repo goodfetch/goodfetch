@@ -319,19 +319,6 @@ impl Hooks {
         self.on_request(stage, label).next().is_some()
     }
 
-    /// Whether any Hook in code matches `stage`, `label`, and optional `dataset`.
-    pub(crate) fn has_matching_code_hook(
-        &self,
-        stage: &CrawlHookStage,
-        label: &str,
-        dataset: Option<&str>,
-    ) -> bool {
-        match dataset {
-            Some(dataset) => self.on_record(label, dataset).next().is_some(),
-            None => self.on_request(stage, label).next().is_some(),
-        }
-    }
-
     /// Whether a request of `label` may race its tiers: no navigation
     /// Hook reaches it, as a race's first request may win with no
     /// navigation, and no after-response Hook, as that request is judged

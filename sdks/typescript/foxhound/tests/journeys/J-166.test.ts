@@ -175,7 +175,8 @@ test(
     let sawBackoff = false;
     let exportedRecords: ProductRecord[] = [];
     let unwritableError: unknown;
-    let partialFiles: string[] = [];
+    let exportDirEntries: string[] = [];
+    let unwritableDirEntries: string[] = [];
     let nothingDone: Awaited<ReturnType<CrawlRun["finish"]>>["nothingDone"];
 
     try {
@@ -238,8 +239,8 @@ test(
           exportedRecords = ProductRecordSchema.array().parse(JSON.parse(rawText));
 
           unwritableError = await exported.saveAs(dirTarget).catch((error: unknown) => error);
-          const entries = await readdir(outDir);
-          partialFiles = entries.filter((name) => name.includes(".partial"));
+          exportDirEntries = (await readdir(outDir)).toSorted();
+          unwritableDirEntries = await readdir(dirTarget);
         },
       );
 
@@ -323,7 +324,8 @@ test(
             true,
             false,
           ]);
-          expect(partialFiles).toEqual([]);
+          expect(exportDirEntries).toEqual(["products.json", "unwritable-dir"]);
+          expect(unwritableDirEntries).toEqual([]);
         },
       );
 

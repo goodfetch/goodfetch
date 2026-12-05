@@ -189,7 +189,8 @@ async def test_j166(run: JourneyRun) -> None:
     saw_backoff = False
     exported_records: list[ProductRecord] = []
     unwritable_error: PathNotWritableError | None = None
-    partial_files: list[str] = []
+    export_dir_entries: list[str] = []
+    unwritable_dir_entries: list[str] = []
     nothing_done: NothingDone | None = None
 
     try:
@@ -237,7 +238,8 @@ async def test_j166(run: JourneyRun) -> None:
         )
 
         async def step_export() -> None:
-            nonlocal exported_records, unwritable_error, partial_files
+            nonlocal exported_records, unwritable_error
+            nonlocal export_dir_entries, unwritable_dir_entries
             assert crawl_run is not None
             out_dir = run.test_env.folder / "j166-export"
             json_path = out_dir / "products.json"
@@ -263,12 +265,11 @@ async def test_j166(run: JourneyRun) -> None:
                 await exported.save_as(dir_target)
             except PathNotWritableError as error:
                 unwritable_error = error
-            partial_files = await anyio.to_thread.run_sync(
-                lambda: [
-                    entry.name
-                    for entry in out_dir.iterdir()
-                    if ".partial" in entry.name
-                ]
+            export_dir_entries = await anyio.to_thread.run_sync(
+                lambda: sorted(entry.name for entry in out_dir.iterdir())
+            )
+            unwritable_dir_entries = await anyio.to_thread.run_sync(
+                lambda: [entry.name for entry in dir_target.iterdir()]
             )
 
         await run.step(
@@ -379,7 +380,8 @@ async def test_j166(run: JourneyRun) -> None:
             assert exported_records == [record.value for record in records]
             assert unwritable_error is not None
             assert unwritable_error.retryable is False
-            assert partial_files == []
+            assert export_dir_entries == ["products.json", "unwritable-dir"]
+            assert unwritable_dir_entries == []
 
         await run.check(
             "Export writes the Dataset whole to a valid path, and an "

@@ -8,7 +8,10 @@ import {
   Crawl,
   Foxhound,
   HookIneffectiveError,
+  NavigationFailedError,
+  SettingInvalidError,
   seed,
+  type CrawlRequestOutcome,
   type CrawlSettings,
 } from "@goodfetch/foxhound";
 import { taskStartUrl, test } from "@goodfetch/test-support";
@@ -406,6 +409,142 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
           kind: "blocked",
           cause: "rate_limit",
         });
+      } finally {
+        await foxhound.close();
+      }
+    },
+  );
+
+  test(
+    "enforces hook_failed details and retry rules, Label-lowered timeout.hook, and outcomes/failedRequests reading",
+    { tags: ["attached", "story:11-1046", "story:11-1047", "story:11-1048"] },
+    async ({ env, provingGround }) => {
+      const start = await taskStartUrl(provingGround, "catalog/1");
+      const base = new URL(start).origin;
+      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
+      const foxhound = await Foxhound.connect({ env });
+      try {
+        const crawl = new Crawl();
+        const progNoRetry = crawl.label("prog_no_retry");
+        const progRetry = crawl.label("prog_retry", {
+          settings: { crawl: { retry: { handlerFailed: true } } },
+        });
+        const wrappedRetry = crawl.label("wrapped_retry");
+        const wrappedNoRetry = crawl.label("wrapped_no_retry", {
+          settings: { crawl: { retry: { handlerFailed: true } } },
+        });
+        const tight = crawl.label("tight", {
+          settings: { timeout: { hook: 150 } },
+        });
+
+        let progRetryCount = 0;
+        let wrappedRetryCount = 0;
+        let tightCount = 0;
+
+        crawl.beforeRequest(
+          () => {
+            throw new TypeError("ts program boom");
+          },
+          { labels: [progNoRetry], name: "ts_prog_no_retry" },
+        );
+        crawl.beforeRequest(
+          () => {
+            progRetryCount += 1;
+            if (progRetryCount === 1) throw new Error("ts retryable bug");
+          },
+          { labels: [progRetry], name: "ts_prog_retry" },
+        );
+        crawl.beforeRequest(
+          () => {
+            wrappedRetryCount += 1;
+            if (wrappedRetryCount === 1) throw new NavigationFailedError("ts net hiccup");
+          },
+          { labels: [wrappedRetry], name: "ts_wrapped_retry" },
+        );
+        crawl.beforeRequest(
+          () => {
+            throw new SettingInvalidError("ts bad setting");
+          },
+          { labels: [wrappedNoRetry], name: "ts_wrapped_no_retry" },
+        );
+        crawl.beforeRequest(
+          async () => {
+            tightCount += 1;
+            if (tightCount === 1) {
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+            }
+          },
+          { labels: [tight], name: "ts_slow_hook" },
+        );
+        for (const lbl of [progNoRetry, progRetry, wrappedRetry, wrappedNoRetry, tight]) {
+          crawl.handle(lbl, () => undefined);
+        }
+
+        const run = await foxhound.startCrawl(crawl, {
+          seeds: [
+            seed(new URL("/catalog/1", base).href, progNoRetry),
+            seed(new URL("/catalog/2", base).href, progRetry),
+            seed(new URL("/catalog/3", base).href, wrappedRetry),
+            seed(new URL("/catalog/4", base).href, wrappedNoRetry),
+            seed(new URL("/catalog/5", base).href, tight),
+          ],
+          settings: {
+            ...fastHttpSettings,
+            timeout: { hook: 5000 },
+            crawl: { handler: { concurrency: 1 }, retry: { max: 2 } },
+          },
+        });
+        await run.finish();
+
+        const outcomes: CrawlRequestOutcome[] = [];
+        for await (const o of run.outcomes()) outcomes.push(o);
+        const by = (name: string): CrawlRequestOutcome | undefined =>
+          outcomes.find((o) => o.request.label === name);
+
+        const pnr = by("prog_no_retry");
+        expect(pnr?.attempts).toBe(1);
+        expect(pnr).toMatchObject({
+          kind: "failed",
+          error: {
+            code: "hook_failed",
+            details: {
+              stage: "before_request",
+              hook: "ts_prog_no_retry",
+              label: "prog_no_retry",
+              exception_type: "TypeError",
+              exception_message: "ts program boom",
+              wrapped_code: null,
+            },
+          },
+        });
+
+        expect(by("prog_retry")).toMatchObject({ kind: "succeeded", attempts: 2 });
+
+        const wr = by("wrapped_retry");
+        expect(wr).toMatchObject({ kind: "succeeded", attempts: 2 });
+        expect(wr?.errors[0]?.details).toMatchObject({
+          wrapped_code: "navigation_failed",
+        });
+
+        const wnr = by("wrapped_no_retry");
+        expect(wnr?.attempts).toBe(1);
+        expect(wnr).toMatchObject({
+          kind: "failed",
+          error: { code: "hook_failed", details: { wrapped_code: "setting_invalid" } },
+        });
+
+        const ti = by("tight");
+        expect(ti).toMatchObject({ kind: "succeeded", attempts: 2 });
+        expect(ti?.errors[0]).toMatchObject({
+          code: "deadline_exceeded",
+          details: { limit: { key: "timeout.hook", value: 150 } },
+        });
+
+        const failedStream = [];
+        for await (const o of run.outcomes({ kinds: ["failed"] })) failedStream.push(o);
+        const failedList = await run.failedRequests();
+        expect(failedStream).toHaveLength(2);
+        expect(failedList).toHaveLength(2);
       } finally {
         await foxhound.close();
       }

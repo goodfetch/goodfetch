@@ -332,9 +332,29 @@ impl<'a> Crawl<'a> {
     /// runs before each fetch attempt (including retries), after any
     /// settings-named `before_request` Hooks, in declaration order.
     ///
+    /// Every Hook in code is a round trip per Crawl request counted in
+    /// `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
+    /// (10 s, settable per Label), and makes the Run non-detachable; declare a
+    /// Script Hook in settings instead to avoid the round trip (ADR 0080).
+    /// There is no `request_ended` Hook or failed-request handler in code:
+    /// read endings from committed state with [`CrawlRun::outcomes`] and
+    /// [`CrawlRun::failed_requests`] (ADRs 0102, 0104).
+    ///
     /// Name the Hook explicitly with [`HookOn::named`] so `hook_failed`, the
     /// Run trace and `runHook` identify it clearly; closures without one get
     /// `before_request#position`.
+    ///
+    /// ```compile_fail
+    /// use goodfetch_foxhound::Crawl;
+    /// let mut crawl = Crawl::new();
+    /// let _ = crawl.request_ended(|_| async { Ok(()) });
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use goodfetch_foxhound::Crawl;
+    /// let mut crawl = Crawl::new();
+    /// let _ = crawl.on_failed_request(|_| async { Ok(()) });
+    /// ```
     ///
     /// # Errors
     ///

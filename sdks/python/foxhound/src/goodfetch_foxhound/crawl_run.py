@@ -2582,7 +2582,7 @@ def _hook_failed(
     kind = type(error).__name__
     message = str(error)
     wrapped_code = error.code if isinstance(error, GoodfetchError) else None
-    return HookFailedError(
+    failed = HookFailedError(
         f"the `{stage}` Hook `{hook}` failed with {kind}: {message}",
         details={
             "stage": stage,
@@ -2594,6 +2594,9 @@ def _hook_failed(
             "wrapped_code": wrapped_code,
         },
     )
+    if isinstance(error, GoodfetchError):
+        failed.retryable = error.retryable
+    return failed
 
 
 def handler_failed(label: str, error: Exception) -> HandlerFailedError:

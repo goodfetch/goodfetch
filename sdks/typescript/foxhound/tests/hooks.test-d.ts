@@ -3,6 +3,7 @@
 // union of their Payloads (refusing a field the union does not share),
 // unscoped Hooks receive `unknown`, misspelled Label handles fail to compile,
 // and `beforeRecordCommit` types its Record by its Dataset handle(s).
+import { HookFailedError, type HookFailedDetails } from "@goodfetch/collie-client";
 import { Crawl, type FetchTier } from "@goodfetch/foxhound";
 import { z } from "zod";
 
@@ -169,4 +170,28 @@ export function hookScopingTypes(): void {
   );
   // @ts-expect-error beforeRecordCommit on BookRecord cannot return RequestChange
   crawl.beforeRecordCommit(() => ({ url: "https://catalog.test/2" }), { datasets: [titles] });
+
+  // No SDK member registers a `request_ended` Hook or a failed-request handler (story:11-1048)
+  // @ts-expect-error request_ended is observe-only for Plugins and Script Hooks, not code Hooks
+  crawl.requestEnded(() => undefined);
+  // @ts-expect-error snake_case request_ended is not a Crawl member
+  crawl.request_ended(() => undefined);
+  // @ts-expect-error there is no failed-request handler; use run.outcomes() / failedRequests()
+  crawl.onFailedRequest(() => undefined);
+  // @ts-expect-error there is no failedRequestHandler on Crawl
+  crawl.failedRequestHandler(() => undefined);
+
+  // HookFailedError and HookFailedDetails live in @goodfetch/collie-client (story:11-1046)
+  const err = new HookFailedError("failed");
+  const details: Readonly<HookFailedDetails> | undefined = err.typedDetails;
+  if (details !== undefined) {
+    const stage: string = details.stage;
+    const hook: string = details.hook;
+    const label: string | null | undefined = details.label;
+    const wrapped: string | null | undefined = details.wrappedCode;
+    void stage;
+    void hook;
+    void label;
+    void wrapped;
+  }
 }

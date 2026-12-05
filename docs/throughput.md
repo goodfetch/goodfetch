@@ -104,3 +104,11 @@ At every level a clean stop (`run.pause`, an abort, a migration) writes and sync
 A browser is recycled for memory growth only after its warm-up (`governor.browser.warm_up_pages`, 32 requests since its open pages last reached a new high-water mark), when its footprint passes `governor.browser.memory_growth` percent of its warm-up size (200 by default; unset turns growth recycling off), with at most `governor.browser.recycle_at_once` browsers of a Run draining for growth or request count at once (1 by default). `governor.browser.recycle_pages` is unset by default, and `governor.browser.memory_cap` is an absolute cap only, checked during warm-up as well (ADR 0143).
 
 The earlier memory rule — recycling a browser once its footprint passed twice its size after one page — was a defect corrected here: it recycled healthy browsers that merely filled to their normal share of concurrent pages. No setting reproduces it exactly; the nearest settings are `governor.browser.memory_growth: 100` and `governor.browser.warm_up_pages: 1`.
+
+## Hooks in code
+
+Every Hook declared in code is a round trip to the program per Crawl request of its Labels: the request is leased to the program from its first Hook in code to its commit, counted in `crawl.handler.concurrency` (16 by default) alongside handlers, and makes the Run non-detachable (ADRs 0078, 0080, 0104). Each Hook call is bounded by `timeout.hook` (10 s by default, settable down to a Label), failing with `deadline_exceeded` naming `timeout.hook` when exceeded.
+
+When a crawl cannot afford a round trip per request, declare a Script Hook in settings instead: it runs in the engine's Script sandbox with no round trip to the program and keeps a code-free crawl detachable (ADR 0051, ADR 0104).
+
+There is no failed-request handler in code and no `request_ended` Hook on any SDK: read endings from committed state with `run.outcomes({ kinds, labels, after: "now" })` and `failedRequests()` without slowing the crawl; the observe-only stage `request_ended` reaches only Plugins and Script Hooks (ADRs 0102, 0104).

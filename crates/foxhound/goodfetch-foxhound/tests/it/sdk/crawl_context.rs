@@ -491,7 +491,7 @@ fn assert_redirect_and_encoding_results(results: &BTreeMap<String, ObservedRespo
 }
 
 #[cfg(unix)]
-struct StopsTheDaemon<'env>(&'env TestEnv);
+pub(super) struct StopsTheDaemon<'env>(pub(super) &'env TestEnv);
 
 #[cfg(unix)]
 impl Drop for StopsTheDaemon<'_> {
@@ -502,7 +502,7 @@ impl Drop for StopsTheDaemon<'_> {
 
 #[cfg(unix)]
 #[derive(Clone, Debug)]
-struct WireFrame {
+pub(super) struct WireFrame {
     direction: &'static str,
     kind: &'static str,
     method: String,
@@ -510,7 +510,7 @@ struct WireFrame {
 }
 
 #[cfg(unix)]
-fn url_authority(url: &str) -> &str {
+pub(super) fn url_authority(url: &str) -> &str {
     url.split_once("://")
         .map_or(url, |(_, rest)| rest.split('/').next().unwrap_or(rest))
 }
@@ -543,7 +543,7 @@ fn record_jsonrpc_line(
 }
 
 #[cfg(unix)]
-fn format_frames(frames: &[WireFrame]) -> String {
+pub(super) fn format_frames(frames: &[WireFrame]) -> String {
     let mut grouped: Vec<(String, usize, usize)> = Vec::new();
     let mut sent_requests = 0usize;
     let mut received_answers = 0usize;
@@ -591,7 +591,7 @@ fn format_frames(frames: &[WireFrame]) -> String {
 }
 
 #[cfg(unix)]
-fn start_unix_daemon_tap(
+pub(super) fn start_unix_daemon_tap(
     env: &TestEnv,
     label: &str,
     tracker: &TaskTracker,

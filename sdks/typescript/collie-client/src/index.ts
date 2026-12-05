@@ -112,6 +112,7 @@ export type {
   ExtractContentResult,
   FormatsRequest,
   FullNotification,
+  HookFailedDetails,
   IdentityDeleted,
   IdentityExportParams,
   IdentityExported,

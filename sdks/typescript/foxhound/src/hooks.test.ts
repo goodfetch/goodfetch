@@ -3,6 +3,9 @@
 // `crawl_hook.handle` dispatch across all six stages.
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
+import { HookFailedError, type HookFailedDetails } from "@goodfetch/collie-client";
+import { connectOver as connectCollieOver } from "@goodfetch/collie/testing";
+import { protocolCounts, type PlayedMessage } from "@goodfetch/test-support";
 import type { Transport } from "@goodfetch/collie-client/runtime";
 import { crawlDeclaration } from "./crawl.ts";
 import {
@@ -11,6 +14,8 @@ import {
   HookDuplicateError,
   HookIneffectiveError,
   LabelUnknownError,
+  NavigationFailedError,
+  SettingInvalidError,
   seed,
 } from "./index.ts";
 import { connectOver } from "./testing.ts";
@@ -19,6 +24,70 @@ function addToken(): void {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function makeLifecycleFailTransport(): Transport {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let buffer = "";
+  const send = (msg: unknown): void => {
+    ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
+  };
+  const readable = new ReadableStream<Uint8Array>({
+    start(controller) {
+      ctrl = controller;
+    },
+  });
+  const writable = new WritableStream<Uint8Array>({
+    write(chunk) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim() === "") continue;
+        const parsed: unknown = JSON.parse(line);
+        if (!isRecord(parsed)) continue;
+        const method = parsed["method"];
+        const id = parsed["id"];
+        if (method === "hello") {
+          send({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              protocol_version: "0.1",
+              product: "foxhound",
+              product_version: "0.0.0",
+              engine_instance: "01J0000000000000000000000",
+              resolved_settings: [],
+            },
+          });
+        } else if (method === "run.start") {
+          send({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32004,
+              message: "The `run_started` Hook `audit` failed with Error: boom",
+              data: {
+                code: "hook_failed",
+                retryable: true,
+                stage: "run_started",
+                hook: "audit",
+                label: null,
+                exception_type: "Error",
+                exception_message: "boom",
+                exception_stack: "at audit",
+                wrapped_code: null,
+              },
+            },
+          });
+          ctrl?.close();
+        }
+      }
+    },
+  });
+  return { readable, writable };
 }
 
 describe("Crawl Hooks in code", () => {
@@ -308,6 +377,329 @@ describe("Crawl Hooks in code", () => {
         "page_ready:page_ready",
         "before_record_commit:titles:Dune",
       ]);
+    },
+  );
+
+  test(
+    "catches HookFailedError from @goodfetch/collie-client on both Collie and Foxhound connections and sends wrapped retryable flags",
+    { tags: ["story:11-1046"] },
+    async () => {
+      const collie = await connectCollieOver(makeLifecycleFailTransport());
+      try {
+        await expect(collie.start()).rejects.toSatisfy((err: unknown) => {
+          if (!(err instanceof HookFailedError)) return false;
+          const details: Readonly<HookFailedDetails> | undefined = err.typedDetails;
+          return (
+            details?.stage === "run_started" &&
+            details.hook === "audit" &&
+            details.label === null &&
+            details.exceptionType === "Error" &&
+            details.exceptionMessage === "boom" &&
+            details.wrappedCode === null
+          );
+        });
+      } finally {
+        await collie.close();
+      }
+
+      const foxhound = await connectOver(makeLifecycleFailTransport());
+      try {
+        await expect(foxhound.start()).rejects.toBeInstanceOf(HookFailedError);
+      } finally {
+        await foxhound.close();
+      }
+
+      // Hook throwing program error vs retryable GoodfetchError vs non-retryable GoodfetchError.
+      const crawl = new Crawl();
+      const page = crawl.label("page");
+      crawl.beforeRequest(
+        () => {
+          throw new TypeError("bad input");
+        },
+        { labels: [page], name: "prog" },
+      );
+      crawl.beforeRequest(
+        () => {
+          throw new NavigationFailedError("net hiccup");
+        },
+        { labels: [page], name: "retryable_gf" },
+      );
+      crawl.beforeRequest(
+        () => {
+          throw new SettingInvalidError("bad key");
+        },
+        { labels: [page], name: "nonretryable_gf" },
+      );
+      crawl.handle(page, () => undefined);
+
+      const errorReplies = new Map<string, Record<string, unknown>>();
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let closeReadable: (() => void) | undefined;
+      let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+      let resolveAll: (() => void) | undefined;
+      const allReplied = new Promise<void>((resolve) => {
+        resolveAll = resolve;
+      });
+      const send = (msg: unknown): void => {
+        ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
+      };
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          ctrl = controller;
+          closeReadable = () => controller.close();
+        },
+      });
+      let buffer = "";
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            if (line.trim() === "") continue;
+            const parsed: unknown = JSON.parse(line);
+            if (!isRecord(parsed)) continue;
+            const method = parsed["method"];
+            const msgId = parsed["id"];
+            if (method === "hello") {
+              send({
+                jsonrpc: "2.0",
+                id: msgId,
+                result: {
+                  protocol_version: "0.1",
+                  product: "foxhound",
+                  product_version: "0.0.0",
+                  engine_instance: "01J0000000000000000000000",
+                  resolved_settings: [],
+                },
+              });
+            } else if (method === "crawl.start") {
+              send({
+                jsonrpc: "2.0",
+                id: msgId,
+                result: {
+                  run_id: "run-err",
+                  lifecycle: "running",
+                  started_as: "new",
+                  needs: "foxhound",
+                  seeds: [],
+                },
+              });
+              const base = {
+                run_id: "run-err",
+                stage: "before_request",
+                crawl_request: {
+                  id: "r1",
+                  url: "https://shop.test/1",
+                  label: "page",
+                  method: "GET",
+                },
+                attempt: 1,
+                lease_epoch: 1,
+              };
+              for (const [id, hook] of [
+                ["e1", "prog"],
+                ["e2", "retryable_gf"],
+                ["e3", "nonretryable_gf"],
+              ] as const) {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  method: "crawl_hook.handle",
+                  params: { ...base, hook },
+                });
+              }
+            } else if (method === "run.abort") {
+              send({
+                jsonrpc: "2.0",
+                id: msgId,
+                result: { run_id: "run-err", lifecycle: "stopped" },
+              });
+              closeReadable?.();
+            } else if (typeof msgId === "string" && msgId.startsWith("e")) {
+              const errObj = parsed["error"];
+              if (isRecord(errObj) && isRecord(errObj["data"])) {
+                errorReplies.set(msgId, errObj["data"]);
+              }
+              if (errorReplies.size === 3) resolveAll?.();
+            }
+          }
+        },
+      });
+      const fh = await connectOver({ readable, writable });
+      await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
+      await allReplied;
+      await fh.close();
+
+      expect(errorReplies.get("e1")).toMatchObject({
+        code: "hook_failed",
+        stage: "before_request",
+        hook: "prog",
+        label: "page",
+        exception_type: "TypeError",
+        exception_message: "bad input",
+        wrapped_code: null,
+      });
+      expect(errorReplies.get("e2")).toMatchObject({
+        code: "hook_failed",
+        retryable: true,
+        wrapped_code: "navigation_failed",
+      });
+      expect(errorReplies.get("e3")).toMatchObject({
+        code: "hook_failed",
+        retryable: false,
+        wrapped_code: "setting_invalid",
+      });
+    },
+  );
+
+  test(
+    "protocol-count snapshot for a request through a beforeRequest Hook (ADR 0071)",
+    { tags: ["story:11-1048"] },
+    async () => {
+      const crawl = new Crawl();
+      const page = crawl.label("page");
+      crawl.beforeRequest(() => ({ headers: { "X-Hook": "1" } }), {
+        labels: [page],
+        name: "stamp",
+      });
+      crawl.handle(page, () => undefined);
+
+      const messages: PlayedMessage[] = [];
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+      let resolveDone: (() => void) | undefined;
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      const send = (msg: Record<string, unknown>): void => {
+        messages.push({ from: "engine", message: msg });
+        ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
+      };
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          ctrl = controller;
+        },
+      });
+      let buffer = "";
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            if (line.trim() === "") continue;
+            const parsed: unknown = JSON.parse(line);
+            if (!isRecord(parsed)) continue;
+            messages.push({ from: "client", message: parsed });
+            const method = parsed["method"];
+            const id = parsed["id"];
+            if (method === "hello") {
+              send({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  protocol_version: "0.1",
+                  product: "foxhound",
+                  product_version: "0.0.0",
+                  engine_instance: "01J0000000000000000000000",
+                  resolved_settings: [],
+                },
+              });
+            } else if (method === "crawl.start") {
+              send({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  run_id: "run-cnt",
+                  lifecycle: "running",
+                  started_as: "new",
+                  needs: "foxhound",
+                  seeds: [],
+                },
+              });
+              send({
+                jsonrpc: "2.0",
+                id: "h1",
+                method: "crawl_hook.handle",
+                params: {
+                  run_id: "run-cnt",
+                  hook: "stamp",
+                  stage: "before_request",
+                  crawl_request: {
+                    id: "r1",
+                    url: "https://shop.test/1",
+                    label: "page",
+                    method: "GET",
+                  },
+                  attempt: 1,
+                  lease_epoch: 1,
+                },
+              });
+            } else if (id === "h1") {
+              send({
+                jsonrpc: "2.0",
+                id: "req1",
+                method: "crawl_request.handle",
+                params: {
+                  run_id: "run-cnt",
+                  crawl_request: {
+                    id: "r1",
+                    url: "https://shop.test/1",
+                    label: "page",
+                    method: "GET",
+                  },
+                  attempt: 1,
+                  lease_epoch: 1,
+                  tier: "http",
+                  response: {
+                    url: "https://shop.test/1",
+                    status: 200,
+                    status_text: "OK",
+                    headers: {},
+                    request_id: "net1",
+                    from_service_worker: false,
+                  },
+                },
+              });
+            } else if (id === "req1") {
+              resolveDone?.();
+            } else if (method === "run.abort") {
+              send({
+                jsonrpc: "2.0",
+                id,
+                result: { run_id: "run-cnt", lifecycle: "stopped" },
+              });
+              ctrl?.close();
+            }
+          }
+        },
+      });
+
+      const fh = await connectOver({ readable, writable });
+      const run = await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
+      await done;
+      await run.close();
+      await fh.close();
+
+      expect(protocolCounts(messages)).toMatchInlineSnapshot(`
+        {
+          "answers": 3,
+          "events": 0,
+          "replies": 2,
+          "requests": [
+            "hello",
+            "crawl.start",
+            "run.abort",
+          ],
+          "served": [
+            "crawl_hook.handle",
+            "crawl_request.handle",
+          ],
+        }
+      `);
     },
   );
 });

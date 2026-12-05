@@ -1,0 +1,13 @@
+---
+source: crates/foxhound/goodfetch-foxhound/tests/it/sdk/hooks.rs
+expression: summary
+---
+1 x sent request hello, 417 bytes
+4 x received response, 203757 bytes
+1 x sent request crawl.start, 271 bytes
+1 x sent request run.report, 92 bytes
+1 x received request crawl_hook.handle, 293 bytes
+2 x sent response, 96 bytes
+1 x received request crawl_request.handle, 636 bytes
+1 x sent request run.abort, 91 bytes
+totals: sent_requests=4 received_answers=4 received_events=0 sent_bytes=967 received_bytes=204686

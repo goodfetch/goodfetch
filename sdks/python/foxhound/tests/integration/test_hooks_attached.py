@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import json
 import shutil
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import anyio
 import anyio.to_thread
 import pytest
+from goodfetch_collie_client.generated.errors import (
+    NavigationFailedError,
+    SettingInvalidError,
+)
 from goodfetch_collie_client.generated.models import SecretHeader, SecretHeader1
 from goodfetch_foxhound import (
     AsyncAfterResponseContext,
@@ -492,3 +498,145 @@ async def test_hook_returns_and_ending_calls_on_proving_ground(
         assert rejected[1].hook == "py_curate"
         assert rejected[1].url == main_url
         assert rejected[1].request_id == rejected[0].request_id
+
+
+@pytest.mark.covers("story:11-1046", "story:11-1047", "story:11-1048")
+@pytest.mark.anyio
+async def test_hook_failures_retry_rules_and_label_timeout_on_proving_ground(
+    proving_ground: ProvingGround,
+    env: Mapping[str, str],
+) -> None:
+    """Proves hook_failed retries, Label timeout.hook, and outcomes/failed_requests."""
+    async with await AsyncFoxhound.connect(env=env) as foxhound:
+        crawl = AsyncCrawl()
+        prog_no_retry = crawl.label("prog_no_retry")
+        prog_retry = crawl.label(
+            "prog_retry",
+            settings={"crawl": {"retry": {"handler_failed": True}}},
+        )
+        wrapped_retry = crawl.label("wrapped_retry")
+        wrapped_no_retry = crawl.label(
+            "wrapped_no_retry",
+            settings={"crawl": {"retry": {"handler_failed": True}}},
+        )
+        tight = crawl.label(
+            "tight",
+            settings={"timeout": {"hook": timedelta(milliseconds=150)}},
+        )
+
+        prog_retry_calls = 0
+        wrapped_retry_calls = 0
+        tight_calls = 0
+
+        @crawl.before_request(labels=[prog_no_retry], name="py_prog_no_retry")
+        async def h_pnr(ctx: AsyncBeforeRequestContext[None]) -> None:
+            del ctx
+            msg = "py program boom"
+            raise ValueError(msg)
+
+        @crawl.before_request(labels=[prog_retry], name="py_prog_retry")
+        async def h_pr(ctx: AsyncBeforeRequestContext[None]) -> None:
+            nonlocal prog_retry_calls
+            del ctx
+            prog_retry_calls += 1
+            if prog_retry_calls == 1:
+                msg = "py retryable bug"
+                raise RuntimeError(msg)
+
+        @crawl.before_request(labels=[wrapped_retry], name="py_wrapped_retry")
+        async def h_wr(ctx: AsyncBeforeRequestContext[None]) -> None:
+            nonlocal wrapped_retry_calls
+            del ctx
+            wrapped_retry_calls += 1
+            if wrapped_retry_calls == 1:
+                raise NavigationFailedError("py net hiccup")
+
+        @crawl.before_request(labels=[wrapped_no_retry], name="py_wrapped_no_retry")
+        async def h_wnr(ctx: AsyncBeforeRequestContext[None]) -> None:
+            del ctx
+            raise SettingInvalidError("py bad setting")
+
+        @crawl.before_request(labels=[tight], name="py_slow_hook")
+        async def h_tight(ctx: AsyncBeforeRequestContext[None]) -> None:
+            nonlocal tight_calls
+            del ctx
+            tight_calls += 1
+            if tight_calls == 1:
+                await anyio.sleep(2.0)
+
+        for lbl in (prog_no_retry, prog_retry, wrapped_retry, wrapped_no_retry, tight):
+
+            @crawl.handle(lbl)
+            async def _h(ctx: AsyncCrawlContext[None]) -> None:
+                del ctx
+
+            del _h
+
+        del h_pnr, h_pr, h_wr, h_wnr, h_tight
+
+        run = await foxhound.start_crawl(
+            crawl,
+            seeds=[
+                seed(proving_ground.url("catalog.test", "/catalog/1"), prog_no_retry),
+                seed(proving_ground.url("catalog.test", "/catalog/2"), prog_retry),
+                seed(proving_ground.url("catalog.test", "/catalog/3"), wrapped_retry),
+                seed(
+                    proving_ground.url("catalog.test", "/catalog/4"),
+                    wrapped_no_retry,
+                ),
+                seed(proving_ground.url("catalog.test", "/catalog/5"), tight),
+            ],
+            settings={
+                "fetch": {"tier": "http"},
+                "timeout": {"hook": timedelta(seconds=5)},
+                "crawl": {"handler": {"concurrency": 1}, "retry": {"max": 2}},
+            },
+        )
+        await run.finish()
+
+        outcomes = [o.root async for o in run.outcomes()]
+        by = {o.request.label: o for o in outcomes}
+
+        pnr = by["prog_no_retry"]
+        assert pnr.kind == "failed"
+        assert pnr.attempts == 1
+        assert pnr.error.code == "hook_failed"
+        assert pnr.error.details is not None
+        assert pnr.error.details["stage"] == "before_request"
+        assert pnr.error.details["hook"] == "py_prog_no_retry"
+        assert pnr.error.details["label"] == "prog_no_retry"
+        assert pnr.error.details["exception_type"] == "ValueError"
+        assert pnr.error.details["exception_message"] == "py program boom"
+        assert pnr.error.details["wrapped_code"] is None
+
+        assert by["prog_retry"].kind == "succeeded"
+        assert by["prog_retry"].attempts == 2
+
+        wr = by["wrapped_retry"]
+        assert wr.kind == "succeeded"
+        assert wr.attempts == 2
+        assert wr.errors[0].details is not None
+        assert wr.errors[0].details["wrapped_code"] == "navigation_failed"
+
+        wnr = by["wrapped_no_retry"]
+        assert wnr.kind == "failed"
+        assert wnr.attempts == 1
+        assert wnr.error.details is not None
+        assert wnr.error.details["wrapped_code"] == "setting_invalid"
+
+        ti = by["tight"]
+        assert ti.kind == "succeeded"
+        assert ti.attempts == 2
+        assert ti.errors[0].code == "deadline_exceeded"
+        assert ti.errors[0].details is not None
+        assert ti.errors[0].details["limit"] == {
+            "key": "timeout.hook",
+            "value": 150,
+            "layer": "run",
+            "origin": "settings",
+        }
+
+        failed_stream = [o async for o in run.outcomes(kinds=["failed"])]
+        failed_list = await run.failed_requests()
+        assert len(failed_stream) == 2
+        assert len(failed_list) == 2

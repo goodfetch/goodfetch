@@ -80,38 +80,66 @@ fn details(value: Value) -> Map<String, Value> {
 }
 
 /// A Hook's failure becomes the attempt's `hook_failed`, naming the stage,
-/// the Hook and the Label: the program's own exception keeps what it says
-/// of itself and of the code it wraps, and is retried as the handler's
-/// failures are; any other code is wrapped and retried by its own flag.
+/// the Hook, the Label and the exception's type and message: the program's own
+/// exception keeps what it says of itself and of the code it wraps, and is
+/// retried as the handler's failures are; any wrapped code is retried by its
+/// own catalog retryable flag (falling back to the wire flag for an unknown
+/// code).
 #[rstest]
 #[case::own_exception(
     ("hook_failed", true),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "exception_stack": "at stamp" }),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "exception_stack": "at stamp", "wrapped_code": null }),
+    true,
+    "The `before_record_commit` Hook `stamp` failed with TypeError: no price",
     Why::Hook
 )]
 #[case::own_exception_as_a_handler_answers_it(
     ("handler_failed", true),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "wrapped_code": "kv_conflict" }),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "exception_stack": "", "wrapped_code": null }),
+    true,
+    "The `before_record_commit` Hook `stamp` failed with TypeError: no price",
     Why::Hook
 )]
-#[case::wrapped_code_carried(
+#[case::wrapped_retryable_code_uses_its_catalog_flag(
     ("hook_failed", false),
     json!({ "exception_type": "GoodfetchError", "exception_message": "gone", "wrapped_code": "proxy_unavailable" }),
     json!({ "exception_type": "GoodfetchError", "exception_message": "gone", "exception_stack": "", "wrapped_code": "proxy_unavailable" }),
+    true,
+    "The `before_record_commit` Hook `stamp` failed with GoodfetchError: gone",
+    Why::Other
+)]
+#[case::wrapped_non_retryable_code_uses_its_catalog_flag(
+    ("hook_failed", true),
+    json!({ "exception_type": "SettingInvalidError", "exception_message": "bad", "wrapped_code": "setting_invalid" }),
+    json!({ "exception_type": "SettingInvalidError", "exception_message": "bad", "exception_stack": "", "wrapped_code": "setting_invalid" }),
+    false,
+    "The `before_record_commit` Hook `stamp` failed with SettingInvalidError: bad",
+    Why::Other
+)]
+#[case::wrapped_unknown_code_falls_back_to_wire_flag(
+    ("hook_failed", false),
+    json!({ "exception_type": "FutureError", "exception_message": "future", "wrapped_code": "future_code" }),
+    json!({ "exception_type": "FutureError", "exception_message": "future", "exception_stack": "", "wrapped_code": "future_code" }),
+    false,
+    "The `before_record_commit` Hook `stamp` failed with FutureError: future",
     Why::Other
 )]
 #[case::another_code_wrapped(
     ("kv_conflict", false),
     json!({}),
     json!({ "exception_type": "kv_conflict", "exception_message": "the write lost", "exception_stack": "", "wrapped_code": "kv_conflict" }),
+    false,
+    "The `before_record_commit` Hook `stamp` failed with kv_conflict: the write lost",
     Why::Other
 )]
 fn a_hooks_failure_is_the_attempts_hook_failed(
     #[case] (code, retryable): (&str, bool),
     #[case] given: Value,
     #[case] expected: Value,
+    #[case] expected_retryable: bool,
+    #[case] expected_message: &str,
     #[case] why: Why,
 ) {
     let failure = raised(
@@ -131,8 +159,15 @@ fn a_hooks_failure_is_the_attempts_hook_failed(
             failure.why() == &why,
             failure.code.as_str(),
             failure.retryable,
+            failure.message.as_str(),
             failure.details,
         ),
-        (true, "hook_failed", retryable, expected)
+        (
+            true,
+            "hook_failed",
+            expected_retryable,
+            expected_message,
+            expected
+        )
     );
 }

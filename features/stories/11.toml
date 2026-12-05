@@ -2740,6 +2740,33 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1046
+title = "As a developer, I want a Hook that throws to end the work `hook_failed` with `stage`, `hook`, `label` (`null` at a lifecycle stage), the exception's type, message and stack and `wrappedCode`, a program exception retried only under `crawl.retry.handler_failed` and a wrapped retryable code by its flag, both drawing on `crawl.retry.max`, with `HookFailedError` and its details in the Collie client package and caught from either connection, so that Hook failures behave consistently across Products (ADRs 0079, 0104; RT-04)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1047
+title = "As a developer, I want each Hook call bounded by `timeout.hook` (10 s, settable down to a Label) and failing `deadline_exceeded` naming the setting when exceeded, so that a slow Hook never stalls a crawl (ADRs 0080, 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1048
+title = "As a developer, I want no SDK member to register a `request_ended` Hook or a failed-request handler (`run.outcomes({ kinds, labels, after: \"now\" })` and `failedRequests()` read endings from committed state while `request_ended` reaches only Plugins and Script Hooks) and docs explaining Hook cost (`crawl.handler.concurrency`, non-detachable, Script Hook in settings as the way down), so that failure handling and Hook cost stay clear (ADRs 0080, 0102, 0104; RT-04, G8)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1057
 title = "As a developer, I want `crawl.dataset(name, { schema, key })` to return a typed `Dataset<I, O>` with no I/O (Python `dataset(name, schema=…, key=…)`; Rust one `crawl.dataset` with no `dataset_with`), the key being top-level fields the schema requires and `dataset_key_invalid` otherwise, so that a Dataset is declared as a Label is (ADRs 0099, 0103; CO-25)."
 milestone = "M2 Client surfaces"

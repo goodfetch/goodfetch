@@ -9,7 +9,13 @@ from typing import Any, cast
 import anyio
 import pytest
 from anyio.abc import ByteStream
-from goodfetch_collie_client.generated.errors import HookDuplicateError
+from goodfetch_collie.testing import async_connect_over as collie_async_connect_over
+from goodfetch_collie_client.generated.errors import (
+    HookDuplicateError,
+    HookFailedError,
+    NavigationFailedError,
+    SettingInvalidError,
+)
 from goodfetch_foxhound import (
     AfterResponseContext,
     AsyncAfterResponseContext,
@@ -21,6 +27,7 @@ from goodfetch_foxhound import (
     BeforeRequestContext,
     Crawl,
     PageHookContext,
+    RequestChange,
     seed,
 )
 from goodfetch_foxhound.crawl import crawl_hooks
@@ -30,6 +37,7 @@ from goodfetch_foxhound.generated.errors import (
     LabelUnknownError,
 )
 from goodfetch_foxhound.testing import async_connect_over, connect_over
+from goodfetch_test_support import PlayedMessage, protocol_counts
 from pydantic import BaseModel
 
 
@@ -399,3 +407,409 @@ def test_sync_crawl_dispatches_all_six_hook_stages() -> None:
         "page_ready:page_ready",
         "before_record_commit:titles:Neuromancer",
     }
+
+
+class _LifecycleHookFailedStream(ByteStream):
+    """Scripted stream that fails `run.start` with `hook_failed` (`label: null`)."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        try:
+            return await self._recv.receive()
+        except anyio.EndOfStream as exc:
+            raise anyio.EndOfStream from exc
+
+    async def send(self, item: bytes | bytearray | memoryview) -> None:
+        self._buf.extend(item)
+        while b"\n" in self._buf:
+            idx = self._buf.index(b"\n")
+            raw = bytes(self._buf[:idx])
+            del self._buf[: idx + 1]
+            if not raw.strip():
+                continue
+            msg = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
+            method = msg.get("method")
+            msg_id = msg.get("id")
+            if method == "hello":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.0.0",
+                            "engine_instance": "01J0000000000000000000000",
+                            "resolved_settings": [],
+                        },
+                    }
+                )
+            elif method == "run.start":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {
+                            "code": -32004,
+                            "message": (
+                                "The `run_started` Hook `audit` failed with "
+                                "RuntimeError: lifecycle boom"
+                            ),
+                            "data": {
+                                "code": "hook_failed",
+                                "retryable": True,
+                                "stage": "run_started",
+                                "hook": "audit",
+                                "label": None,
+                                "exception_type": "RuntimeError",
+                                "exception_message": "lifecycle boom",
+                                "exception_stack": "at audit",
+                                "wrapped_code": None,
+                            },
+                        },
+                    }
+                )
+                await self._send.aclose()
+
+    async def _write(self, obj: dict[str, Any]) -> None:
+        await self._send.send((json.dumps(obj) + "\n").encode("utf-8"))
+
+    async def send_eof(self) -> None:
+        await self._send.aclose()
+
+    async def aclose(self) -> None:
+        await self._send.aclose()
+        await self._recv.aclose()
+
+
+class _HookFailureProbeStream(ByteStream):
+    """Scripted stream recording wire `error.data` for three failing Hooks."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
+        self.error_data: dict[str, dict[str, Any]] = {}
+        self.all_done = anyio.Event()
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        try:
+            return await self._recv.receive()
+        except anyio.EndOfStream as exc:
+            raise anyio.EndOfStream from exc
+
+    async def send(self, item: bytes | bytearray | memoryview) -> None:
+        self._buf.extend(item)
+        while b"\n" in self._buf:
+            idx = self._buf.index(b"\n")
+            raw = bytes(self._buf[:idx])
+            del self._buf[: idx + 1]
+            if not raw.strip():
+                continue
+            msg = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
+            method = msg.get("method")
+            msg_id = msg.get("id")
+            if method == "hello":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.0.0",
+                            "engine_instance": "01J0000000000000000000000",
+                            "resolved_settings": [],
+                        },
+                    }
+                )
+            elif method == "crawl.start":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "run_id": "run-err",
+                            "lifecycle": "running",
+                            "started_as": "new",
+                            "needs": "foxhound",
+                            "seeds": [],
+                        },
+                    }
+                )
+                base = {
+                    "run_id": "run-err",
+                    "stage": "before_request",
+                    "crawl_request": {
+                        "id": "r1",
+                        "url": "https://shop.test/1",
+                        "label": "page",
+                        "method": "GET",
+                    },
+                    "attempt": 1,
+                    "lease_epoch": 1,
+                }
+                for call_id, hook in [
+                    ("e1", "prog"),
+                    ("e2", "retryable_gf"),
+                    ("e3", "nonretryable_gf"),
+                ]:
+                    await self._write(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "method": "crawl_hook.handle",
+                            "params": {**base, "hook": hook},
+                        }
+                    )
+            elif method == "run.abort":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {"run_id": "run-err", "lifecycle": "stopped"},
+                    }
+                )
+                await self._send.aclose()
+            elif isinstance(msg_id, str) and msg_id.startswith("e"):
+                err = cast("dict[str, Any]", msg["error"])
+                self.error_data[msg_id] = cast("dict[str, Any]", err["data"])
+                if len(self.error_data) == 3:
+                    self.all_done.set()
+
+    async def _write(self, obj: dict[str, Any]) -> None:
+        await self._send.send((json.dumps(obj) + "\n").encode("utf-8"))
+
+    async def send_eof(self) -> None:
+        await self._send.aclose()
+
+    async def aclose(self) -> None:
+        await self._send.aclose()
+        await self._recv.aclose()
+
+
+class _BeforeRequestCountStream(ByteStream):
+    """Scripted stream recording frames for a request through `before_request`."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
+        self.messages: list[PlayedMessage] = []
+        self.handled = anyio.Event()
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        try:
+            return await self._recv.receive()
+        except anyio.EndOfStream as exc:
+            raise anyio.EndOfStream from exc
+
+    async def send(self, item: bytes | bytearray | memoryview) -> None:
+        self._buf.extend(item)
+        while b"\n" in self._buf:
+            idx = self._buf.index(b"\n")
+            raw = bytes(self._buf[:idx])
+            del self._buf[: idx + 1]
+            if not raw.strip():
+                continue
+            msg = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
+            self.messages.append(PlayedMessage(from_="client", message=msg))
+            method = msg.get("method")
+            msg_id = msg.get("id")
+            if method == "hello":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": "0.0.0",
+                            "engine_instance": "01J0000000000000000000000",
+                            "resolved_settings": [],
+                        },
+                    }
+                )
+            elif method == "crawl.start":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "run_id": "run-cnt",
+                            "lifecycle": "running",
+                            "started_as": "new",
+                            "needs": "foxhound",
+                            "seeds": [],
+                        },
+                    }
+                )
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "h1",
+                        "method": "crawl_hook.handle",
+                        "params": {
+                            "run_id": "run-cnt",
+                            "hook": "stamp",
+                            "stage": "before_request",
+                            "crawl_request": {
+                                "id": "r1",
+                                "url": "https://shop.test/1",
+                                "label": "page",
+                                "method": "GET",
+                            },
+                            "attempt": 1,
+                            "lease_epoch": 1,
+                        },
+                    }
+                )
+            elif msg_id == "h1":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "req1",
+                        "method": "crawl_request.handle",
+                        "params": {
+                            "run_id": "run-cnt",
+                            "crawl_request": {
+                                "id": "r1",
+                                "url": "https://shop.test/1",
+                                "label": "page",
+                                "method": "GET",
+                            },
+                            "attempt": 1,
+                            "lease_epoch": 1,
+                            "tier": "http",
+                            "response": {
+                                "url": "https://shop.test/1",
+                                "status": 200,
+                                "status_text": "OK",
+                                "headers": {},
+                                "request_id": "net1",
+                                "from_service_worker": False,
+                            },
+                        },
+                    }
+                )
+            elif msg_id == "req1":
+                self.handled.set()
+            elif method == "run.abort":
+                await self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {"run_id": "run-cnt", "lifecycle": "stopped"},
+                    }
+                )
+                await self._send.aclose()
+
+    async def _write(self, obj: dict[str, Any]) -> None:
+        self.messages.append(PlayedMessage(from_="engine", message=obj))
+        await self._send.send((json.dumps(obj) + "\n").encode("utf-8"))
+
+    async def send_eof(self) -> None:
+        await self._send.aclose()
+
+    async def aclose(self) -> None:
+        await self._send.aclose()
+        await self._recv.aclose()
+
+
+@pytest.mark.covers("story:11-1046")
+@pytest.mark.anyio
+async def test_hook_failed_from_collie_client_and_wrapped_retryable_flags() -> None:
+    """HookFailedError catches from both connections and keeps wrapped retryable."""
+    async with collie_async_connect_over(_LifecycleHookFailedStream()) as collie:
+        with pytest.raises(HookFailedError) as exc_info:
+            await collie.start()
+        details = exc_info.value.typed_details
+        assert details is not None
+        assert details.stage == "run_started"
+        assert details.hook == "audit"
+        assert details.label is None
+        assert details.exception_type == "RuntimeError"
+        assert details.exception_message == "lifecycle boom"
+        assert details.wrapped_code is None
+
+    async with async_connect_over(_LifecycleHookFailedStream()) as foxhound:
+        with pytest.raises(HookFailedError):
+            await foxhound.start()
+
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+
+    @crawl.before_request(labels=[page], name="prog")
+    async def prog(ctx: AsyncBeforeRequestContext[None]) -> None:
+        del ctx
+        msg = "py bad input"
+        raise ValueError(msg)
+
+    @crawl.before_request(labels=[page], name="retryable_gf")
+    async def retryable_gf(ctx: AsyncBeforeRequestContext[None]) -> None:
+        del ctx
+        raise NavigationFailedError("py net hiccup")
+
+    @crawl.before_request(labels=[page], name="nonretryable_gf")
+    async def nonretryable_gf(ctx: AsyncBeforeRequestContext[None]) -> None:
+        del ctx
+        raise SettingInvalidError("py bad key")
+
+    @crawl.handle(page)
+    async def _handle(ctx: object) -> None:
+        del ctx
+
+    del prog, retryable_gf, nonretryable_gf, _handle
+
+    stream = _HookFailureProbeStream()
+    async with async_connect_over(stream) as fh:
+        run = await fh.start_crawl(crawl, seeds=[seed("https://shop.test/1", page)])
+        await stream.all_done.wait()
+        await run.close()
+
+    assert stream.error_data["e1"]["code"] == "hook_failed"
+    assert stream.error_data["e1"]["exception_type"] == "ValueError"
+    assert stream.error_data["e1"]["exception_message"] == "py bad input"
+    assert stream.error_data["e1"]["wrapped_code"] is None
+    assert stream.error_data["e2"]["code"] == "hook_failed"
+    assert stream.error_data["e2"]["retryable"] is True
+    assert stream.error_data["e2"]["wrapped_code"] == "navigation_failed"
+    assert stream.error_data["e3"]["code"] == "hook_failed"
+    assert stream.error_data["e3"]["retryable"] is False
+    assert stream.error_data["e3"]["wrapped_code"] == "setting_invalid"
+
+
+@pytest.mark.covers("story:11-1048")
+@pytest.mark.anyio
+async def test_before_request_hook_protocol_counts() -> None:
+    """Counted figure (ADR 0071): protocol counts through a `before_request` Hook."""
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+
+    @crawl.before_request(labels=[page], name="stamp")
+    async def stamp(ctx: AsyncBeforeRequestContext[None]) -> RequestChange:
+        del ctx
+        return {"headers": {"X-Hook": "1"}}
+
+    @crawl.handle(page)
+    async def _handle(ctx: object) -> None:
+        del ctx
+
+    del stamp, _handle
+
+    stream = _BeforeRequestCountStream()
+    async with async_connect_over(stream) as fh:
+        run = await fh.start_crawl(crawl, seeds=[seed("https://shop.test/1", page)])
+        await stream.handled.wait()
+        await run.close()
+
+    counts = protocol_counts(stream.messages)
+    assert counts["requests"] == ["hello", "crawl.start", "run.abort"]
+    assert counts["served"] == ["crawl_hook.handle", "crawl_request.handle"]
+    assert counts["answers"] == 3
+    assert counts["events"] == 0
+    assert counts["replies"] == 2

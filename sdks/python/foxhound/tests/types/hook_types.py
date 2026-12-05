@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, NoReturn, assert_type
 
+from goodfetch_collie_client.generated.models import HookFailedDetails
+
 if TYPE_CHECKING:
+    from goodfetch_collie_client.generated.errors import HookFailedError
     from goodfetch_foxhound import (
         AfterResponseContext,
         AsyncAfterResponseContext,
@@ -192,7 +195,17 @@ def sync_hook_scoping(crawl: Crawl) -> None:
     crawl.page_ready(labels=[book])(wrong_page)  # type: ignore[arg-type]
     crawl.before_record_commit(datasets=[titles])(wrong_rec)  # type: ignore[arg-type]
 
+    # No SDK member registers `request_ended` or a failed-request handler (11-1048)
+    _ = crawl.request_ended  # type: ignore[attr-defined]
+    _ = crawl.on_failed_request  # type: ignore[attr-defined]
+    _ = crawl.failed_request_handler  # type: ignore[attr-defined]
+
+    # HookFailedError and HookFailedDetails live in goodfetch_collie_client (11-1046)
+    def check_hook_failed(err: HookFailedError) -> None:
+        assert_type(err.typed_details, HookFailedDetails | None)
+
     del (
+        check_hook_failed,
         sync_before,
         sync_after,
         sync_ready,

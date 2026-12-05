@@ -1017,6 +1017,14 @@ export class Crawl {
    * declaration order after settings-named Hooks, on every fetch attempt
    * including retries. Naming Hooks explicitly via `options.name` is
    * recommended for `runHook` and the Run trace.
+   *
+   * Every Hook in code is a round trip per Crawl request counted in
+   * `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
+   * (10 s, settable per Label), and makes the Run non-detachable; a Script
+   * Hook in settings is the way down (ADR 0080). There is no `request_ended`
+   * Hook or failed-request handler in code: read endings from committed state
+   * with `run.outcomes({ kinds, labels, after: "now" })` and `failedRequests()`
+   * (ADRs 0102, 0104).
    */
   beforeRequest<const L extends readonly Label<object | undefined>[]>(
     hook: BeforeRequestHook<NoInfer<LabelPayload<L[number]>>>,

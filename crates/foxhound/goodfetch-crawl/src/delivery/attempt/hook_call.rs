@@ -797,29 +797,36 @@ fn raised(
     let text = |name: &str| details.get(name).and_then(Value::as_str).map(str::to_owned);
     let own = code == HOOK_FAILED.name || code == HANDLER_FAILED.name;
     let exception_message = text("exception_message").unwrap_or_else(|| message.to_owned());
+    let exception_type = text("exception_type").unwrap_or_else(|| {
+        if own {
+            "Error".to_owned()
+        } else {
+            code.clone()
+        }
+    });
+    let wrapped_code = if own {
+        text("wrapped_code").filter(|_| code == HOOK_FAILED.name)
+    } else {
+        Some(code)
+    };
+    let retryable = match wrapped_code.as_deref() {
+        Some(wrapped) => goodfetch_protocol::entries::error_code(wrapped)
+            .map_or(retryable, |definition| definition.retryable),
+        None => retryable,
+    };
+    let message = format!(
+        "The `{}` Hook `{hook}` failed with {exception_type}: {exception_message}",
+        stage.as_str()
+    );
     let failed = HookFailedDetails {
         stage: stage.into(),
         hook: hook.to_owned(),
         label: Some(label.to_owned()),
-        exception_type: text("exception_type").unwrap_or_else(|| {
-            if own {
-                "Error".to_owned()
-            } else {
-                code.clone()
-            }
-        }),
-        exception_message: exception_message.clone(),
+        exception_type,
+        exception_message,
         exception_stack: text("exception_stack").unwrap_or_default(),
-        wrapped_code: if own {
-            text("wrapped_code").filter(|_| code == HOOK_FAILED.name)
-        } else {
-            Some(code)
-        },
+        wrapped_code,
     };
-    let message = format!(
-        "The `{}` Hook `{hook}` raised: {exception_message}",
-        stage.as_str()
-    );
     let Ok(Value::Object(details)) = serde_json::to_value(&failed) else {
         unreachable!("invariant: `hook_failed`'s details write as an object")
     };

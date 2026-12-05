@@ -9,6 +9,7 @@ import {
   ClosedError,
   GoodfetchError,
   HookFailedError,
+  ProgramError,
   Run,
   type CallOptions,
 } from "@goodfetch/collie-client";
@@ -1502,7 +1503,7 @@ function encodeHookResult(
  * carries `stage`, `hook`, `label`, exception type/message/stack, and
  * `wrapped_code` (`null` for the program's own exception).
  */
-function hookFailed(stage: string, hook: string, label: string, thrown: unknown): HookFailedError {
+function hookFailed(stage: string, hook: string, label: string, thrown: unknown): ProgramError {
   const wrappedCode = thrown instanceof GoodfetchError ? thrown.code : null;
   const { type, message } = thrownException(thrown);
   const stack = thrown instanceof Error ? (thrown.stack ?? "") : "";
@@ -1513,18 +1514,26 @@ function hookFailed(stage: string, hook: string, label: string, thrown: unknown)
       : stack.startsWith(`${header}\n`)
         ? stack.slice(header.length + 1)
         : stack;
-  return new HookFailedError(`the \`${stage}\` Hook \`${hook}\` failed with ${type}: ${message}`, {
-    cause: thrown,
-    details: {
-      stage,
-      hook,
-      label,
-      exception_type: type,
-      exception_message: message,
-      exception_stack: frames,
-      wrapped_code: wrappedCode,
-    },
-  });
+  const formatted = `the \`${stage}\` Hook \`${hook}\` failed with ${type}: ${message}`;
+  const details = {
+    stage,
+    hook,
+    label,
+    exception_type: type,
+    exception_message: message,
+    exception_stack: frames,
+    wrapped_code: wrappedCode,
+  };
+  if (thrown instanceof GoodfetchError) {
+    return new ProgramError(formatted, {
+      code: "hook_failed",
+      group: "program",
+      retryable: thrown.retryable,
+      cause: thrown,
+      details,
+    });
+  }
+  return new HookFailedError(formatted, { cause: thrown, details });
 }
 
 /**

@@ -2566,7 +2566,16 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares an async `before_request` Hook, returning it unchanged."""
+        """Declares an async `before_request` Hook, returning it unchanged.
+
+        Every Hook in code is a round trip per Crawl request counted in
+        `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
+        (10 s, settable per Label), and makes the Run non-detachable; a Script
+        Hook in settings is the way down (ADR 0080). There is no `request_ended`
+        Hook or failed-request handler in code: read endings from committed
+        state with `run.outcomes(...)` and `run.failed_requests()` (ADRs 0102,
+        0104).
+        """
 
         def attach(
             hook: Callable[
@@ -2870,7 +2879,16 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares a sync `before_request` Hook, returning it unchanged."""
+        """Declares a sync `before_request` Hook, returning it unchanged.
+
+        Every Hook in code is a round trip per Crawl request counted in
+        `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
+        (10 s, settable per Label), and makes the Run non-detachable; a Script
+        Hook in settings is the way down (ADR 0080). There is no `request_ended`
+        Hook or failed-request handler in code: read endings from committed
+        state with `run.outcomes(...)` and `run.failed_requests()` (ADRs 0102,
+        0104).
+        """
 
         def attach(
             hook: Callable[[BeforeRequestContext[Any]], RequestChange | None],

@@ -2,6 +2,10 @@
 //! `RecordHookOn` scoping, stage dispatch across async `Crawl` and
 //! `blocking::Crawl`, and caught panics inside `serve` (`story:11-1102`).
 #![expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#![expect(
     clippy::disallowed_types,
     reason = "integration tests record Hook observations across async tasks"
 )]
@@ -12,33 +16,48 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::TryStreamExt as _;
-use goodfetch_collie::Schema;
+use goodfetch_collie::{Collie, Schema};
+use goodfetch_collie_client::logging::engine_log_level;
 use goodfetch_foxhound::settings::{
     Settings, crawl as crawl_settings, fetch, politeness, secrets, session, site_preferences,
+    timeout as timeout_settings,
 };
+use goodfetch_foxhound::testing::FakeError as _;
 use goodfetch_foxhound::{
     BeforeRecordCommitContext, BeforeRequestContext, ConnectOptions, Crawl, CrawlContext,
-    CrawlHookStage, Dataset, DatasetDeclaration, ErrorCode, Foxhound, HookOn, Label,
-    LabelDeclaration, PageHookContext, RecordHookOn, RequestChange, ResponseChange, Seed, blocking,
-    error_code,
+    CrawlHookStage, Dataset, DatasetDeclaration, EngineChoice, Error, ErrorCode, Foxhound, HookOn,
+    Label, LabelDeclaration, PageHookContext, RecordHookOn, RequestChange, ResponseChange, RunId,
+    Seed, blocking, error_code,
 };
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{Form, HelloParams, ProductVersion, Surface};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::hook::HookIneffectiveDetails;
-use goodfetch_protocol::foxhound::outcomes::{Ending, SkipReason};
+use goodfetch_protocol::foxhound::outcomes::{Ending, OutcomeKind, SkipReason};
 use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
-use goodfetch_protocol::hook::HookDuplicateDetails;
+use goodfetch_protocol::hook::{HookDuplicateDetails, HookFailedDetails};
 use goodfetch_protocol::page::request::SecretHeader;
+use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::secrets::placeholders::BoundPlaceholder;
+use goodfetch_protocol::settings::HOME_VARIABLE;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{ProvingGround, TestEnv, Tool, real_time_runtime, tools};
+use goodfetch_test_support::{
+    ProvingGround, SCRIPTED_DAEMON_TOKEN, SnapshotValues, TestEnv, Tool, cli, real_time_runtime,
+    reported_address, tools,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio_util::task::TaskTracker;
 
-use super::options;
+use super::crawl_context::{StopsTheDaemon, format_frames, start_unix_daemon_tap, url_authority};
+use super::{collie_options, options};
+
+const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct BookPayload {
@@ -1134,4 +1153,485 @@ fn before_record_commit_changes_revalidates_drops_rejects_and_discards_on_raise(
 
         foxhound.close().await.unwrap();
     });
+}
+
+/// Runs a `ScriptedEngine` daemon that answers `run.start` with `hook_failed`
+/// for a lifecycle stage (`label: null`) and checks that `goodfetch_collie_client::Error`
+/// (`ErrorCode::HOOK_FAILED`, `HookFailedDetails`) is caught identically from
+/// both a `Collie` and a `Foxhound` connection.
+fn assert_hook_failed_from_both_connections() {
+    for (name, is_collie) in [("collie", true), ("foxhound", false)] {
+        let hello = HelloParams {
+            needs: Some(if is_collie {
+                Product::Collie
+            } else {
+                Product::Foxhound
+            }),
+            log_level: Some(engine_log_level()),
+            token: Some(SCRIPTED_DAEMON_TOKEN.to_owned()),
+            form: Some(Form::Rust),
+            ..HelloParams::new(
+                Surface::Rust,
+                ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            )
+        };
+        let script = json!({
+            "description": "Daemon answers run.start with hook_failed for a lifecycle stage.",
+            "steps": [
+                { "expect": { "method": "hello", "params": serde_json::to_value(hello).unwrap() } },
+                {
+                    "reply": {
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "foxhound",
+                            "product_version": env!("CARGO_PKG_VERSION"),
+                            "engine_instance": "01J0000000000000000000000",
+                            "resolved_settings": []
+                        }
+                    }
+                },
+                { "expect": { "method": "run.start", "params": {} } },
+                {
+                    "reply": {
+                        "error": {
+                            "code": -32004,
+                            "message": "The `run_started` Hook `audit` failed with RuntimeError: lifecycle boom",
+                            "data": {
+                                "code": "hook_failed",
+                                "retryable": true,
+                                "stage": "run_started",
+                                "hook": "audit",
+                                "label": null,
+                                "exception_type": "RuntimeError",
+                                "exception_message": "lifecycle boom",
+                                "exception_stack": "at audit",
+                                "wrapped_code": null
+                            }
+                        }
+                    }
+                },
+                { "close": {} }
+            ]
+        });
+        let sub = TestEnv::new();
+        let path = sub.folder().join(format!("hook-failed-{name}.json"));
+        fs::write(&path, serde_json::to_vec(&script).unwrap()).unwrap();
+        let mut command = sub.process_command(tools().unwrap().path(Tool::ScriptedEngine).unwrap());
+        command
+            .arg("--script")
+            .arg(&path)
+            .args(["--mode", "socket"])
+            .stderr(std::process::Stdio::null());
+        let daemon = sub.spawn(&mut command).unwrap();
+        reported_address(&mut daemon.child()).unwrap();
+        let error: Error = real_time_runtime().block_on(async {
+            if is_collie {
+                let conn = Collie::connect(
+                    collie_options(&sub).engine(goodfetch_collie::EngineChoice::Daemon),
+                )
+                .await
+                .unwrap();
+                let err = conn.start().await.unwrap_err();
+                conn.close().await.unwrap();
+                err
+            } else {
+                let conn = Foxhound::connect(options(&sub).engine(EngineChoice::Daemon))
+                    .await
+                    .unwrap();
+                let err = conn.start().await.unwrap_err();
+                conn.close().await.unwrap();
+                err
+            }
+        });
+        assert!(
+            daemon.child().wait().unwrap().success(),
+            "the Scripted engine played its script whole"
+        );
+        assert_eq!(error.code(), ErrorCode::HOOK_FAILED);
+        let details: HookFailedDetails = error.details().unwrap();
+        assert_eq!(details.stage.as_str(), "run_started");
+        assert_eq!(details.hook, "audit");
+        assert_eq!(details.label, None);
+        assert_eq!(details.exception_type, "RuntimeError");
+        assert_eq!(details.exception_message, "lifecycle boom");
+        assert_eq!(details.exception_stack, "at audit");
+        assert_eq!(details.wrapped_code, None);
+    }
+}
+
+fn build_hook_failure_retry_crawl() -> (Crawl<'static>, [Label<()>; 4]) {
+    let mut crawl = Crawl::new();
+    let prog_no_retry = crawl
+        .label::<()>(LabelDeclaration::new("prog_no_retry"))
+        .unwrap();
+    let prog_retry = crawl
+        .label::<()>(
+            LabelDeclaration::new("prog_retry")
+                .settings(Settings::new().set(crawl_settings::retry::HANDLER_FAILED, true)),
+        )
+        .unwrap();
+    let wrapped_retry = crawl
+        .label::<()>(LabelDeclaration::new("wrapped_retry"))
+        .unwrap();
+    let wrapped_no_retry = crawl
+        .label::<()>(
+            LabelDeclaration::new("wrapped_no_retry")
+                .settings(Settings::new().set(crawl_settings::retry::HANDLER_FAILED, true)),
+        )
+        .unwrap();
+
+    let prog_retry_calls = Arc::new(AtomicU32::new(0));
+    let wrapped_retry_calls = Arc::new(AtomicU32::new(0));
+
+    crawl
+        .before_request(
+            HookOn::labels([&prog_no_retry]).named("prog_no_retry_hook"),
+            |_| async { Err(Box::new(std::io::Error::other("program boom")) as _) },
+        )
+        .unwrap();
+    let calls = Arc::clone(&prog_retry_calls);
+    crawl
+        .before_request(
+            HookOn::labels([&prog_retry]).named("prog_retry_hook"),
+            move |_| {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if n == 1 {
+                        return Err(Box::new(std::io::Error::other("retryable bug")) as _);
+                    }
+                    Ok(RequestChange::none())
+                }
+            },
+        )
+        .unwrap();
+    let calls = Arc::clone(&wrapped_retry_calls);
+    crawl
+        .before_request(
+            HookOn::labels([&wrapped_retry]).named("wrapped_retry_hook"),
+            move |_| {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if n == 1 {
+                        return Err(
+                            Box::new(Error::fake(ErrorCode::NAVIGATION_FAILED, "net hiccup")) as _,
+                        );
+                    }
+                    Ok(RequestChange::none())
+                }
+            },
+        )
+        .unwrap();
+    crawl
+        .before_request(
+            HookOn::labels([&wrapped_no_retry]).named("wrapped_no_retry_hook"),
+            |_| async {
+                Err(Box::new(Error::fake(ErrorCode::SETTING_INVALID, "bad setting")) as _)
+            },
+        )
+        .unwrap();
+
+    for lbl in [
+        &prog_no_retry,
+        &prog_retry,
+        &wrapped_retry,
+        &wrapped_no_retry,
+    ] {
+        crawl.handle(lbl, |_| async { Ok(()) }).unwrap();
+    }
+
+    (
+        crawl,
+        [prog_no_retry, prog_retry, wrapped_retry, wrapped_no_retry],
+    )
+}
+
+/// A Hook that throws ends the work `hook_failed` with `stage`, `hook`,
+/// `label`, exception type/message/stack and `wrapped_code`; a program
+/// exception retries only under `crawl.retry.handler_failed`, a wrapped
+/// retryable code retries by its own flag, a wrapped non-retryable code does
+/// not retry even under `crawl.retry.handler_failed`, both drawing on
+/// `crawl.retry.max`; and `ErrorCode::HOOK_FAILED` / `HookFailedDetails`
+/// (from `goodfetch-collie-client`) are caught from either connection.
+///
+/// Covers: story:11-1046, error:hook_failed, setting:crawl.retry.handler_failed, setting:crawl.retry.max
+#[test]
+fn hook_failure_details_retry_rules_and_collie_client_error() {
+    assert_hook_failed_from_both_connections();
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 14830).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+
+    real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(options(&env)).await.unwrap();
+        let (crawl, [prog_no_retry, prog_retry, wrapped_retry, wrapped_no_retry]) =
+            build_hook_failure_retry_crawl();
+
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(
+                        proving_ground.url("catalog.test", "/catalog/1"),
+                        &prog_no_retry,
+                        (),
+                    ),
+                    Seed::new(
+                        proving_ground.url("catalog.test", "/catalog/2"),
+                        &prog_retry,
+                        (),
+                    ),
+                    Seed::new(
+                        proving_ground.url("catalog.test", "/catalog/3"),
+                        &wrapped_retry,
+                        (),
+                    ),
+                    Seed::new(
+                        proving_ground.url("catalog.test", "/catalog/4"),
+                        &wrapped_no_retry,
+                        (),
+                    ),
+                ],
+            )
+            .settings(
+                fast_http_settings()
+                    .set(crawl_settings::handler::CONCURRENCY, 1_u64)
+                    .set(crawl_settings::retry::MAX, 2_u64),
+            )
+            .await
+            .unwrap();
+        let _report = crawl.serve(&run).await.unwrap();
+
+        let outcomes: Vec<_> = run.outcomes().try_collect().await.unwrap();
+        let by = |name: &str| outcomes.iter().find(|o| o.request.label == name).unwrap();
+
+        let pnr = by("prog_no_retry");
+        assert_eq!(pnr.attempts, 1);
+        let Ending::Failed { error } = &pnr.ending else {
+            panic!("expected failed")
+        };
+        assert_eq!(error.code, "hook_failed");
+        assert!(error.message.contains("BoxError") && error.message.contains("program boom"));
+        assert_eq!(
+            Value::Object(error.details.clone()),
+            json!({
+                "stage": "before_request",
+                "hook": "prog_no_retry_hook",
+                "label": "prog_no_retry",
+                "exception_type": "BoxError",
+                "exception_message": "program boom",
+                "exception_stack": "",
+                "wrapped_code": null,
+            })
+        );
+
+        assert!(matches!(by("prog_retry").ending, Ending::Succeeded { .. }));
+        assert_eq!(by("prog_retry").attempts, 2);
+
+        let wr = by("wrapped_retry");
+        assert!(matches!(wr.ending, Ending::Succeeded { .. }));
+        assert_eq!(wr.attempts, 2);
+        assert_eq!(wr.errors[0].details["wrapped_code"], "navigation_failed");
+
+        let wnr = by("wrapped_no_retry");
+        assert_eq!(wnr.attempts, 1);
+        let Ending::Failed { error } = &wnr.ending else {
+            panic!("expected failed")
+        };
+        assert_eq!(error.code, "hook_failed");
+        assert_eq!(error.details["wrapped_code"], "setting_invalid");
+
+        // `run.outcomes` filtered to `failed` and `run.failed_requests()` read endings from committed state.
+        let failed_stream: Vec<_> = run
+            .outcomes()
+            .kinds([OutcomeKind::Failed])
+            .try_collect()
+            .await
+            .unwrap();
+        let failed_list = run.failed_requests().await.unwrap();
+        assert_eq!(failed_stream.len(), 2);
+        assert_eq!(failed_list.len(), 2);
+
+        foxhound.close().await.unwrap();
+    });
+}
+
+/// A Hook past a Label-lowered `timeout.hook` fails `deadline_exceeded` naming
+/// `timeout.hook` and the stage, then succeeds on retry.
+///
+/// Covers: story:11-1047, setting:timeout.hook, error:deadline_exceeded
+#[test]
+fn hook_past_label_timeout_hook_fails_deadline_exceeded_naming_setting() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 14831).unwrap();
+    env.user_configuration(&proving_ground.description().reaching());
+
+    real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let tight =
+            crawl
+                .label::<()>(LabelDeclaration::new("tight").settings(
+                    Settings::new().set(timeout_settings::HOOK, Duration::from_millis(150)),
+                ))
+                .unwrap();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let calls = Arc::clone(&attempts);
+        crawl
+            .before_request(HookOn::labels([&tight]).named("slow_hook"), move |_| {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if n == 1 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Ok(RequestChange::none())
+                }
+            })
+            .unwrap();
+        crawl.handle(&tight, |_| async { Ok(()) }).unwrap();
+
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [Seed::new(
+                    proving_ground.url("catalog.test", "/catalog/1"),
+                    &tight,
+                    (),
+                )],
+            )
+            .settings(
+                fast_http_settings()
+                    .set(timeout_settings::HOOK, Duration::from_secs(5))
+                    .set(crawl_settings::retry::MAX, 2_u64),
+            )
+            .await
+            .unwrap();
+        let _report = crawl.serve(&run).await.unwrap();
+
+        let outcomes: Vec<_> = run.outcomes().try_collect().await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(outcomes[0].ending, Ending::Succeeded { .. }));
+        assert_eq!(outcomes[0].attempts, 2);
+        let first_err = &outcomes[0].errors[0];
+        assert_eq!(first_err.code, "deadline_exceeded");
+        assert_eq!(first_err.details["limit"]["key"], "timeout.hook");
+        assert_eq!(first_err.details["limit"]["value"], 150);
+
+        foxhound.close().await.unwrap();
+    });
+}
+
+/// No SDK manifest registers a `request_ended` Hook or a failed-request
+/// handler; `outcomes` and `failed_requests`/`failedRequests` read endings
+/// from committed state instead (ADRs 0102, 0104).
+///
+/// Covers: story:11-1048
+#[test]
+fn no_sdk_manifest_registers_request_ended_or_failed_request_handler() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let forbidden = [
+        "request_ended",
+        "requestEnded",
+        "on_failed_request",
+        "onFailedRequest",
+        "failed_request_handler",
+        "failedRequestHandler",
+    ];
+    for rel in [
+        "crates/foxhound/goodfetch-foxhound/manifest.toml",
+        "sdks/typescript/manifest.toml",
+        "sdks/python/manifest.toml",
+    ] {
+        let text = fs::read_to_string(root.join(rel)).unwrap();
+        for name in forbidden {
+            let needle = format!("member = \"{name}\"");
+            assert!(
+                !text.contains(&needle),
+                "{rel} must not declare forbidden member `{name}`"
+            );
+        }
+        assert!(
+            text.contains("member = \"outcomes\""),
+            "{rel} must expose `outcomes`"
+        );
+        assert!(
+            text.contains("member = \"failed_requests\"")
+                || text.contains("member = \"failedRequests\""),
+            "{rel} must expose `failed_requests` / `failedRequests`"
+        );
+    }
+}
+
+/// Counted figure (ADR 0071): protocol-count snapshot for a request through a
+/// `beforeRequest` (`before_request`) Hook against the real `goodfetch-foxhound`
+/// Daemon.
+///
+/// Covers: story:11-1048
+#[cfg(unix)]
+#[test]
+fn protocol_counts_for_request_through_before_request_hook() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, 14832).unwrap();
+    let config = format!(
+        "daemon.idle_timeout = 60000\n{}",
+        site.description().reaching()
+    );
+    env.user_configuration(&config);
+    let _stops = StopsTheDaemon(&env);
+    let started = cli(&env, FOXHOUND)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(started.exit, Some(0), "{started}");
+
+    let url = site.url("catalog.test", "/catalog/1");
+    let values = SnapshotValues::of(&env)
+        .with_executable(env!("CARGO_PKG_VERSION"), "unknown")
+        .with_path(url_authority(&url), "catalog.test:[PORT]");
+
+    let summary = real_time_runtime().block_on(async {
+        let tracker = TaskTracker::new();
+        let (tap_home, frames) = start_unix_daemon_tap(&env, "before-req-hook", &tracker, values);
+        let mut tap_env = env.env_os();
+        tap_env.insert(HOME_VARIABLE.into(), tap_home.into_os_string());
+
+        let mut crawl = Crawl::new();
+        let page = crawl.label::<()>(LabelDeclaration::new("page")).unwrap();
+        crawl
+            .before_request(HookOn::labels([&page]).named("stamp"), |_| async {
+                Ok(RequestChange::none().header("X-Hook", "1"))
+            })
+            .unwrap();
+        crawl.handle(&page, |_| async { Ok(()) }).unwrap();
+
+        let foxhound = Foxhound::connect(
+            ConnectOptions::default()
+                .engine(EngineChoice::Daemon)
+                .environment(tap_env)
+                .settings(fast_http_settings().set(crawl_settings::handler::CONCURRENCY, 1_u64)),
+        )
+        .await
+        .unwrap();
+        let run_id = RunId::parse("hook-before-req-counted").unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&url, &page, ())])
+            .run_id(&run_id)
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        foxhound.close().await.unwrap();
+
+        tracker.close();
+        tracker.wait().await;
+
+        format_frames(&frames.lock().unwrap())
+    });
+
+    insta::assert_snapshot!("hooks_before_request_protocol_counts", summary);
 }

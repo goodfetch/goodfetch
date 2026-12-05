@@ -34,6 +34,7 @@ fn strip_gate_runtime_env(cmd: &mut Command) {
         "GOODFETCH_GATE_CORES",
         "GOODFETCH_GATE_CPUS",
         "GOODFETCH_T3_CORES",
+        "GOODFETCH_TEST_QUARANTINE_FILE",
         "GOODFETCH_QUIET_SHARE_LOCK",
         "GOODFETCH_QUIET_SHARE_LOCK_HELD",
         "GOODFETCH_FUZZ_TARGET_SECONDS",

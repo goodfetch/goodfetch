@@ -1788,6 +1788,7 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
         "GOODFETCH_GATE_IN_CGROUP",
         "GOODFETCH_GATE_CORES",
         "GOODFETCH_T3_CORES",
+        "GOODFETCH_TEST_QUARANTINE_FILE",
         "GATE_CGROUP_ROOT",
         "GATE_PROC_CGROUP",
     ] {

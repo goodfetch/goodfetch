@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `just t3-run [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume]`:
+# `just t3-run [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--stress-base <rev>] [--dry-run] [--no-resume] [--allow-non-main] [--allow-partial]`:
 # Event-driven, zero-cron `T3` full-workspace safety net on CCX53
 # (ADR 0135, spec #4188 / #4213-#4217, D1/D3; spec #4371 / #4377, MR6; W2-D / PR-E).
 #
@@ -1762,16 +1762,21 @@ run_conformance() {
 
 require_valgrind_for_phase() {
   local phase=$1
-  if command -v valgrind >/dev/null 2>&1; then
+  local missing=()
+  command -v valgrind >/dev/null 2>&1 || missing+=("valgrind")
+  command -v gungraun-runner >/dev/null 2>&1 || missing+=("gungraun-runner")
+  if ((${#missing[@]} == 0)); then
     return 0
   fi
+  local missing_desc
+  missing_desc=$(IFS=, ; printf '%s' "${missing[*]}")
   if [[ $mode == quiet-window && $(uname -s) == Linux ]] && ! $allow_partial; then
-    echo "error: T3 phase $phase requires valgrind in Linux quiet-window mode (pass --allow-partial to skip — partial runs never update t3-state.json)" >&2
+    echo "error: T3 phase $phase requires valgrind and gungraun-runner in Linux quiet-window mode (missing: $missing_desc; pass --allow-partial to skip — partial runs never update t3-state.json)" >&2
     return 1
   fi
   phase_was_skipped=true
-  mark_partial_scope "$phase skipped (valgrind unavailable)"
-  echo "=== T3 phase $phase: skipped (valgrind unavailable) ==="
+  mark_partial_scope "$phase skipped (missing: $missing_desc)"
+  echo "=== T3 phase $phase: skipped (missing: $missing_desc) ==="
   return 2
 }
 
@@ -1960,6 +1965,14 @@ run_junit_scan() {
     ingest_status="fail"
   fi
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
+    local manifest_exit=0
+    if [[ $ingest_status == fail ]]; then
+      manifest_exit=${verdict:-1}
+      ((manifest_exit != 0)) || manifest_exit=1
+    fi
+    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" gate t3 write-junit-manifest \
+      --junit-dir "$t3_junit_dir" --exit-status "$manifest_exit" ||
+      echo "warning: failed to write canonical $t3_junit_dir/manifest.json" >&2
     local ingest_rc=0
     t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" results ingest --local \
       --form t3 --tier t3 --status "$ingest_status" \
@@ -2051,10 +2064,12 @@ run_phase() {
   mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
     snapshot_phase_junit "$name"
-    emit_metrology_junit_if_missing "$name" "$status"
+    if ! $phase_was_skipped; then
+      emit_metrology_junit_if_missing "$name" "$status"
+    fi
   fi
   active_phase=""
-  if should_record_checkpoint_phase "$name" && ((status == 0)) && ! $interrupted && ! $no_resume; then
+  if should_record_checkpoint_phase "$name" && ((status == 0)) && ! $phase_was_skipped && ! $interrupted && ! $no_resume; then
     local ck_rec_out="" ck_rec_rc=0 ck_recorded="" ck_rec_reason=""
     ck_rec_out=$(checkpoint_record "$name") || ck_rec_rc=$?
     if ((ck_rec_rc != 0)); then
@@ -2129,11 +2144,13 @@ run_single_phase() {
   mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
     snapshot_phase_junit "$name"
-    emit_metrology_junit_if_missing "$name" "$status"
+    if ! $phase_was_skipped; then
+      emit_metrology_junit_if_missing "$name" "$status"
+    fi
   fi
   active_phase=""
 
-  if should_record_checkpoint_phase "$name" && ((status == 0)) && ! $interrupted && ! $no_resume; then
+  if should_record_checkpoint_phase "$name" && ((status == 0)) && ! $phase_was_skipped && ! $interrupted && ! $no_resume; then
     if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE:-} ]]; then
       emit_deferred_phase_checkpoint "$name"
     else
@@ -2278,7 +2295,7 @@ if [[ -d $t3_junit_dir ]] && find "$t3_junit_dir" -type f -name '*.xml' -print -
   run_xtask gate t3 write-junit-manifest --junit-dir "$t3_junit_dir" --exit-status "$verdict" ||
     echo "warning: failed to write canonical $t3_junit_dir/manifest.json" >&2
 fi
-if [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO_TRIAGE:-1} != 0 ]]; then
+if ! $interrupted && [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO_TRIAGE:-1} != 0 ]]; then
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
     mkdir -p "$t3_logs_dir"
     triage_args=(triage-from-junit --junit "$t3_junit_dir" --records "$records")
@@ -2287,8 +2304,10 @@ if [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO_TRIAGE:-1} != 0 ]
     fi
     triage_rc=0
     t3_run_cmd "${GOODFETCH_T3_TRIAGE_TIMEOUT_S:-900}" \
-      "$GOODFETCH_XTASK_BIN" "${triage_args[@]}" 2>&1 \
-      | tee "$t3_logs_dir/triage.log" || triage_rc=$?
+      "$GOODFETCH_XTASK_BIN" "${triage_args[@]}" >"$t3_logs_dir/triage.log" 2>&1 || triage_rc=$?
+    if [[ -s $t3_logs_dir/triage.log ]]; then
+      cat "$t3_logs_dir/triage.log"
+    fi
     if ((triage_rc != 0)); then
       echo "warning: xtask triage-from-junit failed with exit code $triage_rc (see $t3_logs_dir/triage.log)" >&2
     fi

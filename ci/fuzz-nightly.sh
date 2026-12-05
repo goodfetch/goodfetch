@@ -379,7 +379,9 @@ result() {
 # lock goes last, after the line.
 trap '[[ -n $said ]] || result fail; [[ -z $cmin_done_dir ]] || rm -rf "$cmin_done_dir"; [[ -z $locked ]] || gate_worktree_unlock; [[ -z $scripts ]] || rm -rf "$scripts"' EXIT
 
-git fetch --quiet origin
+if [[ ! $ref =~ ^[0-9a-fA-F]{40}$ ]] || ! git cat-file -e "${ref}^{commit}" 2>/dev/null; then
+  git fetch --quiet origin
+fi
 commit=$(git rev-parse --verify "$ref^{commit}")
 if [[ ${GOODFETCH_GATE_SCRIPTS_OF:-} != "$commit" ]]; then
   scripts=$(mktemp -d)

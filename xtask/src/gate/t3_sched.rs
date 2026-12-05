@@ -910,8 +910,8 @@ fn phase_meta(name: &'static str) -> PhaseMeta {
             name,
             &[T::TargetDebug, T::JunitShared, T::GitCommon],
             8,
-            8,
-            2400,
+            22,
+            3600,
             30,
         ),
         "constrained-shuffled" => {

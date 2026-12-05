@@ -2022,8 +2022,13 @@ fn t3_run_logs_cgroup_and_memory_stat_telemetry_and_proportional_ts_python_worke
     let ts_in_cg = run_and_find_ts_python(
         &fx,
         &[
+            ("GATE_CGROUP_ROOT", &cg_root_32_str),
+            ("GATE_PROC_CGROUP", &proc_cg_32_str),
             ("GOODFETCH_GATE_IN_CGROUP", "1"),
             ("GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOCATED_CORES", "32"),
+            ("GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS", "0-31"),
+            ("GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB", "100"),
+            ("GOODFETCH_GATE_RUNTIME_LAUNCHER_SLOT_JOB_BUDGET", "1"),
             ("GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS", "12"),
         ],
     );

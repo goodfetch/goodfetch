@@ -2175,6 +2175,13 @@ fn valgrind_cells(
         .collect())
 }
 
+fn gungraun_home_dir(root: &Path) -> Result<PathBuf> {
+    // Absolute: `cargo bench` runs the benchmark in its package's folder,
+    // where a relative path would make a `target/` of the package's own.
+    std::path::absolute(root.join(VALGRIND_OUT).join("gungraun"))
+        .context("resolving gungraun's folder")
+}
+
 /// The merged `cargo bench --no-run` command that prebuilds all selected
 /// Valgrind bench `targets` for `family` in one Cargo invocation after Build 2,
 /// using the exact same package selection (`family.package` +
@@ -2183,6 +2190,7 @@ fn valgrind_cells(
 fn valgrind_bench_prebuild_command(
     family: &Family,
     targets: &[&str],
+    gungraun_home: &Path,
     root: &Path,
     cargo: &OsStr,
 ) -> Command {
@@ -2201,6 +2209,7 @@ fn valgrind_bench_prebuild_command(
     command
         .arg("--no-run")
         .current_dir(root)
+        .env("GUNGRAUN_HOME", gungraun_home)
         // Its rows are read in the build `just perf` measures, with the
         // wire's functions inlined, whatever the shell exports.
         .env_remove(CALLGRIND_NAMES_VARIABLE)
@@ -2220,16 +2229,22 @@ fn prebuild_valgrind_benches(
     if targets.is_empty() {
         return Ok(());
     }
+    let gungraun_home = gungraun_home_dir(&environment.root)?;
     let label = targets.join(", ");
-    let status =
-        valgrind_bench_prebuild_command(family, targets, &environment.root, &environment.cargo)
-            .status()
-            .with_context(|| {
-                format!(
-                    "prebuilding {}'s Valgrind benchmarks ({label})",
-                    family.name
-                )
-            })?;
+    let status = valgrind_bench_prebuild_command(
+        family,
+        targets,
+        &gungraun_home,
+        &environment.root,
+        &environment.cargo,
+    )
+    .status()
+    .with_context(|| {
+        format!(
+            "prebuilding {}'s Valgrind benchmarks ({label})",
+            family.name
+        )
+    })?;
     if !status.success() {
         bail!(
             "prebuilding {}'s Valgrind benchmarks ({label}) failed",
@@ -2289,10 +2304,7 @@ fn run_valgrind_target(
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let report = out.join(format!("{}-{target}.jsonl", family.name));
     std::fs::File::create(&report).with_context(|| format!("creating {}", report.display()))?;
-    // Absolute: `cargo bench` runs the benchmark in its package's folder,
-    // where a relative path would make a `target/` of the package's own.
-    let gungraun_home =
-        std::path::absolute(out.join("gungraun")).context("resolving gungraun's folder")?;
+    let gungraun_home = gungraun_home_dir(&environment.root)?;
     let mut command = valgrind_bench_command(
         family,
         benchmark,

@@ -584,8 +584,14 @@ fn deep_build_plan_partitions_callgrind_names_bench_batch_and_b3_prebuild() {
 #[test]
 fn valgrind_bench_prebuild_command_uses_exact_packages_targets_and_clears_callgrind_names() {
     let root = Path::new("/tmp/root");
-    let cmd =
-        valgrind_bench_prebuild_command(&B3, &["heap", "instructions"], root, OsStr::new("cargo"));
+    let gungraun_home = Path::new("/tmp/root/target/counts/gungraun");
+    let cmd = valgrind_bench_prebuild_command(
+        &B3,
+        &["heap", "instructions"],
+        gungraun_home,
+        root,
+        OsStr::new("cargo"),
+    );
     let args: Vec<&str> = cmd
         .get_args()
         .map(|arg| arg.to_str().expect("UTF-8 cargo arg"))
@@ -608,6 +614,12 @@ fn valgrind_bench_prebuild_command_uses_exact_packages_targets_and_clears_callgr
         "unexpected valgrind_bench_prebuild_command args"
     );
     assert_eq!(cmd.get_current_dir(), Some(root));
+    assert!(
+        cmd.get_envs().any(
+            |(name, value)| name == "GUNGRAUN_HOME" && value == Some(gungraun_home.as_os_str())
+        ),
+        "valgrind bench prebuild command must set GUNGRAUN_HOME"
+    );
     assert!(
         cmd.get_envs()
             .any(|(name, value)| name == CALLGRIND_NAMES_VARIABLE && value.is_none()),

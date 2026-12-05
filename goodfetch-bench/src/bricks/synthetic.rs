@@ -19,7 +19,7 @@ pub const BRICKS: [BrickSpec; 2] = [
         case: "cpu-bound",
         description: "Pure synchronous on-CPU calibration loop (expected on_cpu_share > 0.85)",
         unit_label: "iterations",
-        default_scale: 40_000_000,
+        default_scale: 300_000_000,
         adblock_seeded: false,
         opt_in_scale: false,
         workspace_target: None,

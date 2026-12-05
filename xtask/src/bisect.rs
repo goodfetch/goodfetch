@@ -14,6 +14,10 @@
 //!    introducing spec PR and mandatory action (priority fix-forward ticket
 //!    blocking the next merge in that area, or full PR revert on
 //!    compile/safety/durability break).
+//!
+//! Size: one self-contained `t3-triage` / `triage-from-junit` workflow (JUnit
+//! intake, 5x flake filter, detached-worktree bisect, report rendering, and
+//! inline unit tests).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"

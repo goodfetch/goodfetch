@@ -6,7 +6,7 @@ use goodfetch_protocol::run::RunId;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::{Calling, raised};
+use super::{Answer, Calling, classify_rewrite_hop, raised};
 use crate::delivery::failure::Why;
 
 /// What a call sends, borrowed from the attempt, is written as
@@ -169,5 +169,55 @@ fn a_hooks_failure_is_the_attempts_hook_failed(
             expected_message,
             expected
         )
+    );
+}
+
+/// `before_request` URL rewrites fail closed whenever the Frontier rewrite
+/// check returns an error: run-state closure or fencing ends the lease, and
+/// storage/SQLite errors refuse under domain policy rather than allowing an
+/// unverified URL through.
+#[test]
+fn check_rewritten_url_fails_closed_on_run_state_errors() {
+    use goodfetch_engine::run_state::RunStateError;
+    use goodfetch_protocol::foxhound::outcomes::SkipReason;
+
+    let run_id = RunId::parse("run-1").unwrap();
+    let url = goodfetch_frontier::Url::parse("https://other.test/secret").unwrap();
+
+    assert!(matches!(
+        classify_rewrite_hop(Err(RunStateError::Closed), &url, &run_id, "rewrite"),
+        Err(Answer::LeaseEnded)
+    ));
+    assert!(matches!(
+        classify_rewrite_hop(
+            Err(RunStateError::Fenced { held: 1, found: 2 }),
+            &url,
+            &run_id,
+            "rewrite"
+        ),
+        Err(Answer::LeaseEnded)
+    ));
+    assert!(matches!(
+        classify_rewrite_hop(
+            Err(RunStateError::Storage {
+                path: std::path::PathBuf::from("run.db"),
+                message: "disk full".to_owned(),
+            }),
+            &url,
+            &run_id,
+            "rewrite"
+        ),
+        Err(Answer::Refused(SkipReason::DomainPolicy))
+    ));
+    assert_eq!(
+        classify_rewrite_hop(
+            Ok(goodfetch_frontier::Hop::Follow),
+            &url,
+            &run_id,
+            "rewrite"
+        )
+        .ok()
+        .as_deref(),
+        Some("https://other.test/secret")
     );
 }

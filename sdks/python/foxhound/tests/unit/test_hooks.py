@@ -813,3 +813,224 @@ async def test_before_request_hook_protocol_counts() -> None:
     assert counts["answers"] == 3
     assert counts["events"] == 0
     assert counts["replies"] == 2
+
+
+class _MutableProduct(BaseModel):
+    """Non-frozen Pydantic model for in-place mutation tests."""
+
+    sku: str
+    price: int
+
+
+class _HookRegressionProbeStream(ByteStream):
+    """Tests in-place record edits, nested HookFailedError, and unknown stages."""
+
+    def __init__(self) -> None:
+        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
+        self._buf = ""
+        self.results: dict[str, dict[str, Any]] = {}
+        self.all_done = anyio.Event()
+
+    async def _push(self, msg: dict[str, object]) -> None:
+        await self._send.send((json.dumps(msg) + "\n").encode("utf-8"))
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        return await self._recv.receive()
+
+    async def send(self, item: bytes) -> None:
+        self._buf += item.decode("utf-8")
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if not line.strip():
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            req_id = msg.get("id")
+            if method == "hello":
+                await self._push(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "product": "foxhound",
+                            "version": "0.1.0",
+                            "protocol_version": "0.1",
+                        },
+                    }
+                )
+            elif method == "crawl.start":
+                await self._push(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "run_id": "run-reg",
+                            "lifecycle": "running",
+                            "started_as": "new",
+                            "needs": "foxhound",
+                            "seeds": [],
+                        },
+                    }
+                )
+                base_req = {
+                    "id": "r1",
+                    "url": "https://shop.test/1",
+                    "label": "page",
+                    "method": "GET",
+                }
+                for cid, hook_name, stage, rec in [
+                    (
+                        "m-dict",
+                        "mutate_dict",
+                        "before_record_commit",
+                        {"dataset": "raw_items", "data": {"sku": "d1", "price": 10}},
+                    ),
+                    (
+                        "s-dict",
+                        "mutate_dict",
+                        "before_record_commit",
+                        {"dataset": "raw_items", "data": {"sku": "keep", "price": 10}},
+                    ),
+                    (
+                        "m-model",
+                        "mutate_model",
+                        "before_record_commit",
+                        {"dataset": "typed_items", "data": {"sku": "m1", "price": 10}},
+                    ),
+                    ("h-nest", "rethrow_nested", "before_request", None),
+                    ("h-plain", "rethrow_plain", "before_request", None),
+                    ("h-unk", "rethrow_plain", "future_stage", None),
+                ]:
+                    params: dict[str, object] = {
+                        "run_id": "run-reg",
+                        "hook": hook_name,
+                        "stage": stage,
+                        "crawl_request": base_req,
+                        "attempt": 1,
+                        "lease_epoch": 1,
+                    }
+                    if rec is not None:
+                        params["record"] = rec
+                    await self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": cid,
+                            "method": "crawl_hook.handle",
+                            "params": params,
+                        }
+                    )
+            elif isinstance(req_id, str) and req_id in {
+                "m-dict",
+                "s-dict",
+                "m-model",
+                "h-nest",
+                "h-plain",
+                "h-unk",
+            }:
+                self.results[req_id] = msg
+                if len(self.results) == 6:
+                    self.all_done.set()
+            elif method == "run.abort":
+                await self._push(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"run_id": "run-reg", "lifecycle": "stopped"},
+                    }
+                )
+                await self._send.aclose()
+
+    async def send_eof(self) -> None:
+        await self._send.aclose()
+
+    async def aclose(self) -> None:
+        await self._send.aclose()
+        await self._recv.aclose()
+
+
+@pytest.mark.anyio
+async def test_hook_inplace_mutation_nested_hook_failed_and_unknown_stage() -> None:
+    """In-place edits survive, HookFailedError keeps wrapped_code, bad stage fails."""
+    crawl = AsyncCrawl()
+    page = crawl.label("page")
+    raw_items = crawl.dataset("raw_items")
+    typed_items = crawl.dataset("typed_items", schema=_MutableProduct)
+
+    @crawl.before_record_commit(datasets=[raw_items], name="mutate_dict")
+    async def mutate_dict(
+        ctx: AsyncBeforeRecordCommitContext[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if ctx.record["sku"] == "d1":
+            ctx.record["price"] = 77
+        return ctx.record
+
+    @crawl.before_record_commit(datasets=[typed_items], name="mutate_model")
+    async def mutate_model(
+        ctx: AsyncBeforeRecordCommitContext[_MutableProduct],
+    ) -> _MutableProduct:
+        ctx.record.price = 88
+        return ctx.record
+
+    @crawl.before_request(labels=[page], name="rethrow_nested")
+    async def rethrow_nested(ctx: AsyncBeforeRequestContext[None]) -> None:
+        del ctx
+        err = HookFailedError(
+            "nested boom",
+            details={
+                "stage": "before_navigation",
+                "hook": "inner",
+                "label": "page",
+                "exception_type": "NavigationFailedError",
+                "exception_message": "inner nav",
+                "exception_stack": "",
+                "wrapped_code": "navigation_failed",
+            },
+        )
+        err.retryable = True
+        raise err
+
+    @crawl.before_request(labels=[page], name="rethrow_plain")
+    async def rethrow_plain(ctx: AsyncBeforeRequestContext[None]) -> None:
+        del ctx
+        err = HookFailedError(
+            "plain nested",
+            details={
+                "stage": "before_navigation",
+                "hook": "inner_plain",
+                "label": "page",
+                "exception_type": "ValueError",
+                "exception_message": "boom",
+                "exception_stack": "",
+                "wrapped_code": None,
+            },
+        )
+        err.retryable = True
+        raise err
+
+    @crawl.handle(page)
+    async def _handle(ctx: object) -> None:
+        del ctx
+
+    del mutate_dict, mutate_model, rethrow_nested, rethrow_plain, _handle
+
+    stream = _HookRegressionProbeStream()
+    async with async_connect_over(stream) as fh:
+        run = await fh.start_crawl(crawl, seeds=[seed("https://shop.test/1", page)])
+        await stream.all_done.wait()
+        await run.close()
+
+    assert stream.results["m-dict"]["result"] == {"record": {"sku": "d1", "price": 77}}
+    assert stream.results["s-dict"]["result"] == {}
+    assert stream.results["m-model"]["result"] == {"record": {"sku": "m1", "price": 88}}
+    nest_data = stream.results["h-nest"]["error"]["data"]
+    assert nest_data["code"] == "hook_failed"
+    assert nest_data["wrapped_code"] == "navigation_failed"
+    assert nest_data["retryable"] is True
+    plain_data = stream.results["h-plain"]["error"]["data"]
+    assert plain_data["code"] == "hook_failed"
+    assert plain_data["wrapped_code"] is None
+    unk_data = stream.results["h-unk"]["error"]["data"]
+    assert unk_data["code"] == "hook_failed"
+    assert unk_data["wrapped_code"] == "invalid_params"
+    assert unk_data["retryable"] is False

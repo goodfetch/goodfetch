@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import inspect
+import json
 import threading
 import weakref
 from collections.abc import Mapping
@@ -2568,7 +2569,9 @@ class AsyncCrawl(_Declaration):
     ) -> Any:
         """Declares an async `before_request` Hook, returning it unchanged.
 
-        Every Hook in code is a round trip per Crawl request counted in
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors. Every Hook in
+        code is a round trip per Crawl request counted in
         `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
         (10 s, settable per Label), and makes the Run non-detachable; a Script
         Hook in settings is the way down (ADR 0080). There is no `request_ended`
@@ -2630,7 +2633,11 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares an async `after_response` Hook, returning it unchanged."""
+        """Declares an async `after_response` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[
@@ -2676,7 +2683,11 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares an async `before_navigation` Hook, returning it unchanged."""
+        """Declares an async `before_navigation` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[AsyncPageHookContext[Any]], Awaitable[None]],
@@ -2718,7 +2729,11 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares an async `after_navigation` Hook, returning it unchanged."""
+        """Declares an async `after_navigation` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[AsyncPageHookContext[Any]], Awaitable[None]],
@@ -2760,7 +2775,11 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares an async `page_ready` Hook and returns it unchanged (ADR 0104)."""
+        """Declares an async `page_ready` Hook and returns it unchanged (ADR 0104).
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[AsyncPageHookContext[Any]], Awaitable[None]],
@@ -2806,7 +2825,11 @@ class AsyncCrawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares an async `before_record_commit` Hook, returning it unchanged."""
+        """Declares an async `before_record_commit` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[AsyncBeforeRecordCommitContext[Any]], Awaitable[Any]],
@@ -2881,7 +2904,9 @@ class Crawl(_Declaration):
     ) -> Any:
         """Declares a sync `before_request` Hook, returning it unchanged.
 
-        Every Hook in code is a round trip per Crawl request counted in
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors. Every Hook in
+        code is a round trip per Crawl request counted in
         `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
         (10 s, settable per Label), and makes the Run non-detachable; a Script
         Hook in settings is the way down (ADR 0080). There is no `request_ended`
@@ -2930,7 +2955,11 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares a sync `after_response` Hook, returning it unchanged."""
+        """Declares a sync `after_response` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[AfterResponseContext[Any]], ResponseChange | None],
@@ -2972,7 +3001,11 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares a sync `before_navigation` Hook, returning it unchanged."""
+        """Declares a sync `before_navigation` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[PageHookContext[Any]], None],
@@ -3014,7 +3047,11 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares a sync `after_navigation` Hook, returning it unchanged."""
+        """Declares a sync `after_navigation` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[PageHookContext[Any]], None],
@@ -3056,7 +3093,11 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares a sync `page_ready` Hook and returns it unchanged (ADR 0104)."""
+        """Declares a sync `page_ready` Hook and returns it unchanged (ADR 0104).
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[PageHookContext[Any]], None],
@@ -3101,7 +3142,11 @@ class Crawl(_Declaration):
         labels: Sequence[Label[Any]] | None = None,
         name: str | None = None,
     ) -> Any:
-        """Declares a sync `before_record_commit` Hook, returning it unchanged."""
+        """Declares a sync `before_record_commit` Hook, returning it unchanged.
+
+        Pass an explicit `name=...` so `hook_failed` details, the Run trace,
+        and `run_hook` identify the Hook stably across refactors.
+        """
 
         def attach(
             hook: Callable[[BeforeRecordCommitContext[Any]], Any],
@@ -3149,8 +3194,30 @@ def _dump_secret_header(value: object) -> dict[str, object] | None:
     return None
 
 
+def _serialize_hook_record(value: object) -> object:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", by_alias=True)
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    return value
+
+
+def _canonical_json(value: object) -> str | None:
+    try:
+        return json.dumps(value, sort_keys=True)
+    except TypeError:
+        return None
+
+
+def snapshot_hook_record(record: object) -> str | None:
+    """Captures canonical wire JSON of `record` before a Hook runs (ADR 0104)."""
+    if record is None:
+        return None
+    return _canonical_json(_serialize_hook_record(record))
+
+
 def encode_hook_result(
-    stage: str, returned: object, initial_record: object
+    stage: str, returned: object, initial_record_json: str | None
 ) -> dict[str, object]:
     """Encodes a Hook's returned value for `stage` into a wire `CrawlHookHandled`."""
     if returned is None:
@@ -3199,13 +3266,13 @@ def encode_hook_result(
             return {"body": base64.b64encode(body).decode("ascii")}
         return {}
     if stage == "before_record_commit":
-        if returned is initial_record:
+        serialized = _serialize_hook_record(returned)
+        if (
+            initial_record_json is not None
+            and _canonical_json(serialized) == initial_record_json
+        ):
             return {}
-        if isinstance(returned, BaseModel):
-            return {"record": returned.model_dump(mode="json", by_alias=True)}
-        if is_dataclass(returned) and not isinstance(returned, type):
-            return {"record": asdict(returned)}
-        return {"record": returned}
+        return {"record": serialized}
     return {}
 
 

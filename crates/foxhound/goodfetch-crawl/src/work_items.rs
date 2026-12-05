@@ -1656,28 +1656,21 @@ fn read_request_counts(connection: &Connection) -> rusqlite::Result<Vec<KindCoun
 /// per-reason drop counts when any exist.
 fn read_record_counts(connection: &Connection) -> rusqlite::Result<Vec<DatasetRecords>> {
     let mut drop_by_dataset: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-    let has_drop_table: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'record_drop_counts')",
-        )?
-        .query_row([], |row| row.get(0))?;
-    if has_drop_table {
-        let mut drops = connection.prepare_cached(
-            "SELECT dataset, reason, count FROM record_drop_counts WHERE count > 0 ORDER BY dataset, reason",
-        )?;
-        for row in drops.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                parse_u64(row, 2)?,
-            ))
-        })? {
-            let (dataset, reason, count) = row?;
-            drop_by_dataset
-                .entry(dataset)
-                .or_default()
-                .insert(reason, count);
-        }
+    let mut drops = connection.prepare_cached(
+        "SELECT dataset, reason, count FROM record_drop_counts WHERE count > 0 ORDER BY dataset, reason",
+    )?;
+    for row in drops.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            parse_u64(row, 2)?,
+        ))
+    })? {
+        let (dataset, reason, count) = row?;
+        drop_by_dataset
+            .entry(dataset)
+            .or_default()
+            .insert(reason, count);
     }
     connection
         .prepare_cached(

@@ -850,85 +850,59 @@ impl FetchTiers {
     /// returned `{ body }` (ADR 0104): on a served HTTP / `browser_fetch` /
     /// `discovered_api` / in-memory `light_browser` page, re-decodes and
     /// replaces the document and response bytes in place and returns the
-    /// updated [`PageFacts`]; on a live browser page, updates the main
-    /// frame's document content and any non-document response body.
+    /// updated [`PageFacts`]; on a live `browser` or `light_browser` page,
+    /// stores the replaced response bytes for `response.body` and updates the
+    /// main frame's document content unless the response is non-document.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before completion leaves a served page unchanged
+    /// and may leave a live browser page partially updated until its attempt
+    /// closes the page.
     pub async fn replace_body(
         &self,
         run: &Arc<BrowserRun>,
         page_id: &PageId,
+        request_id: Option<&str>,
         body: Vec<u8>,
     ) -> Option<PageFacts> {
         let body = bytes::Bytes::from(body);
         if let Some(page) = self.served.served_page(page_id) {
-            let hand_over = page.hand_over();
-            let (url, status, headers) = if let Some(response) = page.own_response() {
-                let url = Url::parse(&response.url)
-                    .or_else(|_| Url::parse(&page.document().url))
-                    .unwrap_or_else(|_| {
-                        Url::parse("http://localhost/").expect("invariant: valid fallback URL")
-                    });
-                let mut hdrs = crate::headers::Headers::new();
-                for (name, value) in &response.headers {
-                    hdrs.push(name.clone(), value.clone());
-                }
-                (url, response.status, hdrs)
-            } else {
-                let url = Url::parse(&page.document().url).unwrap_or_else(|_| {
-                    Url::parse("http://localhost/").expect("invariant: valid fallback URL")
-                });
-                (url, page.status(), crate::headers::Headers::new())
-            };
-            let fetched = crate::driver::Fetched {
-                url,
-                status,
-                headers,
-                body: body.clone(),
-                unaccepted: None,
-                certificate_exception: None,
-                origin: None,
-                forwarded: false,
-                text: None,
-                pass: None,
-            };
-            let ahead = self.read_ahead(run, hand_over).await;
-            let decoding = Decoding::of(
-                &run.identity,
-                &fetched,
-                (hand_over.encoding, &hand_over.untouched, None),
-            );
-            let opened = if decoding.on_pool(&ahead) {
-                let reading = Arc::clone(run);
-                let extractor = hand_over.extractor;
-                let readers = Arc::clone(&hand_over.untouched);
-                run.identity
-                    .owner()
-                    .analysis(run.identity.metrics().counted_work(), move || {
-                        decoding.finish_for_serve(
-                            &reading,
-                            &fetched,
-                            extractor,
-                            &readers,
-                            Some(&ahead),
-                        )
-                    })
-                    .await
-            } else {
-                decoding.finish_for_serve(
-                    run,
-                    &fetched,
-                    hand_over.extractor,
-                    &hand_over.untouched,
-                    None,
-                )
-            };
-            self.served.replace_body(page_id, opened, body);
-            return self.served.facts(page_id);
+            return self.replace_served_body(run, page_id, &page, body).await;
         }
-        self.served
-            .replace_browser_not_document_body(page_id, body.clone());
+        if self
+            .served
+            .replace_browser_not_document_body(page_id, body.clone())
+        {
+            return None;
+        }
+        if self.served.is_light_page(page_id) {
+            if let Some(request_id) = request_id {
+                match run.files.store_body(body.clone()).await {
+                    Ok(stored) => {
+                        self.served
+                            .keep_light_body(page_id, request_id.to_owned(), stored);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            page_id = %page_id.0,
+                            %error,
+                            "after_response hook body replacement failed to store light_browser body"
+                        );
+                    }
+                }
+            }
+        } else if let Some(request_id) = request_id {
+            self.served.replace_browser_body(
+                page_id,
+                request_id.to_owned(),
+                body.clone(),
+                Arc::clone(run),
+            );
+        }
         if let Some(browser) = self.served.browser() {
             let html = String::from_utf8_lossy(&body).into_owned();
-            let _ = browser
+            if let Err(error) = browser
                 .read(
                     page_id,
                     "(html) => { document.open(); document.write(html); document.close(); return true; }",
@@ -936,9 +910,83 @@ impl FetchTiers {
                     CosmeticSelectors::Omit,
                     "crawl_hook.handle",
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    page_id = %page_id.0,
+                    code = error.code(),
+                    message = error.message(),
+                    "after_response hook body replacement failed to update browser document"
+                );
+            }
         }
         None
+    }
+
+    async fn replace_served_body(
+        &self,
+        run: &Arc<BrowserRun>,
+        page_id: &PageId,
+        page: &served::ServedPage,
+        body: bytes::Bytes,
+    ) -> Option<PageFacts> {
+        let hand_over = page.hand_over();
+        let (url, status, headers) = if let Some(response) = page.own_response() {
+            let url = Url::parse(&response.url)
+                .or_else(|_| Url::parse(&page.document().url))
+                .unwrap_or_else(|_| {
+                    Url::parse("http://localhost/").expect("invariant: valid fallback URL")
+                });
+            let mut hdrs = crate::headers::Headers::new();
+            for (name, value) in &response.headers {
+                hdrs.push(name.clone(), value.clone());
+            }
+            (url, response.status, hdrs)
+        } else {
+            let url = Url::parse(&page.document().url).unwrap_or_else(|_| {
+                Url::parse("http://localhost/").expect("invariant: valid fallback URL")
+            });
+            (url, page.status(), crate::headers::Headers::new())
+        };
+        let fetched = crate::driver::Fetched {
+            url,
+            status,
+            headers,
+            body: body.clone(),
+            unaccepted: None,
+            certificate_exception: None,
+            origin: None,
+            forwarded: false,
+            text: None,
+            pass: None,
+        };
+        let ahead = self.read_ahead(run, hand_over).await;
+        let decoding = Decoding::of(
+            &run.identity,
+            &fetched,
+            (hand_over.encoding, &hand_over.untouched, None),
+        );
+        let opened = if decoding.on_pool(&ahead) {
+            let reading = Arc::clone(run);
+            let extractor = hand_over.extractor;
+            let readers = Arc::clone(&hand_over.untouched);
+            run.identity
+                .owner()
+                .analysis(run.identity.metrics().counted_work(), move || {
+                    decoding.finish_for_serve(&reading, &fetched, extractor, &readers, Some(&ahead))
+                })
+                .await
+        } else {
+            decoding.finish_for_serve(
+                run,
+                &fetched,
+                hand_over.extractor,
+                &hand_over.untouched,
+                None,
+            )
+        };
+        self.served.replace_body(page_id, opened, body);
+        self.served.facts(page_id)
     }
 
     /// What the served page `page_id` teaches the Frontier (ADRs 0005 and

@@ -34,6 +34,7 @@ import {
   openEngine,
   openOver,
   refuseHandlersOnEdge,
+  toWire,
   type ClientConnection,
   type Transport,
   warnEntry,
@@ -216,14 +217,18 @@ export class Foxhound implements Connection {
       ),
     );
     connection.serve("crawl_hook.handle", async (params, signal) =>
-      this.#handleHook(
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the engine's requests are not validated beyond `hello`'s protocol version (STYLE.md): `crawl_hook.handle` carries its params as the catalog types them, read in camelCase.
-        fromWire(
-          params,
-          { type: "CrawlHookHandleParams" satisfies FoxhoundWireType },
-          foxhoundWire.types,
-        ) as CrawlHookHandleParams,
-        signal,
+      toWire(
+        await this.#handleHook(
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the engine's requests are not validated beyond `hello`'s protocol version (STYLE.md): `crawl_hook.handle` carries its params as the catalog types them, read in camelCase.
+          fromWire(
+            params,
+            { type: "CrawlHookHandleParams" satisfies FoxhoundWireType },
+            foxhoundWire.types,
+          ) as CrawlHookHandleParams,
+          signal,
+        ),
+        { type: "CrawlHookHandled" satisfies FoxhoundWireType },
+        foxhoundWire.types,
       ),
     );
     holdInRealm(this);

@@ -6,6 +6,7 @@
 import {
   fromWire,
   openWorkerConnection,
+  toWire,
   type ClientConnection,
 } from "@goodfetch/collie-client/runtime";
 import { Crawl } from "./crawl.ts";
@@ -141,15 +142,19 @@ async function serveRun(runId: string): Promise<void> {
     ),
   );
   connection.serve("crawl_hook.handle", async (params, signal) =>
-    handleHook(
-      run,
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine requests are not validated beyond `hello`'s protocol version (STYLE.md).
-      fromWire(
-        params,
-        { type: "CrawlHookHandleParams" satisfies FoxhoundWireType },
-        foxhoundWire.types,
-      ) as CrawlHookHandleParams,
-      signal,
+    toWire(
+      await handleHook(
+        run,
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine requests are not validated beyond `hello`'s protocol version (STYLE.md).
+        fromWire(
+          params,
+          { type: "CrawlHookHandleParams" satisfies FoxhoundWireType },
+          foxhoundWire.types,
+        ) as CrawlHookHandleParams,
+        signal,
+      ),
+      { type: "CrawlHookHandled" satisfies FoxhoundWireType },
+      foxhoundWire.types,
     ),
   );
 

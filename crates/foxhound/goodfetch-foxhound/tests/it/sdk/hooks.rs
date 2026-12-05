@@ -871,11 +871,29 @@ fn after_response_replaces_body_blocks_and_retries() {
         let block_lbl = crawl.label::<()>("block_lbl").unwrap();
         let retry_lbl = crawl.label::<()>("retry_lbl").unwrap();
 
+        let replaced_html = "<html><body><h1>Hook Replaced Body</h1></body></html>";
         crawl
-            .after_response(HookOn::from(&replace).named("replace_body"), |_ctx| async {
-                Ok(ResponseChange::none()
-                    .body("<html><body><h1>Hook Replaced Body</h1></body></html>"))
-            })
+            .after_response(
+                HookOn::from(&replace).named("replace_body"),
+                move |_ctx| async move { Ok(ResponseChange::none().body(replaced_html)) },
+            )
+            .unwrap();
+
+        let chained_obs = Arc::new(Mutex::new(None));
+        let chained_obs_clone = Arc::clone(&chained_obs);
+        crawl
+            .after_response(
+                HookOn::from(&replace).named("observe_replaced"),
+                move |ctx| {
+                    let chained_obs_clone = Arc::clone(&chained_obs_clone);
+                    async move {
+                        let cl = ctx.response().headers().get("content-length").cloned();
+                        let body = ctx.response().text().await?;
+                        *chained_obs_clone.lock().unwrap() = Some((cl, body));
+                        Ok(ResponseChange::none())
+                    }
+                },
+            )
             .unwrap();
 
         crawl
@@ -959,6 +977,13 @@ fn after_response_replaces_body_blocks_and_retries() {
                 .as_deref()
                 .is_some_and(|html| html.contains("<h1>Hook Replaced Body</h1>"))
         );
+        let (seen_cl, seen_body) = chained_obs
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("second after_response hook ran");
+        assert_eq!(seen_cl.as_deref(), Some("53"));
+        assert_eq!(seen_body, replaced_html);
         assert_eq!(*retry_attempts.lock().unwrap(), vec![1, 2]);
 
         let outcomes: Vec<_> = run.outcomes().try_collect().await.unwrap();
@@ -1475,13 +1500,26 @@ fn hook_past_label_timeout_hook_fails_deadline_exceeded_naming_setting() {
                 ))
                 .unwrap();
         let attempts = Arc::new(AtomicU32::new(0));
+        let cancelled_early = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let calls = Arc::clone(&attempts);
+        let cancelled_flag = Arc::clone(&cancelled_early);
         crawl
             .before_request(HookOn::labels([&tight]).named("slow_hook"), move |_| {
                 let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let cancelled_flag = Arc::clone(&cancelled_flag);
                 async move {
                     if n == 1 {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        struct DropGuard(Arc<std::sync::atomic::AtomicBool>, bool);
+                        impl Drop for DropGuard {
+                            fn drop(&mut self) {
+                                if !self.1 {
+                                    self.0.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        let mut guard = DropGuard(cancelled_flag, false);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        guard.1 = true;
                     }
                     Ok(RequestChange::none())
                 }
@@ -1515,6 +1553,10 @@ fn hook_past_label_timeout_hook_fails_deadline_exceeded_naming_setting() {
         assert_eq!(first_err.code, "deadline_exceeded");
         assert_eq!(first_err.details["limit"]["key"], "timeout.hook");
         assert_eq!(first_err.details["limit"]["value"], 150);
+        assert!(
+            cancelled_early.load(Ordering::SeqCst),
+            "timed-out Rust hook future must be dropped on $/cancel"
+        );
 
         foxhound.close().await.unwrap();
     });

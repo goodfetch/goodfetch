@@ -917,7 +917,7 @@ export class CrawlRun extends Run {
       throw new HookEndingSignal();
     };
     let returned: unknown;
-    let initialRecord: unknown;
+    let initialRecordJson: string | undefined;
     try {
       const signal = AbortSignal.any([attempt.signal, served]);
       const requestPayload = await readPayload(crawl, label, request.crawlRequest.payload);
@@ -928,12 +928,14 @@ export class CrawlRun extends Run {
         signal,
         endHook,
       );
-      initialRecord = record;
+      initialRecordJson =
+        request.stage === "before_record_commit" ? canonicalJson(record) : undefined;
       returned = await declared.fn(context);
-    } catch (error) {
-      if (error instanceof HookEndingSignal && hookEnding !== undefined) {
+      if (hookEnding !== undefined) {
         return { ending: hookEnding };
       }
+      return encodeHookResult(request.stage, returned, initialRecordJson);
+    } catch (error) {
       if (hookEnding !== undefined) {
         return { ending: hookEnding };
       }
@@ -949,10 +951,6 @@ export class CrawlRun extends Run {
       if (!attempt.signal.aborted) attempt.abort(attemptEnded(finishReason));
       this.#attempts.delete(attempt);
     }
-    if (hookEnding !== undefined) {
-      return { ending: hookEnding };
-    }
-    return encodeHookResult(request.stage, returned, initialRecord);
   }
 
   async #hookContextOf(
@@ -1049,14 +1047,21 @@ export class CrawlRun extends Run {
         return { context: ctx, record };
       }
       default: {
-        const ctx: BeforeRequestContext = {
-          request: crawlRequest,
-          run,
-          tier,
-          previousError: request.previousError ?? null,
-          skip: (message: string): never => endHook({ kind: "skip", message }, "skipped"),
-        };
-        return { context: ctx };
+        const stage = String(request.stage);
+        throw new ProgramError(`Unsupported Hook stage \`${stage}\`.`, {
+          code: "hook_failed",
+          group: "program",
+          retryable: false,
+          details: {
+            stage,
+            hook: request.hook,
+            label: request.crawlRequest.label,
+            exception_type: "HookFailedError",
+            exception_message: `Unsupported Hook stage \`${stage}\`.`,
+            exception_stack: "",
+            wrapped_code: "invalid_params",
+          },
+        });
       }
     }
   }
@@ -1433,7 +1438,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function encodeHookResult(
   stage: CrawlHookHandleParams["stage"],
   returned: unknown,
-  initialRecord: unknown,
+  initialRecordJson: string | undefined,
 ): CrawlHookHandled {
   if (returned === undefined) return {};
   if (stage === "before_request") {
@@ -1492,10 +1497,35 @@ function encodeHookResult(
     return {};
   }
   if (stage === "before_record_commit") {
-    if (returned === initialRecord || !isPlainRecord(returned)) return {};
+    if (!isPlainRecord(returned)) {
+      throw new TypeError("beforeRecordCommit Hook must return a record object.");
+    }
+    if (initialRecordJson !== undefined && canonicalJson(returned) === initialRecordJson) {
+      return {};
+    }
     return { record: returned };
   }
   return {};
+}
+
+/** Deterministic JSON string with sorted object keys for comparing Record payloads. */
+function canonicalJson(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  return JSON.stringify(canonicalValue(value));
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalValue);
+  }
+  if (isPlainRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).toSorted()) {
+      sorted[key] = canonicalValue(value[key]);
+    }
+    return sorted;
+  }
+  return value;
 }
 
 /**
@@ -1504,7 +1534,18 @@ function encodeHookResult(
  * `wrapped_code` (`null` for the program's own exception).
  */
 function hookFailed(stage: string, hook: string, label: string, thrown: unknown): ProgramError {
-  const wrappedCode = thrown instanceof GoodfetchError ? thrown.code : null;
+  const isNestedHookFailed = thrown instanceof GoodfetchError && thrown.code === "hook_failed";
+  const innerWrapped =
+    isNestedHookFailed && typeof thrown.details?.wrapped_code === "string"
+      ? thrown.details.wrapped_code
+      : thrown instanceof HookFailedError && typeof thrown.typedDetails?.wrappedCode === "string"
+        ? thrown.typedDetails.wrappedCode
+        : null;
+  const wrappedCode = isNestedHookFailed
+    ? innerWrapped
+    : thrown instanceof GoodfetchError
+      ? thrown.code
+      : null;
   const { type, message } = thrownException(thrown);
   const stack = thrown instanceof Error ? (thrown.stack ?? "") : "";
   const header = message === "" ? type : `${type}: ${message}`;

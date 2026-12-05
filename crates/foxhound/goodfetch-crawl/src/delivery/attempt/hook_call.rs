@@ -334,11 +334,41 @@ async fn check_rewritten_url(
         method: request.method.clone(),
         body: None,
     };
-    match target.hand_over.of_run.hops.rewrite(hop).await {
+    let judged = target.hand_over.of_run.hops.rewrite(hop).await;
+    classify_rewrite_hop(judged, &parsed, target.run.identity().id(), &hook.name)
+}
+
+/// Maps a Frontier `hops.rewrite` result for a `before_request` URL rewrite,
+/// failing closed whenever the Run state cannot verify scope or domain policy.
+fn classify_rewrite_hop(
+    judged: Result<goodfetch_frontier::Hop, goodfetch_engine::run_state::RunStateError>,
+    parsed: &goodfetch_frontier::Url,
+    run_id: &RunId,
+    hook_name: &str,
+) -> Result<String, Answer> {
+    match judged {
         Ok(goodfetch_frontier::Hop::OutOfScope) => Err(Answer::Refused(SkipReason::OutOfScope)),
         Ok(goodfetch_frontier::Hop::DomainPolicy) => Err(Answer::Refused(SkipReason::DomainPolicy)),
-        Ok(goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate) | Err(_) => {
+        Ok(goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate) => {
             Ok(parsed.to_string())
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                %run_id,
+                hook = hook_name,
+                url = %parsed,
+                "before_request URL rewrite check failed; failing closed"
+            );
+            if matches!(
+                error,
+                goodfetch_engine::run_state::RunStateError::Closed
+                    | goodfetch_engine::run_state::RunStateError::Fenced { .. }
+            ) {
+                Err(Answer::LeaseEnded)
+            } else {
+                Err(Answer::Refused(SkipReason::DomainPolicy))
+            }
         }
     }
 }
@@ -589,14 +619,19 @@ pub(super) async fn after_response(
     }
     let (request, secret_headers) = effective_hook_request(target, before);
     let mut updated_facts: Option<PageFacts> = None;
+    let mut current_response = stage_ctx.response.cloned();
     for hook in hooks {
-        let handled = call_hook(target, hook, &request, &secret_headers, None, stage_ctx).await?;
+        let iter_ctx = StageContext {
+            response: current_response.as_ref(),
+            ..stage_ctx
+        };
+        let handled = call_hook(target, hook, &request, &secret_headers, None, iter_ctx).await?;
         if let Some(ending) = handled.ending {
             return Err(match ending {
                 CrawlHookEnding::Block { cause, message } => Answer::failed(blocked_in_hook(
                     &cause,
                     message,
-                    stage_ctx.response,
+                    current_response.as_ref(),
                     &request.url,
                 )),
                 CrawlHookEnding::Retry { message } => Answer::failed(retry_in_hook(&message)),
@@ -605,12 +640,24 @@ pub(super) async fn after_response(
         }
         if let Some(body) = handled.body
             && let Some(page_id) = stage_ctx.page_id
-            && let Some(facts) = target
-                .run
-                .replace_body(tiers, page_id, body.bytes().to_vec())
-                .await
         {
-            updated_facts = Some(facts);
+            let bytes = body.bytes().to_vec();
+            let new_len = bytes.len();
+            let request_id = current_response.as_ref().map(|r| r.request_id.as_str());
+            if let Some(facts) = target
+                .run
+                .replace_body(tiers, page_id, request_id, bytes)
+                .await
+            {
+                if let Some(response) = facts.response.clone() {
+                    current_response = Some(response);
+                }
+                updated_facts = Some(facts);
+            } else if let Some(response) = &mut current_response {
+                response
+                    .headers
+                    .insert("content-length".to_owned(), new_len.to_string());
+            }
         }
     }
     Ok(updated_facts)

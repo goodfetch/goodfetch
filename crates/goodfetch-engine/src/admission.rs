@@ -269,6 +269,14 @@ pub trait Gate: Send {
     /// A request of `key` it admitted ended at `now`, as `ended` says.
     fn ended(&mut self, key: &str, now: Instant, ended: Ended);
 
+    /// Records `ended` (delay, backoff or wait) on `key` without releasing an
+    /// in-flight slot on `key`, for a request admitted under another key whose
+    /// `before_request` Hook rewrote its URL across domains (ADR 0104).
+    /// Nothing by default.
+    fn record_ending(&mut self, key: &str, now: Instant, ended: Ended) {
+        let _ = (key, now, ended);
+    }
+
     /// Takes the waiting request `id` of `key` out of its queue, never to
     /// be admitted: its Run ended it before it was sent, such as a crawl
     /// request a learned rule merged. Nothing by default.
@@ -940,36 +948,60 @@ impl Admission {
             .and_then(Permit::send_at)
     }
 
-    /// A request it admitted, `id` of `key`, ended at `now`, as `ended`
+    /// A request it admitted, `id` of `key` (or rewritten to `effective_key`
+    /// by a `before_request` Hook, ADR 0104), ended at `now`, as `ended`
     /// says: its Permit goes back to the Politeness it shares, whose rule
-    /// says when its key may go again, for this Run and every other
+    /// says when its effective key may go again, for this Run and every other
     /// sharing it. A key it refuses ([`Admission::refuse`]) is not held
-    /// for it.
+    /// for it. When the request was rewritten across domains, `key`'s
+    /// admitted gate slot releases cleanly while delay, backoff and wakeups
+    /// apply to the rewritten domain key.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future may leave its Permit held until its Run ends.
-    pub async fn ended(&mut self, id: &str, key: &str, now: Instant, ended: Ended) {
-        let refused = self.refused_at(key, now).is_some();
+    pub async fn ended(
+        &mut self,
+        id: &str,
+        key: &str,
+        effective_key: Option<&str>,
+        now: Instant,
+        ended: Ended,
+    ) {
         let permit = self
             .shared
             .as_mut()
             .and_then(|shared| shared.permits.remove(id));
         let Some(permit) = permit else {
+            let target_key = effective_key.unwrap_or(key);
+            let refused = self.refused_at(target_key, now).is_some();
             let unpermitted = self
                 .shared
                 .as_mut()
                 .and_then(|shared| shared.unpermitted.as_mut())
                 .and_then(|unpermitted| unpermitted.remove(id))
                 .is_some();
-            self.gate
-                .ended(key, now, if refused { Ended::Done } else { ended });
-            // Its key's next request waited for it to end.
-            if unpermitted {
-                self.wake(Some(key));
+            if target_key == key {
+                self.gate
+                    .ended(key, now, if refused { Ended::Done } else { ended });
+                // Its key's next request waited for it to end.
+                if unpermitted {
+                    self.wake(Some(key));
+                }
+            } else {
+                self.gate.ended(key, now, Ended::Done);
+                if !refused && !matches!(ended, Ended::Done) {
+                    self.gate.record_ending(target_key, now, ended);
+                }
+                if unpermitted {
+                    self.wake(Some(key));
+                    self.wake(Some(target_key));
+                }
             }
             return;
         };
+        let target_key = permit.key().to_owned();
+        let refused = self.refused_at(&target_key, now).is_some();
         let wall = self.wall();
         let ending = match ended {
             Ended::Done => Ending::Done,
@@ -986,8 +1018,17 @@ impl Admission {
             Some(Ok(wait)) if !wait.is_zero() && !refused => Ended::Until(now + wait),
             _ => Ended::Done,
         };
-        self.gate.ended(key, now, local);
-        self.wake(Some(key));
+        if target_key == key {
+            self.gate.ended(key, now, local);
+            self.wake(Some(key));
+        } else {
+            self.gate.ended(key, now, Ended::Done);
+            self.wake(Some(key));
+            if !matches!(local, Ended::Done) {
+                self.gate.record_ending(&target_key, now, local);
+            }
+            self.wake(Some(&target_key));
+        }
     }
 
     /// Gives back every Permit it holds and withdraws its waiters, as its

@@ -106,6 +106,7 @@ from goodfetch_foxhound.crawl import (
     read_hook_record,
     read_record,
     retry_requested_error,
+    snapshot_hook_record,
 )
 from goodfetch_foxhound.export import AsyncExport, Export
 from goodfetch_foxhound.generated.errors import (
@@ -1088,7 +1089,7 @@ class AsyncCrawlRun(AsyncRun):
         ending = HookEnding()
         with attempt.scope:
             try:
-                returned, initial_record = await self._run_hook(
+                returned, initial_record_json = await self._run_hook(
                     crawl, hook, request, attempt, ending
                 )
             except HookEndedError:
@@ -1111,7 +1112,7 @@ class AsyncCrawlRun(AsyncRun):
                 ) from error
             if ending.wire is not None:
                 return {"ending": ending.wire}
-            return encode_hook_result(str(request.stage), returned, initial_record)
+            return encode_hook_result(str(request.stage), returned, initial_record_json)
         raise self._stopped()
 
     async def _run_hook(
@@ -1121,7 +1122,7 @@ class AsyncCrawlRun(AsyncRun):
         request: CrawlHookHandleParams,
         attempt: _Attempt,
         ending: HookEnding,
-    ) -> tuple[object, object]:
+    ) -> tuple[object, str | None]:
         """Builds the stage context and runs an async or sync Hook."""
         wire_req = request.crawl_request
         raw_body = (
@@ -1158,7 +1159,7 @@ class AsyncCrawlRun(AsyncRun):
             from_service_worker=False,
         )
         stage = request.stage
-        initial_record: object = None
+        initial_record_json: str | None = None
         if not isinstance(crawl, Crawl):
             store = self._attempt_key_value_store(kv_attempt)
             run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
@@ -1187,15 +1188,28 @@ class AsyncCrawlRun(AsyncRun):
                     if request.record is None
                     else read_hook_record(crawl, dataset_name, request.record.data)
                 )
+                initial_record_json = snapshot_hook_record(initial_record)
                 ctx = AsyncBeforeRecordCommitContext(
                     crawl_request, run, dataset_name, initial_record, ending
                 )
             else:
-                ctx = AsyncBeforeRequestContext(
-                    crawl_request, run, request.tier, request.previous_error, ending
+                message = f"unsupported Hook stage `{stage}`"
+                error = HookFailedError(
+                    message,
+                    details={
+                        "stage": stage,
+                        "hook": request.hook,
+                        "label": wire_req.label,
+                        "exception_type": "HookFailedError",
+                        "exception_message": message,
+                        "exception_stack": "",
+                        "wrapped_code": "invalid_params",
+                    },
                 )
+                error.retryable = False
+                raise error
             returned = await cast("Callable[[object], Awaitable[object]]", hook)(ctx)
-            return returned, initial_record
+            return returned, initial_record_json
         threaded = _threaded.get(self)
         if threaded is None:
             message = "invariant: a sync crawl's Run has its `CrawlRun`"
@@ -1230,19 +1244,32 @@ class AsyncCrawlRun(AsyncRun):
                 if request.record is None
                 else read_hook_record(crawl, dataset_name, request.record.data)
             )
+            initial_record_json = snapshot_hook_record(initial_record)
             sync_ctx = BeforeRecordCommitContext(
                 crawl_request, sync_run, dataset_name, initial_record, ending
             )
         else:
-            sync_ctx = BeforeRequestContext(
-                crawl_request, sync_run, request.tier, request.previous_error, ending
+            message = f"unsupported Hook stage `{stage}`"
+            error = HookFailedError(
+                message,
+                details={
+                    "stage": stage,
+                    "hook": request.hook,
+                    "label": wire_req.label,
+                    "exception_type": "HookFailedError",
+                    "exception_message": message,
+                    "exception_stack": "",
+                    "wrapped_code": "invalid_params",
+                },
             )
+            error.retryable = False
+            raise error
         attempt.calls = CallGroup(self._stopped)
         with attempt.calls.bound():
             returned = await anyio.to_thread.run_sync(
                 cast("Callable[[object], object]", hook), sync_ctx
             )
-        return returned, initial_record
+        return returned, initial_record_json
 
     async def _run_handler(
         self,
@@ -2581,7 +2608,17 @@ def _hook_failed(
     """The `hook_failed` of a Hook that raised `error` (ADRs 0079 and 0104)."""
     kind = type(error).__name__
     message = str(error)
-    wrapped_code = error.code if isinstance(error, GoodfetchError) else None
+    if isinstance(error, GoodfetchError) and error.code == "hook_failed":
+        inner = (
+            error.details.get("wrapped_code")
+            if isinstance(error.details, dict)
+            else None
+        )
+        wrapped_code: str | None = inner if isinstance(inner, str) else None
+    elif isinstance(error, GoodfetchError):
+        wrapped_code = error.code
+    else:
+        wrapped_code = None
     failed = HookFailedError(
         f"the `{stage}` Hook `{hook}` failed with {kind}: {message}",
         details={

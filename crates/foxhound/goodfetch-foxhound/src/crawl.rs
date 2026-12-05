@@ -702,12 +702,15 @@ impl<'a> Crawl<'a> {
             Arc::clone(declared),
         );
         let finisher = delivered.finisher();
-        let outcome = AssertUnwindSafe(async move { hook_fn(delivered)?.await })
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|panic| {
-                Err(Box::new(hook_panicked(&stage, &hook_name, &label, &*panic)) as BoxError)
-            });
+        let outcome = tokio::select! {
+            biased;
+            () = call.cancelled() => return,
+            outcome = AssertUnwindSafe(async move { hook_fn(delivered)?.await }).catch_unwind() => {
+                outcome.unwrap_or_else(|panic| {
+                    Err(Box::new(hook_panicked(&stage, &hook_name, &label, &*panic)) as BoxError)
+                })
+            }
+        };
         match finisher.resolve(outcome) {
             Ok(handled) => sent(call.answer(
                 serde_json::to_value(handled).expect("invariant: a Hook answer serializes"),

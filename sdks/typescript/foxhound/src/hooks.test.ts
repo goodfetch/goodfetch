@@ -702,4 +702,317 @@ describe("Crawl Hooks in code", () => {
       `);
     },
   );
+
+  test("beforeRequest sends secret_headers in snake_case on the wire", async () => {
+    const crawl = new Crawl();
+    const page = crawl.label("page");
+    crawl.beforeRequest(
+      () => ({
+        headers: {
+          "X-Plain": "ok",
+          "X-Secret-In-Headers": { form: "value", placeholder: "secret:hdr_tok" },
+        },
+        secretHeaders: {
+          "X-Api-Key": { form: "value", placeholder: "secret:api_key" },
+        },
+      }),
+      { labels: [page], name: "inject_secrets" },
+    );
+    crawl.handle(page, () => undefined);
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let buffer = "";
+    const wireReplies = new Map<string, unknown>();
+    let resolveDone: (() => void) | undefined;
+    const done = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+    const send = (msg: unknown): void => {
+      ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
+    };
+    const readable = new ReadableStream<Uint8Array>({
+      start(controller) {
+        ctrl = controller;
+      },
+    });
+    const writable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        buffer += decoder.decode(chunk, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.trim() === "") continue;
+          const parsed: unknown = JSON.parse(line);
+          if (!isRecord(parsed)) continue;
+          const id = parsed.id;
+          const method = parsed.method;
+          if (method === "hello") {
+            send({
+              jsonrpc: "2.0",
+              id,
+              result: { product: "foxhound", version: "0.1.0", protocol_version: "0.1" },
+            });
+          } else if (method === "crawl.start") {
+            send({ jsonrpc: "2.0", id, result: { run_id: "run-sec", lifecycle: "running" } });
+            send({
+              jsonrpc: "2.0",
+              id: "h-sec",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-sec",
+                hook: "inject_secrets",
+                stage: "before_request",
+                crawl_request: {
+                  id: "r1",
+                  url: "https://shop.test/1",
+                  label: "page",
+                  method: "GET",
+                },
+                attempt: 1,
+                lease_epoch: 1,
+              },
+            });
+          } else if (id === "h-sec") {
+            wireReplies.set("h-sec", parsed.result);
+            resolveDone?.();
+          } else if (method === "run.abort") {
+            send({ jsonrpc: "2.0", id, result: { run_id: "run-sec", lifecycle: "stopped" } });
+            ctrl?.close();
+          }
+        }
+      },
+    });
+
+    const fh = await connectOver({ readable, writable });
+    const run = await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
+    await done;
+    await run.close();
+    await fh.close();
+
+    expect(wireReplies.get("h-sec")).toEqual({
+      headers: { "X-Plain": "ok" },
+      secret_headers: {
+        "X-Secret-In-Headers": { form: "value", placeholder: "secret:hdr_tok" },
+        "X-Api-Key": { form: "value", placeholder: "secret:api_key" },
+      },
+    });
+  });
+
+  test("beforeRecordCommit preserves in-place mutations, omits unchanged, rejects non-objects, and hookFailed/unknown stage preserve error contract", async () => {
+    const crawl = new Crawl();
+    const page = crawl.label("page");
+    const items = crawl.dataset("items", {
+      schema: z.object({ sku: z.string(), price: z.number() }),
+    });
+    expect(items.name).toBe("items");
+
+    crawl.beforeRecordCommit(
+      (ctx) => {
+        if (!isRecord(ctx.record)) return ctx.record;
+        if (ctx.record.sku === "mutate") {
+          ctx.record.price = 99;
+          return ctx.record;
+        }
+        if (ctx.record.sku === "non_object") {
+          return 42;
+        }
+        return ctx.record;
+      },
+      { name: "curate" },
+    );
+    crawl.beforeRequest(
+      () => {
+        throw new HookFailedError("nested hook boom", {
+          details: {
+            stage: "before_navigation",
+            hook: "inner",
+            label: "page",
+            exception_type: "NavigationFailedError",
+            exception_message: "inner nav",
+            exception_stack: "",
+            wrapped_code: "navigation_failed",
+          },
+        });
+      },
+      { labels: [page], name: "rethrow_nested" },
+    );
+    crawl.beforeRequest(
+      () => {
+        throw new HookFailedError("plain nested boom", {
+          details: {
+            stage: "before_navigation",
+            hook: "inner_plain",
+            label: "page",
+            exception_type: "Error",
+            exception_message: "boom",
+            exception_stack: "",
+            wrapped_code: null,
+          },
+        });
+      },
+      { labels: [page], name: "rethrow_plain" },
+    );
+    crawl.handle(page, () => undefined);
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let buffer = "";
+    const results = new Map<string, Record<string, unknown>>();
+    const pending = new Set(["r-mut", "r-same", "r-bad", "h-nest", "h-plain", "h-unk"]);
+    let resolveDone: (() => void) | undefined;
+    const done = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+    const send = (msg: unknown): void => {
+      ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
+    };
+    const readable = new ReadableStream<Uint8Array>({
+      start(controller) {
+        ctrl = controller;
+      },
+    });
+    const writable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        buffer += decoder.decode(chunk, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.trim() === "") continue;
+          const parsed: unknown = JSON.parse(line);
+          if (!isRecord(parsed)) continue;
+          const id = parsed.id;
+          const method = parsed.method;
+          if (method === "hello") {
+            send({
+              jsonrpc: "2.0",
+              id,
+              result: { product: "foxhound", version: "0.1.0", protocol_version: "0.1" },
+            });
+          } else if (method === "crawl.start") {
+            send({ jsonrpc: "2.0", id, result: { run_id: "run-reg", lifecycle: "running" } });
+            const baseReq = {
+              id: "r1",
+              url: "https://shop.test/1",
+              label: "page",
+              method: "GET",
+            };
+            send({
+              jsonrpc: "2.0",
+              id: "r-mut",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "curate",
+                stage: "before_record_commit",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+                record: { dataset: "items", data: { sku: "mutate", price: 10 } },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: "r-same",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "curate",
+                stage: "before_record_commit",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+                record: { dataset: "items", data: { sku: "keep", price: 10 } },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: "r-bad",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "curate",
+                stage: "before_record_commit",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+                record: { dataset: "items", data: { sku: "non_object", price: 10 } },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: "h-nest",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "rethrow_nested",
+                stage: "before_request",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: "h-plain",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "rethrow_plain",
+                stage: "before_request",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: "h-unk",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "rethrow_plain",
+                stage: "future_stage",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+              },
+            });
+          } else if (typeof id === "string" && pending.has(id)) {
+            results.set(id, parsed);
+            pending.delete(id);
+            if (pending.size === 0) resolveDone?.();
+          } else if (method === "run.abort") {
+            send({ jsonrpc: "2.0", id, result: { run_id: "run-reg", lifecycle: "stopped" } });
+            ctrl?.close();
+          }
+        }
+      },
+    });
+
+    const fh = await connectOver({ readable, writable });
+    const run = await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
+    await done;
+    await run.close();
+    await fh.close();
+
+    const errorDataOf = (id: string): Record<string, unknown> | undefined => {
+      const err = results.get(id)?.error;
+      if (!isRecord(err) || !isRecord(err.data)) return undefined;
+      return err.data;
+    };
+
+    expect(results.get("r-mut")?.result).toEqual({ record: { sku: "mutate", price: 99 } });
+    expect(results.get("r-same")?.result).toEqual({});
+    expect(errorDataOf("r-bad")?.code).toBe("hook_failed");
+    expect(errorDataOf("h-nest")?.code).toBe("hook_failed");
+    expect(errorDataOf("h-nest")?.wrapped_code).toBe("navigation_failed");
+    expect(errorDataOf("h-plain")?.code).toBe("hook_failed");
+    expect(errorDataOf("h-plain")?.wrapped_code).toBeNull();
+    expect(errorDataOf("h-unk")?.code).toBe("hook_failed");
+    expect(errorDataOf("h-unk")?.wrapped_code).toBe("invalid_params");
+    expect(errorDataOf("h-unk")?.retryable).toBe(false);
+  });
 });

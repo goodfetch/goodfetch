@@ -273,7 +273,25 @@ fn validate_refuses_duplicate_names_empty_scopes_and_unknown_handles() {
     );
     let mut bad_ds = hook("bad_ds", CrawlHookStage::BeforeRecordCommit, None);
     bad_ds.datasets = Some(vec!["ghost".to_owned()]);
-    assert_eq!(check(&[bad_ds]).unwrap_err().code(), "dataset_unknown");
+    assert_eq!(
+        check(&[bad_ds.clone()]).unwrap_err().code(),
+        "dataset_unknown"
+    );
+    // Even when a crawl declares zero Datasets, scoping a Hook to a Dataset
+    // must fail `dataset_unknown` (never skip validation).
+    let no_datasets = goodfetch_dataset::Datasets::declare(&[]).unwrap();
+    assert_eq!(
+        super::validate(
+            &[bad_ds],
+            &declared_labels,
+            &no_datasets,
+            &label_settings,
+            &run_settings,
+        )
+        .unwrap_err()
+        .code(),
+        "dataset_unknown"
+    );
 }
 
 #[test]

@@ -486,9 +486,10 @@ impl CrawlRun {
         &'a self,
         tiers: &'a FetchTiers,
         page_id: &'a PageId,
+        request_id: Option<&'a str>,
         body: Vec<u8>,
     ) -> impl Future<Output = Option<goodfetch_fetch_tier::PageFacts>> + 'a {
-        tiers.replace_body(&self.browser, page_id, body)
+        tiers.replace_body(&self.browser, page_id, request_id, body)
     }
 
     /// Opens a light-browser page on `tiers` for this Run.

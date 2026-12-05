@@ -2818,6 +2818,7 @@ async fn warn_domains_behind(
 struct Settling {
     server: usize,
     waiting: Waiting,
+    domain_key: Option<String>,
     domain: Ended,
     held: Option<SystemTime>,
 }
@@ -3549,6 +3550,7 @@ fn scored(
         settlings.push(Settling {
             server: attempt.server,
             waiting,
+            domain_key: attempt.domain_key.clone(),
             domain,
             held,
         });
@@ -3575,20 +3577,23 @@ async fn returned(
     for (settling, again) in settled {
         let Settling {
             waiting,
+            domain_key,
             domain,
             held,
             ..
         } = settling;
+        let effective_key = domain_key.as_deref().unwrap_or(&waiting.key);
         if let Some(asked) = held {
             let clock = run.identity().clock();
             if let Ok(wait) = asked.duration_since(clock.wall()) {
-                admission.refuse(&waiting.key, clock.now() + wait, asked);
+                admission.refuse(effective_key, clock.now() + wait, asked);
             }
         }
         admission
             .ended(
                 &waiting.id,
                 &waiting.key,
+                domain_key.as_deref(),
                 run.identity().clock().now(),
                 domain,
             )
@@ -3858,7 +3863,7 @@ async fn admit(
             .any(|drawn| drawn.leased.crawl_request.id == *id)
             && !pooled.state.waits_to_draw(id)
         {
-            admission.ended(id, key, now, Ended::Done).await;
+            admission.ended(id, key, None, now, Ended::Done).await;
         }
     }
     for key in drained {

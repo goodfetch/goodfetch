@@ -351,7 +351,11 @@ pub(super) fn on_browser(
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let (held_not_document, kept_responses) = tiers.browser_page_state(page_id)?.into_parts();
+    let super::served::BrowserPageState {
+        not_document: held_not_document,
+        replaced_body,
+        kept_responses,
+    } = tiers.browser_page_state(page_id)?;
     if let Some(held) = held_not_document {
         if Row::of(operation).is_some_and(Row::reads_document) {
             return Some(ready(Err(not_document(held.content_type(), operation))));
@@ -370,6 +374,21 @@ pub(super) fn on_browser(
                 Ok(encoded(&stored))
             }));
         }
+    }
+    if operation == RESPONSE_BODY.name
+        && let Some(replaced) = replaced_body
+        && let Some(asked) = read::<ResponseBodyParams>(params)
+        && replaced.matches_request(&asked.request_id)
+    {
+        let (run, request_id, body) = replaced.into_store_parts();
+        return Some(Box::pin(async move {
+            let stored = run
+                .files
+                .store_body(body)
+                .await
+                .map_err(|error| failed(&request_id, &error))?;
+            Ok(encoded(&stored))
+        }));
     }
     if operation == RESPONSE_BODY.name
         && let Some((kept, run)) = kept_responses

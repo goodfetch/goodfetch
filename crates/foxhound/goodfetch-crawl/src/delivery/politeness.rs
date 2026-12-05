@@ -161,7 +161,7 @@ pub(super) async fn end_unsent(
     for (admitted, _) in refused {
         record_outcome(run, RESPONSE_UNAVAILABLE.name);
         admission
-            .ended(&admitted.id, &admitted.key, now, Ended::Done)
+            .ended(&admitted.id, &admitted.key, None, now, Ended::Done)
             .await;
     }
     Ok(ended)

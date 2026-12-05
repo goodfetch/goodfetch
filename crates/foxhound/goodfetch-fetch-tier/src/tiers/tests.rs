@@ -2288,3 +2288,208 @@ fn browser_signature_enforces_max_body_size_under_all_bodies() {
         live_wait.finish().await;
     });
 }
+
+struct RecordingReadPages(Arc<crate::sync::Mutex<Vec<serde_json::Value>>>);
+
+impl goodfetch_page::page_value::BrowserPages for RecordingReadPages {
+    fn open<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _own: goodfetch_page::page_value::OwnFetch<'a>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        unreachable!("not called by replace_body test")
+    }
+    fn close<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+    ) -> goodfetch_page::page_value::Opening<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+    fn document_request<'a>(
+        &'a self,
+        _run: &'a goodfetch_engine::run_identity::RunIdentity,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            Option<goodfetch_page::document_request::DocumentRequest>,
+            goodfetch_page::document_request::Unread,
+        >,
+    > {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+    fn certificate_exception<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _host: &'a str,
+    ) -> goodfetch_page::page_value::Opening<'a, Option<goodfetch_engine::tls::ExceptionUsed>> {
+        Box::pin(std::future::ready(None))
+    }
+    fn retire<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_protocol::page::SessionId,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<'a, Result<(), goodfetch_engine::CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn fetch<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _value: goodfetch_page::page_value::PageValue,
+        request: &'a goodfetch_page::page_value::EngineFetch,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_page::page_value::EngineFetched, goodfetch_engine::CallError>,
+    > {
+        let url = request.url.clone();
+        Box::pin(std::future::ready(Ok(
+            goodfetch_page::page_value::EngineFetched {
+                url,
+                status: 200,
+                headers: Vec::new(),
+                body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
+                forwarded: false,
+            },
+        )))
+    }
+    fn read<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _function: &'static str,
+        argument: serde_json::Value,
+        _cosmetic: goodfetch_page::page_value::CosmeticSelectors,
+        _operation: &'static str,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<Option<serde_json::Value>, goodfetch_engine::CallError>,
+    > {
+        self.0.lock().push(argument);
+        Box::pin(std::future::ready(Ok(Some(serde_json::Value::Bool(true)))))
+    }
+    fn formats<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _request: goodfetch_protocol::page::FormatsRequest,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_protocol::page::PageFormats, goodfetch_engine::CallError>,
+    > {
+        unreachable!("not called by replace_body test")
+    }
+    fn served_formats<'a>(
+        &'a self,
+        _run: &'a goodfetch_page::BrowserRun,
+        _request: goodfetch_protocol::page::FormatsRequest,
+        _label: Option<crate::BuiltIn>,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Option<Arc<dyn goodfetch_page::page_value::ServedFormatsAhead>>,
+    > {
+        Box::pin(std::future::ready(None))
+    }
+    fn prepare_served_formats(&self, _run: &goodfetch_page::BrowserRun) {}
+    fn classify(
+        &self,
+        _response: &goodfetch_protocol::page::PageResponse,
+        _markup: &str,
+    ) -> Option<goodfetch_page::blocks::Block> {
+        None
+    }
+}
+
+/// Regression for `after_response` `{ body }` on live browser pages:
+/// - Document pages update the DOM via `document.write` AND serve the
+///   replaced bytes from `response.body`.
+/// - Non-document/binary pages update the stored bytes for `response.body`
+///   and skip `document.write`.
+#[test]
+fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_document() {
+    use goodfetch_page::page_value::HandlerPages as _;
+    use goodfetch_protocol::page::PageId;
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let live = LiveRun::start().await;
+        let reads = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let tiers = super::FetchTiers::new();
+        tiers.opened(Arc::new(RecordingReadPages(Arc::clone(&reads))));
+
+        let doc_page = PageId("doc-page".to_owned());
+        let html = b"<html><body>replaced</body></html>";
+        tiers
+            .replace_body(&live.browser, &doc_page, Some("req-doc"), html.to_vec())
+            .await;
+        assert_eq!(reads.lock().len(), 1);
+        assert_eq!(
+            reads.lock()[0],
+            serde_json::json!("<html><body>replaced</body></html>")
+        );
+        let doc_state = tiers
+            .served
+            .browser_page_state(&doc_page)
+            .expect("replaced browser page state present");
+        let replaced = doc_state
+            .replaced_body
+            .expect("replaced_body recorded for live browser document page");
+        assert!(replaced.matches_request("req-doc"));
+        let (_, req_id, stored_bytes) = replaced.into_store_parts();
+        assert_eq!(req_id, "req-doc");
+        assert_eq!(stored_bytes.as_ref(), html);
+
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-bin", 1, lease);
+        let _attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let bin_page = PageId("bin-page".to_owned());
+        tiers.served.learn_browser_not_document(
+            &hand_over,
+            &bin_page,
+            "application/octet-stream".to_owned(),
+            "req-bin".to_owned(),
+            bytes::Bytes::from_static(b"orig"),
+            Arc::clone(&live.browser),
+        );
+        let replacement = vec![0xFF, 0x00, 0x42];
+        tiers
+            .replace_body(
+                &live.browser,
+                &bin_page,
+                Some("req-bin"),
+                replacement.clone(),
+            )
+            .await;
+        assert_eq!(
+            reads.lock().len(),
+            1,
+            "non-document browser page must NOT run document.write"
+        );
+        let bin_state = tiers
+            .served
+            .browser_page_state(&bin_page)
+            .expect("non-document browser page state present");
+        let not_doc = bin_state
+            .not_document
+            .expect("not_document state preserved");
+        assert!(not_doc.matches_request("req-bin"));
+        let (_, bin_req_id, bin_bytes) = not_doc.into_store_parts();
+        assert_eq!(bin_req_id, "req-bin");
+        assert_eq!(bin_bytes.as_ref(), replacement.as_slice());
+
+        live.finish().await;
+    });
+}

@@ -155,21 +155,19 @@ fn validate_hook_scopes(
                 ),
             ));
         }
-        if !declared_datasets.is_empty() {
-            for dataset in scoped_datasets {
-                if !declared_datasets.iter().any(|known| known == dataset) {
-                    return Err(CallError::new(
-                        &DATASET_UNKNOWN,
-                        format!(
-                            "The Hook `{}` scopes to Dataset `{dataset}`, which this crawl does not declare.",
-                            hook.name
-                        ),
-                        &DatasetUnknownDetails {
-                            dataset: dataset.clone(),
-                            declared: declared_datasets.to_vec(),
-                        },
-                    ));
-                }
+        for dataset in scoped_datasets {
+            if !declared_datasets.iter().any(|known| known == dataset) {
+                return Err(CallError::new(
+                    &DATASET_UNKNOWN,
+                    format!(
+                        "The Hook `{}` scopes to Dataset `{dataset}`, which this crawl does not declare.",
+                        hook.name
+                    ),
+                    &DatasetUnknownDetails {
+                        dataset: dataset.clone(),
+                        declared: declared_datasets.to_vec(),
+                    },
+                ));
             }
         }
     }

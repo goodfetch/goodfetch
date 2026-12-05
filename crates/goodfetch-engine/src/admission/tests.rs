@@ -628,6 +628,7 @@ fn a_key_its_run_refuses_ends_its_requests_unsent_until_the_moment_however_late(
             .ended(
                 &first.id,
                 "shop.test",
+                None,
                 now,
                 Ended::BackOff(Some(now + Duration::from_secs(2))),
             )
@@ -705,7 +706,7 @@ fn a_run_whose_grant_fills_its_keys_concurrency_keeps_its_turn_and_asks_nothing_
         admission.wake(Some("shop.test"));
         let woken_in_flight = admission.admit(now).await.map(|admitted| admitted.id);
         admission
-            .ended(&first.id, "shop.test", now, Ended::Done)
+            .ended(&first.id, "shop.test", None, now, Ended::Done)
             .await;
         let next = admission.admit(now).await.map(|admitted| admitted.id);
         let holds: Vec<Held> = holds.lock().iter().map(|(_, held)| *held).collect();
@@ -777,7 +778,9 @@ fn a_run_whose_own_request_fills_its_key_keeps_its_turn_ahead_of_a_later_waiter(
         let one = first.admit(now).await.unwrap();
         let first_waits = first.admit(now).await.map(|admitted| admitted.id);
         let second_waits = second.admit(now).await.map(|admitted| admitted.id);
-        first.ended(&one.id, "shop.test", now, Ended::Done).await;
+        first
+            .ended(&one.id, "shop.test", None, now, Ended::Done)
+            .await;
         let first_next = first.admit(now).await.map(|admitted| admitted.id);
         second.wake(Some("shop.test"));
         let second_next = second.admit(now).await.map(|admitted| admitted.id);
@@ -852,7 +855,7 @@ fn a_run_with_before_request_hooks_takes_each_permit_after_its_hooks() {
         let three = plain.admit(now).await.map(|admitted| admitted.id);
         let mut waits = hooked.permit("1", "shop.test", now).await;
         let waited = answered(&waits, now);
-        plain.ended("3", "shop.test", now, Ended::Done).await;
+        plain.ended("3", "shop.test", None, now, Ended::Done).await;
         let woken = match &mut waits {
             PermitAnswer::Wait {
                 wakes: Some(wakes), ..
@@ -861,7 +864,7 @@ fn a_run_with_before_request_hooks_takes_each_permit_after_its_hooks() {
         };
         let granted = answered(&hooked.permit("1", "shop.test", now).await, now);
         let still = hooked.admit(now).await.map(|admitted| admitted.id);
-        hooked.ended("1", "shop.test", now, Ended::Done).await;
+        hooked.ended("1", "shop.test", None, now, Ended::Done).await;
         let next = hooked.admit(now).await.map(|admitted| admitted.id);
         ([one, two, three, still, next], [waited, granted], woken)
     });
@@ -880,4 +883,184 @@ fn a_run_with_before_request_hooks_takes_each_permit_after_its_hooks() {
             Some("shop.test".to_owned()),
         )
     );
+}
+
+struct RecordingGate {
+    waiting: std::collections::VecDeque<(&'static str, &'static str)>,
+    rule: SharedRule,
+    ended_calls: Arc<Mutex<Vec<(String, bool)>>>,
+    recorded_endings: Arc<Mutex<Vec<(String, bool)>>>,
+}
+
+impl Gate for RecordingGate {
+    fn key(&self, url: &str) -> String {
+        url.to_owned()
+    }
+    fn keys(&self) -> Keys {
+        Keys::new(ToOwned::to_owned)
+    }
+    fn bound(&self) -> usize {
+        4
+    }
+    fn enqueue(&mut self, _: Waiting) -> bool {
+        false
+    }
+    fn ready_at(&self, now: Instant) -> Option<Instant> {
+        self.waiting.front().map(|_| now)
+    }
+    fn admit(&mut self, _: Instant) -> Option<Admitted> {
+        let (id, key) = self.waiting.pop_front()?;
+        Some(Admitted {
+            id: id.to_owned(),
+            key: key.to_owned(),
+            drained: self.waiting.is_empty(),
+            refused_until: None,
+        })
+    }
+    fn next_key(&self, _: Instant) -> Option<String> {
+        self.waiting.front().map(|(_, key)| (*key).to_owned())
+    }
+    fn waiting_under(&self, key: &str) -> usize {
+        self.waiting.iter().filter(|(_, k)| *k == key).count()
+    }
+    fn hold(&mut self, _: &str, _: Instant, _: Held) {}
+    fn wake(&mut self, _: &str) {}
+    fn rule(&self, _: &Resolved) -> Option<SharedRule> {
+        Some(self.rule.clone())
+    }
+    fn ended(&mut self, key: &str, _: Instant, ended: Ended) {
+        self.ended_calls
+            .lock()
+            .push((key.to_owned(), !matches!(ended, Ended::Done)));
+    }
+    fn record_ending(&mut self, key: &str, _: Instant, ended: Ended) {
+        self.recorded_endings
+            .lock()
+            .push((key.to_owned(), !matches!(ended, Ended::Done)));
+    }
+    fn journal(&mut self, _: SystemTime, _: Instant) -> Option<Journal> {
+        None
+    }
+}
+
+struct BackOffRule;
+
+impl PermitRule for BackOffRule {
+    type State = Stateless;
+
+    fn reads(&self, _: Step) {}
+
+    fn concurrency(&self) -> Option<u64> {
+        Some(1)
+    }
+
+    fn admit(&self, _: &Stateless, in_flight: u64, _: SystemTime) -> Verdict {
+        if in_flight >= 1 {
+            Verdict::Busy
+        } else {
+            Verdict::Go
+        }
+    }
+
+    fn started(&self, _: &mut Stateless, _: SystemTime) {}
+
+    fn ended(
+        &self,
+        _: &mut Stateless,
+        _: u64,
+        ending: Ending,
+        _: SystemTime,
+    ) -> (Option<SystemTime>, ()) {
+        match ending {
+            Ending::BackOff(until) => (until, ()),
+            _ => (None, ()),
+        }
+    }
+}
+
+/// A cross-domain `before_request` rewrite admits under domain A, takes its
+/// shared Politeness permit under domain B, and on `ended` releases A cleanly
+/// while attributing backoff/delay and wakeups to domain B.
+#[test]
+fn cross_domain_rewrite_attributes_backoff_and_wakeup_to_rewritten_domain() {
+    let (ended_calls, recorded_endings, woken) = on_the_runtime(async |owner| {
+        let politeness = Politeness::in_memory(&PolitenessOptions::default(), owner).unwrap();
+        let rule = SharedRule::new(BackOffRule);
+        let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_hours(500_000));
+        let ended_calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded_endings = Arc::new(Mutex::new(Vec::new()));
+        let gate = RecordingGate {
+            waiting: [("1", "orig.test")].into_iter().collect(),
+            rule: rule.clone(),
+            ended_calls: Arc::clone(&ended_calls),
+            recorded_endings: Arc::clone(&recorded_endings),
+        };
+        let mut hooked = Admission::new(Box::new(gate), &settings).sharing(
+            (politeness.clone(), None),
+            Holder {
+                run_id: "hooked".to_owned(),
+                epoch: 1,
+                run_folder: "hooked".into(),
+                delegates: true,
+            },
+            clock,
+            &settings,
+        );
+        hooked.permit_after_hooks();
+
+        let peer_gate = RecordingGate {
+            waiting: [("2", "target.test")].into_iter().collect(),
+            rule,
+            ended_calls: Arc::default(),
+            recorded_endings: Arc::default(),
+        };
+        let mut peer = Admission::new(Box::new(peer_gate), &settings).sharing(
+            (politeness, None),
+            Holder {
+                run_id: "peer".to_owned(),
+                epoch: 1,
+                run_folder: "peer".into(),
+                delegates: true,
+            },
+            clock,
+            &settings,
+        );
+        peer.permit_after_hooks();
+
+        let now = Instant::now();
+        let first = hooked.admit(now).await.unwrap();
+        assert_eq!(first.key, "orig.test");
+        // Rewrite orig.test -> target.test: permit is acquired on target.test.
+        assert!(matches!(
+            hooked.permit(&first.id, "target.test", now).await,
+            PermitAnswer::Granted(_)
+        ));
+        let second = peer.admit(now).await.unwrap();
+        let mut peer_wait = peer.permit(&second.id, "target.test", now).await;
+        hooked
+            .ended(
+                &first.id,
+                "orig.test",
+                Some("target.test"),
+                now,
+                Ended::BackOff(Some(now + Duration::from_secs(5))),
+            )
+            .await;
+        let woken = match &mut peer_wait {
+            PermitAnswer::Wait {
+                wakes: Some(wakes), ..
+            } => wakes.next().await,
+            _ => None,
+        };
+        (
+            ended_calls.lock().clone(),
+            recorded_endings.lock().clone(),
+            woken,
+        )
+    });
+
+    assert_eq!(ended_calls, vec![("orig.test".to_owned(), false)]);
+    assert_eq!(recorded_endings, vec![("target.test".to_owned(), true)]);
+    assert_eq!(woken, Some("target.test".to_owned()));
 }

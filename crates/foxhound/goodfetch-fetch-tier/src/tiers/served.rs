@@ -155,12 +155,35 @@ struct BrowserRead {
     own: Option<Read>,
     /// While the page holds no document: what its response was.
     not_document: Option<NotDocument>,
+    /// Replaced main-document response body set by an `after_response` Hook
+    /// (`{ body }`, ADR 0104), served by `response.body` in place of CDP's
+    /// original network bytes.
+    replaced_body: Option<ReplacedBody>,
     /// The URL of the last main-frame document it reached, its own or a
     /// later one a script or the handler navigated to.
     ended_at: Option<String>,
     /// Kept responses collected for this browser page's attempt, so
     /// `response.body` serves them (ADRs 0110 and 0121).
     kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
+}
+
+/// A main-document response body replaced by an `after_response` Hook on a
+/// live browser page (ADR 0104).
+#[derive(Clone)]
+pub(in crate::tiers) struct ReplacedBody {
+    request_id: String,
+    body: Bytes,
+    run: Arc<BrowserRun>,
+}
+
+impl ReplacedBody {
+    pub(in crate::tiers) fn matches_request(&self, request_id: &str) -> bool {
+        self.request_id == request_id
+    }
+
+    pub(in crate::tiers) fn into_store_parts(self) -> (Arc<BrowserRun>, String, Bytes) {
+        (self.run, self.request_id, self.body)
+    }
 }
 
 /// A response a browser page holds instead of a document.
@@ -217,21 +240,11 @@ impl LightCallState {
     }
 }
 
-/// Snapshot of a browser page's non-document and kept-response state.
+/// Snapshot of a browser page's non-document, replaced-body, and kept-response state.
 pub(in crate::tiers) struct BrowserPageState {
-    not_document: Option<NotDocument>,
-    kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
-}
-
-impl BrowserPageState {
-    pub(in crate::tiers) fn into_parts(
-        self,
-    ) -> (
-        Option<NotDocument>,
-        Option<(KeptResponses, Arc<BrowserRun>)>,
-    ) {
-        (self.not_document, self.kept_responses)
-    }
+    pub(in crate::tiers) not_document: Option<NotDocument>,
+    pub(in crate::tiers) replaced_body: Option<ReplacedBody>,
+    pub(in crate::tiers) kept_responses: Option<(KeptResponses, Arc<BrowserRun>)>,
 }
 
 /// Next step yielded by [`ReplayCursor::next_call`].
@@ -1193,6 +1206,9 @@ impl Served {
         if let Some((response, own_body)) = &mut page.own {
             page.bodies.remove(&response.request_id);
             response.encoding = read.map(|r| r.encoding.name().to_owned());
+            response
+                .headers
+                .insert("content-length".to_owned(), body.len().to_string());
             *own_body = body;
         }
         page.document = document;
@@ -1204,17 +1220,40 @@ impl Served {
     }
 
     /// Replaces a browser page's stored non-document response body, if any.
+    /// Returns `true` when `page_id` holds a non-document response so the
+    /// caller skips injecting HTML via `document.write`.
     pub(in crate::tiers) fn replace_browser_not_document_body(
         &self,
         page_id: &PageId,
         body: Bytes,
-    ) {
+    ) -> bool {
         let mut pages = lock(&self.pages);
         if let Some(browser) = pages.browser.get_mut(page_id)
             && let Some(not_document) = &mut browser.not_document
         {
             not_document.body = body;
+            return true;
         }
+        false
+    }
+
+    /// Stores replaced main-document response bytes on a live browser page so
+    /// subsequent `response.body` calls see the `after_response` replacement
+    /// rather than the original CDP network bytes (ADR 0104).
+    pub(in crate::tiers) fn replace_browser_body(
+        &self,
+        page_id: &PageId,
+        request_id: String,
+        body: Bytes,
+        run: Arc<BrowserRun>,
+    ) {
+        let mut pages = lock(&self.pages);
+        let browser = pages.browser.entry(page_id.clone()).or_default();
+        browser.replaced_body = Some(ReplacedBody {
+            request_id,
+            body,
+            run,
+        });
     }
 
     /// The error of `call` on the served page `page_id`, which its tier
@@ -1288,6 +1327,7 @@ impl Served {
         let read = pages.browser.get(page_id)?;
         Some(BrowserPageState {
             not_document: read.not_document.clone(),
+            replaced_body: read.replaced_body.clone(),
             kept_responses: read.kept_responses.clone(),
         })
     }

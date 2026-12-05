@@ -730,6 +730,9 @@ pub(super) struct Attempt {
     /// sent on the tier its Label's comparison chose, which drops that
     /// choice and retries the request as a sample (`escalation`, #2419).
     pub(super) refused: bool,
+    /// The effective domain key when a `before_request` Hook rewrote the
+    /// request's URL (ADR 0104); `None` when the URL was not rewritten.
+    pub(super) domain_key: Option<String>,
     /// Validators, Page signature, and tier captured for a Continuous crawl
     /// revisit (ADR 0139).
     pub(super) revisit_meta: Option<RevisitMeta>,
@@ -844,11 +847,16 @@ pub(super) async fn attempt(
         .lock()
         .await
         .take_admission_wait_loss(&leased.crawl_request.id);
+    let domain_key = before_request
+        .into_inner()
+        .and_then(|changes| changes.url)
+        .map(|url| hand_over.of_run.keys.key(&url));
     Attempt {
         document,
         handed_at: sent_at.into_inner().filter(|_| ran),
         moved: ran && moved.into_inner().is_some(),
         refused: ran && refused.into_inner().is_some(),
+        domain_key,
         revisit_meta: revisit_meta.into_inner().filter(|_| ran),
         discovered_feeds: if ran {
             discovered_feeds.into_inner()
@@ -1524,6 +1532,10 @@ impl On<'_> {
                             | CrawlHookStage::PageReady
                     );
                 let ctx = hook_call::StageContext {
+                    response: updated_facts
+                        .as_ref()
+                        .and_then(|facts| facts.response.as_ref())
+                        .or(stage_ctx.response),
                     settings_hooks_already_ran: page_stage_ran,
                     ..stage_ctx
                 };

@@ -3646,88 +3646,22 @@ mod tests {
     /// channel before `serve_carried` drops `Session` still resolves its reply
     /// oneshot when sent while a `Client` handle remains alive.
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test runs on the paused Clock and seeded Entropy (ADR 0059)"
-    )]
     fn serve_carried_drains_a_client_request_permit_reserved_before_end() {
         let env = TestEnv::new();
         let resolved = goodfetch_test_support::runtime().block_on(async {
-            let slot: Arc<Mutex<Option<oneshot::Sender<Client>>>> = Arc::new(Mutex::new(None));
-            let (tx, rx) = oneshot::channel();
-            *slot.lock() = Some(tx);
-            let slot_handler = Arc::clone(&slot);
-            let composition = Composition::default().with(crate::contribution()).with(
-                Contribution::new("test").with_handler(Handler::new(
-                    &GRAB_CLIENT,
-                    move |_: Value, context: CallContext| {
-                        let slot = Arc::clone(&slot_handler);
-                        async move {
-                            if let Some(tx) = slot.lock().take() {
-                                let _ = tx.send(context.client().clone());
-                            }
-                            Ok(json!({}))
-                        }
-                    },
-                )),
-            );
             let identity = Identity {
                 product: Product::Collie,
                 product_version: ProductVersion::parse("0.1.0").unwrap(),
                 channel: Channel::CratesIo,
             };
-            let engine = Engine::new(identity, &composition).unwrap();
-            let deps = Dependencies {
-                home: Home::new(env.home().to_owned()),
-                clock: Clock::paused(env.start_time()),
-                entropy: Entropy::seeded(env.seed()),
-                blocking: BlockingPolicy::Inline,
-                run_state_location: RunStateLocation::PerMajor,
-                run_state: RunStateOptions::default(),
-                politeness: PolitenessOptions::default(),
-                environment: BTreeMap::new(),
-                keychain: Keychain::absent(),
-            };
-            let (network, dialer) = transport::in_memory();
-            let owner = crate::tasks::TaskOwner::root(BlockingPolicy::Inline);
-            owner.spawn(async move {
-                let _ = engine.run_attached(Network::InMemory(network), deps).await;
-            });
+            let SessionParts {
+                client,
+                engine_owner,
+                lines,
+                writer,
+                ..
+            } = start_session_parts(&env, &identity).await;
 
-            let conn = dialer.connect().await.unwrap();
-            let (reader, mut writer) = conn.split();
-            let mut lines = BufReader::new(reader).lines();
-            let hello = json!({
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "hello",
-                "params": {
-                    "protocol_version": "0.1",
-                    "surface": "cli",
-                    "needs": "collie",
-                    "product_version": "0.1.0",
-                }
-            });
-            writer
-                .write_all(format!("{hello}\n").as_bytes())
-                .await
-                .unwrap();
-            writer.flush().await.unwrap();
-            let _ = lines.next_line().await.unwrap();
-
-            let grab = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "test.grab_client",
-                "params": {}
-            });
-            writer
-                .write_all(format!("{grab}\n").as_bytes())
-                .await
-                .unwrap();
-            writer.flush().await.unwrap();
-            let _ = lines.next_line().await.unwrap();
-            let client = rx.await.unwrap();
             let pending = client.send::<Value>(&LATE_REQUEST, &json!({})).await;
             drop(lines);
             drop(writer);
@@ -3738,7 +3672,7 @@ mod tests {
                 Err(_) => Ok(Err(ClientRequestError::Gone)),
             };
             drop(client);
-            owner.wait().await;
+            engine_owner.wait().await;
             outcome
         });
 
@@ -3749,6 +3683,7 @@ mod tests {
     }
 
     struct SessionParts {
+        client: Client,
         runs: crate::runs::Runs,
         events: crate::events::Events,
         engine_ctx: crate::engine_context::EngineContext,
@@ -3757,7 +3692,7 @@ mod tests {
         writer: transport::ConnectionWriter,
     }
 
-    /// Starts a minimal attached engine and extracts `(Runs, Events, EngineContext)`
+    /// Starts a minimal attached engine and extracts `(Client, Runs, Events, EngineContext)`
     /// through a round-trip handler call for testing `Session` directly.
     #[expect(
         clippy::disallowed_methods,
@@ -3776,6 +3711,7 @@ mod tests {
                     async move {
                         if let Some(tx) = slot.lock().take() {
                             let _ = tx.send((
+                                context.client().clone(),
                                 context.runs().clone(),
                                 context.events().clone(),
                                 context.engine().clone(),
@@ -3833,8 +3769,9 @@ mod tests {
             writer.flush().await.unwrap();
             let _ = lines.next_line().await.unwrap();
         }
-        let (runs, events, engine_ctx) = rx.await.unwrap();
+        let (client, runs, events, engine_ctx) = rx.await.unwrap();
         SessionParts {
+            client,
             runs,
             events,
             engine_ctx,
@@ -3869,6 +3806,7 @@ mod tests {
                     channel: Channel::CratesIo,
                 };
                 let SessionParts {
+                    client: _,
                     runs,
                     events,
                     engine_ctx,

@@ -3,7 +3,8 @@
 //!
 //! Records manual and milestone `main` performance checkpoints into a strictly
 //! local, append-only JSONL series outside Git (default
-//! `<target_directory>/perf-checkpoints.jsonl`, zero scheduled crons), and
+//! `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`, zero scheduled
+//! crons), and
 //! provides a read-only Matteson & James (2014) Section 2.2 hierarchical
 //! E-Divisive change-point scan (`just perf drift-scan` / `xtask perf
 //! drift-scan`) partitioned by [`HostFingerprint`] and active once at least
@@ -28,7 +29,11 @@ use super::reference_cache::HostFingerprint;
 /// Schema version for lines in the append-only local checkpoint JSONL series.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-/// Default local checkpoint series filename inside Cargo's `target_directory`.
+/// Default subdirectory inside `<git-common-dir>` for shared append-only perf
+/// history outside ephemeral worktrees and `target/` (`#4474` D1 history-only).
+pub(crate) const DEFAULT_SERIES_SUBDIR: &str = "goodfetch-perf";
+
+/// Default local checkpoint series filename inside `<git-common-dir>/goodfetch-perf/`.
 pub(crate) const DEFAULT_SERIES_FILE: &str = "perf-checkpoints.jsonl";
 
 /// Minimum number of checkpoints required per `(metric, host_fingerprint)`
@@ -67,9 +72,19 @@ pub(crate) struct Checkpoint {
     pub(crate) metrics: BTreeMap<String, f64>,
 }
 
-/// Default strictly host-local path for the append-only checkpoint JSONL file.
-pub(crate) fn default_path(target_directory: &Path) -> PathBuf {
-    target_directory.join(DEFAULT_SERIES_FILE)
+/// Default strictly host-local path for the append-only checkpoint JSONL file:
+/// `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`, shared across
+/// worktrees of the same clone outside ephemeral `target/` directories.
+///
+/// `perf-reference-cache.json` intentionally remains per-target-directory and
+/// is NOT stored here.
+pub(crate) fn default_path(root: &Path) -> PathBuf {
+    let common = crate::git::line(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map_or_else(|_| root.join(".git"), PathBuf::from);
+    common.join(DEFAULT_SERIES_SUBDIR).join(DEFAULT_SERIES_FILE)
 }
 
 /// Builds a [`Checkpoint`] stamped with the current UTC timestamp.
@@ -594,5 +609,60 @@ mod tests {
         assert_eq!(active.metrics.len(), 1);
         assert_eq!(active.metrics[0].change_points.len(), 1);
         assert_eq!(active.metrics[0].change_points[0].commit, "sha-14");
+    }
+
+    /// D1 (history-only): `default_path` resolves to
+    /// `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl` and returns the
+    /// same canonical path from both the main repo and a linked worktree.
+    #[test]
+    fn default_path_resolves_to_git_common_dir_goodfetch_perf_across_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&repo, &["init", "--quiet"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "--quiet", "-m", "init"]);
+
+        let wt = dir.path().join("wt-slot");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "wt",
+                wt.to_str().unwrap(),
+            ],
+        );
+
+        let from_main = default_path(&repo);
+        let from_wt = default_path(&wt);
+        assert_eq!(from_main, from_wt);
+        assert!(
+            from_main.ends_with(Path::new(DEFAULT_SERIES_SUBDIR).join(DEFAULT_SERIES_FILE)),
+            "unexpected checkpoint series path: {}",
+            from_main.display()
+        );
+        assert!(
+            !from_main.starts_with(&wt),
+            "checkpoint series must live under git-common-dir, not inside worktree: {}",
+            from_main.display()
+        );
     }
 }

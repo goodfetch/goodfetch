@@ -53,6 +53,21 @@ pub(crate) const MAX_HEAD_EXE_ENTRIES: usize = 256;
 /// Environment variable that alters Callgrind symbol naming and invalidates cache.
 const CALLGRIND_NAMES_ENV: &str = "GOODFETCH_CALLGRIND_NAMES";
 
+/// Binary-benchmark targets whose compiled bench driver only spawns an external
+/// `CARGO_BIN_EXE_*` executable and reads runtime fixtures (e.g. `hello.jsonl`),
+/// so hashing the bench driver executable alone can produce false cache hits
+/// when the tested binary or fixture changes (`#4474` N-01). Excluded from
+/// `head_executables` reuse (clean-commit `commit_targets` caching remains valid).
+pub(crate) const HEAD_EXECUTABLE_EXCLUDED_TARGETS: &[&str] =
+    &["goodfetch-collie/startup", "goodfetch-foxhound/startup"];
+
+/// Returns `true` when `target` is safe to reuse from the `head_executables`
+/// SHA-256 cache (i.e. not a binary-benchmark wrapper whose measured payload
+/// lives outside the bench driver executable).
+pub(crate) fn allows_head_executable_cache(target: &str) -> bool {
+    !HEAD_EXECUTABLE_EXCLUDED_TARGETS.contains(&target)
+}
+
 /// Monotonic counter for unique atomic temp filenames within one process.
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -215,6 +230,15 @@ impl CacheStore {
     fn bump_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.saturating_add(1);
         self.next_seq
+    }
+
+    /// Removes any legacy `head_executables` entries for targets excluded by
+    /// [`allows_head_executable_cache`], returning how many entries were purged.
+    fn purge_excluded_head_executables(&mut self) -> usize {
+        let before = self.head_executables.len();
+        self.head_executables
+            .retain(|record| allows_head_executable_cache(&record.target));
+        before.saturating_sub(self.head_executables.len())
     }
 
     fn enforce_bounds(
@@ -448,13 +472,18 @@ pub(crate) fn lookup_commit_target(
 }
 
 /// Looks up one head executable SHA-256 cache entry `(target, exe_sha256,
-/// fingerprint)`.
+/// fingerprint)`. Returns `None` for targets excluded by
+/// [`allows_head_executable_cache`] even if a legacy cache file still contains
+/// an entry for them.
 pub(crate) fn lookup_head_executable(
     path: &Path,
     target: &str,
     exe_sha256: &str,
     fingerprint: &HostFingerprint,
 ) -> Option<String> {
+    if !allows_head_executable_cache(target) {
+        return None;
+    }
     let StoreLoad::Loaded(store) = load_store(path) else {
         return None;
     };
@@ -467,6 +496,20 @@ pub(crate) fn lookup_head_executable(
                 && record.fingerprint == *fingerprint
         })
         .map(|record| record.gungraun_jsonl)
+}
+
+/// Purges any legacy `head_executables` entries for targets excluded by
+/// [`allows_head_executable_cache`] from the cache store at `path`, rewriting
+/// the file atomically only when at least one legacy entry was removed.
+pub(crate) fn purge_excluded_head_executables(path: &Path) -> Result<usize> {
+    let StoreLoad::Loaded(mut store) = load_store(path) else {
+        return Ok(0);
+    };
+    let purged = store.purge_excluded_head_executables();
+    if purged > 0 {
+        save_store(path, &store)?;
+    }
+    Ok(purged)
 }
 
 /// Convenience wrapper merging and saving a pinned drift reference entry
@@ -612,12 +655,14 @@ fn merge_and_save_commit_side_bounded(
             last_used_seq: seq,
         });
     }
+    store.purge_excluded_head_executables();
     store.enforce_bounds(max_commit_targets, max_sides, max_head_exes);
     save_store(path, &store)
 }
 
 /// Saves head executable SHA-256 entries `(target, exe_sha256, gungraun_jsonl)`
-/// into the bounded multi-entry store at `path`.
+/// into the bounded multi-entry store at `path`, skipping targets excluded by
+/// [`allows_head_executable_cache`] and purging any legacy entries for them.
 pub(crate) fn save_head_executables(
     path: &Path,
     fingerprint: &HostFingerprint,
@@ -641,15 +686,28 @@ fn save_head_executables_bounded(
     max_sides: usize,
     max_head_exes: usize,
 ) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
+    let cacheable: Vec<&(String, String, String)> = entries
+        .iter()
+        .filter(|(target, _, _)| allows_head_executable_cache(target))
+        .collect();
     let mut store = match load_store(path) {
         StoreLoad::Loaded(store) => store,
-        StoreLoad::Miss(_) => CacheStore::empty(),
+        StoreLoad::Miss(_) => {
+            if cacheable.is_empty() {
+                return Ok(());
+            }
+            CacheStore::empty()
+        }
     };
+    let purged = store.purge_excluded_head_executables();
+    if cacheable.is_empty() {
+        if purged > 0 {
+            save_store(path, &store)?;
+        }
+        return Ok(());
+    }
     let seq = store.bump_seq();
-    for (target, exe_sha256, gungraun_jsonl) in entries {
+    for (target, exe_sha256, gungraun_jsonl) in cacheable {
         if let Some(existing) = store.head_executables.iter_mut().find(|record| {
             record.target == *target
                 && record.exe_sha256 == *exe_sha256
@@ -718,6 +776,9 @@ pub(crate) fn touch_used(
             record.last_used_seq = seq;
             touched = true;
         }
+    }
+    if store.purge_excluded_head_executables() > 0 {
+        touched = true;
     }
     if touched {
         save_store(path, &store)?;
@@ -1246,5 +1307,136 @@ mod tests {
             ),
             Lookup::Miss("cache schema version mismatch")
         );
+    }
+
+    /// Proof #1 (`#4474` N-01): startup binary-benchmark drivers invoke external
+    /// `CARGO_BIN_EXE_*` binaries and `hello.jsonl` fixtures, so keeping the
+    /// bench driver bytes identical while changing the tested binary or fixture
+    /// must NEVER produce a `head_executables` cache hit, and legacy cached
+    /// startup entries are purged while clean-commit and normal bench entries
+    /// stay intact.
+    #[test]
+    fn startup_benches_excluded_from_head_executable_cache_and_legacy_entries_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let driver = dir.path().join("startup-driver");
+        let bin_exe = dir.path().join("goodfetch-collie");
+        let hello_fixture = dir.path().join("hello.jsonl");
+        let engine_exe = dir.path().join("engine-instructions");
+        std::fs::write(&driver, b"unchanged-startup-bench-driver").unwrap();
+        std::fs::write(&bin_exe, b"goodfetch-collie-bin-v1").unwrap();
+        std::fs::write(&hello_fixture, b"{\"method\":\"hello\"}\n").unwrap();
+        std::fs::write(&engine_exe, b"engine-bench-v1").unwrap();
+
+        let driver_sha = sha256_file(&driver).unwrap();
+        let engine_sha = sha256_file(&engine_exe).unwrap();
+        let fp = sample_fingerprint();
+
+        // Seed a legacy v3 store containing startup head_executables entries
+        // alongside a normal head_executables entry and a clean-commit startup entry.
+        let legacy = CacheStore {
+            schema_version: SCHEMA_VERSION,
+            next_seq: 3,
+            commit_targets: vec![CommitTargetRecord {
+                commit: "1111111111111111111111111111111111111111".to_owned(),
+                target: "goodfetch-collie/startup".to_owned(),
+                tree_position: TreePosition::Head,
+                fingerprint: fp.clone(),
+                gungraun_jsonl: "{\"id\":\"clean-commit-startup\"}\n".to_owned(),
+                last_used_seq: 1,
+            }],
+            commit_sides: Vec::new(),
+            head_executables: vec![
+                HeadExecutableRecord {
+                    target: "goodfetch-collie/startup".to_owned(),
+                    exe_sha256: driver_sha.clone(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"stale-collie-startup\"}\n".to_owned(),
+                    last_used_seq: 2,
+                },
+                HeadExecutableRecord {
+                    target: "goodfetch-foxhound/startup".to_owned(),
+                    exe_sha256: driver_sha.clone(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"stale-foxhound-startup\"}\n".to_owned(),
+                    last_used_seq: 2,
+                },
+                HeadExecutableRecord {
+                    target: "goodfetch-engine/instructions".to_owned(),
+                    exe_sha256: engine_sha.clone(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"valid-engine\"}\n".to_owned(),
+                    last_used_seq: 3,
+                },
+            ],
+        };
+        save_store(&cache_path, &legacy).unwrap();
+
+        // Mutate CARGO_BIN_EXE_* and hello.jsonl while leaving driver bytes unchanged.
+        std::fs::write(&bin_exe, b"goodfetch-collie-bin-v2-regressed").unwrap();
+        std::fs::write(&hello_fixture, b"{\"method\":\"hello\",\"v\":2}\n").unwrap();
+        assert_eq!(sha256_file(&driver).unwrap(), driver_sha);
+
+        // Lookup MUST MISS for both startup targets even with exact legacy driver hash.
+        assert_eq!(
+            lookup_head_executable(&cache_path, "goodfetch-collie/startup", &driver_sha, &fp),
+            None
+        );
+        assert_eq!(
+            lookup_head_executable(&cache_path, "goodfetch-foxhound/startup", &driver_sha, &fp),
+            None
+        );
+        // Normal bench executable still hits.
+        assert_eq!(
+            lookup_head_executable(
+                &cache_path,
+                "goodfetch-engine/instructions",
+                &engine_sha,
+                &fp
+            )
+            .as_deref(),
+            Some("{\"id\":\"valid-engine\"}\n")
+        );
+
+        // Purging removes both legacy startup head_executables entries from disk
+        // while keeping the normal bench entry and clean-commit startup entry.
+        assert_eq!(purge_excluded_head_executables(&cache_path).unwrap(), 2);
+        assert_eq!(purge_excluded_head_executables(&cache_path).unwrap(), 0);
+
+        let StoreLoad::Loaded(reloaded) = load_store(&cache_path) else {
+            panic!("expected reloaded store");
+        };
+        assert_eq!(reloaded.head_executables.len(), 1);
+        assert_eq!(
+            reloaded.head_executables[0].target,
+            "goodfetch-engine/instructions"
+        );
+        assert_eq!(
+            lookup_commit_target(
+                &cache_path,
+                "1111111111111111111111111111111111111111",
+                "goodfetch-collie/startup",
+                TreePosition::Head,
+                &fp,
+            )
+            .as_deref(),
+            Some("{\"id\":\"clean-commit-startup\"}\n")
+        );
+
+        // Attempting to re-save startup entries into head_executables is a no-op.
+        save_head_executables(
+            &cache_path,
+            &fp,
+            &[(
+                "goodfetch-collie/startup".to_owned(),
+                driver_sha,
+                "{\"id\":\"must-not-save\"}\n".to_owned(),
+            )],
+        )
+        .unwrap();
+        let StoreLoad::Loaded(after_save) = load_store(&cache_path) else {
+            panic!("expected store after save");
+        };
+        assert_eq!(after_save.head_executables.len(), 1);
     }
 }

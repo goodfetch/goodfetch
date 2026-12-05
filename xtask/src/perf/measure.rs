@@ -689,6 +689,9 @@ fn hash_head_executables_from_messages(
         if !selected.contains(resolved.as_str()) {
             continue;
         }
+        if !reference_cache::allows_head_executable_cache(&resolved) {
+            continue;
+        }
         let digest = reference_cache::sha256_file(executable)?;
         hashes.insert(resolved, digest);
     }
@@ -1102,6 +1105,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     let shadow = cache_shadow_enabled()?;
     let out = out(root);
     let (plan, cache_path, fingerprint) = load_run_plan(root, &out, options)?;
+    reference_cache::purge_excluded_head_executables(&cache_path)?;
     let tree = base_tree(root);
 
     validate_shadow_build_state(&plan, shadow)?;
@@ -1412,10 +1416,14 @@ fn plan_head_jobs(
     prepared: &mut PreparedRun,
 ) {
     for (index, target) in plan.head_targets.iter().enumerate() {
-        let exe_hit = plan.head_executable_hashes.get(target).and_then(|sha| {
-            reference_cache::lookup_head_executable(cache_path, target, sha, fingerprint)
-                .map(|chunk| (sha.clone(), chunk))
-        });
+        let exe_hit = if reference_cache::allows_head_executable_cache(target) {
+            plan.head_executable_hashes.get(target).and_then(|sha| {
+                reference_cache::lookup_head_executable(cache_path, target, sha, fingerprint)
+                    .map(|chunk| (sha.clone(), chunk))
+            })
+        } else {
+            None
+        };
         let commit_hit = if exe_hit.is_none() {
             prepared.head_clean_commit.as_deref().and_then(|sha| {
                 reference_cache::lookup_commit_target(
@@ -1756,6 +1764,7 @@ fn persist_cache_entries(
     if !newly_measured_head.is_empty() {
         let exe_entries: Vec<(String, String, String)> = newly_measured_head
             .iter()
+            .filter(|(target, _)| reference_cache::allows_head_executable_cache(target))
             .filter_map(|(target, chunk)| {
                 let sha = plan.head_executable_hashes.get(target)?;
                 Some((target.clone(), sha.clone(), chunk.clone()))

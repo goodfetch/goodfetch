@@ -375,10 +375,6 @@ fn run_measured(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "CLI dispatch helper for `xtask perf checkpoint`"
-)]
-#[expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]

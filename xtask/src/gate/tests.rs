@@ -4958,7 +4958,11 @@ fn t3_run_refuses_reversed_parent_head_and_allow_non_main_never_records_green() 
         "#!/usr/bin/env bash\nif [[ ${1:-} == quarantine && ${2:-} == exclude ]]; then\n  printf '{\"nextest\":[],\"vitest\":[],\"playwright\":[],\"pytest\":[]}\\n'\nfi\nexit 0\n",
     )
     .unwrap();
-    std::fs::write(&stub_just, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::write(
+        &stub_just,
+        "#!/usr/bin/env bash\nfor arg in \"$@\"; do\n  if [[ $arg == _test-nextest-prepare ]]; then\n    meta_dir=${!#}\n    mkdir -p \"$meta_dir\"\n    printf 't3\\n' > \"$meta_dir/profile.txt\"\n    printf 'test\\n' > \"$meta_dir/cargo-profile.txt\"\n  fi\ndone\nexit 0\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&stub_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&stub_just, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -5346,32 +5350,65 @@ fn t3_preflight_honors_explicit_overrides() {
     );
 }
 
-/// Proof #6 (`N-06`) + `D7` + `H1-B` `--stress-base` + `D3`:
-/// - Failed `results ingest` fails `junit-scan` and blocks `record-green`.
-/// - Missing `/dev/fuse` (or `lazyfs`) in Linux `quiet-window` fails closed
-///   unless `--allow-partial` is passed; `--allow-partial` skips cleanly and
-///   refuses `record-green`.
-/// - `--fuzz=off` and `--perf=quick` refuse `record-green` on canonical `origin/main`.
-/// - `checkpoint_env` includes resolved `GOODFETCH_PERF_BASE` and realized
-///   `GOODFETCH_FUZZ_TARGET_SECONDS`, and `--stress-base` overrides `heavy-stress` base.
 #[cfg(unix)]
-#[test]
-fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
+struct T3N06Fixture {
+    work: std::path::PathBuf,
+    records: std::path::PathBuf,
+    lock_path: std::path::PathBuf,
+    xtask_log: std::path::PathBuf,
+    just_log: std::path::PathBuf,
+    stub_xtask: std::path::PathBuf,
+    stub_just: std::path::PathBuf,
+    stub_nextest: std::path::PathBuf,
+    fake_lazyfs: std::path::PathBuf,
+    fake_fuse: std::path::PathBuf,
+    path_with_tools: String,
+    base_sha: String,
+}
+
+#[cfg(unix)]
+impl T3N06Fixture {
+    fn run_t3(&self, extra_args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
+        let _ = std::fs::remove_file(&self.xtask_log);
+        let _ = std::fs::remove_file(&self.just_log);
+        let _ = std::fs::remove_file(self.records.join("t3-state.json"));
+        let mut cmd = std::process::Command::new("bash");
+        cmd.current_dir(&self.work)
+            .args([
+                "ci/t3-run.sh",
+                "--mode",
+                "quiet-window",
+                "--serial",
+                "--no-resume",
+                "--records",
+            ])
+            .arg(&self.records)
+            .args(extra_args)
+            .env("PATH", &self.path_with_tools)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+            .env("GOODFETCH_QUIET_SHARE_LOCK", &self.lock_path)
+            .env("GOODFETCH_XTASK_BIN", &self.stub_xtask)
+            .env("JUST", &self.stub_just)
+            .env("GOODFETCH_REAL_CARGO_NEXTEST", &self.stub_nextest)
+            .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
+            .env("GOODFETCH_LAZYFS", &self.fake_lazyfs)
+            .env("GOODFETCH_T3_FUSE_DEV", &self.fake_fuse)
+            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+            .env_remove("GOODFETCH_TEST_QUARANTINE_FILE")
+            .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+}
+
+#[cfg(unix)]
+fn init_t3_n06_repo(repo_root: &Path, work: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
-    let dir = tempfile::tempdir().unwrap();
-    let work = dir.path().join("repo");
-    let records = dir.path().join("records");
-    let lock_path = dir.path().join("host.lock");
-    let xtask_log = dir.path().join("xtask-calls.log");
-    let just_log = dir.path().join("just-calls.log");
     std::fs::create_dir_all(work.join("ci/test-health")).unwrap();
-    std::fs::create_dir_all(&records).unwrap();
-
     for script in [
         "t3-run.sh",
         "gate-host.sh",
@@ -5396,7 +5433,7 @@ fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
 
     let git = |args: &[&str]| -> String {
         let out = Command::new("git")
-            .current_dir(&work)
+            .current_dir(work)
             .args(args)
             .output()
             .unwrap();
@@ -5429,8 +5466,12 @@ fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
     ]);
     let head_sha = git(&["rev-parse", "HEAD"]);
     git(&["update-ref", "refs/remotes/origin/main", &head_sha]);
+    base_sha
+}
 
-    let stub_xtask = dir.path().join("stub-xtask");
+#[cfg(unix)]
+fn write_t3_n06_stub_xtask(dir: &Path, xtask_log: &Path) -> std::path::PathBuf {
+    let stub_xtask = dir.join("stub-xtask");
     std::fs::write(
         &stub_xtask,
         format!(
@@ -5460,11 +5501,7 @@ case "${{1:-}}" in
     esac
     ;;
   test-tiers)
-    if [[ ${{2:-}} == --print-filter && ${{3:-}} == container ]]; then
-      printf 'none()\n'
-    else
-      printf 'none()\n'
-    fi
+    printf 'none()\n'
     ;;
   results)
     if [[ ${{2:-}} == ingest && ${{TEST_FAIL_INGEST:-0}} == 1 ]]; then
@@ -5478,7 +5515,25 @@ esac
         ),
     )
     .unwrap();
-    let stub_just = dir.path().join("stub-just");
+    stub_xtask
+}
+
+#[cfg(unix)]
+fn build_t3_n06_fixture(dir: &Path) -> T3N06Fixture {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let work = dir.join("repo");
+    let records = dir.join("records");
+    let lock_path = dir.join("host.lock");
+    let xtask_log = dir.join("xtask-calls.log");
+    let just_log = dir.join("just-calls.log");
+    std::fs::create_dir_all(&records).unwrap();
+    let base_sha = init_t3_n06_repo(repo_root, &work);
+    let stub_xtask = write_t3_n06_stub_xtask(dir, &xtask_log);
+    let stub_just = dir.join("stub-just");
     std::fs::write(
         &stub_just,
         format!(
@@ -5505,17 +5560,17 @@ esac
         ),
     )
     .unwrap();
-    let stub_nextest = dir.path().join("stub-nextest");
+    let stub_nextest = dir.join("stub-nextest");
     std::fs::write(
         &stub_nextest,
         "#!/usr/bin/env bash\nmkdir -p target/nextest/t3\nprintf '<testsuites tests=\"1\"/>\\n' > target/nextest/t3/junit.xml\n",
     )
     .unwrap();
-    let fake_lazyfs = dir.path().join("fake-lazyfs");
+    let fake_lazyfs = dir.join("fake-lazyfs");
     std::fs::write(&fake_lazyfs, "#!/usr/bin/env bash\nexit 0\n").unwrap();
-    let fake_fuse = dir.path().join("fake-fuse");
+    let fake_fuse = dir.join("fake-fuse");
     std::fs::write(&fake_fuse, "").unwrap();
-    let fake_tools = dir.path().join("fake-tools");
+    let fake_tools = dir.join("fake-tools");
     std::fs::create_dir_all(&fake_tools).unwrap();
     for tool in ["valgrind", "fusermount3"] {
         let p = fake_tools.join(tool);
@@ -5530,120 +5585,26 @@ esac
         fake_tools.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-
-    let run_t3 = |extra_args: &[&str], extra_env: &[(&str, &str)]| {
-        let _ = std::fs::remove_file(&xtask_log);
-        let _ = std::fs::remove_file(&just_log);
-        let _ = std::fs::remove_file(records.join("t3-state.json"));
-        let mut cmd = Command::new("bash");
-        cmd.current_dir(&work)
-            .args([
-                "ci/t3-run.sh",
-                "--mode",
-                "quiet-window",
-                "--serial",
-                "--no-resume",
-                "--records",
-            ])
-            .arg(&records)
-            .args(extra_args)
-            .env("PATH", &path_with_tools)
-            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
-            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-            .env("GOODFETCH_XTASK_BIN", &stub_xtask)
-            .env("JUST", &stub_just)
-            .env("GOODFETCH_REAL_CARGO_NEXTEST", &stub_nextest)
-            .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
-            .env("GOODFETCH_LAZYFS", &fake_lazyfs)
-            .env("GOODFETCH_T3_FUSE_DEV", &fake_fuse)
-            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-            .env_remove("GOODFETCH_TEST_QUARANTINE_FILE")
-            .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS");
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        cmd.output().unwrap()
-    };
-
-    // 1. Failed `xtask results ingest` fails `junit-scan` and blocks `record-green`.
-    let bad_ingest = run_t3(&[], &[("TEST_FAIL_INGEST", "1")]);
-    assert!(
-        !bad_ingest.status.success(),
-        "failed results ingest must fail T3:\nstdout:{}\nstderr:{}",
-        String::from_utf8_lossy(&bad_ingest.stdout),
-        String::from_utf8_lossy(&bad_ingest.stderr)
-    );
-    let log_1 = std::fs::read_to_string(&xtask_log).unwrap();
-    assert!(
-        !log_1.contains("record-green"),
-        "failed results ingest must never call record-green:\n{log_1}"
-    );
-
-    // 2. Missing /dev/fuse in Linux quiet-window fails closed without --allow-partial;
-    //    with --allow-partial it skips cleanly AND refuses record-green.
-    #[cfg(target_os = "linux")]
-    {
-        let missing_fuse_fail = run_t3(
-            &[],
-            &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
-        );
-        assert!(
-            !missing_fuse_fail.status.success(),
-            "missing /dev/fuse in Linux quiet-window must fail closed"
-        );
-        let missing_fuse_err = String::from_utf8_lossy(&missing_fuse_fail.stderr);
-        assert!(
-            missing_fuse_err.contains("lazyfs-smoke"),
-            "expected lazyfs-smoke failure:\n{missing_fuse_err}"
-        );
-
-        let allow_partial = run_t3(
-            &["--allow-partial"],
-            &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
-        );
-        assert!(
-            allow_partial.status.success(),
-            "--allow-partial should succeed:\nstdout:{}\nstderr:{}",
-            String::from_utf8_lossy(&allow_partial.stdout),
-            String::from_utf8_lossy(&allow_partial.stderr)
-        );
-        let partial_log = std::fs::read_to_string(&xtask_log).unwrap();
-        assert!(
-            !partial_log.contains("record-green"),
-            "--allow-partial must refuse record-green:\n{partial_log}"
-        );
+    T3N06Fixture {
+        work,
+        records,
+        lock_path,
+        xtask_log,
+        just_log,
+        stub_xtask,
+        stub_just,
+        stub_nextest,
+        fake_lazyfs,
+        fake_fuse,
+        path_with_tools,
+        base_sha,
     }
+}
 
-    // 3. --fuzz=off and --perf=quick refuse record-green even on canonical origin/main.
-    for flag in ["--fuzz=off", "--perf=quick"] {
-        let partial_run = run_t3(&[flag, "--stress-base", &base_sha], &[]);
-        assert!(
-            partial_run.status.success(),
-            "{flag} run failed:\nstdout:{}\nstderr:{}",
-            String::from_utf8_lossy(&partial_run.stdout),
-            String::from_utf8_lossy(&partial_run.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&partial_run.stdout);
-        assert!(
-            stdout.contains("REFUSING t3-debt record-green"),
-            "expected refusal notice for {flag}:\n{stdout}"
-        );
-        let xlog = std::fs::read_to_string(&xtask_log).unwrap();
-        assert!(
-            !xlog.contains("record-green"),
-            "{flag} must NEVER invoke record-green:\n{xlog}"
-        );
-        // Verify H1-B --stress-base override reached `just stress <base_sha>`.
-        let jlog = std::fs::read_to_string(&just_log).unwrap();
-        assert!(
-            jlog.contains(&format!("just stress {base_sha}")),
-            "expected --stress-base {base_sha} in just log:\n{jlog}"
-        );
-    }
-
-    // 4. D7: checkpoint_env includes resolved GOODFETCH_PERF_BASE and realized GOODFETCH_FUZZ_TARGET_SECONDS.
-    let ck_out = Command::new("bash")
-        .current_dir(&work)
+#[cfg(unix)]
+fn assert_d7_checkpoint_env(work: &Path, base_sha: &str) {
+    let ck_out = std::process::Command::new("bash")
+        .current_dir(work)
         .args([
             "-c",
             r#"
@@ -5676,6 +5637,101 @@ esac
             && ck_stdout.contains("GOODFETCH_FUZZ_TARGET_SECONDS=2400"),
         "expected realized GOODFETCH_FUZZ_TARGET_SECONDS in:\n{ck_stdout}"
     );
+}
+
+/// Proof #6 (`N-06`) + `D7` + `H1-B` `--stress-base` + `D3`:
+/// - Failed `results ingest` fails `junit-scan` and blocks `record-green`.
+/// - Missing `/dev/fuse` (or `lazyfs`) in Linux `quiet-window` fails closed
+///   unless `--allow-partial` is passed; `--allow-partial` skips cleanly and
+///   refuses `record-green`.
+/// - `--fuzz=off` and `--perf=quick` refuse `record-green` on canonical `origin/main`.
+/// - `checkpoint_env` includes resolved `GOODFETCH_PERF_BASE` and realized
+///   `GOODFETCH_FUZZ_TARGET_SECONDS`, and `--stress-base` overrides `heavy-stress` base.
+#[cfg(unix)]
+#[test]
+fn t3_n06_fail_closed_ingest_fuse_partial_scope_and_d7_checkpoint_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+
+    // 1. Failed `xtask results ingest` fails `junit-scan` and blocks `record-green`.
+    let bad_ingest = fx.run_t3(&[], &[("TEST_FAIL_INGEST", "1")]);
+    assert!(
+        !bad_ingest.status.success(),
+        "failed results ingest must fail T3:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&bad_ingest.stdout),
+        String::from_utf8_lossy(&bad_ingest.stderr)
+    );
+    let log_1 = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        !log_1.contains("record-green"),
+        "failed results ingest must never call record-green:\n{log_1}"
+    );
+
+    // 2. Missing /dev/fuse in Linux quiet-window fails closed without --allow-partial;
+    //    with --allow-partial it skips cleanly AND refuses record-green.
+    #[cfg(target_os = "linux")]
+    {
+        let missing_fuse_fail = fx.run_t3(
+            &[],
+            &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
+        );
+        assert!(
+            !missing_fuse_fail.status.success(),
+            "missing /dev/fuse in Linux quiet-window must fail closed"
+        );
+        let missing_fuse_err = String::from_utf8_lossy(&missing_fuse_fail.stderr);
+        assert!(
+            missing_fuse_err.contains("lazyfs-smoke"),
+            "expected lazyfs-smoke failure:\n{missing_fuse_err}"
+        );
+
+        let allow_partial = fx.run_t3(
+            &["--allow-partial"],
+            &[("GOODFETCH_T3_FUSE_DEV", "/nonexistent/goodfetch-fuse")],
+        );
+        assert!(
+            allow_partial.status.success(),
+            "--allow-partial should succeed:\nstdout:{}\nstderr:{}",
+            String::from_utf8_lossy(&allow_partial.stdout),
+            String::from_utf8_lossy(&allow_partial.stderr)
+        );
+        let partial_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+        assert!(
+            !partial_log.contains("record-green"),
+            "--allow-partial must refuse record-green:\n{partial_log}"
+        );
+    }
+
+    // 3. --fuzz=off and --perf=quick refuse record-green even on canonical origin/main.
+    for flag in ["--fuzz=off", "--perf=quick"] {
+        let partial_run = fx.run_t3(&[flag, "--stress-base", &fx.base_sha], &[]);
+        assert!(
+            partial_run.status.success(),
+            "{flag} run failed:\nstdout:{}\nstderr:{}",
+            String::from_utf8_lossy(&partial_run.stdout),
+            String::from_utf8_lossy(&partial_run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&partial_run.stdout);
+        assert!(
+            stdout.contains("REFUSING t3-debt record-green"),
+            "expected refusal notice for {flag}:\n{stdout}"
+        );
+        let xlog = std::fs::read_to_string(&fx.xtask_log).unwrap();
+        assert!(
+            !xlog.contains("record-green"),
+            "{flag} must NEVER invoke record-green:\n{xlog}"
+        );
+        // Verify H1-B --stress-base override reached `just stress <base_sha>`.
+        let jlog = std::fs::read_to_string(&fx.just_log).unwrap();
+        assert!(
+            jlog.contains(&format!("just stress {}", fx.base_sha)),
+            "expected --stress-base {} in just log:\n{jlog}",
+            fx.base_sha
+        );
+    }
+
+    // 4. D7: checkpoint_env includes resolved GOODFETCH_PERF_BASE and realized GOODFETCH_FUZZ_TARGET_SECONDS.
+    assert_d7_checkpoint_env(&fx.work, &fx.base_sha);
 }
 
 #[cfg(unix)]

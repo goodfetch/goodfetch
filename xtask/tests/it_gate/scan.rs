@@ -87,6 +87,7 @@ fn scan(workspace: &Workspace, github: &GitHub) -> Outcome {
     workspace.xtask(&[
         "results",
         "scan",
+        "--all",
         "--store",
         STORE,
         "--repository",

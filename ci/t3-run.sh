@@ -19,7 +19,7 @@
 #     `target/result-documents/`, Playwright visuals/docs, disjoint Docker
 #     Sinks (`[profile.container]` via prebuilt workspace metadata),
 #     Conformance verification over Phases 1-2 JUnit + `target/case-logs/`,
-#     `counts --deep`, `xtask perf`, isolated `Daemon soak`, 32-target
+#     `counts --deep`, `xtask perf`, isolated `Daemon soak`, 33-target
 #     fuzzing, Swarm DST & rotating proptest, heavy stress,
 #     constrained/shuffled pass, and local JUnit flake scan.
 #   --mode disjoint-cores: reserves 16 dedicated cores / 64 GiB RAM via Linux
@@ -34,7 +34,7 @@
 #   --skip-fuzz: explicit alias for `--fuzz=off`.
 #   --perf quick|full (default full): `full` runs `just perf --all`; `quick`
 #     runs `just perf` (affected benches + cached `[reference]`).
-#   --schedule serial|lanes|lanes-fold (default serial): selects the phase
+#   --schedule serial|lanes|lanes-fold (default lanes-fold): selects the phase
 #     scheduler. `serial` runs the legacy strict serial phase order; `lanes`
 #     delegates to `xtask gate t3 schedule` for two disjoint Linux `cgroup v2`
 #     `cpuset` sibling scopes (Lane T functional + Lane M `fuzz-build` /

@@ -279,7 +279,11 @@ discover_fuzz_targets() {
 # optional `GOODFETCH_FUZZ_TARGET_SECONDS`. Mild oversubscription when
 # `count <= cores + max(2, cores / 8)` runs all targets in one round to avoid a
 # nearly-idle straggler round while preserving the un-oversubscribed per-target
-# time budget.
+# time budget. When `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1` is passed by a caller
+# that verified memory headroom (e.g. `lanes-fold` on a high-RAM host), up to
+# `1.5x` single-round oversubscription (`count * 2 <= cores * 3`) is allowed so
+# a scaled per-target share keeps CPU-seconds per target invariant without
+# burning an extra dedicated-core round.
 compute_fuzz_schedule() {
   local oversub_slack rounds_without_oversub
   oversub_slack=$((cores / 8))
@@ -287,7 +291,10 @@ compute_fuzz_schedule() {
     oversub_slack=2
   fi
   rounds_without_oversub=$(((count + cores - 1) / cores))
-  if ((count <= cores + oversub_slack)); then
+  if [[ ${GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND:-0} == 1 ]] && ((count * 2 <= cores * 3)); then
+    lanes=$count
+    rounds=1
+  elif ((count <= cores + oversub_slack)); then
     lanes=$count
     rounds=1
   else

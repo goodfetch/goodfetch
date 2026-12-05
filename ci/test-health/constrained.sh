@@ -134,6 +134,9 @@ if $t3_mode; then
   export GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS="$reduced_cpus"
   export GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS="$reduced_cpus"
   export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p no:cacheprovider"
+  # `ts-python` already checks all 32 static Docusaurus `pages-axe` shards on
+  # Chromium; skip duplicating them inside the 8-core constrained pass.
+  export GOODFETCH_DOCS_AXE_SEPARATE=1
   if [[ -f target/docs-site/build/sitemap.xml ]]; then
     export GOODFETCH_DOCS_SITE_PREBUILT=1
   fi

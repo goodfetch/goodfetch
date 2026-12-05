@@ -1225,6 +1225,56 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
     assert!(four_cores.contains("rounds=9\n"), "{four_cores}");
     assert!(four_cores.contains("share=400\n"), "{four_cores}");
 
+    // 24 cores without `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1` stays conservative
+    // at 2 rounds (`oversub_slack = 3`, `33 > 27`), while opting into
+    // single-round oversubscription (`<= 1.5x`, `33 * 2 <= 24 * 3`) runs all
+    // 33 targets in 1 round with the caller's scaled `2400s` share.
+    let twenty_four_default = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "24"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+    ]);
+    assert!(
+        twenty_four_default.contains("lanes=24\n"),
+        "{twenty_four_default}"
+    );
+    assert!(
+        twenty_four_default.contains("rounds=2\n"),
+        "{twenty_four_default}"
+    );
+    assert!(
+        twenty_four_default.contains("share=1800\n"),
+        "{twenty_four_default}"
+    );
+
+    let twenty_four_single = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "24"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+        ("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND", "1"),
+        ("GOODFETCH_FUZZ_TARGET_SECONDS", "2400"),
+    ]);
+    assert!(
+        twenty_four_single.contains("lanes=33\n"),
+        "{twenty_four_single}"
+    );
+    assert!(
+        twenty_four_single.contains("rounds=1\n"),
+        "{twenty_four_single}"
+    );
+    assert!(
+        twenty_four_single.contains("share=2400\n"),
+        "{twenty_four_single}"
+    );
+
+    // Even with `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1`, never exceed 1.5x
+    // oversubscription (`16 * 3 = 48 < 66 = 33 * 2` -> stays multi-round).
+    let sixteen_capped = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "16"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+        ("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND", "1"),
+    ]);
+    assert!(sixteen_capped.contains("lanes=16\n"), "{sixteen_capped}");
+    assert!(sixteen_capped.contains("rounds=3\n"), "{sixteen_capped}");
+
     // Invalid `GOODFETCH_FUZZ_TARGET_SECONDS` values and sub-1s computed shares
     // must fail closed rather than passing `-max_total_time=0` to libFuzzer.
     for bad in ["0", "-5", "abc"] {

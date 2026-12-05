@@ -770,7 +770,7 @@ fn lanes_fold_scaling_and_host_size_fallbacks() {
         assert!(c20.contains("fold_fuzz_cpus=8-19"), "{c20}");
         assert!(
             c20.lines()
-                .any(|l| l.starts_with("node=fuzz-run ") && l.contains("fuzz_target_s=3000")),
+                .any(|l| l.starts_with("node=fuzz-run ") && l.contains("fuzz_target_s=1800")),
             "{c20}"
         );
 
@@ -1546,5 +1546,46 @@ fn constrained_t3_updates_existing_scope_in_place_without_nested_systemd_run() {
     assert!(
         !systemd_log.exists(),
         "must not spawn nested sibling systemd-run scope when T3 scope unit is set"
+    );
+}
+
+#[test]
+fn constrained_t3_exports_docs_axe_separate_to_avoid_duplicating_ts_python_axe_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let stand_in = dir.path().join("bin");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let env_log = dir.path().join("just-env.log");
+    write_executable(
+        &stand_in.join("just"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf 'GOODFETCH_DOCS_AXE_SEPARATE=%s\\n' \"${{GOODFETCH_DOCS_AXE_SEPARATE:-}}\" >\"{log}\"\n\
+             exit 0\n",
+            log = env_log.display(),
+        ),
+    );
+    write_executable(
+        &stand_in.join("systemd-run"),
+        "#!/usr/bin/env bash\nexit 1\n",
+    );
+
+    let script = repo_root().join("ci/test-health/constrained.sh");
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script)
+        .args(["--t3"])
+        .env("PATH", path_with_stand_in(&stand_in))
+        .env("GOODFETCH_ORDER_SEED", "42")
+        .env_remove("GOODFETCH_DOCS_AXE_SEPARATE");
+    strip_gate_runtime_env(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env_txt = std::fs::read_to_string(&env_log).unwrap_or_default();
+    assert!(
+        env_txt.contains("GOODFETCH_DOCS_AXE_SEPARATE=1"),
+        "expected constrained.sh --t3 to export GOODFETCH_DOCS_AXE_SEPARATE=1, got:\n{env_txt}"
     );
 }

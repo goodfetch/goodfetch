@@ -2007,11 +2007,13 @@ fn hash_playwright_subblock(
     hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".spec.")?;
 
     if package.map(strip_runner_prefix) == Some("website") {
-        let build_digest = match ctx.docs_site_build_digest {
-            Some(digest) => digest.to_owned(),
-            None => digest_directory_if_present(&ctx.root.join("target/docs-site/build"))?,
-        };
-        hash_field(hasher, "docs_site_build", &build_digest);
+        if spec.docs_site_prebuilt != Some(false) {
+            let build_digest = match ctx.docs_site_build_digest {
+                Some(digest) => digest.to_owned(),
+                None => digest_directory_if_present(&ctx.root.join("target/docs-site/build"))?,
+            };
+            hash_field(hasher, "docs_site_build", &build_digest);
+        }
         hash_opt_field(
             hasher,
             "docs_axe_separate",
@@ -2190,6 +2192,10 @@ fn hash_smoke_subblock(
     spec: &SubblockSpec,
     pin_reason: &mut Option<String>,
 ) -> Result<()> {
+    // Scoped key bump ONLY on `SubblockKind::Smoke` so earlier empty-owner
+    // `smoke:*` L1 entries on disk cleanly miss without perturbing any other
+    // sub-block keys.
+    hash_field(hasher, "smoke_owners", "v2");
     hash_journeys_like_subblock(
         ctx,
         hasher,
@@ -2247,38 +2253,7 @@ fn hash_journeys_like_subblock(
         }
     }
 
-    // Every owning member of selected smoke/journey tests.
-    for member in owning_members {
-        match ctx.workspace.kind(member) {
-            Some(affected::Kind::Crate) => {
-                hash_rust_subblock(
-                    ctx,
-                    hasher,
-                    RustSubblockTarget {
-                        krate: member,
-                        binary: None,
-                        is_rustdoc: false,
-                    },
-                    spec,
-                    pin_reason,
-                )?;
-            }
-            Some(affected::Kind::TypeScript) => {
-                hash_non_rust_member_closure(ctx, hasher, Some(member), "ts:", ".test.")?;
-            }
-            Some(affected::Kind::Python) => {
-                hash_non_rust_member_closure(ctx, hasher, Some(member), "pytest:", ".py")?;
-            }
-            None => {
-                hash_tree_path(
-                    hasher,
-                    "smoke_owner_direct",
-                    ctx.tree_index,
-                    strip_runner_prefix(member),
-                );
-            }
-        }
-    }
+    hash_journeys_owning_members(ctx, hasher, runner, owning_members, spec, pin_reason)?;
 
     match runner {
         Runner::Nextest => {}
@@ -2295,14 +2270,92 @@ fn hash_journeys_like_subblock(
             hash_tree_path(hasher, "pytest_cfg", ctx.tree_index, "pyproject.toml");
             hash_ancestor_conftest_files(ctx.tree_index, hasher, None);
             for member in owning_members {
-                if ctx.workspace.kind(member) == Some(affected::Kind::Python) {
-                    hash_ancestor_conftest_files(ctx.tree_index, hasher, Some(member));
+                if member == affected::UNOWNED {
+                    continue;
+                }
+                let resolved = resolve_member_key(ctx.workspace, member, "pytest:");
+                if ctx.workspace.kind(&resolved) == Some(affected::Kind::Python) {
+                    hash_ancestor_conftest_files(ctx.tree_index, hasher, Some(&resolved));
                 }
             }
             hash_order_seed_if_needed(hasher, ctx.order_seed, spec, true);
         }
     }
 
+    Ok(())
+}
+
+fn hash_journeys_owning_members(
+    ctx: &SubblockKeyContext<'_>,
+    hasher: &mut Sha256,
+    runner: Runner,
+    owning_members: &BTreeSet<String>,
+    spec: &SubblockSpec,
+    pin_reason: &mut Option<String>,
+) -> Result<()> {
+    let prefix_hint = match runner {
+        Runner::Nextest => None,
+        Runner::Vitest | Runner::Playwright => Some("ts:"),
+        Runner::Pytest => Some("pytest:"),
+    };
+    let ts_unowned_marker = if runner == Runner::Playwright {
+        ".spec."
+    } else {
+        ".test."
+    };
+    for member in owning_members {
+        if member == affected::UNOWNED {
+            match runner {
+                Runner::Nextest => {}
+                Runner::Vitest | Runner::Playwright => {
+                    hash_non_rust_member_closure(ctx, hasher, None, "ts:", ts_unowned_marker)?;
+                }
+                Runner::Pytest => {
+                    hash_non_rust_member_closure(ctx, hasher, None, "pytest:", ".py")?;
+                }
+            }
+            continue;
+        }
+        let resolved = match prefix_hint {
+            Some(hint) => resolve_member_key(ctx.workspace, member, hint),
+            None => member.clone(),
+        };
+        match ctx.workspace.kind(&resolved) {
+            Some(affected::Kind::Crate) => {
+                hash_rust_subblock(
+                    ctx,
+                    hasher,
+                    RustSubblockTarget {
+                        krate: &resolved,
+                        binary: None,
+                        is_rustdoc: false,
+                    },
+                    spec,
+                    pin_reason,
+                )?;
+            }
+            Some(affected::Kind::TypeScript) => {
+                hash_non_rust_member_closure(
+                    ctx,
+                    hasher,
+                    Some(&resolved),
+                    "ts:",
+                    ts_unowned_marker,
+                )?;
+            }
+            Some(affected::Kind::Python) => {
+                hash_non_rust_member_closure(ctx, hasher, Some(&resolved), "pytest:", ".py")?;
+            }
+            None => {
+                hash_tree_path(
+                    hasher,
+                    "smoke_owner_direct",
+                    ctx.tree_index,
+                    strip_runner_prefix(member),
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4643,6 +4696,149 @@ edition = "2021"
             compute_subblock_key(&ctx, &bare).unwrap(),
             compute_subblock_key(&ctx, &prefixed).unwrap(),
             "dual-manifest pytest key must match whether caller passes bare or pytest:-prefixed package"
+        );
+    }
+
+    #[test]
+    fn playwright_website_skips_docs_site_build_walk_when_not_prebuilt() {
+        let (dir, workspace, head1, tree1, idx1) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+
+        write(root, "target/docs-site/build/index.html", "<h1>v1</h1>");
+        let ctx = make_ctx(
+            root,
+            &head1,
+            &tree1,
+            &idx1,
+            &workspace,
+            Some(&rust_inputs),
+            &empty,
+        );
+        let base = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Playwright {
+                package: Some("website".to_owned()),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
+            docs_samples_expected_products: None,
+            docs_axe_separate: Some("1".to_owned()),
+            docs_links_separate: Some("1".to_owned()),
+            docs_site_prebuilt: None,
+        };
+        let prebuilt_false = base.clone().with_docs_site_prebuilt(Some(false));
+        let prebuilt_true = base.clone().with_docs_site_prebuilt(Some(true));
+
+        let k_false_v1 = compute_subblock_key(&ctx, &prebuilt_false).unwrap();
+        let k_true_v1 = compute_subblock_key(&ctx, &prebuilt_true).unwrap();
+
+        write(root, "target/docs-site/build/index.html", "<h1>v2</h1>");
+        let k_false_v2 = compute_subblock_key(&ctx, &prebuilt_false).unwrap();
+        let k_true_v2 = compute_subblock_key(&ctx, &prebuilt_true).unwrap();
+        assert_eq!(
+            k_false_v1, k_false_v2,
+            "docs_site_prebuilt=false must not walk target/docs-site/build"
+        );
+        assert_ne!(
+            k_true_v1, k_true_v2,
+            "docs_site_prebuilt=true must still hash target/docs-site/build"
+        );
+    }
+
+    #[test]
+    fn smoke_key_hashes_dual_manifest_python_conftest_unowned_and_v2_tag() {
+        let (dir, _ws, _head, _tree, _idx) = make_fixture_repo();
+        let root = dir.path();
+        write(
+            root,
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'packages/*'\n  - 'adapters/dual'\n",
+        );
+        write(
+            root,
+            "adapters/dual/package.json",
+            r#"{"name":"@fixture/dual","version":"0.1.0"}"#,
+        );
+        write(
+            root,
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"packages/py-pkg\", \"adapters/dual\"]\n",
+        );
+        write(
+            root,
+            "adapters/dual/pyproject.toml",
+            "[project]\nname = \"fixture-dual\"\nversion = \"0.1.0\"\n",
+        );
+        write(root, "adapters/conftest.py", "PARENT_CONFTEST = 1\n");
+        write(root, "adapters/dual/test_dual.py", "def test_a(): pass\n");
+        write(
+            root,
+            "tests/journeys/test_j081.py",
+            "def test_j081(): assert True\n",
+        );
+        let (h1, t1, idx1) = commit_all(root, "add dual manifest conftest and unowned journey");
+        let workspace = WorkspaceMembers::read(std::ffi::OsStr::new("cargo"), root).unwrap();
+        let empty = BTreeSet::new();
+
+        let smoke_dual = SubblockSpec {
+            step: "smoke-journeys".to_owned(),
+            kind: SubblockKind::Smoke {
+                runner: Runner::Pytest,
+                selection_lines: vec!["pytest\tadapters/dual/test_dual.py".to_owned()],
+                owning_members: BTreeSet::from(["adapters/dual".to_owned()]),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: None,
+            cargo_profile: None,
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+            docs_site_prebuilt: None,
+        };
+        let smoke_unowned = SubblockSpec {
+            kind: SubblockKind::Smoke {
+                runner: Runner::Pytest,
+                selection_lines: vec!["pytest\t-m".to_owned()],
+                owning_members: BTreeSet::from([crate::affected::UNOWNED.to_owned()]),
+            },
+            ..smoke_dual.clone()
+        };
+
+        let ctx1 = make_ctx(root, &h1, &t1, &idx1, &workspace, None, &empty);
+        let k_dual_1 = compute_subblock_key(&ctx1, &smoke_dual).unwrap();
+        let k_unowned_1 = compute_subblock_key(&ctx1, &smoke_unowned).unwrap();
+
+        write(root, "adapters/conftest.py", "PARENT_CONFTEST = 2\n");
+        let (h2, t2, idx2) = commit_all(root, "edit parent conftest");
+        let ctx2 = make_ctx(root, &h2, &t2, &idx2, &workspace, None, &empty);
+        assert_ne!(
+            k_dual_1,
+            compute_subblock_key(&ctx2, &smoke_dual).unwrap(),
+            "smoke:pytest on dual-manifest member must hash ancestor conftest.py"
+        );
+
+        write(
+            root,
+            "tests/journeys/test_j081.py",
+            "def test_j081(): assert 1 == 1\n",
+        );
+        let (h3, t3, idx3) = commit_all(root, "edit unowned test_j081.py");
+        let ctx3 = make_ctx(root, &h3, &t3, &idx3, &workspace, None, &empty);
+        assert_ne!(
+            k_unowned_1,
+            compute_subblock_key(&ctx3, &smoke_unowned).unwrap(),
+            "smoke:pytest with :unowned must invalidate when unowned journey file changes"
         );
     }
 }

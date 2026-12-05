@@ -512,12 +512,13 @@ impl SubblockSession {
         content_key: &ContentKey,
     ) -> Result<bool> {
         let audit_entries = journal::read_resume_audit(&self.records, &self.key)?;
-        Ok(audit_entries.iter().any(|entry| {
-            entry.head == self.head
-                && entry.step == step
-                && entry.subblock_id == subblock_id.as_str()
-                && entry.content_key == content_key.as_str()
-        }))
+        Ok(audit_entries_block_subblock(
+            &audit_entries,
+            &self.head,
+            step,
+            subblock_id,
+            content_key,
+        ))
     }
 
     /// Records a verified passing sub-block into `SubblockStore` unless policy
@@ -2378,6 +2379,55 @@ pub(super) fn subblock_suite_for(step: &str, form: Form, layer: Layer) -> Subblo
     }
 }
 
+fn fail_to_pass_subblock_matches(
+    entry_id: &str,
+    entry_key: &str,
+    subblock_id: &str,
+    content_key: &str,
+) -> bool {
+    if entry_id == subblock_id && entry_key == content_key {
+        return true;
+    }
+    // Multi-binary crates (e.g. `xtask`, `goodfetch-kennel`) log crate-level
+    // `nextest:<krate>` in L2/`resume-audit.tsv` while L1 promotes binary-level
+    // `nextest:<krate>::<bin>` (or vice versa). Because crate-level and
+    // binary-level keys differ, match across that granularity boundary on the
+    // same `(head, step)` (ADR 0064).
+    for prefix in ["nextest:", "t3-nextest:"] {
+        let (Some(entry_rest), Some(target_rest)) = (
+            entry_id.strip_prefix(prefix),
+            subblock_id.strip_prefix(prefix),
+        ) else {
+            continue;
+        };
+        match (entry_rest.split_once("::"), target_rest.split_once("::")) {
+            (None, Some((target_krate, _))) if entry_rest == target_krate => return true,
+            (Some((entry_krate, _)), None) if entry_krate == target_rest => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn audit_entries_block_subblock(
+    audit_entries: &[journal::ResumeAuditEntry],
+    head: &str,
+    step: &str,
+    subblock_id: &SubblockId,
+    content_key: &ContentKey,
+) -> bool {
+    audit_entries.iter().any(|entry| {
+        entry.head == head
+            && entry.step == step
+            && fail_to_pass_subblock_matches(
+                &entry.subblock_id,
+                &entry.content_key,
+                subblock_id.as_str(),
+                content_key.as_str(),
+            )
+    })
+}
+
 /// Builds the canonical [`SubblockKind`] for a non-Rust runner + optional package.
 pub(super) fn non_rust_kind(runner: Runner, package: Option<String>) -> SubblockKind {
     match runner {
@@ -2393,11 +2443,19 @@ pub(super) fn non_rust_kind(runner: Runner, package: Option<String>) -> Subblock
 
 /// Parses `selection.tsv` lines (`<runner>\t<argument>`) grouped by [`Runner`]
 /// together with each runner's owning workspace members.
+///
+/// Fails closed: if any selection line for a runner cannot be mapped to a
+/// concrete owned workspace member (e.g. nextest `--filterset=test(...)`,
+/// vitest `--tags-filter=...`, pytest `-m`/`journey(...)`, or an unowned test
+/// file) or if `owning_members` is empty, expands to every workspace member of
+/// that runner's ecosystem (preserving `ts:`/`pytest:` prefixes) plus
+/// [`affected::UNOWNED`] for non-Rust runners.
 pub(super) fn parse_smoke_selection_by_runner(
     selection_text: &str,
     workspace: &WorkspaceMembers,
 ) -> BTreeMap<Runner, (Vec<String>, BTreeSet<String>)> {
     let mut grouped: BTreeMap<Runner, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut unmapped_runners: BTreeSet<Runner> = BTreeSet::new();
     for raw in selection_text.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -2413,6 +2471,25 @@ pub(super) fn parse_smoke_selection_by_runner(
         entry.0.push(trimmed.to_owned());
         if let Some(owner) = infer_member_from_selection_arg(runner, arg.trim(), workspace) {
             entry.1.insert(owner);
+        } else {
+            unmapped_runners.insert(runner);
+        }
+    }
+    for (&runner, (_, owners)) in &mut grouped {
+        if unmapped_runners.contains(&runner) || owners.is_empty() {
+            let target_kind = match runner {
+                Runner::Nextest => affected::Kind::Crate,
+                Runner::Vitest | Runner::Playwright => affected::Kind::TypeScript,
+                Runner::Pytest => affected::Kind::Python,
+            };
+            for (name, kind) in workspace.all() {
+                if kind == target_kind {
+                    owners.insert(name);
+                }
+            }
+            if runner != Runner::Nextest {
+                owners.insert(affected::UNOWNED.to_owned());
+            }
         }
     }
     grouped
@@ -2482,9 +2559,19 @@ fn infer_member_from_selection_arg(
         }
         Runner::Vitest | Runner::Playwright | Runner::Pytest => {
             let path = arg.split("::").next().unwrap_or(arg);
-            workspace
-                .owner(path)
-                .map(|m| strip_runner_prefix(&m).to_owned())
+            let owner = workspace.owner(path)?;
+            let prefix_hint = if runner == Runner::Pytest {
+                "pytest:"
+            } else {
+                "ts:"
+            };
+            let bare = strip_runner_prefix(&owner);
+            let prefixed = format!("{prefix_hint}{bare}");
+            if workspace.kind(&prefixed).is_some() {
+                Some(prefixed)
+            } else {
+                Some(owner)
+            }
         }
     }
 }
@@ -3452,6 +3539,151 @@ reason = "different runner must not exclude nextest"
         assert!(
             lc_xml.contains(r#"errors="1""#) && lc_xml.contains(r#"tests="2""#),
             "expected tests=2 errors=1 in langchain xml:\n{lc_xml}"
+        );
+    }
+
+    #[test]
+    fn parse_smoke_selection_fails_closed_on_unmapped_unowned_and_dual_manifest_args() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+
+        // Real smoke selection lines: filtersets / tag filters / `-m` expressions
+        // cannot be mapped to one concrete workspace member and must fail closed
+        // to the full runner ecosystem (preserving `ts:`/`pytest:` prefixes) +
+        // `:unowned` for non-Rust runners.
+        let real_selection = concat!(
+            "nextest\t--filterset=test(/(^|::)journeys::j001::cli$/) | test(/(^|::)journeys::j002::sdk_rust$/)\n",
+            "vitest\t--tags-filter=(J-002 && sdk-typescript)\n",
+            "vitest\tadapters/collie/langchain/tests/J-002.test.ts\n",
+            "pytest\t-m\n",
+            "pytest\tjourney(id=\"J-002\", surface=\"sdk-python\")\n",
+        );
+        let grouped = parse_smoke_selection_by_runner(real_selection, &workspace);
+
+        let (_, nextest_owners) = grouped.get(&Runner::Nextest).expect("nextest group");
+        assert!(
+            nextest_owners.contains("stub"),
+            "unmapped nextest filterset must include all workspace crates: {nextest_owners:?}"
+        );
+
+        let (_, vitest_owners) = grouped.get(&Runner::Vitest).expect("vitest group");
+        assert!(
+            vitest_owners.contains("ts:adapters/collie/langchain"),
+            "vitest owners must preserve ts: prefix on dual-manifest member: {vitest_owners:?}"
+        );
+        assert!(
+            vitest_owners.contains(crate::affected::UNOWNED),
+            "unmapped vitest --tags-filter must include :unowned: {vitest_owners:?}"
+        );
+
+        let (_, pytest_owners) = grouped.get(&Runner::Pytest).expect("pytest group");
+        assert!(
+            pytest_owners.contains("pytest:adapters/collie/langchain"),
+            "unmapped pytest -m must include dual-manifest python member with pytest: prefix: {pytest_owners:?}"
+        );
+        assert!(
+            pytest_owners.contains("sdks/python/collie"),
+            "unmapped pytest -m must include all python workspace members: {pytest_owners:?}"
+        );
+        assert!(
+            pytest_owners.contains(crate::affected::UNOWNED),
+            "unmapped pytest -m must include :unowned: {pytest_owners:?}"
+        );
+
+        // Concrete owned dual-manifest python file keeps its `pytest:` prefix and
+        // stays narrowed (no `:unowned` widening needed).
+        let owned_dual_py = "pytest\tadapters/collie/langchain/tests/test_j002.py\n";
+        let grouped_owned = parse_smoke_selection_by_runner(owned_dual_py, &workspace);
+        let (_, py_owned) = grouped_owned.get(&Runner::Pytest).expect("pytest owned");
+        assert_eq!(
+            py_owned,
+            &BTreeSet::from(["pytest:adapters/collie/langchain".to_owned()]),
+            "concrete dual-manifest python path must keep pytest: prefix"
+        );
+
+        // Unowned journey file (`tests/journeys/test_j081.py`) must fail closed
+        // to full python ecosystem + `:unowned`.
+        let unowned_py = "pytest\ttests/journeys/test_j081.py\n";
+        let grouped_unowned = parse_smoke_selection_by_runner(unowned_py, &workspace);
+        let (_, py_unowned) = grouped_unowned
+            .get(&Runner::Pytest)
+            .expect("pytest unowned");
+        assert!(
+            py_unowned.contains(crate::affected::UNOWNED)
+                && py_unowned.contains("sdks/python/collie")
+                && py_unowned.contains("pytest:adapters/collie/langchain"),
+            "unowned python journey file must fail closed to full python ecosystem + :unowned: {py_unowned:?}"
+        );
+    }
+
+    #[test]
+    fn fail_to_pass_blocks_cross_granularity_nextest_crate_and_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        journal::append_resume_audit(
+            &records,
+            &key,
+            &[
+                journal::ResumeAuditEntry {
+                    at: 100,
+                    head: head.to_owned(),
+                    host: "host-a".to_owned(),
+                    step: "t2-suite".to_owned(),
+                    subblock_id: "nextest:xtask".to_owned(),
+                    runner: JournalRunner::Nextest,
+                    content_key: "2222222222222222222222222222222222222222222222222222222222222222"
+                        .to_owned(),
+                    test_id: "xtask::it_gate test_flake".to_owned(),
+                    prev_attempt: 1,
+                    curr_attempt: 2,
+                },
+                journal::ResumeAuditEntry {
+                    at: 101,
+                    head: head.to_owned(),
+                    host: "host-a".to_owned(),
+                    step: "t2-suite".to_owned(),
+                    subblock_id: "nextest:goodfetch-kennel::it_alpha".to_owned(),
+                    runner: JournalRunner::Nextest,
+                    content_key: "3333333333333333333333333333333333333333333333333333333333333333"
+                        .to_owned(),
+                    test_id: "goodfetch-kennel::it_alpha test_flake".to_owned(),
+                    prev_attempt: 1,
+                    curr_attempt: 2,
+                },
+            ],
+        )
+        .unwrap();
+
+        let entries = journal::read_resume_audit(&records, &key).unwrap();
+        let bin_id = SubblockId::parse("nextest:xtask::it_gate").unwrap();
+        let bin_key =
+            ContentKey::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .unwrap();
+        assert!(
+            audit_entries_block_subblock(&entries, head, "t2-suite", &bin_id, &bin_key),
+            "crate-level FAIL->PASS audit for nextest:xtask must block binary-level nextest:xtask::it_gate"
+        );
+
+        let kennel_crate = SubblockId::parse("nextest:goodfetch-kennel").unwrap();
+        assert!(
+            audit_entries_block_subblock(&entries, head, "t2-suite", &kennel_crate, &bin_key),
+            "binary-level FAIL->PASS audit must block crate-level nextest:goodfetch-kennel"
+        );
+
+        let kennel_other_bin = SubblockId::parse("nextest:goodfetch-kennel::it_beta").unwrap();
+        assert!(
+            !audit_entries_block_subblock(&entries, head, "t2-suite", &kennel_other_bin, &bin_key),
+            "unrelated binary of same crate must not be blocked by a different binary's flake"
+        );
+
+        let other_crate = SubblockId::parse("nextest:goodfetch-engine::it_gate").unwrap();
+        assert!(
+            !audit_entries_block_subblock(&entries, head, "t2-suite", &other_crate, &bin_key),
+            "unrelated crate must not be blocked"
         );
     }
 }

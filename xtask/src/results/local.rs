@@ -709,7 +709,12 @@ mod tests {
         assert_eq!(report.files_ingested, 2);
         assert_eq!(report.test_runs_ingested, 3);
 
-        let scan = crate::scan::scan_local(&store_dir, None).unwrap();
+        let scan = crate::scan::scan_local(
+            &store_dir,
+            None,
+            crate::scan::ScanWindow::current_two_months(),
+        )
+        .unwrap();
         assert_eq!(scan.flaky.len(), 1, "expected flaky test: {:?}", scan.flaky);
         assert_eq!(scan.flaky[0].runner, "nextest");
         assert!(scan.flaky[0].test_id.ends_with("flaky"));

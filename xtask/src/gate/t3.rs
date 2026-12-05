@@ -2316,7 +2316,12 @@ mod tests {
         assert_eq!(ingest_report.files_ingested, 2);
         assert_eq!(ingest_report.test_runs_ingested, 2);
 
-        let scan_report = scan_local(&store_dir, None).expect("scan_local");
+        let scan_report = scan_local(
+            &store_dir,
+            None,
+            crate::scan::ScanWindow::current_two_months(),
+        )
+        .expect("scan_local");
         assert_eq!(
             scan_report.flaky.len(),
             1,

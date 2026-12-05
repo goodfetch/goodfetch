@@ -974,7 +974,7 @@ export interface AttemptEffect {
    */
   key: string;
   /**
-   * Its committed output, when in `journal`.
+   * Its committed output, when `performed` or `journal`.
    */
   output?: {
     [k: string]: unknown;
@@ -984,8 +984,12 @@ export interface AttemptEffect {
    */
   reason?: string | null;
   /**
-   * Its resulting state (`journal`, `reconciled`, `uncertain`, `failed`,
-   * etc.).
+   * Whether the Effect's body sent anything.
+   */
+  sent?: boolean;
+  /**
+   * How the declaration was answered (`performed`, `journal`, `reconciled`,
+   * `uncertain`, or `not_performed`).
    */
   state: string;
 }
@@ -2318,6 +2322,12 @@ export interface CrawlRunHandlerParams {
    * string for an empty replay recording).
    */
   recordingBytes?: string | null;
+  /**
+   * Client-supplied correlation ID echoed in `crawl_request.id` on the
+   * `crawl_request.handle` request, so concurrent `crawl.run_handler` calls
+   * on one Connection route strictly to their own handler (ADR 0105).
+   */
+  requestId?: string | null;
   /**
    * Inline saved document response; when absent, the document is looked up
    * in `recording`.

@@ -33,13 +33,15 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use data_encoding::BASE64;
 use goodfetch_collie::testing::{connect_options, reconcile_file};
 use goodfetch_collie_client::Error;
 pub use goodfetch_collie_client::testing::{FakeError, ReconciliationAnswer, TestEngineOptions};
-use goodfetch_protocol::catalog::SettingScope;
+use goodfetch_protocol::catalog::{Product, SettingScope};
 use goodfetch_protocol::foxhound::dataset::{
     DATASET_UNKNOWN, DatasetUnknownDetails, InvalidRecord, RECORD_INVALID, RecordInvalidDetails,
     RecordIssue,
@@ -63,6 +65,12 @@ use crate::crawl::{Crawl, CrawlId, Dataset, Label};
 use crate::foxhound::{ConnectOptions, Foxhound};
 use crate::settings::Settings;
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "const static monotonic correlation ID counter is outside loom"
+)]
+static NEXT_RUN_HANDLER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A real Foxhound engine for a test, linked in its process: in a temporary
 /// Goodfetch home, removed when it closes or drops, with a cleared
 /// environment, `egress.offline` on, short durations and no project file
@@ -83,6 +91,11 @@ impl TestEngine {
     /// `engine_exited` when the temporary Goodfetch home cannot be made, and
     /// what [`Foxhound::connect`] fails with, such as `setting_invalid` for a
     /// project file that is not there.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it completes cancels the connection handshake
+    /// and removes the temporary Goodfetch home with its `TempDir` drop.
     pub async fn start(options: TestEngineOptions) -> Result<Self, Error> {
         let home = tempfile::Builder::new()
             .prefix("goodfetch-test-engine-")
@@ -154,11 +167,17 @@ impl TestEngine {
     /// `fetch.tier`, `response_not_recorded` when the document is absent from
     /// the recording, `recording_invalid` when a recording file cannot be read
     /// or parsed, and `setting_not_applicable` for invalid Run settings.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the in-flight `crawl.run_handler` RPC and
+    /// unregisters its correlation ID on drop; any side effect the handler's
+    /// own code already ran is not rolled back.
     pub async fn run_handler<P>(
         &self,
         crawl: &Crawl<'_>,
         label: &Label<P>,
-        input: HandlerInput,
+        input: HandlerInput<P>,
     ) -> Result<AttemptResult, Error> {
         let (crawl_id, labels, datasets, declared) =
             crawl.run_handler_declarations(label.name(), label.crawl_id())?;
@@ -199,12 +218,14 @@ impl TestEngine {
             None => (Some(Recording::replay("")), Some(String::new())),
         };
 
-        let target_label = label.name().to_owned();
-        let target_url = input.url.clone();
+        let request_id = format!(
+            "run-handler-{}",
+            NEXT_RUN_HANDLER_ID.fetch_add(1, Ordering::Relaxed)
+        );
         let params = CrawlRunHandlerParams {
             labels,
             datasets,
-            label: target_label.clone(),
+            label: label.name().to_owned(),
             url: input.url,
             payload,
             response,
@@ -214,10 +235,12 @@ impl TestEngine {
             attempt: input.attempt,
             depth: input.depth,
             effects: input.effects,
+            request_id: Some(request_id.clone()),
             settings,
         };
 
         crawl_requests.open(client)?;
+        let _registration = crawl_requests.register_run_handler(request_id.clone());
         let rpc = std::future::IntoFuture::into_future(
             client.call::<CrawlRunHandlerResult>(CRAWL_RUN_HANDLER.name, &params),
         );
@@ -227,13 +250,13 @@ impl TestEngine {
             tokio::select! {
                 biased;
                 rpc_result = &mut rpc => break rpc_result?,
-                maybe_call = crawl_requests.next_run_handler(&target_label, &target_url) => {
+                maybe_call = crawl_requests.next_run_handler(&request_id) => {
                     if let Some(call) = maybe_call {
                         let run_id_text = call.param_str("run_id").unwrap_or("run-handler");
                         let run_id = RunId::parse(run_id_text).unwrap_or_else(|_| {
                             RunId::parse("run-handler").expect("invariant: valid fallback RunId")
                         });
-                        let ephemeral = client.ephemeral_run(run_id);
+                        let ephemeral = client.ephemeral_run(run_id, Product::Foxhound);
                         crawl
                             .attempt_ephemeral(call, client, &ephemeral, &declared)
                             .await;
@@ -255,6 +278,12 @@ impl TestEngine {
     /// # Errors
     ///
     /// What [`Foxhound::close`] fails with; the home is removed even then.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe once polled: dropping the future consumes `self` and
+    /// drops the connection and temporary Goodfetch home immediately without
+    /// waiting for graceful engine shutdown.
     pub async fn close(self) -> Result<(), Error> {
         let closed = self.connection.close().await;
         drop(self.home);
@@ -282,11 +311,11 @@ impl goodfetch_collie_client::testing::TestEngine<Foxhound> for TestEngine {
 }
 
 /// What [`TestEngine::run_handler`] runs a Label's handler on (ADR 0105): the
-/// request URL, optional Payload, inline or file-backed saved document,
-/// optional Response recording, fetch tier, attempt number, depth, prior
-/// Effect answers and Run settings.
+/// request URL, typed Payload matching `Label<P>`, inline or file-backed saved
+/// document, optional Response recording, fetch tier, attempt number, depth,
+/// prior Effect answers and Run settings.
 #[derive(Debug)]
-pub struct HandlerInput {
+pub struct HandlerInput<P = ()> {
     url: String,
     payload: Option<Result<Value, Error>>,
     response: Option<SavedResponse>,
@@ -297,9 +326,10 @@ pub struct HandlerInput {
     depth: Option<u32>,
     effects: BTreeMap<String, PriorEffectAnswer>,
     settings: Settings,
+    _payload: PhantomData<fn() -> P>,
 }
 
-impl HandlerInput {
+impl HandlerInput<()> {
     /// Creates an input for `url` with default attempt (1), depth (0), tier
     /// (`http`, or the Label's forced `fetch.tier`), and no inline response or
     /// recording.
@@ -316,18 +346,33 @@ impl HandlerInput {
             depth: None,
             effects: BTreeMap::new(),
             settings: Settings::new(),
+            _payload: PhantomData,
         }
     }
+}
 
-    /// Sets the request Payload (valid only for a Label that declares one;
-    /// passing a Payload for a Label with none fails with `payload_invalid`).
+impl<P> HandlerInput<P> {
+    /// Sets the request Payload, typing this input as `HandlerInput<Q>` to
+    /// match a `Label<Q>` (ADR 0105).
     #[must_use]
-    pub fn payload(mut self, payload: &impl Serialize) -> Self {
-        self.payload = Some(
-            serde_json::to_value(payload)
-                .map_err(|error| Error::of_program(Box::new(error), error_code::PAYLOAD_INVALID)),
-        );
-        self
+    pub fn payload<Q: Serialize>(self, payload: &Q) -> HandlerInput<Q> {
+        HandlerInput {
+            url: self.url,
+            payload: Some(
+                serde_json::to_value(payload).map_err(|error| {
+                    Error::of_program(Box::new(error), error_code::PAYLOAD_INVALID)
+                }),
+            ),
+            response: self.response,
+            response_file: self.response_file,
+            recording: self.recording,
+            tier: self.tier,
+            attempt: self.attempt,
+            depth: self.depth,
+            effects: self.effects,
+            settings: self.settings,
+            _payload: PhantomData,
+        }
     }
 
     /// Sets the inline saved document response (`status`, `headers`,

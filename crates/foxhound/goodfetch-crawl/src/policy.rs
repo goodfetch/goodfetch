@@ -13,7 +13,6 @@ use std::time::Duration;
 use goodfetch_engine::CallError;
 use goodfetch_engine::egress::{InvalidEntry, Policy};
 use goodfetch_engine::settings::Resolved;
-use goodfetch_protocol::egress::{EGRESS_BLOCKED_DOMAINS, EVERY_HOST};
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_HANDLER_CONCURRENCY, CRAWL_RETRY_ENGINE_PANICKED, CRAWL_RETRY_HANDLER_FAILED,
     CRAWL_RETRY_MAX, TIMEOUT_HANDLER,
@@ -99,16 +98,17 @@ fn invalid_domain_policy(invalid: &InvalidEntry) -> CallError {
 /// # Errors
 ///
 /// `setting_invalid` for an entry that is no host.
-pub(crate) fn domain_policy(resolved: &Resolved) -> Result<Policy, CallError> {
+fn domain_policy(resolved: &Resolved) -> Result<Policy, CallError> {
     Policy::of(resolved).map_err(|invalid| invalid_domain_policy(&invalid))
 }
 
 /// The Run's domain policy for a crawl: when `replaying` a Response recording
-/// (ADR 0105), no request leaves the machine (every request is answered from
-/// the recording or fails `response_not_recorded`), so `egress.allowed_domains`
-/// (such as `TestEngine`'s empty allow-list) does not drop seeds or enqueues
-/// before replay can judge them; `egress.blocked_domains` and invalid host
-/// entries are still checked.
+/// (ADR 0105) and `egress.allowed_domains` is empty (such as `TestEngine`'s
+/// default empty allow-list), widens `allowed` to `*` while keeping every
+/// other `Policy` field (`blocked`, `private_ranges`, `private_hosts`,
+/// `resolved_ip_check`, `on_an_exposed_daemon`) intact; an explicit non-empty
+/// `egress.allowed_domains` is preserved so disallowed domains are still
+/// rejected with `NotAddedReason::DomainPolicy`.
 ///
 /// # Errors
 ///
@@ -118,17 +118,11 @@ pub(crate) fn crawl_domain_policy(
     replaying: bool,
 ) -> Result<Policy, CallError> {
     let policy = domain_policy(resolved)?;
-    if !replaying {
-        return Ok(policy);
+    if replaying && policy.has_empty_allow_list() {
+        Ok(policy.allowing_every_host())
+    } else {
+        Ok(policy)
     }
-    let blocked: Vec<String> = resolved
-        .value(&EGRESS_BLOCKED_DOMAINS)
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.as_str().map(str::to_owned))
-        .collect();
-    Policy::new(&[EVERY_HOST], &blocked).map_err(|invalid| invalid_domain_policy(&invalid))
 }
 
 /// The domain policy of the crawl `run_id`, resumed under `resolved`; one
@@ -150,6 +144,32 @@ pub(crate) fn resumed_domain_policy(
 /// the larger of 10 s and a tenth of it (spec #213).
 pub(crate) fn lease_for(wait: Duration) -> Duration {
     wait + (wait / 10).max(Duration::from_secs(10))
+}
+
+/// Opens a Response recording for replay from base64-encoded bytes (when sent
+/// from a remote Client) or from `recording_path` on the engine's machine
+/// (ADR 0105).
+pub(crate) async fn open_replay_bytes_or_path(
+    recording_path: &str,
+    recording_bytes: Option<&str>,
+    settings: &Resolved,
+    context: &goodfetch_engine::CallContext,
+) -> Result<goodfetch_engine::response_recording::Replayed, CallError> {
+    if let Some(encoded) = recording_bytes {
+        let bytes = data_encoding::BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|error| {
+                goodfetch_engine::response_recording::recording_invalid_error(
+                    recording_path,
+                    format!("invalid base64 recording bytes: {error}"),
+                )
+            })?;
+        return context
+            .engine()
+            .open_replay_bytes(recording_path, bytes::Bytes::from(bytes), settings)
+            .await;
+    }
+    context.engine().open_replay(recording_path, settings).await
 }
 
 #[cfg(test)]
@@ -200,5 +220,64 @@ mod tests {
     #[case::after_two_retries(3, false)]
     fn two_retries_give_three_attempts(#[case] attempts: u32, #[case] retried: bool) {
         assert_eq!(POLICY.may_retry(attempts), retried);
+    }
+
+    #[test]
+    fn crawl_domain_policy_widens_only_when_replaying_with_empty_allow_list() {
+        use goodfetch_engine::egress::{Judgment, Request, RequestKind, judge};
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::settings::SettingsLayer;
+
+        let make_resolved = |allowed: serde_json::Value| {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "egress".to_owned(),
+                serde_json::json!({ "allowed_domains": allowed }),
+            );
+            let layers = Layers {
+                run: Values::read(SettingsLayer::Run, &map, Product::Foxhound)
+                    .expect("valid values"),
+                ..Layers::default()
+            };
+            resolve(&layers, Product::Foxhound, Product::Foxhound).expect("resolves")
+        };
+
+        let allowed_req = Request {
+            url: "https://allowed.example/page",
+            kind: RequestKind::Fetch,
+        };
+        let other_req = Request {
+            url: "https://other.example/page",
+            kind: RequestKind::Fetch,
+        };
+
+        let empty_resolved = make_resolved(serde_json::json!([]));
+
+        // Non-replay with empty allow list refuses everything.
+        let non_replay = super::crawl_domain_policy(&empty_resolved, false).expect("policy");
+        assert!(matches!(
+            judge(&other_req, &non_replay),
+            Judgment::Refused(_)
+        ));
+
+        // Replay with empty allow list widens to allow any host.
+        let replay_empty = super::crawl_domain_policy(&empty_resolved, true).expect("policy");
+        assert!(matches!(
+            judge(&other_req, &replay_empty),
+            Judgment::Allowed(_)
+        ));
+
+        // Replay with an explicit non-empty allow list preserves it and rejects disallowed hosts.
+        let explicit_resolved = make_resolved(serde_json::json!(["allowed.example"]));
+        let replay_explicit = super::crawl_domain_policy(&explicit_resolved, true).expect("policy");
+        assert!(matches!(
+            judge(&allowed_req, &replay_explicit),
+            Judgment::Allowed(_)
+        ));
+        assert!(matches!(
+            judge(&other_req, &replay_explicit),
+            Judgment::Refused(_)
+        ));
     }
 }

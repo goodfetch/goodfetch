@@ -56,7 +56,14 @@ const CATALOG_HTML: &str = r#"<!doctype html>
 </html>"#;
 
 fn test_options(env: &TestEnv) -> TestEngineOptions {
-    TestEngineOptions::new().env(env.env_os())
+    let mut opts_env = env.env_os();
+    if let Ok(cache) = goodfetch_test_support::browser_cache(env) {
+        opts_env.insert(
+            std::ffi::OsString::from("GOODFETCH_BROWSERS_PATH"),
+            cache.into_os_string(),
+        );
+    }
+    TestEngineOptions::new().env(opts_env)
 }
 
 /// Covers: story:11-1111, operation:crawl.run_handler
@@ -182,6 +189,7 @@ fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_st
             ]
         );
         assert_eq!(inline_result.enqueued().len(), 1);
+        assert_eq!(inline_result.usage().model.counts.calls, 0);
         assert_eq!(inline_result.seeds().len(), 1);
         assert_eq!(
             inline_result.key_value_writes(),
@@ -214,9 +222,11 @@ fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_st
             )
             .unwrap();
         let early_ds_h = early_ds.clone();
+        let early_label_h = early_label.clone();
         early_crawl
             .handle(&early_label, move |ctx: CrawlContext<()>| {
                 let ds = early_ds_h.clone();
+                let label = early_label_h.clone();
                 async move {
                     ctx.push(
                         &ds,
@@ -227,6 +237,15 @@ fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_st
                         },
                     )
                     .await?;
+                    ctx.enqueue("https://shop.test/early/next", &label, ())
+                        .await?;
+                    ctx.run()
+                        .add_seed(Seed::new("https://shop.test/early/seed", &label, ()))
+                        .await?;
+                    ctx.run()
+                        .key_value_store()
+                        .set("early_key", &json!({ "ok": true }))
+                        .await?;
                     Err(ctx.skip("ended early"))
                 }
             })
@@ -251,6 +270,15 @@ fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_st
             } if msg == "ended early"
         ));
         assert_eq!(early.records(&early_ds).unwrap().len(), 1);
+        assert_eq!(early.enqueued().len(), 1);
+        assert_eq!(early.seeds().len(), 1);
+        assert_eq!(
+            early.key_value_writes(),
+            &[StagedKeyValueWrite::Set {
+                key: "early_key".to_owned(),
+                value: json!({ "ok": true }),
+            }]
+        );
 
         engine.close().await.unwrap();
     });
@@ -442,7 +470,7 @@ fn run_handler_produces_every_ended_kind_unknown_round_trip_and_throws_setup_err
             res.ended()
         );
 
-        // Setup error: tier other than forced tier -> setting_invalid
+        // Setup error: tier other than forced tier -> setting_invalid naming fetch.tier
         let err = engine
             .run_handler(
                 &crawl,
@@ -454,12 +482,34 @@ fn run_handler_produces_every_ended_kind_unknown_round_trip_and_throws_setup_err
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::SETTING_INVALID);
+        assert_eq!(
+            err.details::<goodfetch_protocol::settings::SettingInvalidDetails>()
+                .unwrap()
+                .key,
+            "fetch.tier"
+        );
 
-        // Setup error: payload for a Label with none -> payload_invalid
+        // Setup error: invalid payload failing schema -> payload_invalid
+        let mut bad_payload_crawl = Crawl::new();
+        let strict_schema = Schema::json(json!({
+            "type": "object",
+            "properties": { "page": { "type": "integer" } },
+            "required": ["page"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let strict = bad_payload_crawl
+            .label(LabelDeclaration::<serde_json::Value>::new("strict").payload(&strict_schema))
+            .unwrap();
+        bad_payload_crawl
+            .handle(&strict, |_ctx: CrawlContext<serde_json::Value>| async {
+                Ok(())
+            })
+            .unwrap();
         let err = engine
             .run_handler(
-                &crawl,
-                &skipped,
+                &bad_payload_crawl,
+                &strict,
                 HandlerInput::new("https://shop.test/s")
                     .payload(&json!({ "unexpected": true }))
                     .response(ok_html.clone()),
@@ -833,6 +883,602 @@ fn test_engine_empty_default_replay_missing_url_nearest_and_old_recording_report
             json!(["https://shop.test/items?id=1"])
         );
 
+        // 3. HandlerInput with `recording` (omitting `response`), `attempt`, and `depth`.
+        let mut meta_crawl = Crawl::new();
+        let meta_label = meta_crawl.label::<()>("meta").unwrap();
+        let meta_out = meta_crawl.dataset::<Value>("meta_out").unwrap();
+        let meta_out_h = meta_out.clone();
+        meta_crawl
+            .handle(&meta_label, move |ctx: CrawlContext<()>| {
+                let ds = meta_out_h.clone();
+                async move {
+                    let fields = BTreeMap::from([(
+                        "text".to_owned(),
+                        PageField::Value(ValueField {
+                            locator: FieldLocator::Css {
+                                selector: "p".to_owned(),
+                            },
+                            fallbacks: Vec::new(),
+                            attribute: None,
+                            matched: None,
+                            transform: FieldTransform::default(),
+                        }),
+                    )]);
+                    let read = ctx.page()?.read(fields).await?.into_inner();
+                    ctx.push(
+                        &ds,
+                        &json!({
+                            "attempt": ctx.attempt(),
+                            "depth": ctx.depth(),
+                            "text": read.values["text"],
+                        }),
+                    )
+                    .await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let meta_res = engine
+            .run_handler(
+                &meta_crawl,
+                &meta_label,
+                HandlerInput::new("https://shop.test/items?id=1")
+                    .recording(&old_warc)
+                    .attempt(3)
+                    .depth(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_res.ended(), &AttemptEnd::Returned);
+        assert_eq!(
+            meta_res.records(&meta_out).unwrap(),
+            vec![json!({ "attempt": 3, "depth": 2, "text": "ok" })]
+        );
+        assert_eq!(meta_res.usage().model.counts.calls, 0);
+
         engine.close().await.unwrap();
     });
+}
+
+/// Regression tests for review/disprove findings on `crawl.run_handler`:
+/// concurrent identical `(label, url)` routing, explicit `egress.allowed_domains`
+/// during replay, non-UTF-8 `facts.escalated` under `auto`, cancel/drop cleanup,
+/// browser sequential replay (`Replay::peek`), and browser 403 challenge `Blocked`.
+/// Covers: story:11-1111, story:11-1112, operation:crawl.run_handler
+#[test]
+fn run_handler_regression_checks_concurrency_egress_encoding_cancel_and_browser_replay() {
+    use std::sync::Arc;
+
+    let env = TestEnv::new();
+    let warc_dir = tempfile::tempdir().unwrap();
+    let two_resp_warc = warc_dir.path().join("two-responses.warc");
+    let resp1 =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><p>first</p></body></html>";
+    let resp2 =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><p>second</p></body></html>";
+    let two_resp_bytes = format!(
+        "WARC/1.1\r\n\
+         WARC-Type: response\r\n\
+         WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000401>\r\n\
+         WARC-Date: 2026-01-01T00:00:00Z\r\n\
+         WARC-Target-URI: https://shop.test/seq\r\n\
+         Content-Type: application/http; msgtype=response\r\n\
+         Content-Length: {}\r\n\r\n\
+         {resp1}\r\n\r\n\
+         WARC/1.1\r\n\
+         WARC-Type: response\r\n\
+         WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000402>\r\n\
+         WARC-Date: 2026-01-01T00:00:01Z\r\n\
+         WARC-Target-URI: https://shop.test/seq\r\n\
+         Content-Type: application/http; msgtype=response\r\n\
+         Content-Length: {}\r\n\r\n\
+         {resp2}\r\n\r\n",
+        resp1.len(),
+        resp2.len(),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync test fixture write before starting the Tokio runtime"
+    )]
+    std::fs::write(&two_resp_warc, two_resp_bytes).unwrap();
+
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+
+        // 1. Concurrent run_handler calls with identical (label, url) are routed by request_id.
+        let mut conc_crawl = Crawl::new();
+        let same_label = conc_crawl.label::<()>("same").unwrap();
+        let same_out = conc_crawl.dataset::<Value>("same_out").unwrap();
+        let same_out_h = same_out.clone();
+        conc_crawl
+            .handle(&same_label, move |ctx: CrawlContext<()>| {
+                let ds = same_out_h.clone();
+                async move {
+                    let fields = BTreeMap::from([(
+                        "tag".to_owned(),
+                        PageField::Value(ValueField {
+                            locator: FieldLocator::Css {
+                                selector: "p".to_owned(),
+                            },
+                            fallbacks: Vec::new(),
+                            attribute: None,
+                            matched: None,
+                            transform: FieldTransform::default(),
+                        }),
+                    )]);
+                    let read = ctx.page()?.read(fields).await?.into_inner();
+                    ctx.push(&ds, &json!({ "tag": read.values["tag"] })).await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let (r1, r2) = tokio::join!(
+            engine.run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/same").response(SavedResponse {
+                    body: Some("<p>alpha</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            ),
+            engine.run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/same").response(SavedResponse {
+                    body: Some("<p>beta</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            ),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.ended(), &AttemptEnd::Returned);
+        assert_eq!(r2.ended(), &AttemptEnd::Returned);
+        assert_eq!(
+            r1.records(&same_out).unwrap(),
+            vec![json!({ "tag": "alpha" })]
+        );
+        assert_eq!(
+            r2.records(&same_out).unwrap(),
+            vec![json!({ "tag": "beta" })]
+        );
+
+        // 2. Explicit egress.allowed_domains is respected during replay (both in start_crawl
+        //    and when enqueueing inside run_handler).
+        let egress_run = engine
+            .connection()
+            .start_crawl(
+                &conc_crawl,
+                [Seed::new("https://blocked.example/item", &same_label, ())],
+            )
+            .settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Http)
+                    .set(egress::ALLOWED_DOMAINS, vec!["allowed.example".to_owned()]),
+            )
+            .await
+            .unwrap();
+        let egress_seeds = egress_run.seeds();
+        assert_eq!(egress_seeds.len(), 1);
+        assert!(
+            matches!(
+                &egress_seeds[0],
+                goodfetch_protocol::foxhound::frontier::Enqueued::NotAdded {
+                    reason: goodfetch_protocol::foxhound::frontier::NotAddedReason::DomainPolicy,
+                    ..
+                }
+            ),
+            "expected DomainPolicy refusal during replay, got {:?}",
+            egress_seeds[0]
+        );
+        let _ = conc_crawl.serve(&egress_run).await.unwrap();
+
+        // 3. Non-UTF-8 SavedResponse under fetch.tier: auto escalates with `encoding` before handler.
+        let (called_tx, called_rx) = tokio::sync::watch::channel(false);
+        let mut enc_crawl = Crawl::new();
+        let enc_label = enc_crawl.label::<()>("enc").unwrap();
+        enc_crawl
+            .handle(&enc_label, move |_ctx: CrawlContext<()>| {
+                let tx = called_tx.clone();
+                async move {
+                    let _ = tx.send(true);
+                    Ok(())
+                }
+            })
+            .unwrap();
+        // Non-UTF-8 bytes with no declared charset require guessing and escalate with `encoding`.
+        let enc_res = engine
+            .run_handler(
+                &enc_crawl,
+                &enc_label,
+                HandlerInput::new("https://shop.test/sjis").response(SavedResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    content_type: Some("text/html".to_owned()),
+                    body: None,
+                    body_base64: Some("g2WDWINn".to_owned()),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            enc_res.ended(),
+            &AttemptEnd::Escalated {
+                call: "encoding".to_owned(),
+            }
+        );
+        assert!(
+            !*called_rx.borrow(),
+            "handler must not run when document already escalated on encoding"
+        );
+
+        // 4. Cancelling / dropping a run_handler future mid-flight cleans up cleanly.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_h = Arc::clone(&entered);
+        let mut slow_crawl = Crawl::new();
+        let slow_label = slow_crawl.label::<()>("slow").unwrap();
+        slow_crawl
+            .handle(&slow_label, move |_ctx: CrawlContext<()>| {
+                let entered = Arc::clone(&entered_h);
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        {
+            let fut = engine.run_handler(
+                &slow_crawl,
+                &slow_label,
+                HandlerInput::new("https://shop.test/slow").response(SavedResponse {
+                    body: Some("<p>slow</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("slow handler should not finish"),
+                () = entered.notified() => {}
+            }
+            // Dropping `fut` cancels the in-flight crawl.run_handler.
+        }
+        // Engine remains healthy after cancellation.
+        let after_cancel = engine
+            .run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/after").response(SavedResponse {
+                    body: Some("<p>ok</p>".to_owned()),
+                    content_type: Some("text/html".to_owned()),
+                    ..SavedResponse::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_cancel.ended(), &AttemptEnd::Returned);
+        assert_eq!(
+            after_cancel.records(&same_out).unwrap(),
+            vec![json!({ "tag": "ok" })]
+        );
+
+        // 5. Browser sequential replay uses Replay::peek (does not pre-consume response #0).
+        let browser_seq = engine
+            .run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/seq")
+                    .tier(FetchTier::Browser)
+                    .recording(&two_resp_warc),
+            )
+            .await
+            .unwrap();
+        assert_eq!(browser_seq.ended(), &AttemptEnd::Returned);
+        assert_eq!(browser_seq.tier(), &FetchTier::Browser);
+        assert_eq!(
+            browser_seq.records(&same_out).unwrap(),
+            vec![json!({ "tag": "first" })]
+        );
+
+        // 6. Browser tier 403 challenge is classified as AttemptEnd::Blocked.
+        let browser_blocked = engine
+            .run_handler(
+                &conc_crawl,
+                &same_label,
+                HandlerInput::new("https://shop.test/cf-browser")
+                    .tier(FetchTier::Browser)
+                    .response(SavedResponse {
+                        status: 403,
+                        headers: BTreeMap::from([(
+                            "cf-mitigated".to_owned(),
+                            "challenge".to_owned(),
+                        )]),
+                        content_type: Some("text/html".to_owned()),
+                        body: Some("<title>Just a moment...</title>".to_owned()),
+                        body_base64: None,
+                    }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(browser_blocked.ended(), AttemptEnd::Blocked { .. }),
+            "expected browser 403 challenge to be Blocked, got {:?}",
+            browser_blocked.ended()
+        );
+
+        engine.close().await.unwrap();
+    });
+}
+
+/// Raw JSON-RPC regression tests for `open_handler_replay` validation,
+/// `AttemptResult.effects` (seeded vs performed, unused omitted, early-end retention),
+/// and `send_noted` error page cleanup.
+/// Covers: operation:crawl.run_handler, operation:effect.open, operation:effect.close
+#[test]
+fn run_handler_raw_rpc_effects_and_open_handler_replay_validation() {
+    let env = TestEnv::new();
+    let mut engine = crate::attached(&env);
+
+    let next_handle = |engine: &mut goodfetch_test_client::Attached| -> Value {
+        loop {
+            let msg = engine.next().expect("expected crawl_request.handle");
+            if msg["method"] == "crawl_request.handle" {
+                return msg;
+            }
+        }
+    };
+    let read_response = |engine: &mut goodfetch_test_client::Attached, id: i64| -> Value {
+        loop {
+            let msg = engine.next().expect("expected JSON-RPC response");
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    };
+
+    // 1. RecordingMode::Record is rejected with recording_invalid.
+    let resp = engine.ask(
+        1,
+        "crawl.run_handler",
+        &json!({
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/rec",
+            "recording": { "mode": "record", "path": "out.warc" },
+        }),
+    );
+    assert_eq!(resp["error"]["data"]["code"], "recording_invalid", "{resp}");
+
+    // 2. Invalid Base64 in recording_bytes is rejected with recording_invalid.
+    let resp = engine.ask(
+        2,
+        "crawl.run_handler",
+        &json!({
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/b64",
+            "recording": { "mode": "replay", "path": "bad.warc" },
+            "recording_bytes": "!!!not-valid-base64!!!",
+        }),
+    );
+    assert_eq!(resp["error"]["data"]["code"], "recording_invalid", "{resp}");
+
+    // 3. 0-byte replay preserves recording.path in response_not_recorded details.
+    let resp = engine.ask(
+        3,
+        "crawl.run_handler",
+        &json!({
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/empty",
+            "recording": { "mode": "replay", "path": "custom-empty.warc" },
+            "recording_bytes": "",
+        }),
+    );
+    assert_eq!(
+        resp["error"]["data"]["code"], "response_not_recorded",
+        "{resp}"
+    );
+    assert_eq!(
+        resp["error"]["data"]["recording"], "custom-empty.warc",
+        "{resp}"
+    );
+
+    // 4. AttemptResult.effects: seeded vs newly performed, uninvoked pre-seeded omitted.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/effects",
+            "request_id": "req-effects-1",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>effects</p>"
+            },
+            "effects": {
+                "seeded_used": { "kind": "journal", "output": { "v": 1 } },
+                "seeded_unused": { "kind": "journal", "output": { "v": 2 } }
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    let handle_id = handle_msg["id"].clone();
+    let run_id = handle_msg["params"]["run_id"].as_str().unwrap().to_owned();
+    let crawl_request_id = handle_msg["params"]["crawl_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let lease_epoch = handle_msg["params"]["lease_epoch"].as_u64().unwrap();
+    let attempt = json!({
+        "crawl_request_id": crawl_request_id,
+        "lease_epoch": lease_epoch,
+    });
+
+    let open_seeded = engine.ask(
+        11,
+        "effect.open",
+        &json!({ "run_id": run_id, "key": "seeded_used", "attempt": attempt }),
+    );
+    assert_eq!(open_seeded["result"]["answer"], "journal", "{open_seeded}");
+
+    let open_fresh = engine.ask(
+        12,
+        "effect.open",
+        &json!({ "run_id": run_id, "key": "fresh", "attempt": attempt }),
+    );
+    assert_eq!(open_fresh["result"]["answer"], "perform", "{open_fresh}");
+    let close_fresh = engine.ask(
+        13,
+        "effect.close",
+        &json!({
+            "run_id": run_id,
+            "entry": open_fresh["result"]["entry"],
+            "outcome": { "ended": "returned", "output": { "done": true } }
+        }),
+    );
+    assert!(close_fresh.get("error").is_none(), "{close_fresh}");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_id,
+        "result": {}
+    }));
+    let res = read_response(&mut engine, 10)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "returned", "{res}");
+    let effects = res["effects"].as_array().expect("effects array");
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    assert!(
+        effects.iter().any(|e| {
+            e["key"] == "seeded_used"
+                && e["state"] == "journal"
+                && e["sent"] == false
+                && e["output"] == json!({ "v": 1 })
+        }),
+        "expected seeded_used as journal, got {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|e| {
+            e["key"] == "fresh"
+                && e["state"] == "performed"
+                && e["sent"] == false
+                && e["output"] == json!({ "done": true })
+        }),
+        "expected fresh as performed, got {effects:?}"
+    );
+    assert!(
+        !effects.iter().any(|e| e["key"] == "seeded_unused"),
+        "uninvoked pre-seeded effect must be omitted, got {effects:?}"
+    );
+
+    // 5. Early-end retention: effect performed before handler answers skipped is kept.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/effects-early",
+            "request_id": "req-effects-2",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>early</p>"
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    let handle_id = handle_msg["id"].clone();
+    let run_id = handle_msg["params"]["run_id"].as_str().unwrap().to_owned();
+    let attempt = json!({
+        "crawl_request_id": handle_msg["params"]["crawl_request"]["id"],
+        "lease_epoch": handle_msg["params"]["lease_epoch"],
+    });
+    let open_early = engine.ask(
+        21,
+        "effect.open",
+        &json!({ "run_id": run_id, "key": "before_skip", "attempt": attempt }),
+    );
+    assert_eq!(open_early["result"]["answer"], "perform", "{open_early}");
+    let close_early = engine.ask(
+        22,
+        "effect.close",
+        &json!({
+            "run_id": run_id,
+            "entry": open_early["result"]["entry"],
+            "outcome": { "ended": "returned", "output": { "kept": 1 } }
+        }),
+    );
+    assert!(close_early.get("error").is_none(), "{close_early}");
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_id,
+        "result": { "skipped": { "message": "early stop" } }
+    }));
+    let res = read_response(&mut engine, 20)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "skipped", "{res}");
+    let effects = res["effects"].as_array().expect("effects array");
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert_eq!(effects[0]["key"], "before_skip");
+    assert_eq!(effects[0]["state"], "performed");
+
+    // 6. Handler RPC error (send_noted error path) closes page and keeps engine healthy.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/err-close",
+            "request_id": "req-err-1",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>err</p>"
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_msg["id"],
+        "error": { "code": -32000, "message": "client handler crashed" }
+    }));
+    let res = read_response(&mut engine, 30)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "failed", "{res}");
+
+    // Follow-up run_handler succeeds cleanly.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "crawl.run_handler",
+        "params": {
+            "labels": { "item": {} },
+            "label": "item",
+            "url": "https://shop.test/after-err",
+            "request_id": "req-after-err",
+            "response": {
+                "status": 200,
+                "content_type": "text/html",
+                "body": "<p>clean</p>"
+            }
+        }
+    }));
+    let handle_msg = next_handle(&mut engine);
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": handle_msg["id"],
+        "result": {}
+    }));
+    let res = read_response(&mut engine, 31)["result"].clone();
+    assert_eq!(res["ended"]["kind"], "returned", "{res}");
 }

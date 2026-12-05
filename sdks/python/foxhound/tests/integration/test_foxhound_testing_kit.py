@@ -25,7 +25,11 @@ from goodfetch_collie_client.generated.errors import (
     ResponseNotRecordedError,
     SettingInvalidError,
 )
-from goodfetch_collie_client.generated.models import Recording, RecordingMode
+from goodfetch_collie_client.generated.models import (
+    PageField,
+    Recording,
+    RecordingMode,
+)
 from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, Crawl, seed
 from goodfetch_foxhound.generated.errors import (
     LabelUnhandledError,
@@ -122,6 +126,7 @@ async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
                 assert inline.tier == "http"
                 assert inline.records(catalog.products) == expected
                 assert len(inline.enqueued) == 1
+                assert inline.usage.model.calls == 0
 
                 from_file = engine.run_handler(
                     catalog.crawl,
@@ -139,6 +144,7 @@ async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
                 @early_crawl.handle(item)
                 def _early(ctx: CrawlContext[None]) -> None:
                     ctx.push(items, ItemRecord(id="a-1", count=3))
+                    ctx.enqueue("https://shop.test/item/2", item)
                     ctx.run.add_seed(seed("https://shop.test/extra", item))
                     ctx.run.key_value_store.set("seen", {"ok": True})
                     ctx.skip("ended early")
@@ -153,6 +159,7 @@ async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
                 assert early.ended.reason == "handler"
                 assert early.ended.message == "ended early"
                 assert early.records(items) == [ItemRecord(id="a-1", count=3)]
+                assert len(early.enqueued) == 1
                 assert len(early.seeds) == 1
                 assert len(early.key_value_writes) == 1
 
@@ -175,6 +182,7 @@ async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
         assert inline.tier == "http"
         assert inline.records(catalog.products) == expected
         assert len(inline.enqueued) == 1
+        assert inline.usage.model.calls == 0
 
         from_file = await engine.run_handler(
             catalog.crawl,
@@ -192,6 +200,7 @@ async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
         @early_crawl.handle(item)
         async def _early_async(ctx: AsyncCrawlContext[None]) -> None:
             await ctx.push(items, ItemRecord(id="a-1", count=3))
+            await ctx.enqueue("https://shop.test/item/2", item)
             await ctx.run.add_seed(seed("https://shop.test/extra", item))
             await ctx.run.key_value_store.set("seen", {"ok": True})
             ctx.skip("ended early")
@@ -206,8 +215,44 @@ async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
         assert early.ended.reason == "handler"
         assert early.ended.message == "ended early"
         assert early.records(items) == [ItemRecord(id="a-1", count=3)]
+        assert len(early.enqueued) == 1
         assert len(early.seeds) == 1
         assert len(early.key_value_writes) == 1
+
+        # Concurrent run_handler calls with identical (label, url) use request_id.
+        concurrent_crawl = AsyncCrawl()
+        same_label = concurrent_crawl.label("same")
+        same_out = concurrent_crawl.dataset("out", schema=PageRecord)
+
+        @concurrent_crawl.handle(same_label)
+        async def _same_handler(ctx: AsyncCrawlContext[None]) -> None:
+            read = await ctx.page.read(
+                {
+                    "tag": PageField.model_validate(
+                        {"locator": {"kind": "css", "selector": "p"}}
+                    )
+                }
+            )
+            await ctx.push(same_out, PageRecord(url=str(read.values["tag"])))
+
+        results: dict[str, list[PageRecord]] = {}
+
+        async def _run_one(key: str, body: str) -> None:
+            res = await engine.run_handler(
+                concurrent_crawl,
+                same_label,
+                url="https://shop.test/same",
+                response=SavedResponse(body=body, content_type="text/html"),
+            )
+            assert res.ended.kind == "returned"
+            results[key] = res.records(same_out)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_one, "a", "<p>alpha</p>")
+            tg.start_soon(_run_one, "b", "<p>beta</p>")
+
+        assert results["a"] == [PageRecord(url="alpha")]
+        assert results["b"] == [PageRecord(url="beta")]
 
 
 @pytest.mark.covers("story:11-1111")
@@ -329,7 +374,7 @@ async def test_run_handler_ended_kinds_unknown_round_trip_and_setup_errors(
         assert res_failed.ended.error.code == "handler_failed"
         assert "boom in py handler" in res_failed.ended.error.message
 
-        with pytest.raises(SettingInvalidError):
+        with pytest.raises(SettingInvalidError) as tier_err:
             await engine.run_handler(
                 crawl,
                 forced_http,
@@ -337,6 +382,8 @@ async def test_run_handler_ended_kinds_unknown_round_trip_and_setup_errors(
                 tier="browser",
                 response=ok_html,
             )
+        assert tier_err.value.typed_details is not None
+        assert tier_err.value.typed_details.key == "fetch.tier"
 
         with pytest.raises(PayloadInvalidError):
             await engine.run_handler(
@@ -614,3 +661,38 @@ async def test_empty_default_replay_missing_url_nearest_and_old_recording_report
         assert missing.error.details["method"] == "GET"
         assert missing.error.details["url"] == "https://shop.test/items?id=2"
         assert missing.error.details["nearest"] == ["https://shop.test/items?id=1"]
+
+        # 3. run_handler with `recording` (omitting `response`), `attempt`, and `depth`.
+        meta_crawl = AsyncCrawl()
+        meta_label = meta_crawl.label("meta")
+        meta_out = meta_crawl.dataset("meta_out", schema=PageRecord)
+
+        @meta_crawl.handle(meta_label)
+        async def _meta_handler(ctx: AsyncCrawlContext[None]) -> None:
+            read = await ctx.page.read(
+                {
+                    "text": PageField.model_validate(
+                        {"locator": {"kind": "css", "selector": "p"}}
+                    )
+                }
+            )
+            await ctx.push(
+                meta_out,
+                PageRecord(
+                    url=f"attempt={ctx.request.attempt};depth={ctx.request.depth};text={read.values['text']}"
+                ),
+            )
+
+        meta_res = await engine.run_handler(
+            meta_crawl,
+            meta_label,
+            url="https://shop.test/items?id=1",
+            recording=old_warc,
+            attempt=3,
+            depth=2,
+        )
+        assert meta_res.ended.kind == "returned"
+        assert meta_res.records(meta_out) == [
+            PageRecord(url="attempt=3;depth=2;text=ok")
+        ]
+        assert meta_res.usage.model.calls == 0

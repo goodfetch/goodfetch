@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -19,12 +20,12 @@ use data_encoding::BASE64;
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::client::{ClientRequestError, Sent};
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
-use goodfetch_engine::response_recording::Replayed;
+use goodfetch_engine::response_recording::{Replayed, recording_invalid_error};
 use goodfetch_engine::run::{run_layer, settings_error, start_error};
-use goodfetch_engine::runs::{EndedBy, Ending, RunParts, Start, Started};
+use goodfetch_engine::runs::{EndedBy, Ending, RunParts, RunSendWindow, Start, Started};
 use goodfetch_engine::settings::{Opening, RunSettings};
 use goodfetch_engine::staging::StagedWrite;
-use goodfetch_engine::{CallContext, CallError, Handler};
+use goodfetch_engine::{CallContext, CallError, EngineContext, Handler};
 use goodfetch_fetch_tier::{
     AttemptBytes, BrowserChain, BrowserStop, Choosing, ContentTypes, FetchAdmission, FetchTiers,
     HandOver, HeldPlace, LabelSettings, PooledSession, ReservedSend, Stop, TierChoice,
@@ -32,13 +33,16 @@ use goodfetch_fetch_tier::{
 };
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::{Scope, Url};
+use goodfetch_protocol::browser_cache::ARTIFACT_UNAVAILABLE_OFFLINE;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
 use goodfetch_protocol::effect::EffectAttempt;
+use goodfetch_protocol::egress::EGRESS_REFUSED;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{
     ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_REQUEST_HANDLE, CrawlRequest,
     CrawlRequestHandleParams, CrawlRequestHandled, HANDLER_FAILED, LABEL_UNKNOWN,
-    LabelUnknownDetails, Seed,
+    LabelUnknownDetails, RETRY_REQUESTED, Seed,
 };
 use goodfetch_protocol::foxhound::fetch::{FETCH_ENCODING, FETCH_TIER, FetchTier};
 use goodfetch_protocol::foxhound::frontier::{
@@ -53,9 +57,14 @@ use goodfetch_protocol::foxhound::run_handler::{
 };
 use goodfetch_protocol::foxhound::session_pool::{ProxyTier, ServingSession};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::{PageResponse, SITE_PREFERENCES_REFUSED, SessionId};
+use goodfetch_protocol::page::{
+    BLOCKED, PageId, PageResponse, SITE_PREFERENCES_REFUSED, SessionId,
+};
 use goodfetch_protocol::point_in_time::to_rfc3339;
-use goodfetch_protocol::run::{CrawlRequestRef, RunKind, RunUsage, Tags};
+use goodfetch_protocol::run::{
+    CrawlRequestRef, RECORDING_INVALID, RESPONSE_NOT_RECORDED, RecordingMode, RunId, RunKind,
+    RunUsage, Tags,
+};
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingsLayer,
 };
@@ -68,11 +77,17 @@ use crate::delivery;
 use crate::invariants::Invariants;
 use crate::labels;
 use crate::policy::crawl_domain_policy;
+use crate::policy::open_replay_bytes_or_path;
 use crate::run_state::admission::{self, Enqueue, Link};
 use crate::run_state::{Ask, Message, Question};
 use crate::serving::{Crawls, Opened};
+use crate::staging::Staging;
 
-const SYNTHETIC_REQUEST_ID: &str = "run-handler-1";
+#[expect(
+    clippy::disallowed_types,
+    reason = "const static monotonic fallback request ID counter is outside loom"
+)]
+static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const SYNTHETIC_LEASE_EPOCH: u64 = 1;
 
 /// The handler of `crawl.run_handler`.
@@ -102,6 +117,20 @@ async fn run_handler(
             },
         )
     })?;
+
+    let request_id = match params.request_id.as_deref() {
+        Some("") => {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "`request_id` must not be empty",
+            ));
+        }
+        Some(id) => id.to_owned(),
+        None => format!(
+            "run-handler-{}",
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        ),
+    };
 
     let parsed_url = Url::parse(&params.url).map_err(|error| {
         CallError::protocol(
@@ -226,7 +255,9 @@ async fn run_handler(
     .await?;
 
     // Resolve the document: inline `SavedResponse` or looked up from the
-    // recording (throwing `response_not_recorded` if absent).
+    // recording (throwing `response_not_recorded` if absent). For browser tier
+    // with no inline `response`, peek without marking entry #0 answered so
+    // Chromium's navigation consumes entry #0 first (ADR 0105).
     let (doc_status, doc_headers, doc_body, doc_origin, browser_replayed) = if let Some(saved) =
         &params.response
     {
@@ -234,6 +265,17 @@ async fn run_handler(
         let overlay =
             base_replayed.with_saved_document(&parsed_url, status, headers.clone(), body.clone());
         (status, headers, body, None, overlay)
+    } else if effective_tier == FetchTier::Browser {
+        let (served, recorded_at) = base_replayed.peek("GET", &parsed_url)?;
+        let origin =
+            recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
+        (
+            served.head.status,
+            served.head.headers.clone(),
+            served.body.clone(),
+            origin,
+            base_replayed.clone(),
+        )
     } else {
         let (served, recorded_at) = base_replayed.lookup("GET", &parsed_url)?;
         let origin =
@@ -253,7 +295,7 @@ async fn run_handler(
     let attempt_num = params.attempt.unwrap_or(1).max(1);
     let depth = params.depth.unwrap_or(0);
     let request_ref = CrawlRequestRef {
-        id: SYNTHETIC_REQUEST_ID.to_owned(),
+        id: request_id.clone(),
         url: params.url.clone(),
         label: params.label.clone(),
     };
@@ -261,6 +303,7 @@ async fn run_handler(
     let init_labels = params.labels.clone();
     let init_datasets = datasets.clone();
     let init_invariants = invariants.clone();
+    let init_request_id = request_id.clone();
     let init_url = params.url.clone();
     let init_parsed_url = parsed_url.clone();
     let init_label = params.label.clone();
@@ -283,7 +326,7 @@ async fn run_handler(
                 init_datasets.record(connection)?;
                 seed_synthetic_work_item(
                     connection,
-                    SYNTHETIC_REQUEST_ID,
+                    &init_request_id,
                     &init_url,
                     &init_label,
                     depth,
@@ -292,7 +335,7 @@ async fn run_handler(
                 )?;
                 seed_prior_effects(
                     connection,
-                    SYNTHETIC_REQUEST_ID,
+                    &init_request_id,
                     &init_url,
                     &init_label,
                     &init_effects,
@@ -322,6 +365,7 @@ async fn run_handler(
         }
     };
     let run_id = parts.identity.id().clone();
+    let send_window = parts.send_window.clone();
     let attached_replay = if effective_tier == FetchTier::Browser {
         browser_replayed
     } else {
@@ -339,19 +383,31 @@ async fn run_handler(
         None,
         &BTreeSet::new(),
     );
+    let mut run_guard = EphemeralRunGuard::new(
+        run_id.clone(),
+        crawls.clone(),
+        context.engine().clone(),
+        send_window.clone(),
+        Arc::clone(&run),
+    );
+    send_window.record_effects().await;
+
     let mut opened = crawls
         .open(&run, egress, invariants.clone(), datasets.clone())
         .await;
+    run_guard.mark_crawls_opened();
     opened.staging.open(request_ref, SYNTHETIC_LEASE_EPOCH);
 
     let attempt_outcome = execute_attempt(
         &run,
+        &send_window,
         &context,
         &tiers,
         &mut opened,
         &settings,
         &label_settings,
         &params,
+        &request_id,
         parsed_url,
         (effective_tier, choice),
         (doc_status, doc_headers, doc_body, doc_origin),
@@ -361,15 +417,139 @@ async fn run_handler(
 
     // Close crawl registration and end the ephemeral Run cleanly (never
     // committing staged records/enqueues/KV writes to Datasets or Frontier).
-    crawls.close(&run_id).await;
-    let _ = context.engine().recordings().take_report_of(&run_id);
-    run.end(Ending::Finished(Vec::new())).await;
+    run_guard.close().await;
 
     let mut result = attempt_outcome?;
     if let Ok(report) = context.runs().report(run_id).await {
         result.usage = report.usage;
     }
     Ok(result)
+}
+
+/// Cancel-safe cleanup guard for an ephemeral `crawl.run_handler` Run: on
+/// normal exit [`Self::close`] awaits cleanup inline; if dropped on `$/cancel`
+/// or disconnect, [`Drop`] detaches the recording synchronously and spawns
+/// crawl/Run/effect cleanup on the engine's tracked `TaskOwner` so nothing
+/// leaks.
+struct EphemeralRunGuard {
+    run_id: RunId,
+    crawls: Crawls,
+    engine: EngineContext,
+    send_window: RunSendWindow,
+    run: Option<Arc<CrawlRun>>,
+    crawls_opened: bool,
+    disarmed: bool,
+}
+
+impl EphemeralRunGuard {
+    fn new(
+        run_id: RunId,
+        crawls: Crawls,
+        engine: EngineContext,
+        send_window: RunSendWindow,
+        run: Arc<CrawlRun>,
+    ) -> Self {
+        Self {
+            run_id,
+            crawls,
+            engine,
+            send_window,
+            run: Some(run),
+            crawls_opened: false,
+            disarmed: false,
+        }
+    }
+
+    fn mark_crawls_opened(&mut self) {
+        self.crawls_opened = true;
+    }
+
+    async fn close(mut self) {
+        self.disarmed = true;
+        if self.crawls_opened {
+            self.crawls.close(&self.run_id).await;
+        }
+        let _ = self.engine.recordings().take_report_of(&self.run_id);
+        self.send_window.clear_recorded_effects().await;
+        if let Some(run) = self.run.take() {
+            run.end(Ending::Finished(Vec::new())).await;
+        }
+    }
+}
+
+impl Drop for EphemeralRunGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let _ = self.engine.recordings().take_report_of(&self.run_id);
+        let run_id = self.run_id.clone();
+        let crawls = self.crawls.clone();
+        let crawls_opened = self.crawls_opened;
+        let send_window = self.send_window.clone();
+        let run = self.run.take();
+        self.engine.task_starter().spawn(async move {
+            if crawls_opened {
+                crawls.close(&run_id).await;
+            }
+            send_window.clear_recorded_effects().await;
+            if let Some(run) = run {
+                run.end(Ending::Finished(Vec::new())).await;
+            }
+        });
+    }
+}
+
+/// Cancel-safe and error-safe guard for the opened served or browser page of
+/// a `crawl.run_handler` attempt.
+struct PageGuard {
+    tiers: FetchTiers,
+    staging: Staging,
+    request_id: String,
+    lease_epoch: u64,
+    run_id: RunId,
+    session_id: SessionId,
+    page_id: PageId,
+    is_browser: bool,
+    context: CallContext,
+    disarmed: bool,
+}
+
+impl PageGuard {
+    async fn close(mut self) {
+        self.disarmed = true;
+        self.staging
+            .clear_active_page(&self.request_id, self.lease_epoch);
+        if self.is_browser {
+            let _ = self
+                .tiers
+                .retire_browser(&self.run_id, &self.session_id, &self.context)
+                .await;
+        } else {
+            let _ = self.tiers.close(&self.page_id);
+        }
+    }
+}
+
+impl Drop for PageGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.staging
+            .clear_active_page(&self.request_id, self.lease_epoch);
+        if self.is_browser {
+            let tiers = self.tiers.clone();
+            let run_id = self.run_id.clone();
+            let session_id = self.session_id.clone();
+            let context = self.context.clone();
+            self.context.engine().task_starter().spawn(async move {
+                let _ = tiers.retire_browser(&run_id, &session_id, &context).await;
+            });
+        } else {
+            let _ = self.tiers.close(&self.page_id);
+        }
+    }
 }
 
 #[expect(
@@ -379,12 +559,14 @@ async fn run_handler(
 )]
 async fn execute_attempt(
     run: &Arc<CrawlRun>,
+    send_window: &RunSendWindow,
     context: &CallContext,
     tiers: &FetchTiers,
     opened: &mut Opened,
     settings: &RunSettings,
     label_settings: &LabelSettings,
     params: &CrawlRunHandlerParams,
+    request_id: &str,
     parsed_url: Url,
     (effective_tier, choice): (FetchTier, TierChoice),
     (doc_status, doc_headers, doc_body, doc_origin): (
@@ -404,7 +586,7 @@ async fn execute_attempt(
         revalidate: false,
     };
     let crawl_request = CrawlRequest {
-        id: SYNTHETIC_REQUEST_ID.to_owned(),
+        id: request_id.to_owned(),
         url: params.url.clone(),
         label: params.label.clone(),
         payload: params.payload.clone(),
@@ -415,7 +597,7 @@ async fn execute_attempt(
     };
 
     let http_tier = run
-        .build_http_tier(&tiers, context, settings.resolved(), None)
+        .build_http_tier(tiers, context, settings.resolved(), None)
         .await
         .map_err(|error| {
             CallError::protocol(
@@ -454,7 +636,7 @@ async fn execute_attempt(
         })?
         .second_copies();
     let lease_check = Arc::new(StaticLeaseCheck {
-        request_id: SYNTHETIC_REQUEST_ID.to_owned(),
+        request_id: request_id.to_owned(),
         lease_epoch: SYNTHETIC_LEASE_EPOCH,
         run_id: run_id.clone(),
     });
@@ -462,7 +644,7 @@ async fn execute_attempt(
 
     let hand_over = Arc::new(HandOver {
         of_run: Arc::clone(&of_run),
-        crawl_request: SYNTHETIC_REQUEST_ID.to_owned(),
+        crawl_request: request_id.to_owned(),
         lease_epoch: SYNTHETIC_LEASE_EPOCH,
         domain_key: parsed_url.host_str().unwrap_or_default().to_owned(),
         second_copies,
@@ -486,9 +668,12 @@ async fn execute_attempt(
         browser_chain: BrowserChain::default(),
         attempt_bytes,
         navigation_cancelled: None,
+        warc: None,
     });
+    let _attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
 
-    let (page_id, response, is_browser) = if effective_tier == FetchTier::Browser {
+    let (page_id, response, initial_escalated, is_browser) = if effective_tier == FetchTier::Browser
+    {
         let pooled = PooledSession {
             id: session_id.clone(),
             source: None,
@@ -497,14 +682,31 @@ async fn execute_attempt(
             place: HeldPlace::default(),
             local_cdp: None,
         };
-        let (page_id, navigated) = tiers
+        let (page_id, navigated) = match tiers
             .browser(&hand_over, &pooled, &crawl_request, context)
-            .await?;
-        (page_id, navigated.response, true)
+            .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = tiers.retire_browser(&run_id, &session_id, context).await;
+                let ended = classify_browser_open_error(hand_over.browser_stop.take(), error)?;
+                return Ok(CrawlRunHandlerResult {
+                    ended,
+                    tier: effective_tier,
+                    records: BTreeMap::new(),
+                    enqueued: Vec::new(),
+                    seeds: Vec::new(),
+                    key_value_writes: Vec::new(),
+                    effects: Vec::new(),
+                    usage: RunUsage::default(),
+                });
+            }
+        };
+        (page_id, navigated.response, None, true)
     } else {
         let page_id = match run
             .serve_saved(
-                &tiers,
+                tiers,
                 &http_tier,
                 &choice,
                 &hand_over,
@@ -532,35 +734,50 @@ async fn execute_attempt(
             }
         };
         let facts = tiers.facts(&page_id);
+        let initial_escalated = facts.as_ref().and_then(|f| f.escalated);
         let response = facts.and_then(|f| f.response);
-        (page_id, response, false)
+        (page_id, response, initial_escalated, false)
     };
 
     opened.staging.set_active_page(
-        SYNTHETIC_REQUEST_ID,
+        request_id,
         SYNTHETIC_LEASE_EPOCH,
         page_id.clone(),
         effective_tier.clone(),
         params.label.clone(),
         false,
     );
+    let page_guard = PageGuard {
+        tiers: tiers.clone(),
+        staging: opened.staging.clone(),
+        request_id: request_id.to_owned(),
+        lease_epoch: SYNTHETIC_LEASE_EPOCH,
+        run_id: run_id.clone(),
+        session_id: session_id.clone(),
+        page_id: page_id.clone(),
+        is_browser,
+        context: context.clone(),
+        disarmed: false,
+    };
 
     let mut enqueued_log: Vec<StagedEnqueue> = Vec::new();
     let mut seeds_log: Vec<StagedSeed> = Vec::new();
 
-    // Apply ADR 0093 block classification & status rules BEFORE calling the handler.
+    // Apply ADR 0093 pre-escalation, block classification & status rules
+    // BEFORE calling the handler.
     let early_end = check_document_before_handler(
         run,
         tiers,
         &page_id,
         response.as_ref(),
+        initial_escalated,
         &handle_statuses,
         is_browser,
     )
     .await;
 
-    let ended = if let Some(early) = early_end {
-        early
+    let ended_result: Result<AttemptEnd, CallError> = if let Some(early) = early_end {
+        Ok(early)
     } else {
         let handle_params = CrawlRequestHandleParams {
             run_id: run_id.clone(),
@@ -572,41 +789,42 @@ async fn execute_attempt(
             page_id: page_id.clone(),
             response,
         };
-        let sent = context
+        match context
             .client()
             .send_noted::<CrawlRequestHandled>(&CRAWL_REQUEST_HANDLE, &handle_params, |_| {})
             .await
-            .map_err(|error| {
-                CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("crawl.run_handler failed to send crawl_request.handle: {error}"),
+        {
+            Ok(sent) => {
+                let answer = drive_handler_and_asks(
+                    run,
+                    opened,
+                    request_id,
+                    sent,
+                    &mut enqueued_log,
+                    &mut seeds_log,
                 )
-            })?;
-        let answer =
-            drive_handler_and_asks(run, opened, sent, &mut enqueued_log, &mut seeds_log).await;
-        let facts = if is_browser {
-            None
-        } else {
-            tiers.facts(&page_id)
-        };
-        let escalated = facts.and_then(|f| f.escalated);
-        classify_handler_answer(answer, escalated)
+                .await;
+                let facts = if is_browser {
+                    None
+                } else {
+                    tiers.facts(&page_id)
+                };
+                let escalated = facts.and_then(|f| f.escalated);
+                Ok(classify_handler_answer(answer, escalated))
+            }
+            Err(error) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("crawl.run_handler failed to send crawl_request.handle: {error}"),
+            )),
+        }
     };
 
-    // Close the page.
-    opened
-        .staging
-        .clear_active_page(SYNTHETIC_REQUEST_ID, SYNTHETIC_LEASE_EPOCH);
-    if is_browser {
-        let _ = tiers.retire_browser(&run_id, &session_id, context).await;
-    } else {
-        let _ = tiers.close(&page_id);
-    }
+    // Always close the page/browser session even if `send_noted` failed.
+    page_guard.close().await;
+    let ended = ended_result?;
 
     // Collect everything the attempt staged, EVEN WHEN IT ENDED EARLY.
-    let staged = opened
-        .staging
-        .take(SYNTHETIC_REQUEST_ID, SYNTHETIC_LEASE_EPOCH);
+    let staged = opened.staging.take(request_id, SYNTHETIC_LEASE_EPOCH);
     let mut records: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for pushed in staged.pushed_records() {
         let value = serde_json::to_value(&pushed.data).unwrap_or(Value::Null);
@@ -620,7 +838,18 @@ async fn execute_attempt(
         .iter()
         .map(convert_staged_write)
         .collect();
-    let effects = read_attempt_effects(run.state(), SYNTHETIC_REQUEST_ID).await;
+    let effects = send_window
+        .take_recorded_effects()
+        .await
+        .into_iter()
+        .map(|observed| AttemptEffect {
+            key: observed.key,
+            state: observed.state.as_str().to_owned(),
+            sent: observed.sent,
+            output: observed.output,
+            reason: observed.reason,
+        })
+        .collect();
 
     Ok(CrawlRunHandlerResult {
         ended,
@@ -631,6 +860,63 @@ async fn execute_attempt(
         key_value_writes,
         effects,
         usage: RunUsage::default(),
+    })
+}
+
+/// Classifies a `tiers.browser(...)` error into an `AttemptEnd`, propagating
+/// only setup/unrunnable/cancellation errors as RPC errors (ADR 0105).
+fn classify_browser_open_error(
+    browser_stop: Option<Stop>,
+    error: CallError,
+) -> Result<AttemptEnd, CallError> {
+    if let Some(stop) = browser_stop {
+        return Ok(stop_to_attempt_end(stop));
+    }
+    let code = error.code();
+    if code == BLOCKED.name {
+        let cause = error
+            .details()
+            .and_then(|details| details.get("cause"))
+            .and_then(|value| serde_json::from_value::<BlockCause>(value.clone()).ok())
+            .unwrap_or(BlockCause::Challenge);
+        return Ok(AttemptEnd::Blocked { cause });
+    }
+    if code == EGRESS_REFUSED.name {
+        return Ok(AttemptEnd::Skipped {
+            reason: SkipReason::DomainPolicy,
+            message: Some(error.message().to_owned()),
+        });
+    }
+    if code == SITE_PREFERENCES_REFUSED.name {
+        let reason = error
+            .details()
+            .and_then(|details| details.get("by"))
+            .and_then(Value::as_str)
+            .map_or(SkipReason::UseSignals, |by| match by {
+                "robots_txt" => SkipReason::RobotsTxt,
+                _ => SkipReason::UseSignals,
+            });
+        return Ok(AttemptEnd::Skipped {
+            reason,
+            message: Some(error.message().to_owned()),
+        });
+    }
+    if error.details().is_none()
+        || code == RESPONSE_NOT_RECORDED.name
+        || code == ARTIFACT_UNAVAILABLE_OFFLINE.name
+        || code == RECORDING_INVALID.name
+        || code == CALL_CANCELLED.name
+        || code == CLOSED.name
+    {
+        return Err(error);
+    }
+    Ok(AttemptEnd::Failed {
+        error: AttemptEndError {
+            code: code.to_owned(),
+            message: error.message().to_owned(),
+            retryable: error.retryable(),
+            details: error.details().cloned().unwrap_or_default(),
+        },
     })
 }
 
@@ -662,12 +948,18 @@ fn stop_to_attempt_end(stop: Stop) -> AttemptEnd {
 async fn check_document_before_handler(
     run: &Arc<CrawlRun>,
     tiers: &FetchTiers,
-    page_id: &goodfetch_protocol::page::PageId,
+    page_id: &PageId,
     response: Option<&PageResponse>,
+    initial_escalated: Option<&'static str>,
     handle_statuses: &BTreeSet<u16>,
     is_browser: bool,
 ) -> Option<AttemptEnd> {
-    if !is_browser && let Some((block, _error)) = tiers.block(page_id).await {
+    if let Some(call) = initial_escalated {
+        return Some(AttemptEnd::Escalated {
+            call: short_call_name(call),
+        });
+    }
+    if let Some((block, _error)) = tiers.block(page_id).await {
         return Some(AttemptEnd::Blocked {
             cause: BlockCause::from(block.cause),
         });
@@ -696,6 +988,7 @@ async fn check_document_before_handler(
 async fn drive_handler_and_asks(
     run: &Arc<CrawlRun>,
     opened: &mut Opened,
+    request_id: &str,
     mut sent: Sent<CrawlRequestHandled>,
     enqueued_log: &mut Vec<StagedEnqueue>,
     seeds_log: &mut Vec<StagedSeed>,
@@ -711,7 +1004,7 @@ async fn drive_handler_and_asks(
                 let Some(msg) = maybe_msg else {
                     return answer_fut.await;
                 };
-                handle_ask(run, opened, msg, enqueued_log, seeds_log).await;
+                handle_ask(run, opened, request_id, msg, enqueued_log, seeds_log).await;
             }
         }
     }
@@ -724,6 +1017,7 @@ async fn drive_handler_and_asks(
 async fn handle_ask(
     run: &Arc<CrawlRun>,
     opened: &Opened,
+    request_id: &str,
     message: Message,
     enqueued_log: &mut Vec<StagedEnqueue>,
     seeds_log: &mut Vec<StagedSeed>,
@@ -880,22 +1174,12 @@ async fn handle_ask(
         }
         Ask::Seed { seed, answer } => {
             let (label, payload) = seed_meta(&seed);
+            let req_id = request_id.to_owned();
             let res = state
                 .write(move |conn| {
-                    staging.admit(
-                        conn,
-                        SYNTHETIC_REQUEST_ID,
-                        SYNTHETIC_LEASE_EPOCH,
-                        |conn, positions| {
-                            admission::seed(
-                                conn,
-                                positions,
-                                (&egress, &invariants, &work),
-                                &seed,
-                                None,
-                            )
-                        },
-                    )
+                    staging.admit(conn, &req_id, SYNTHETIC_LEASE_EPOCH, |conn, positions| {
+                        admission::seed(conn, positions, (&egress, &invariants, &work), &seed, None)
+                    })
                 })
                 .await
                 .map_err(crate::run_state::StateError::from);
@@ -910,17 +1194,13 @@ async fn handle_ask(
         }
         Ask::Seeds { seeds, answer } => {
             let metas: Vec<(Option<String>, Option<Value>)> = seeds.iter().map(seed_meta).collect();
+            let req_id = request_id.to_owned();
             let res = state
                 .write(move |conn| {
-                    staging.admit(
-                        conn,
-                        SYNTHETIC_REQUEST_ID,
-                        SYNTHETIC_LEASE_EPOCH,
-                        |conn, positions| {
-                            admission::seeds(conn, positions, (&egress, &invariants, &work), seeds)
-                                .map(Some)
-                        },
-                    )
+                    staging.admit(conn, &req_id, SYNTHETIC_LEASE_EPOCH, |conn, positions| {
+                        admission::seeds(conn, positions, (&egress, &invariants, &work), seeds)
+                            .map(Some)
+                    })
                 })
                 .await
                 .map_err(crate::run_state::StateError::from);
@@ -978,7 +1258,7 @@ fn classify_handler_answer(
                     call: short_call_name(call),
                 };
             }
-            if code == "retry_requested" {
+            if code == RETRY_REQUESTED.name {
                 let handler_message = details
                     .get("message")
                     .and_then(Value::as_str)
@@ -1117,24 +1397,17 @@ async fn open_handler_replay(
     settings: &goodfetch_engine::settings::Resolved,
     context: &CallContext,
 ) -> Result<Replayed, CallError> {
-    if let Some(b64) = recording_bytes {
-        if b64.is_empty() {
-            return Ok(context.engine().empty_replay());
-        }
-        let bytes = BASE64.decode(b64.as_bytes()).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("`recording_bytes` is not valid Base64: {error}"),
-            )
-        })?;
-        let display = recording.map_or("", |r| r.path.as_str());
-        return context
-            .engine()
-            .open_replay_bytes(display, Bytes::from(bytes), settings)
-            .await;
+    if let Some(rec) = recording
+        && rec.mode != RecordingMode::Replay
+    {
+        return Err(recording_invalid_error(
+            &rec.path,
+            "crawl.run_handler only replays Response recordings; use mode `replay`",
+        ));
     }
-    if let Some(rec) = recording {
-        return context.engine().open_replay(&rec.path, settings).await;
+    if recording_bytes.is_some() || recording.is_some() {
+        let display = recording.map_or("", |r| r.path.as_str());
+        return open_replay_bytes_or_path(display, recording_bytes, settings, context).await;
     }
     Ok(context.engine().empty_replay())
 }
@@ -1210,45 +1483,6 @@ fn seed_prior_effects(
     Ok(())
 }
 
-async fn read_attempt_effects(
-    state: &goodfetch_engine::run_state::RunState,
-    namespace: &str,
-) -> Vec<AttemptEffect> {
-    let ns = namespace.to_owned();
-    state
-        .read(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT key, state, output, reason FROM effect_journal \
-                 WHERE namespace = ?1 OR namespace = '' ORDER BY entry",
-            )?;
-            let rows = stmt
-                .query_map([ns], |row| {
-                    let key: String = row.get(0)?;
-                    let raw_state: String = row.get(1)?;
-                    let output_str: Option<String> = row.get(2)?;
-                    let reason: Option<String> = row.get(3)?;
-                    let state = if raw_state == "done" {
-                        "journal".to_owned()
-                    } else {
-                        raw_state
-                    };
-                    let output = output_str
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    Ok(AttemptEffect {
-                        key,
-                        state,
-                        output,
-                        reason,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-        .await
-        .unwrap_or_default()
-}
-
 #[derive(Debug)]
 struct StaticLeaseCheck {
     request_id: String,
@@ -1292,5 +1526,116 @@ impl LeaseCheck for StaticLeaseCheck {
             crawl_request_id: self.request_id.clone(),
             lease_epoch: self.lease_epoch,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+    use goodfetch_protocol::page::NAVIGATION_FAILED;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn classify_browser_open_error_maps_attempt_outcomes_and_propagates_setup_errors() {
+        // BLOCKED with explicit cause maps to AttemptEnd::Blocked.
+        let blocked = CallError::new(&BLOCKED, "rate limited", &json!({ "cause": "rate_limit" }));
+        assert_eq!(
+            classify_browser_open_error(None, blocked).expect("attempt end"),
+            AttemptEnd::Blocked {
+                cause: BlockCause::RateLimit
+            }
+        );
+
+        // BLOCKED without cause defaults to BlockCause::Challenge.
+        let blocked_default = CallError::new(&BLOCKED, "challenge", &json!({}));
+        assert_eq!(
+            classify_browser_open_error(None, blocked_default).expect("attempt end"),
+            AttemptEnd::Blocked {
+                cause: BlockCause::Challenge
+            }
+        );
+
+        // EGRESS_REFUSED maps to Skipped(DomainPolicy).
+        let egress = CallError::new(&EGRESS_REFUSED, "blocked host", &json!({ "host": "x" }));
+        assert_eq!(
+            classify_browser_open_error(None, egress).expect("attempt end"),
+            AttemptEnd::Skipped {
+                reason: SkipReason::DomainPolicy,
+                message: Some("blocked host".to_owned()),
+            }
+        );
+
+        // SITE_PREFERENCES_REFUSED distinguishes robots_txt vs use_signals.
+        let robots = CallError::new(
+            &SITE_PREFERENCES_REFUSED,
+            "robots disallowed",
+            &json!({ "by": "robots_txt" }),
+        );
+        assert_eq!(
+            classify_browser_open_error(None, robots).expect("attempt end"),
+            AttemptEnd::Skipped {
+                reason: SkipReason::RobotsTxt,
+                message: Some("robots disallowed".to_owned()),
+            }
+        );
+        let signals = CallError::new(
+            &SITE_PREFERENCES_REFUSED,
+            "ai-train disallowed",
+            &json!({ "by": "content_signal" }),
+        );
+        assert_eq!(
+            classify_browser_open_error(None, signals).expect("attempt end"),
+            AttemptEnd::Skipped {
+                reason: SkipReason::UseSignals,
+                message: Some("ai-train disallowed".to_owned()),
+            }
+        );
+
+        // Setup/replay/cancellation errors stay RPC errors.
+        for code in [
+            &RESPONSE_NOT_RECORDED,
+            &ARTIFACT_UNAVAILABLE_OFFLINE,
+            &RECORDING_INVALID,
+            &CALL_CANCELLED,
+            &CLOSED,
+        ] {
+            let err = CallError::new(code, "setup error", &json!({ "path": "a.warc" }));
+            let returned = classify_browser_open_error(None, err)
+                .expect_err("setup error must propagate as RPC error");
+            assert_eq!(returned.code(), code.name);
+        }
+
+        // An error without details stays an RPC error.
+        let bare = CallError::protocol(ProtocolFailure::InvalidParams, "bare");
+        assert!(classify_browser_open_error(None, bare).is_err());
+
+        // An attempt-level error with details maps to AttemptEnd::Failed.
+        let nav = CallError::new(
+            &NAVIGATION_FAILED,
+            "tls handshake failed",
+            &json!({ "url": "https://example.test/" }),
+        );
+        match classify_browser_open_error(None, nav).expect("attempt end") {
+            AttemptEnd::Failed { error } => {
+                assert_eq!(error.code, NAVIGATION_FAILED.name);
+                assert_eq!(error.message, "tls handshake failed");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        // A recorded browser_stop takes precedence over the error.
+        let stop = Stop::NotModified {
+            headers: Vec::new(),
+        };
+        assert_eq!(
+            classify_browser_open_error(
+                Some(stop),
+                CallError::protocol(ProtocolFailure::InvalidParams, "ignored"),
+            )
+            .expect("attempt end"),
+            AttemptEnd::Returned
+        );
     }
 }

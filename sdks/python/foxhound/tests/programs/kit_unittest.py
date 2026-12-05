@@ -50,6 +50,7 @@ class TestingKitUnittest(unittest.TestCase):
                 ],
             )
             self.assertEqual(len(result.enqueued), 1)
+            self.assertEqual(result.usage.model.calls, 0)
 
 
 if __name__ == "__main__":

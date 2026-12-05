@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use goodfetch_protocol::run::RunId;
+use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::call_error::CallError;
@@ -15,6 +16,53 @@ use crate::run_identity::RunIdentity;
 use crate::run_state::RunState;
 pub use crate::sync::ActiveEffects;
 use crate::sync::Mutex;
+
+/// How one declared Effect was answered during an observed attempt (ADRs 0105
+/// and 0106).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedEffectState {
+    /// Its body ran and committed an output.
+    Performed,
+    /// Answered from a prior committed journal entry without running its body.
+    Journal,
+    /// Answered as reconciled by a person without running its body.
+    Reconciled,
+    /// Uncertain (prior or after its body failed/was interrupted after a send).
+    Uncertain,
+    /// Its body ended without committing (dropped before/without leaving an
+    /// uncertain entry).
+    NotPerformed,
+}
+
+impl ObservedEffectState {
+    /// Its wire name in `AttemptEffect.state` (ADR 0106).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Performed => "performed",
+            Self::Journal => "journal",
+            Self::Reconciled => "reconciled",
+            Self::Uncertain => "uncertain",
+            Self::NotPerformed => "not_performed",
+        }
+    }
+}
+
+/// One declared Effect observed during a Run whose send window was asked to
+/// record declarations (such as `crawl.run_handler`, ADRs 0105 and 0106).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedEffect {
+    /// The Effect key.
+    pub key: String,
+    /// How the declaration was answered.
+    pub state: ObservedEffectState,
+    /// Whether the Effect's body sent anything.
+    pub sent: bool,
+    /// Its committed output, when `Performed` or `Journal`.
+    pub output: Option<Value>,
+    /// Its uncertainty reason, when `Uncertain`.
+    pub reason: Option<String>,
+}
 
 /// Shared list of currently active external browser drivers on a Run
 /// (`page.lend`, `page.new_cdp_session`, `run.borrow`, shared Borrowed
@@ -119,6 +167,28 @@ pub(crate) trait SendWindow: Send + Sync {
         state: &'a RunState,
         command: &'static str,
     ) -> Pin<Box<dyn Future<Output = Result<ExternalDriverGuard, CallError>> + Send + 'a>>;
+
+    /// Enables in-memory observation of declared Effects for `run` so
+    /// `crawl.run_handler` can report each declaration's outcome without
+    /// dumping uninvoked pre-seeded journal rows (ADRs 0105 and 0106).
+    fn record_effects<'a>(
+        &'a self,
+        run: &'a RunIdentity,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    /// Settles any still-open bodies of `run` immediately and returns every
+    /// Effect declared while observation was enabled, disabling observation.
+    fn take_recorded_effects<'a>(
+        &'a self,
+        run: &'a RunIdentity,
+        state: &'a RunState,
+    ) -> Pin<Box<dyn Future<Output = Vec<ObservedEffect>> + Send + 'a>>;
+
+    /// Disables observation for `run` and drops any buffered observations.
+    fn clear_recorded_effects<'a>(
+        &'a self,
+        run: &'a RunId,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
 /// A live Run's send window, which a function takes in place of the Run's
@@ -244,6 +314,47 @@ impl RunSendWindow {
     pub(crate) async fn settle(&self, by: Option<Instant>) {
         if let Some(window) = &self.window {
             window.settle(&self.identity, &self.state, by).await;
+        }
+    }
+
+    /// Starts observing declared Effects on this Run (used by
+    /// `crawl.run_handler`, ADRs 0105 and 0106).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it completes may or may not have enabled
+    /// observation; calling [`Self::clear_recorded_effects`] always clears it.
+    pub async fn record_effects(&self) {
+        if let Some(window) = &self.window {
+            window.record_effects(&self.identity).await;
+        }
+    }
+
+    /// Settles any still-open Effect bodies of this Run immediately and takes
+    /// every declared Effect observed since [`Self::record_effects`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe once polled: settling open bodies writes to run state.
+    pub async fn take_recorded_effects(&self) -> Vec<ObservedEffect> {
+        match &self.window {
+            Some(window) => {
+                window
+                    .take_recorded_effects(&self.identity, &self.state)
+                    .await
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Disables Effect observation on this Run and drops buffered entries.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: clearing is idempotent.
+    pub async fn clear_recorded_effects(&self) {
+        if let Some(window) = &self.window {
+            window.clear_recorded_effects(self.identity.id()).await;
         }
     }
 }

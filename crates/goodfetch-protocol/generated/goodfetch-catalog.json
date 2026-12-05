@@ -683,7 +683,7 @@
         },
         "output": {
           "arrived_in": "0.1",
-          "description": "Its committed output, when in `journal`."
+          "description": "Its committed output, when `performed` or `journal`."
         },
         "reason": {
           "arrived_in": "0.1",
@@ -693,9 +693,15 @@
             "null"
           ]
         },
+        "sent": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Whether the Effect's body sent anything.",
+          "type": "boolean"
+        },
         "state": {
           "arrived_in": "0.1",
-          "description": "Its resulting state (`journal`, `reconciled`, `uncertain`, `failed`,\netc.).",
+          "description": "How the declaration was answered (`performed`, `journal`, `reconciled`,\n`uncertain`, or `not_performed`).",
           "type": "string"
         }
       },
@@ -5232,6 +5238,14 @@
         "recording_bytes": {
           "arrived_in": "0.1",
           "description": "Base64 bytes of `recording` read on the program's machine (or empty\nstring for an empty replay recording).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "arrived_in": "0.1",
+          "description": "Client-supplied correlation ID echoed in `crawl_request.id` on the\n`crawl_request.handle` request, so concurrent `crawl.run_handler` calls\non one Connection route strictly to their own handler (ADR 0105).",
           "type": [
             "string",
             "null"

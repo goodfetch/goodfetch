@@ -186,6 +186,28 @@ impl Policy {
             ..self.clone()
         }
     }
+
+    /// Whether `egress.allowed_domains` is empty (admits no host).
+    #[must_use]
+    pub fn has_empty_allow_list(&self) -> bool {
+        !self.allowed.every_host
+            && self.allowed.domains.is_empty()
+            && self.allowed.addresses.is_empty()
+    }
+
+    /// This policy with `allowed` widened to `*`, preserving `blocked`,
+    /// `private_ranges`, `private_hosts`, `resolved_ip_check` and
+    /// `on_an_exposed_daemon` (ADR 0105).
+    #[must_use]
+    pub fn allowing_every_host(&self) -> Self {
+        Self {
+            allowed: Entries {
+                every_host: true,
+                ..Entries::default()
+            },
+            ..self.clone()
+        }
+    }
 }
 
 impl Entries {

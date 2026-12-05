@@ -474,6 +474,12 @@ impl ClientConnection {
     /// Reads a replay recording's bytes on this Connection's blocking pool
     /// (ADR 0105), or returns an empty replay recording when `recording` is
     /// `None` on a `TestEngine`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the wait without mutating connection state;
+    /// any file read already dispatched on the blocking pool runs to completion
+    /// and discards its bytes.
     #[doc(hidden)]
     pub async fn prepare_recording(
         &self,
@@ -487,13 +493,13 @@ impl ClientConnection {
     /// attempt-scoped Run calls without sending `run.abort` when dropped.
     #[doc(hidden)]
     #[must_use]
-    pub fn ephemeral_run(&self, run_id: RunId) -> Run {
+    pub fn ephemeral_run(&self, run_id: RunId, needs: Product) -> Run {
         let core = self.core().clone();
         let started = RunStarted {
             run_id: run_id.clone(),
             started_as: StartedAs::New,
             lifecycle: Lifecycle::Running,
-            needs: Product::Foxhound,
+            needs,
         };
         let held = HeldRun::new(core, run_id, Lifecycle::Running, true, None);
         Run {

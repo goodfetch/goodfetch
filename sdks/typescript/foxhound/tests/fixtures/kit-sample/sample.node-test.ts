@@ -28,4 +28,5 @@ await test("unit-tests the tracer catalog handler with TestEngine.runHandler", a
     { id: "sku-2", name: "Beta", price: "19.95" },
   ]);
   assert.equal(result.enqueued.length, 1);
+  assert.equal(result.usage.model.calls, 0);
 });

@@ -5,6 +5,8 @@
 //! The reader that reads the stream keeps another Run's requests aside for
 //! that Run's reader; none of them spawns a task.
 
+#[cfg(feature = "test-util")]
+use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::pin::pin;
@@ -25,18 +27,19 @@ pub(crate) struct CrawlRequests {
     changed: Notify,
 }
 
-/// The synthetic crawl request ID that `crawl.run_handler` uses (ADR 0105).
-#[cfg(feature = "test-util")]
-const RUN_HANDLER_REQUEST_ID: &str = "run-handler-1";
-
 #[derive(Debug, Default)]
 struct State {
     stream: Stream,
     /// The requests read for a Run whose reader was not reading, by Run ID.
     kept: HashMap<String, VecDeque<HandlerCall>>,
-    /// The requests read for `crawl.run_handler` whose caller was not yet reading.
+    /// Active `crawl.run_handler` correlation request IDs registered on this
+    /// Connection so concurrent `run_handler` calls route strictly by ID.
     #[cfg(feature = "test-util")]
-    run_handler_kept: VecDeque<HandlerCall>,
+    run_handler_ids: HashSet<String>,
+    /// The requests read for `crawl.run_handler` whose caller was not yet
+    /// reading, keyed by correlation request ID.
+    #[cfg(feature = "test-util")]
+    run_handler_kept: HashMap<String, HandlerCall>,
 }
 
 /// Where the connection's stream of Crawl requests is.
@@ -112,7 +115,20 @@ impl CrawlRequests {
         }
     }
 
-    /// The next `crawl.run_handler` Crawl request matching `label` and `url`,
+    /// Registers a `crawl.run_handler` correlation `request_id` before sending
+    /// the RPC so incoming `crawl_request.handle` deliveries route strictly to
+    /// this caller; dropping the returned guard unregisters it and discards
+    /// any unclaimed delivery.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn register_run_handler(&self, request_id: String) -> RunHandlerRegistration<'_> {
+        self.state().run_handler_ids.insert(request_id.clone());
+        RunHandlerRegistration {
+            owner: self,
+            request_id,
+        }
+    }
+
+    /// The next `crawl.run_handler` Crawl request matching `request_id`,
     /// or `None` once the connection has ended (ADR 0105).
     ///
     /// # Cancel safety
@@ -121,18 +137,14 @@ impl CrawlRequests {
     /// and any requests read for other Runs or `run_handler` calls are kept
     /// aside.
     #[cfg(feature = "test-util")]
-    pub(crate) async fn next_run_handler(&self, label: &str, url: &str) -> Option<HandlerCall> {
+    pub(crate) async fn next_run_handler(&self, request_id: &str) -> Option<HandlerCall> {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
             let taken = {
                 let mut state = self.state();
-                if let Some(pos) = state
-                    .run_handler_kept
-                    .iter()
-                    .position(|call| run_handler_matches(call, label, url))
-                {
-                    return state.run_handler_kept.remove(pos);
+                if let Some(call) = state.run_handler_kept.remove(request_id) {
+                    return Some(call);
                 }
                 match mem::replace(&mut state.stream, Stream::Reading) {
                     Stream::Idle(requests) => Some(requests),
@@ -149,7 +161,7 @@ impl CrawlRequests {
                         requests: Some(requests),
                         owner: self,
                     };
-                    if let Some(call) = reader.read_until_run_handler(label, url).await {
+                    if let Some(call) = reader.read_until_run_handler(request_id).await {
                         return Some(call);
                     }
                 }
@@ -189,10 +201,14 @@ impl Reader<'_> {
                 return None;
             };
             #[cfg(feature = "test-util")]
-            if is_run_handler(&call) {
-                self.owner.state().run_handler_kept.push_back(call);
-                self.owner.changed.notify_waiters();
-                continue;
+            if let Some(req_id) = request_id_of(&call).map(str::to_owned) {
+                let mut state = self.owner.state();
+                if state.run_handler_ids.contains(&req_id) {
+                    state.run_handler_kept.insert(req_id, call);
+                    drop(state);
+                    self.owner.changed.notify_waiters();
+                    continue;
+                }
             }
             match run_of(&call) {
                 Some(id) if id == run_id.as_str() => return Some(call),
@@ -213,10 +229,10 @@ impl Reader<'_> {
         }
     }
 
-    /// Reads until a `crawl.run_handler` request matching `(label, url)`,
+    /// Reads until a `crawl.run_handler` request matching `target_request_id`,
     /// keeping other requests aside for their Runs or `run_handler` callers.
     #[cfg(feature = "test-util")]
-    async fn read_until_run_handler(mut self, label: &str, url: &str) -> Option<HandlerCall> {
+    async fn read_until_run_handler(mut self, target_request_id: &str) -> Option<HandlerCall> {
         loop {
             let requests = self.requests.as_mut()?;
             let Some(call) = requests.next().await else {
@@ -224,13 +240,17 @@ impl Reader<'_> {
                 self.owner.state().stream = Stream::Ended;
                 return None;
             };
-            if is_run_handler(&call) {
-                if run_handler_matches(&call, label, url) {
+            if let Some(req_id) = request_id_of(&call).map(str::to_owned) {
+                if req_id == target_request_id {
                     return Some(call);
                 }
-                self.owner.state().run_handler_kept.push_back(call);
-                self.owner.changed.notify_waiters();
-                continue;
+                let mut state = self.owner.state();
+                if state.run_handler_ids.contains(&req_id) {
+                    state.run_handler_kept.insert(req_id, call);
+                    drop(state);
+                    self.owner.changed.notify_waiters();
+                    continue;
+                }
             }
             match run_of(&call) {
                 Some(id) => {
@@ -245,6 +265,24 @@ impl Reader<'_> {
                 }
                 None => drop(call),
             }
+        }
+    }
+}
+
+/// RAII guard unregistering a `crawl.run_handler` correlation ID on drop.
+#[cfg(feature = "test-util")]
+pub(crate) struct RunHandlerRegistration<'a> {
+    owner: &'a CrawlRequests,
+    request_id: String,
+}
+
+#[cfg(feature = "test-util")]
+impl Drop for RunHandlerRegistration<'_> {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.owner.state.lock_on_drop() {
+            state.run_handler_ids.remove(&self.request_id);
+            let unclaimed = state.run_handler_kept.remove(&self.request_id);
+            drop(unclaimed);
         }
     }
 }
@@ -266,22 +304,11 @@ fn run_of(call: &HandlerCall) -> Option<&str> {
     call.param_str("run_id")
 }
 
-/// Whether `call` is an ephemeral `crawl.run_handler` delivery (ADR 0105).
+/// The crawl request ID carried inside `crawl_request.handle` params.
 #[cfg(feature = "test-util")]
-fn is_run_handler(call: &HandlerCall) -> bool {
+fn request_id_of(call: &HandlerCall) -> Option<&str> {
     call.params()
         .get("crawl_request")
         .and_then(|request| request.get("id"))
         .and_then(serde_json::Value::as_str)
-        == Some(RUN_HANDLER_REQUEST_ID)
-}
-
-/// Whether a `crawl.run_handler` delivery matches `label` and `url`.
-#[cfg(feature = "test-util")]
-fn run_handler_matches(call: &HandlerCall, label: &str, url: &str) -> bool {
-    let Some(request) = call.params().get("crawl_request") else {
-        return false;
-    };
-    request.get("label").and_then(serde_json::Value::as_str) == Some(label)
-        && request.get("url").and_then(serde_json::Value::as_str) == Some(url)
 }

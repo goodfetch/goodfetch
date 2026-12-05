@@ -29,11 +29,8 @@ from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
 import anyio
 import anyio.to_thread
-from goodfetch_collie_client.connection import closed_error
-from goodfetch_collie_client.generated.errors import (
-    RecordingInvalidError,
-    ValueInvalidError,
-)
+from goodfetch_collie_client.connection import closed_error, prepare_recording_sync
+from goodfetch_collie_client.generated.errors import ValueInvalidError
 from goodfetch_collie_client.generated.models import Recording, RecordingMode, RunUsage
 from goodfetch_collie_client.portal import LoopStopped
 from goodfetch_collie_client.settings import settings_on_wire
@@ -511,15 +508,24 @@ def _build_run_handler_params(
     )
     encoded_payload = encode_handler_payload(label, label_name, payload)
     wire_response = None if response is None else _prepare_saved_response(response)
-    wire_recording, recording_bytes = _prepare_handler_recording(recording)
+    recording_input = (
+        None
+        if recording is None
+        else Recording(mode=RecordingMode.replay, path=os.fspath(recording))
+    )
+    wire_recording, recording_bytes = prepare_recording_sync(
+        recording_input, default_empty_replay=True
+    )
     fields: dict[str, Any] = {
         "labels": labels,
         "datasets": datasets,
         "label": label_name,
         "url": url,
-        "recording": wire_recording,
-        "recording_bytes": recording_bytes,
     }
+    if wire_recording is not None:
+        fields["recording"] = wire_recording
+    if recording_bytes is not None:
+        fields["recording_bytes"] = recording_bytes
     if encoded_payload is not None:
         fields["payload"] = encoded_payload
     if wire_response is not None:
@@ -569,26 +575,6 @@ def _prepare_saved_response(
     elif saved.body is not None:
         kwargs["body"] = saved.body
     return WireSavedResponse(**kwargs)
-
-
-def _prepare_handler_recording(
-    recording_path: str | os.PathLike[str] | None,
-) -> tuple[Recording, str]:
-    if recording_path is None:
-        return Recording(mode=RecordingMode.replay, path=""), ""
-    path_str = os.fspath(recording_path)
-    try:
-        raw_bytes = Path(path_str).read_bytes()
-    except OSError as error:
-        raise RecordingInvalidError(
-            f"Could not read the Response recording `{path_str}`: {error}",
-            fix="Record the file again, or name another.",
-            details={"recording": path_str, "reason": str(error)},
-        ) from error
-    return (
-        Recording(mode=RecordingMode.replay, path=path_str),
-        base64.b64encode(raw_bytes).decode("ascii"),
-    )
 
 
 def _has_content_type_header(headers: Mapping[str, str] | None) -> bool:

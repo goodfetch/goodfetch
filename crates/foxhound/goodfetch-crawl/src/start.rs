@@ -1064,6 +1064,9 @@ fn check_label_session_settings(
     Ok(())
 }
 
+/// Opens a replay Response recording from `recording_bytes` (Base64) or
+/// `recording_path` on disk, mapping invalid Base64 to `recording_invalid`
+/// and preserving `recording_path` even for 0-byte recordings (ADR 0105).
 async fn open_replay(
     recording: Option<&goodfetch_protocol::run::Recording>,
     recording_bytes: Option<&str>,
@@ -1075,24 +1078,7 @@ async fn open_replay(
     else {
         return Ok(None);
     };
-    if let Some(encoded) = recording_bytes {
-        let bytes = data_encoding::BASE64
-            .decode(encoded.as_bytes())
-            .map_err(|error| {
-                goodfetch_engine::response_recording::recording_invalid_error(
-                    &recording.path,
-                    format!("invalid base64 recording bytes: {error}"),
-                )
-            })?;
-        return context
-            .engine()
-            .open_replay_bytes(&recording.path, bytes::Bytes::from(bytes), settings)
-            .await
-            .map(Some);
-    }
-    context
-        .engine()
-        .open_replay(&recording.path, settings)
+    crate::policy::open_replay_bytes_or_path(&recording.path, recording_bytes, settings, context)
         .await
         .map(Some)
 }

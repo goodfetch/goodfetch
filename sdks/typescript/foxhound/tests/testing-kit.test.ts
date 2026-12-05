@@ -69,6 +69,7 @@ describe("Foxhound testing kit (TestEngine and runHandler)", { tags: ["hermetic"
         { id: "sku-2", name: "Beta", price: "19.95" },
       ]);
       expect(inline.enqueued).toHaveLength(1);
+      expect(inline.usage.model.calls).toBe(0);
 
       const fromFile = await engine.runHandler(catalog, listing, {
         url: "https://shop.test/catalog",
@@ -85,6 +86,7 @@ describe("Foxhound testing kit (TestEngine and runHandler)", { tags: ["hermetic"
       });
       earlyCrawl.handle(item, async (ctx) => {
         await ctx.push(items, { id: "a-1", count: 3 });
+        await ctx.enqueue("https://shop.test/item/2", item);
         await ctx.run.addSeed(seed("https://shop.test/extra", item));
         await ctx.run.keyValueStore.set("seen", { ok: true });
         ctx.skip("ended early");
@@ -95,8 +97,34 @@ describe("Foxhound testing kit (TestEngine and runHandler)", { tags: ["hermetic"
       });
       expect(early.ended).toEqual({ kind: "skipped", reason: "handler", message: "ended early" });
       expect(early.records(items)).toEqual([{ id: "a-1", count: 3 }]);
+      expect(early.enqueued).toHaveLength(1);
       expect(early.seeds).toHaveLength(1);
       expect(early.keyValueWrites).toEqual([{ kind: "set", key: "seen", value: { ok: true } }]);
+
+      // Concurrent runHandler calls with identical (label, url) are routed by request_id.
+      const concurrentCrawl = new Crawl();
+      const concurrentLabel = concurrentCrawl.label("same");
+      const concurrentOut = concurrentCrawl.dataset("out", {
+        schema: z.object({ tag: z.string() }),
+      });
+      concurrentCrawl.handle(concurrentLabel, async (ctx) => {
+        const read = await ctx.page.read({ tag: { locator: { kind: "css", selector: "p" } } });
+        await ctx.push(concurrentOut, { tag: String(read.values.tag) });
+      });
+      const [first, second] = await Promise.all([
+        engine.runHandler(concurrentCrawl, concurrentLabel, {
+          url: "https://shop.test/same",
+          response: { body: "<p>alpha</p>", contentType: "text/html" },
+        }),
+        engine.runHandler(concurrentCrawl, concurrentLabel, {
+          url: "https://shop.test/same",
+          response: { body: "<p>beta</p>", contentType: "text/html" },
+        }),
+      ]);
+      expect(first.ended).toEqual({ kind: "returned" });
+      expect(second.ended).toEqual({ kind: "returned" });
+      expect(first.records(concurrentOut)).toEqual([{ tag: "alpha" }]);
+      expect(second.records(concurrentOut)).toEqual([{ tag: "beta" }]);
     },
   );
 
@@ -218,16 +246,19 @@ describe("Foxhound testing kit (TestEngine and runHandler)", { tags: ["hermetic"
         error: { code: "handler_failed" },
       });
 
-      // tier != forced tier -> SettingInvalidError
-      expect(
-        await failure(
-          engine.runHandler(crawl, forcedHttp, {
-            url: "https://shop.test/fh",
-            tier: "browser",
-            response: okHtml,
-          }),
-        ),
-      ).toBeInstanceOf(SettingInvalidError);
+      // tier != forced tier -> SettingInvalidError naming fetch.tier
+      const tierErr = await failure(
+        engine.runHandler(crawl, forcedHttp, {
+          url: "https://shop.test/fh",
+          tier: "browser",
+          response: okHtml,
+        }),
+      );
+      expect(tierErr).toBeInstanceOf(SettingInvalidError);
+      if (!(tierErr instanceof SettingInvalidError)) {
+        throw new Error("expected SettingInvalidError");
+      }
+      expect(tierErr.details.key).toBe("fetch.tier");
 
       // payload on Label with none -> PayloadInvalidError
       expect(
@@ -484,6 +515,30 @@ describe(
             },
           },
         });
+
+        // 3. HandlerInput with `recording` (omitting `response`), `attempt`, and `depth`.
+        const metaCrawl = new Crawl();
+        const metaLabel = metaCrawl.label("meta");
+        const metaOut = metaCrawl.dataset("meta_out", {
+          schema: z.object({ attempt: z.number(), depth: z.number(), text: z.string() }),
+        });
+        metaCrawl.handle(metaLabel, async (ctx) => {
+          const read = await ctx.page.read({ text: { locator: { kind: "css", selector: "p" } } });
+          await ctx.push(metaOut, {
+            attempt: ctx.request.attempt,
+            depth: ctx.request.depth,
+            text: String(read.values.text),
+          });
+        });
+        const metaRes = await engine.runHandler(metaCrawl, metaLabel, {
+          url: "https://shop.test/items?id=1",
+          recording: oldWarc,
+          attempt: 3,
+          depth: 2,
+        });
+        expect(metaRes.ended).toEqual({ kind: "returned" });
+        expect(metaRes.records(metaOut)).toEqual([{ attempt: 3, depth: 2, text: "ok" }]);
+        expect(metaRes.usage.model.calls).toBe(0);
       },
     );
   },

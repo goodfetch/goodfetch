@@ -268,11 +268,15 @@ pub struct AttemptEffect {
     /// The Effect key.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub key: String,
-    /// Its resulting state (`journal`, `reconciled`, `uncertain`, `failed`,
-    /// etc.).
+    /// How the declaration was answered (`performed`, `journal`, `reconciled`,
+    /// `uncertain`, or `not_performed`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub state: String,
-    /// Its committed output, when in `journal`.
+    /// Whether the Effect's body sent anything.
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub sent: bool,
+    /// Its committed output, when `performed` or `journal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub output: Option<Value>,
@@ -337,6 +341,12 @@ pub struct CrawlRunHandlerParams {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub effects: BTreeMap<String, PriorEffectAnswer>,
+    /// Client-supplied correlation ID echoed in `crawl_request.id` on the
+    /// `crawl_request.handle` request, so concurrent `crawl.run_handler` calls
+    /// on one Connection route strictly to their own handler (ADR 0105).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub request_id: Option<String>,
     /// Optional Run settings layered beneath Label settings.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]

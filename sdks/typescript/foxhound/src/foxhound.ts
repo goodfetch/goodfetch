@@ -36,6 +36,7 @@ import {
   openOver,
   refuseHandlersOnEdge,
   type ClientConnection,
+  type PreparedRecording,
   type Transport,
   warnEntry,
 } from "@goodfetch/collie-client/runtime";
@@ -166,15 +167,10 @@ let runHandlerVia: (
   crawl: Crawl,
   params: CrawlRunHandlerParams,
 ) => Promise<CrawlRunHandlerResult>;
-
-/** Pending ephemeral `crawl.run_handler` invocation waiting for its single `crawl_request.handle`. */
-interface PendingRunHandler {
-  readonly crawl: Crawl;
-  readonly label: string;
-  readonly url: string;
-}
-
-const RUN_HANDLER_REQUEST_ID = "run-handler-1";
+let prepareRecordingVia: (
+  connection: Foxhound,
+  recording: Recording | undefined,
+) => Promise<PreparedRecording>;
 
 /**
  * A Connection to a Foxhound engine (ADR 0095): the entry point (ADR 0078).
@@ -187,6 +183,8 @@ export class Foxhound implements Connection {
   static {
     open = (connection) => new Foxhound(connection);
     runHandlerVia = (connection, crawl, params) => connection.#runHandler(crawl, params);
+    prepareRecordingVia = (connection, recording) =>
+      connection.#connection.prepareRecording(recording);
   }
 
   readonly #connection: ClientConnection;
@@ -196,8 +194,9 @@ export class Foxhound implements Connection {
   readonly #crawlRuns = new Map<string, CrawlRun>();
   /** The crawl starts not yet answered, whose work items may come before their answer is read. */
   readonly #starting = new Set<Promise<CrawlRun>>();
-  /** Ephemeral `crawl.run_handler` calls currently in flight on this Connection. */
-  readonly #pendingRunHandlers: PendingRunHandler[] = [];
+  /** Ephemeral `crawl.run_handler` calls currently in flight on this Connection, keyed by correlation request ID. */
+  readonly #pendingRunHandlers = new Map<string, Crawl>();
+  #nextRunHandlerId = 0;
   /**
    * The Schedules of the engine's major: create, list and get each one
    * (spec 589). Reached without a round trip.
@@ -517,13 +516,12 @@ export class Foxhound implements Connection {
 
   /** Runs one ephemeral `crawl.run_handler` attempt on this Connection (ADR 0105). */
   async #runHandler(crawl: Crawl, params: CrawlRunHandlerParams): Promise<CrawlRunHandlerResult> {
-    const pending: PendingRunHandler = { crawl, label: params.label, url: params.url };
-    this.#pendingRunHandlers.push(pending);
+    const requestId = `run-handler-${++this.#nextRunHandlerId}`;
+    this.#pendingRunHandlers.set(requestId, crawl);
     try {
-      return await this.#operations.crawlRunHandler(params);
+      return await this.#operations.crawlRunHandler({ ...params, requestId });
     } finally {
-      const index = this.#pendingRunHandlers.indexOf(pending);
-      if (index !== -1) this.#pendingRunHandlers.splice(index, 1);
+      this.#pendingRunHandlers.delete(requestId);
     }
   }
 
@@ -532,21 +530,17 @@ export class Foxhound implements Connection {
     request: CrawlRequestHandleParams,
     signal: AbortSignal,
   ): Promise<CrawlRequestHandled> {
-    if (request.crawlRequest.id === RUN_HANDLER_REQUEST_ID) {
-      const pending = this.#pendingRunHandlers.find(
-        (entry) =>
-          entry.label === request.crawlRequest.label && entry.url === request.crawlRequest.url,
+    const pendingCrawl = this.#pendingRunHandlers.get(request.crawlRequest.id);
+    if (pendingCrawl !== undefined) {
+      this.#pendingRunHandlers.delete(request.crawlRequest.id);
+      const ephemeral = new CrawlRun(
+        this.#connection.runHost(),
+        { runId: request.runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
+        pendingCrawl,
+        this.#crawlHost,
+        true,
       );
-      if (pending !== undefined) {
-        const ephemeral = new CrawlRun(
-          this.#connection.runHost(),
-          { runId: request.runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
-          pending.crawl,
-          this.#crawlHost,
-          true,
-        );
-        return handleRequest(ephemeral, request, signal);
-      }
+      return handleRequest(ephemeral, request, signal);
     }
     if (!this.#crawlRuns.has(request.runId)) {
       await Promise.allSettled(this.#starting);
@@ -608,4 +602,15 @@ export function runHandlerOn(
   params: CrawlRunHandlerParams,
 ): Promise<CrawlRunHandlerResult> {
   return runHandlerVia(connection, crawl, params);
+}
+
+/**
+ * Prepares a Response recording via `ClientConnection.prepareRecording` on
+ * `connection` (ADR 0105). Internal to `test-engine.ts`.
+ */
+export function prepareRecordingOn(
+  connection: Foxhound,
+  recording: Recording | undefined,
+): Promise<PreparedRecording> {
+  return prepareRecordingVia(connection, recording);
 }

@@ -331,6 +331,17 @@ impl Replay {
     /// yet answered, else the last; a [`Miss`], listed in the report, when
     /// none.
     pub fn answer(&self, request: &CacheRequest) -> Answer {
+        self.resolve(request, true)
+    }
+
+    /// Inspects what would answer `request` next without marking any entry
+    /// answered or recording a miss (used by `crawl.run_handler` before
+    /// handing a browser tier its recording, ADR 0105).
+    pub fn peek(&self, request: &CacheRequest) -> Answer {
+        self.resolve(request, false)
+    }
+
+    fn resolve(&self, request: &CacheRequest, consume: bool) -> Answer {
         let matching: Vec<&Entry> = self
             .entries
             .get(&request.url)
@@ -349,10 +360,12 @@ impl Replay {
             .or_else(|| matching.last());
         let Some(entry) = found else {
             let miss = self.miss(request);
-            used.misses.push(miss.clone());
+            if consume {
+                used.misses.push(miss.clone());
+            }
             return Answer::Missed(miss);
         };
-        if let Some(answered) = used.answered.get_mut(entry.index) {
+        if consume && let Some(answered) = used.answered.get_mut(entry.index) {
             *answered = true;
         }
         if entry.cut {
@@ -500,7 +513,32 @@ impl Replayed {
         url: &url::Url,
     ) -> Result<(Arc<Served>, Option<SystemTime>), CallError> {
         let request = CacheRequest::new(method, url, &[], Bytes::new());
-        match self.replay.answer(&request) {
+        self.answer_to_result(method, url, self.replay.answer(&request))
+    }
+
+    /// Checks that `method` + `url` has a non-truncated recorded response
+    /// without consuming it or recording a miss (ADR 0105).
+    ///
+    /// # Errors
+    ///
+    /// `response_not_recorded` when the recording lacks a matching response, or
+    /// `response_truncated` when the recorded response was cut short.
+    pub fn peek(
+        &self,
+        method: &str,
+        url: &url::Url,
+    ) -> Result<(Arc<Served>, Option<SystemTime>), CallError> {
+        let request = CacheRequest::new(method, url, &[], Bytes::new());
+        self.answer_to_result(method, url, self.replay.peek(&request))
+    }
+
+    fn answer_to_result(
+        &self,
+        method: &str,
+        url: &url::Url,
+        answer: Answer,
+    ) -> Result<(Arc<Served>, Option<SystemTime>), CallError> {
+        match answer {
             Answer::Answered {
                 served,
                 recorded_at,

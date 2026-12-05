@@ -6,7 +6,7 @@
 // `goodfetch_foxhound.testing` are its twins.
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
-import { RecordingInvalidError, ValueInvalidError } from "@goodfetch/collie-client";
+import { ValueInvalidError } from "@goodfetch/collie-client";
 import type { RunUsage } from "@goodfetch/collie-client/generated";
 import type {
   ReconciliationAnswer,
@@ -30,7 +30,7 @@ import {
   type Dataset,
   type Label,
 } from "./crawl.ts";
-import { connectTestEngine, Foxhound, runHandlerOn } from "./foxhound.ts";
+import { connectTestEngine, Foxhound, prepareRecordingOn, runHandlerOn } from "./foxhound.ts";
 import { FOXHOUND_ENGINE_PATH_VARIABLE } from "./generated/connection.ts";
 import { PayloadInvalidError } from "./generated/errors.ts";
 import type {
@@ -190,7 +190,10 @@ export class TestEngine implements ProductTestEngine<Foxhound> {
     const payload = await prepareHandlerPayload(label, labelName, rawPayload);
     const response =
       input.response === undefined ? undefined : await prepareSavedResponse(input.response);
-    const preparedRecording = await prepareHandlerRecording(input.recording);
+    const preparedRecording = await prepareRecordingOn(
+      this.#connection,
+      input.recording === undefined ? undefined : { mode: "replay", path: input.recording },
+    );
     const wireSettings = settingsOnWire(input.settings);
 
     const params: CrawlRunHandlerParams = {
@@ -328,32 +331,6 @@ async function prepareSavedResponse(input: SavedResponseInput): Promise<SavedRes
     ...(input.contentType === undefined ? {} : { contentType: input.contentType }),
     ...bodyFields,
   };
-}
-
-async function prepareHandlerRecording(recordingPath: string | undefined): Promise<{
-  readonly recording: { readonly mode: "replay"; readonly path: string };
-  readonly recordingBytes: string;
-}> {
-  if (recordingPath === undefined) {
-    return { recording: { mode: "replay", path: "" }, recordingBytes: "" };
-  }
-  try {
-    const bytes = await readFile(recordingPath);
-    return {
-      recording: { mode: "replay", path: recordingPath },
-      recordingBytes: bytes.toString("base64"),
-    };
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new RecordingInvalidError(
-      `Could not read the Response recording \`${recordingPath}\`: ${reason}`,
-      {
-        details: { recording: recordingPath, reason },
-        fix: "Record the file again, or name another.",
-        cause: error,
-      },
-    );
-  }
 }
 
 function hasContentTypeHeader(headers: Readonly<Record<string, string>> | undefined): boolean {

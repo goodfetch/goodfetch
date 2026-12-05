@@ -114,13 +114,15 @@ class AttemptEffect(BaseModel):
     key: str
     """The Effect key."""
     output: Any | None = None
-    """Its committed output, when in `journal`."""
+    """Its committed output, when `performed` or `journal`."""
     reason: str | None = None
     """Its uncertainty reason, when `uncertain`."""
+    sent: bool | None = False
+    """Whether the Effect's body sent anything."""
     state: str
     """
-    Its resulting state (`journal`, `reconciled`, `uncertain`, `failed`,
-    etc.).
+    How the declaration was answered (`performed`, `journal`, `reconciled`,
+    `uncertain`, or `not_performed`).
     """
 
 
@@ -3877,6 +3879,12 @@ class CrawlRunHandlerParams(BaseModel):
     """
     Base64 bytes of `recording` read on the program's machine (or empty
     string for an empty replay recording).
+    """
+    request_id: str | None = None
+    """
+    Client-supplied correlation ID echoed in `crawl_request.id` on the
+    `crawl_request.handle` request, so concurrent `crawl.run_handler` calls
+    on one Connection route strictly to their own handler (ADR 0105).
     """
     response: SavedResponse | None = None
     """

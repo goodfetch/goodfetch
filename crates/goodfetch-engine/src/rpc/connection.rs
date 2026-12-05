@@ -1118,6 +1118,12 @@ enum Flow {
 struct Session<'owner> {
     dispatch: Arc<Dispatch>,
     owner: &'owner TaskOwner,
+    /// On a Daemon, the count of this Client, held while it is open.
+    ///
+    /// Drop-order invariant: declared above `outgoing` so dropping `Session`
+    /// releases Daemon presence and client metrics before closing the outgoing
+    /// writer channel (EOF to the peer).
+    opened_client: Option<Box<dyn Send + Sync>>,
     outgoing: mpsc::Sender<Line>,
     completed: mpsc::Sender<Told>,
     completions: mpsc::Receiver<Told>,
@@ -1130,8 +1136,6 @@ struct Session<'owner> {
     connection: Arc<ConnectionContext>,
     requests: mpsc::Receiver<Outgoing>,
     pending: BTreeMap<RequestId, Pending>,
-    /// On a Daemon, the count of this Client, held while it is open.
-    opened_client: Option<Box<dyn Send + Sync>>,
     /// How the Connection reached the engine.
     access: Access,
     /// Its listener in the endpoint table (ADR 0067).
@@ -3582,6 +3586,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use goodfetch_protocol::audit::Listener;
     use goodfetch_protocol::catalog::{
         HandlerRequest, Operation, OperationClass, OperationKind, Product, Reach, Stability,
         schema_of,
@@ -3590,20 +3595,24 @@ mod tests {
     use goodfetch_test_support::TestEnv;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
 
+    use super::{Access, Dispatch, Line, Session, open_context};
     use crate::client::{Client, ClientRequestError};
     use crate::clock::Clock;
     use crate::composition::{CallContext, Composition, Contribution, Handler};
     use crate::engine::{Dependencies, Engine};
     use crate::entropy::Entropy;
     use crate::home::{Home, RunStateLocation};
+    use crate::log::ConnectionLog;
+    use crate::mask::Masks;
+    use crate::metrics::Metrics;
     use crate::politeness::PolitenessOptions;
     use crate::product::{Channel, Identity};
     use crate::run_state::RunStateOptions;
     use crate::secrets::Keychain;
     use crate::sync::Mutex;
-    use crate::tasks::BlockingPolicy;
+    use crate::tasks::{BlockingPolicy, TaskOwner};
     use crate::transport::{self, Network};
 
     const GRAB_CLIENT: Operation = Operation {
@@ -3736,6 +3745,209 @@ mod tests {
         assert!(
             matches!(resolved, Ok(Err(_))),
             "in-flight client request after Session ended must resolve with Gone, got {resolved:?}"
+        );
+    }
+
+    struct SessionParts {
+        runs: crate::runs::Runs,
+        events: crate::events::Events,
+        engine_ctx: crate::engine_context::EngineContext,
+        engine_owner: TaskOwner,
+        lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+        writer: transport::ConnectionWriter,
+    }
+
+    /// Starts a minimal attached engine and extracts `(Runs, Events, EngineContext)`
+    /// through a round-trip handler call for testing `Session` directly.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test runs on the paused Clock and seeded Entropy (ADR 0059)"
+    )]
+    async fn start_session_parts(env: &TestEnv, identity: &Identity) -> SessionParts {
+        let slot = Arc::new(Mutex::new(None));
+        let (tx, rx) = oneshot::channel();
+        *slot.lock() = Some(tx);
+        let slot_handler = Arc::clone(&slot);
+        let composition = Composition::default().with(crate::contribution()).with(
+            Contribution::new("test").with_handler(Handler::new(
+                &GRAB_CLIENT,
+                move |_: Value, context: CallContext| {
+                    let slot = Arc::clone(&slot_handler);
+                    async move {
+                        if let Some(tx) = slot.lock().take() {
+                            let _ = tx.send((
+                                context.runs().clone(),
+                                context.events().clone(),
+                                context.engine().clone(),
+                            ));
+                        }
+                        Ok(json!({}))
+                    }
+                },
+            )),
+        );
+        let engine = Engine::new(identity.clone(), &composition).unwrap();
+        let deps = Dependencies {
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let engine_owner = TaskOwner::root(BlockingPolicy::Inline);
+        engine_owner.spawn(async move {
+            let _ = engine.run_attached(Network::InMemory(network), deps).await;
+        });
+
+        let conn = dialer.connect().await.unwrap();
+        let (reader, mut writer) = conn.split();
+        let mut lines = BufReader::new(reader).lines();
+        for request in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "hello",
+                "params": {
+                    "protocol_version": "0.1",
+                    "surface": "cli",
+                    "needs": "collie",
+                    "product_version": "0.1.0",
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "test.grab_client",
+                "params": {}
+            }),
+        ] {
+            writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+        }
+        let (runs, events, engine_ctx) = rx.await.unwrap();
+        SessionParts {
+            runs,
+            events,
+            engine_ctx,
+            engine_owner,
+            lines,
+            writer,
+        }
+    }
+
+    /// Dropping `Session` must release `opened_client` (Daemon client count
+    /// and presence) before dropping `outgoing`, so the peer never sees writer
+    /// EOF while the Daemon still counts the Connection as open.
+    #[test]
+    fn session_drops_opened_client_before_outgoing_closes() {
+        struct DropOrderProbe {
+            outgoing_rx: Arc<Mutex<mpsc::Receiver<Line>>>,
+            outgoing_closed_on_drop: Arc<Mutex<bool>>,
+        }
+
+        impl Drop for DropOrderProbe {
+            fn drop(&mut self) {
+                *self.outgoing_closed_on_drop.lock() = self.outgoing_rx.lock().is_closed();
+            }
+        }
+
+        let env = TestEnv::new();
+        let (outgoing_closed_on_drop, outgoing_closed_after_session_drop) =
+            goodfetch_test_support::runtime().block_on(async {
+                let identity = Identity {
+                    product: Product::Collie,
+                    product_version: ProductVersion::parse("0.1.0").unwrap(),
+                    channel: Channel::CratesIo,
+                };
+                let SessionParts {
+                    runs,
+                    events,
+                    engine_ctx,
+                    engine_owner,
+                    lines,
+                    writer,
+                } = start_session_parts(&env, &identity).await;
+
+                let dispatch = Arc::new(Dispatch {
+                    identity: Arc::new(identity),
+                    handlers: Composition::default().handlers().unwrap(),
+                    drivers: Arc::new(BTreeMap::new()),
+                    log_events: None,
+                    masks: Masks::new(),
+                    metrics: Metrics::default(),
+                    runs_of_calls: Arc::from([]),
+                    watched_sessions: Arc::from([]),
+                    attempt_stagings: Arc::from([]),
+                    http_records_operation: None,
+                });
+                let (client, requests) = Client::new();
+                let access = Access::Attached(None);
+                let (connection, state) = open_context(
+                    &dispatch,
+                    client,
+                    runs,
+                    events,
+                    engine_ctx,
+                    None,
+                    &access,
+                    ConnectionLog::none(),
+                );
+                let (outgoing, outgoing_rx) = mpsc::channel(1);
+                let outgoing_rx = Arc::new(Mutex::new(outgoing_rx));
+                let outgoing_closed_on_drop = Arc::new(Mutex::new(false));
+                let (completed, completions) = mpsc::channel(1);
+                let session_owner = TaskOwner::root(BlockingPolicy::Inline);
+                let session = Session {
+                    dispatch,
+                    owner: &session_owner,
+                    outgoing,
+                    completed,
+                    completions,
+                    own_task_panicked: false,
+                    in_flight: BTreeMap::new(),
+                    state,
+                    connection,
+                    requests,
+                    pending: BTreeMap::new(),
+                    opened_client: Some(Box::new(DropOrderProbe {
+                        outgoing_rx: Arc::clone(&outgoing_rx),
+                        outgoing_closed_on_drop: Arc::clone(&outgoing_closed_on_drop),
+                    })),
+                    access,
+                    listener: Listener::Stdio,
+                    opening: None,
+                    closing: None,
+                    fallback_trace: None,
+                    single_request: false,
+                    setup_only: false,
+                };
+
+                drop(session);
+                let closed_on_drop = *outgoing_closed_on_drop.lock();
+                let closed_after = outgoing_rx.lock().is_closed();
+
+                drop(lines);
+                drop(writer);
+                engine_owner.wait().await;
+                (closed_on_drop, closed_after)
+            });
+
+        assert!(
+            !outgoing_closed_on_drop,
+            "opened_client must drop before outgoing closes (EOF)"
+        );
+        assert!(
+            outgoing_closed_after_session_drop,
+            "outgoing must be closed once Session finishes dropping"
         );
     }
 }

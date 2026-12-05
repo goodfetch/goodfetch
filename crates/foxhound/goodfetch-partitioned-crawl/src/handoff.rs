@@ -25,6 +25,10 @@ use serde_json::Value;
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::read_partition_membership;
 
+mod ended_source;
+
+pub(crate) use ended_source::{read_ended_domain_snapshots, remove_ended_domain_state};
+
 /// Tracing target for `PartitionHandoff.tla` / `TracePartitionHandoff.tla`
 /// transitions (ADRs 0054 and 0060).
 pub const TARGET: &str = "goodfetch::partition";
@@ -208,7 +212,10 @@ pub struct HandoffDomainRequest {
 /// Acknowledgement for `partition.handoff_domain`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HandoffDomainResponse {
-    /// Always `true` once state is durably installed on the new owner.
+    /// `true` once state (including any Wall allowance refetch stops) is
+    /// durably installed on a live target Partition; `false` when the target
+    /// Partition is no longer live (nothing was written and the sender must
+    /// retain source state for `runs adopt`).
     pub acked: bool,
     /// Map epoch confirmed by the new owner.
     pub map_epoch: u64,
@@ -549,6 +556,7 @@ pub fn distinct_domains_in_run_file(run_file: &Path) -> Vec<String> {
     ) else {
         return Vec::new();
     };
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     let mut domains = BTreeSet::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT DISTINCT domain_key FROM work_items WHERE domain_key IS NOT NULL AND domain_key <> ''",
@@ -788,19 +796,29 @@ fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHan
     }
 }
 
-/// Clears handed-off pending work items & per-domain state from the kept
-/// Partition `run.sqlite` after `runs adopt` succeeds so repeating `runs adopt`
-/// is idempotent.
-fn mark_kept_partition_adopted(folder: &Path) {
+/// Clears handed-off pending work items & per-domain state for `acked_domains`
+/// from the kept Partition `run.sqlite` after `runs adopt` succeeds so
+/// repeating `runs adopt` is idempotent while un-acked domains remain intact.
+fn mark_kept_partition_adopted(folder: &Path, acked_domains: &[String]) {
+    if acked_domains.is_empty() {
+        return;
+    }
     let run_file = folder.join(RUN_FILE);
     if let Ok(conn) = Connection::open(&run_file) {
-        if let Ok(mut stmt) =
-            conn.prepare_cached("DELETE FROM work_items WHERE status IN ('pending', 'leased')")
-        {
-            let _ = stmt.execute([]);
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "DELETE FROM work_items WHERE domain_key = ?1 AND status IN ('pending', 'leased')",
+        ) {
+            for domain_key in acked_domains {
+                let _ = stmt.execute([domain_key.as_str()]);
+            }
         }
-        if let Ok(mut stmt) = conn.prepare_cached("DELETE FROM partition_domain_state") {
-            let _ = stmt.execute([]);
+        if let Ok(mut stmt) =
+            conn.prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")
+        {
+            for domain_key in acked_domains {
+                let _ = stmt.execute([domain_key.as_str()]);
+            }
         }
     }
 }
@@ -925,11 +943,10 @@ impl RunAdoptHook for PartitionAdoptHook {
 
             let mut adopted = Vec::new();
             let mut handed_to_members = BTreeSet::new();
+            let mut acked_domains = Vec::new();
             for snapshot in export.snapshots {
-                let stops = export
-                    .refetch_stops
-                    .remove(&snapshot.domain_key)
-                    .unwrap_or_default();
+                let domain_key = snapshot.domain_key.clone();
+                let stops = export.refetch_stops.remove(&domain_key).unwrap_or_default();
                 if let Some(run) = adopt_one_domain_snapshot(
                     &peer,
                     &export.crawl_id,
@@ -940,12 +957,14 @@ impl RunAdoptHook for PartitionAdoptHook {
                     stops,
                 )
                 .await?
-                    && handed_to_members.insert(run.run_id.clone())
                 {
-                    adopted.push(run);
+                    acked_domains.push(domain_key);
+                    if handed_to_members.insert(run.run_id.clone()) {
+                        adopted.push(run);
+                    }
                 }
             }
-            mark_kept_partition_adopted(&folder);
+            mark_kept_partition_adopted(&folder, &acked_domains);
             Ok(AdoptHookOutcome::Handled {
                 adopted,
                 skipped: Vec::new(),

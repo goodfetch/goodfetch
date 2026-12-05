@@ -338,24 +338,12 @@ impl CrawlRuntime {
         domains: Vec<String>,
     ) -> Result<Vec<crate::partition::DomainHandoffSnapshot>, CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
         live.asking
             .fence_and_drain_domains(domains)
             .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!("failed to drain domains on `{run_id}`: {error}"),
-                )
-            })
+            .map_err(|error| map_handoff_state_error(run_id, "drain domains", &error))
     }
 
     /// Seals the open Run-state batch on live Partition `run_id` and returns
@@ -444,24 +432,12 @@ impl CrawlRuntime {
         snapshot: crate::partition::DomainHandoffSnapshot,
     ) -> Result<usize, CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
-            return Err(CallError::new(
-                &RUN_NOT_FOUND,
-                format!("Partition Run `{run_id}` is not live on this Group member."),
-                &RunDetails {
-                    run_id: run_id.clone(),
-                    path: None,
-                },
-            ));
+            return Err(partition_not_live(run_id));
         };
         live.asking
             .install_domain_handoff(snapshot)
             .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!("failed to install domain handoff on `{run_id}`: {error}"),
-                )
-            })
+            .map_err(|error| map_handoff_state_error(run_id, "install domain handoff", &error))
     }
 
     /// Lifts the handoff fence on `domains` on live Partition `run_id` once
@@ -1732,6 +1708,32 @@ async fn schema_unchanged(
             ),
             &changed,
         )),
+    }
+}
+
+fn partition_not_live(run_id: &RunId) -> CallError {
+    CallError::new(
+        &RUN_NOT_FOUND,
+        format!("Partition Run `{run_id}` is not live on this Group member."),
+        &RunDetails {
+            run_id: run_id.clone(),
+            path: None,
+        },
+    )
+}
+
+fn map_handoff_state_error(
+    run_id: &RunId,
+    action: &str,
+    error: &run_state::StateError,
+) -> CallError {
+    if matches!(error, run_state::StateError::Closed) {
+        partition_not_live(run_id)
+    } else {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("failed to {action} on `{run_id}`: {error}"),
+        )
     }
 }
 

@@ -29,7 +29,7 @@ export interface SequenceOptions<Item> {
 
 /** What the stream's notifications reach: never the iterator, so releasing it unread lets it go. */
 interface Reading<Item> {
-  received: (Item | Promise<Item>)[];
+  received: (Item | Promise<Item> | undefined)[];
   head: number;
   ended: boolean;
   /** The reads waiting for an item or the stream's end. */
@@ -37,7 +37,8 @@ interface Reading<Item> {
 }
 
 /** Advances the read cursor past the oldest buffered item in amortized O(1) time. */
-function advanceReceived(reading: Reading<unknown>): void {
+function advanceReceived<Item>(reading: Reading<Item>): void {
+  reading.received[reading.head] = undefined;
   reading.head += 1;
   if (reading.head === reading.received.length) {
     reading.received.length = 0;
@@ -137,7 +138,12 @@ export class Sequence<Item> implements AsyncIterableIterator<Item, undefined>, D
     if (this.#handedOut) {
       this.#handedOut = false;
       this.#read += 1;
-      if (this.#read >= this.#options.regrant && !this.#reading.ended && !this.#closed) {
+      if (
+        this.#read >= this.#options.regrant &&
+        !this.#reading.ended &&
+        !this.#closed &&
+        this.#options.signal?.aborted !== true
+      ) {
         this.#stream.grant(this.#read);
         this.#read = 0;
       }
@@ -145,10 +151,14 @@ export class Sequence<Item> implements AsyncIterableIterator<Item, undefined>, D
   }
 
   #tryNextSync(): Promise<IteratorResult<Item, undefined>> | undefined {
-    this.#accountHandedOut();
     if (this.#closed) return Promise.resolve({ done: true, value: undefined });
     if (this.#options.signal?.aborted === true) {
       return Promise.reject(this.#options.signal.reason);
+    }
+    try {
+      this.#accountHandedOut();
+    } catch (error) {
+      return Promise.reject(error);
     }
     const reading = this.#reading;
     if (reading.head < reading.received.length) {

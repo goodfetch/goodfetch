@@ -199,7 +199,7 @@ export async function spawnWorkers(plan: WorkerPlan, target: WorkerTarget): Prom
   };
 }
 
-/** Minimal `ChildProcess` surface required by worker handshake and teardown. */
+/** @internal Minimal `ChildProcess` surface required by worker handshake and teardown. */
 export interface WorkerChild {
   readonly pid?: number | undefined;
   readonly connected: boolean;
@@ -226,7 +226,7 @@ export interface WorkerChild {
   kill(signal?: NodeJS.Signals): boolean;
 }
 
-/** Sends `message` to `child` and resolves once `child` replies with `expected`. */
+/** @internal Sends `message` to `child` and resolves once `child` replies with `expected`. */
 export function waitForSignal(
   child: WorkerChild,
   message: ParentToWorkerMessage,
@@ -312,7 +312,7 @@ export function waitForSignal(
   });
 }
 
-/** Stops every worker process cleanly and waits until all exit. */
+/** @internal Stops every worker process cleanly and waits until all exit. */
 export async function stopChildren(children: readonly WorkerChild[]): Promise<void> {
   const stopMessage: ParentToWorkerMessage = { type: "stop" };
   await Promise.all(

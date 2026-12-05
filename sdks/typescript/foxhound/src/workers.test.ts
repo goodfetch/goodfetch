@@ -127,7 +127,7 @@ describe("workers IPC teardown", () => {
 
   it("flushes worker-entry error messages over IPC before exiting", async () => {
     const child = fork(WORKER_ENTRY_PATH, [], {
-      stdio: ["ignore", "ignore", "pipe", "ipc"],
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
     const messages: unknown[] = [];
     child.on("message", (raw: unknown) => {
@@ -157,5 +157,23 @@ describe("workers IPC teardown", () => {
         exportName: "default",
       }),
     );
+  });
+
+  it("rethrows non-IPC errors emitted during stopChildren teardown", async () => {
+    const child = new FakeWorkerChild({
+      pid: 4244,
+      connected: true,
+      sendImpl: () => true,
+    });
+
+    const stopping = stopChildren([child]);
+    expect(() => child.emit("error", errnoError("EACCES", "permission denied"))).toThrow(
+      "permission denied",
+    );
+
+    child.exitCode = 0;
+    child.emit("exit", 0, null);
+    await stopping;
+    expect(child.listenerCount("error")).toBe(0);
   });
 });

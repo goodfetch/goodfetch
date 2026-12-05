@@ -1247,3 +1247,190 @@ fn stop_drains_only_unserved_stopping_run_with_concurrent_active_serves() {
     assert!(events.contains(&"handled-b-1".to_owned()), "{events:?}");
     assert!(events.contains(&"handled-b-2".to_owned()), "{events:?}");
 }
+
+/// An exhausted `CrawlRun::crawl_requests()` stream kept in local scope must
+/// release its `ReaderGuard` on EOF so a same-connection resume that drops
+/// `serve` and calls `stop()` still drains unserved requests instead of
+/// hanging behind a stale reader count.
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline JSON-RPC mock peer reproduces exhausted crawl_requests stream -> resume -> drop(serve) -> stop"
+)]
+#[test]
+fn exhausted_crawl_requests_stream_kept_in_scope_does_not_block_resumed_stop_drain() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_collie_client::transport::Endpoint;
+    use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
+    use goodfetch_protocol::run::Lifecycle;
+    use tokio::sync::Notify;
+
+    use super::{Seed, StartCrawl};
+    use crate::crawl_requests::CrawlRequests;
+
+    let (network, mut lines, mut writer) = scripted_network();
+    let runtime = goodfetch_test_support::runtime();
+    let entered = Arc::new(Notify::new());
+    let entered_handler = Arc::clone(&entered);
+
+    let cancelled_after_resume = runtime.block_on(async {
+        let peer = async move {
+            let mut starts = 0_u32;
+            let mut reports = 0_u32;
+            let mut stop_id: Option<Value> = None;
+            let mut epoch_2_cancelled = false;
+
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let id = message["id"].clone();
+                match message["method"].as_str() {
+                    Some("hello") => {
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "protocol_version": "0.1", "product": "foxhound",
+                                "product_version": "0.0.0", "engine_instance": "01J0000000000000000000000",
+                            }),
+                        )
+                        .await;
+                    }
+                    Some("crawl.start") => {
+                        starts += 1;
+                        let started_as = if starts == 1 { "new" } else { "resumed" };
+                        write_result(
+                            &mut writer,
+                            &id,
+                            &json!({
+                                "run_id": "run-eof-leak", "lifecycle": "running", "needs": "foxhound",
+                                "started_as": started_as, "seeds": [],
+                            }),
+                        )
+                        .await;
+                        if starts == 2 {
+                            write_json(
+                                &mut writer,
+                                &crawl_handle_request("run-eof-leak", "item-1", 1),
+                            )
+                            .await;
+                        }
+                    }
+                    Some("run.report") => {
+                        reports += 1;
+                        if reports == 1 {
+                            // End the first `crawl_requests()` stream cleanly at EOF.
+                            let mut stopped = finished_crawl_report("run-eof-leak");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &id, &stopped).await;
+                        }
+                    }
+                    Some("run.stop") => {
+                        if starts == 1 || epoch_2_cancelled {
+                            let mut stopped = finished_crawl_report("run-eof-leak");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &id, &stopped).await;
+                        } else {
+                            stop_id = Some(id);
+                        }
+                    }
+                    None if id == json!("handle-item-1") => {
+                        assert_eq!(message["error"]["data"]["code"], json!("call_cancelled"));
+                        // Re-lease as epoch 2 after `serve` dropped.
+                        write_json(
+                            &mut writer,
+                            &crawl_handle_request("run-eof-leak", "item-2", 2),
+                        )
+                        .await;
+                    }
+                    None if id == json!("handle-item-2") => {
+                        assert_eq!(message["error"]["data"]["code"], json!("call_cancelled"));
+                        epoch_2_cancelled = true;
+                        if let Some(pending) = stop_id.take() {
+                            let mut stopped = finished_crawl_report("run-eof-leak");
+                            stopped["lifecycle"] = json!("stopped");
+                            write_result(&mut writer, &pending, &stopped).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            epoch_2_cancelled
+        };
+
+        let program = async {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                foxhound_hello(),
+            )
+            .await
+            .unwrap();
+            let requests = Arc::new(CrawlRequests::default());
+
+            let mut crawl = Crawl::new();
+            let page = crawl.label::<Value>("page").unwrap();
+            crawl
+                .handle(&page, move |_ctx: CrawlContext<Value>| {
+                    let entered = Arc::clone(&entered_handler);
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                })
+                .unwrap();
+
+            let run1 = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl,
+                [Seed::new("https://shop.test/item-1", &page, Value::Null)],
+            )
+            .await
+            .unwrap();
+
+            // Exhaust `crawl_requests()` to EOF on stop and intentionally keep it in scope.
+            let mut exhausted_stream = run1.crawl_requests();
+            let first_stopped = run1.stop().await.unwrap().into_inner();
+            assert_eq!(first_stopped.report.lifecycle, Lifecycle::Stopped);
+            assert!(exhausted_stream.next().await.is_none());
+
+            // Resume the same Run on the same connection, drop `serve`, then call `stop()`.
+            let resumed = StartCrawl::new(
+                &connection,
+                &requests,
+                &crawl,
+                [Seed::new("https://shop.test/item-1", &page, Value::Null)],
+            )
+            .run_id(run1.id())
+            .await
+            .unwrap();
+            {
+                let serve = crawl.serve(&resumed);
+                tokio::pin!(serve);
+                tokio::select! {
+                    biased;
+                    () = entered.notified() => {}
+                    result = &mut serve => panic!("serve should not finish before drop: {result:?}"),
+                }
+            }
+
+            let stopped = tokio::time::timeout(Duration::from_secs(2), resumed.stop())
+                .await
+                .expect("resumed.stop() must drain unserved requests even while exhausted_stream is in scope")
+                .unwrap()
+                .into_inner();
+            assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
+
+            drop(exhausted_stream);
+            connection.close().await.unwrap();
+        };
+
+        let (cancelled, ()) = tokio::join!(peer, program);
+        cancelled
+    });
+
+    assert!(cancelled_after_resume);
+}

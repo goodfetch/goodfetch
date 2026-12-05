@@ -117,6 +117,10 @@ pub(crate) struct Outgoing {
     /// at once as the credits it grants allow; none for a call that streams
     /// nothing.
     pub(crate) notified: Option<mpsc::Sender<Heard>>,
+    /// Fired once right after the call's wire line is enqueued; `None` for
+    /// calls that do not need a post-send hook. Kept separate from `notified`
+    /// so non-streaming calls never take on streaming relink or error semantics.
+    pub(crate) on_sent: Option<oneshot::Sender<()>>,
     /// Whether its items come on the call itself, as a page's listener's,
     /// not on the event stream: a new link resumes it only as `relink` says.
     pub(crate) streams_itself: bool,
@@ -486,6 +490,7 @@ struct Held {
     /// Its deadline and when it passes.
     deadline: Option<(Key, Deadline)>,
     notified: Option<mpsc::Sender<Heard>>,
+    on_sent: Option<oneshot::Sender<()>>,
     /// The credits it is granted once sent, if any.
     credits: Option<u32>,
     cancellable: bool,
@@ -620,6 +625,7 @@ impl Calls {
                 .timeout
                 .map(|deadline| (self.deadlines.insert(id, deadline.after), deadline)),
             notified: call.notified,
+            on_sent: call.on_sent,
             credits: noted.and_then(|noted| noted.credits),
             cancellable: noted.is_some_and(|noted| noted.engine_cancels),
             notes: Vec::new(),
@@ -651,6 +657,7 @@ impl Calls {
             reply,
             deadline,
             notified,
+            on_sent,
             credits,
             cancellable,
             notes,
@@ -679,6 +686,9 @@ impl Calls {
         });
         if let Some(notified) = notified.as_ref().filter(|_| !id_heard) {
             let _unheard = notified.try_send(Heard::Sent(id));
+        }
+        if let Some(on_sent) = on_sent {
+            let _unheard = on_sent.send(());
         }
         if let Some(credits) = credits {
             if let Some(again) = &mut again {

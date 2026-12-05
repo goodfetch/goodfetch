@@ -222,9 +222,15 @@ impl CrawlRequests {
     /// Drains and drops unread Crawl requests for `run_id` whenever no reader
     /// is active for it, returning them as `call_cancelled { by: "program" }`
     /// so `run.stop` does not wait for `timeout.close` on a request the engine
-    /// re-leased after `serve` was dropped. Runs for other Runs stay queued
+    /// re-leased after `serve` was dropped. Requests for other Runs stay queued
     /// (unless those Runs are also stopping unserved), and an active reader
     /// for `run_id` keeps every one of its requests.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future decrements `stopping[run_id]` (removing the entry at
+    /// zero) and returns `HandlerRequests` to `Stream::Idle`, notifying waiters
+    /// without losing requests queued for other Runs.
     pub(crate) async fn drain_while_unserved(&self, run_id: &RunId) {
         {
             let mut state = self.state();

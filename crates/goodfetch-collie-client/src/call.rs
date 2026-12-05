@@ -20,7 +20,7 @@ use goodfetch_protocol::page::PageAttempt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
@@ -475,8 +475,8 @@ impl<P: Serialize> Request<P> {
             (self.method, OutgoingParams::Owned(params), None)
         };
         let engine_cancels = cancellable(&call_method);
-        let (notified, notified_rx) = if while_waiting.is_some() {
-            let (tx, rx) = mpsc::channel(1);
+        let (on_sent, sent_rx) = if while_waiting.is_some() {
+            let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -486,7 +486,8 @@ impl<P: Serialize> Request<P> {
             params: call_params,
             timeout,
             reply,
-            notified,
+            notified: None,
+            on_sent,
             streams_itself: false,
         };
         let mut waiting = Waiting {
@@ -494,14 +495,13 @@ impl<P: Serialize> Request<P> {
             sender: self.sender.clone(),
             replied: false,
         };
-        let replied = match (while_waiting, notified_rx) {
-            (Some(start), Some(mut notified_rx)) => {
+        let replied = match (while_waiting, sent_rx) {
+            (Some(start), Some(sent_rx)) => {
                 let mut replied = std::pin::pin!(replied);
                 let companion = async move {
-                    if notified_rx.recv().await.is_some() {
+                    if sent_rx.await.is_ok() {
                         start().await;
                     }
-                    drop(notified_rx);
                 };
                 tokio::select! {
                     biased;

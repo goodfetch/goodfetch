@@ -35,7 +35,7 @@ use crate::sync::Mutex;
 pub struct CrawlRun {
     pub(super) run: Run,
     pub(super) connection: ClientConnection,
-    pub(crate) requests: Arc<CrawlRequests>,
+    pub(super) requests: Arc<CrawlRequests>,
     /// The crawl that started the Run, whose Labels its requests name.
     pub(super) crawl: CrawlId,
     pub(super) declared: Arc<[String]>,
@@ -209,12 +209,19 @@ impl CrawlRun {
     ///
     /// Once sent, as [`Run::stop`].
     pub fn stop(&self) -> Call<Answer<CrawlRunReport>, RunStopParams> {
-        let requests = Arc::clone(&self.requests);
-        let run_id = self.id().clone();
+        let run = self.clone();
         self.run
             .stop()
             .typed()
-            .while_waiting(move || async move { requests.drain_while_unserved(&run_id).await })
+            .while_waiting(move || run.drain_unserved_on_stop())
+    }
+
+    /// Drains unserved Crawl requests for this Run while `run.stop` awaits its
+    /// reply; shared with [`crate::blocking::CrawlRun::stop`].
+    pub(crate) fn drain_unserved_on_stop(self) -> impl Future<Output = ()> + Send + 'static {
+        let requests = Arc::clone(&self.requests);
+        let run_id = self.id().clone();
+        async move { requests.drain_while_unserved(&run_id).await }
     }
 
     /// Reads a Run's report: at once for a Run that ended, and at its end for a
@@ -326,7 +333,7 @@ impl CrawlRun {
         EventStream::from_items(Reading {
             next: None,
             ended: Some(Mutex::new(self.ended())),
-            reader: self.requests.enter(self.id()),
+            reader: Some(self.requests.enter(self.id())),
             connection: self.connection.clone(),
             run: self.run.clone(),
             crawl: self.crawl,
@@ -602,7 +609,9 @@ struct Reading {
     /// stream ended. The lock only makes the stream `Sync`: the report is
     /// polled through `get_mut`, never locked.
     ended: Option<Mutex<Reply<CrawlRunReport>>>,
-    reader: ReaderGuard,
+    /// Active reader guard, released when the stream reaches EOF or drops so
+    /// an exhausted stream kept in scope does not hold `readers[run_id] > 0`.
+    reader: Option<ReaderGuard>,
     connection: ClientConnection,
     run: Run,
     crawl: CrawlId,
@@ -621,9 +630,12 @@ impl Stream for Reading {
         if report.as_mut().poll(context).is_ready() {
             reading.next = None;
             reading.ended = None;
+            reading.reader = None;
             return Poll::Ready(None);
         }
-        let reader = &reading.reader;
+        let Some(reader) = reading.reader.as_ref() else {
+            return Poll::Ready(None);
+        };
         let next = reading.next.get_or_insert_with(|| {
             let requests = Arc::clone(reader.requests());
             let run_id = reader.run_id().clone();
@@ -633,6 +645,7 @@ impl Stream for Reading {
         reading.next = None;
         let Some(call) = call else {
             reading.ended = None;
+            reading.reader = None;
             return Poll::Ready(None);
         };
         Poll::Ready(Some(reading.call_of(call)))

@@ -2031,18 +2031,25 @@ fn populate_phase_env(
         "fuzz-run" => {
             env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str));
             env.push(("GOODFETCH_FUZZ_STAGE".to_owned(), "run".to_owned()));
-            if grant.fuzz_allow_single_round {
-                env.push((
-                    "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
-                    "1".to_owned(),
-                ));
-            }
+            env.push((
+                "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
+                if grant.fuzz_allow_single_round {
+                    "1"
+                } else {
+                    "0"
+                }
+                .to_owned(),
+            ));
             if let Some(secs) = grant.fuzz_target_seconds {
                 env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
             }
         }
         "fuzz-32" => {
             env.push(("GOODFETCH_FUZZ_CORES".to_owned(), cores_str));
+            env.push((
+                "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND".to_owned(),
+                "0".to_owned(),
+            ));
             if let Some(secs) = grant.fuzz_target_seconds {
                 env.push(("GOODFETCH_FUZZ_TARGET_SECONDS".to_owned(), secs.to_string()));
             }

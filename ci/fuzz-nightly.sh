@@ -599,7 +599,7 @@ purge_stale_shared_target_entries() {
       exit 1
     fi
     if [[ -n $fuzz_user && -d $old ]]; then
-      untrusted find -P "$old" -mindepth 1 -type d -exec chmod 0775 -- {} + 2>/dev/null || true
+      untrusted find -P "$old" -mindepth 1 -type d -exec chmod 0775 -- {} \; 2>/dev/null || true
       untrusted find -P "$old" -depth -mindepth 1 -delete 2>/dev/null || true
     fi
     rm -rf -- "$old"

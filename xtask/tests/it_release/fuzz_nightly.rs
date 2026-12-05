@@ -3005,12 +3005,18 @@ exec "$@"
     let restricted_dir = stale_key.join("release/build/libduckdb-sys/out/duckdb");
     std::fs::create_dir_all(&restricted_dir).unwrap();
     std::fs::write(restricted_dir.join("duckdb.cpp"), b"int x;\n").unwrap();
+    let locked_parent = stale_key.join("locked-parent");
+    let locked_child = locked_parent.join("restricted-child");
+    std::fs::create_dir_all(&locked_child).unwrap();
+    std::fs::write(locked_child.join("nested.txt"), b"nested\n").unwrap();
     let outside = workspace.path().join("outside-stale-target");
     std::fs::create_dir_all(&outside).unwrap();
     let outside_file = outside.join("keep.txt");
     std::fs::write(&outside_file, b"untouched\n").unwrap();
     symlink(&outside, stale_key.join("escape-link")).unwrap();
     std::fs::set_permissions(&restricted_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&locked_child, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o000)).unwrap();
 
     std::fs::remove_file(&sudo_log).unwrap();
     std::fs::remove_file(&setfacl_log).unwrap();

@@ -3,9 +3,11 @@
 //!
 //! 1. Runs 5 isolated targeted replays of **only** the failing test (reusing
 //!    `flake_check::run_once` under locked `retries = 0`).
-//! 2. If any replay passes (`flaky`), files or updates a `flaky-test` issue
-//!    for same-day `quarantine.toml` entry and skips bisect.
-//! 3. If all 5 replays fail deterministically (`0/5` passed), runs
+//! 2. If all replays pass (`not-reproduced`), warns about possible environment
+//!    mismatch and skips both quarantine and bisect.
+//! 3. If some replays pass and some fail (`flaky`), files or updates a
+//!    `flaky-test` issue for same-day `quarantine.toml` entry and skips bisect.
+//! 4. If all 5 replays fail deterministically (`0/5` passed), runs
 //!    `git bisect --first-parent` between the last green `T3` commit and `HEAD`
 //!    in a temporary detached worktree executing **only** that single test
 //!    (never the full gate), and emits a structured culprit report naming the
@@ -28,7 +30,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::environment::Environment;
-use crate::flake_check::{self, PhaseEnv};
+use crate::flake_check;
 use crate::gate::t3;
 use crate::git;
 use crate::github;
@@ -36,6 +38,7 @@ use crate::issues::{Issues, Label};
 use crate::junit::{self, Ending};
 use crate::output;
 use crate::owners::Owners;
+use crate::phase_env::{self, PhaseEnv};
 use crate::runners::{Runner, TestId};
 use crate::scan;
 
@@ -250,6 +253,7 @@ fn collect_junit_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// One failing test discovered from a phase's JUnit XML snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PhaseFailure {
+    #[cfg(test)]
     phase_key: String,
     runner: Runner,
     test_id: String,
@@ -320,25 +324,29 @@ pub(crate) fn run_from_junit(
         files.sort();
         files.dedup();
         for path in files {
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("metrology-"))
+            let (phase_key, phase_dir) = phase_dir_for_junit(&root_path, &path);
+            let inferred_runner = junit::infer_runner(&path);
+            if matches!(phase_key.as_str(), "counts-deep" | "perf")
+                || inferred_runner == "metrology"
+                || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("metrology-"))
             {
                 continue;
             }
             let xml = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading JUnit `{}`", path.display()))?;
-            let runner = Runner::from_name(junit::infer_runner(&path)).unwrap_or(Runner::Nextest);
-            let (phase_key, phase_dir) = phase_dir_for_junit(&root_path, &path);
+            let runner = Runner::from_name(inferred_runner).unwrap_or(Runner::Nextest);
             let phase_env_path = phase_dir
                 .map(|dir| dir.join("phase-env.json"))
                 .filter(|p| p.is_file());
-            let queue = by_phase.entry(phase_key.clone()).or_default();
+            let queue = by_phase.entry(phase_key).or_default();
             for case in junit::test_cases(runner.name(), &xml)? {
                 if case.ending == Ending::Failed {
                     queue.push_back(PhaseFailure {
-                        phase_key: phase_key.clone(),
+                        #[cfg(test)]
+                        phase_key: String::new(),
                         runner,
                         test_id: case.test,
                         phase_env_path: phase_env_path.clone(),
@@ -594,10 +602,10 @@ fn execute_single_test(
             .env("GOODFETCH_FLAKE_CHECK_ITERATION", iteration.to_string())
             .env("GOODFETCH_TRIAGE_RUNNER", arguments.runner.name())
             .env("GOODFETCH_TRIAGE_TEST_ID", test.as_str());
-        let mut cmd = flake_check::wrap_command_for_phase_env(
+        let mut cmd = phase_env::wrap_command_for_phase_env(
             cmd,
             phase_env,
-            flake_check::linux_systemd_scope_available(),
+            phase_env::probe_systemd_scope_for_phase_env(phase_env),
         );
         let status = cmd
             .status()

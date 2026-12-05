@@ -445,17 +445,16 @@ fn reap_lingering_scope_after_exit(phase: &str, unit: &str) {
         return;
     }
     let pids = scope_lingering_pids(unit);
-    let pid_summary = if pids.is_empty() {
-        "none reported".to_owned()
-    } else {
-        pids.iter()
+    if !pids.is_empty() {
+        let pid_summary = pids
+            .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
-            .join(",")
-    };
-    output::error(&format!(
-        "warning: T3 scope {unit} for phase {phase} still active after exit (lingering PIDs: {pid_summary}); killing scope"
-    ));
+            .join(",");
+        output::error(&format!(
+            "warning: T3 scope {unit} for phase {phase} still active after exit (lingering PIDs: {pid_summary}); killing scope"
+        ));
+    }
     kill_scope_unit(unit);
 }
 
@@ -1298,12 +1297,12 @@ fn spawn_logged(
     })?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
     active.register(phase, pgid, unit_name.map(str::to_owned), grace);
-    let status = wait_child(&mut child, phase)?;
+    let waited = wait_child(&mut child, phase);
     active.unregister(phase);
     if let Some(unit) = unit_name {
         reap_lingering_scope_after_exit(phase, unit);
     }
-    Ok(status)
+    waited
 }
 
 enum TeeSignal {
@@ -1620,8 +1619,8 @@ pub(super) fn snapshot_phase_junit_files(
 
 /// Persists `<t3_junit_dir>/<phase>/phase-env.json` with the phase's
 /// authoritative cgroup CPU/memory limits and optional `order_seed`, preserving
-/// any `order_seed` already recorded by the phase (for example
-/// `constrained-shuffled`).
+/// any `order_seed` or inner enforced `cpu_quota` / `memory_high` already
+/// recorded by the phase (for example `constrained-shuffled`).
 pub(super) fn write_phase_env_json(
     phase_junit_dir: &Path,
     allowed_cpus: &str,
@@ -1629,14 +1628,30 @@ pub(super) fn write_phase_env_json(
     order_seed: Option<u64>,
 ) {
     let env_path = phase_junit_dir.join("phase-env.json");
-    let existing_seed = std::fs::read_to_string(&env_path)
+    let existing = std::fs::read_to_string(&env_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<crate::flake_check::PhaseEnv>(&raw).ok())
-        .and_then(|env| env.order_seed);
-    let payload = crate::flake_check::PhaseEnv {
-        allowed_cpus: (!allowed_cpus.trim().is_empty()).then(|| allowed_cpus.to_owned()),
-        memory_high: (!memory_high.trim().is_empty()).then(|| memory_high.to_owned()),
-        order_seed: order_seed.or(existing_seed),
+        .and_then(|raw| serde_json::from_str::<crate::phase_env::PhaseEnv>(&raw).ok());
+    let grant_cpus = (!allowed_cpus.trim().is_empty()).then(|| allowed_cpus.to_owned());
+    let grant_mem = (!memory_high.trim().is_empty()).then(|| memory_high.to_owned());
+    let has_inner_quota = existing
+        .as_ref()
+        .and_then(|env| env.cpu_quota.as_deref())
+        .is_some_and(|v| !v.trim().is_empty());
+    let payload = if has_inner_quota {
+        let prev = existing.unwrap_or_default();
+        crate::phase_env::PhaseEnv {
+            allowed_cpus: prev.allowed_cpus.or(grant_cpus),
+            memory_high: prev.memory_high.or(grant_mem),
+            cpu_quota: prev.cpu_quota,
+            order_seed: order_seed.or(prev.order_seed),
+        }
+    } else {
+        crate::phase_env::PhaseEnv {
+            allowed_cpus: grant_cpus,
+            memory_high: grant_mem,
+            cpu_quota: None,
+            order_seed: order_seed.or_else(|| existing.and_then(|env| env.order_seed)),
+        }
     };
     if std::fs::create_dir_all(phase_junit_dir).is_ok()
         && let Ok(text) = serde_json::to_string_pretty(&payload)

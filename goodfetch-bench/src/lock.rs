@@ -8,7 +8,7 @@
 //! contention diagnostics.
 #![expect(
     clippy::disallowed_methods,
-    reason = "goodfetch-bench is a synchronous host harness using blocking std::fs file locks (STYLE.md)"
+    reason = "goodfetch-bench is a synchronous host harness using blocking std::fs file locks, std::env::var_os, and std::process::Command (STYLE.md)"
 )]
 
 use std::ffi::{OsStr, OsString};

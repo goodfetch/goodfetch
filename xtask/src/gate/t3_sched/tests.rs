@@ -163,16 +163,16 @@ fn proportional_lanes_fold_split_and_deep_scaling(
 }
 
 #[rstest]
-#[case::c16_quick_dedicated(16, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c16_quick(16, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
 #[case::c20_deep_dedicated(20, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 1800)]
-#[case::c24_quick_dedicated(24, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
-#[case::c32_quick_shared(32, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 800)]
-#[case::c32_deep_shared(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 2400)]
-#[case::c32_custom_shared(32, 900, true, 1200)]
+#[case::c24_quick(24, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c32_quick(32, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 800)]
+#[case::c32_deep(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 2400)]
+#[case::c32_custom(32, 900, true, 1200)]
 #[case::c32_deep_no_single_round(32, DEFAULT_FUZZ_DEEP_TARGET_SECS, false, 1800)]
 #[case::c36_deep_shared(36, DEFAULT_FUZZ_DEEP_TARGET_SECS, true, 2122)]
-#[case::c48_quick_dedicated(48, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
-#[case::c64_quick_dedicated(64, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c48_quick(48, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
+#[case::c64_quick(64, DEFAULT_FUZZ_QUICK_TARGET_SECS, true, 600)]
 fn fuzz_target_seconds_ceil_invariant(
     #[case] total_cpus: usize,
     #[case] base_secs: u64,
@@ -1057,10 +1057,27 @@ fn swarm_dst_proptest_snapshot_sweeps_simulation_seed_junits_and_writes_phase_en
     std::fs::create_dir_all(&phase_dir).unwrap();
     std::fs::write(phase_dir.join("phase-env.json"), r#"{"order_seed": 999}"#).unwrap();
     write_phase_env_json(&phase_dir, "0-7", "24G", None);
-    let parsed: crate::flake_check::PhaseEnv =
+    let parsed: crate::phase_env::PhaseEnv =
         serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
             .unwrap();
     assert_eq!(parsed.allowed_cpus.as_deref(), Some("0-7"));
     assert_eq!(parsed.memory_high.as_deref(), Some("24G"));
+    assert_eq!(parsed.cpu_quota, None);
     assert_eq!(parsed.order_seed, Some(999));
+
+    // When `constrained-shuffled` records its own inner `cpu_quota` + `memory_high`,
+    // `write_phase_env_json` preserves those stricter limits instead of overwriting with lane defaults.
+    std::fs::write(
+        phase_dir.join("phase-env.json"),
+        r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "order_seed": 777}"#,
+    )
+    .unwrap();
+    write_phase_env_json(&phase_dir, "0-23", "100G", None);
+    let constrained: crate::phase_env::PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(constrained.allowed_cpus.as_deref(), Some("0-7"));
+    assert_eq!(constrained.memory_high.as_deref(), Some("32G"));
+    assert_eq!(constrained.cpu_quota.as_deref(), Some("800%"));
+    assert_eq!(constrained.order_seed, Some(777));
 }

@@ -151,6 +151,30 @@ if $t3_mode; then
     exit 0
   fi
 
+  if [[ -n ${GOODFETCH_PHASE_ENV_PATH:-} ]]; then
+    mkdir -p "$(dirname "$GOODFETCH_PHASE_ENV_PATH")"
+    perl -e '
+      use strict;
+      use warnings;
+      my ($cpus, $mem, $quota, $seed) = @ARGV;
+      sub json_str {
+        my ($s) = @_;
+        $s =~ s/\\/\\\\/g;
+        $s =~ s/"/\\"/g;
+        $s =~ s/\n/\\n/g;
+        $s =~ s/\r/\\r/g;
+        $s =~ s/\t/\\t/g;
+        return qq{"$s"};
+      }
+      my @parts;
+      push @parts, "  \"allowed_cpus\": " . json_str($cpus) if defined $cpus && $cpus ne "";
+      push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
+      push @parts, "  \"cpu_quota\": " . json_str($quota) if defined $quota && $quota ne "";
+      push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
+      print "{\n" . join(",\n", @parts) . "\n}\n";
+    ' "$allowed_cpus" "${reduced_mem_gb}G" "${cpu_quota}%" "$seed" >"$GOODFETCH_PHASE_ENV_PATH"
+  fi
+
   just_args=(test pre-merge)
   if [[ -n ${GOODFETCH_XTASK_BIN:-} ]]; then
     just_args=(xtask_bin="$GOODFETCH_XTASK_BIN" "${just_args[@]}")

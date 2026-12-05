@@ -843,6 +843,9 @@ move_dir_junits() {
 write_phase_env_json() {
   local phase=$1
   local dest="$t3_junit_dir/$phase"
+  if [[ $phase == constrained-shuffled && -f $dest/phase-env.json ]]; then
+    return 0
+  fi
   local allowed_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS:-${GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS:-}}"
   local mem_high=""
   local mem_gb="${GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB:-${GOODFETCH_T3_MEMORY_HIGH_GB:-${GOODFETCH_GATE_MEMORY_HIGH_GB:-}}}"
@@ -1750,6 +1753,7 @@ run_constrained_shuffled() {
   phase_order_seed="$seed"
   t3_run_cmd "$(phase_timeout_seconds "constrained-shuffled")" env \
     "GOODFETCH_ORDER_SEED=$seed" \
+    "GOODFETCH_PHASE_ENV_PATH=$t3_junit_dir/constrained-shuffled/phase-env.json" \
     "$here/test-health/constrained.sh" --t3
 }
 

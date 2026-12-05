@@ -14,15 +14,15 @@
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::OnceLock;
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::environment::Environment;
 use crate::output;
+use crate::phase_env::{PhaseEnv, probe_systemd_scope_for_phase_env, wrap_command_for_phase_env};
 use crate::runners::{self, Runner, TestId};
 
 /// Default number of isolated repetitions for `just flake-check`.
@@ -235,131 +235,6 @@ pub(crate) fn run_once(
     )
 }
 
-/// Recorded execution environment for a T3 phase (`phase-env.json`), used to
-/// replay failures under matching cgroup CPU/memory limits and order seed.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PhaseEnv {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) allowed_cpus: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) memory_high: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) order_seed: Option<u64>,
-}
-
-impl PhaseEnv {
-    /// Loads a `phase-env.json` file if it exists, returning `Ok(None)` when absent.
-    pub(crate) fn load(path: &Path) -> Result<Option<Self>> {
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading phase env `{}`", path.display()))?;
-        let env: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing phase env `{}`", path.display()))?;
-        Ok(Some(env))
-    }
-
-    pub(crate) fn has_cgroup_limits(&self) -> bool {
-        self.allowed_cpus
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty())
-            || self
-                .memory_high
-                .as_deref()
-                .is_some_and(|v| !v.trim().is_empty())
-    }
-}
-
-/// Returns whether Linux rootless `systemd-run --user --scope` is available
-/// for wrapping targeted triage replays.
-pub(crate) fn linux_systemd_scope_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    if !cfg!(target_os = "linux") {
-        return false;
-    }
-    if std::env::var("GOODFETCH_GATE_CGROUP")
-        .ok()
-        .as_deref()
-        .is_some_and(|v| v == "off")
-    {
-        return false;
-    }
-    *AVAILABLE.get_or_init(|| {
-        Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "--", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
-
-/// Wraps `command` in a transient `systemd-run --user --scope` matching
-/// `phase_env`'s `allowed_cpus` and `memory_high` when `use_systemd` is true.
-pub(crate) fn wrap_command_for_phase_env(
-    command: Command,
-    phase_env: Option<&PhaseEnv>,
-    use_systemd: bool,
-) -> Command {
-    let Some(env) = phase_env else {
-        return command;
-    };
-    if !use_systemd || !env.has_cgroup_limits() {
-        return command;
-    }
-    let mut wrapped = Command::new("systemd-run");
-    wrapped.args([
-        "--user",
-        "--scope",
-        "--quiet",
-        "--same-dir",
-        "-p",
-        "CollectMode=inactive-or-failed",
-    ]);
-    if let Some(cpus) = env
-        .allowed_cpus
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        wrapped.args(["-p", &format!("AllowedCPUs={cpus}")]);
-    }
-    if let Some(mem_high) = env
-        .memory_high
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        wrapped.args([
-            "-p",
-            "MemoryAccounting=yes",
-            "-p",
-            &format!("MemoryHigh={mem_high}"),
-        ]);
-    }
-    wrapped.arg("--");
-    wrapped.arg(command.get_program());
-    for arg in command.get_args() {
-        wrapped.arg(arg);
-    }
-    if let Some(dir) = command.get_current_dir() {
-        wrapped.current_dir(dir);
-    }
-    for (key, val) in command.get_envs() {
-        match val {
-            Some(v) => {
-                wrapped.env(key, v);
-            }
-            None => {
-                wrapped.env_remove(key);
-            }
-        }
-    }
-    wrapped
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "single-iteration runner inputs are distinct values from bisect/run()"
@@ -415,8 +290,11 @@ pub(crate) fn run_once_with_tools_and_env(
     if let Some(manifest) = test_tools {
         command.env("GOODFETCH_TEST_TOOLS", manifest);
     }
-    let mut command =
-        wrap_command_for_phase_env(command, phase_env, linux_systemd_scope_available());
+    let mut command = wrap_command_for_phase_env(
+        command,
+        phase_env,
+        probe_systemd_scope_for_phase_env(phase_env),
+    );
     let status = command.status().with_context(|| {
         format!(
             "running {} for `{test}` (iteration {iteration})",
@@ -546,6 +424,7 @@ mod tests {
         let env = PhaseEnv {
             allowed_cpus: Some("0-7".to_owned()),
             memory_high: Some("24G".to_owned()),
+            cpu_quota: None,
             order_seed: Some(42),
         };
         let wrapped = wrap_command_for_phase_env(inner, Some(&env), true);
@@ -591,6 +470,7 @@ mod tests {
         let env = PhaseEnv {
             allowed_cpus: Some("0-7".to_owned()),
             memory_high: None,
+            cpu_quota: None,
             order_seed: Some(7),
         };
         let unwrapped = wrap_command_for_phase_env(inner, Some(&env), false);
@@ -601,6 +481,7 @@ mod tests {
         let seed_only = PhaseEnv {
             allowed_cpus: None,
             memory_high: None,
+            cpu_quota: None,
             order_seed: Some(7),
         };
         let unwrapped2 = wrap_command_for_phase_env(inner2, Some(&seed_only), true);

@@ -931,3 +931,314 @@ fn t3_phase_plan_and_record_reuse_unaffected_binaries_in_multi_binary_crate() {
         plan3.stdout
     );
 }
+
+fn write_proof4_single_failure_fixture(junit_root: &Path) {
+    let nextest_dir = junit_root.join("nextest-t3");
+    let raw_dir = nextest_dir.join("raw-attempts/goodfetch_engine");
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    // Merged XML has 1 failing case + 1 passing case that flaked on attempt 1.
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"2\" failures=\"1\">\n",
+            "  <testsuite name=\"goodfetch-engine::it\">\n",
+            "    <testcase name=\"seeded::case\" time=\"0.01\">\n",
+            "      <failure message=\"assertion failed\">boom</failure>\n",
+            "      <system-out>goodfetch-test-seed=42424242\n</system-out>\n",
+            "    </testcase>\n",
+            "    <testcase name=\"flaked::recovered_on_attempt_2\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    // Raw attempt 1 had BOTH failures; manifest + fallback must exclude `raw-attempts/`.
+    std::fs::write(
+        raw_dir.join("nextest-attempt-1.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"2\" failures=\"2\">\n",
+            "  <testsuite name=\"goodfetch-engine::it\">\n",
+            "    <testcase name=\"seeded::case\" time=\"0.01\">\n",
+            "      <failure message=\"attempt 1\">boom</failure>\n",
+            "    </testcase>\n",
+            "    <testcase name=\"flaked::recovered_on_attempt_2\" time=\"0.01\">\n",
+            "      <failure message=\"attempt 1 flake\">flaked</failure>\n",
+            "    </testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+}
+
+fn write_proof4_combined_fixture(junit_root: &Path) {
+    let nextest_dir = junit_root.join("nextest-t3");
+    let raw_dir = nextest_dir.join("raw-attempts/goodfetch_engine");
+    let ts_dir = junit_root.join("ts-python");
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    std::fs::create_dir_all(&ts_dir).unwrap();
+
+    std::fs::write(
+        nextest_dir.join("phase-env.json"),
+        r#"{"order_seed": 77777, "detect_async_leaks": true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"4\" failures=\"3\">\n",
+            "  <testsuite name=\"goodfetch-engine::it\">\n",
+            "    <testcase name=\"seeded::case\" time=\"0.01\">\n",
+            "      <failure message=\"seeded panic\">boom</failure>\n",
+            "      <system-out>goodfetch-test-seed=42424242\n</system-out>\n",
+            "    </testcase>\n",
+            "    <testcase name=\"extra::one\" time=\"0.01\"><failure message=\"e1\">f1</failure></testcase>\n",
+            "    <testcase name=\"extra::two\" time=\"0.01\"><failure message=\"e2\">f2</failure></testcase>\n",
+            "    <testcase name=\"flaked::recovered\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        raw_dir.join("nextest-attempt-1.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"2\" failures=\"2\">\n",
+            "  <testsuite name=\"goodfetch-engine::it\">\n",
+            "    <testcase name=\"seeded::case\" time=\"0.01\"><failure message=\"attempt1\">a1</failure></testcase>\n",
+            "    <testcase name=\"flaked::recovered\" time=\"0.01\"><failure message=\"attempt1\">a1</failure></testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ts_dir.join("vitest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"1\" failures=\"1\">\n",
+            "  <testsuite name=\"vitest unhandled errors\">\n",
+            "    <testcase classname=\"vitest unhandled errors\" name=\"Unhandled Rejection\" time=\"0.01\">\n",
+            "      <failure message=\"Error: unhandled rejection\">stack</failure>\n",
+            "    </testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ts_dir.join("pytest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"1\" failures=\"1\">\n",
+            "  <testsuite name=\"pytest\">\n",
+            "    <testcase classname=\"tests.test_zero\" name=\"test_vanished\" time=\"0.01\">\n",
+            "      <failure message=\"failed\">trace</failure>\n",
+            "    </testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ts_dir.join("mystery-custom.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"1\" failures=\"1\">\n",
+            "  <testsuite name=\"mystery\">\n",
+            "    <testcase classname=\"mystery\" name=\"unknown_case\" time=\"0.01\">\n",
+            "      <failure message=\"unknown\">trace</failure>\n",
+            "    </testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+}
+
+fn assert_proof4_single_failure_canonical_count(ws: &Workspace) {
+    let single_root = ws.path().join("target/t3-junit-single");
+    write_proof4_single_failure_fixture(&single_root);
+    let write_single = ws.xtask(&[
+        "gate",
+        "t3",
+        "write-junit-manifest",
+        "--junit-dir",
+        single_root.to_str().unwrap(),
+        "--exit-status",
+        "1",
+    ]);
+    assert_eq!(write_single.code, 0, "stderr: {}", write_single.stderr);
+    assert!(single_root.join("manifest.json").is_file());
+
+    let single_probe = r#"cat >"$GOODFETCH_TRIAGE_REPLAY_JUNIT" <<'EOF'
+<testsuites tests="1" failures="1"><testsuite name="goodfetch-engine::it"><testcase name="seeded::case" time="0.01"><failure message="boom">fail</failure></testcase></testsuite></testsuites>
+EOF
+exit 1"#;
+    let run_single = || {
+        ws.xtask(&[
+            "triage-from-junit",
+            "--junit",
+            single_root.to_str().unwrap(),
+            "--no-bisect",
+            "--local-only",
+            "--require-replay-junit",
+            "--test-command",
+            single_probe,
+        ])
+    };
+    let manifest_out = run_single();
+    assert_eq!(manifest_out.code, 0, "stderr: {}", manifest_out.stderr);
+    assert!(
+        manifest_out.stdout.contains("1 canonical failing test(s)"),
+        "expected exactly 1 canonical failure with manifest.json:\n{}",
+        manifest_out.stdout
+    );
+    assert!(
+        !manifest_out
+            .stdout
+            .contains("flaked::recovered_on_attempt_2"),
+        "raw-attempts failure must not leak into triage:\n{}",
+        manifest_out.stdout
+    );
+
+    // Legacy fallback (manifest removed) must also exclude `raw-attempts/` and count `1`.
+    std::fs::remove_file(single_root.join("manifest.json")).unwrap();
+    let fallback_out = run_single();
+    assert_eq!(fallback_out.code, 0, "stderr: {}", fallback_out.stderr);
+    assert!(
+        fallback_out.stdout.contains("1 canonical failing test(s)"),
+        "expected exactly 1 canonical failure in legacy fallback:\n{}",
+        fallback_out.stdout
+    );
+}
+
+fn assert_proof4_combined_assertions(stdout: &str, stderr: &str, probe_log: &Path) {
+    assert!(
+        stdout.contains("5 canonical failing test(s)"),
+        "expected 5 canonical failures:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("2 omitted of 5"),
+        "expected explicit `2 omitted of 5` notice:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("goodfetch-engine::it extra::one")
+            && stdout.contains("goodfetch-engine::it extra::two"),
+        "expected omitted failures in inventory:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("flaked::recovered"),
+        "raw-attempts-only failure must never enter inventory:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("unknown runner `mystery`"),
+        "expected loud stderr warning for unknown runner:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("unknown_case"),
+        "unknown runner test must not be triaged as nextest:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "T3 triage (vitest) Unhandled Rejection: 0/0 passed, 0/0 failed [outcome=NonReplayable]"
+        ),
+        "expected NonReplayable for vitest unhandled errors:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "T3 triage (pytest) tests/test_zero.py::test_vanished: 0/5 passed, 0/5 failed, 5/5 inconclusive [outcome=Inconclusive]"
+        ),
+        "expected Inconclusive for zero-match replay:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "T3 triage (nextest) goodfetch-engine::it seeded::case: 0/5 passed, 5/5 failed [outcome=DeterministicRegression]"
+        ) && stdout.contains("--no-bisect"),
+        "expected DeterministicRegression with --no-bisect:\n{stdout}"
+    );
+
+    let log_text = std::fs::read_to_string(probe_log).unwrap();
+    assert!(
+        !log_text.contains("Unhandled Rejection"),
+        "vitest unhandled errors must never invoke replay probe:\n{log_text}"
+    );
+    let nextest_lines: Vec<&str> = log_text
+        .lines()
+        .filter(|line| line.starts_with("runner=nextest|test=goodfetch-engine::it seeded::case|"))
+        .collect();
+    assert_eq!(
+        nextest_lines.len(),
+        5,
+        "expected 5 replay runs:\n{log_text}"
+    );
+    assert!(
+        nextest_lines[0].contains("|iter=1|seed=42424242|order=77777|leaks=1"),
+        "iteration 1 must replay exact goodfetch-test-seed=42424242, order_seed=77777, and GOODFETCH_DETECT_ASYNC_LEAKS=1:\n{}",
+        nextest_lines[0]
+    );
+    assert!(
+        !nextest_lines[1].contains("|seed=42424242|"),
+        "iteration 2 must vary entropy seed after iteration 1:\n{}",
+        nextest_lines[1]
+    );
+}
+
+#[test]
+fn proof4_triage_from_junit_manifest_seed_unhandled_cap_and_inconclusive_zero_match() {
+    let ws = Workspace::from_fixture("empty");
+    assert_proof4_single_failure_canonical_count(&ws);
+
+    let junit_root = ws.path().join("target/t3-junit");
+    write_proof4_combined_fixture(&junit_root);
+
+    let manifest_cmd = ws.xtask(&[
+        "gate",
+        "t3",
+        "write-junit-manifest",
+        "--junit-dir",
+        junit_root.to_str().unwrap(),
+        "--exit-status",
+        "1",
+    ]);
+    assert_eq!(manifest_cmd.code, 0, "stderr: {}", manifest_cmd.stderr);
+
+    let probe_log = ws.path().join("probe.log");
+    let probe_script = format!(
+        r#"printf 'runner=%s|test=%s|iter=%s|seed=%s|order=%s|leaks=%s\n' \
+  "$GOODFETCH_TRIAGE_RUNNER" "$GOODFETCH_TRIAGE_TEST_ID" "$GOODFETCH_FLAKE_CHECK_ITERATION" \
+  "$GOODFETCH_TEST_SEED" "$GOODFETCH_ORDER_SEED" "${{GOODFETCH_DETECT_ASYNC_LEAKS:-}}" >>"{log}"
+if [ "$GOODFETCH_TRIAGE_RUNNER" = "pytest" ]; then
+  printf '<testsuites tests="0" failures="0"/>\n' >"$GOODFETCH_TRIAGE_REPLAY_JUNIT"
+  exit 0
+fi
+cat >"$GOODFETCH_TRIAGE_REPLAY_JUNIT" <<'EOF'
+<testsuites tests="1" failures="1"><testsuite name="goodfetch-engine::it"><testcase name="seeded::case" time="0.01"><failure message="seeded panic">boom</failure></testcase></testsuite></testsuites>
+EOF
+exit 1"#,
+        log = probe_log.display()
+    );
+
+    let out = ws.xtask(&[
+        "triage-from-junit",
+        "--junit",
+        junit_root.to_str().unwrap(),
+        "--max-failures",
+        "3",
+        "--no-bisect",
+        "--local-only",
+        "--require-replay-junit",
+        "--test-command",
+        &probe_script,
+    ]);
+    assert_eq!(
+        out.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    assert_proof4_combined_assertions(&out.stdout, &out.stderr, &probe_log);
+}

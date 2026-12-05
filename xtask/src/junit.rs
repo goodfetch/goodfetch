@@ -80,20 +80,20 @@ pub(crate) fn runner(file_name: &str) -> &str {
     stem.split(['-', '.']).next().unwrap_or(stem)
 }
 
-/// Infers the canonical test runner (`nextest`, `vitest`, `playwright`,
-/// `pytest`, or `metrology`) from a JUnit XML file's filename or path, falling
-/// back to `"nextest"` for chunk/default nextest paths.
-pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
+/// Strictly infers the canonical test runner (`nextest`, `vitest`,
+/// `playwright`, `pytest`, or `metrology`) from a JUnit XML file's filename or
+/// path, returning `None` when the runner cannot be identified (`N-07`).
+pub(crate) fn infer_runner_strict(path: &std::path::Path) -> Option<&'static str> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
     match runner(file_name) {
-        "nextest" => "nextest",
-        "vitest" => "vitest",
-        "playwright" => "playwright",
-        "pytest" => "pytest",
-        "metrology" => "metrology",
+        "nextest" => Some("nextest"),
+        "vitest" => Some("vitest"),
+        "playwright" => Some("playwright"),
+        "pytest" => Some("pytest"),
+        "metrology" => Some("metrology"),
         _ => {
             if path
                 .parent()
@@ -101,25 +101,32 @@ pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
                 .and_then(|n| n.to_str())
                 .is_some_and(|dir| matches!(dir, "counts-deep" | "perf"))
             {
-                return "metrology";
+                return Some("metrology");
             }
             let full = path.to_string_lossy();
             if full.contains("nextest")
                 || full.contains("t2-junit")
                 || file_name.starts_with("chunk-")
             {
-                "nextest"
+                Some("nextest")
             } else if full.contains("vitest") {
-                "vitest"
+                Some("vitest")
             } else if full.contains("playwright") {
-                "playwright"
+                Some("playwright")
             } else if full.contains("pytest") {
-                "pytest"
+                Some("pytest")
             } else {
-                "nextest"
+                None
             }
         }
     }
+}
+
+/// Infers the canonical test runner (`nextest`, `vitest`, `playwright`,
+/// `pytest`, or `metrology`) from a JUnit XML file's filename or path, falling
+/// back to `"nextest"` for chunk/default nextest paths.
+pub(crate) fn infer_runner(path: &std::path::Path) -> &'static str {
+    infer_runner_strict(path).unwrap_or("nextest")
 }
 
 /// The runtime a JUnit file's name adds after its runner (`vitest-node24.xml`,

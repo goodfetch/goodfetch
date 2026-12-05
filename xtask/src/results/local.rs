@@ -443,7 +443,7 @@ fn collect_local_junit_files(root: &Path, explicit: &[PathBuf]) -> Result<Vec<Pa
                 let manifest = crate::junit::manifest::read_manifest(&candidate)?;
                 collect_manifest_junit_files(&candidate, &manifest, &mut seen)?;
             } else {
-                walk_xml(&candidate, &mut seen)?;
+                walk_xml(&candidate, &mut seen, true)?;
             }
         } else if !explicit.is_empty() {
             bail!("JUnit input `{}` does not exist", candidate.display());
@@ -461,7 +461,7 @@ fn collect_manifest_junit_files(
     let raw_dir = dir.join(crate::junit::manifest::RAW_ATTEMPTS_DIR);
     let mut raw_xmls = BTreeSet::new();
     if raw_dir.is_dir() {
-        walk_xml(&raw_dir, &mut raw_xmls)?;
+        walk_xml(&raw_dir, &mut raw_xmls, false)?;
     }
     if raw_xmls.is_empty() {
         for junit in crate::junit::manifest::resolved_junit_paths(dir, manifest)? {
@@ -484,11 +484,18 @@ fn collect_manifest_junit_files(
     Ok(())
 }
 
-fn walk_xml(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
+fn walk_xml(dir: &Path, out: &mut BTreeSet<PathBuf>, skip_merged: bool) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
-            walk_xml(&path, out)?;
+            if skip_merged
+                && path
+                    .file_name()
+                    .is_some_and(|name| name == crate::junit::manifest::MERGED_DIR)
+            {
+                continue;
+            }
+            walk_xml(&path, out, skip_merged)?;
         } else if is_xml(&path) {
             out.insert(path);
         }
@@ -709,11 +716,32 @@ mod tests {
         assert_eq!(report.files_ingested, 2);
         assert_eq!(report.test_runs_ingested, 3);
 
-        let scan = crate::scan::scan_local(&store_dir, None).unwrap();
+        let scan = crate::scan::scan_local(
+            &store_dir,
+            None,
+            crate::scan::ScanWindow::current_two_months(),
+        )
+        .unwrap();
         assert_eq!(scan.flaky.len(), 1, "expected flaky test: {:?}", scan.flaky);
         assert_eq!(scan.flaky[0].runner, "nextest");
         assert!(scan.flaky[0].test_id.ends_with("flaky"));
         assert_eq!(scan.flaky[0].passes, 1);
         assert_eq!(scan.flaky[0].failures, 1);
+    }
+
+    #[test]
+    fn collect_local_junit_fallback_skips_merged_directory_when_manifest_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let junit_dir = root.join("target/t3-junit/nextest-t3");
+        let merged_dir = junit_dir.join("merged");
+        std::fs::create_dir_all(&merged_dir).unwrap();
+        let kept = junit_dir.join("nextest.xml");
+        let skipped = merged_dir.join("nextest-merged.xml");
+        std::fs::write(&kept, "<testsuite name=\"a\"/>").unwrap();
+        std::fs::write(&skipped, "<testsuite name=\"merged\"/>").unwrap();
+
+        let files = collect_local_junit_files(root, &[junit_dir]).unwrap();
+        assert_eq!(files, vec![kept]);
     }
 }

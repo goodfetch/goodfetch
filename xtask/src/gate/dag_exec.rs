@@ -39,7 +39,7 @@ use super::steps::{Form, Kind, Stage};
 use super::subblock_cache::SubblockCachePolicy;
 use super::subblock_exec::{
     ENV_RESUME_FILTER_FILE, ISOLATED_RETRY_MAX_NEW_FAILURES, IsolatedRetryPlan, L2Plan,
-    ReusedTimestamps, SessionParams, SideDestinations, SubblockSession,
+    ReusedTimestamps, SessionParams, SideDestinations, SubblockSession, is_unowned_sentinel,
     materialize_filter_invocations, non_rust_kind, parse_rustdoc_outcomes_for_crate,
     stage_single_runner_evidence_with_status, subblock_suite_for,
 };
@@ -2915,6 +2915,7 @@ impl ProcessStepExecutor {
                 subblock_suite,
                 nextest_profile,
                 raw_scope,
+                docs_site_prebuilt,
                 paths,
                 l1_state,
             )?
@@ -3135,6 +3136,7 @@ impl ProcessStepExecutor {
                 step_name,
                 subblock_suite,
                 nextest_profile,
+                docs_site_prebuilt,
                 paths,
                 &state,
                 l1_state,
@@ -4170,6 +4172,7 @@ impl ProcessStepExecutor {
         let sub_exec: Arc<dyn StepExecutor> = Arc::new(NonRustSubExecutor {
             parent: self.clone(),
             step_name: step_name.to_owned(),
+            docs_site_prebuilt,
             extra_env: build_non_rust_extra_env(extra_env, paths, docs_site_prebuilt),
             step_evidence_dirs: Arc::clone(paths.step_evidence_dirs),
             scope: scope.clone(),
@@ -4708,6 +4711,7 @@ struct StressPartition {
 struct NonRustSubExecutor {
     parent: ProcessStepExecutor,
     step_name: String,
+    docs_site_prebuilt: bool,
     extra_env: Vec<(String, String)>,
     step_evidence_dirs: Arc<Mutex<Vec<String>>>,
     scope: NonRustScope,
@@ -4872,6 +4876,7 @@ impl NonRustSubExecutor {
                 nextest_profile,
                 runner,
                 packages,
+                Some(self.docs_site_prebuilt),
                 xml_path,
                 exit_status,
                 interrupted,
@@ -4896,7 +4901,8 @@ impl NonRustSubExecutor {
             Some(explicit) => explicit
                 .into_iter()
                 .map(|p| {
-                    (p != "::unowned").then(|| crate::affected::strip_runner_prefix(&p).to_owned())
+                    (!is_unowned_sentinel(&p))
+                        .then(|| crate::affected::strip_runner_prefix(&p).to_owned())
                 })
                 .collect(),
             None => session
@@ -4920,12 +4926,14 @@ impl NonRustSubExecutor {
         let session = guard.as_ref()?;
         let target_pkgs = self.non_rust_target_packages(session, runner);
         let any_prior = target_pkgs.iter().any(|pkg_opt| {
-            let spec = session.spec_for(
-                &self.step_name,
-                non_rust_kind(runner, pkg_opt.clone()),
-                suite,
-                Some(nextest_profile),
-            );
+            let spec = session
+                .spec_for(
+                    &self.step_name,
+                    non_rust_kind(runner, pkg_opt.clone()),
+                    suite,
+                    Some(nextest_profile),
+                )
+                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
             session
                 .load_valid_prior_journal(&spec, jrunner)
                 .ok()
@@ -4960,12 +4968,14 @@ impl NonRustSubExecutor {
             {
                 continue;
             }
-            let spec = session.spec_for(
-                &self.step_name,
-                non_rust_kind(runner, pkg_opt.clone()),
-                suite,
-                Some(nextest_profile),
-            );
+            let spec = session
+                .spec_for(
+                    &self.step_name,
+                    non_rust_kind(runner, pkg_opt.clone()),
+                    suite,
+                    Some(nextest_profile),
+                )
+                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
             let pkg_slug = pkg_opt.as_deref().unwrap_or("unowned").replace('/', "_");
             let filter_dir = self
                 .parent
@@ -5462,6 +5472,7 @@ impl NonRustSubExecutor {
                 "t2",
                 runner,
                 packages,
+                Some(self.docs_site_prebuilt),
                 xml_path,
                 &filter_root,
                 &retried_snapshot,
@@ -5760,8 +5771,7 @@ impl NonRustSubExecutor {
         } else {
             "pre-merge"
         };
-        let only_flag = format!("--{}-only", runner.name());
-        let fresh_explicit: Vec<String> = fresh_pkgs.iter().filter_map(Clone::clone).collect();
+        let (cmd_args, pkg_slice) = build_fresh_non_rust_args(suite_arg, runner, fresh_pkgs);
         let ev_dir = self
             .parent
             .allocate_evidence_dir(&self.step_name, Some(runner.name()));
@@ -5779,8 +5789,6 @@ impl NonRustSubExecutor {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let mut cmd_args = vec!["test".to_owned(), suite_arg.to_owned(), only_flag];
-        cmd_args.extend(fresh_explicit.iter().cloned());
         let (raw_status, elapsed) =
             self.parent
                 .run_timed(label, prefix, &cmd_args, &env_pairs, Some(log_path))?;
@@ -5792,7 +5800,6 @@ impl NonRustSubExecutor {
                 .join(format!("{}.xml", runner.name())),
             junit_abs,
         );
-        let pkg_slice: Option<Vec<String>> = (!fresh_explicit.is_empty()).then_some(fresh_explicit);
         if let Some(ref xml_path) = xml_src {
             self.record_non_rust_journal_attempt(
                 runner,
@@ -6046,13 +6053,10 @@ impl StepExecutor for NonRustSubExecutor {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        let (raw_status, elapsed) = self.parent.run_timed(
-            &label,
-            prefix,
-            &request.node.just,
-            &env_pairs,
-            Some(&log_path),
-        )?;
+        let just_args = sanitize_non_rust_just_args(&request.node.just);
+        let (raw_status, elapsed) =
+            self.parent
+                .run_timed(&label, prefix, &just_args, &env_pairs, Some(&log_path))?;
         let interrupted = self.parent.interrupted();
         let fresh_xml_src = self.record_fresh_non_rust_attempt(
             unit,
@@ -6725,6 +6729,7 @@ impl ProcessStepExecutor {
         nextest_profile: &str,
         runner: Runner,
         pkg: Option<&str>,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         reused_ts: &mut ReusedTimestamps,
         now: u64,
@@ -6734,12 +6739,14 @@ impl ProcessStepExecutor {
             docs_samples_run_id: Some(paths.docs_run_id),
             ..SideDestinations::default()
         };
-        let spec = session.spec_for(
-            step_name,
-            non_rust_kind(runner, pkg.map(str::to_owned)),
-            suite,
-            Some(nextest_profile),
-        );
+        let spec = session
+            .spec_for(
+                step_name,
+                non_rust_kind(runner, pkg.map(str::to_owned)),
+                suite,
+                Some(nextest_profile),
+            )
+            .with_docs_site_prebuilt(Some(docs_site_prebuilt));
         let pkg_slug = pkg.unwrap_or("unowned").replace(['/', ':'], "_");
         let slug = format!("reused-{}-{pkg_slug}", runner.name());
         let ev_rel = self.next_evidence_dir_rel(step_name, Some(&slug));
@@ -6769,12 +6776,17 @@ impl ProcessStepExecutor {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal L1 non-Rust scope partitioner threads step coordinates, latched docs-site prebuilt flag, and evidence paths"
+    )]
     fn partition_non_rust_scope(
         &self,
         step_name: &str,
         suite: super::subblock_key::SubblockSuite,
         nextest_profile: &str,
         scope: &NonRustScope,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         l1_state: &mut SuiteL1State,
     ) -> Result<NonRustScope, FatalGateError> {
@@ -6796,7 +6808,7 @@ impl ProcessStepExecutor {
                     |runner: Runner, members: &[String]| -> Result<Vec<String>, FatalGateError> {
                         let mut missing = Vec::new();
                         for member in members {
-                            let pkg = (member != "::unowned").then_some(member.as_str());
+                            let pkg = (!is_unowned_sentinel(member)).then_some(member.as_str());
                             if !self.try_reuse_non_rust_subblock(
                                 session,
                                 step_name,
@@ -6804,6 +6816,7 @@ impl ProcessStepExecutor {
                                 nextest_profile,
                                 runner,
                                 pkg,
+                                docs_site_prebuilt,
                                 paths,
                                 &mut l1_state.reused_ts,
                                 now,
@@ -6824,6 +6837,7 @@ impl ProcessStepExecutor {
                 step_name,
                 suite,
                 nextest_profile,
+                docs_site_prebuilt,
                 paths,
                 &mut l1_state.reused_ts,
                 now,
@@ -6841,6 +6855,7 @@ impl ProcessStepExecutor {
         step_name: &str,
         suite: super::subblock_key::SubblockSuite,
         nextest_profile: &str,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         reused_ts: &mut ReusedTimestamps,
         now: u64,
@@ -6855,6 +6870,7 @@ impl ProcessStepExecutor {
                 nextest_profile,
                 runner,
                 None,
+                docs_site_prebuilt,
                 paths,
                 reused_ts,
                 now,
@@ -6871,6 +6887,7 @@ impl ProcessStepExecutor {
                     nextest_profile,
                     runner,
                     Some(pkg.as_str()),
+                    docs_site_prebuilt,
                     paths,
                     reused_ts,
                     now,
@@ -6887,7 +6904,7 @@ impl ProcessStepExecutor {
         let to_vec = |r: Runner| -> Vec<String> {
             match missing_by_runner.get(&r) {
                 Some(Some(v)) => v.clone(),
-                _ => session.ecosystem_packages(r),
+                _ => shuffled_all_fallback_packages(session.ecosystem_packages(r)),
             }
         };
         Ok(NonRustScope::Members {
@@ -6897,11 +6914,16 @@ impl ProcessStepExecutor {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal L1 suite recorder threads step coordinates, latched docs-site prebuilt flag, paths, and L1 state"
+    )]
     fn record_suite_l1_subblocks(
         &self,
         step_name: &str,
         suite: super::subblock_key::SubblockSuite,
         nextest_profile: &str,
+        docs_site_prebuilt: bool,
         paths: &ChunkedPaths<'_>,
         state: &ChunkedSuiteState,
         l1_state: &SuiteL1State,
@@ -6968,6 +6990,7 @@ impl ProcessStepExecutor {
                 nextest_profile,
                 runner,
                 packages.as_deref(),
+                Some(docs_site_prebuilt),
                 &self.root.join(&ev_dir),
                 paths.docs_counts_dir,
                 now,
@@ -6996,7 +7019,11 @@ impl ProcessStepExecutor {
         let mut part = QuickPartition::default();
         let sides = SideDestinations::default();
         for member in planned_members {
-            if member == "-" || member == ":unowned" {
+            if member == "-" {
+                continue;
+            }
+            if is_unowned_sentinel(member) {
+                part.missing_members.push(member.clone());
                 continue;
             }
             let kind = if self.is_rust_crate(member) {
@@ -7056,6 +7083,7 @@ impl ProcessStepExecutor {
         &self,
         suite: super::subblock_key::SubblockSuite,
         part: &QuickPartition,
+        args: &[String],
         ev_dir: &str,
         raw_status: i32,
         interrupted: bool,
@@ -7092,9 +7120,11 @@ impl ProcessStepExecutor {
             (Runner::Vitest, &part.missing_vitest),
             (Runner::Pytest, &part.missing_pytest),
         ] {
-            if pkgs.is_empty() {
-                continue;
-            }
+            let record_pkgs = match quick_non_rust_record_scope(pkgs, args, &part.missing_members) {
+                QuickNonRustRecordScope::Skip => continue,
+                QuickNonRustRecordScope::SplitAll => None,
+                QuickNonRustRecordScope::Scoped(scoped) => Some(scoped),
+            };
             if let Some(xml_path) = resolve_existing_xml(
                 &ev_abs.join(format!("{}.xml", runner.name())),
                 Some(
@@ -7108,7 +7138,8 @@ impl ProcessStepExecutor {
                     suite,
                     "quick",
                     runner,
-                    Some(pkgs),
+                    record_pkgs,
+                    None,
                     &xml_path,
                     raw_status,
                     interrupted,
@@ -7155,13 +7186,7 @@ impl ProcessStepExecutor {
         let ev_dir = self.allocate_evidence_dir("quick", None);
         part.step_evidence_dirs.push(ev_dir.clone());
         let args = if part.reused_any {
-            let mut a = vec![
-                "test".to_owned(),
-                "quick".to_owned(),
-                "--shuffled-all".to_owned(),
-            ];
-            a.extend(part.missing_members.iter().cloned());
-            a
+            build_quick_partial_args(&part.missing_members)
         } else {
             standard_step_args(request, &self.records)
         };
@@ -7171,7 +7196,7 @@ impl ProcessStepExecutor {
         ];
         let (raw_status, elapsed) = self.run_timed("quick", None, &args, &extra_env, None)?;
         let interrupted = self.interrupted();
-        self.record_quick_journal_attempts(suite, &part, &ev_dir, raw_status, interrupted);
+        self.record_quick_journal_attempts(suite, &part, &args, &ev_dir, raw_status, interrupted);
         if interrupted {
             return Ok(interrupted_result(raw_status, elapsed, None, true));
         }
@@ -7191,7 +7216,7 @@ impl ProcessStepExecutor {
             && raw_status == 0
             && !result.halt_kind.is_halted()
         {
-            self.record_quick_l1_subblocks(suite, &part, &ev_dir);
+            self.record_quick_l1_subblocks(suite, &part, &args, &ev_dir);
         }
         Ok(result)
     }
@@ -7200,6 +7225,7 @@ impl ProcessStepExecutor {
         &self,
         suite: super::subblock_key::SubblockSuite,
         part: &QuickPartition,
+        args: &[String],
         ev_dir: &str,
     ) {
         let Ok(mut guard) = self.subblock.lock() else {
@@ -7228,18 +7254,22 @@ impl ProcessStepExecutor {
             (Runner::Vitest, &part.missing_vitest),
             (Runner::Pytest, &part.missing_pytest),
         ] {
-            if !pkgs.is_empty() {
-                let _ = session.record_passing_non_rust(
-                    "quick",
-                    suite,
-                    "quick",
-                    runner,
-                    Some(pkgs),
-                    &self.root.join(ev_dir),
-                    &docs_dir,
-                    SubblockSession::current_unix_secs(),
-                );
-            }
+            let record_pkgs = match quick_non_rust_record_scope(pkgs, args, &part.missing_members) {
+                QuickNonRustRecordScope::Skip => continue,
+                QuickNonRustRecordScope::SplitAll => None,
+                QuickNonRustRecordScope::Scoped(scoped) => Some(scoped),
+            };
+            let _ = session.record_passing_non_rust(
+                "quick",
+                suite,
+                "quick",
+                runner,
+                record_pkgs,
+                None,
+                &self.root.join(ev_dir),
+                &docs_dir,
+                SubblockSession::current_unix_secs(),
+            );
         }
     }
 
@@ -7455,35 +7485,9 @@ impl ProcessStepExecutor {
         if !base_out.status.success() || base.is_empty() {
             return None;
         }
-        let mut select_args = vec![
-            "stress".to_owned(),
-            "select".to_owned(),
-            "--base".to_owned(),
-            base,
-            "--tier".to_owned(),
-            tier.as_str().to_owned(),
-            "--cargo-profile".to_owned(),
-            "test".to_owned(),
-        ];
-        if request.action == StepAction::Part {
-            for member in &request.members {
-                select_args.push("--within".to_owned());
-                select_args.push(member.clone());
-            }
-            if !request.previous.is_empty() && request.previous != "none" {
-                select_args.push("--since".to_owned());
-                select_args.push(request.previous.clone());
-            }
-            let earned_rel = request
-                .earned_file
-                .clone()
-                .unwrap_or_else(|| format!("{}.earned", request.planned_head));
-            let earned_path = format!("{}/{earned_rel}", self.records);
-            if Path::new(&earned_path).is_file() {
-                select_args.push("--earned".to_owned());
-                select_args.push(earned_path);
-            }
-        }
+        let saved_dir =
+            resolve_stress_saved_dir(&self.root, std::env::var_os("CARGO_TARGET_DIR").as_deref());
+        let select_args = build_stress_select_args(&base, tier, &saved_dir, request, &self.records);
         let mut select_cmd = self.build_xtask_command(&select_args);
         select_cmd.env("GOODFETCH_TEST_SUITE", "pre-merge");
         let tools_manifest = self.root.join("target/test-tools.json");
@@ -8135,6 +8139,191 @@ fn expected_docs_products(args: &[String]) -> &'static str {
     }
 }
 
+/// Appends [`crate::affected::UNOWNED`] to a runner's full ecosystem package
+/// list when `partition_shuffled_all_non_rust` falls back from narrowing that
+/// runner, so unowned tests are never silently dropped.
+fn shuffled_all_fallback_packages(mut ecosystem_packages: Vec<String>) -> Vec<String> {
+    if !ecosystem_packages
+        .iter()
+        .any(|pkg| is_unowned_sentinel(pkg))
+    {
+        ecosystem_packages.push(crate::affected::UNOWNED.to_owned());
+    }
+    ecosystem_packages
+}
+
+/// Strips trailing package arguments after `--<runner>-only` whenever any
+/// trailing argument is an unowned sentinel (`:unowned` / `::unowned`).
+///
+/// `ci/just/test.just` does not recognize unowned sentinels as package targets
+/// (they fall through into `-p :unowned`), so running the full runner without
+/// package filters preserves unowned tests without failing closed to a crash.
+fn sanitize_non_rust_just_args(just_args: &[String]) -> Vec<String> {
+    if let Some(only_idx) = just_args.iter().position(|arg| {
+        matches!(
+            arg.as_str(),
+            "--vitest-only" | "--playwright-only" | "--pytest-only"
+        )
+    }) && just_args[only_idx + 1..]
+        .iter()
+        .any(|arg| is_unowned_sentinel(arg))
+    {
+        return just_args[..=only_idx].to_vec();
+    }
+    just_args.to_vec()
+}
+
+/// Builds the `just test` arguments and recording scope for fresh non-Rust
+/// packages inside `run_fresh_non_rust_packages`.
+///
+/// Whenever `fresh_pkgs` contains `None` (unowned tests), strips all package
+/// arguments so `just test <suite> --<runner>-only` runs the full runner
+/// including unowned tests, and returns `None` for the recording package slice
+/// so evidence splits across all packages and unowned.
+fn build_fresh_non_rust_args(
+    suite_arg: &str,
+    runner: Runner,
+    fresh_pkgs: &[Option<String>],
+) -> (Vec<String>, Option<Vec<String>>) {
+    let only_flag = format!("--{}-only", runner.name());
+    let mut cmd_args = vec!["test".to_owned(), suite_arg.to_owned(), only_flag];
+    if fresh_pkgs.iter().any(Option::is_none) {
+        return (cmd_args, None);
+    }
+    let fresh_explicit: Vec<String> = fresh_pkgs.iter().filter_map(Clone::clone).collect();
+    cmd_args.extend(fresh_explicit.iter().cloned());
+    let pkg_slice = (!fresh_explicit.is_empty()).then_some(fresh_explicit);
+    (cmd_args, pkg_slice)
+}
+
+/// Recording scope for non-Rust sub-blocks produced by `just test quick`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickNonRustRecordScope<'a> {
+    /// Neither concrete missing packages nor `:unowned` need recording.
+    Skip,
+    /// Runner executed full-workspace (`--shuffled-all` or `:unowned`), so XML
+    /// must be split per owning package (`packages = None`).
+    SplitAll,
+    /// Runner executed strictly for the given concrete packages.
+    Scoped(&'a [String]),
+}
+
+/// Determines whether to record non-Rust sub-blocks for a `quick` run and
+/// whether XML must be split per owning package.
+///
+/// Whenever `quick` ran with `--shuffled-all` (or `missing_members` includes an
+/// unowned sentinel), `just test quick` clears Vitest/pytest path filters and
+/// emits full-workspace XML, so we return [`QuickNonRustRecordScope::SplitAll`]
+/// instead of caching the whole workspace under a single package.
+fn quick_non_rust_record_scope<'a>(
+    pkgs: &'a [String],
+    args: &[String],
+    missing_members: &[String],
+) -> QuickNonRustRecordScope<'a> {
+    let has_unowned = missing_members.iter().any(|m| is_unowned_sentinel(m));
+    if pkgs.is_empty() && !has_unowned {
+        return QuickNonRustRecordScope::Skip;
+    }
+    let shuffled_all = args.iter().any(|arg| arg == "--shuffled-all");
+    if shuffled_all || has_unowned {
+        QuickNonRustRecordScope::SplitAll
+    } else {
+        QuickNonRustRecordScope::Scoped(pkgs)
+    }
+}
+
+/// Builds `just test quick` arguments for a partial member list (`L-04`).
+///
+/// Unowned sentinels (`:unowned` / `::unowned`) cannot be passed verbatim to
+/// `just test quick` because `ci/quick-nextest.sh` turns unknown tokens into
+/// `package(=:unowned)` and crashes nextest.
+///
+/// Because `--shuffled-all` clears `vitest`/`pytest` path filters in
+/// `ci/just/test.just:457-460` and runs all Vitest and pytest tests (including
+/// unowned):
+/// - If no concrete members remain (only unowned sentinels / `-`), emits
+///   `["test", "quick", "--shuffled-all", "--non-rust-only"]` so all Vitest +
+///   pytest (including unowned) run without re-running reused Rust crates.
+/// - Otherwise emits `["test", "quick", "--shuffled-all", concrete...]` so
+///   the missing concrete Rust crates and all Vitest + pytest (including
+///   unowned) run cleanly.
+fn build_quick_partial_args(members: &[String]) -> Vec<String> {
+    let concrete: Vec<String> = members
+        .iter()
+        .filter(|m| m.as_str() != "-" && !is_unowned_sentinel(m))
+        .cloned()
+        .collect();
+    let mut args = vec![
+        "test".to_owned(),
+        "quick".to_owned(),
+        "--shuffled-all".to_owned(),
+    ];
+    if concrete.is_empty() {
+        args.push("--non-rust-only".to_owned());
+    } else {
+        args.extend(concrete);
+    }
+    args
+}
+
+/// Resolves `<target_directory>/stress-listings` matching `ci/just/test.just`,
+/// preferring `CARGO_TARGET_DIR`, then `metadata::target_directory`, falling
+/// back to `<root>/target`.
+fn resolve_stress_saved_dir(root: &Path, cargo_target_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    let target = cargo_target_dir.filter(|v| !v.is_empty()).map_or_else(
+        || {
+            let cargo =
+                std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+            crate::metadata::target_directory(&cargo, root).unwrap_or_else(|_| root.join("target"))
+        },
+        |v| root.join(v),
+    );
+    target.join("stress-listings")
+}
+
+/// Builds `xtask stress select` arguments with `--saved <dir>` before
+/// `--cargo-profile test` (matching `ci/just/test.just:1581-1583`).
+fn build_stress_select_args(
+    base: &str,
+    tier: StressTier,
+    saved_dir: &Path,
+    request: &StepExecutionRequest,
+    records: &str,
+) -> Vec<String> {
+    let mut select_args = vec![
+        "stress".to_owned(),
+        "select".to_owned(),
+        "--base".to_owned(),
+        base.to_owned(),
+        "--tier".to_owned(),
+        tier.as_str().to_owned(),
+        "--saved".to_owned(),
+        saved_dir.to_string_lossy().into_owned(),
+        "--cargo-profile".to_owned(),
+        "test".to_owned(),
+    ];
+    if request.action == StepAction::Part {
+        for member in &request.members {
+            select_args.push("--within".to_owned());
+            select_args.push(member.clone());
+        }
+        if !request.previous.is_empty() && request.previous != "none" {
+            select_args.push("--since".to_owned());
+            select_args.push(request.previous.clone());
+        }
+        let earned_rel = request
+            .earned_file
+            .clone()
+            .unwrap_or_else(|| format!("{}.earned", request.planned_head));
+        let earned_path = format!("{records}/{earned_rel}");
+        if Path::new(&earned_path).is_file() {
+            select_args.push("--earned".to_owned());
+            select_args.push(earned_path);
+        }
+    }
+    select_args
+}
+
 pub(super) fn standard_step_args(request: &StepExecutionRequest, records: &str) -> Vec<String> {
     let mut args = match (request.node.name.as_str(), request.action) {
         ("stress", StepAction::Part) => {
@@ -8154,13 +8343,15 @@ pub(super) fn standard_step_args(request: &StepExecutionRequest, records: &str) 
             a
         }
         ("quick", StepAction::Part) => {
-            let mut a = vec![
-                "test".to_owned(),
-                "quick".to_owned(),
-                "--shuffled-all".to_owned(),
-            ];
-            a.extend(request.members.iter().cloned());
-            a
+            if request.members.is_empty() {
+                vec![
+                    "test".to_owned(),
+                    "quick".to_owned(),
+                    "--shuffled-all".to_owned(),
+                ]
+            } else {
+                build_quick_partial_args(&request.members)
+            }
         }
         ("perf", _) => {
             let mut a = request.node.just.clone();
@@ -8988,6 +9179,258 @@ mod tests {
         assert!(
             all_env.is_empty(),
             "conservative default must emit no skip flags: {all_env:?}"
+        );
+    }
+
+    #[test]
+    fn unowned_non_rust_args_strip_packages_to_preserve_unowned_tests() {
+        // L-03 fallback appends `:unowned` without duplicating.
+        let fallback = shuffled_all_fallback_packages(vec!["sdks/ts/collie".to_owned()]);
+        assert_eq!(
+            fallback,
+            vec![
+                "sdks/ts/collie".to_owned(),
+                crate::affected::UNOWNED.to_owned()
+            ]
+        );
+        assert_eq!(shuffled_all_fallback_packages(fallback.clone()), fallback);
+
+        // NonRustSubExecutor::execute sanitizer strips trailing args when any unowned sentinel is present.
+        assert_eq!(
+            sanitize_non_rust_just_args(&[
+                "test".to_owned(),
+                "t2".to_owned(),
+                "--vitest-only".to_owned(),
+                "sdks/ts/collie".to_owned(),
+                ":unowned".to_owned(),
+            ]),
+            vec!["test", "t2", "--vitest-only"]
+        );
+        assert_eq!(
+            sanitize_non_rust_just_args(&[
+                "test".to_owned(),
+                "t2".to_owned(),
+                "--pytest-only".to_owned(),
+                "::unowned".to_owned(),
+            ]),
+            vec!["test", "t2", "--pytest-only"]
+        );
+        assert_eq!(
+            sanitize_non_rust_just_args(&[
+                "test".to_owned(),
+                "t2".to_owned(),
+                "--playwright-only".to_owned(),
+                "website".to_owned(),
+            ]),
+            vec!["test", "t2", "--playwright-only", "website"]
+        );
+
+        // run_fresh_non_rust_packages drops explicit args & returns None slice whenever None (unowned) is included.
+        assert_eq!(
+            build_fresh_non_rust_args("t2", Runner::Vitest, &[None]),
+            (
+                vec![
+                    "test".to_owned(),
+                    "t2".to_owned(),
+                    "--vitest-only".to_owned()
+                ],
+                None
+            )
+        );
+        assert_eq!(
+            build_fresh_non_rust_args(
+                "t2",
+                Runner::Pytest,
+                &[Some("sdks/python/collie".to_owned()), None]
+            ),
+            (
+                vec![
+                    "test".to_owned(),
+                    "t2".to_owned(),
+                    "--pytest-only".to_owned()
+                ],
+                None
+            )
+        );
+        assert_eq!(
+            build_fresh_non_rust_args(
+                "pre-merge",
+                Runner::Vitest,
+                &[Some("sdks/ts/collie".to_owned())]
+            ),
+            (
+                vec![
+                    "test".to_owned(),
+                    "pre-merge".to_owned(),
+                    "--vitest-only".to_owned(),
+                    "sdks/ts/collie".to_owned(),
+                ],
+                Some(vec!["sdks/ts/collie".to_owned()])
+            )
+        );
+    }
+
+    #[test]
+    fn quick_partial_args_handle_unowned_without_crashing_nextest() {
+        // Only `:unowned` / `::unowned` -> `--non-rust-only` so reused Rust crates are not re-run
+        // and all vitest+pytest (including unowned) run via `--shuffled-all`.
+        assert_eq!(
+            build_quick_partial_args(&[":unowned".to_owned()]),
+            vec!["test", "quick", "--shuffled-all", "--non-rust-only"]
+        );
+        assert_eq!(
+            build_quick_partial_args(&["-".to_owned(), "::unowned".to_owned()]),
+            vec!["test", "quick", "--shuffled-all", "--non-rust-only"]
+        );
+        // Concrete crate + `:unowned` -> strips `:unowned` (never crashes nextest with package(=:unowned))
+        // while `--shuffled-all` still runs all vitest+pytest including unowned.
+        assert_eq!(
+            build_quick_partial_args(&["goodfetch-core".to_owned(), ":unowned".to_owned()]),
+            vec!["test", "quick", "--shuffled-all", "goodfetch-core"]
+        );
+        assert_eq!(
+            build_quick_partial_args(&["goodfetch-core".to_owned(), "xtask".to_owned()]),
+            vec!["test", "quick", "--shuffled-all", "goodfetch-core", "xtask"]
+        );
+    }
+
+    #[test]
+    fn quick_shuffled_all_splits_single_concrete_non_rust_package() {
+        let single_ts = vec!["sdks/typescript/collie".to_owned()];
+        let shuffled_args =
+            build_quick_partial_args(&["sdks/typescript/collie".to_owned(), ":unowned".to_owned()]);
+        // Single concrete package under `--shuffled-all` (with or without `:unowned`)
+        // must return `SplitAll` so full-workspace XML is split per owning package.
+        assert_eq!(
+            quick_non_rust_record_scope(
+                &single_ts,
+                &shuffled_args,
+                &["sdks/typescript/collie".to_owned(), ":unowned".to_owned()],
+            ),
+            QuickNonRustRecordScope::SplitAll
+        );
+        assert_eq!(
+            quick_non_rust_record_scope(&single_ts, &shuffled_args, &single_ts),
+            QuickNonRustRecordScope::SplitAll
+        );
+        // Only `:unowned` remaining still records via split (`SplitAll`).
+        assert_eq!(
+            quick_non_rust_record_scope(
+                &[],
+                &build_quick_partial_args(&[":unowned".to_owned()]),
+                &[":unowned".to_owned()],
+            ),
+            QuickNonRustRecordScope::SplitAll
+        );
+        // No missing non-Rust packages and no `:unowned` -> skip recording.
+        assert_eq!(
+            quick_non_rust_record_scope(
+                &[],
+                &build_quick_partial_args(&["goodfetch-core".to_owned()]),
+                &["goodfetch-core".to_owned()],
+            ),
+            QuickNonRustRecordScope::Skip
+        );
+        // Without `--shuffled-all` and without `:unowned`, single-package shortcut stays intact.
+        let scoped_args = vec![
+            "test".to_owned(),
+            "quick".to_owned(),
+            "sdks/typescript/collie".to_owned(),
+        ];
+        assert_eq!(
+            quick_non_rust_record_scope(&single_ts, &scoped_args, &single_ts),
+            QuickNonRustRecordScope::Scoped(single_ts.as_slice())
+        );
+    }
+
+    #[test]
+    fn stress_saved_dir_and_select_args_match_test_just() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            resolve_stress_saved_dir(dir.path(), Some(std::ffi::OsStr::new("/var/tmp/gf-target"))),
+            PathBuf::from("/var/tmp/gf-target/stress-listings")
+        );
+        assert_eq!(
+            resolve_stress_saved_dir(dir.path(), Some(std::ffi::OsStr::new("custom-target"))),
+            dir.path().join("custom-target/stress-listings")
+        );
+        assert_eq!(
+            resolve_stress_saved_dir(dir.path(), None),
+            dir.path().join("target/stress-listings")
+        );
+
+        let earned_file = dir.path().join("head.earned");
+        std::fs::write(&earned_file, "ok\n").expect("write earned");
+        let node = DagNode {
+            name: "stress".to_owned(),
+            kind: Kind::Step,
+            stage: Stage::T2Integration,
+            just: vec!["stress".to_owned()],
+            depends_on: Vec::new(),
+            skip_if_failed: Vec::new(),
+            pre_skipped_reason: None,
+            env_overrides: Vec::new(),
+            junit_path: None,
+            demand: ResourceDemand {
+                cpu_tokens: 1,
+                memory_gib_tokens: 1,
+                exclusive: None,
+            },
+        };
+        let request = StepExecutionRequest {
+            node,
+            action: StepAction::Part,
+            members: vec!["xtask".to_owned()],
+            all_plan_members: vec!["xtask".to_owned()],
+            plan_members_raw: Some("xtask".to_owned()),
+            previous: "1111111".to_owned(),
+            planned_head: "head".to_owned(),
+            earned_file: Some("head.earned".to_owned()),
+            perf_base: None,
+            scope: None,
+        };
+        let saved = Path::new("/var/tmp/gf-target/stress-listings");
+        let args = build_stress_select_args(
+            "aaaaaaa",
+            StressTier::T2,
+            saved,
+            &request,
+            dir.path().to_str().expect("utf8 path"),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "stress",
+                "select",
+                "--base",
+                "aaaaaaa",
+                "--tier",
+                "t2",
+                "--saved",
+                "/var/tmp/gf-target/stress-listings",
+                "--cargo-profile",
+                "test",
+                "--within",
+                "xtask",
+                "--since",
+                "1111111",
+                "--earned",
+                earned_file.to_str().expect("utf8 earned"),
+            ]
+        );
+
+        // Also verify `standard_step_args` for quick Part never emits `:unowned` verbatim.
+        let mut quick_req = request;
+        quick_req.node.name = "quick".to_owned();
+        quick_req.members = vec![":unowned".to_owned()];
+        assert_eq!(
+            standard_step_args(&quick_req, ""),
+            vec!["test", "quick", "--shuffled-all", "--non-rust-only"]
+        );
+        quick_req.members = vec!["goodfetch-core".to_owned(), ":unowned".to_owned()];
+        assert_eq!(
+            standard_step_args(&quick_req, ""),
+            vec!["test", "quick", "--shuffled-all", "goodfetch-core"]
         );
     }
 }

@@ -178,7 +178,7 @@ pub(crate) enum Command {
         #[arg(long = "metric", value_name = "ID=VALUE")]
         metrics: Vec<String>,
         /// Optional path to the append-only local checkpoint JSONL series
-        /// (defaults to `<target_dir>/perf-checkpoints.jsonl`).
+        /// (defaults to `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`).
         #[arg(long)]
         series: Option<PathBuf>,
     },
@@ -187,7 +187,7 @@ pub(crate) enum Command {
     /// detected step change along with its introducing commit.
     DriftScan {
         /// Optional path to the append-only local checkpoint JSONL series
-        /// (defaults to `<target_dir>/perf-checkpoints.jsonl`).
+        /// (defaults to `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`).
         #[arg(long)]
         series: Option<PathBuf>,
         /// Significance threshold for the permutation test (default 0.05).
@@ -327,22 +327,13 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             figures,
             metrics,
             series,
-        } => record_checkpoint(
-            cargo,
-            root,
-            environment,
-            kind,
-            commit,
-            figures,
-            &metrics,
-            series,
-        ),
+        } => record_checkpoint(root, environment, kind, commit, figures, &metrics, series),
         Command::DriftScan {
             series,
             alpha,
             permutations,
             json,
-        } => run_drift_scan(cargo, root, environment, series, alpha, permutations, json),
+        } => run_drift_scan(root, environment, series, alpha, permutations, json),
     }
 }
 
@@ -384,15 +375,10 @@ fn run_measured(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "CLI dispatch helper for `xtask perf checkpoint`"
-)]
-#[expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 fn record_checkpoint(
-    cargo: &std::ffi::OsStr,
     root: &Path,
     environment: &Environment,
     kind: checkpoint_series::CheckpointKind,
@@ -429,7 +415,7 @@ fn record_checkpoint(
     if metrics.is_empty() {
         anyhow::bail!("provide --figures <path> or at least one --metric <id>=<value>");
     }
-    let series_path = resolve_series_path(cargo, root, environment, series)?;
+    let series_path = resolve_series_path(root, environment, series);
     let fingerprint = reference_cache::HostFingerprint::detect(root);
     let checkpoint = checkpoint_series::new_checkpoint(commit.clone(), kind, fingerprint, metrics);
     checkpoint_series::append(&series_path, &checkpoint)?;
@@ -443,7 +429,6 @@ fn record_checkpoint(
 }
 
 fn run_drift_scan(
-    cargo: &std::ffi::OsStr,
     root: &Path,
     environment: &Environment,
     series: Option<PathBuf>,
@@ -457,7 +442,7 @@ fn run_drift_scan(
     if permutations == 0 {
         anyhow::bail!("--permutations must be at least 1");
     }
-    let series_path = resolve_series_path(cargo, root, environment, series)?;
+    let series_path = resolve_series_path(root, environment, series);
     let checkpoints = checkpoint_series::read_all(&series_path)?;
     let report = checkpoint_series::scan(&checkpoints, alpha, permutations);
     if json {
@@ -468,17 +453,11 @@ fn run_drift_scan(
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_series_path(
-    cargo: &std::ffi::OsStr,
-    root: &Path,
-    environment: &Environment,
-    series: Option<PathBuf>,
-) -> Result<PathBuf> {
+fn resolve_series_path(root: &Path, environment: &Environment, series: Option<PathBuf>) -> PathBuf {
     if let Some(path) = series {
-        return Ok(environment.path(&path));
+        return environment.path(&path);
     }
-    let target_dir = crate::metadata::target_directory(cargo, root)?;
-    Ok(checkpoint_series::default_path(&target_dir))
+    checkpoint_series::default_path(root)
 }
 
 fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {

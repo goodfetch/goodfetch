@@ -192,7 +192,7 @@ untrusted() {
     keep+=("RUSTFLAGS=$rustflags")
   fi
   ${as[@]+"${as[@]}"} env -i ${keep[@]+"${keep[@]}"} HOME="$night/home" CARGO_HOME="$cargo_home" \
-    RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@"
+    RUSTUP_HOME="$rustup_home" ${lower[@]+"${lower[@]}"} "$@" 3>&-
 }
 
 # Verifies that `fuzz_user` can execute commands and cannot read any credential
@@ -363,6 +363,9 @@ fi
 
 mkdir -p "$logs"
 day=$(date -u +%F)
+if [[ -z ${GOODFETCH_GATE_SCRIPTS_OF:-} ]]; then
+  exec 3>&1
+fi
 exec >>"$logs/$day.log" 2>&1
 echo "== $(date -u +%FT%TZ) the nightly fuzzing on $ref"
 
@@ -379,7 +382,9 @@ result() {
 # lock goes last, after the line.
 trap '[[ -n $said ]] || result fail; [[ -z $cmin_done_dir ]] || rm -rf "$cmin_done_dir"; [[ -z $locked ]] || gate_worktree_unlock; [[ -z $scripts ]] || rm -rf "$scripts"' EXIT
 
-git fetch --quiet origin
+if [[ ! $ref =~ ^[0-9a-fA-F]{40}$ ]] || ! git cat-file -e "${ref}^{commit}" 2>/dev/null; then
+  git fetch --quiet origin
+fi
 commit=$(git rev-parse --verify "$ref^{commit}")
 if [[ ${GOODFETCH_GATE_SCRIPTS_OF:-} != "$commit" ]]; then
   scripts=$(mktemp -d)
@@ -779,12 +784,23 @@ else
 fi
 
 files() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
+corpus_bytes() {
+  [[ -d $1 ]] || {
+    printf '0\n'
+    return 0
+  }
+  perl -MFile::Find -e '
+    my $sum = 0;
+    find(sub { return unless !-l $_ && -f _; $sum += (-s _) // 0; }, $ARGV[0]);
+    print "$sum\n";
+  ' "$1"
+}
 
 # Runs target `$1` for its share; notes its corpus's size before the run and
 # its status in `<night>/status/<key>`.
 run_target() {
   local i=$1 crate=${crates[$1]} name=${names[$1]} key=${keys[$1]}
-  local corpus="$logs/corpus/$key" artifacts="$night/artifacts/$key/" before status=0
+  local corpus="$logs/corpus/$key" artifacts="$night/artifacts/$key/" before before_bytes status=0
   local inputs=("$corpus") options=()
   if [[ $fuzz_mode == replay ]]; then
     options=("-runs=0" "-artifact_prefix=$artifacts")
@@ -796,12 +812,13 @@ run_target() {
   fi
   mkdir -p "$corpus" "$artifacts" "$night/status/${key%/*}" "$night/logs/${key%/*}"
   before=$(files "$corpus")
+  before_bytes=$(corpus_bytes "$corpus")
   if [[ -d $crate/$name/seeds ]]; then inputs+=("fuzz/$name/seeds"); fi
   if [[ -f $crate/$name/dictionary.dict ]]; then options+=("-dict=fuzz/$name/dictionary.dict"); fi
   (cd "$(dirname "$crate")" && untrusted cargo "+$toolchain" fuzz run --fuzz-dir fuzz \
     --target-dir "$shared_target_dir" "$name" "${inputs[@]}" -- "${options[@]}") \
     >"$night/logs/$key.log" 2>&1 || status=$?
-  echo "$before $status" >"$night/status/$key"
+  echo "$before $status $before_bytes" >"$night/status/$key"
 }
 
 # Prunes target `$1`'s corpus with `cargo fuzz cmin` using an isolated temp dir.
@@ -990,7 +1007,7 @@ crashed=() grew=0
 for ((i = 0; i < count; i++)); do
   key=${keys[$i]}
   [[ -f $night/status/$key ]] || continue
-  read -r before status <"$night/status/$key"
+  read -r before status _before_bytes <"$night/status/$key"
   artifact=$(find "$night/artifacts/$key" -type f \( -name 'crash-*' -o -name 'leak-*' \
     -o -name 'timeout-*' -o -name 'oom-*' \) 2>/dev/null | sort | head -n 1)
   if [[ -n $artifact ]]; then
@@ -1074,6 +1091,33 @@ if [[ $fuzz_mode != replay && -d $logs/corpus ]] && [[ $corpus_max_mb =~ ^[0-9]+
     print "== pruned $pruned corpus file(s); corpus now ${after_mb} MB\n";
   ' "$logs/corpus" "$corpus_max_mb"
 fi
+
+# N-16 (#4494): Emit a concise per-target corpus delta summary to both
+# `$logs/$day.log` and the caller's original stdout (fd 3, i.e. `fuzz-run.log`)
+# so T3 logs are self-contained without consulting external corpus logs.
+emit_corpus_delta_line() {
+  printf '%s\n' "$1"
+  if { : >&3; } 2>/dev/null; then
+    printf '%s\n' "$1" >&3
+  fi
+}
+emit_corpus_delta_line "== corpus delta summary (units, bytes)"
+for ((i = 0; i < count; i++)); do
+  key=${keys[$i]}
+  [[ -f $night/status/$key ]] || continue
+  before=0
+  status=0
+  before_bytes=0
+  read -r before status before_bytes <"$night/status/$key"
+  before_bytes=${before_bytes:-0}
+  after=$(files "$logs/corpus/$key")
+  after_bytes=$(corpus_bytes "$logs/corpus/$key")
+  delta_units=$((after - before))
+  delta_bytes=$((after_bytes - before_bytes))
+  if ((delta_units >= 0)); then delta_units="+$delta_units"; fi
+  if ((delta_bytes >= 0)); then delta_bytes="+$delta_bytes"; fi
+  emit_corpus_delta_line "corpus_delta target=$key units=${before}->${after} (${delta_units}) bytes=${before_bytes}->${after_bytes} (${delta_bytes}) status=$status"
+done
 
 # Shrinks each crash and keeps it: each entry of `kept` is `<i>:<input>`,
 # target `i`'s kept input.

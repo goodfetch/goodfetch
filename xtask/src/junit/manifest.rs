@@ -14,7 +14,8 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -26,6 +27,9 @@ pub(crate) const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Subdirectory inside a merged Level 2 evidence directory holding verified raw
 /// `<runner>-attempt-<n>.xml` files for ADR 0064 dual-attempt flake ingestion.
 pub(crate) const RAW_ATTEMPTS_DIR: &str = "raw-attempts";
+/// Subdirectory inside a T3 phase JUnit folder holding per-crate passing
+/// duplicates of top-level merged XMLs (`SPEC-1`).
+pub(crate) const MERGED_DIR: &str = "merged";
 
 /// One test runner's outcome and produced JUnit XML paths within a single
 /// step/chunk invocation (`E1`, #4320; also read by `E5` and `E6`).
@@ -194,6 +198,131 @@ pub(crate) fn collect_evidence_manifests(root: &Path) -> Result<Vec<(PathBuf, Ev
     Ok(out)
 }
 
+/// Returns `true` when any path component is a non-canonical T3 archive
+/// directory (`raw-attempts` or `merged`).
+pub(crate) fn is_non_canonical_t3_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name) if name == RAW_ATTEMPTS_DIR || name == MERGED_DIR
+        )
+    })
+}
+
+fn collect_canonical_xml_files(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("reading JUnit directory {}", dir.display()))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry
+            .file_name()
+            .is_some_and(|name| name == RAW_ATTEMPTS_DIR || name == MERGED_DIR)
+        {
+            continue;
+        }
+        if entry.is_dir() {
+            collect_canonical_xml_files(base, &entry, out)?;
+        } else if entry.is_file()
+            && entry
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+        {
+            let rel = entry
+                .strip_prefix(base)
+                .with_context(|| {
+                    format!(
+                        "computing relative JUnit path for {} under {}",
+                        entry.display(),
+                        base.display()
+                    )
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, entry));
+        }
+    }
+    Ok(())
+}
+
+/// Emits a canonical `manifest.json` in `t3_junit_dir` (for example
+/// `target/t3-junit/manifest.json`) listing every canonical merged JUnit XML
+/// while excluding `raw-attempts/` and `merged/` archive directories (`F-06`).
+pub(crate) fn write_canonical_t3_manifest(
+    t3_junit_dir: &Path,
+    exit_status: i32,
+) -> Result<EvidenceManifest> {
+    std::fs::create_dir_all(t3_junit_dir)
+        .with_context(|| format!("creating T3 JUnit directory {}", t3_junit_dir.display()))?;
+    let mut canonical_files = Vec::new();
+    collect_canonical_xml_files(t3_junit_dir, t3_junit_dir, &mut canonical_files)?;
+    canonical_files.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut by_runner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel, full) in canonical_files {
+        let file_name = full
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&rel);
+        let runner_name = super::infer_runner_strict(Path::new(&rel))
+            .unwrap_or_else(|| super::runner(file_name))
+            .to_owned();
+        by_runner.entry(runner_name).or_default().push(rel);
+    }
+
+    let runners = by_runner
+        .into_iter()
+        .map(|(runner, mut junit_paths)| {
+            junit_paths.sort();
+            junit_paths.dedup();
+            RunnerEvidence {
+                runner,
+                exit_status,
+                junit_paths,
+            }
+        })
+        .collect();
+    let manifest = EvidenceManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        invocation_id: "t3-junit".to_owned(),
+        step: "t3-run".to_owned(),
+        chunk: None,
+        exit_status,
+        runners,
+        non_test_failures: Vec::new(),
+    };
+    let manifest_path = t3_junit_dir.join(MANIFEST_FILE);
+    let json = serde_json::to_string_pretty(&manifest)
+        .context("serializing canonical T3 JUnit manifest")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(t3_junit_dir).with_context(|| {
+        format!(
+            "creating temporary canonical T3 JUnit manifest in {}",
+            t3_junit_dir.display()
+        )
+    })?;
+    tmp.write_all(format!("{json}\n").as_bytes())
+        .with_context(|| format!("writing temporary manifest {}", tmp.path().display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temporary manifest {}", tmp.path().display()))?;
+    tmp.persist(&manifest_path).with_context(|| {
+        format!(
+            "persisting canonical T3 JUnit manifest to {}",
+            manifest_path.display()
+        )
+    })?;
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +410,68 @@ mod tests {
             resolved_nextest_junit_paths(dir.path(), &manifest).unwrap(),
             vec![dir.path().join("nextest.xml")]
         );
+    }
+
+    #[test]
+    fn write_canonical_t3_manifest_excludes_raw_attempts_and_merged_and_uses_relative_runner() {
+        let outer = tempfile::tempdir().unwrap();
+        let dir = outer.path().join("vitest-parent-dir/t3-junit");
+        let nextest_dir = dir.join("nextest-t3");
+        let raw_dir = nextest_dir.join("raw-attempts/goodfetch_engine");
+        let merged_dir = nextest_dir.join("merged/t3-nextest_goodfetch-engine-deadbeef");
+        let reused_dir = nextest_dir.join("reused/t3-nextest_goodfetch-protocol-cafebabe");
+        let ts_dir = dir.join("ts-python");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::create_dir_all(&merged_dir).unwrap();
+        std::fs::create_dir_all(&reused_dir).unwrap();
+        std::fs::create_dir_all(&ts_dir).unwrap();
+        std::fs::write(nextest_dir.join("nextest-t3.xml"), "<testsuites/>").unwrap();
+        std::fs::write(raw_dir.join("nextest-attempt-1.xml"), "<testsuites/>").unwrap();
+        std::fs::write(merged_dir.join("nextest.xml"), "<testsuites/>").unwrap();
+        std::fs::write(reused_dir.join("nextest.xml"), "<testsuites/>").unwrap();
+        std::fs::write(ts_dir.join("vitest.xml"), "<testsuites/>").unwrap();
+        std::fs::write(ts_dir.join("mystery-custom.xml"), "<testsuites/>").unwrap();
+
+        let written = write_canonical_t3_manifest(&dir, 1).unwrap();
+        let loaded = validate_dir(&dir).unwrap();
+        assert_eq!(written, loaded);
+
+        let all_paths: Vec<String> = loaded
+            .runners
+            .iter()
+            .flat_map(|r| r.junit_paths.iter().cloned())
+            .collect();
+        assert!(
+            all_paths.iter().all(|p| !p.contains("raw-attempts")),
+            "manifest must never include raw-attempts XMLs: {all_paths:?}"
+        );
+        assert!(
+            all_paths.iter().all(|p| !p.contains("/merged/")),
+            "manifest must never include merged/ duplicate XMLs: {all_paths:?}"
+        );
+        assert!(all_paths.contains(&"nextest-t3/nextest-t3.xml".to_owned()));
+        assert!(all_paths.contains(
+            &"nextest-t3/reused/t3-nextest_goodfetch-protocol-cafebabe/nextest.xml".to_owned()
+        ));
+        assert!(all_paths.contains(&"ts-python/vitest.xml".to_owned()));
+        let mystery_runner = loaded
+            .runners
+            .iter()
+            .find(|r| {
+                r.junit_paths
+                    .iter()
+                    .any(|p| p.ends_with("mystery-custom.xml"))
+            })
+            .expect("mystery-custom.xml recorded under its own stem");
+        assert_eq!(mystery_runner.runner, "mystery");
+        assert!(is_non_canonical_t3_path(Path::new(
+            "nextest-t3/raw-attempts/crate/nextest-attempt-1.xml"
+        )));
+        assert!(is_non_canonical_t3_path(Path::new(
+            "nextest-t3/merged/crate/nextest.xml"
+        )));
+        assert!(!is_non_canonical_t3_path(Path::new(
+            "nextest-t3/reused/crate/nextest.xml"
+        )));
     }
 }

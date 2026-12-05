@@ -265,22 +265,41 @@ fn coding_url(proving_ground: &ProvingGround, ordinal: u64) -> String {
         .replacen("http://", "https://", 1)
 }
 
-/// Checks that every `content-coding` page decoded or failed as Chrome does
-/// over HTTPS, and that `http` and `browser` asked for the same codings
-/// including `br` and `zstd`.
+/// The expected `navigation_failed` / `net::ERR_CONTENT_DECODING_FAILED` tuple.
+fn content_coding_error() -> (Value, Value, Value) {
+    (
+        json!("navigation_failed"),
+        json!("net::ERR_CONTENT_DECODING_FAILED"),
+        Value::Null,
+    )
+}
+
+/// Shared transport-conformance setup trusting the Proving ground CA for
+/// `content-coding.test` under `auto` browser-fetch with retries off.
+fn transport_conformance_settings(env: &TestEnv, proving_ground: &ProvingGround) -> Value {
+    env.user_configuration(&format!(
+        "tls.trusted_cas.\"content-coding.test\" = ['{}']\n",
+        proving_ground.description().ca.display()
+    ));
+    let mut settings = settings(proving_ground, "auto");
+    settings["site_preferences"] = json!({ "respect_robots_txt": false });
+    settings["crawl"] = json!({ "retry": { "max": 0 } });
+    settings
+}
+
+/// Checks that `content-coding` ordinals `3..=11` decoded or failed as Chrome
+/// does over HTTPS, and that `http` and `browser` asked for the same codings
+/// including `br` and `zstd`. Ordinals `1` and `2` are asserted separately in
+/// `browser_fetch_rejects_corrupt_content_coding_ordinals_one_and_two` (#4467).
 fn assert_content_codings(
     proving_ground: &ProvingGround,
     texts: &BTreeMap<String, Value>,
     failed: &BTreeMap<String, (Value, Value, Value)>,
 ) {
-    let decoding_failed = (
-        json!("navigation_failed"),
-        json!("net::ERR_CONTENT_DECODING_FAILED"),
-        Value::Null,
-    );
-    for ordinal in 1..=11 {
+    let decoding_failed = content_coding_error();
+    for ordinal in 3..=11 {
         let url = coding_url(proving_ground, ordinal);
-        if [1, 2, 6, 7].contains(&ordinal) {
+        if [6, 7].contains(&ordinal) {
             assert_eq!(failed.get(&url), Some(&decoding_failed), "{url}");
         } else {
             let text = texts
@@ -295,7 +314,7 @@ fn assert_content_codings(
             );
         }
     }
-    assert_eq!(failed.len(), 4, "{failed:?}");
+    assert_eq!(failed.len(), 2, "{failed:?}");
     let sampled: Vec<Vec<Value>> = [3, 4, 5, 8, 9, 10, 11]
         .into_iter()
         .map(|ordinal| accept_encodings(proving_ground, &format!("{ordinal}.content-coding.test")))
@@ -314,35 +333,30 @@ fn assert_content_codings(
 }
 
 /// The transport conformance gate (pitfall H13's acceptance test) on
-/// browser-fetch, the `http` tier of a Session that may move: each content
-/// coding page, fetched over `https://` with the Proving ground's authority
-/// trusted through `tls.trusted_cas`, decodes as the browser decodes it,
-/// `br` and `zstd` included, the text served to the handler, or fails with
-/// `navigation_failed` naming `net::ERR_CONTENT_DECODING_FAILED`, a body
-/// compressed twice and labelled once included; the browser asks for its
-/// own codings, as its own navigation does; a `page.request` asking for no
-/// redirect gets the 301 as it came, nothing sent to its `Location`; and a
-/// page answering after 8 s ends at a 1 s `timeout.first_byte` with
-/// `deadline_exceeded` naming it.
+/// browser-fetch, the `http` tier of a Session that may move: content-coding
+/// ordinals `3..=11`, fetched over `https://` with the Proving ground's
+/// authority trusted through `tls.trusted_cas`, decode as the browser decodes
+/// them, `br` and `zstd` included, the text served to the handler, or fail
+/// with `navigation_failed` naming `net::ERR_CONTENT_DECODING_FAILED`, a body
+/// compressed twice and labelled once included (ordinals `1` and `2` are split
+/// into `browser_fetch_rejects_corrupt_content_coding_ordinals_one_and_two`
+/// under #4467); the browser asks for its own codings, as its own navigation
+/// does; a `page.request` asking for no redirect gets the 301 as it came,
+/// nothing sent to its `Location`; and a page answering after 8 s ends at a
+/// 1 s `timeout.first_byte` with `deadline_exceeded` naming it.
 ///
 /// Covers: story:5-121, story:5-128, setting:tls.trusted_cas
 #[test]
 fn browser_fetch_passes_the_transport_conformance_gate() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    env.user_configuration(&format!(
-        "tls.trusted_cas.\"content-coding.test\" = ['{}']\n",
-        proving_ground.description().ca.display()
-    ));
+    let settings = transport_conformance_settings(&env, &proving_ground);
     let mut engine = engine(&env);
-    let mut settings = settings(&proving_ground, "auto");
-    settings["site_preferences"] = json!({ "respect_robots_txt": false });
-    settings["crawl"] = json!({ "retry": { "max": 0 } });
     let redirect = proving_ground.url("fetch-edge.test", "/redirect/301");
 
     let mut texts = BTreeMap::new();
     let mut redirected = None;
-    let seeds: Vec<Value> = (1..=11)
+    let seeds: Vec<Value> = (3..=11)
         .map(|ordinal| json!({ "url": coding_url(&proving_ground, ordinal), "label": "page" }))
         .collect();
     let finished = crawl_declaring(
@@ -403,6 +417,42 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
             json!("timeout.first_byte")
         ))
     );
+}
+
+/// Content-coding ordinals `1` and `2` fail with `navigation_failed` naming
+/// `net::ERR_CONTENT_DECODING_FAILED` on browser-fetch (ADR 0118, ADR 0119).
+/// Split out of `browser_fetch_passes_the_transport_conformance_gate` and
+/// quarantined under #4467 for the Chromium 156 Mojo `DataPipe` race so
+/// ordinals `3..=11` remain unquarantined.
+#[test]
+fn browser_fetch_rejects_corrupt_content_coding_ordinals_one_and_two() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let settings = transport_conformance_settings(&env, &proving_ground);
+    let mut engine = engine(&env);
+
+    let seeds: Vec<Value> = [1, 2]
+        .into_iter()
+        .map(|ordinal| json!({ "url": coding_url(&proving_ground, ordinal), "label": "page" }))
+        .collect();
+    let finished = crawl_declaring(
+        &mut engine,
+        "codings_corrupt",
+        &seeds,
+        &json!({ "page": {} }),
+        &settings,
+        &mut |_, _| json!({ "result": {} }),
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+    let failed = failures(&mut engine, "codings_corrupt");
+    assert!(engine.finished());
+
+    let decoding_failed = content_coding_error();
+    for ordinal in [1, 2] {
+        let url = coding_url(&proving_ground, ordinal);
+        assert_eq!(failed.get(&url), Some(&decoding_failed), "{url}");
+    }
+    assert_eq!(failed.len(), 2, "{failed:?}");
 }
 
 /// The JA4 of each TLS handshake the site's `host` received from the

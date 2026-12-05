@@ -428,6 +428,7 @@ fn test_that_failed_in_one_attempt_and_passed_in_another_is_found_flaky_after_in
     let outcome = workspace.xtask(&[
         "results",
         "scan",
+        "--all",
         "--store",
         STORE,
         "--api-url",

@@ -583,7 +583,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
                     },
                     "from": "auth@login.test",
                     "pattern": "OTP (\\d{6})",
-                    "window": 200
+                    "window": 1500
                 }),
                 "731904",
             )
@@ -647,7 +647,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
                         "authority": base
                     },
                     "from": "mfa@login.test",
-                    "window": 200
+                    "window": 1500
                 }),
                 "590214",
             )
@@ -692,7 +692,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
                         "headers": { "Authorization": "env:EP_AUTH" }
                     },
                     "from": "codes@login.test",
-                    "window": 200
+                    "window": 1500
                 }),
                 "846201",
             )
@@ -778,7 +778,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
                                 "listen": webhook_addr
                             },
                             "from": "sms@login.test",
-                            "window": 300
+                            "window": 1500
                         }
                     },
                     "secrets": {

@@ -629,19 +629,25 @@ fn valgrind_bench_prebuild_command_uses_exact_packages_targets_and_clears_callgr
 
 #[test]
 fn parallel_cargo_build_jobs_splits_evenly_without_oversubscribing() {
-    // Below 16 cores (e.g. Lane M's 8 cores): do not halve; run Build 2 then Build 1 at full width.
-    assert_eq!(parallel_cargo_build_jobs(None, Some(8), 32), None);
-    assert_eq!(parallel_cargo_build_jobs(Some("8"), Some(8), 32), None);
+    // Below 8 cores: do not halve; run Build 2 then Build 1 sequentially at full width.
+    assert_eq!(parallel_cargo_build_jobs(None, Some(7), 32), None);
     assert_eq!(parallel_cargo_build_jobs(Some("6"), Some(8), 32), None);
-    assert_eq!(parallel_cargo_build_jobs(Some("16"), Some(8), 32), None);
-    assert_eq!(parallel_cargo_build_jobs(None, None, 10), None);
+    assert_eq!(parallel_cargo_build_jobs(None, None, 4), None);
     assert_eq!(parallel_cargo_build_jobs(Some("1"), None, 8), None);
     assert_eq!(parallel_cargo_build_jobs(None, Some(1), 8), None);
     assert_eq!(
-        parallel_cargo_build_jobs(Some("invalid"), Some(8), 32),
+        parallel_cargo_build_jobs(Some("invalid"), Some(4), 32),
         None
     );
-    // At >= 16 cores: split evenly across Build 1 and Build 2.
+    // At >= 8 cores (including Lane M's 8 cores): split evenly across Build 1 and Build 2.
+    assert_eq!(parallel_cargo_build_jobs(None, Some(8), 32), Some(4));
+    assert_eq!(parallel_cargo_build_jobs(Some("8"), Some(8), 32), Some(4));
+    assert_eq!(parallel_cargo_build_jobs(Some("16"), Some(8), 32), Some(4));
+    assert_eq!(parallel_cargo_build_jobs(None, None, 10), Some(5));
+    assert_eq!(
+        parallel_cargo_build_jobs(Some("invalid"), Some(8), 32),
+        Some(4)
+    );
     assert_eq!(parallel_cargo_build_jobs(None, Some(16), 32), Some(8));
     assert_eq!(
         parallel_cargo_build_jobs(Some("32"), Some(24), 32),

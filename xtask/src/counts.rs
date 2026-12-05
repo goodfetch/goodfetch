@@ -1872,13 +1872,13 @@ struct BuildPlan {
 }
 
 /// Minimum core budget required before splitting Build 1 and Build 2 into two
-/// concurrent Cargo invocations. Below 16 cores (for example Lane M's 8 cores),
-/// halving `CARGO_BUILD_JOBS` slows both builds via linker/cache contention, so
-/// we run Build 2 then Build 1 sequentially at full width.
-const MIN_CORES_FOR_PARALLEL_CARGO_BUILDS: usize = 16;
+/// concurrent Cargo invocations. At >= 8 cores (including Lane M's 8 cores),
+/// running the Valgrind example build and bench batch concurrently overlaps
+/// compilation and thin-LTO linking without oversubscribing.
+const MIN_CORES_FOR_PARALLEL_CARGO_BUILDS: usize = 8;
 
 /// Splits the available Cargo job budget evenly across Build 1 and Build 2 when
-/// the total budget is at least `MIN_CORES_FOR_PARALLEL_CARGO_BUILDS` (16),
+/// the total budget is at least `MIN_CORES_FOR_PARALLEL_CARGO_BUILDS` (8),
 /// returning `None` below that threshold so callers run Build 2 then Build 1
 /// sequentially at full width.
 fn parallel_cargo_build_jobs(

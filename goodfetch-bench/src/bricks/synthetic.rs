@@ -39,9 +39,10 @@ pub const BRICKS: [BrickSpec; 2] = [
 ];
 
 fn run_cpu_bound(options: &BrickRunOptions) -> Result<WorkerOutput, MicroError> {
-    // Keep counted mode fast under Valgrind while wall mode runs ~650 ms of real CPU work
-    // so subprocess startup overhead stays well below 15% of total wall time.
-    let iterations = options.scale(200_000, 90_000_000);
+    // Keep counted mode fast under Valgrind while wall mode runs ~2.2 s of real CPU work
+    // so `systemd-run` scope setup and subprocess startup overhead stay well below 15%
+    // of total wall time even during a 24-core nextest launch burst.
+    let iterations = options.scale(200_000, 300_000_000);
     let runtime = build_runtime("synthetic/cpu-bound", 1, 1)?;
 
     let handle = runtime.handle();

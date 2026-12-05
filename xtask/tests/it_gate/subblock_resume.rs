@@ -1549,6 +1549,15 @@ struct T3HarnessFixture {
 const T3_STAND_IN_XTASK: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
+  quarantine)
+    if [[ ${2:-} == exclude ]]; then
+      if [[ -n ${TEST_QUARANTINE_JSON:-} ]]; then
+        printf '%s\n' "$TEST_QUARANTINE_JSON"
+      else
+        printf '{"nextest":[],"vitest":[],"playwright":[],"pytest":[]}\n'
+      fi
+    fi
+    ;;
   gate)
     case "${2:-}" in
       host-check) printf 'cores=4\nmemory_high_gb=8\n' ;;
@@ -1596,7 +1605,7 @@ fn write_t3_stand_ins(
             r#"#!/usr/bin/env bash
 set -euo pipefail
 while [[ ${{1:-}} == *=* ]]; do shift; done
-printf '%s\tsuite=%s\tmcp_full=%s\n' "$*" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{just_log}'
+printf '%s\tsuite=%s\tmcp_full=%s\tquarantine_file=%s\n' "$*" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" "${{GOODFETCH_TEST_QUARANTINE_FILE:-}}" >> '{just_log}'
 case "${{1:-}}" in
   _test-nextest-prepare)
     meta_dir="$3"
@@ -1632,15 +1641,23 @@ fi
 set -euo pipefail
 prof=""
 filter=""
+skips=()
+in_skips=false
 while [[ $# -gt 0 ]]; do
+  if $in_skips; then
+    skips+=("$1")
+    shift
+    continue
+  fi
   case "$1" in
     -P | --profile) prof="$2"; shift 2 ;;
     -E) filter="$2"; shift 2 ;;
+    --) in_skips=true; skips+=("--"); shift ;;
     *) shift ;;
   esac
 done
-printf 'profile=%s\tfilter=%s\tsuite=%s\tmcp_full=%s\n' \
-  "$prof" "$filter" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{nextest_log}'
+printf 'profile=%s\tfilter=%s\tsuite=%s\tmcp_full=%s\tskips=%s\n' \
+  "$prof" "$filter" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" "${{skips[*]:-}}" >> '{nextest_log}'
 if [[ $prof == t3 && $filter != binary_id\(goodfetch-foxhound::it\)* && $filter != *prop_* ]]; then
   mkdir -p target/nextest/t3
   printf '<testsuites tests="1"/>\n' > target/nextest/t3/junit.xml
@@ -1682,6 +1699,8 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
         "gate-variables.sh",
         "output-value.sh",
         "t3-debt.sh",
+        "nextest-skips.sh",
+        "os-services.sh",
     ] {
         #[cfg(unix)]
         std::os::unix::fs::symlink(
@@ -1751,7 +1770,9 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
             "ci/t3-run.sh",
             "--mode",
             "quiet-window",
+            "--serial",
             "--allow-non-main",
+            "--allow-partial",
             "--no-resume",
             "--records",
         ])
@@ -1900,6 +1921,40 @@ fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() 
         .expect("nextest-t3 row");
     assert_eq!(nextest_row["exit_code"], 124, "got {nextest_row}");
     assert!(snapshotted.is_file(), "JUnit XML must be preserved");
+}
+
+/// Proof #2 (`N-02` + `N-18`): `run_prebuilt_nextest` feeds `ci/nextest-skips.sh`
+/// into `cargo-nextest` AND `ci/t3-run.sh` exports `GOODFETCH_TEST_QUARANTINE_FILE`
+/// so `ts-python` / `_test-unreferenced-snapshots` see active quarantines.
+#[test]
+fn t3_n02_n18_wires_quarantine_skips_into_prebuilt_nextest_and_exports_file() {
+    let fx = setup_t3_harness_fixture();
+    let q_json = r#"{"nextest":["--","--skip","quarantined::demo_case"],"vitest":[],"playwright":[],"pytest":[]}"#;
+    let out = run_real_t3_script(&fx, &[("TEST_QUARANTINE_JSON", q_json)]);
+    assert!(
+        out.status.success(),
+        "real ci/t3-run.sh with quarantine JSON failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let nextest_calls = std::fs::read_to_string(&fx.nextest_log).unwrap();
+    assert!(
+        nextest_calls.contains("skips=-- --skip quarantined::demo_case"),
+        "expected nextest-skips.sh args forwarded to prebuilt nextest:\n{nextest_calls}"
+    );
+    let just_calls = std::fs::read_to_string(&fx.just_log).unwrap();
+    let expected_q_path = fx
+        .root
+        .join("target/t3-nextest-metadata/quarantine-exclusions.json");
+    assert!(
+        just_calls.contains(&format!("quarantine_file={}", expected_q_path.display())),
+        "expected GOODFETCH_TEST_QUARANTINE_FILE exported to ts-python:\n{just_calls}"
+    );
+    let written = std::fs::read_to_string(&expected_q_path).unwrap();
+    assert!(
+        written.contains("quarantined::demo_case"),
+        "quarantine file must contain exclusions JSON:\n{written}"
+    );
 }
 
 fn write_fake_cgroup_fixtures(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -2102,6 +2157,30 @@ exec "$@"
             |line| line.contains("--kill-after=360s 9000s") && line.contains("fuzz-nightly.sh")
         ),
         "expected fuzz-32 phase to invoke timeout with --kill-after=360s and 9000s budget:\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 3600s") && line.contains(" stress ")),
+        "expected heavy-stress phase to invoke timeout with 3600s budget (H1-B):\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("journeys check")),
+        "expected journeys phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("mcp check")),
+        "expected conformance phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("results scan")),
+        "expected junit-scan phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
     );
 }
 

@@ -453,3 +453,143 @@ fn until_red_uses_native_nextest_stress_count_with_fail_fast() {
         "unexpected --no-fail-fast in {nextest:?}"
     );
 }
+
+/// Proof #3 (`H2-A`): `ci/just/test.just` `_repeat` derives pytest `-n` using
+/// `_suite` worker precedence, passes `--dist=loadgroup` + shared
+/// `--randomly-seed`, does NOT clamp `-n` to raw selected ID count before `20x`
+/// expansion, and executes 1 unparametrized + 1 parametrized ID x 20 = 40 cases.
+#[cfg(unix)]
+#[test]
+fn h2a_repeat_pytest_xdist_loadgroup_shared_seed_and_no_raw_id_clamp() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().unwrap();
+    let test_file = dir.path().join("test_h2a_proof.py");
+    std::fs::write(
+        &test_file,
+        r#"import pytest
+
+
+def test_unparam() -> None:
+    assert True
+
+
+@pytest.mark.parametrize("label", ["alpha", "beta"])
+def test_param(label: str) -> None:
+    assert label in ("alpha", "beta")
+"#,
+    )
+    .unwrap();
+
+    let real_uv = Command::new("which").arg("uv").output().expect("locate uv");
+    assert!(real_uv.status.success(), "uv must be on PATH");
+    let real_uv_path = String::from_utf8_lossy(&real_uv.stdout).trim().to_owned();
+
+    let uv_log = dir.path().join("uv-args.log");
+    let junit_out = dir.path().join("pytest-h2a.xml");
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let stand_in_uv = bin_dir.join("uv");
+    std::fs::write(
+        &stand_in_uv,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> '{}'
+if [[ ${{H2A_SKIP_EXEC:-0}} == 1 ]]; then
+  exit 0
+fi
+exec '{}' "$@" --junitxml='{}'
+"#,
+            uv_log.display(),
+            real_uv_path,
+            junit_out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stand_in_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let id_unparam = format!("pytest={}::test_unparam", test_file.display());
+    let id_param = format!("pytest={}::test_param[alpha]", test_file.display());
+
+    // 1. Grant = 6 with only 2 raw IDs -> must pass `-n 6 --dist=loadgroup` (no raw-ID clamp)
+    //    and actually execute 20 + 20 = 40 pytest cases via real pytest-xdist + pytest-repeat.
+    let out = Command::new("just")
+        .current_dir(repo_root)
+        .args([
+            &format!("xtask_bin={xtask_bin}"),
+            "_repeat",
+            "20",
+            "--test",
+            &id_unparam,
+            "--test",
+            &id_param,
+        ])
+        .env("PATH", &path_env)
+        .env("GOODFETCH_ORDER_SEED", "424242")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "6")
+        .env_remove("GOODFETCH_PYTEST_WORKERS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "just _repeat failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let logged = std::fs::read_to_string(&uv_log).unwrap();
+    assert!(
+        logged.contains("-n 6 --dist=loadgroup"),
+        "expected -n 6 --dist=loadgroup with zero raw-ID clamp:\n{logged}"
+    );
+    assert!(
+        logged.contains("-p randomly --randomly-seed=424242"),
+        "expected shared --randomly-seed=424242:\n{logged}"
+    );
+
+    let xml = std::fs::read_to_string(&junit_out).unwrap();
+    let total_cases = xml.matches("<testcase ").count();
+    let failures = xml.matches("<failure").count();
+    assert_eq!(
+        (total_cases, failures),
+        (40, 0),
+        "expected 1 unparam + 1 param ID x 20 = 40 passing cases:\n{xml}"
+    );
+
+    // 2. Explicit GOODFETCH_PYTEST_WORKERS=3 wins over GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS=6.
+    let _ = std::fs::remove_file(&uv_log);
+    let override_out = Command::new("just")
+        .current_dir(repo_root)
+        .args([
+            &format!("xtask_bin={xtask_bin}"),
+            "_repeat",
+            "20",
+            "--test",
+            &id_unparam,
+        ])
+        .env("PATH", &path_env)
+        .env("H2A_SKIP_EXEC", "1")
+        .env("GOODFETCH_ORDER_SEED", "424242")
+        .env("GOODFETCH_PYTEST_WORKERS", "3")
+        .env("GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS", "6")
+        .output()
+        .unwrap();
+    assert!(override_out.status.success());
+    let logged_override = std::fs::read_to_string(&uv_log).unwrap();
+    assert!(
+        logged_override.contains("-n 3 --dist=loadgroup"),
+        "GOODFETCH_PYTEST_WORKERS=3 must win over grant=6:\n{logged_override}"
+    );
+}

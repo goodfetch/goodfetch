@@ -55,12 +55,14 @@
 set -euo pipefail
 
 mode="quiet-window"
-schedule="serial"
+schedule="lanes-fold"
 fuzz_mode="deep"
 perf_mode="full"
 dry_run=false
 no_resume=false
 allow_non_main=false
+allow_partial=false
+stress_base="${GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE:-}"
 print_plan=false
 run_phase_only=""
 records=""
@@ -70,8 +72,12 @@ case "${GOODFETCH_GATE_NO_RESUME:-}" in
   "" | 0 | false | FALSE | no | NO) ;;
   *) no_resume=true ;;
 esac
+case "${GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL:-}" in
+  "" | 0 | false | FALSE | no | NO) ;;
+  *) allow_partial=true ;;
+esac
 
-usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--run-phase <name>] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--dry-run] [--no-resume] [--allow-non-main] [--records <dir>] [--target-dir <dir>]"
+usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--run-phase <name>] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--stress-base <ref>] [--dry-run] [--no-resume] [--allow-non-main] [--allow-partial] [--records <dir>] [--target-dir <dir>]"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -137,6 +143,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-non-main)
       allow_non_main=true
+      shift
+      ;;
+    --allow-partial)
+      allow_partial=true
+      shift
+      ;;
+    --stress-base)
+      stress_base=${2:?$usage}
+      shift 2
+      ;;
+    --stress-base=*)
+      stress_base=${1#--stress-base=}
       shift
       ;;
     --records)
@@ -296,6 +314,9 @@ if [[ -n $run_phase_only ]]; then
     GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
   fi
   export GOODFETCH_XTASK_BIN
+  if [[ -z ${GOODFETCH_TEST_QUARANTINE_FILE:-} && -s "$t3_meta_dir/quarantine-exclusions.json" ]]; then
+    export GOODFETCH_TEST_QUARANTINE_FILE="$t3_meta_dir/quarantine-exclusions.json"
+  fi
   gate_cores=${GOODFETCH_GATE_RUNTIME_T3_CORES:-${GOODFETCH_T3_CORES:-${GOODFETCH_GATE_CORES:-1}}}
   if [[ $gate_cores =~ ^[1-9][0-9]*$ ]]; then
     gate_nextest_threads=$gate_cores
@@ -335,6 +356,12 @@ else
     fi
     if $allow_non_main; then
       reexec_args+=(--allow-non-main)
+    fi
+    if $allow_partial; then
+      reexec_args+=(--allow-partial)
+    fi
+    if [[ -n $stress_base ]]; then
+      reexec_args+=(--stress-base "$stress_base")
     fi
     gate_maybe_enter_cgroup "$0" "${reexec_args[@]}"
   fi
@@ -455,6 +482,31 @@ else
     GOODFETCH_XTASK_BIN="$xtask_target_root/debug/xtask"
   fi
   export GOODFETCH_XTASK_BIN
+
+  # N-02 + N-18: Resolve active quarantine exclusions once at T3 startup,
+  # export GOODFETCH_TEST_QUARANTINE_FILE for ts-python /
+  # _test-unreferenced-snapshots, and feed ci/nextest-skips.sh into
+  # run_prebuilt_nextest.
+  t3_quarantine_file="$t3_meta_dir/quarantine-exclusions.json"
+  if [[ -z ${GOODFETCH_TEST_QUARANTINE_FILE:-} || ! -s ${GOODFETCH_TEST_QUARANTINE_FILE:-} ]]; then
+    mkdir -p "$t3_meta_dir"
+    if ! "$GOODFETCH_XTASK_BIN" quarantine exclude >"$t3_quarantine_file"; then
+      echo "error: xtask quarantine exclude failed" >&2
+      exit 1
+    fi
+    if ! jq -e 'type == "object" and (.nextest | type == "array")' "$t3_quarantine_file" >/dev/null 2>&1; then
+      echo "error: xtask quarantine exclude produced invalid JSON in $t3_quarantine_file" >&2
+      exit 1
+    fi
+    export GOODFETCH_TEST_QUARANTINE_FILE="$t3_quarantine_file"
+  fi
+
+  if $allow_partial; then
+    export GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL=1
+  fi
+  if [[ -n $stress_base ]]; then
+    export GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE="$stress_base"
+  fi
 
   t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
   mkdir -p "$(dirname "$t3_timings_file")"
@@ -780,7 +832,8 @@ phase_timeout_seconds() {
     lazyfs-smoke) printf '600\n' ;;
     counts-deep) printf '2700\n' ;;
     perf) printf '6000\n' ;;
-    daemon-soak | heavy-stress) printf '2400\n' ;;
+    daemon-soak) printf '2400\n' ;;
+    heavy-stress) printf '3600\n' ;;
     constrained-shuffled) printf '4200\n' ;;
     fuzz-32 | fuzz-run) printf '9000\n' ;;
     *) printf '1800\n' ;;
@@ -802,8 +855,20 @@ phase_kill_after_seconds() {
   esac
 }
 
+# Records a partial-scope reason into the shared T3 metadata directory so
+# both serial and scheduled runs refuse `t3-debt.sh record-green`.
+mark_partial_scope() {
+  local reason=$1
+  if [[ -n ${t3_meta_dir:-} ]]; then
+    mkdir -p "$t3_meta_dir"
+    printf '%s\n' "$reason" >>"$t3_meta_dir/partial-scope.reasons"
+  fi
+}
+
 # Runs an external command under GNU `timeout --signal=TERM --kill-after=<n>s`
 # when a positive second budget is given and `timeout` is available (`H13`).
+# In Linux `quiet-window` mode, missing `timeout`/`gtimeout` fails closed
+# unless `--allow-partial` was passed (`N-06`).
 # Never wraps `dispatch_phase` in a subshell, preserving shell state variables.
 t3_run_cmd() {
   local budget_s=$1
@@ -813,8 +878,18 @@ t3_run_cmd() {
   timeout_bin=$(command -v timeout || command -v gtimeout || true)
   local cmd_pid="" rc=0
   t3_install_signal_trap
-  if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)) && [[ -n $timeout_bin ]]; then
-    "$timeout_bin" --signal=TERM --kill-after="${kill_after_s}s" "${budget_s}s" "$@" &
+  if [[ -n $budget_s && $budget_s =~ ^[0-9]+$ ]] && ((budget_s > 0)); then
+    if [[ -n $timeout_bin ]]; then
+      "$timeout_bin" --signal=TERM --kill-after="${kill_after_s}s" "${budget_s}s" "$@" &
+    else
+      if [[ $mode == quiet-window && $(uname -s) == Linux ]] && ! $allow_partial; then
+        echo "error: GNU timeout/gtimeout is required in Linux quiet-window mode (pass --allow-partial to run unguarded; partial runs never update t3-state.json)" >&2
+        return 1
+      fi
+      mark_partial_scope "timeout/gtimeout unavailable (ran unguarded)"
+      echo "warning: GNU timeout/gtimeout unavailable; running command unguarded" >&2
+      "$@" &
+    fi
   else
     "$@" &
   fi
@@ -1076,6 +1151,18 @@ run_prebuilt_nextest() {
   if [[ -n $combined_filter ]]; then
     args+=(-E "$combined_filter")
   fi
+  local quarantine_json="" nextest_skips="" skip_arg
+  if [[ -n ${GOODFETCH_TEST_QUARANTINE_FILE:-} && -s ${GOODFETCH_TEST_QUARANTINE_FILE:-} ]]; then
+    quarantine_json=$(cat "$GOODFETCH_TEST_QUARANTINE_FILE")
+  else
+    quarantine_json=$(run_xtask quarantine exclude)
+  fi
+  if [[ -n $quarantine_json ]]; then
+    nextest_skips=$("$here/nextest-skips.sh" "$quarantine_json")
+    while IFS= read -r skip_arg; do
+      [[ -z $skip_arg ]] || args+=("$skip_arg")
+    done <<<"$nextest_skips"
+  fi
   t3_run_cmd "${T3_CMD_TIMEOUT_S:-0}" "$nextest_bin" "${args[@]}"
 }
 
@@ -1110,38 +1197,58 @@ should_record_checkpoint_phase() {
   esac
 }
 
+resolve_perf_base() {
+  local raw_base
+  if [[ -n $last_green && $last_green != "$commit" ]]; then
+    raw_base=$last_green
+  else
+    raw_base=HEAD~1
+  fi
+  git rev-parse --verify "${raw_base}^{commit}" 2>/dev/null || printf '%s' "$raw_base"
+}
+
+realized_fuzz_target_seconds() {
+  if [[ $fuzz_mode == replay ]]; then
+    printf '0\n'
+  elif [[ -n ${GOODFETCH_FUZZ_TARGET_SECONDS:-} ]]; then
+    printf '%s\n' "$GOODFETCH_FUZZ_TARGET_SECONDS"
+  elif [[ $fuzz_mode == quick ]]; then
+    printf '600\n'
+  elif [[ -n ${GOODFETCH_FUZZ_SECONDS:-} ]]; then
+    printf '%s\n' "$GOODFETCH_FUZZ_SECONDS"
+  else
+    printf '1800\n'
+  fi
+}
+
 checkpoint_extra_env() {
   local ck_phase
   ck_phase=$(checkpoint_name_for_phase "$1")
   case "$ck_phase" in
-    fuzz-32) printf 'GOODFETCH_FUZZ_MODE=%s' "$fuzz_mode" ;;
-    perf) printf 'GOODFETCH_T3_PERF_MODE=%s' "$perf_mode" ;;
+    fuzz-32)
+      local fuzz_secs
+      fuzz_secs=$(realized_fuzz_target_seconds)
+      printf 'GOODFETCH_FUZZ_MODE=%s\nGOODFETCH_FUZZ_TARGET_SECONDS=%s' "$fuzz_mode" "$fuzz_secs"
+      ;;
+    perf)
+      local resolved_perf_base
+      resolved_perf_base=$(resolve_perf_base)
+      printf 'GOODFETCH_T3_PERF_MODE=%s\nGOODFETCH_PERF_BASE=%s' "$perf_mode" "$resolved_perf_base"
+      ;;
     *) ;;
   esac
 }
 
 checkpoint_env() {
-  local ck_phase
-  ck_phase=$(checkpoint_name_for_phase "$1")
-  case "$ck_phase" in
-    fuzz-32)
-      if [[ -n $gate_vars ]]; then
-        printf '%s\nGOODFETCH_FUZZ_MODE=%s\n' "$gate_vars" "$fuzz_mode"
-      else
-        printf 'GOODFETCH_FUZZ_MODE=%s\n' "$fuzz_mode"
-      fi
-      ;;
-    perf)
-      if [[ -n $gate_vars ]]; then
-        printf '%s\nGOODFETCH_T3_PERF_MODE=%s\n' "$gate_vars" "$perf_mode"
-      else
-        printf 'GOODFETCH_T3_PERF_MODE=%s\n' "$perf_mode"
-      fi
-      ;;
-    *)
-      printf '%s' "$gate_vars"
-      ;;
-  esac
+  local extra
+  extra=$(checkpoint_extra_env "$1")
+  if [[ -n $extra && -n $gate_vars ]]; then
+    printf '%s\n%s\n' "$gate_vars" "$extra"
+  elif [[ -n $extra ]]; then
+    printf '%s\n' "$extra"
+  else
+    printf '%s' "$gate_vars"
+  fi
 }
 
 checkpoint_check() {
@@ -1293,10 +1400,11 @@ record_t3_phase() {
 }
 
 ensure_t3_listings() {
+  local budget=${1:-300}
   if [[ -f "$t3_listings_dir/nextest.json" && -f "$t3_listings_dir/vitest.json" && -f "$t3_listings_dir/pytest.json" ]]; then
     return 0
   fi
-  run_xtask journeys listings --out "$t3_listings_dir" \
+  t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" journeys listings --out "$t3_listings_dir" \
     --cargo-profile "$GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_PROFILE"
 }
 
@@ -1471,10 +1579,11 @@ run_journeys() {
   # 2 (`ts-python`). Phase 3 runs a verification-only pass checking catalog
   # integrity, carrier listings, Phases 1-2 JUnit coverage/pass status, and
   # Journey result documents (`target/result-documents/`).
-  local status=0
-  ensure_t3_listings || status=$?
+  local budget status=0
+  budget=$(phase_timeout_seconds "journeys")
+  ensure_t3_listings "$budget" || status=$?
   if ((status == 0)); then
-    run_xtask journeys check --listings "$t3_listings_dir" || status=$?
+    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" journeys check --listings "$t3_listings_dir" || status=$?
   fi
   local verify_args=(
     gate t3 verify-journeys
@@ -1487,7 +1596,7 @@ run_journeys() {
     verify_args+=(--require-result-documents)
   fi
   if [[ -f "$t3_listings_dir/nextest.json" ]]; then
-    run_xtask "${verify_args[@]}" || status=$?
+    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" "${verify_args[@]}" || status=$?
   fi
   return "$status"
 }
@@ -1582,12 +1691,23 @@ run_lazyfs_smoke() {
       lazyfs_bin="$root/target/lazyfs/bin/lazyfs"
     fi
   fi
-  if [[ -z $lazyfs_bin || ! -x $lazyfs_bin || ! -e /dev/fuse ]]; then
-    echo "=== T3 phase lazyfs-smoke: skipped (lazyfs binary or /dev/fuse unavailable) ==="
-    return 0
+  local fuse_dev="${GOODFETCH_T3_FUSE_DEV:-/dev/fuse}"
+  local missing_reason=""
+  if [[ -z $lazyfs_bin || ! -x $lazyfs_bin ]]; then
+    missing_reason="lazyfs binary unavailable"
+  elif [[ ! -e $fuse_dev ]]; then
+    missing_reason="$fuse_dev unavailable"
+  elif ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
+    missing_reason="fusermount3/fusermount unavailable"
   fi
-  if ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
-    echo "=== T3 phase lazyfs-smoke: skipped (fusermount3/fusermount unavailable) ==="
+  if [[ -n $missing_reason ]]; then
+    if [[ $mode == quiet-window && $(uname -s) == Linux ]] && ! $allow_partial; then
+      echo "error: T3 phase lazyfs-smoke requires LazyFS, $fuse_dev, and fusermount in Linux quiet-window mode ($missing_reason; pass --allow-partial to skip — partial runs never update t3-state.json)" >&2
+      return 1
+    fi
+    phase_was_skipped=true
+    mark_partial_scope "lazyfs-smoke skipped ($missing_reason)"
+    echo "=== T3 phase lazyfs-smoke: skipped ($missing_reason) ==="
     return 0
   fi
   echo "T3 lazyfs-smoke: running lazyfs:: with GOODFETCH_LAZYFS=$lazyfs_bin"
@@ -1602,12 +1722,13 @@ run_conformance() {
   # Phases 1 (`nextest-t3`) and 2 (`ts-python`). Phase 6 runs a verification-only
   # pass checking Client/MCP conformance declarations, Phases 1-2 JUnit
   # coverage/pass status, and Client conformance case logs (`target/case-logs/`).
-  local status=0
-  ensure_t3_listings || status=$?
+  local budget status=0
+  budget=$(phase_timeout_seconds "conformance")
+  ensure_t3_listings "$budget" || status=$?
   if ((status == 0)); then
-    run_xtask clients check --listings "$t3_listings_dir" || status=$?
+    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" clients check --listings "$t3_listings_dir" || status=$?
   fi
-  run_xtask mcp check || {
+  t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" mcp check || {
     local mcp_rc=$?
     ((status != 0)) || status=$mcp_rc
   }
@@ -1622,7 +1743,7 @@ run_conformance() {
     verify_args+=(--require-case-logs)
   fi
   if [[ -f "$t3_listings_dir/vitest.json" && -f "$t3_listings_dir/pytest.json" ]]; then
-    run_xtask "${verify_args[@]}" || {
+    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" "${verify_args[@]}" || {
       local vc_rc=$?
       ((status != 0)) || status=$vc_rc
     }
@@ -1630,17 +1751,42 @@ run_conformance() {
   return "$status"
 }
 
+require_valgrind_for_phase() {
+  local phase=$1
+  if command -v valgrind >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ $mode == quiet-window && $(uname -s) == Linux ]] && ! $allow_partial; then
+    echo "error: T3 phase $phase requires valgrind in Linux quiet-window mode (pass --allow-partial to skip — partial runs never update t3-state.json)" >&2
+    return 1
+  fi
+  phase_was_skipped=true
+  mark_partial_scope "$phase skipped (valgrind unavailable)"
+  echo "=== T3 phase $phase: skipped (valgrind unavailable) ==="
+  return 2
+}
+
 run_counts_deep() {
+  local vg_rc=0
+  require_valgrind_for_phase "counts-deep" || vg_rc=$?
+  if ((vg_rc == 2)); then
+    return 0
+  elif ((vg_rc != 0)); then
+    return "$vg_rc"
+  fi
   t3_run_cmd "$(phase_timeout_seconds "counts-deep")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" counts --deep
 }
 
 run_perf() {
-  local perf_base
-  if [[ -n $last_green && $last_green != "$commit" ]]; then
-    perf_base=$last_green
-  else
-    perf_base=HEAD~1
+  local vg_rc=0
+  require_valgrind_for_phase "perf" || vg_rc=$?
+  if ((vg_rc == 2)); then
+    return 0
+  elif ((vg_rc != 0)); then
+    return "$vg_rc"
   fi
+  local perf_base
+  perf_base=$(resolve_perf_base)
   if [[ $perf_mode == quick ]]; then
     t3_run_cmd "$(phase_timeout_seconds "perf")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" perf "$perf_base"
   else
@@ -1756,7 +1902,7 @@ run_swarm_dst_proptest() {
 }
 
 run_heavy_stress() {
-  local raw_base=${last_green:-HEAD~1}
+  local raw_base=${stress_base:-${last_green:-HEAD~1}}
   local base
   base=$(git rev-parse --verify "${raw_base}^{commit}" 2>/dev/null || printf '%s' "$raw_base")
   local dest="$t3_junit_dir/heavy-stress"
@@ -1798,24 +1944,32 @@ run_constrained_shuffled() {
 }
 
 run_junit_scan() {
+  local budget status=0
+  budget=$(phase_timeout_seconds "junit-scan")
   local ingest_status="pass"
   if ((verdict != 0)) || { [[ -n ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT:-} ]] && [[ ${GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT} != 0 ]]; }; then
     ingest_status="fail"
   fi
   if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
     local ingest_rc=0
-    run_xtask results ingest --local \
+    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" results ingest --local \
       --form t3 --tier t3 --status "$ingest_status" \
       --store "$results_dir" --junit "$t3_junit_dir" || ingest_rc=$?
     if ((ingest_rc != 0)); then
-      echo "warning: xtask results ingest failed with exit code $ingest_rc" >&2
+      echo "error: xtask results ingest failed with exit code $ingest_rc" >&2
+      status=$ingest_rc
     fi
   fi
   local scan_args=(results scan --store "$results_dir" --summary "$results_dir/t3-health-summary.md")
   if [[ -z ${GITHUB_TOKEN:-}${GH_TOKEN:-} ]]; then
     scan_args+=(--local-only)
   fi
-  run_xtask "${scan_args[@]}"
+  local scan_rc=0
+  t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" "${scan_args[@]}" || scan_rc=$?
+  if ((scan_rc != 0 && status == 0)); then
+    status=$scan_rc
+  fi
+  return "$status"
 }
 
 dispatch_phase() {
@@ -2062,8 +2216,10 @@ fi
 
 if ((verdict == 0)); then
   scope_notes=()
+  refuse_record_green=false
   if [[ $fuzz_mode == off ]]; then
-    scope_notes+=("fuzz-32 skipped (--fuzz=off)")
+    refuse_record_green=true
+    scope_notes+=("fuzz-32 skipped (--fuzz=off; t3-state.json NOT updated)")
   elif [[ $fuzz_mode == replay ]]; then
     scope_notes+=("fuzz-32 replay-only (--fuzz=replay; fuzz debt not reset)")
   fi
@@ -2071,10 +2227,25 @@ if ((verdict == 0)); then
     scope_notes+=("disjoint-cores mode (quiet-window T3 debt not reset)")
   fi
   if [[ $mode == quiet-window && $perf_mode == quick ]]; then
-    scope_notes+=("perf quick (--perf=quick)")
+    refuse_record_green=true
+    scope_notes+=("perf quick (--perf=quick; t3-state.json NOT updated)")
+  fi
+  if $allow_partial; then
+    refuse_record_green=true
+    scope_notes+=("partial host/tool checks allowed (--allow-partial; t3-state.json NOT updated)")
+  fi
+  if [[ -s "$t3_meta_dir/partial-scope.reasons" ]]; then
+    refuse_record_green=true
+    while IFS= read -r partial_reason; do
+      [[ -z $partial_reason ]] || scope_notes+=("$partial_reason (t3-state.json NOT updated)")
+    done <"$t3_meta_dir/partial-scope.reasons"
   fi
   if $allow_non_main || ! $on_main_first_parent; then
+    refuse_record_green=true
     scope_notes+=("non-main commit (--allow-non-main; t3-state.json NOT updated)")
+  fi
+  if $refuse_record_green; then
+    echo "REFUSING t3-debt record-green: partial or non-canonical T3 scope ($mode @ $commit)"
   else
     "$here/t3-debt.sh" record-green "$commit" \
       --mode "$mode" \

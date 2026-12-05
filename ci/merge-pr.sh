@@ -1366,7 +1366,7 @@ if [[ $gate == quick && $affected == full ]]; then
 elif [[ $gate == quick || $gate == docs ]]; then
   # No test reads this change, so the base's listings, when saved, are the
   # merge's too, and no test binary was built to list.
-  if [[ -d "$listings/$base_tip" ]] && mv "$listings/$base_tip" "$listings/$merged"; then
+  if $merged_verified && [[ -d "$listings/$base_tip" ]] && mv "$listings/$base_tip" "$listings/$merged"; then
     echo "Kept the stress listings of $base_tip for $merged"
   else
     rm -rf "$listings"

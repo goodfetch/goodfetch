@@ -446,9 +446,10 @@ class _AsyncScheduleHost:
         event: str,
         payload: object,
         listener: object,
+        opens: object = None,
     ) -> NoReturn:
         """A Schedule has no listener."""
-        del operation, params, event, payload, listener
+        del operation, params, event, payload, listener, opens
         _nothing_held("has no listener")
 
     def listen_published(
@@ -526,9 +527,10 @@ class _SyncScheduleHost:
         event: str,
         payload: object,
         listener: object,
+        opens: object = None,
     ) -> NoReturn:
         """A Schedule has no listener."""
-        del operation, params, event, payload, listener
+        del operation, params, event, payload, listener, opens
         _nothing_held("has no listener")
 
     def listen_published(

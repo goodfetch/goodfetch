@@ -10,46 +10,253 @@
 
 use std::fmt::Write as _;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::connection::Form;
 
-use super::super::super::handles::{Handle, Listened, Listener};
-use super::super::super::layer::Layer;
+use super::super::super::handles::{Handle, Listened, Listener, Opens};
+use super::super::super::layer::{Layer, Stability};
 use super::super::super::naming::{pascal, snake};
 use super::super::{deprecated_decorator, docstring, warnings};
-use super::{ASYNC, Imports, Mode, WARN_ENTRY, Wrapped, wrapped};
+use super::{ASYNC, Imports, Mode, WARN_ENTRY, Wrapped, annotation, wrapped};
 
 /// The name of the map that names each of a handle's events: `_PAGE_EVENTS`
 /// for `page`.
-fn events_constant(handle: &Handle<'_>) -> String {
-    format!("_{}_EVENTS", snake(handle.namespace).to_uppercase())
+fn events_constant(namespace: &str) -> String {
+    format!("_{}_EVENTS", snake(namespace).to_uppercase())
 }
 
-/// What `handle`'s listener writes before its classes, if it has one whose
-/// events come on its own call: the map its `on` reads each event's wire
-/// name and payload from.
-pub(super) fn declarations(handle: &Handle<'_>, imports: &mut Imports) -> String {
-    let Some(listener) = &handle.listener else {
-        return String::new();
+/// The name of the map that names each opened value a handle's `on` builds
+/// in `mode`: `_ASYNC_PAGE_EVENTS_OPENS` or `_PAGE_EVENTS_OPENS` for `page`.
+fn opens_constant(handle: &Handle<'_>, mode: Mode) -> String {
+    let prefix = if mode.prefix == ASYNC.prefix {
+        "ASYNC_"
+    } else {
+        ""
     };
-    imports.base_model = true;
-    let mut text = format!(
-        "\n\n{}: dict[str, tuple[str, type[BaseModel]]] = {{\n",
-        events_constant(handle)
-    );
+    format!(
+        "_{prefix}{}_EVENTS_OPENS",
+        snake(handle.namespace).to_uppercase()
+    )
+}
+
+/// What `handle`'s listener writes before its classes in `mode`, if it has
+/// one whose events come on its own call: the shared event maps (in async
+/// mode, which comes first), each opened value's class in `mode`, and the
+/// map of opened values for `mode`.
+pub(super) fn declarations(
+    layer: &Layer,
+    handle: &Handle<'_>,
+    mode: Mode,
+    imports: &mut Imports,
+) -> Result<String> {
+    let Some(listener) = &handle.listener else {
+        return Ok(String::new());
+    };
+    let mut text = String::new();
     for listened in &listener.events {
+        if let Some(opens) = &listened.opens {
+            if mode.prefix == ASYNC.prefix {
+                text.push_str(&opened_events_map(opens, imports));
+            }
+            text.push_str(&opened_class(
+                layer, handle, listened, opens, mode, imports,
+            )?);
+        }
+    }
+    if mode.prefix == ASYNC.prefix {
+        imports.base_model = true;
+        let _ = write!(
+            text,
+            "\n\n{}: dict[str, tuple[str, type[BaseModel]]] = {{\n",
+            events_constant(handle.namespace)
+        );
+        for listened in &listener.events {
+            let _ = writeln!(
+                text,
+                "    {:?}: ({:?}, {}),",
+                listened.spelled(Form::Python),
+                listened.wire,
+                imports.model(&listened.payload)
+            );
+        }
         let _ = writeln!(
             text,
-            "    {:?}: ({:?}, {}),",
-            listened.spelled(Form::Python),
-            listened.wire,
-            imports.model(&listened.payload)
+            "}}\n\"\"\"Each event `{}` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model of what its listener gets.\"\"\"",
+            listener.operation.name
+        );
+    }
+    text.push_str(&opens_map(handle, listener, mode, imports));
+    Ok(text)
+}
+
+/// The shared map of an opened value's own events, under Playwright's names:
+/// each entry maps to the full wire event name and its payload model.
+fn opened_events_map(opens: &Opens, imports: &mut Imports) -> String {
+    imports.base_model = true;
+    let value = pascal(&opens.namespace);
+    let constant = events_constant(&opens.namespace);
+    let mut text = format!("\n\n{constant}: dict[str, tuple[str, type[BaseModel]]] = {{\n");
+    for own in &opens.events {
+        let _ = writeln!(
+            text,
+            "    {:?}: (\"{}.{}\", {}),",
+            own.spelled(Form::Python),
+            opens.namespace,
+            own.wire,
+            imports.model(&own.payload)
         );
     }
     let _ = writeln!(
         text,
-        "}}\n\"\"\"Each event `{}` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model of what its listener gets.\"\"\"",
-        listener.operation.name
+        "}}\n\"\"\"Each event a `{value}` listens to with `on`, under Playwright's name (ADR 0081): its name as the engine names it, and the model of what its listener gets.\"\"\""
+    );
+    text
+}
+
+/// The class of the value `listened` opens in `mode` (ADR 0081): its
+/// opening payload's fields as properties, and its own `on`, overloaded
+/// once per payload model.
+fn opened_class(
+    layer: &Layer,
+    handle: &Handle<'_>,
+    listened: &Listened,
+    opens: &Opens,
+    mode: Mode,
+    imports: &mut Imports,
+) -> Result<String> {
+    let class = format!("{}{}", mode.prefix, pascal(&opens.namespace));
+    let parent = format!("{}{}", mode.prefix, pascal(handle.namespace));
+    let events_type = if mode.prefix == ASYNC.prefix {
+        "AsyncOpenedEvents"
+    } else {
+        "OpenedEvents"
+    };
+    let listens = if mode.prefix == ASYNC.prefix {
+        "AsyncListener"
+    } else {
+        "Listener"
+    };
+    imports
+        .handle
+        .extend([events_type, listens, "Subscription"]);
+    imports.markers.insert(WARN_ENTRY);
+    let payload_model = imports.model(&listened.payload);
+    let schema = layer.definitions.get(&listened.payload).with_context(|| {
+        format!(
+            "event `{}`: the bundle has no type `{}`",
+            listened.wire, listened.payload
+        )
+    })?;
+    let mut text = format!("\n\nclass {class}:\n");
+    text.push_str(&docstring(
+        "    ",
+        &format!(
+            "What a `{parent}`'s `{}` listener gets (ADR 0081). {}\n\nIts own events come on the `{parent}`'s `on` call that opened it, until that call ends.",
+            listened.spelled(Form::Python),
+            listened.description
+        ),
+        Stability::Stable,
+        None,
+    ));
+    let _ = write!(
+        text,
+        "\n    def __init__(self, payload: {payload_model}, events: {events_type}) -> None:\n        \"\"\"Takes the opening payload and its own events; a program never constructs one.\"\"\"\n        self._payload = payload\n        self._events = events\n"
+    );
+    for (name, description) in &opens.fields {
+        let property = &schema["properties"][name];
+        let Some(returns) = annotation(property, imports) else {
+            bail!(
+                "event `{}`: no Python annotation for `{}`'s `{name}`",
+                listened.wire,
+                listened.payload
+            );
+        };
+        let _ = writeln!(text, "\n    @property\n    def {name}(self) -> {returns}:");
+        text.push_str(&docstring("        ", description, Stability::Stable, None));
+        let _ = writeln!(text, "        return self._payload.{name}");
+    }
+    text.push('\n');
+    imports.typing.insert("Literal");
+    let groups = by_gets(&opens.events, |own| imports.model(&own.payload));
+    if let [(got, names)] = groups.as_slice() {
+        let _ = writeln!(
+            text,
+            "    def on(self, event: Literal[{}], listener: {listens}[{got}]) -> Subscription:",
+            names.join(", ")
+        );
+    } else {
+        imports.typing.extend(["Any", "overload"]);
+        for (got, names) in &groups {
+            let _ = write!(
+                text,
+                "    @overload\n    def on(self, event: Literal[{}], listener: {listens}[{got}]) -> Subscription: ...\n\n",
+                names.join(", ")
+            );
+        }
+        let _ = writeln!(
+            text,
+            "    def on(self, event: str, listener: {listens}[Any]) -> Subscription:"
+        );
+    }
+    text.push_str(&docstring(
+        "        ",
+        &format!(
+            "Registers `listener` for one of its own events (ADR 0081), which it gets one at a time, in order, each awaited before the next, until the `Subscription` returned closes or the call that opened it ends; one that throws is removed, and the next call on the `{parent}` raises `listener_failed`.\n\n{}",
+            event_list(&opens.events)
+        ),
+        Stability::Stable,
+        None,
+    ));
+    let _ = writeln!(
+        text,
+        "        listened, payload = {}[event]\n        warn_entry(listened, EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n        return self._events.listen(listened, payload, listener)",
+        events_constant(&opens.namespace),
+    );
+    Ok(text)
+}
+
+/// The map of opened values a handle's `on` builds in `mode`; empty when no
+/// event opens one.
+fn opens_map(
+    handle: &Handle<'_>,
+    listener: &Listener<'_>,
+    mode: Mode,
+    imports: &mut Imports,
+) -> String {
+    let opened = listener
+        .events
+        .iter()
+        .filter_map(|listened| Some((listened, listened.opens.as_ref()?)))
+        .collect::<Vec<_>>();
+    if opened.is_empty() {
+        return String::new();
+    }
+    let opens_type = if mode.prefix == ASYNC.prefix {
+        "AsyncOpens"
+    } else {
+        "Opens"
+    };
+    imports.handle.insert(opens_type);
+    imports.typing.insert("Any");
+    let constant = opens_constant(handle, mode);
+    let mut text = format!("\n\n{constant}: dict[str, {opens_type}[Any, Any]] = {{\n");
+    for (listened, opens) in opened {
+        let _ = writeln!(
+            text,
+            "    {:?}: {opens_type}({:?}, {:?}, {}{}),",
+            listened.spelled(Form::Python),
+            opens.namespace,
+            opens.id,
+            mode.prefix,
+            pascal(&opens.namespace),
+        );
+    }
+    let _ = writeln!(
+        text,
+        "}}\n\"\"\"Each event of `{}` that opens a value in `{}{}`, and the namespace and ID its own events name it by (ADR 0081).\"\"\"",
+        listener.operation.name,
+        mode.prefix,
+        pascal(handle.namespace)
     );
     text
 }
@@ -67,12 +274,18 @@ pub(super) fn member(
 ) -> Result<String> {
     if let Some(listener) = &handle.listener {
         let (mut text, event) = head(layer, listener, mode, imports, |listened, imports| {
-            imports.model(&listened.payload)
+            gets(listened, mode, imports)
         })?;
+        imports.markers.insert(WARN_ENTRY);
+        let opens = if listener.opens() {
+            format!(", {}.get(event)", opens_constant(handle, mode))
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             text,
-            "        listened, payload = {}[event]\n        warn_entry(f\"{namespace}.{{listened}}\", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n        return self._host.listen({:?}, {}({}=self._host.id, {}={event}(listened)), f\"{}.{{listened}}\", payload, listener)",
-            events_constant(handle),
+            "        listened, payload = {}[event]\n        warn_entry(f\"{namespace}.{{listened}}\", EXPERIMENTAL_EVENTS, DEPRECATED_EVENTS)\n        return self._host.listen({:?}, {}({}=self._host.id, {}={event}(listened)), f\"{}.{{listened}}\", payload, listener{opens})",
+            events_constant(handle.namespace),
             listener.operation.name,
             imports.model(&listener.operation.params.0),
             handle.id.param,
@@ -154,13 +367,14 @@ fn published_member(
     Ok(text)
 }
 
-/// What a published listener gets of `listened` in `mode`: the handle its
+/// What a listener gets of `listened` in `mode`: the handle or value its
 /// payload opened, or its payload.
 fn gets(listened: &Listened, mode: Mode, imports: &mut Imports) -> String {
-    listened.builds.map_or_else(
-        || imports.model(&listened.payload),
-        |namespace| format!("{}{}", mode.prefix, pascal(namespace)),
-    )
+    match (listened.builds, &listened.opens) {
+        (Some(namespace), _) => format!("{}{}", mode.prefix, pascal(namespace)),
+        (None, Some(opens)) => format!("{}{}", mode.prefix, pascal(&opens.namespace)),
+        (None, None) => imports.model(&listened.payload),
+    }
 }
 
 /// The part of a handle's `on` both kinds of listener share: its
@@ -207,7 +421,7 @@ fn head(
             imports.deprecated = true;
             deprecated_decorator(deprecated)
         });
-    let groups = by_gets(listener, |listened| gets(listened, imports));
+    let groups = by_gets(&listener.events, |listened| gets(listened, imports));
     if let [(got, names)] = groups.as_slice() {
         let _ = writeln!(
             text,
@@ -231,7 +445,11 @@ fn head(
     }
     text.push_str(&docstring(
         "        ",
-        &format!("{}\n\n{}", operation.description, event_list(listener)),
+        &format!(
+            "{}\n\n{}",
+            operation.description,
+            event_list(&listener.events)
+        ),
         operation.stability,
         operation.deprecated.as_ref(),
     ));
@@ -244,15 +462,14 @@ fn head(
     Ok((text, event))
 }
 
-/// The events of `listener` by what their listener gets, as `gets` names
-/// it, in the order each first appears, each event under Playwright's name,
-/// quoted.
+/// `events` by what their listener gets, as `gets` names it, in the order
+/// each first appears, each event under Playwright's name, quoted.
 fn by_gets(
-    listener: &Listener<'_>,
+    events: &[Listened],
     mut gets: impl FnMut(&Listened) -> String,
 ) -> Vec<(String, Vec<String>)> {
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-    for listened in &listener.events {
+    for listened in events {
         let name = format!("{:?}", listened.spelled(Form::Python));
         let got = gets(listened);
         match groups.iter_mut().find(|(known, _)| *known == got) {
@@ -263,11 +480,11 @@ fn by_gets(
     groups
 }
 
-/// The docstring paragraph that lists `listener`'s events under
-/// Playwright's names, each with its description.
-fn event_list(listener: &Listener<'_>) -> String {
+/// The docstring paragraph that lists `events` under Playwright's names,
+/// each with its description.
+fn event_list(events: &[Listened]) -> String {
     let mut text = String::from("Its events, under Playwright's names (ADR 0081):\n");
-    for listened in &listener.events {
+    for listened in events {
         let _ = write!(
             text,
             "\n- `{}`: {}",

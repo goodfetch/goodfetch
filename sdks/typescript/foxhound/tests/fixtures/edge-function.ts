@@ -107,7 +107,6 @@ const crawlHandlers = await captureFailure(() =>
 
 const crawlWithHook = new Crawl();
 const hooked = crawlWithHook.label("page");
-crawlWithHook.handle(hooked, async () => {});
 crawlWithHook.beforeRequest(() => ({}), { name: "edge-hook" });
 
 const hookInCode = await captureFailure(() =>

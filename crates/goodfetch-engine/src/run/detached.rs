@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::call_error::CallError;
 use crate::composition::CallContext;
+use crate::settings::Resolved;
 
 /// What gives a Run a handler in the program: the key of its start that
 /// chose it, and how to start the Run with none.
@@ -21,6 +22,63 @@ pub struct InProgram {
     pub key: &'static str,
     /// How to start the Run with no handler in the program.
     pub fix: &'static str,
+}
+
+/// Checks a start's `tags` and, when `detached`, that the start carries no
+/// handler in the program (`in_program`). Use before opening Run settings,
+/// followed by [`check_detached_resolved`] once resolved settings are known.
+///
+/// # Errors
+///
+/// `invalid_params` naming a tag only the Daemon's scheduler sets;
+/// `detach_unsupported` naming `in_program`'s key when `detached`.
+pub fn client_start_preflight(
+    tags: &Tags,
+    detached: bool,
+    in_program: Option<InProgram>,
+) -> Result<(), CallError> {
+    super::client_tags(tags)?;
+    if !detached {
+        return Ok(());
+    }
+    if let Some(InProgram { key, fix }) = in_program {
+        return Err(refused(
+            format!(
+                "`{key}` gives the Run a handler in the program, which would wait on a Connection gone, so it cannot be detached."
+            ),
+            key,
+            fix,
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a `detached` start against its resolved `RunSettings` (and any
+/// per-Label resolved Session settings such as `secrets.placeholders`) and
+/// verifies that the Connection's engine can outlive the Connection (ADRs
+/// 0102 and 0104).
+///
+/// # Errors
+///
+/// `detach_unsupported` naming the setting key that chose an SDK handler when
+/// any is active in `resolved` or `extra_resolved`, else `engine` when the
+/// Connection's engine is no Daemon.
+pub fn check_detached_resolved(
+    resolved: &Resolved,
+    extra_resolved: &[Resolved],
+    context: &CallContext,
+) -> Result<(), CallError> {
+    let kinds = crate::sdk_handlers::carried(context.identity().product);
+    for view in std::iter::once(resolved).chain(extra_resolved.iter()) {
+        if let Some(key) = crate::sdk_handlers::chosen_sdk_handler_key_in_resolved(
+            context.sdk_handlers(),
+            &kinds,
+            view,
+        ) {
+            return Err(refused_sdk_handler(&key));
+        }
+    }
+    check_detached_engine(context)
 }
 
 /// Checks a start from a Client before its Run begins: its `tags`, then,
@@ -42,18 +100,9 @@ pub fn client_start(
     settings: &Map<String, Value>,
     context: &CallContext,
 ) -> Result<(), CallError> {
-    super::client_tags(tags)?;
+    client_start_preflight(tags, detached, in_program)?;
     if !detached {
         return Ok(());
-    }
-    if let Some(InProgram { key, fix }) = in_program {
-        return Err(refused(
-            format!(
-                "`{key}` gives the Run a handler in the program, which would wait on a Connection gone, so it cannot be detached."
-            ),
-            key,
-            fix,
-        ));
     }
     let kinds = crate::sdk_handlers::carried(context.identity().product);
     if let Some(key) = crate::sdk_handlers::chosen_sdk_handler_key(
@@ -63,16 +112,24 @@ pub fn client_start(
         settings,
         context.connection_settings(),
     ) {
-        return Err(refused(
-            format!(
-                "`{key}` chooses an SDK handler in the program, which would wait on a Connection gone, so it cannot be detached."
-            ),
-            &key,
-            &format!(
-                "Set `{key}` to a built-in or an installed Plugin, or start the Run without `detached`."
-            ),
-        ));
+        return Err(refused_sdk_handler(&key));
     }
+    check_detached_engine(context)
+}
+
+fn refused_sdk_handler(key: &str) -> CallError {
+    refused(
+        format!(
+            "`{key}` chooses an SDK handler in the program, which would wait on a Connection gone, so it cannot be detached."
+        ),
+        key,
+        &format!(
+            "Set `{key}` to a built-in or an installed Plugin, or start the Run without `detached`."
+        ),
+    )
+}
+
+fn check_detached_engine(context: &CallContext) -> Result<(), CallError> {
     if context.daemon().is_none() && context.engine().group_peer().is_none() {
         return Err(refused(
             "This engine ends with its Connection, so no Run it runs can be detached.".to_owned(),

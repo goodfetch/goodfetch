@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -134,15 +134,32 @@ pub(crate) fn extract_tree(tree: &Path, report: &Path) -> Result<PathBuf> {
     Ok(report.to_path_buf())
 }
 
+fn insert_unique(entries: &mut BTreeMap<String, u64>, key: String, bytes: u64) -> Result<()> {
+    match entries.entry(key) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(bytes);
+            Ok(())
+        }
+        std::collections::btree_map::Entry::Occupied(slot) => {
+            bail!("duplicate protocol figure `{}`", slot.key());
+        }
+    }
+}
+
 fn extract_mcp_profiles(tree: &Path, entries: &mut BTreeMap<String, u64>) -> Result<()> {
-    let profiles = read_insta_json(&tree.join(PROFILE_TOOLS_LIST_SNAP))?;
+    let path = tree.join(PROFILE_TOOLS_LIST_SNAP);
+    let profiles = read_insta_json(&path)?;
     let profiles_obj = profiles
         .as_object()
         .ok_or_else(|| anyhow!("profile_tools_list_bytes snapshot must be a JSON object"))?;
+    let mut extracted = 0usize;
     for (product, per_profile) in profiles_obj {
-        let Some(map) = per_profile.as_object() else {
-            continue;
-        };
+        let map = per_profile.as_object().ok_or_else(|| {
+            anyhow!(
+                "product `{product}` in {} must be a JSON object",
+                path.display()
+            )
+        })?;
         for (profile, stats) in map {
             let bytes = stats
                 .get("tools_list_bytes")
@@ -150,8 +167,16 @@ fn extract_mcp_profiles(tree: &Path, entries: &mut BTreeMap<String, u64>) -> Res
                 .ok_or_else(|| {
                     anyhow!("missing numeric `tools_list_bytes` for {product}/{profile}")
                 })?;
-            entries.insert(format!("mcp/tools-list/{product}/{profile}"), bytes);
+            insert_unique(
+                entries,
+                format!("mcp/tools-list/{product}/{profile}"),
+                bytes,
+            )?;
+            extracted += 1;
         }
+    }
+    if extracted == 0 {
+        bail!("{} yielded 0 MCP profile entries", path.display());
     }
     Ok(())
 }
@@ -161,6 +186,7 @@ fn extract_mcp_workloads(path: &Path, entries: &mut BTreeMap<String, u64>) -> Re
     let workloads_obj = workloads
         .as_object()
         .ok_or_else(|| anyhow!("{} snapshot must be a JSON object", path.display()))?;
+    let mut extracted = 0usize;
     for (workload, stats) in workloads_obj {
         let bytes = stats
             .get("wire_bytes")
@@ -171,7 +197,11 @@ fn extract_mcp_workloads(path: &Path, entries: &mut BTreeMap<String, u64>) -> Re
                     path.display()
                 )
             })?;
-        entries.insert(format!("mcp/tool-result/{workload}"), bytes);
+        insert_unique(entries, format!("mcp/tool-result/{workload}"), bytes)?;
+        extracted += 1;
+    }
+    if extracted == 0 {
+        bail!("{} yielded 0 MCP workload entries", path.display());
     }
     Ok(())
 }
@@ -182,21 +212,40 @@ fn extract_cli_counts(path: &Path, entries: &mut BTreeMap<String, u64>) -> Resul
     let body = read_insta_body(path)?;
     let mut current: Option<String> = None;
     let mut total: u64 = 0;
+    let mut byte_lines: usize = 0;
+    let mut sections: usize = 0;
 
-    let flush =
-        |current: &mut Option<String>, total: &mut u64, entries: &mut BTreeMap<String, u64>| {
-            if let Some(section) = current.take()
-                && *total > 0
-            {
-                entries.insert(format!("protocol/cli/foxhound/{section}"), *total);
+    let flush = |current: &mut Option<String>,
+                 total: &mut u64,
+                 byte_lines: &mut usize,
+                 sections: &mut usize,
+                 entries: &mut BTreeMap<String, u64>|
+     -> Result<()> {
+        if let Some(section) = current.take() {
+            if *byte_lines == 0 {
+                bail!(
+                    "CLI section `{section}` in {} had 0 byte lines",
+                    path.display()
+                );
             }
-            *total = 0;
-        };
+            insert_unique(entries, format!("protocol/cli/foxhound/{section}"), *total)?;
+            *sections += 1;
+        }
+        *total = 0;
+        *byte_lines = 0;
+        Ok(())
+    };
 
     for raw_line in body.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            flush(&mut current, &mut total, entries);
+            flush(
+                &mut current,
+                &mut total,
+                &mut byte_lines,
+                &mut sections,
+                entries,
+            )?;
             continue;
         }
         if current.is_none() {
@@ -211,12 +260,24 @@ fn extract_cli_counts(path: &Path, entries: &mut BTreeMap<String, u64>) -> Resul
         }
         if let Some((_, rest)) = line.rsplit_once(", ")
             && let Some(digits) = rest.strip_suffix(" bytes")
-            && let Ok(bytes) = digits.parse::<u64>()
         {
+            let bytes = digits
+                .parse::<u64>()
+                .with_context(|| format!("parsing byte count `{digits}` in {}", path.display()))?;
             total = total.saturating_add(bytes);
+            byte_lines += 1;
         }
     }
-    flush(&mut current, &mut total, entries);
+    flush(
+        &mut current,
+        &mut total,
+        &mut byte_lines,
+        &mut sections,
+        entries,
+    )?;
+    if sections == 0 {
+        bail!("{} yielded 0 CLI protocol-count sections", path.display());
+    }
     Ok(())
 }
 
@@ -249,12 +310,108 @@ fn extract_rust_sdk_counts(
     let sent = sent.ok_or_else(|| anyhow!("missing `sent_bytes=` in {}", path.display()))?;
     let received =
         received.ok_or_else(|| anyhow!("missing `received_bytes=` in {}", path.display()))?;
-    entries.insert(format!("protocol/sdk-rust/foxhound/{scenario}/sent"), sent);
-    entries.insert(
+    insert_unique(
+        entries,
+        format!("protocol/sdk-rust/foxhound/{scenario}/sent"),
+        sent,
+    )?;
+    insert_unique(
+        entries,
         format!("protocol/sdk-rust/foxhound/{scenario}/received"),
         received,
-    );
+    )?;
     Ok(())
+}
+
+/// Stateful parser for a `"bytes": { "sent": <u64>, "received": <u64> }` block
+/// in either single-line or multi-line form.
+struct BytesBlock {
+    accept_single_quotes: bool,
+    in_block: bool,
+    sent: Option<u64>,
+    received: Option<u64>,
+}
+
+impl BytesBlock {
+    fn new(accept_single_quotes: bool) -> Self {
+        Self {
+            accept_single_quotes,
+            in_block: false,
+            sent: None,
+            received: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_block = false;
+        self.sent = None;
+        self.received = None;
+    }
+
+    fn feed(&mut self, line: &str, context: &str) -> Result<Option<(u64, u64)>> {
+        if !self.in_block {
+            let Some(after_colon) = strip_quoted_key(line, "bytes", self.accept_single_quotes)
+            else {
+                return Ok(None);
+            };
+            let Some(after_open) = after_colon.strip_prefix('{') else {
+                return Ok(None);
+            };
+            if let Some((inner, _)) = after_open.split_once('}') {
+                let (mut sent, mut received) = (None, None);
+                for part in inner.split(',') {
+                    self.record_field(part.trim(), &mut sent, &mut received, context)?;
+                }
+                let sent =
+                    sent.ok_or_else(|| anyhow!("missing `sent` in `bytes` block for {context}"))?;
+                let received = received
+                    .ok_or_else(|| anyhow!("missing `received` in `bytes` block for {context}"))?;
+                return Ok(Some((sent, received)));
+            }
+            self.in_block = true;
+            return Ok(None);
+        }
+
+        if line.starts_with('}') {
+            self.in_block = false;
+            let sent = self
+                .sent
+                .take()
+                .ok_or_else(|| anyhow!("missing `sent` in `bytes` block for {context}"))?;
+            let received = self
+                .received
+                .take()
+                .ok_or_else(|| anyhow!("missing `received` in `bytes` block for {context}"))?;
+            return Ok(Some((sent, received)));
+        }
+
+        let mut sent = self.sent;
+        let mut received = self.received;
+        self.record_field(line, &mut sent, &mut received, context)?;
+        self.sent = sent;
+        self.received = received;
+        Ok(None)
+    }
+
+    fn record_field(
+        &self,
+        segment: &str,
+        sent: &mut Option<u64>,
+        received: &mut Option<u64>,
+        context: &str,
+    ) -> Result<()> {
+        if let Some(value) = parse_quoted_u64(segment, "sent", self.accept_single_quotes)? {
+            if sent.replace(value).is_some() {
+                bail!("duplicate `sent` in `bytes` block for {context}");
+            }
+        } else if let Some(value) =
+            parse_quoted_u64(segment, "received", self.accept_single_quotes)?
+            && received.replace(value).is_some()
+        {
+            bail!("duplicate `received` in `bytes` block for {context}");
+        }
+        Ok(())
+    }
 }
 
 /// Extracts `sent` and `received` wire-byte counts for each named scenario in
@@ -263,9 +420,8 @@ fn extract_ts_sdk_counts(path: &Path, entries: &mut BTreeMap<String, u64>) -> Re
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut current_scenario: Option<String> = None;
-    let mut in_bytes = false;
-    let mut sent: Option<u64> = None;
-    let mut received: Option<u64> = None;
+    let mut block = BytesBlock::new(false);
+    let mut extracted = 0usize;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -273,55 +429,63 @@ fn extract_ts_sdk_counts(path: &Path, entries: &mut BTreeMap<String, u64>) -> Re
             && let Some((header, _)) = rest.split_once("`] = `")
             && let Some((_, tail)) = header.rsplit_once(" > ")
         {
+            if let Some(prev) = current_scenario.take() {
+                bail!(
+                    "scenario `{prev}` in {} lacked `bytes` sent/received",
+                    path.display()
+                );
+            }
             let scenario = tail.strip_suffix(" 1").unwrap_or(tail).trim().to_owned();
             current_scenario = Some(scenario);
-            in_bytes = false;
-            sent = None;
-            received = None;
+            block.reset();
             continue;
         }
-        if current_scenario.is_none() {
+        let Some(scenario) = current_scenario.as_deref() else {
             continue;
+        };
+        let context = format!("{}:{scenario}", path.display());
+        if let Some((sent, received)) = block.feed(line, &context)? {
+            let scenario = current_scenario
+                .take()
+                .expect("invariant: current_scenario is Some");
+            insert_unique(
+                entries,
+                format!("protocol/sdk-typescript/foxhound/{scenario}/sent"),
+                sent,
+            )?;
+            insert_unique(
+                entries,
+                format!("protocol/sdk-typescript/foxhound/{scenario}/received"),
+                received,
+            )?;
+            extracted += 1;
         }
-        if line == "\"bytes\": {" {
-            in_bytes = true;
-            continue;
-        }
-        if in_bytes {
-            if line.starts_with('}') {
-                in_bytes = false;
-                if let (Some(scenario), Some(s), Some(r)) =
-                    (current_scenario.take(), sent.take(), received.take())
-                {
-                    entries.insert(
-                        format!("protocol/sdk-typescript/foxhound/{scenario}/sent"),
-                        s,
-                    );
-                    entries.insert(
-                        format!("protocol/sdk-typescript/foxhound/{scenario}/received"),
-                        r,
-                    );
-                }
-            } else if let Some(value) = parse_key_u64(line, "\"sent\":")? {
-                sent = Some(value);
-            } else if let Some(value) = parse_key_u64(line, "\"received\":")? {
-                received = Some(value);
-            }
-        }
+    }
+    if let Some(prev) = current_scenario {
+        bail!(
+            "scenario `{prev}` in {} lacked `bytes` sent/received",
+            path.display()
+        );
+    }
+    if extracted == 0 {
+        bail!(
+            "{} yielded 0 TypeScript SDK protocol-count entries",
+            path.display()
+        );
     }
     Ok(())
 }
 
 /// Extracts `sent` and `received` wire-byte counts for each
 /// `test_<scenario>_protocol_counts` inline snapshot in Python's
-/// `test_protocol_counts.py`.
+/// `test_foxhound_protocol_counts.py`.
 fn extract_py_sdk_counts(path: &Path, entries: &mut BTreeMap<String, u64>) -> Result<()> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut current_scenario: Option<String> = None;
-    let mut in_bytes = false;
-    let mut sent: Option<u64> = None;
-    let mut received: Option<u64> = None;
+    let mut in_snapshot = false;
+    let mut block = BytesBlock::new(true);
+    let mut extracted = 0usize;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -330,71 +494,87 @@ fn extract_py_sdk_counts(path: &Path, entries: &mut BTreeMap<String, u64>) -> Re
             .or_else(|| line.strip_prefix("def test_"))
             && let Some((stem, _)) = rest.split_once("_protocol_counts(")
         {
+            if let Some(prev) = current_scenario.take() {
+                bail!(
+                    "scenario `{prev}` in {} lacked `bytes` sent/received",
+                    path.display()
+                );
+            }
             current_scenario = Some(stem.replace('_', "-"));
-            in_bytes = false;
-            sent = None;
-            received = None;
+            in_snapshot = false;
+            block.reset();
             continue;
         }
-        let Some(scenario) = current_scenario.as_ref() else {
+        let Some(scenario) = current_scenario.as_deref() else {
             continue;
         };
-        // Single-line form: `"bytes": {"sent": 180, "received": 144},`
-        if let Some(after) = line.strip_prefix("\"bytes\": {") {
-            if let Some((inner, _)) = after.split_once('}') {
-                let mut s = None;
-                let mut r = None;
-                for part in inner.split(',') {
-                    let part = part.trim();
-                    if let Some(value) = parse_key_u64(part, "\"sent\":")? {
-                        s = Some(value);
-                    } else if let Some(value) = parse_key_u64(part, "\"received\":")? {
-                        r = Some(value);
-                    }
-                }
-                if let (Some(s), Some(r)) = (s, r) {
-                    entries.insert(format!("protocol/sdk-python/foxhound/{scenario}/sent"), s);
-                    entries.insert(
-                        format!("protocol/sdk-python/foxhound/{scenario}/received"),
-                        r,
-                    );
-                    current_scenario = None;
-                }
-            } else {
-                in_bytes = true;
-            }
+        let to_parse = if in_snapshot {
+            line
+        } else if let Some((_, after)) = line.split_once("snapshot(") {
+            in_snapshot = true;
+            after.trim().trim_start_matches('{').trim()
+        } else {
             continue;
+        };
+        let context = format!("{}:{scenario}", path.display());
+        if let Some((sent, received)) = block.feed(to_parse, &context)? {
+            let scenario = current_scenario
+                .take()
+                .expect("invariant: current_scenario is Some");
+            in_snapshot = false;
+            insert_unique(
+                entries,
+                format!("protocol/sdk-python/foxhound/{scenario}/sent"),
+                sent,
+            )?;
+            insert_unique(
+                entries,
+                format!("protocol/sdk-python/foxhound/{scenario}/received"),
+                received,
+            )?;
+            extracted += 1;
         }
-        if in_bytes {
-            if line.starts_with('}') {
-                in_bytes = false;
-                if let (Some(scenario), Some(s), Some(r)) =
-                    (current_scenario.take(), sent.take(), received.take())
-                {
-                    entries.insert(format!("protocol/sdk-python/foxhound/{scenario}/sent"), s);
-                    entries.insert(
-                        format!("protocol/sdk-python/foxhound/{scenario}/received"),
-                        r,
-                    );
-                }
-            } else if let Some(value) = parse_key_u64(line, "\"sent\":")? {
-                sent = Some(value);
-            } else if let Some(value) = parse_key_u64(line, "\"received\":")? {
-                received = Some(value);
-            }
-        }
+    }
+    if let Some(prev) = current_scenario {
+        bail!(
+            "scenario `{prev}` in {} lacked `bytes` sent/received",
+            path.display()
+        );
+    }
+    if extracted == 0 {
+        bail!(
+            "{} yielded 0 Python SDK protocol-count entries",
+            path.display()
+        );
     }
     Ok(())
 }
 
-fn parse_key_u64(line: &str, prefix: &str) -> Result<Option<u64>> {
-    let Some(rest) = line.strip_prefix(prefix) else {
+fn strip_quoted_key<'a>(line: &'a str, key: &str, accept_single_quotes: bool) -> Option<&'a str> {
+    let rest = line
+        .strip_prefix('"')
+        .and_then(|s| s.strip_prefix(key))
+        .and_then(|s| s.strip_prefix('"'))
+        .or_else(|| {
+            accept_single_quotes
+                .then(|| {
+                    line.strip_prefix('\'')
+                        .and_then(|s| s.strip_prefix(key))
+                        .and_then(|s| s.strip_prefix('\''))
+                })
+                .flatten()
+        })?;
+    Some(rest.trim_start().strip_prefix(':')?.trim_start())
+}
+
+fn parse_quoted_u64(line: &str, key: &str, accept_single_quotes: bool) -> Result<Option<u64>> {
+    let Some(rest) = strip_quoted_key(line, key, accept_single_quotes) else {
         return Ok(None);
     };
     let digits = rest.trim().trim_end_matches(',').trim();
     let parsed = digits
         .parse::<u64>()
-        .with_context(|| format!("parsing `{prefix}` value `{digits}`"))?;
+        .with_context(|| format!("parsing `{key}` value `{digits}`"))?;
     Ok(Some(parsed))
 }
 
@@ -412,14 +592,15 @@ fn read_insta_json(path: &Path) -> Result<Value> {
 }
 
 fn strip_insta_header(text: &str) -> Option<&str> {
-    let rest = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))?;
-    let end = rest
-        .find("\n---\n")
-        .map(|pos| pos + 5)
-        .or_else(|| rest.find("\r\n---\r\n").map(|pos| pos + 7))?;
-    Some(&rest[end..])
+    if let Some(rest) = text.strip_prefix("---\r\n") {
+        let end = rest.find("\r\n---\r\n")? + 7;
+        Some(&rest[end..])
+    } else if let Some(rest) = text.strip_prefix("---\n") {
+        let end = rest.find("\n---\n")? + 5;
+        Some(&rest[end..])
+    } else {
+        None
+    }
 }
 
 fn entries(path: &Path) -> Result<BTreeMap<String, u64>> {
@@ -537,6 +718,7 @@ mod tests {
             "mcp/tool-result/crawl_start",
             "mcp/tool-result/run_records",
             "mcp/tool-result/run_outcomes",
+            "mcp/tool-result/dataset_query",
         ];
         for subject in required_mcp {
             assert!(
@@ -547,6 +729,7 @@ mod tests {
 
         let required_cli = [
             "protocol/cli/foxhound/crawl-start-follow",
+            "protocol/cli/foxhound/run-outcomes-follow",
             "protocol/cli/foxhound/run-records",
         ];
         for subject in required_cli {
@@ -604,5 +787,188 @@ mod tests {
             .find(|row| row.measured.subject == "mcp/tools-list/foxhound/crawl")
             .expect("unchanged row");
         assert_eq!(unchanged.verdict, Verdict::Within);
+    }
+
+    fn write_fixture(dir: &Path, rel: &str, contents: &str) -> PathBuf {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn strip_insta_header_matches_closing_delimiter_to_opening_line_ending() {
+        let crlf_with_lf_body = "---\r\nsource: foo.rs\r\n---\r\nline1\n---\nline2\r\n";
+        assert_eq!(
+            strip_insta_header(crlf_with_lf_body),
+            Some("line1\n---\nline2\r\n")
+        );
+
+        let lf_with_crlf_body = "---\nsource: foo.rs\n---\nline1\r\n---\r\nline2\n";
+        assert_eq!(
+            strip_insta_header(lf_with_crlf_body),
+            Some("line1\r\n---\r\nline2\n")
+        );
+
+        let mismatched = "---\r\nsource: foo.rs\n---\nbody";
+        assert_eq!(strip_insta_header(mismatched), None);
+    }
+
+    #[test]
+    fn extract_mcp_profiles_rejects_non_object_product_and_empty_map() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(
+            dir.path(),
+            PROFILE_TOOLS_LIST_SNAP,
+            "---\nsource: test\n---\n{\"collie\": 42}\n",
+        );
+        let mut entries = BTreeMap::new();
+        assert!(extract_mcp_profiles(dir.path(), &mut entries).is_err());
+
+        write_fixture(
+            dir.path(),
+            PROFILE_TOOLS_LIST_SNAP,
+            "---\nsource: test\n---\n{}\n",
+        );
+        let mut empty_entries = BTreeMap::new();
+        assert!(extract_mcp_profiles(dir.path(), &mut empty_entries).is_err());
+    }
+
+    #[test]
+    fn extract_cli_counts_rejects_empty_zero_byte_duplicate_and_bad_u64() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let empty = write_fixture(dir.path(), "empty.snap", "---\nsource: t\n---\n\n");
+        assert!(extract_cli_counts(&empty, &mut BTreeMap::new()).is_err());
+
+        let zero_bytes = write_fixture(
+            dir.path(),
+            "zero.snap",
+            "---\nsource: t\n---\ncrawl start --follow\nN x received response\n",
+        );
+        assert!(extract_cli_counts(&zero_bytes, &mut BTreeMap::new()).is_err());
+
+        let bad_u64 = write_fixture(
+            dir.path(),
+            "bad.snap",
+            "---\nsource: t\n---\nrun records\n1 x sent request hello, nope bytes\n",
+        );
+        assert!(extract_cli_counts(&bad_u64, &mut BTreeMap::new()).is_err());
+
+        let dup = write_fixture(
+            dir.path(),
+            "dup.snap",
+            "---\nsource: t\n---\nrun records\n1 x sent request hello, 10 bytes\n\nrun records\n1 x sent request hello, 20 bytes\n",
+        );
+        assert!(extract_cli_counts(&dup, &mut BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn extract_ts_sdk_counts_supports_single_line_and_rejects_malformed_or_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let single_line = write_fixture(
+            dir.path(),
+            "single.snap",
+            "exports[`suite > connect 1`] = `\n{\n  \"bytes\": { \"sent\": 187, \"received\": 144 },\n}\n`;\n",
+        );
+        let mut parsed = BTreeMap::new();
+        extract_ts_sdk_counts(&single_line, &mut parsed).expect("single-line TS bytes");
+        assert_eq!(parsed["protocol/sdk-typescript/foxhound/connect/sent"], 187);
+        assert_eq!(
+            parsed["protocol/sdk-typescript/foxhound/connect/received"],
+            144
+        );
+
+        let empty = write_fixture(dir.path(), "empty.snap", "// empty\n");
+        assert!(extract_ts_sdk_counts(&empty, &mut BTreeMap::new()).is_err());
+
+        let missing_received = write_fixture(
+            dir.path(),
+            "missing.snap",
+            "exports[`suite > connect 1`] = `\n{\n  \"bytes\": {\n    \"sent\": 187,\n  },\n}\n`;\n",
+        );
+        assert!(extract_ts_sdk_counts(&missing_received, &mut BTreeMap::new()).is_err());
+
+        let missing_block = write_fixture(
+            dir.path(),
+            "noblock.snap",
+            "exports[`suite > connect 1`] = `\n{\n  \"answers\": 1,\n}\n`;\n",
+        );
+        assert!(extract_ts_sdk_counts(&missing_block, &mut BTreeMap::new()).is_err());
+
+        let dup = write_fixture(
+            dir.path(),
+            "dup.snap",
+            "exports[`suite > connect 1`] = `\n{\n  \"bytes\": { \"sent\": 10, \"received\": 20 },\n}\n`;\nexports[`suite > connect 1`] = `\n{\n  \"bytes\": { \"sent\": 30, \"received\": 40 },\n}\n`;\n",
+        );
+        assert!(extract_ts_sdk_counts(&dup, &mut BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn extract_py_sdk_counts_waits_for_snapshot_handles_quotes_and_rejects_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let py = write_fixture(
+            dir.path(),
+            "good.py",
+            r#"
+async def test_connect_protocol_counts() -> None:
+    fixture = '"bytes": {"sent": 9999, "received": 9999}'
+    assert protocol_counts(played.messages) == snapshot(
+        {
+            'bytes': {'sent': 180, 'received': 144},
+        }
+    )
+
+def test_retry_failed_protocol_counts() -> None:
+    assert protocol_counts(played.messages) == snapshot(
+        {
+            'bytes': {
+                'sent': 485,
+                'received': 522,
+            },
+        }
+    )
+"#,
+        );
+        let mut parsed = BTreeMap::new();
+        extract_py_sdk_counts(&py, &mut parsed).expect("valid Python snapshots");
+        assert_eq!(parsed["protocol/sdk-python/foxhound/connect/sent"], 180);
+        assert_eq!(parsed["protocol/sdk-python/foxhound/connect/received"], 144);
+        assert_eq!(
+            parsed["protocol/sdk-python/foxhound/retry-failed/sent"],
+            485
+        );
+        assert_eq!(
+            parsed["protocol/sdk-python/foxhound/retry-failed/received"],
+            522
+        );
+
+        let empty = write_fixture(dir.path(), "empty.py", "# nothing here\n");
+        assert!(extract_py_sdk_counts(&empty, &mut BTreeMap::new()).is_err());
+
+        let missing = write_fixture(
+            dir.path(),
+            "missing.py",
+            "async def test_connect_protocol_counts() -> None:\n    assert True\n",
+        );
+        assert!(extract_py_sdk_counts(&missing, &mut BTreeMap::new()).is_err());
+
+        let pre_snapshot_only = write_fixture(
+            dir.path(),
+            "pre.py",
+            "async def test_connect_protocol_counts() -> None:\n    x = {\"bytes\": {\"sent\": 1, \"received\": 2}}\n    assert x\n",
+        );
+        assert!(extract_py_sdk_counts(&pre_snapshot_only, &mut BTreeMap::new()).is_err());
+
+        let dup = write_fixture(
+            dir.path(),
+            "dup.py",
+            "def test_connect_protocol_counts() -> None:\n    assert x == snapshot({'bytes': {'sent': 1, 'received': 2}})\ndef test_connect_protocol_counts() -> None:\n    assert x == snapshot({'bytes': {'sent': 3, 'received': 4}})\n",
+        );
+        assert!(extract_py_sdk_counts(&dup, &mut BTreeMap::new()).is_err());
     }
 }

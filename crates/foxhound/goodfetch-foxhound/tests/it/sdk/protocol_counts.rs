@@ -335,14 +335,17 @@ fn protocol_counts_add_seeds_100() {
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let entered_in = Arc::clone(&entered);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_in = Arc::clone(&release);
         let mut crawl = Crawl::new();
         let page = crawl.label::<()>(LabelDeclaration::new("page")).unwrap();
         crawl
             .handle(&page, move |_ctx: CrawlContext<()>| {
                 let entered = Arc::clone(&entered_in);
+                let release = Arc::clone(&release_in);
                 async move {
                     entered.notify_one();
-                    std::future::pending::<()>().await;
+                    release.notified().await;
                     Ok(())
                 }
             })
@@ -352,7 +355,11 @@ fn protocol_counts_add_seeds_100() {
             ConnectOptions::default()
                 .engine(EngineChoice::Daemon)
                 .environment(tap_env)
-                .settings(fast_http_settings().set(crawl_settings::KEEP_ALIVE, true)),
+                .settings(
+                    fast_http_settings()
+                        .set(crawl_settings::KEEP_ALIVE, true)
+                        .set(politeness::domain::DELAY, Some(Duration::from_secs(60))),
+                ),
         )
         .await
         .unwrap();
@@ -362,28 +369,33 @@ fn protocol_counts_add_seeds_100() {
             .run_id(&run_id)
             .await
             .unwrap();
-        // Wait for the one initial request to occupy the sole handler slot
-        // (`handler.concurrency = 1`) so `add_seeds` streams with zero race
-        // against `crawl_request.handle`, then stop the keep-alive run.
-        tokio::select! {
-            served = crawl.serve(&run) => panic!("crawl ended unexpectedly before add_seeds: {served:?}"),
-            () = entered.notified() => {}
-        }
-        let seeds: Vec<Seed> = (1..=100)
-            .map(|i| {
-                Seed::new(
-                    site.url("sitemap-seed.test", &format!("/books/{i:03}")),
-                    &page,
-                    (),
-                )
-            })
-            .collect();
-        let answers: Vec<Enqueued> = run
-            .add_seeds(futures_util::stream::iter(seeds))
-            .try_collect()
-            .await
-            .unwrap();
-        let stop_report = run.stop().await.unwrap().into_inner();
+        // Drive `crawl.serve(&run)` concurrently via `tokio::join!` so the sole
+        // handler slot stays occupied while `add_seeds` streams 100 seeds, then
+        // release the parked handler and stop the keep-alive run cleanly. The
+        // 60 s per-domain delay prevents seed #1 from dispatching between
+        // handler completion and `run.stop()` arriving at the daemon.
+        let (served, (answers, stop_report)) = tokio::join!(crawl.serve(&run), async {
+            entered.notified().await;
+            let seeds: Vec<Seed> = (1..=100)
+                .map(|i| {
+                    Seed::new(
+                        site.url("sitemap-seed.test", &format!("/books/{i:03}")),
+                        &page,
+                        (),
+                    )
+                })
+                .collect();
+            let answers: Vec<Enqueued> = run
+                .add_seeds(futures_util::stream::iter(seeds))
+                .try_collect()
+                .await
+                .unwrap();
+            release.notify_one();
+            let stop_report = run.stop().await.unwrap().into_inner();
+            (answers, stop_report)
+        });
+        let served = served.unwrap();
+        assert_eq!(served.report.lifecycle, Lifecycle::Stopped);
         assert_eq!(stop_report.report.lifecycle, Lifecycle::Stopped);
         assert_eq!(answers.len(), 100);
         assert!(

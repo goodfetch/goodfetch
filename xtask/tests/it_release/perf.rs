@@ -796,8 +796,9 @@ fn collie_size_limit_entries_are_declared_and_trip_at_five_kb() {
 }
 
 /// Every Foxhound TypeScript package entry (`@goodfetch/foxhound`,
-/// `@goodfetch/foxhound/testing`, each Foxhound adapter package and
-/// `@goodfetch/n8n-nodes-foxhound`) is declared in `.size-limit.json`, and a
+/// `@goodfetch/foxhound/testing`, each Foxhound adapter package,
+/// `@goodfetch/foxhound-integrations-core`, `@goodfetch/n8n-nodes-foxhound` and
+/// `@goodfetch/activepieces-foxhound`) is declared in `.size-limit.json`, and a
 /// +5 kB brotli increase on any entry trips `xtask perf` without an accepted
 /// "Performance change" section (ADR 0071; issue 1531).
 /// Declares no story of its own (ADR 0072).
@@ -823,7 +824,9 @@ fn foxhound_size_limit_entries_are_declared_and_trip_at_five_kb() {
         "foxhound-ai-sdk",
         "foxhound-langchain",
         "foxhound-mastra",
+        "foxhound-integrations-core",
         "n8n-nodes-foxhound",
+        "activepieces-foxhound",
     ] {
         assert!(
             declared.contains(required),

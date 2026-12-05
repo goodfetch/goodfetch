@@ -2,165 +2,29 @@
 // snapshots of requests sent, answers and events received, and their UTF-8 byte
 // lengths after the shared redactions (`snapshot-filters.json`) on the Scripted
 // engine in the Quick suite. Declares no story of its own (ADR 0072).
-import type { Transport } from "@goodfetch/collie-client/runtime";
-import {
-  playScript,
-  protocolCounts,
-  protocolCountsWithBytes,
-  type PlayedMessage,
-} from "@goodfetch/test-support";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { playScript, protocolCounts, protocolCountsWithBytes } from "@goodfetch/test-support";
 import { describe, expect, test } from "vitest";
 import { crawl, listing, products } from "../tests/programs/two-page-types.ts";
+import { createSeedScriptedEngine } from "../tests/seed-engine.ts";
 import { Crawl, seed, type DatasetRecord } from "./index.ts";
 import { connectOver } from "./testing.ts";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-/**
- * Minimal Scripted engine speaking `hello`, `crawl.start`, and `run.add_seeds`
- * (`$/credit` -> `$/seeds` -> `$/enqueued`) for the 100-seed counted scenario.
- */
-function addSeedsScriptedEngine(): {
-  readonly transport: Transport;
-  readonly messages: readonly PlayedMessage[];
-} {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const messages: PlayedMessage[] = [];
-  let totalAdded = 0;
-  let buffered = "";
-  let engineController: ReadableStreamDefaultController<Uint8Array> | undefined;
-
-  const emit = (message: Record<string, unknown>): void => {
-    messages.push({ from: "engine", message });
-    engineController?.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
-  };
-
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      engineController = controller;
-    },
-  });
-
-  const handleLine = (line: string): void => {
-    if (line.trim() === "") return;
-    const parsed: unknown = JSON.parse(line);
-    if (!isRecord(parsed)) return;
-    messages.push({ from: "client", message: parsed });
-    const method = parsed["method"];
-    const id = parsed["id"];
-    if (method === "hello") {
-      emit({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocol_version: "0.1",
-          product: "foxhound",
-          product_version: "0.0.0",
-          engine_instance: "0123456789abcdef",
-        },
-      });
-      return;
-    }
-    if (method === "crawl.start") {
-      emit({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
-          lifecycle: "running",
-          started_as: "new",
-          needs: "foxhound",
-          seeds: [{ kind: "added", id: "r-0", url: "https://shop.test/0" }],
-        },
-      });
-      return;
-    }
-    if (method === "run.add_seeds" && typeof id === "number") {
-      totalAdded = 0;
-      emit({
-        jsonrpc: "2.0",
-        method: "$/credit",
-        params: { id, credits: 256 },
-      });
-      return;
-    }
-    if (method === "$/seeds") {
-      const rawParams = parsed["params"];
-      if (!isRecord(rawParams)) return;
-      const paramId = rawParams["id"];
-      const rawSeeds = rawParams["seeds"];
-      if (typeof paramId !== "number" || !Array.isArray(rawSeeds)) return;
-      if (rawSeeds.length > 0) {
-        const answers = rawSeeds.map((entry) => {
-          totalAdded += 1;
-          const url = isRecord(entry) && typeof entry["url"] === "string" ? entry["url"] : "";
-          return {
-            kind: "added",
-            id: `r-${String(totalAdded)}`,
-            url,
-          };
-        });
-        emit({
-          jsonrpc: "2.0",
-          method: "$/enqueued",
-          params: { id: paramId, answers },
-        });
-        emit({
-          jsonrpc: "2.0",
-          method: "$/credit",
-          params: { id: paramId, credits: rawSeeds.length },
-        });
-      }
-      if (rawParams["end"] === true) {
-        emit({
-          jsonrpc: "2.0",
-          id: paramId,
-          result: { added: totalAdded, not_added: 0 },
-        });
-      }
-      return;
-    }
-    if (method === "run.abort") {
-      emit({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
-          lifecycle: "stopped",
-          stop_reason: { kind: "abort", by: "client" },
-          started_at: "2026-01-01T00:00:00Z",
-          ended_at: "2026-01-01T00:00:00Z",
-          needs: "foxhound",
-          completeness: "incomplete",
-        },
-      });
-    }
-  };
-
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      buffered += decoder.decode(chunk, { stream: true });
-      let newline = buffered.indexOf("\n");
-      while (newline !== -1) {
-        const line = buffered.slice(0, newline);
-        buffered = buffered.slice(newline + 1);
-        handleLine(line);
-        newline = buffered.indexOf("\n");
-      }
-    },
-    close() {
-      try {
-        engineController?.close();
-      } catch {
-        // Stream already closed.
-      }
-    },
-  });
-
-  return { transport: { readable, writable }, messages };
+function exportSaveAsScript(dir: string, savePath: string): URL {
+  const source = new URL(
+    "../../../../test-support/fixtures/engine-scripts/counted/foxhound-export-save-as.json",
+    import.meta.url,
+  );
+  const rewritten = readFileSync(source, "utf8").replaceAll(
+    JSON.stringify("/work/out/export-snapshot.jsonl"),
+    JSON.stringify(savePath),
+  );
+  const file = join(dir, "foxhound-export-save-as.json");
+  writeFileSync(file, rewritten);
+  return pathToFileURL(file);
 }
 
 describe("Foxhound TypeScript SDK counted protocol scenarios", () => {
@@ -249,7 +113,7 @@ describe("Foxhound TypeScript SDK counted protocol scenarios", () => {
   });
 
   test("addSeeds of 100 seeds", async () => {
-    const engine = addSeedsScriptedEngine();
+    const engine = createSeedScriptedEngine();
     const foxhound = await connectOver(engine.transport);
     const c = new Crawl();
     const page = c.label("page");
@@ -273,22 +137,30 @@ describe("Foxhound TypeScript SDK counted protocol scenarios", () => {
   });
 
   test("export and saveAs", async () => {
-    const played = playScript("counted/foxhound-export-save-as.json");
-    const foxhound = await connectOver(played.transport);
-    const c = new Crawl();
-    const page = c.label("page");
-    const items = c.dataset("items");
-    c.handle(page, async () => undefined);
-    const run = await foxhound.startCrawl(c, {
-      seeds: [seed("https://shop.test/0", page)],
-    });
-    const exported = await run.export(items, { format: "jsonl" });
-    const saved = await exported.saveAs("/tmp/export-snapshot.jsonl");
-    await foxhound.close();
+    const dir = mkdtempSync(join(tmpdir(), "goodfetch-export-counted-"));
+    try {
+      const savePath = resolve(join(dir, "export-snapshot.jsonl"));
+      const played = playScript(exportSaveAsScript(dir, savePath));
+      const foxhound = await connectOver(played.transport);
+      const c = new Crawl();
+      const page = c.label("page");
+      const items = c.dataset("items");
+      c.handle(page, async () => undefined);
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://shop.test/0", page)],
+      });
+      const exported = await run.export(items, { format: "jsonl" });
+      const saved = await exported.saveAs(savePath);
+      await foxhound.close();
 
-    expect(exported.id).toBe("exp-1");
-    expect(saved.size).toBe(12);
-    expect(played.done()).toEqual({ kind: "finished" });
-    expect(protocolCountsWithBytes(played.messages)).toMatchSnapshot("export-save-as");
+      expect(exported.id).toBe("exp-1");
+      expect(saved.size).toBe(12);
+      expect(played.done()).toEqual({ kind: "finished" });
+      expect(protocolCountsWithBytes(played.messages, { folder: savePath })).toMatchSnapshot(
+        "export-save-as",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

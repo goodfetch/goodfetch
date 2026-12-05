@@ -42,7 +42,7 @@ exports[`Foxhound TypeScript SDK counted protocol scenarios > export and saveAs 
   "answers": 5,
   "bytes": {
     "received": 843,
-    "sent": 720,
+    "sent": 702,
   },
   "events": 0,
   "replies": 0,

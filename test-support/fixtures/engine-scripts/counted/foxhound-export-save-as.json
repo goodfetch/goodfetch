@@ -73,7 +73,7 @@
         "method": "export.save_as",
         "params": {
           "export_id": "exp-1",
-          "path": "/tmp/export-snapshot.jsonl"
+          "path": "/work/out/export-snapshot.jsonl"
         }
       }
     },

@@ -152,7 +152,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 175488,
+                "wire_bytes": 176328,
             },
             "data": {
                 "count": 10,
@@ -390,7 +390,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 337124,
+                "wire_bytes": 337964,
             },
         }
     )

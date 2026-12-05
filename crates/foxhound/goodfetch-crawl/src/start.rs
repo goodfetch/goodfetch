@@ -886,23 +886,17 @@ async fn start_with_options(
 ) -> Result<CrawlStarted, CallError> {
     let (run_id, checkpoint) = parse_start_identity(&mut params)?;
     check_client_start(&params, &context)?;
-    // A `timeout` of 0 is refused before any Run starts; one given is the
-    // Run's `timeout.run`, over what its settings say (ADR 0080).
-    let given_timeout = params
-        .timeout
-        .map(|given| {
-            given
-                .map(|millis| Deadline::argument(&TIMEOUT_RUN, millis).map(|own| own.duration()))
-                .transpose()
-        })
-        .transpose()?;
+    let given_timeout = parse_given_timeout(&params)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
     let work = context.runs().counted_work();
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
-    let timeout = given_timeout.unwrap_or_else(|| settings.resolved().get(&TIMEOUT_RUN));
+    let timeout = match given_timeout {
+        GivenTimeout::Explicit(timeout) => timeout,
+        GivenTimeout::Inherit => settings.resolved().get(&TIMEOUT_RUN),
+    };
     let (fragments, avoid_trap_links, labels, datasets) =
         validate_crawl_config(&params, &settings, pages, sinks, &own_sinks, &context).await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
@@ -1020,6 +1014,24 @@ fn parse_start_identity(
         ));
     }
     Ok((run_id, checkpoint))
+}
+
+enum GivenTimeout {
+    Inherit,
+    Explicit(Option<std::time::Duration>),
+}
+
+/// Validates a per-call `timeout` argument before any Run opens; `0` is refused
+/// as `setting_invalid` naming `timeout.run` (ADR 0080).
+fn parse_given_timeout(params: &CrawlStartParams) -> Result<GivenTimeout, CallError> {
+    match params.timeout {
+        None => Ok(GivenTimeout::Inherit),
+        Some(None) => Ok(GivenTimeout::Explicit(None)),
+        Some(Some(millis)) => {
+            let own = Deadline::argument(&TIMEOUT_RUN, millis)?;
+            Ok(GivenTimeout::Explicit(Some(own.duration())))
+        }
+    }
 }
 
 async fn open_crawl_run(

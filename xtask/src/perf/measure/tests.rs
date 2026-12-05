@@ -6,14 +6,15 @@ use std::process::Command;
 
 use crate::git;
 use crate::metadata;
-use crate::perf::reference_cache::{self, CacheHits, HostFingerprint};
+use crate::perf::reference_cache::{self, CacheHits, HostFingerprint, TreePosition};
 use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
 use super::{
     Plan, PoolJob, PoolSide, PreparedRun, admission_filter, cargo_bench, cargo_bench_batches,
     has_valid_worktree, hash_head_executables_from_messages, is_clean_tree_at,
-    measure_at_once_with_workers, move_tree, plan_head_jobs, reference_tree, remove_reference_tree,
-    run_pool, size_limit, target_priority, target_tokens, verify_shadow_diff,
+    max_parallel_perf_trees, measure_at_once_with_workers, move_tree, persist_cache_entries,
+    plan_head_jobs, reference_tree, remove_reference_tree, run_pool, size_limit, target_priority,
+    target_tokens, verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -851,6 +852,7 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
         base_chunks: BTreeMap::new(),
         head_chunks: BTreeMap::new(),
         ref_chunks: BTreeMap::new(),
+        exe_reused_head: BTreeMap::new(),
         shadow_expected: Vec::new(),
         jobs: Vec::new(),
         cached_reference_entry: None,
@@ -893,5 +895,149 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
     assert_eq!(
         reference_cache::purge_excluded_head_executables(&cache_path).expect("purge"),
         1
+    );
+}
+
+#[test]
+fn max_parallel_perf_trees_respects_cores_and_mem_thresholds() {
+    assert_eq!(max_parallel_perf_trees(0, 32, Some(128)), 0);
+    assert_eq!(max_parallel_perf_trees(1, 32, Some(128)), 1);
+    assert_eq!(max_parallel_perf_trees(3, 23, Some(128)), 1);
+    assert_eq!(max_parallel_perf_trees(3, 24, None), 1);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(83)), 1);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(84)), 2);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(113)), 2);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(114)), 3);
+    assert_eq!(max_parallel_perf_trees(2, 24, Some(128)), 2);
+}
+
+fn sample_host_fingerprint() -> HostFingerprint {
+    HostFingerprint {
+        cpu_model: "test-cpu".to_owned(),
+        kernel: "test-kernel".to_owned(),
+        rustc_version: "rustc 1.94.0".to_owned(),
+        ci_image_digest: "none".to_owned(),
+        valgrind_version: "valgrind-3.22.0".to_owned(),
+        gungraun_runner_version: "0.18.1".to_owned(),
+        glibc_version: "2.39".to_owned(),
+        tmpdir: "/tmp".to_owned(),
+        rustflags: String::new(),
+        cargo_profile_bench: BTreeMap::new(),
+        callgrind_names: String::new(),
+    }
+}
+
+fn empty_prepared_run(head_clean_commit: Option<&str>) -> PreparedRun {
+    PreparedRun {
+        base_chunks: BTreeMap::new(),
+        head_chunks: BTreeMap::new(),
+        ref_chunks: BTreeMap::new(),
+        exe_reused_head: BTreeMap::new(),
+        shadow_expected: Vec::new(),
+        jobs: Vec::new(),
+        cached_reference_entry: None,
+        head_clean_commit: head_clean_commit.map(str::to_owned),
+        cache_hits: CacheHits::default(),
+    }
+}
+
+#[test]
+fn persist_cache_entries_backfills_exe_reused_head_into_clean_commit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let cache_path = root.join("perf-cache.json");
+    let fp = sample_host_fingerprint();
+    let head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let engine_sha = "e".repeat(64);
+    let engine_chunk = "{\"id\":\"cached-engine\"}\n".to_owned();
+    let startup_chunk = "{\"id\":\"fresh-startup\"}\n".to_owned();
+
+    let seed = [(
+        "goodfetch-engine/instructions".to_owned(),
+        engine_sha.clone(),
+        engine_chunk.clone(),
+    )];
+    reference_cache::save_head_executables(&cache_path, &fp, &seed).expect("seed head exe");
+
+    let plan = Plan {
+        base: "0000000000000000000000000000000000000000".to_owned(),
+        head_targets: vec![
+            "goodfetch-collie/startup".to_owned(),
+            "goodfetch-engine/instructions".to_owned(),
+        ],
+        base_targets: Vec::new(),
+        base_cached_targets: BTreeSet::new(),
+        head_executable_hashes: BTreeMap::from([(
+            "goodfetch-engine/instructions".to_owned(),
+            engine_sha,
+        )]),
+        target_directory: root.join("target"),
+        reference: None,
+        reference_cache: Some(cache_path.clone()),
+        fingerprint: Some(fp.clone()),
+    };
+    let mut prepared = empty_prepared_run(Some(head_sha));
+    plan_head_jobs(
+        OsStr::new("cargo"),
+        root,
+        &plan,
+        &cache_path,
+        &fp,
+        1,
+        false,
+        &root.join("target/gungraun"),
+        &root.join("target/parts"),
+        &mut prepared,
+    );
+    assert_eq!(
+        prepared
+            .exe_reused_head
+            .get("goodfetch-engine/instructions"),
+        Some(&engine_chunk)
+    );
+    assert!(
+        !prepared
+            .exe_reused_head
+            .contains_key("goodfetch-collie/startup")
+    );
+
+    let newly = BTreeMap::from([("goodfetch-collie/startup".to_owned(), startup_chunk.clone())]);
+    persist_cache_entries(
+        &cache_path,
+        &fp,
+        &plan,
+        &prepared,
+        false,
+        false,
+        BTreeMap::new(),
+        newly,
+        BTreeMap::new(),
+        None,
+        None,
+    )
+    .expect("persist cache entries");
+
+    let lookup_head = |target: &str| {
+        reference_cache::lookup_commit_target(
+            &cache_path,
+            head_sha,
+            target,
+            TreePosition::Head,
+            &fp,
+        )
+    };
+    assert_eq!(lookup_head("goodfetch-collie/startup"), Some(startup_chunk));
+    assert_eq!(
+        lookup_head("goodfetch-engine/instructions"),
+        Some(engine_chunk)
+    );
+    assert_eq!(
+        reference_cache::lookup_head_executable(
+            &cache_path,
+            "goodfetch-collie/startup",
+            &"f".repeat(64),
+            &fp
+        ),
+        None
     );
 }

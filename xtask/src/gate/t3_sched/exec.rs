@@ -36,9 +36,10 @@ use super::{
     PhaseRunner, PlanInput, ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleArguments,
     ScheduleMode, T3NodeSpec, T3SchedulePlan, T3ScheduledExecutor, build_t3_plan,
     check_print_plan_or_records, collect_per_phase_timeout_overrides, ensure_valid_commit_label,
-    execute_t3_plan, exit_code_from_status, format_realized_order, parse_mem_available_gib,
-    parse_optional_pos_u64_env, parse_optional_u64_env, read_lane_m_override, read_memory_high_env,
-    read_veto_policy, render_plan,
+    estimate_phase_duration_from_timings, execute_t3_plan, exit_code_from_status,
+    format_realized_order, parse_mem_available_gib, parse_optional_pos_u64_env,
+    parse_optional_u64_env, read_lane_m_override, read_memory_high_env, read_veto_policy,
+    render_plan,
 };
 use crate::child_cargo;
 use crate::environment::Environment;
@@ -659,6 +660,10 @@ struct SystemdPhaseRunner {
     summary_rows: Mutex<Vec<TimingSummaryRow>>,
 }
 
+pub(super) fn should_narrow_perf_scope(grant: &ResolvedNodeGrant) -> bool {
+    (grant.folded || !grant.expanded) && grant.cores > PERF_TAIL_CORES
+}
+
 impl SystemdPhaseRunner {
     fn uses_systemd_scope(&self) -> bool {
         self.effective_schedule != ScheduleMode::Serial
@@ -756,7 +761,7 @@ impl SystemdPhaseRunner {
 
     fn narrow_perf_scope(unit: Option<&str>, grant: &ResolvedNodeGrant) -> Option<CpuSet> {
         let unit = unit?;
-        if grant.cores <= PERF_TAIL_CORES {
+        if !should_narrow_perf_scope(grant) {
             return None;
         }
         let top = grant.cpus.top_n(PERF_TAIL_CORES)?;
@@ -1145,7 +1150,7 @@ impl SystemdPhaseRunner {
         on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
     ) -> Result<i32, FatalGateError> {
         let grace = self.active.grace_for(spec);
-        if spec.name == "perf" {
+        if spec.name == "perf" && should_narrow_perf_scope(grant) {
             spawn_and_tee_perf(
                 cmd,
                 log_file,
@@ -2009,29 +2014,8 @@ pub(super) fn run_schedule_cli(
         ));
     }
 
-    let runner = build_systemd_runner(args, environment, &root, &records, &plan)?;
-    let probe = HostResourceProbe::new(started, runner.target_root.clone());
-    let veto_policy = read_veto_policy(args.min_free_gb)?;
-    let downgrade_cb = Arc::new(|ev: &DemandDowngradeEvent| {
-        let narrowed = ev
-            .narrowed_cpus
-            .as_ref()
-            .map_or_else(|| "unchanged".to_owned(), CpuSet::format_spec);
-        output::line(&format!(
-            "=== T3 demand downgrade: {} emitted '{}' ({} -> {} cores, scope AllowedCPUs={narrowed}) ===",
-            ev.phase, PERF_TAIL_ACTIVE_MARKER, ev.from_cores, ev.to_cores
-        ));
-    });
-
+    let executor = build_scheduled_executor(args, environment, started, &root, &records, &plan)?;
     signals::install();
-    let executor = Arc::new(T3ScheduledExecutor::new(
-        plan.clone(),
-        runner,
-        probe,
-        veto_policy,
-        Some(downgrade_cb),
-        true,
-    ));
     let summary = match execute_t3_plan(&plan, Arc::clone(&executor)) {
         Ok(s) => s,
         Err(fatal) => {
@@ -2066,6 +2050,43 @@ pub(super) fn run_schedule_cli(
         ));
     }
     Ok(exit_code_from_status(verdict))
+}
+
+fn build_scheduled_executor(
+    args: &ScheduleArguments,
+    environment: &Environment,
+    started: Instant,
+    root: &Path,
+    records: &Path,
+    plan: &T3SchedulePlan,
+) -> Result<Arc<T3ScheduledExecutor<SystemdPhaseRunner, HostResourceProbe>>> {
+    let runner = build_systemd_runner(args, environment, root, records, plan)?;
+    let expected_constrained_duration = std::fs::read_to_string(&runner.timings_file)
+        .ok()
+        .and_then(|raw| estimate_phase_duration_from_timings(&raw, "constrained-shuffled"));
+    let probe = HostResourceProbe::new(started, runner.target_root.clone());
+    let veto_policy = read_veto_policy(args.min_free_gb)?;
+    let downgrade_cb = Arc::new(|ev: &DemandDowngradeEvent| {
+        let narrowed = ev
+            .narrowed_cpus
+            .as_ref()
+            .map_or_else(|| "unchanged".to_owned(), CpuSet::format_spec);
+        output::line(&format!(
+            "=== T3 demand downgrade: {} emitted '{}' ({} -> {} cores, scope AllowedCPUs={narrowed}) ===",
+            ev.phase, PERF_TAIL_ACTIVE_MARKER, ev.from_cores, ev.to_cores
+        ));
+    });
+    Ok(Arc::new(
+        T3ScheduledExecutor::new(
+            plan.clone(),
+            runner,
+            probe,
+            veto_policy,
+            Some(downgrade_cb),
+            true,
+        )
+        .with_expected_constrained_duration(expected_constrained_duration),
+    ))
 }
 
 fn write_t3_junit_manifest_best_effort(junit_dir: &Path, verdict: i32) {

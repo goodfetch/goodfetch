@@ -11,10 +11,11 @@ use super::{
     LaneMOverride, MemoryHighLimit, PerfScope, PhaseExecOutput, PhaseRunner, PlanInput,
     ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleMode, T3NodeSpec,
     T3ScheduledExecutor, VetoOutcome, VetoPolicy, VetoTracker, build_t3_plan,
-    constrained_target_cpus, default_lane_m_count, execute_t3_plan, fuzz_runs_shared_single_round,
-    legacy_serial_phases, parse_hundredths, parse_mem_available_gib,
-    parse_psi_some_avg10_hundredths, render_plan, resolve_runtime_grant, scale_fuzz_target_seconds,
-    scale_lane_m_timeout_seconds,
+    constrained_target_cpus, default_lane_m_count, estimate_phase_duration_from_timings,
+    execute_t3_plan, fuzz_runs_shared_single_round, legacy_serial_phases, parse_hundredths,
+    parse_mem_available_gib, parse_psi_some_avg10_hundredths, populate_phase_env, render_plan,
+    resolve_runtime_grant, scale_fuzz_target_seconds, scale_lane_m_timeout_seconds,
+    should_hold_fuzz_run_for_constrained,
 };
 use crate::gate::dag::{
     DagNode, ExclusiveToken, FailureClass, FatalGateError, HaltKind, RawExecutionResult,
@@ -396,7 +397,7 @@ fn veto_tracker_defers_concurrent_and_admits_once_alone_or_cleared() {
 
     // 94 GiB free on / passes perf (expected growth 6 GiB -> requires 71 GiB, NOT 65 + 50 steady-state!).
     let healthy = ResourceSample {
-        mem_available_gib: Some(20),
+        mem_available_gib: Some(40),
         lane_psi_some_avg10_hundredths: Some(428),
         free_root_disk_gb: Some(94),
         free_target_disk_gb: Some(200),
@@ -431,7 +432,7 @@ fn veto_tracker_defers_concurrent_and_admits_once_alone_or_cleared() {
 
     // Low MemAvailable and low disk on / also defer when running_count > 0.
     let low_mem = ResourceSample {
-        mem_available_gib: Some(13), // 6 anon + 8 headroom = 14
+        mem_available_gib: Some(31), // 24 anon + 8 headroom = 32
         ..healthy
     };
     assert!(matches!(
@@ -1083,4 +1084,295 @@ fn swarm_dst_proptest_snapshot_sweeps_simulation_seed_junits_and_writes_phase_en
     assert_eq!(constrained.cpu_quota.as_deref(), Some("800%"));
     assert_eq!(constrained.order_seed, Some(777));
     assert_eq!(constrained.detect_async_leaks, Some(true));
+}
+
+#[test]
+fn fold_perf_grants_24c_disjoint_alongside_constrained_shuffled_and_preserves_lanes() {
+    let fold_plan = build_t3_plan(&base_input(32, ScheduleMode::LanesFold)).unwrap();
+    let perf_spec = fold_plan.nodes.iter().find(|n| n.name == "perf").unwrap();
+    let constrained_spec = fold_plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "constrained-shuffled")
+        .unwrap();
+    assert_eq!(perf_spec.anon_reservation_gib, 24);
+
+    let rendered = render_plan(&fold_plan);
+    assert!(rendered.contains("fold_perf_cpus=8-31"), "{rendered}");
+    assert!(rendered.contains("fold_perf_cores=24"), "{rendered}");
+
+    // When constrained-shuffled is the only remaining Lane-T node, perf gets 8-31 (24c)
+    // and constrained-shuffled gets 0-7 (8c) with zero overlap.
+    let remaining_fold = ["constrained-shuffled", "perf", "fuzz-build", "fuzz-run"];
+    let perf_grant = resolve_runtime_grant(&fold_plan, perf_spec, &remaining_fold, None);
+    let constrained_grant =
+        resolve_runtime_grant(&fold_plan, constrained_spec, &remaining_fold, None);
+    assert_eq!(constrained_grant.cpus.format_spec(), "0-7");
+    assert_eq!(constrained_grant.cores, 8);
+    assert_eq!(perf_grant.cpus.format_spec(), "8-31");
+    assert_eq!(perf_grant.cores, 24);
+    assert!(perf_grant.expanded);
+    assert!(perf_grant.folded);
+    assert!(constrained_grant.cpus.is_disjoint(&perf_grant.cpus));
+    assert_eq!(
+        perf_grant.timeout_s,
+        scale_lane_m_timeout_seconds(perf_spec.base_timeout_s, 24)
+    );
+
+    // Same-tick readiness with only constrained-shuffled and perf also remains disjoint.
+    let same_tick = ["constrained-shuffled", "perf"];
+    let perf_same = resolve_runtime_grant(&fold_plan, perf_spec, &same_tick, None);
+    let constrained_same = resolve_runtime_grant(&fold_plan, constrained_spec, &same_tick, None);
+    assert_eq!(constrained_same.cpus.format_spec(), "0-7");
+    assert_eq!(perf_same.cpus.format_spec(), "8-31");
+    assert!(constrained_same.cpus.is_disjoint(&perf_same.cpus));
+
+    // While another Lane-T node (heavy-stress) is still remaining, perf stays on lane_m (8c).
+    let with_heavy = [
+        "heavy-stress",
+        "constrained-shuffled",
+        "perf",
+        "fuzz-build",
+        "fuzz-run",
+    ];
+    let perf_unfolded = resolve_runtime_grant(&fold_plan, perf_spec, &with_heavy, None);
+    assert_eq!(perf_unfolded.cpus.format_spec(), "24-31");
+    assert_eq!(perf_unfolded.cores, 8);
+    assert!(!perf_unfolded.folded);
+
+    // `--schedule lanes` fallback is preserved untouched (fold_active == false).
+    let lanes_plan = build_t3_plan(&base_input(32, ScheduleMode::Lanes)).unwrap();
+    let lanes_perf = lanes_plan.nodes.iter().find(|n| n.name == "perf").unwrap();
+    let lanes_grant = resolve_runtime_grant(&lanes_plan, lanes_perf, &remaining_fold, None);
+    assert_eq!(lanes_grant.cpus.format_spec(), "24-31");
+    assert_eq!(lanes_grant.cores, 8);
+    assert!(!lanes_grant.folded);
+}
+
+#[test]
+fn fold_wait_predicate_and_timings_median_estimator() {
+    assert!(!should_hold_fuzz_run_for_constrained(
+        false,
+        Some(Duration::from_secs(0)),
+        Some(Duration::from_secs(500)),
+        Duration::from_secs(100),
+    ));
+    assert!(!should_hold_fuzz_run_for_constrained(
+        true,
+        None,
+        Some(Duration::from_secs(500)),
+        Duration::from_secs(100),
+    ));
+    assert!(!should_hold_fuzz_run_for_constrained(
+        true,
+        Some(Duration::from_secs(0)),
+        None,
+        Duration::from_secs(100),
+    ));
+    // 1000s expected, 399s elapsed -> 601s remaining -> do NOT hold (fold immediately).
+    assert!(!should_hold_fuzz_run_for_constrained(
+        true,
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(1000)),
+        Duration::from_secs(409),
+    ));
+    // 1000s expected, 400s elapsed -> 600s remaining -> HOLD.
+    assert!(should_hold_fuzz_run_for_constrained(
+        true,
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(1000)),
+        Duration::from_secs(410),
+    ));
+
+    let jsonl = [
+        r#"{"phase":"constrained-shuffled","duration_s":9999,"exit_code":0,"reused":false,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":100,"exit_code":1,"reused":false,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":5,"exit_code":0,"reused":true,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":0,"exit_code":0,"reused":false,"skipped":true}"#,
+        r#"{"phase":"perf","duration_s":42,"exit_code":0,"reused":false,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":620,"exit_code":0,"reused":false,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":580,"exit_code":0,"reused":false,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":600,"exit_code":0,"reused":false,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":700,"exit_code":0,"reused":false,"skipped":false}"#,
+        r#"{"phase":"constrained-shuffled","duration_s":590,"exit_code":0,"reused":false,"skipped":false}"#,
+        "not-json-line",
+    ]
+    .join("\n");
+    // Last 5 passing non-reused non-skipped rows: [580, 590, 600, 620, 700] -> median 600s
+    assert_eq!(
+        estimate_phase_duration_from_timings(&jsonl, "constrained-shuffled"),
+        Some(Duration::from_secs(600))
+    );
+    assert_eq!(
+        estimate_phase_duration_from_timings("", "constrained-shuffled"),
+        None
+    );
+}
+
+#[test]
+fn fuzz_build_populates_and_injects_fuzz_target_seconds() {
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.fuzz_mode = FuzzScope::Deep;
+    let plan = build_t3_plan(&input).unwrap();
+    let build = plan.nodes.iter().find(|n| n.name == "fuzz-build").unwrap();
+    let run = plan.nodes.iter().find(|n| n.name == "fuzz-run").unwrap();
+    assert_eq!(build.fuzz_target_seconds, run.fuzz_target_seconds);
+    assert!(build.fuzz_target_seconds.is_some());
+
+    let remaining = ["constrained-shuffled", "fuzz-build", "fuzz-run"];
+    let grant = resolve_runtime_grant(&plan, build, &remaining, None);
+    assert_eq!(grant.fuzz_target_seconds, run.fuzz_target_seconds);
+    let mut env = Vec::new();
+    populate_phase_env(&plan, build, &grant, false, &mut env);
+    let injected = env
+        .iter()
+        .find(|(k, _)| k == "GOODFETCH_FUZZ_TARGET_SECONDS")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(
+        injected,
+        run.fuzz_target_seconds.map(|s| s.to_string()).as_deref()
+    );
+}
+
+#[test]
+fn fold_wait_holds_fuzz_run_until_constrained_finishes_then_runs_solo_32c() {
+    struct HoldRunner {
+        constrained_entered: Barrier,
+        constrained_finished: AtomicBool,
+        fuzz_saw_constrained_finished: AtomicBool,
+    }
+    impl PhaseRunner for HoldRunner {
+        fn run_phase(
+            &self,
+            _request: &StepExecutionRequest,
+            spec: &T3NodeSpec,
+            _grant: &ResolvedNodeGrant,
+            _on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
+        ) -> Result<PhaseExecOutput, FatalGateError> {
+            if spec.name == "constrained-shuffled" {
+                self.constrained_entered.wait();
+                // Stay in-flight briefly so counts-deep -> perf -> fuzz-build finish
+                // and fuzz-run becomes ready while constrained-shuffled is still running,
+                // triggering fold-wait deferral in check_admission.
+                std::thread::sleep(Duration::from_millis(150));
+                self.constrained_finished.store(true, Ordering::Release);
+            } else if spec.name == "counts-deep" {
+                // `counts-deep` holds only TargetRelease (never GitCommon), so heavy-stress
+                // completes and constrained-shuffled starts without any token deadlock.
+                self.constrained_entered.wait();
+            } else if spec.name == "fuzz-run" {
+                self.fuzz_saw_constrained_finished.store(
+                    self.constrained_finished.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
+            }
+            Ok(PhaseExecOutput {
+                result: RawExecutionResult {
+                    raw_exit_status: 0,
+                    effective_status: 0,
+                    record_status: RecordStatus::Pass,
+                    elapsed_secs: 0,
+                    failure_class: FailureClass::None,
+                    log_path: None,
+                    junit_path: None,
+                    halt_kind: HaltKind::None,
+                    breaker_reason: None,
+                    record_evidence: Vec::new(),
+                    ran_test_step: true,
+                    interrupted: false,
+                },
+                lane_psi_some_avg10_hundredths: None,
+            })
+        }
+
+        fn record_phase(
+            &self,
+            _node: &DagNode,
+            _spec: &T3NodeSpec,
+            _grant: &ResolvedNodeGrant,
+            _result: &RawExecutionResult,
+        ) -> Result<(), FatalGateError> {
+            Ok(())
+        }
+    }
+
+    let mut input = base_input(32, ScheduleMode::LanesFold);
+    input.fuzz_mode = FuzzScope::Quick;
+    let plan = build_t3_plan(&input).unwrap();
+
+    let runner = HoldRunner {
+        constrained_entered: Barrier::new(2),
+        constrained_finished: AtomicBool::new(false),
+        fuzz_saw_constrained_finished: AtomicBool::new(false),
+    };
+    let executor = Arc::new(
+        T3ScheduledExecutor::new(
+            plan.clone(),
+            runner,
+            StaticProbe,
+            VetoPolicy::default(),
+            None,
+            false,
+        )
+        .with_expected_constrained_duration(Some(Duration::from_secs(300))),
+    );
+    let summary = execute_t3_plan(&plan, Arc::clone(&executor)).unwrap();
+    assert_eq!(summary.red, Vec::new());
+    assert!(
+        executor
+            .runner
+            .fuzz_saw_constrained_finished
+            .load(Ordering::Acquire),
+        "fuzz-run must wait until constrained-shuffled finishes when remaining <= 600s"
+    );
+
+    let realized = executor.realized_order();
+    let fuzz = realized
+        .iter()
+        .find(|entry| entry.phase == "fuzz-run")
+        .expect("fuzz-run realized");
+    assert_eq!(
+        fuzz.cores, 32,
+        "fuzz-run must launch solo on 32c after fold-wait"
+    );
+    assert!(fuzz.expanded && !fuzz.folded);
+}
+
+#[test]
+fn solo_expanded_perf_skips_tail_narrowing_while_concurrent_perf_narrows() {
+    use super::exec::should_narrow_perf_scope;
+
+    let plan = build_t3_plan(&base_input(32, ScheduleMode::LanesFold)).unwrap();
+    let perf = plan.nodes.iter().find(|n| n.name == "perf").unwrap();
+
+    // Solo perf (no Lane-T sibling remaining): expanded=true, folded=false -> skip narrowing.
+    let solo = resolve_runtime_grant(&plan, perf, &["perf", "fuzz-build", "fuzz-run"], None);
+    assert!(solo.expanded && !solo.folded && solo.cores == 32);
+    assert!(!should_narrow_perf_scope(&solo));
+
+    // Folded perf alongside constrained-shuffled: expanded=true, folded=true -> still narrows.
+    let folded = resolve_runtime_grant(
+        &plan,
+        perf,
+        &["constrained-shuffled", "perf", "fuzz-build", "fuzz-run"],
+        None,
+    );
+    assert!(folded.expanded && folded.folded && folded.cores == 24);
+    assert!(should_narrow_perf_scope(&folded));
+
+    // Normal 8c concurrent perf alongside Lane-T: expanded=false, folded=false -> still narrows.
+    let lane_m = resolve_runtime_grant(
+        &plan,
+        perf,
+        &[
+            "nextest-t3",
+            "constrained-shuffled",
+            "perf",
+            "fuzz-build",
+            "fuzz-run",
+        ],
+        None,
+    );
+    assert!(!lane_m.expanded && !lane_m.folded && lane_m.cores == 8);
+    assert!(should_narrow_perf_scope(&lane_m));
 }

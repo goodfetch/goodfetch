@@ -20,11 +20,11 @@ use goodfetch_protocol::run::{DetachUnsupportedDetails, Lifecycle, RUN_FINISH, R
 use goodfetch_test_support::{Daemon, ProvingGround, TestEnv, ToolStatus, real_time_runtime};
 use serde_json::{Value, json};
 
-const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
-
 use super::catalog::{SEED, TASK, judged};
 use super::crawl::options;
 use super::seeds::{SITEMAP_HOST, SITEMAPS};
+
+const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 /// The catalog crawled as data, as the engine's own test declares it:
 /// each listing page follows its Next link as a listing and each

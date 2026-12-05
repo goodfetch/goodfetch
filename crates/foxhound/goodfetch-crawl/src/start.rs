@@ -51,14 +51,14 @@ use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run::{
-    InProgram, ResumeSource, StartLimits, checkpoint_interval, client_start, resume_run, run_error,
-    run_id, run_layer, settings_error, start_error,
+    InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
+    client_start_preflight, resume_run, run_error, run_id, run_layer, settings_error, start_error,
 };
 use goodfetch_engine::runs::{
     CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
     Started,
 };
-use goodfetch_engine::settings::{Opening, Resolved, RunSettings, beneath_connection};
+use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
@@ -752,25 +752,6 @@ fn seed_inputs(
     inputs
 }
 
-fn check_client_start(params: &CrawlStartParams, context: &CallContext) -> Result<(), CallError> {
-    let merged = params
-        .detached
-        .then_some(params.declaration.as_ref())
-        .flatten()
-        .filter(|decl| !decl.settings.is_empty())
-        .and_then(|decl| {
-            beneath_connection(&decl.settings, &params.settings, context.identity().product).ok()
-        });
-    let settings = merged.as_ref().unwrap_or(&params.settings);
-    client_start(
-        &params.tags,
-        params.detached,
-        in_program(params),
-        settings,
-        context,
-    )
-}
-
 async fn start(
     params: CrawlStartParams,
     context: CallContext,
@@ -846,7 +827,10 @@ async fn validate_crawl_config(
     check_websub_listener(settings.resolved())?;
     check_analysis_budget(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    check_label_session_settings(settings, &label_settings, context)?;
+    let label_resolved = check_label_session_settings(settings, &label_settings, context)?;
+    if params.detached {
+        check_detached_resolved(settings.resolved(), &label_resolved, context)?;
+    }
     servable::check(settings.resolved(), &label_settings)?;
     let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
     let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
@@ -896,7 +880,7 @@ async fn start_with_options(
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
     let (run_id, checkpoint) = parse_start_identity(&mut params)?;
-    check_client_start(&params, &context)?;
+    client_start_preflight(&params.tags, params.detached, in_program(&params))?;
     let given_timeout = parse_given_timeout(&params)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
@@ -1098,19 +1082,21 @@ fn check_label_session_settings(
     settings: &RunSettings,
     label_settings: &goodfetch_fetch_tier::LabelSettings,
     context: &CallContext,
-) -> Result<(), CallError> {
+) -> Result<Vec<Resolved>, CallError> {
+    let mut resolved = Vec::new();
     for (_, own) in label_settings.labels_with_session_values() {
         let own = if context.surface().acts_for_model() {
             own.from_model()
         } else {
             own
         };
-        settings
+        let label_view = settings
             .resolved()
             .beneath(&own)
             .map_err(|error| goodfetch_engine::run::settings_error(&error, context))?;
+        resolved.push(label_view);
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// Opens a replay Response recording from `recording_bytes` (Base64) or

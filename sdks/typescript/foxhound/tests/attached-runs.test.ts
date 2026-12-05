@@ -67,8 +67,10 @@ describe("attached runs and detached refusals", { tags: ["hermetic"] }, () => {
       let withFetchBackend: Foxhound | undefined;
       let withSink: Foxhound | undefined;
       let observer: Foxhound | undefined;
+      let daemonAttempted = false;
       let stopExit: { readonly code: number | null } | undefined;
       try {
+        daemonAttempted = true;
         // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         daemonClient = await Foxhound.connect({ env, engine: "daemon" });
         // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
@@ -193,11 +195,13 @@ describe("attached runs and detached refusals", { tags: ["hermetic"] }, () => {
         const finished = asObject(await observer.call("run.finish", { run_id: detachedId }));
         expect(finished["lifecycle"]).toBe("finished");
       } finally {
-        await withSink?.close();
-        await withFetchBackend?.close();
-        await daemonClient?.close();
-        await observer?.close();
-        if (daemonClient !== undefined) {
+        await Promise.allSettled([
+          withSink?.close(),
+          withFetchBackend?.close(),
+          daemonClient?.close(),
+          observer?.close(),
+        ]);
+        if (daemonAttempted) {
           const stop = processes.spawn(foxhoundBin, ["daemon", "stop"], { env });
           stop.child.stdout.resume();
           stop.child.stderr.resume();

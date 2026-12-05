@@ -13,6 +13,7 @@ Proves against a real Foxhound Daemon and Attached engine (ADRs 0078, 0102, 0104
 
 from __future__ import annotations
 
+import contextlib
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
@@ -90,7 +91,10 @@ async def test_code_free_crawl_detaches_and_attached_runs_refuse_detach_naming_k
     with_fetch: AsyncFoxhound | None = None
     with_sink: AsyncFoxhound | None = None
     observer: AsyncFoxhound | None = None
+    daemon_attempted = False
+    stop_code: int | None = None
     try:
+        daemon_attempted = True
         daemon_client = await AsyncFoxhound.connect(env=env, engine="daemon")
         observer = await AsyncFoxhound.connect(env=env, engine="daemon")
 
@@ -184,14 +188,12 @@ async def test_code_free_crawl_detaches_and_attached_runs_refuse_detach_naming_k
         )
         assert finished["lifecycle"] == "finished"
     finally:
-        if with_sink is not None:
-            await with_sink.close()
-        if with_fetch is not None:
-            await with_fetch.close()
-        if daemon_client is not None:
-            await daemon_client.close()
-        if observer is not None:
-            await observer.close()
-        if daemon_client is not None:
-            stop = test_env.start([foxhound_bin, "daemon", "stop"], env=env)
-            assert await exit_code(lambda: stop.wait(30)) == 0
+        for client in (with_sink, with_fetch, daemon_client, observer):
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    await client.close()
+        if daemon_attempted:
+            with contextlib.suppress(Exception):
+                stop = test_env.start([foxhound_bin, "daemon", "stop"], env=env)
+                stop_code = await exit_code(lambda: stop.wait(30))
+    assert stop_code == 0

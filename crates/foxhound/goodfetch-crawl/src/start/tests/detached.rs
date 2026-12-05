@@ -191,6 +191,7 @@ fn a_detached_declaration_whose_settings_choose_an_sdk_handler_names_the_choosin
                         "run_id": "refused-decl-sink",
                         "detached": true,
                         "seeds": seeds(1),
+                        "datasets": [],
                         "declaration": {
                             "labels": [{ "name": "page" }],
                             "datasets": [{ "name": "pages" }],
@@ -228,6 +229,174 @@ fn a_detached_declaration_whose_settings_choose_an_sdk_handler_names_the_choosin
         (
             &json!("detach_unsupported"),
             &json!("sinks.own-sink"),
+            true,
+            false
+        ),
+        "{reply}"
+    );
+}
+
+/// A detached code-free crawl whose resolved `RunSettings` chooses an SDK
+/// handler via `project` (`goodfetch.toml`) or user `configuration.toml`
+/// (including `Authority::Machine` `notifications.channels.<name>` and one of
+/// multiple registered `fetch_backend`s) is refused with `detach_unsupported`
+/// naming that choosing key before the Run begins (ADRs 0102 and 0104).
+///
+/// Covers: story:3-174, error:detach_unsupported
+#[rstest]
+#[case::project_sink(
+    "refused-project-sink",
+    json!({ "sink": ["own-sink"] }),
+    None,
+    Some(json!({
+        "path": "goodfetch.toml",
+        "settings": {
+            "sinks": {
+                "own-sink": { "datasets": ["pages"], "mode": "append" }
+            }
+        }
+    })),
+    "sinks.own-sink"
+)]
+#[case::user_config_one_of_two_fetch_backends(
+    "refused-user-config-fetch-backend",
+    json!({ "fetch": ["own-a", "own-b"] }),
+    Some("fetch.backend = \"own-a\"\n"),
+    None,
+    "fetch.backend"
+)]
+#[case::user_config_notification_channel(
+    "refused-user-config-notification",
+    json!({ "notification": ["own-chan"] }),
+    Some("[settings.notifications.channels.own-chan]\nurl = \"env:WEBHOOK_URL\"\n"),
+    None,
+    "notifications.channels.own-chan"
+)]
+fn a_detached_crawl_with_resolved_config_sdk_handler_names_the_choosing_key(
+    #[case] run_id: &str,
+    #[case] handlers: Value,
+    #[case] extra_user_config: Option<&str>,
+    #[case] project: Option<Value>,
+    #[case] expected_key: &str,
+) {
+    let env = TestEnv::new();
+    let mut params = json!({
+        "run_id": run_id,
+        "detached": true,
+        "seeds": seeds(1),
+        "datasets": [],
+        "extraction": extraction(),
+    });
+    if let Some(project) = project {
+        params["project"] = project;
+    }
+
+    let (reply, _) = connected_with_handlers(
+        &engine(),
+        &json!({}),
+        &handlers,
+        || {
+            let deps = dependencies(&env, RunStateOptions::default());
+            if let Some(extra) = extra_user_config {
+                let path = env.home().join("1").join("configuration.toml");
+                let mut existing = std::fs::read_to_string(&path).unwrap();
+                existing.push('\n');
+                existing.push_str(extra);
+                std::fs::write(&path, existing).unwrap();
+            }
+            deps
+        },
+        async |client| {
+            client
+                .call("crawl.start", params, &mut |_| Reply::Silent)
+                .await
+        },
+    );
+    let begun = env.home().join("1").join("runs").join(run_id).exists();
+
+    assert_eq!(
+        (
+            &reply["error"]["data"]["code"],
+            &reply["error"]["data"]["key"],
+            reply["error"]["data"]["fix"]
+                .as_str()
+                .is_some_and(|fix| fix.contains(expected_key)),
+            begun,
+        ),
+        (
+            &json!("detach_unsupported"),
+            &json!(expected_key),
+            true,
+            false
+        ),
+        "{reply}"
+    );
+}
+
+/// A detached code-free crawl whose Label-level `settings` chooses a
+/// registered `code` SDK handler via `secrets.placeholders.<name>.code_source`
+/// is refused with `detach_unsupported` naming that key before the Run begins
+/// (ADRs 0102 and 0104).
+///
+/// Covers: story:3-174, error:detach_unsupported
+#[test]
+fn a_detached_crawl_with_label_level_code_source_names_the_choosing_key() {
+    let env = TestEnv::new();
+    let (reply, _) = connected_with_handlers(
+        &engine(),
+        &json!({}),
+        &json!({ "code": ["own-otp"] }),
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "refused-label-code-source",
+                        "detached": true,
+                        "seeds": seeds(1),
+                        "datasets": [],
+                        "declaration": {
+                            "labels": [{
+                                "name": "page",
+                                "settings": {
+                                    "secrets": {
+                                        "placeholders": {
+                                            "otp": {
+                                                "code_source": "own-otp",
+                                                "domains": ["example.com"]
+                                            }
+                                        }
+                                    }
+                                }
+                            }],
+                            "datasets": [{ "name": "pages" }]
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    let begun = env
+        .home()
+        .join("1")
+        .join("runs")
+        .join("refused-label-code-source")
+        .exists();
+
+    assert_eq!(
+        (
+            &reply["error"]["data"]["code"],
+            &reply["error"]["data"]["key"],
+            reply["error"]["data"]["fix"]
+                .as_str()
+                .is_some_and(|fix| fix.contains("secrets.placeholders.otp.code_source")),
+            begun,
+        ),
+        (
+            &json!("detach_unsupported"),
+            &json!("secrets.placeholders.otp.code_source"),
             true,
             false
         ),

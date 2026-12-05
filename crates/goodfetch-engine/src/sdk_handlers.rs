@@ -263,6 +263,83 @@ fn lookup_dotted<'a>(map: &'a Map<String, Value>, dotted: &str) -> Option<&'a Va
     current
 }
 
+fn chosen_map_entry_key(
+    setting_name: &str,
+    entries: &Map<String, Value>,
+    names: &BTreeSet<String>,
+) -> Option<String> {
+    for (entry_name, entry) in entries {
+        let chosen_type = entry
+            .as_object()
+            .and_then(|obj| obj.get("type"))
+            .filter(|v| !v.is_null());
+        let selected_by_name = chosen_type.is_none() && names.contains(entry_name.as_str());
+        let selected_by_type = chosen_type
+            .and_then(Value::as_str)
+            .is_some_and(|t| names.contains(t));
+        if selected_by_name || selected_by_type {
+            return Some(format!("{setting_name}.{entry_name}"));
+        }
+    }
+    None
+}
+
+fn merge_object_entries(below: Option<&Value>, nearer: Option<&Value>) -> Map<String, Value> {
+    let mut merged = Map::new();
+    for map in [below, nearer] {
+        if let Some(Value::Object(entries)) = map {
+            for (name, entry) in entries {
+                merged.insert(name.clone(), entry.clone());
+            }
+        }
+    }
+    merged
+}
+
+fn chosen_secret_key(entries: &Map<String, Value>, secrets: &BTreeSet<String>) -> Option<String> {
+    for (secret_name, entry) in entries {
+        if let Some(reference) = entry.as_str()
+            && let Some(rest) = reference.strip_prefix("plugin:")
+            && let Some((scheme, _)) = rest.split_once(':')
+            && secrets.contains(scheme)
+        {
+            return Some(format!("secrets.{secret_name}"));
+        }
+    }
+    None
+}
+
+fn chosen_code_source_key(
+    entries: &Map<String, Value>,
+    code_sources: &BTreeSet<String>,
+) -> Option<String> {
+    for (placeholder_name, entry) in entries {
+        if let Some(source) = entry
+            .as_object()
+            .and_then(|obj| obj.get("code_source"))
+            .and_then(Value::as_str)
+            && code_sources.contains(source)
+        {
+            return Some(format!(
+                "secrets.placeholders.{placeholder_name}.code_source"
+            ));
+        }
+    }
+    None
+}
+
+fn chosen_model_key(entries: &Map<String, Value>, models: &BTreeSet<String>) -> Option<String> {
+    for (field, value) in entries {
+        if let Some(reference) = value.as_str()
+            && let Some((provider, _)) = reference.split_once('/')
+            && models.contains(provider)
+        {
+            return Some(format!("model.{field}"));
+        }
+    }
+    None
+}
+
 /// Returns the setting key that chooses an SDK handler registered on this
 /// Connection (whether via `run_settings`, `connection_settings`, or the
 /// `registered` origin), if any (ADR 0104). Driven by the engine's composed
@@ -284,30 +361,20 @@ pub(crate) fn chosen_sdk_handler_key(
             && let Some(setting) = kind.chosen_by
         {
             if matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)) {
-                let mut effective: BTreeMap<&str, &Value> = BTreeMap::new();
-                for map in [connection_settings, run_settings] {
-                    if let Some(Value::Object(entries)) = lookup_dotted(map, setting.name) {
-                        for (entry_name, entry) in entries {
-                            if entry.is_null() {
-                                effective.remove(entry_name.as_str());
-                            } else {
-                                effective.insert(entry_name.as_str(), entry);
-                            }
-                        }
-                    }
-                }
-                for (entry_name, entry) in effective {
-                    let chosen_type = entry
-                        .as_object()
-                        .and_then(|obj| obj.get("type"))
-                        .filter(|v| !v.is_null());
-                    let selected_by_name = chosen_type.is_none() && names.contains(entry_name);
-                    let selected_by_type = chosen_type
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| names.contains(t));
-                    if selected_by_name || selected_by_type {
-                        return Some(format!("{}.{entry_name}", setting.name));
-                    }
+                let found = if crate::settings::by_entry(setting) {
+                    let merged = merge_object_entries(
+                        lookup_dotted(connection_settings, setting.name),
+                        lookup_dotted(run_settings, setting.name),
+                    );
+                    chosen_map_entry_key(setting.name, &merged, names)
+                } else {
+                    lookup_dotted(run_settings, setting.name)
+                        .or_else(|| lookup_dotted(connection_settings, setting.name))
+                        .and_then(Value::as_object)
+                        .and_then(|entries| chosen_map_entry_key(setting.name, entries, names))
+                };
+                if found.is_some() {
+                    return found;
                 }
             } else {
                 let effective = lookup_dotted(run_settings, setting.name)
@@ -321,52 +388,81 @@ pub(crate) fn chosen_sdk_handler_key(
             }
         }
     }
-    if let Some(secrets) = handlers.get("secret") {
-        for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, "secrets") {
-                for (secret_name, entry) in entries {
-                    if let Some(reference) = entry.as_str()
-                        && let Some(rest) = reference.strip_prefix("plugin:")
-                        && let Some((scheme, _)) = rest.split_once(':')
-                        && secrets.contains(scheme)
-                    {
-                        return Some(format!("secrets.{secret_name}"));
-                    }
-                }
-            }
-        }
+    if let Some(secrets) = handlers.get("secret")
+        && let Some(Value::Object(entries)) = lookup_dotted(run_settings, "secrets")
+            .or_else(|| lookup_dotted(connection_settings, "secrets"))
+        && let Some(key) = chosen_secret_key(entries, secrets)
+    {
+        return Some(key);
     }
     if let Some(code_sources) = handlers.get("code") {
-        for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, "secrets.placeholders") {
-                for (placeholder_name, entry) in entries {
-                    if let Some(source) = entry
-                        .as_object()
-                        .and_then(|obj| obj.get("code_source"))
-                        .and_then(Value::as_str)
-                        && code_sources.contains(source)
-                    {
-                        return Some(format!(
-                            "secrets.placeholders.{placeholder_name}.code_source"
-                        ));
-                    }
+        let merged = merge_object_entries(
+            lookup_dotted(connection_settings, "secrets.placeholders"),
+            lookup_dotted(run_settings, "secrets.placeholders"),
+        );
+        if let Some(key) = chosen_code_source_key(&merged, code_sources) {
+            return Some(key);
+        }
+    }
+    if let Some(models) = handlers.get("model")
+        && let Some(Value::Object(entries)) = lookup_dotted(run_settings, "model")
+            .or_else(|| lookup_dotted(connection_settings, "model"))
+        && let Some(key) = chosen_model_key(entries, models)
+    {
+        return Some(key);
+    }
+    None
+}
+
+/// Returns the setting key that chooses an SDK handler registered on this
+/// Connection in a `Resolved` settings view (covering defaults, user/system
+/// config, `project`/`goodfetch.toml`, `registered`, `connection`,
+/// `declaration`, and `run` layers; ADR 0104).
+pub(crate) fn chosen_sdk_handler_key_in_resolved(
+    handlers: &BTreeMap<String, BTreeSet<String>>,
+    kinds: &[&'static PluginKind],
+    resolved: &Resolved,
+) -> Option<String> {
+    if handlers.is_empty() {
+        return None;
+    }
+    for (kind_name, names) in handlers {
+        if let Some(kind) = kinds.iter().find(|kind| kind.name == kind_name)
+            && let Some(setting) = kind.chosen_by
+            && let Some(effective) = resolved.effective(setting).map(|e| &e.value)
+        {
+            if matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)) {
+                if let Some(Value::Object(entries)) = Some(effective)
+                    && let Some(key) = chosen_map_entry_key(setting.name, entries, names)
+                {
+                    return Some(key);
                 }
+            } else if let Some(name) = effective.as_str()
+                && names.contains(name)
+            {
+                return Some(setting.name.to_owned());
             }
         }
     }
-    if let Some(models) = handlers.get("model") {
-        for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, "model") {
-                for (field, value) in entries {
-                    if let Some(reference) = value.as_str()
-                        && let Some((provider, _)) = reference.split_once('/')
-                        && models.contains(provider)
-                    {
-                        return Some(format!("model.{field}"));
-                    }
-                }
-            }
-        }
+    if let Some(secrets) = handlers.get("secret")
+        && let Some(Value::Object(entries)) = resolved.effective_named("secrets").map(|e| &e.value)
+        && let Some(key) = chosen_secret_key(entries, secrets)
+    {
+        return Some(key);
+    }
+    if let Some(code_sources) = handlers.get("code")
+        && let Some(Value::Object(entries)) = resolved
+            .effective_named("secrets.placeholders")
+            .map(|e| &e.value)
+        && let Some(key) = chosen_code_source_key(entries, code_sources)
+    {
+        return Some(key);
+    }
+    if let Some(models) = handlers.get("model")
+        && let Some(Value::Object(entries)) = resolved.effective_named("model").map(|e| &e.value)
+        && let Some(key) = chosen_model_key(entries, models)
+    {
+        return Some(key);
     }
     None
 }

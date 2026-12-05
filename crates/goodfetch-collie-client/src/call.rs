@@ -20,7 +20,7 @@ use goodfetch_protocol::page::PageAttempt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
@@ -78,6 +78,11 @@ pub(crate) type After = Box<
         + 'static,
 >;
 
+/// Companion work polled concurrently while a [`Call`] awaits its reply once
+/// the request has been written to the connection.
+type WhileWaiting =
+    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> + Send + 'static>;
+
 /// A call that waits for its reply, `T`, with its params, `P`. Nothing is
 /// sent until it is awaited, and dropping the future once a cancellable
 /// call is sent cancels it with `$/cancel`, without waiting (ADR 0080).
@@ -94,6 +99,7 @@ pub struct Call<T, P = Value> {
     attempt: Option<PageAttempt>,
     read: Read<T>,
     after: Option<After>,
+    while_waiting: Option<WhileWaiting>,
 }
 
 impl<T: DeserializeOwned, P> Call<T, P> {
@@ -112,6 +118,7 @@ impl<T: DeserializeOwned, P> Call<T, P> {
             attempt: None,
             read: read(),
             after: None,
+            while_waiting: None,
         }
     }
 }
@@ -191,6 +198,18 @@ impl<T, P> Call<T, P> {
         self
     }
 
+    /// Polls the future returned by `start` once the request has been written
+    /// to the connection, stopping as soon as the call's reply arrives or the
+    /// call is dropped. Nothing runs unless the call is awaited.
+    #[doc(hidden)]
+    pub fn while_waiting<F>(mut self, start: impl FnOnce() -> F + Send + 'static) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.while_waiting = Some(Box::new(move || Box::pin(start())));
+        self
+    }
+
     /// The call whose reply is `map` of this one's: an opener's handle, or
     /// the one property of a result (issue 2517).
     pub(crate) fn map<U>(self, map: impl FnOnce(T) -> U + Send + 'static) -> Call<U, P>
@@ -205,6 +224,7 @@ impl<T, P> Call<T, P> {
             attempt: self.attempt,
             read: Box::new(move |value| read(value).map(map)),
             after: self.after,
+            while_waiting: self.while_waiting,
         }
     }
 
@@ -225,6 +245,7 @@ impl<T, P> Call<T, P> {
             attempt: self.attempt,
             read: Box::new(move |value| read(value).and_then(map)),
             after: self.after,
+            while_waiting: self.while_waiting,
         }
     }
 }
@@ -241,6 +262,7 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
             attempt,
             read,
             after,
+            while_waiting,
         } = self;
         let deadline = match (timeout, wire) {
             (Timeout::After(after), None) => Some(kept_by_client(after)),
@@ -253,14 +275,18 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Call<T, P>
             }),
             _ => None,
         };
-        let sent = request.send_into_future(deadline, move |params| {
-            if wire.is_some() {
-                set_wire_timeout(params, timeout);
-            }
-            if let Some(attempt) = &attempt {
-                set_wire_attempt(params, attempt);
-            }
-        });
+        let sent = request.send_into_future(
+            deadline,
+            move |params| {
+                if wire.is_some() {
+                    set_wire_timeout(params, timeout);
+                }
+                if let Some(attempt) = &attempt {
+                    set_wire_attempt(params, attempt);
+                }
+            },
+            while_waiting,
+        );
         Box::pin(async move {
             let outcome = sent.await;
             let reply = match after {
@@ -346,7 +372,7 @@ impl<T: Send + 'static, P: Serialize + Send + 'static> IntoFuture for Query<T, P
 
     fn into_future(self) -> Self::IntoFuture {
         let Self { request, read } = self;
-        let sent = request.send_into_future(None, |_| ());
+        let sent = request.send_into_future(None, |_| (), None);
         Box::pin(async move { read(sent.await?) })
     }
 }
@@ -403,9 +429,10 @@ impl<P: Serialize + Send + 'static> Request<P> {
         self,
         timeout: Option<Deadline>,
         edit: impl FnOnce(&mut Value) + Send + 'static,
+        while_waiting: Option<WhileWaiting>,
     ) -> impl Future<Output = Result<Value, Error>> + Send + 'static {
         let trace_context = self.sender.trace_context();
-        self.send(trace_context, timeout, edit)
+        self.send(trace_context, timeout, edit, while_waiting)
     }
 }
 
@@ -422,6 +449,7 @@ impl<P: Serialize> Request<P> {
         trace_context: Option<TraceContext>,
         timeout: Option<Deadline>,
         edit: impl FnOnce(&mut Value),
+        while_waiting: Option<WhileWaiting>,
     ) -> Result<Value, Error> {
         self.sender
             .ensure_opener()
@@ -447,12 +475,18 @@ impl<P: Serialize> Request<P> {
             (self.method, OutgoingParams::Owned(params), None)
         };
         let engine_cancels = cancellable(&call_method);
+        let (notified, notified_rx) = if while_waiting.is_some() {
+            let (tx, rx) = mpsc::channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let call = Outgoing {
             method: call_method,
             params: call_params,
             timeout,
             reply,
-            notified: None,
+            notified,
             streams_itself: false,
         };
         let mut waiting = Waiting {
@@ -460,7 +494,23 @@ impl<P: Serialize> Request<P> {
             sender: self.sender.clone(),
             replied: false,
         };
-        let replied = replied.await;
+        let replied = match (while_waiting, notified_rx) {
+            (Some(start), Some(mut notified_rx)) => {
+                let mut replied = std::pin::pin!(replied);
+                let companion = async move {
+                    if notified_rx.recv().await.is_some() {
+                        start().await;
+                    }
+                    drop(notified_rx);
+                };
+                tokio::select! {
+                    biased;
+                    reply = &mut replied => reply,
+                    () = companion => replied.await,
+                }
+            }
+            _ => replied.await,
+        };
         waiting.replied = true;
         let result = match replied.map_err(|_| Error::closed())? {
             Ok(value) => value,

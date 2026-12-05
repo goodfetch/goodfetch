@@ -214,14 +214,23 @@ fn seeds(case: &TestCase) -> Vec<&str> {
     seeds
 }
 
-/// Extracts the first `goodfetch-test-seed=<u64>` value from a JUnit test case's
-/// captured output, failure text, or failure message (`F-04`).
-pub(crate) fn extract_test_seed(case: &TestCase) -> Option<u64> {
-    if let Some(exact) = seeds(case)
-        .into_iter()
-        .find_map(|line| line.strip_prefix(SEED_PREFIX)?.parse::<u64>().ok())
-    {
-        return Some(exact);
+/// Collects all distinct `goodfetch-test-seed=<u64>` values from a JUnit test
+/// case's captured output, failure text, or failure message in first-seen order
+/// (`F-04`, `SPEC-6`).
+fn extract_test_seeds(case: &TestCase) -> Vec<u64> {
+    let mut distinct = Vec::new();
+    let mut push_unique = |seed: u64| {
+        if !distinct.contains(&seed) {
+            distinct.push(seed);
+        }
+    };
+    for line in seeds(case) {
+        if let Some(seed) = line
+            .strip_prefix(SEED_PREFIX)
+            .and_then(|raw| raw.parse::<u64>().ok())
+        {
+            push_unique(seed);
+        }
     }
     let failure_text = case
         .first_failure
@@ -232,12 +241,30 @@ pub(crate) fn extract_test_seed(case: &TestCase) -> Option<u64> {
         .as_ref()
         .and_then(|failure| failure.message.as_deref())
         .unwrap_or("");
-    extract_test_seed_from_text(&case.output)
-        .or_else(|| extract_test_seed_from_text(failure_text))
-        .or_else(|| extract_test_seed_from_text(failure_message))
+    for text in [case.output.as_str(), failure_text, failure_message] {
+        collect_test_seeds_from_text(text, &mut push_unique);
+    }
+    distinct
 }
 
-fn extract_test_seed_from_text(text: &str) -> Option<u64> {
+/// Extracts the first `goodfetch-test-seed=<u64>` value from a JUnit test case's
+/// captured output, failure text, or failure message (`F-04`), emitting a
+/// warning via `output::error` when conflicting seed values appear (`SPEC-6`).
+pub(crate) fn extract_test_seed(case: &TestCase) -> Option<u64> {
+    let distinct = extract_test_seeds(case);
+    if distinct.len() > 1 {
+        let seeds_list: Vec<String> = distinct.iter().map(u64::to_string).collect();
+        output::error(&format!(
+            "warning: conflicting `{SEED_PREFIX}` values for `{}` ({}); using first ({})",
+            case.test,
+            seeds_list.join(", "),
+            distinct[0]
+        ));
+    }
+    distinct.first().copied()
+}
+
+fn collect_test_seeds_from_text(text: &str, push_unique: &mut impl FnMut(u64)) {
     let mut rest = text;
     while let Some(idx) = rest.find(SEED_PREFIX) {
         let after = &rest[idx + SEED_PREFIX.len()..];
@@ -245,11 +272,10 @@ fn extract_test_seed_from_text(text: &str) -> Option<u64> {
         if !digits.is_empty()
             && let Ok(seed) = digits.parse::<u64>()
         {
-            return Some(seed);
+            push_unique(seed);
         }
         rest = after;
     }
-    None
 }
 
 /// The failure's first lines: its message, unless its text's first line
@@ -305,7 +331,7 @@ fn fence(lines: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_test_seed;
+    use super::{extract_test_seed, extract_test_seeds};
     use crate::junit::{Ending, Failure, TestCase};
 
     fn case_with(output: &str, msg: Option<&str>, text: &str) -> TestCase {
@@ -351,5 +377,31 @@ mod tests {
             extract_test_seed(&case_with("no seed here", None, "")),
             None
         );
+    }
+
+    #[test]
+    fn extract_test_seeds_detects_conflicting_seeds_and_deduplicates_identical_values() {
+        let conflicting = case_with(
+            "goodfetch-test-seed=111\n",
+            Some("failed goodfetch-test-seed=222"),
+            "panic (goodfetch-test-seed=111)",
+        );
+        assert_eq!(extract_test_seeds(&conflicting), vec![111, 222]);
+        assert_eq!(extract_test_seed(&conflicting), Some(111));
+
+        let inline_conflict = case_with(
+            "",
+            None,
+            "first goodfetch-test-seed=111 then goodfetch-test-seed=222",
+        );
+        assert_eq!(extract_test_seeds(&inline_conflict), vec![111, 222]);
+        assert_eq!(extract_test_seed(&inline_conflict), Some(111));
+
+        let duplicate = case_with(
+            "goodfetch-test-seed=111\n",
+            Some("goodfetch-test-seed=111"),
+            "goodfetch-test-seed=111",
+        );
+        assert_eq!(extract_test_seeds(&duplicate), vec![111]);
     }
 }

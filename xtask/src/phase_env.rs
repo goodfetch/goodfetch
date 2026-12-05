@@ -91,10 +91,17 @@ impl PhaseEnv {
     }
 
     /// Applies non-cgroup phase environment flags recorded in `phase-env.json`
-    /// (`GOODFETCH_DETECT_ASYNC_LEAKS=1` when `detect_async_leaks == Some(true)`).
+    /// (`GOODFETCH_DETECT_ASYNC_LEAKS=1` when `Some(true)`, `=0` when
+    /// `Some(false)` so explicit `false` overrides an ambient `=1`).
     pub(crate) fn apply_env_vars(&self, command: &mut Command) {
-        if self.detect_async_leaks == Some(true) {
-            command.env("GOODFETCH_DETECT_ASYNC_LEAKS", "1");
+        match self.detect_async_leaks {
+            Some(true) => {
+                command.env("GOODFETCH_DETECT_ASYNC_LEAKS", "1");
+            }
+            Some(false) => {
+                command.env("GOODFETCH_DETECT_ASYNC_LEAKS", "0");
+            }
+            None => {}
         }
     }
 
@@ -475,6 +482,31 @@ mod tests {
             unwrapped
                 .get_envs()
                 .any(|(k, v)| k == "GOODFETCH_DETECT_ASYNC_LEAKS" && v == Some("1".as_ref()))
+        );
+    }
+
+    #[test]
+    fn apply_env_vars_explicitly_sets_detect_async_leaks_zero_when_false() {
+        let mut cmd_false = Command::new("cargo");
+        let env_false = PhaseEnv {
+            detect_async_leaks: Some(false),
+            ..PhaseEnv::default()
+        };
+        env_false.apply_env_vars(&mut cmd_false);
+        assert!(
+            cmd_false
+                .get_envs()
+                .any(|(k, v)| k == "GOODFETCH_DETECT_ASYNC_LEAKS" && v == Some("0".as_ref())),
+            "detect_async_leaks=Some(false) must explicitly set GOODFETCH_DETECT_ASYNC_LEAKS=0"
+        );
+
+        let mut cmd_none = Command::new("cargo");
+        PhaseEnv::default().apply_env_vars(&mut cmd_none);
+        assert!(
+            !cmd_none
+                .get_envs()
+                .any(|(k, _)| k == "GOODFETCH_DETECT_ASYNC_LEAKS"),
+            "detect_async_leaks=None must leave GOODFETCH_DETECT_ASYNC_LEAKS untouched"
         );
     }
 }

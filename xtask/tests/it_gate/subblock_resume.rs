@@ -1979,11 +1979,27 @@ fn t3_run_logs_cgroup_and_memory_stat_telemetry_and_proportional_ts_python_worke
     assert_eq!(ts_row["memory_stat"]["file_delta_bytes"], -20_971_520);
     let ts_log = std::fs::read_to_string(ts_row["log_file"].as_str().unwrap()).unwrap();
     assert!(
-        ts_log.contains("vitest=8 playwright=16 pytest=8 (cores=32)"),
-        "expected 16/8/8 split at C=32, got:\n{ts_log}"
+        ts_log.contains("vitest=5 playwright=20 pytest=7 (cores=32)"),
+        "expected 20/5/7 split at C=32, got:\n{ts_log}"
     );
 
-    // Small core count C=5 -> floor >= 1 each, sum <= C (pw=2, vt=1, py=1).
+    // 24-core Lane T split -> 15/4/5 (pw=15, vt=4, py=5).
+    let ts_24 = run_and_find_ts_python(
+        &fx,
+        &[
+            ("GOODFETCH_GATE_CGROUP_DIR", ""),
+            ("GATE_CGROUP_ROOT", &cg_root_32_str),
+            ("GATE_PROC_CGROUP", &proc_cg_32_str),
+            ("GOODFETCH_T3_CORES", "24"),
+        ],
+    );
+    let ts_24_log = std::fs::read_to_string(ts_24["log_file"].as_str().unwrap()).unwrap();
+    assert!(
+        ts_24_log.contains("vitest=4 playwright=15 pytest=5 (cores=24)"),
+        "expected 15/4/5 split at C=24, got:\n{ts_24_log}"
+    );
+
+    // Small core count C=5 -> floor >= 1 each, sum <= C (pw=3, vt=1, py=1).
     let ts_small = run_and_find_ts_python(
         &fx,
         &[
@@ -1997,8 +2013,8 @@ fn t3_run_logs_cgroup_and_memory_stat_telemetry_and_proportional_ts_python_worke
     assert!(ts_small["memory_stat"].is_null());
     let ts_small_log = std::fs::read_to_string(ts_small["log_file"].as_str().unwrap()).unwrap();
     assert!(
-        ts_small_log.contains("vitest=1 playwright=2 pytest=1 (cores=5)"),
-        "expected 2/1/1 split at C=5, got:\n{ts_small_log}"
+        ts_small_log.contains("vitest=1 playwright=3 pytest=1 (cores=5)"),
+        "expected 3/1/1 split at C=5, got:\n{ts_small_log}"
     );
 
     // Explicit GOODFETCH_GATE_RUNTIME_GRANT_* overrides are preserved.
@@ -2014,7 +2030,7 @@ fn t3_run_logs_cgroup_and_memory_stat_telemetry_and_proportional_ts_python_worke
     let ts_override_log =
         std::fs::read_to_string(ts_override["log_file"].as_str().unwrap()).unwrap();
     assert!(
-        ts_override_log.contains("vitest=8 playwright=12 pytest=8 (cores=32)"),
+        ts_override_log.contains("vitest=5 playwright=12 pytest=7 (cores=32)"),
         "expected playwright override=12, got:\n{ts_override_log}"
     );
 
@@ -2034,7 +2050,7 @@ fn t3_run_logs_cgroup_and_memory_stat_telemetry_and_proportional_ts_python_worke
     );
     let ts_in_cg_log = std::fs::read_to_string(ts_in_cg["log_file"].as_str().unwrap()).unwrap();
     assert!(
-        ts_in_cg_log.contains("vitest=8 playwright=12 pytest=8 (cores=32)"),
+        ts_in_cg_log.contains("vitest=5 playwright=12 pytest=7 (cores=32)"),
         "expected playwright override=12 inside existing gate cgroup, got:\n{ts_in_cg_log}"
     );
 }

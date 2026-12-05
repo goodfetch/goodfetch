@@ -1026,3 +1026,41 @@ fn parse_user_scope_unit_extracts_only_user_manager_scopes() {
     );
     assert_eq!(parse_user_scope_unit_from_proc_cgroup("0::/\n"), None);
 }
+
+#[test]
+fn swarm_dst_proptest_snapshot_sweeps_simulation_seed_junits_and_writes_phase_env() {
+    use super::exec::{snapshot_phase_junit_files, write_phase_env_json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let target_root = dir.path().join("target");
+    let junit_dir = dir.path().join("t3-junit");
+    let seed_dir = target_root.join("nextest/simulation-seed-42");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    std::fs::write(
+        seed_dir.join("junit.xml"),
+        "<testsuites><testsuite name=\"sim\"/></testsuites>\n",
+    )
+    .unwrap();
+
+    snapshot_phase_junit_files("swarm-dst-proptest", &root, &target_root, &junit_dir);
+    assert!(
+        junit_dir
+            .join("swarm-dst-proptest/nextest-simulation-seed-42.xml")
+            .is_file(),
+        "simulation-seed-42 junit must be swept into t3-junit/swarm-dst-proptest"
+    );
+    assert!(!seed_dir.join("junit.xml").exists());
+
+    // Pre-existing order_seed written by the phase is preserved when exec writes cgroup limits.
+    let phase_dir = junit_dir.join("constrained-shuffled");
+    std::fs::create_dir_all(&phase_dir).unwrap();
+    std::fs::write(phase_dir.join("phase-env.json"), r#"{"order_seed": 999}"#).unwrap();
+    write_phase_env_json(&phase_dir, "0-7", "24G", None);
+    let parsed: crate::flake_check::PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(parsed.allowed_cpus.as_deref(), Some("0-7"));
+    assert_eq!(parsed.memory_high.as_deref(), Some("24G"));
+    assert_eq!(parsed.order_seed, Some(999));
+}

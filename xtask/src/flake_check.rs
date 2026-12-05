@@ -14,11 +14,12 @@
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::environment::Environment;
 use crate::output;
@@ -234,6 +235,131 @@ pub(crate) fn run_once(
     )
 }
 
+/// Recorded execution environment for a T3 phase (`phase-env.json`), used to
+/// replay failures under matching cgroup CPU/memory limits and order seed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhaseEnv {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allowed_cpus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_high: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) order_seed: Option<u64>,
+}
+
+impl PhaseEnv {
+    /// Loads a `phase-env.json` file if it exists, returning `Ok(None)` when absent.
+    pub(crate) fn load(path: &Path) -> Result<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading phase env `{}`", path.display()))?;
+        let env: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing phase env `{}`", path.display()))?;
+        Ok(Some(env))
+    }
+
+    pub(crate) fn has_cgroup_limits(&self) -> bool {
+        self.allowed_cpus
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+            || self
+                .memory_high
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+}
+
+/// Returns whether Linux rootless `systemd-run --user --scope` is available
+/// for wrapping targeted triage replays.
+pub(crate) fn linux_systemd_scope_available() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    if std::env::var("GOODFETCH_GATE_CGROUP")
+        .ok()
+        .as_deref()
+        .is_some_and(|v| v == "off")
+    {
+        return false;
+    }
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// Wraps `command` in a transient `systemd-run --user --scope` matching
+/// `phase_env`'s `allowed_cpus` and `memory_high` when `use_systemd` is true.
+pub(crate) fn wrap_command_for_phase_env(
+    command: Command,
+    phase_env: Option<&PhaseEnv>,
+    use_systemd: bool,
+) -> Command {
+    let Some(env) = phase_env else {
+        return command;
+    };
+    if !use_systemd || !env.has_cgroup_limits() {
+        return command;
+    }
+    let mut wrapped = Command::new("systemd-run");
+    wrapped.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--same-dir",
+        "-p",
+        "CollectMode=inactive-or-failed",
+    ]);
+    if let Some(cpus) = env
+        .allowed_cpus
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        wrapped.args(["-p", &format!("AllowedCPUs={cpus}")]);
+    }
+    if let Some(mem_high) = env
+        .memory_high
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        wrapped.args([
+            "-p",
+            "MemoryAccounting=yes",
+            "-p",
+            &format!("MemoryHigh={mem_high}"),
+        ]);
+    }
+    wrapped.arg("--");
+    wrapped.arg(command.get_program());
+    for arg in command.get_args() {
+        wrapped.arg(arg);
+    }
+    if let Some(dir) = command.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (key, val) in command.get_envs() {
+        match val {
+            Some(v) => {
+                wrapped.env(key, v);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    wrapped
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single-iteration runner inputs are distinct values from bisect/run()"
@@ -249,6 +375,36 @@ pub(crate) fn run_once_with_tools(
     iteration: u32,
     test_tools: Option<&Path>,
 ) -> Result<i32> {
+    run_once_with_tools_and_env(
+        runner,
+        test,
+        root,
+        cargo,
+        cargo_profile,
+        order_seed,
+        entropy_seed,
+        iteration,
+        test_tools,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-iteration runner inputs are distinct values from bisect/run()"
+)]
+pub(crate) fn run_once_with_tools_and_env(
+    runner: Runner,
+    test: &TestId,
+    root: &Path,
+    cargo: &std::ffi::OsStr,
+    cargo_profile: Option<&str>,
+    order_seed: u64,
+    entropy_seed: u64,
+    iteration: u32,
+    test_tools: Option<&Path>,
+    phase_env: Option<&PhaseEnv>,
+) -> Result<i32> {
     let mut command = build_command(runner, test, cargo, cargo_profile, order_seed);
     command
         .current_dir(root)
@@ -259,6 +415,8 @@ pub(crate) fn run_once_with_tools(
     if let Some(manifest) = test_tools {
         command.env("GOODFETCH_TEST_TOOLS", manifest);
     }
+    let mut command =
+        wrap_command_for_phase_env(command, phase_env, linux_systemd_scope_available());
     let status = command.status().with_context(|| {
         format!(
             "running {} for `{test}` (iteration {iteration})",
@@ -371,10 +529,83 @@ fn render_text(report: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::process::Command;
 
     use rstest::rstest;
 
-    use super::{IterationSeeds, MAX_SAFE_SEED, iteration_seeds};
+    use super::{
+        IterationSeeds, MAX_SAFE_SEED, PhaseEnv, iteration_seeds, wrap_command_for_phase_env,
+    };
+
+    #[test]
+    fn wrap_command_for_phase_env_applies_systemd_scope_when_enabled() {
+        let mut inner = Command::new("cargo");
+        inner
+            .args(["nextest", "run", "-E", "test(=a)"])
+            .env("GOODFETCH_ORDER_SEED", "42");
+        let env = PhaseEnv {
+            allowed_cpus: Some("0-7".to_owned()),
+            memory_high: Some("24G".to_owned()),
+            order_seed: Some(42),
+        };
+        let wrapped = wrap_command_for_phase_env(inner, Some(&env), true);
+        assert_eq!(wrapped.get_program(), "systemd-run");
+        let args: Vec<&str> = wrapped
+            .get_args()
+            .map(|a| a.to_str().expect("utf-8 arg"))
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--same-dir",
+                "-p",
+                "CollectMode=inactive-or-failed",
+                "-p",
+                "AllowedCPUs=0-7",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryHigh=24G",
+                "--",
+                "cargo",
+                "nextest",
+                "run",
+                "-E",
+                "test(=a)",
+            ]
+        );
+        assert!(
+            wrapped
+                .get_envs()
+                .any(|(k, v)| k == "GOODFETCH_ORDER_SEED" && v == Some("42".as_ref()))
+        );
+    }
+
+    #[test]
+    fn wrap_command_for_phase_env_skips_when_disabled_or_empty() {
+        let mut inner = Command::new("cargo");
+        inner.arg("test");
+        let env = PhaseEnv {
+            allowed_cpus: Some("0-7".to_owned()),
+            memory_high: None,
+            order_seed: Some(7),
+        };
+        let unwrapped = wrap_command_for_phase_env(inner, Some(&env), false);
+        assert_eq!(unwrapped.get_program(), "cargo");
+
+        let mut inner2 = Command::new("cargo");
+        inner2.arg("test");
+        let seed_only = PhaseEnv {
+            allowed_cpus: None,
+            memory_high: None,
+            order_seed: Some(7),
+        };
+        let unwrapped2 = wrap_command_for_phase_env(inner2, Some(&seed_only), true);
+        assert_eq!(unwrapped2.get_program(), "cargo");
+    }
 
     #[test]
     fn max_safe_seed_matches_test_support_max_seed() {

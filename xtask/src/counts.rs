@@ -1871,14 +1871,21 @@ struct BuildPlan {
     valgrind_bench_prebuilds: Vec<(&'static Family, Vec<&'static str>)>,
 }
 
+/// Minimum core budget required before splitting Build 1 and Build 2 into two
+/// concurrent Cargo invocations. Below 16 cores (for example Lane M's 8 cores),
+/// halving `CARGO_BUILD_JOBS` slows both builds via linker/cache contention, so
+/// we run Build 2 then Build 1 sequentially at full width.
+const MIN_CORES_FOR_PARALLEL_CARGO_BUILDS: usize = 16;
+
 /// Splits the available Cargo job budget evenly across Build 1 and Build 2 when
-/// both run concurrently so two Cargo invocations never oversubscribe granted
-/// cores (for example Lane M's 8 cores -> 4 jobs each).
+/// the total budget is at least `MIN_CORES_FOR_PARALLEL_CARGO_BUILDS` (16),
+/// returning `None` below that threshold so callers run Build 2 then Build 1
+/// sequentially at full width.
 fn parallel_cargo_build_jobs(
     cargo_build_jobs_env: Option<&str>,
     gate_cores: Option<usize>,
     available_parallelism: usize,
-) -> usize {
+) -> Option<usize> {
     let parsed_env = cargo_build_jobs_env
         .map(str::trim)
         .and_then(|raw| raw.parse::<usize>().ok())
@@ -1889,10 +1896,13 @@ fn parallel_cargo_build_jobs(
         (None, Some(cores)) => cores,
         (None, None) => available_parallelism.max(1),
     };
-    (total / 2).max(1)
+    if total < MIN_CORES_FOR_PARALLEL_CARGO_BUILDS {
+        return None;
+    }
+    Some((total / 2).max(1))
 }
 
-fn concurrent_cargo_build_jobs(environment: &Environment) -> usize {
+fn concurrent_cargo_build_jobs(environment: &Environment) -> Option<usize> {
     let env_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
     let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     parallel_cargo_build_jobs(env_jobs.as_deref(), environment.gate_cores, available)
@@ -2553,21 +2563,39 @@ impl Arguments {
                 let callgrind_names_dir =
                     crate::metadata::target_directory(&environment.cargo, &environment.root)?
                         .join(CALLGRIND_NAMES_FOLDER);
-                let per_build_jobs = Some(concurrent_cargo_build_jobs(environment));
-                run_parallel_builds(
-                    |cancel| {
-                        build_valgrind_examples(
-                            &plan.valgrind_example_families,
-                            &callgrind_names_dir,
-                            per_build_jobs,
-                            environment,
-                            cancel,
-                        )
-                    },
-                    |cancel| {
-                        build_bench_batch(&plan.bench_families, per_build_jobs, environment, cancel)
-                    },
-                )?
+                if let Some(per_build_jobs) = concurrent_cargo_build_jobs(environment) {
+                    run_parallel_builds(
+                        |cancel| {
+                            build_valgrind_examples(
+                                &plan.valgrind_example_families,
+                                &callgrind_names_dir,
+                                Some(per_build_jobs),
+                                environment,
+                                cancel,
+                            )
+                        },
+                        |cancel| {
+                            build_bench_batch(
+                                &plan.bench_families,
+                                Some(per_build_jobs),
+                                environment,
+                                cancel,
+                            )
+                        },
+                    )?
+                } else {
+                    let never_cancel = AtomicBool::new(false);
+                    let bench_built =
+                        build_bench_batch(&plan.bench_families, None, environment, &never_cancel)?;
+                    let valgrind_built = build_valgrind_examples(
+                        &plan.valgrind_example_families,
+                        &callgrind_names_dir,
+                        None,
+                        environment,
+                        &never_cancel,
+                    )?;
+                    (valgrind_built, bench_built)
+                }
             }
             (true, false) => {
                 let callgrind_names_dir =

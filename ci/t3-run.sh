@@ -837,6 +837,51 @@ move_dir_junits() {
   done < <(find "$src_dir" -type f -name '*.xml' | LC_ALL=C sort)
 }
 
+# Persists `target/t3-junit/<phase>/phase-env.json` with the phase's cgroup
+# CPU/memory limits and optional `order_seed` so `triage-from-junit` can replay
+# failures under matching constraints.
+write_phase_env_json() {
+  local phase=$1
+  local dest="$t3_junit_dir/$phase"
+  local allowed_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS:-${GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS:-}}"
+  local mem_high=""
+  local mem_gb="${GOODFETCH_GATE_RUNTIME_LAUNCHER_MEMORY_HIGH_GB:-${GOODFETCH_T3_MEMORY_HIGH_GB:-${GOODFETCH_GATE_MEMORY_HIGH_GB:-}}}"
+  if [[ -n $mem_gb ]]; then
+    if [[ $mem_gb =~ ^[0-9]+$ ]]; then
+      mem_high="${mem_gb}G"
+    else
+      mem_high="$mem_gb"
+    fi
+  fi
+  local order_seed="${phase_order_seed:-${GOODFETCH_ORDER_SEED:-}}"
+  if ! [[ $order_seed =~ ^[0-9]+$ ]]; then
+    order_seed=""
+  fi
+  if [[ -z $allowed_cpus && -z $mem_high && -z $order_seed ]]; then
+    return 0
+  fi
+  mkdir -p "$dest"
+  perl -e '
+    use strict;
+    use warnings;
+    my ($cpus, $mem, $seed) = @ARGV;
+    sub json_str {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/"/\\"/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\t/\\t/g;
+      return qq{"$s"};
+    }
+    my @parts;
+    push @parts, "  \"allowed_cpus\": " . json_str($cpus) if defined $cpus && $cpus ne "";
+    push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
+    push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
+    print "{\n" . join(",\n", @parts) . "\n}\n";
+  ' "$allowed_cpus" "$mem_high" "$order_seed" >"$dest/phase-env.json"
+}
+
 # Snapshots ONLY the expected runner/profile JUnit XMLs produced by `<phase>`
 # into `target/t3-junit/<phase>/` and removes the transient originals so later
 # phases never inherit or overwrite earlier JUnit results before `junit-scan`
@@ -867,6 +912,13 @@ snapshot_phase_junit() {
       move_nextest_profile_junit "quick" "$dest"
       move_nextest_profile_junit "default" "$dest"
       move_nextest_profile_junit "ci" "$dest"
+      for report in "$xtask_target_root"/nextest/simulation-seed-*/junit.xml "$root"/target/nextest/simulation-seed-*/junit.xml; do
+        [[ -f $report ]] || continue
+        profile=$(basename "$(dirname "$report")")
+        mkdir -p "$dest"
+        cp "$report" "$dest/nextest-$profile.xml"
+        rm -f "$report"
+      done
       move_dir_junits "$root/target/junit" "$dest"
       ;;
     heavy-stress)
@@ -886,6 +938,9 @@ snapshot_phase_junit() {
     journeys | conformance | counts-deep | perf | fuzz-32 | fuzz-build | fuzz-run | junit-scan)
       ;;
   esac
+  if [[ $phase != junit-scan ]]; then
+    write_phase_env_json "$phase"
+  fi
 }
 
 # Runs nextest against the prebuilt workspace metadata without invoking Cargo.
@@ -1238,15 +1293,15 @@ run_ts_python() {
   # Vitest, Playwright, and pytest concurrently with partitioned worker grants.
   t3_run_cmd 600 "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" docs-site-build || status=$?
   if ((status == 0)); then
-    # Proportional 2:1:1 worker split from granted cores `gate_cores`
-    # (at C=32 -> 16 Playwright, 8 Vitest, 8 pytest; floor >= 1 each, sum <= C
-    # when C >= 3), preserving any explicit `GOODFETCH_GATE_RUNTIME_GRANT_*`
-    # overrides from the caller.
-    local pw_workers=$((gate_cores / 2))
-    local vt_workers=$((gate_cores / 4))
-    local py_workers=$((gate_cores / 4))
+    # Proportional ~5:1.5:1.5 worker split from granted cores `gate_cores`
+    # (at C=24 -> 15 Playwright, 4 Vitest, 5 pytest; at C=32 -> 20 Playwright,
+    # 5 Vitest, 7 pytest; floor >= 1 each, sum <= C when C >= 3), preserving any
+    # explicit `GOODFETCH_GATE_RUNTIME_GRANT_*` overrides from the caller.
+    local pw_workers=$(((gate_cores * 5) / 8))
+    local vt_workers=$((gate_cores / 6))
     ((pw_workers >= 1)) || pw_workers=1
     ((vt_workers >= 1)) || vt_workers=1
+    local py_workers=$((gate_cores - pw_workers - vt_workers))
     ((py_workers >= 1)) || py_workers=1
     if [[ -n ${GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS:-} ]]; then
       pw_workers=$GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS
@@ -1645,7 +1700,17 @@ run_heavy_stress() {
 }
 
 run_constrained_shuffled() {
-  t3_run_cmd "$(phase_timeout_seconds "constrained-shuffled")" "$here/test-health/constrained.sh" --t3
+  local seed="${GOODFETCH_ORDER_SEED:-}"
+  if [[ -z $seed ]]; then
+    local raw_hex
+    raw_hex=$(od -An -tx1 -N7 /dev/urandom 2>/dev/null | tr -d '[:space:]' || printf '%x' "$(date +%s)")
+    seed=$((0x${raw_hex} & 0x1fffffffffffff))
+    ((seed > 0)) || seed=1
+  fi
+  phase_order_seed="$seed"
+  t3_run_cmd "$(phase_timeout_seconds "constrained-shuffled")" env \
+    "GOODFETCH_ORDER_SEED=$seed" \
+    "$here/test-health/constrained.sh" --t3
 }
 
 run_junit_scan() {
@@ -1701,6 +1766,7 @@ run_phase() {
   start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   phase_was_reused=false
   phase_was_skipped=false
+  phase_order_seed=""
 
   if is_checkpoint_phase "$name"; then
     local ck_out="" ck_hit="false" ck_restored="0"
@@ -1780,6 +1846,7 @@ run_single_phase() {
   local lane_psi=""
   phase_was_reused=false
   phase_was_skipped=false
+  phase_order_seed=""
 
   if is_checkpoint_phase "$name"; then
     local ck_out="" ck_hit="false" ck_restored="0"

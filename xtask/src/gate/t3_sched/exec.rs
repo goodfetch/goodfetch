@@ -1121,6 +1121,23 @@ impl PhaseRunner for SystemdPhaseRunner {
         }
         if spec.name != "junit-scan" {
             snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir);
+            let order_seed = request
+                .node
+                .env_overrides
+                .iter()
+                .find_map(|(k, v)| (k == "GOODFETCH_ORDER_SEED").then_some(v.as_str()))
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .or_else(|| {
+                    std::env::var("GOODFETCH_ORDER_SEED")
+                        .ok()
+                        .and_then(|raw| raw.parse::<u64>().ok())
+                });
+            write_phase_env_json(
+                &self.junit_dir.join(&spec.name),
+                &grant.cpus.format_spec(),
+                &grant.memory_high.systemd_value(),
+                order_seed,
+            );
         }
         let elapsed_secs = started.elapsed().as_secs();
         let end_utc = utc_now_iso();
@@ -1550,6 +1567,20 @@ pub(super) fn snapshot_phase_junit_files(
             for profile in ["t3", "quick", "default", "ci"] {
                 move_nextest_profile_junit(root, target_root, profile, &dest);
             }
+            for base in [target_root.join("nextest"), root.join("target/nextest")] {
+                let Ok(entries) = std::fs::read_dir(&base) else {
+                    continue;
+                };
+                let mut profiles: Vec<String> = entries
+                    .filter_map(Result::ok)
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|name| name.starts_with("simulation-seed-"))
+                    .collect();
+                profiles.sort();
+                for profile in profiles {
+                    move_nextest_profile_junit(root, target_root, &profile, &dest);
+                }
+            }
             move_dir_junits(&root.join("target/junit"), &dest);
         }
         "heavy-stress" => {
@@ -1573,6 +1604,33 @@ pub(super) fn snapshot_phase_junit_files(
             move_dir_junits(&root.join("target/junit"), &dest);
         }
         _ => {}
+    }
+}
+
+/// Persists `<t3_junit_dir>/<phase>/phase-env.json` with the phase's
+/// authoritative cgroup CPU/memory limits and optional `order_seed`, preserving
+/// any `order_seed` already recorded by the phase (for example
+/// `constrained-shuffled`).
+pub(super) fn write_phase_env_json(
+    phase_junit_dir: &Path,
+    allowed_cpus: &str,
+    memory_high: &str,
+    order_seed: Option<u64>,
+) {
+    let env_path = phase_junit_dir.join("phase-env.json");
+    let existing_seed = std::fs::read_to_string(&env_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<crate::flake_check::PhaseEnv>(&raw).ok())
+        .and_then(|env| env.order_seed);
+    let payload = crate::flake_check::PhaseEnv {
+        allowed_cpus: (!allowed_cpus.trim().is_empty()).then(|| allowed_cpus.to_owned()),
+        memory_high: (!memory_high.trim().is_empty()).then(|| memory_high.to_owned()),
+        order_seed: order_seed.or(existing_seed),
+    };
+    if std::fs::create_dir_all(phase_junit_dir).is_ok()
+        && let Ok(text) = serde_json::to_string_pretty(&payload)
+    {
+        let _ = std::fs::write(&env_path, format!("{text}\n"));
     }
 }
 

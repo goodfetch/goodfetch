@@ -13,7 +13,7 @@ use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CRAWL_START, CrawlExtraction, CrawlStartParams, CrawlStarted,
 };
 use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
-use goodfetch_protocol::run::{RunId, Tags};
+use goodfetch_protocol::run::{Recording, RunId, Tags};
 use goodfetch_protocol::settings::SettingInvalidDetails;
 
 use super::{Crawl, CrawlId, CrawlRun, code_free_params};
@@ -203,6 +203,15 @@ impl StartCrawl {
     /// `setting_not_applicable` before anything is sent.
     pub fn settings(mut self, settings: Settings) -> Self {
         self.settings = settings;
+        self
+    }
+
+    /// Sets the Response recording the crawl replays or records, as
+    /// [`Start::recording`](crate::Start::recording) does (ADR 0105).
+    pub fn recording(mut self, recording: Recording) -> Self {
+        if let Ok(params) = &mut self.params {
+            params.recording = Some(recording);
+        }
         self
     }
 

@@ -1495,8 +1495,12 @@ impl BrowserPages for Opener {
     }
 
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
-        self.pages.sessions.close_page_detached(page_id);
-        Box::pin(std::future::ready(()))
+        Box::pin(async move {
+            if let Ok(events) = self.pages.events(page_id) {
+                events.flush_observer().await;
+            }
+            self.pages.sessions.close_page_detached(page_id);
+        })
     }
 
     fn release<'a>(
@@ -1504,8 +1508,12 @@ impl BrowserPages for Opener {
         page_id: &'a PageId,
         options: crate::page_value::ReleaseOptions,
     ) -> Opening<'a, ()> {
-        self.pages.sessions.release_pool_page(page_id, options);
-        Box::pin(std::future::ready(()))
+        Box::pin(async move {
+            if let Ok(events) = self.pages.events(page_id) {
+                events.flush_observer().await;
+            }
+            self.pages.sessions.release_pool_page(page_id, options);
+        })
     }
 
     fn document_request<'a>(
@@ -1608,12 +1616,11 @@ impl BrowserPages for Opener {
                 .interception
                 .engine_requests_of(&side, &interception_run(&run), &own)
                 .await?;
-            let limits = Limits::of_run(run.identity.settings());
             let headers: BTreeMap<String, String> = request.headers.iter().cloned().collect();
             let post_data = request
                 .body
                 .as_deref()
-                .map(|body| data_encoding::BASE64.encode(body));
+                .map(|b| data_encoding::BASE64.encode(b));
             let sent = browser_fetch::Request {
                 url: &request.url,
                 method: (request.method != "GET").then_some(request.method.as_str()),
@@ -1621,9 +1628,10 @@ impl BrowserPages for Opener {
                 post_data: post_data.as_deref(),
                 max_redirects: 0,
                 option: "fetch.redirect.max",
-                limits,
+                limits: Limits::of_run(run.identity.settings()),
                 read: browser_fetch::BodyRead::Whole,
                 placeholders: None,
+                observer: None,
             };
             // A cancelled fetch closes the engine's page as it drops; a clean
             // hop returns it to the Session's kept hop pages under `page_reuse`
@@ -2343,6 +2351,7 @@ impl Pages {
         if let Some(placeholders) = &placeholders {
             placeholders.admit_driver(&page.driver, &params.url, params.post_data.is_some())?;
         }
+        let observer = events.observer();
         let request = browser_fetch::Request {
             url: &params.url,
             method: params.method.as_deref(),
@@ -2353,6 +2362,7 @@ impl Pages {
             limits,
             read: browser_fetch::BodyRead::Whole,
             placeholders: placeholders.as_ref(),
+            observer: observer.as_ref(),
         };
         page.sending(PAGE_REQUEST.name).await?;
         if context.surface().acts_for_model() {

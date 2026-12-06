@@ -6,6 +6,14 @@ import type { RunDetails } from "@goodfetch/collie-client/generated/types";
 import type { AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails } from "./types.ts";
 import { foxhoundWire } from "./wire.ts";
 
+function wireDetails<Details extends object>(
+  details: Readonly<Record<string, unknown>> | undefined,
+  required: readonly (keyof Details & string)[],
+  type: string,
+): Readonly<Details> | undefined {
+  return detailsOf<Details>(details, required, { path: { type }, types: foxhoundWire.types });
+}
+
 /**
  * The call names an attempt that already ended: its handler returned, it failed or was skipped, its lease ended, or its Run stopped. Nothing it asked for was done, so a forgotten `await` never silently loses a link.
  */
@@ -18,7 +26,7 @@ export class AttemptEndedError extends ProgramError<"attempt_ended"> {
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "AttemptEndedError", code: "attempt_ended", group: "program", retryable: false });
-    this.typedDetails = detailsOf<AttemptEndedDetails>(fields.details, [], { path: { type: "AttemptEndedDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<AttemptEndedDetails>(fields.details, [], "AttemptEndedDetails");
   }
 }
 
@@ -91,7 +99,7 @@ export class DatasetKeyInvalidError extends ProgramError<"dataset_key_invalid"> 
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DatasetKeyInvalidError", code: "dataset_key_invalid", group: "program", retryable: false });
-    this.typedDetails = detailsOf<DatasetKeyInvalidDetails>(fields.details, ["dataset"], { path: { type: "DatasetKeyInvalidDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<DatasetKeyInvalidDetails>(fields.details, ["dataset"], "DatasetKeyInvalidDetails");
   }
 }
 
@@ -148,7 +156,7 @@ export class FetchHandlerFailedError extends ProgramError<"fetch_handler_failed"
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "FetchHandlerFailedError", code: "fetch_handler_failed", group: "program", retryable: false });
-    this.typedDetails = detailsOf<FetchHandlerFailedDetails>(fields.details, ["backend"], { path: { type: "FetchHandlerFailedDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<FetchHandlerFailedDetails>(fields.details, ["backend"], "FetchHandlerFailedDetails");
   }
 }
 
@@ -164,7 +172,7 @@ export class HandlerFailedError extends ProgramError<"handler_failed"> {
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "HandlerFailedError", code: "handler_failed", group: "program", retryable: true });
-    this.typedDetails = detailsOf<HandlerFailedDetails>(fields.details, ["exceptionType", "exceptionMessage", "exceptionStack"], { path: { type: "HandlerFailedDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<HandlerFailedDetails>(fields.details, ["exceptionType", "exceptionMessage", "exceptionStack"], "HandlerFailedDetails");
   }
 }
 
@@ -298,7 +306,7 @@ export class PayloadInvalidError extends ProgramError<"payload_invalid"> {
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PayloadInvalidError", code: "payload_invalid", group: "program", retryable: false });
-    this.typedDetails = detailsOf<PayloadInvalidDetails>(fields.details, ["label"], { path: { type: "PayloadInvalidDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<PayloadInvalidDetails>(fields.details, ["label"], "PayloadInvalidDetails");
   }
 }
 
@@ -314,7 +322,7 @@ export class PayloadSchemaChangedError extends ProgramError<"payload_schema_chan
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PayloadSchemaChangedError", code: "payload_schema_changed", group: "program", retryable: false });
-    this.typedDetails = detailsOf<PayloadSchemaChangedDetails>(fields.details, ["label", "failing", "pending", "crawlRequestId", "issues"], { path: { type: "PayloadSchemaChangedDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<PayloadSchemaChangedDetails>(fields.details, ["label", "failing", "pending", "crawlRequestId", "issues"], "PayloadSchemaChangedDetails");
   }
 }
 
@@ -387,7 +395,7 @@ export class ResponseNotDocumentError extends ProgramError<"response_not_documen
 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ResponseNotDocumentError", code: "response_not_document", group: "program", retryable: false });
-    this.typedDetails = detailsOf<ResponseNotDocumentDetails>(fields.details, ["contentType", "call"], { path: { type: "ResponseNotDocumentDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<ResponseNotDocumentDetails>(fields.details, ["contentType", "call"], "ResponseNotDocumentDetails");
   }
 }
 
@@ -420,7 +428,7 @@ export class ResponseUnavailableError extends PageError<"response_unavailable"> 
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ResponseUnavailableError", code: "response_unavailable", group: "page", retryable: true });
     this.retryAfter = retryAfterOf(fields.details);
-    this.typedDetails = detailsOf<ResponseUnavailableDetails>(fields.details, [], { path: { type: "ResponseUnavailableDetails" }, types: foxhoundWire.types });
+    this.typedDetails = wireDetails<ResponseUnavailableDetails>(fields.details, [], "ResponseUnavailableDetails");
   }
 }
 
@@ -636,7 +644,7 @@ export type FoxhoundErrorCode =
   | "staging_full"
   | "websub_listener_required";
 
-const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "responses_not_kept", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "sink_handler_failed", "sink_unavailable", "staging_full", "websub_listener_required"]);
+const foxhoundErrorCodes: ReadonlySet<string> = new Set([...Object.keys(foxhoundErrorClasses)]);
 
 /** An error with one of the Error codes Foxhound raises, which its `code` narrows to the code's class. */
 export type FoxhoundError =

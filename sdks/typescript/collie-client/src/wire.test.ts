@@ -5,7 +5,18 @@
 // keys and every other value stay as they are.
 import * as fc from "fast-check";
 import { describe, expect, test } from "vitest";
-import { fromWire, pointInTime, toWire, type WireTypes } from "./wire.ts";
+import {
+  fromWire,
+  pointInTime,
+  toWire,
+  wireCamel,
+  wireFields,
+  wireItems,
+  wireOperationNames,
+  wireType,
+  wireValues,
+  type WireTypes,
+} from "./wire.ts";
 
 /**
  * A table of three types: a report with points in time, a nested usage that
@@ -288,5 +299,72 @@ describe("toWire", () => {
     const date = new Date("2026-11-19T12:30:00Z");
 
     expect(toWire(date, { type: "Usage" }, types)).toBe(date);
+  });
+});
+
+describe("wireCamel and compact wire builders", () => {
+  test.each([
+    ["page_id", "pageId"],
+    ["final_url", "finalURL"],
+    ["cdp_url", "cdpURL"],
+    ["url", "url"],
+    ["http_status", "httpStatus"],
+    ["wait_for_url", "waitForURL"],
+    ["dom_content_loaded", "domContentLoaded"],
+    ["mcp_profile", "mcpProfile"],
+    ["not_ok", "notOK"],
+    ["response_not_json", "responseNotJSON"],
+    ["to_pdf", "toPDF"],
+    ["base_uri", "baseURI"],
+    ["use_https", "useHTTPS"],
+    ["use_api", "useAPI"],
+    ["use_ai", "useAI"],
+    ["use_cdp", "useCDP"],
+    ["use_css", "useCSS"],
+    ["use_dom", "useDOM"],
+    ["use_html", "useHTML"],
+    ["use_http", "useHTTP"],
+    ["use_js", "useJS"],
+    ["use_mcp", "useMCP"],
+    ["use_xml", "useXML"],
+  ])("spells %s as %s per ADR 0099", (wire, expected) => {
+    expect(wireCamel(wire)).toBe(expected);
+  });
+
+  test("builds WirePath entries equivalent to literal descriptors", () => {
+    const built: WireTypes = {
+      Report: wireFields(
+        "run_id",
+        ["started_at", "time"],
+        ["ended_at", "time"],
+        ["usage", wireType("Usage")],
+      ),
+      Usage: wireFields(["resets_at", "time"]),
+      Page: wireFields("final_url", ["by_kind", wireValues(wireType("Usage"))]),
+      List: wireFields(["rows", wireItems(wireType("Usage"))]),
+    };
+
+    expect(built["Report"]).toStrictEqual(types["Report"]);
+    expect(built["Usage"]).toStrictEqual(types["Usage"]);
+    expect(built["Page"]).toStrictEqual(types["Page"]);
+    expect(built["List"]).toStrictEqual({
+      fields: { rows: ["rows", { items: { type: "Usage" } }] },
+    });
+  });
+
+  test("derives TypeScript operation names from catalog names", () => {
+    const names = wireOperationNames({
+      "page.wait_for_url": null,
+      "cdp_session.send": null,
+      "page.click": null,
+      "signing_key.create": null,
+    });
+
+    expect(names).toStrictEqual({
+      "page.wait_for_url": "page.waitForURL",
+      "cdp_session.send": "cdpSession.send",
+      "page.click": "page.click",
+      "signing_key.create": "signingKey.create",
+    });
   });
 });

@@ -21,7 +21,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
 export type FoxhoundErrorCode =
   | "sample_crawl_refused";
 
-const foxhoundErrorCodes: ReadonlySet<string> = new Set<FoxhoundErrorCode>(["sample_crawl_refused"]);
+const foxhoundErrorCodes: ReadonlySet<string> = new Set([...Object.keys(foxhoundErrorClasses)]);
 
 /** An error with one of the Error codes Foxhound raises, which its `code` narrows to the code's class. */
 export type FoxhoundError =

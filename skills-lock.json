@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "ai-sdk": {
+      "commit": "71cac9f3874b3fcd0082a3f3db7ce63db87feafd",
+      "computedHash": "931d01afad474c3e753c7c8daa506918dd07dacf2ffdeceaa342334a5e3d79fc",
+      "skillPath": ".agents/skills/ai-sdk/SKILL.md",
+      "source": "vercel-labs/open-agents",
+      "sourceType": "github"
+    },
+    "rust-stable": {
+      "commit": "b8a6af74af28ee86b8cbbbc3075cde0b31a5155e",
+      "computedHash": "adc47500ef5a486d81fa1c7c430523d15c15971b339e5e000a23a0f93657711c",
+      "skillPath": "skills/rust-stable/SKILL.md",
+      "source": "full-stack-skills/rust-skills",
+      "sourceType": "github"
+    },
+    "rust-testing": {
+      "commit": "b8a6af74af28ee86b8cbbbc3075cde0b31a5155e",
+      "computedHash": "798f624ddfbccdc495eb6d2ec24d406ba66bfe7f34290af0d6206b123f6829bd",
+      "skillPath": "skills/rust-testing/SKILL.md",
+      "source": "full-stack-skills/rust-skills",
+      "sourceType": "github"
+    },
+    "rust-unsafe-ffi": {
+      "commit": "b8a6af74af28ee86b8cbbbc3075cde0b31a5155e",
+      "computedHash": "024dcde9a70e6c5724adf74c8808cf4c34713b591bdb3360283bf4196e159424",
+      "skillPath": "skills/rust-unsafe-ffi/SKILL.md",
+      "source": "full-stack-skills/rust-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

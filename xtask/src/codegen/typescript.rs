@@ -8,8 +8,9 @@
 //! what Collie's client package defines.
 //!
 //! Size: one concern, emitting the generated TypeScript modules (`operations`,
-//! `events`, `errors`, `plugins`, `connection`, `shared-types`, `handles`)
-//! from one `Layer` alongside the shared `TSDoc` and import helpers.
+//! `events`, `errors`, `plugins`, `connection`, `shared-types`, `handles`,
+//! `settings-types`, `settings`) from one `Layer` alongside the shared `TSDoc`
+//! and import helpers.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -107,14 +108,14 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
         },
     ));
     // Collie's client package types each scope's `settings` (ADR 0083);
-    // Foxhound's types a crawl's and a Label's (ADR 0093).
-    files.push((
-        "settings.ts",
-        match layer.product {
-            Product::Collie => settings::settings_module(&layer.settings)?,
-            Product::Foxhound => settings::foxhound_settings_module(&layer.settings)?,
-        },
-    ));
+    // Foxhound's types a crawl's and a Label's (ADR 0093). Pure TypeScript
+    // interfaces live in `settings-types.ts` and are re-exported by `settings.ts`.
+    let settings_files = match layer.product {
+        Product::Collie => settings::settings_files(&layer.settings)?,
+        Product::Foxhound => settings::foxhound_settings_files(&layer.settings)?,
+    };
+    files.push(("settings-types.ts", settings_files.types));
+    files.push(("settings.ts", settings_files.runtime));
     Ok(Generated {
         files,
         types: TypesFile {
@@ -384,6 +385,7 @@ fn operations(layer: &Layer) -> String {
                 MARKERS_MODULE,
                 &[ENTRY_MARKERS],
             ));
+            text.push_str("import { wireOperationNames } from \"../wire.ts\";\n");
             text.push_str(&type_imports(layer, &types));
             text.push_str(&raw_settings_import);
             let _ = writeln!(
@@ -416,20 +418,8 @@ fn operations(layer: &Layer) -> String {
             operation.name, operation.params.0, operation.result.0
         );
     }
-    let _ = write!(
-        text,
-        "}}\n\n/** The registry of {product}'s operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */\nexport const {}Operations: Readonly<Record<keyof {product}OperationTypes, EntryMarkers>> = {{\n",
-        product.to_lowercase()
-    );
-    for operation in &layer.operations {
-        let _ = writeln!(
-            text,
-            "  {:?}: {},",
-            operation.name,
-            entry_markers(operation.stability, operation.deprecated.as_ref())
-        );
-    }
-    text.push_str("};\n\n");
+    text.push_str("}\n\n");
+    operation_markers(&mut text, layer, product);
     operation_names(&mut text, layer, product);
     operation_classes(&mut text, layer, product);
     let _ = write!(
@@ -444,12 +434,60 @@ fn operations(layer: &Layer) -> String {
     text
 }
 
-/// The map from each operation's catalog name to its TypeScript form.
-fn operation_names(text: &mut String, layer: &Layer, product: &str) {
+/// The registry of each operation's stability and deprecation markers.
+fn operation_markers(text: &mut String, layer: &Layer, product: &str) {
+    let has_stable = layer
+        .operations
+        .iter()
+        .any(|op| op.stability == Stability::Stable && op.deprecated.is_none());
+    let has_experimental = layer
+        .operations
+        .iter()
+        .any(|op| op.stability == Stability::Experimental && op.deprecated.is_none());
+    if has_stable {
+        text.push_str(
+            "const STABLE: EntryMarkers = Object.freeze({ experimental: false, deprecated: undefined });\n",
+        );
+    }
+    if has_experimental {
+        text.push_str(
+            "const EXPERIMENTAL: EntryMarkers = Object.freeze({ experimental: true, deprecated: undefined });\n",
+        );
+    }
+    if has_stable || has_experimental {
+        text.push('\n');
+    }
     let _ = write!(
         text,
-        "/** The name of each of {product}'s operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */\nexport const {}OperationNames: Readonly<Record<keyof {product}OperationTypes, string>> = {{\n",
+        "/** The registry of {product}'s operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */\nexport const {}Operations: Readonly<Record<keyof {product}OperationTypes, EntryMarkers>> = {{\n",
         product.to_lowercase()
+    );
+    for operation in &layer.operations {
+        let markers = if operation.deprecated.is_some() {
+            entry_markers(operation.stability, operation.deprecated.as_ref())
+        } else if operation.stability == Stability::Experimental {
+            "EXPERIMENTAL".to_owned()
+        } else {
+            "STABLE".to_owned()
+        };
+        let _ = writeln!(text, "  {:?}: {markers},", operation.name);
+    }
+    text.push_str("};\n\n");
+}
+
+/// The map from each operation's catalog name to its TypeScript form.
+fn operation_names(text: &mut String, layer: &Layer, product: &str) {
+    let lower = product.to_lowercase();
+    if layer.product == Product::Collie {
+        let _ = write!(
+            text,
+            "/** The name of each of {product}'s operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */\nexport const {lower}OperationNames: Readonly<Record<keyof {product}OperationTypes, string>> = wireOperationNames({lower}Operations);\n\n"
+        );
+        return;
+    }
+    let _ = write!(
+        text,
+        "/** The name of each of {product}'s operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */\nexport const {lower}OperationNames: Readonly<Record<keyof {product}OperationTypes, string>> = {{\n",
     );
     for operation in &layer.operations {
         let _ = writeln!(
@@ -1167,3 +1205,6 @@ fn locator_base_overrides(namespace: &str, composed_locators: bool) -> &'static 
         _ => "",
     }
 }
+
+#[cfg(test)]
+mod tests;

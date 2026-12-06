@@ -493,7 +493,11 @@ export class Channel {
 
   /** Sends `method` and answers its result, or fails with its error. */
   call(method: string, params: unknown, options: ChannelCallOptions = {}): Promise<unknown> {
-    return this.open(method, params, options).result;
+    try {
+      return this.open(method, params, options).result;
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   /**
@@ -535,6 +539,22 @@ export class Channel {
         deadline,
       });
     });
+    let result = answer;
+    if (signal !== undefined) {
+      const abort = (): void => {
+        const waiting = this.#waiting.get(id);
+        if (waiting !== undefined) {
+          this.#waiting.delete(id);
+          // A queued call leaves the queue unsent; a sent one is cancelled.
+          if (this.#unqueue(id) === undefined) {
+            this.#send({ method: CANCEL, params: { id } });
+          }
+          waiting.reject(signal.reason);
+        }
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      result = answer.finally(() => signal.removeEventListener("abort", abort));
+    }
     if (!this.#held && this.#inFlight.size < this.#cap) {
       this.#dispatch(id, request);
     } else {
@@ -545,19 +565,7 @@ export class Channel {
     if (signal === undefined) {
       return { id, result: answer };
     }
-    const abort = (): void => {
-      const waiting = this.#waiting.get(id);
-      if (waiting !== undefined) {
-        this.#waiting.delete(id);
-        // A queued call leaves the queue unsent; a sent one is cancelled.
-        if (this.#unqueue(id) === undefined) {
-          this.#send({ method: CANCEL, params: { id } });
-        }
-        waiting.reject(signal.reason);
-      }
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    return { id, result: answer.finally(() => signal.removeEventListener("abort", abort)) };
+    return { id, result };
   }
 
   /**

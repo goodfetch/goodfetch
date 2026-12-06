@@ -142,24 +142,25 @@ describe("a Channel", () => {
       );
       const transport = { readable: new ReadableStream<Uint8Array>(), writable };
       const channel = new Channel(transport, owner, { maxQueuedWriteBytes: 100 });
-      const text = "x".repeat(100);
-
-      // One message larger than the bound is taken while nothing waits, or it could never be sent.
-      const first = channel.call("sample.echo", { text }).catch(() => undefined);
-      const error = await failure(channel.call("sample.echo", {}));
-      await settled();
-      writes.shift()?.();
-      await settled();
-      const second = channel.call("sample.echo", {}).catch(() => undefined);
-      await settled();
+      const pending: Promise<unknown>[] = [];
       onTestFinished(async () => {
         while (writes.length > 0) {
           writes.shift()?.();
         }
         channel.abandon();
         await channel.ended;
-        await Promise.all([first, second]);
+        await Promise.all(pending);
       });
+      const text = "x".repeat(100);
+
+      // One message larger than the bound is taken while nothing waits, or it could never be sent.
+      pending.push(channel.call("sample.echo", { text }).catch(() => undefined));
+      const error = await failure(channel.call("sample.echo", {}));
+      await settled();
+      writes.shift()?.();
+      await settled();
+      pending.push(channel.call("sample.echo", {}).catch(() => undefined));
+      await settled();
 
       expect(error).toMatchObject({
         code: "connection_overloaded",
@@ -254,6 +255,80 @@ describe("a Channel", () => {
       error: expect.objectContaining({ code: "closed" }),
       ends: [{ kind: "write_failed", cause: refused }],
     });
+  });
+
+  test("rejects with signal.reason, sends $/cancel, and frees listeners and slots when aborted synchronously during write", async () => {
+    const reason = new CallCancelledError("aborted during write");
+    const aborting = new AbortController();
+    const decoder = new TextDecoder();
+    const written: unknown[] = [];
+    const writable = new WritableStream<Uint8Array>({
+      write: (chunk) => {
+        const message: unknown = JSON.parse(decoder.decode(chunk).trim());
+        written.push(message);
+        if (written.length === 1) {
+          aborting.abort(reason);
+        }
+      },
+    });
+    const transport = { readable: new ReadableStream<Uint8Array>(), writable };
+    const channel = new Channel(transport, owner, { maxPendingCalls: 1 });
+    const pending: Promise<unknown>[] = [];
+    onTestFinished(async () => {
+      channel.abandon();
+      await channel.ended;
+      await Promise.all(pending);
+    });
+    // Let the WritableStream finish its start() microtask so write() runs synchronously inside open().
+    await settled();
+
+    const call = channel.call("run.start", {}, { signal: aborting.signal });
+    const outcome = await Promise.race([
+      call.then(
+        () => "resolved",
+        (error: unknown) => error,
+      ),
+      settled().then(() => "pending"),
+    ]);
+    await settled();
+    const next = channel.call("sample.echo", {}).catch((error: unknown) => error);
+    pending.push(next);
+    await settled();
+
+    expect(outcome).toBe(reason);
+    expect(getEventListeners(aborting.signal, "abort")).toHaveLength(0);
+    expect(written).toEqual([
+      { jsonrpc: "2.0", id: 0, method: "run.start", params: {} },
+      { jsonrpc: "2.0", method: "$/cancel", params: { id: 0 } },
+      { jsonrpc: "2.0", id: 1, method: "sample.echo", params: {} },
+    ]);
+  });
+
+  test("returns a rejected Promise when relinking.resends throws synchronously", async () => {
+    const engine = playedEngine();
+    const closing = new AbortController();
+    const channel = new Channel(engine.transport, owner);
+    onTestFinished(async () => {
+      closing.abort();
+      engine.end();
+      await channel.ended;
+    });
+    const boom = new Error("resends failed");
+    channel.relinkWith({
+      resends: () => {
+        throw boom;
+      },
+      within: 1_000,
+      signal: closing.signal,
+      reopen: () => Promise.reject(new Error("unreachable")),
+      greet: () => Promise.resolve(),
+      gaveUp: (cause) => new ConnectionLostError("reconnect failed", { cause }),
+    });
+
+    const caught = await channel.call("run.report", {}).catch((error: unknown) => error);
+
+    expect(caught).toBe(boom);
+    expect(engine.written).toEqual([]);
   });
 });
 

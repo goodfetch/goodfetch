@@ -171,16 +171,17 @@ test(
           const entered = Promise.withResolvers<void>();
           const release = Promise.withResolvers<void>();
           retryGate = { entered: entered.resolve, release: release.promise };
-          firstReadmitted = await crawlRun.retryFailed({
-            settings: settingsFor(provingGround, 1),
-          });
           try {
+            firstReadmitted = await crawlRun.retryFailed({
+              settings: settingsFor(provingGround, 1),
+            });
             await entered.promise;
             for await (const progress of crawlRun.progress()) {
               runningLifecycle = progress.lifecycle;
               break;
             }
           } finally {
+            retryGate = undefined;
             release.resolve();
           }
           const report = await crawlRun.finish();

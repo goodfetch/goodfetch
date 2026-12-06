@@ -857,7 +857,12 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
 /// when a member's result is typed by the fields it declares (ADR 0147),
 /// and the `events` registry only when a handle listens, with the types of
 /// a value an event opens only when one does (ADR 0081).
-fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) -> Result<String> {
+fn handles_imports(
+    handles: &[Handle<'_>],
+    composed_locators: bool,
+    operation_types: &str,
+    events: &str,
+) -> Result<String> {
     let typed = handles.iter().any(|handle| {
         handle
             .members
@@ -934,10 +939,7 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
     } else {
         String::new()
     };
-    let has_locators = handles
-        .iter()
-        .any(|handle| matches!(handle.namespace, "page" | "locator"));
-    let locators = if has_locators {
+    let locators = if composed_locators {
         format!("import {{ LocatorMethods, PageLocators }} from \"{LOCATOR_MODULE}\";\n")
     } else {
         String::new()
@@ -1049,7 +1051,8 @@ fn builder_members(handle: &Handle<'_>) -> String {
 fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     let operation_types = format!("{}OperationTypes", layer.product.name());
     let events = format!("{}Events", layer.product.name().to_lowercase());
-    let mut text = handles_imports(handles, &operation_types, &events)?;
+    let composed_locators = handles::has_composed_locators(layer, handles);
+    let mut text = handles_imports(handles, composed_locators, &operation_types, &events)?;
     for handle in handles {
         let class = pascal(handle.namespace);
         let host = format!(
@@ -1069,11 +1072,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
             text,
             "\nlet idIn{class}: (handle: {class}) => {id_type};\n\n/** @internal The ID `handle`'s calls carry, for a Product's package whose own calls name it (ADR 0093); never for programs. */\nexport function idOf{class}(handle: {class}): {id_type} {{\n  return idIn{class}(handle);\n}}\n"
         );
-        let base = match handle.namespace {
-            "page" => "PageLocators",
-            "locator" => "LocatorMethods",
-            _ => "Handle",
-        };
+        let base = handle_base(handle.namespace, composed_locators);
         let _ = write!(
             text,
             "\n/** A `{}` a program holds: the members the catalog gives it (ADR 0099). */\nexport class {class} extends {base}{implements} {{\n  static {{\n    idIn{class} = (handle) => handle.#host.id;\n  }}\n\n  readonly #host: {host};\n",
@@ -1132,7 +1131,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         }
         text.push_str(&on);
         text.push_str(&builder_members(handle));
-        text.push_str(locator_base_overrides(handle.namespace));
+        text.push_str(locator_base_overrides(handle.namespace, composed_locators));
         if handle.closes() {
             text.push_str(
                 "\n  async [Symbol.asyncDispose](): Promise<void> {\n    await this.close();\n  }\n",
@@ -1143,7 +1142,21 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     Ok(text)
 }
 
-fn locator_base_overrides(namespace: &str) -> &'static str {
+fn handle_base(namespace: &str, composed_locators: bool) -> &'static str {
+    if !composed_locators {
+        return "Handle";
+    }
+    match namespace {
+        "page" => "PageLocators",
+        "locator" => "LocatorMethods",
+        _ => "Handle",
+    }
+}
+
+fn locator_base_overrides(namespace: &str, composed_locators: bool) -> &'static str {
+    if !composed_locators {
+        return "";
+    }
     match namespace {
         "page" => {
             "\n  protected override pageId(): types.PageId {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n"

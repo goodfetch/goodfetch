@@ -934,6 +934,7 @@ fn explain_member(
 fn classes(
     layer: &Layer,
     handle: &Handle<'_>,
+    composed_locators: bool,
     mode: Mode,
     imports: &mut Imports,
 ) -> Result<String> {
@@ -957,7 +958,11 @@ fn classes(
             text.push_str(&member(layer, held, &handle.id, mode, imports)?);
         }
     }
-    let base = locator_base(handle.namespace, mode, imports);
+    let base = if composed_locators {
+        locator_base(handle.namespace, mode, imports)
+    } else {
+        mode.base
+    };
     let own_constructor = holders::constructor(handle, &host, mode, imports);
     let _ = write!(
         text,
@@ -1001,7 +1006,9 @@ fn classes(
         text.push('\n');
         text.push_str(&builder(layer, built, &handle.id, mode, imports)?);
     }
-    text.push_str(&locator_hooks(handle.namespace, mode));
+    if composed_locators {
+        text.push_str(&locator_hooks(handle.namespace, mode));
+    }
     if handle.closes() {
         let Mode {
             asynchronous,
@@ -1070,11 +1077,18 @@ fn locator_hooks(namespace: &str, mode: Mode) -> String {
 
 /// The handles module: each handle's async classes, then their sync twins.
 pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
+    let composed_locators = super::super::handles::has_composed_locators(layer, handles);
     let mut imports = Imports::default();
     let mut body = String::new();
     for mode in [ASYNC, SYNC] {
         for handle in handles {
-            body.push_str(&classes(layer, handle, mode, &mut imports)?);
+            body.push_str(&classes(
+                layer,
+                handle,
+                composed_locators,
+                mode,
+                &mut imports,
+            )?);
         }
     }
     let mut text = header(&format!(

@@ -59,11 +59,11 @@ export function hookScopingTypes(): void {
     void ctx.request.payload.shelf;
   });
 
-  // Misspelled Label handle fails to compile
+  // Undefined Label handle fails to compile
   crawl.beforeRequest(
     () => undefined,
-    // @ts-expect-error misspelled Label handle names nothing
-    { labels: [boook] },
+    // @ts-expect-error undefined Label handle names nothing
+    { labels: [missingLabel] },
   );
 
   // Label without Payload -> `undefined`

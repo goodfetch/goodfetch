@@ -41,7 +41,7 @@ exports[`Foxhound TypeScript SDK counted protocol scenarios > export and saveAs 
 {
   "answers": 5,
   "bytes": {
-    "received": 843,
+    "received": 1046,
     "sent": 702,
   },
   "events": 0,
@@ -83,7 +83,7 @@ exports[`Foxhound TypeScript SDK counted protocol scenarios > retryFailed > retr
 {
   "answers": 4,
   "bytes": {
-    "received": 522,
+    "received": 725,
     "sent": 492,
   },
   "events": 0,

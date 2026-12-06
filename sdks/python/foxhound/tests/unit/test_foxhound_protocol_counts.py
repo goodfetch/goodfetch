@@ -392,7 +392,7 @@ async def test_retry_failed_protocol_counts() -> None:
             "events": 0,
             "served": [],
             "replies": 0,
-            "bytes": {"sent": 485, "received": 522},
+            "bytes": {"sent": 485, "received": 725},
         }
     )
 
@@ -525,6 +525,6 @@ async def test_export_save_as_protocol_counts(tmp_path: Path) -> None:
             "events": 0,
             "served": [],
             "replies": 0,
-            "bytes": {"sent": 695, "received": 843},
+            "bytes": {"sent": 695, "received": 1046},
         }
     )

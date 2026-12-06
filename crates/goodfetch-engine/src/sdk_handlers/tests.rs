@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_protocol::catalog::{PluginKind, Product, ProtocolVersion, Stability};
-use goodfetch_protocol::foxhound::sink::{SINK_PLUGIN_KIND, SINKS};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
 use goodfetch_protocol::page::CONTENT_EXTRACTOR;
@@ -15,7 +14,7 @@ use goodfetch_protocol::settings::{SETTING_INVALID, SettingsLayer};
 use serde_json::{Map, Value, json};
 
 use super::{
-    check_ambiguous, check_clashes, check_extractor_known, chosen_sdk_handler_key,
+    carried, check_ambiguous, check_clashes, check_extractor_known, chosen_sdk_handler_key,
     chosen_sdk_handler_key_in_resolved, registered,
 };
 use crate::plugin_store::PluginStore;
@@ -299,17 +298,17 @@ fn chosen_sdk_handler_key_detects_single_key_and_map_valued_handlers() {
 /// the Run detach (ADR 0104).
 #[test]
 fn non_by_entry_map_valued_sdk_handler_replaces_whole_in_run_settings() {
-    let kinds: &[&PluginKind] = &[&SINK_PLUGIN_KIND];
+    let kinds = carried(Product::Foxhound);
     let sink_only = handlers(&[("sink", &["own-sink"])]);
     let mut connection_settings = Map::new();
     connection_settings.insert(
-        SINKS.name.to_owned(),
+        "sinks".to_owned(),
         json!({ "own-sink": { "datasets": ["pages"], "mode": "append" } }),
     );
     assert_eq!(
         chosen_sdk_handler_key(
             &sink_only,
-            kinds,
+            &kinds,
             &Map::new(),
             &Map::new(),
             &connection_settings
@@ -320,11 +319,11 @@ fn non_by_entry_map_valued_sdk_handler_replaces_whole_in_run_settings() {
 
     // Replacing `sinks` with `{}` in `run_settings` drops the connection sink.
     let mut empty_run = Map::new();
-    empty_run.insert(SINKS.name.to_owned(), json!({}));
+    empty_run.insert("sinks".to_owned(), json!({}));
     assert_eq!(
         chosen_sdk_handler_key(
             &sink_only,
-            kinds,
+            &kinds,
             &Map::new(),
             &empty_run,
             &connection_settings
@@ -336,7 +335,7 @@ fn non_by_entry_map_valued_sdk_handler_replaces_whole_in_run_settings() {
     // whole (does NOT keep `own-sink` from `connection_settings`).
     let mut builtin_replacement = Map::new();
     builtin_replacement.insert(
-        SINKS.name.to_owned(),
+        "sinks".to_owned(),
         json!({
             "warehouse": {
                 "type": "sqlite",
@@ -349,7 +348,7 @@ fn non_by_entry_map_valued_sdk_handler_replaces_whole_in_run_settings() {
     assert_eq!(
         chosen_sdk_handler_key(
             &sink_only,
-            kinds,
+            &kinds,
             &Map::new(),
             &builtin_replacement,
             &connection_settings
@@ -443,7 +442,7 @@ fn secrets_placeholders_merges_by_key_and_secrets_and_model_shadow_connection() 
 /// layered via `Resolved::beneath` (ADR 0104).
 #[test]
 fn chosen_sdk_handler_key_in_resolved_detects_config_and_label_code_source() {
-    let kinds: &[&PluginKind] = &[&SINK_PLUGIN_KIND, &NOTIFICATION_CHANNEL];
+    let kinds = carried(Product::Foxhound);
 
     // Project layer chooses an SDK sink (`sinks.own-sink`).
     let mut project_map = Map::new();
@@ -468,7 +467,7 @@ fn chosen_sdk_handler_key_in_resolved_detects_config_and_label_code_source() {
     .expect("resolve project sink");
     let sink_only = handlers(&[("sink", &["own-sink"])]);
     assert_eq!(
-        chosen_sdk_handler_key_in_resolved(&sink_only, kinds, &resolved).as_deref(),
+        chosen_sdk_handler_key_in_resolved(&sink_only, &kinds, &resolved).as_deref(),
         Some("sinks.own-sink")
     );
 
@@ -489,11 +488,11 @@ fn chosen_sdk_handler_key_in_resolved_detects_config_and_label_code_source() {
     let label_resolved = base.beneath(&label_values).expect("beneath label");
     let code_only = handlers(&[("code", &["own-otp"])]);
     assert_eq!(
-        chosen_sdk_handler_key_in_resolved(&code_only, kinds, &base),
+        chosen_sdk_handler_key_in_resolved(&code_only, &kinds, &base),
         None
     );
     assert_eq!(
-        chosen_sdk_handler_key_in_resolved(&code_only, kinds, &label_resolved).as_deref(),
+        chosen_sdk_handler_key_in_resolved(&code_only, &kinds, &label_resolved).as_deref(),
         Some("secrets.placeholders.otp.code_source")
     );
 }

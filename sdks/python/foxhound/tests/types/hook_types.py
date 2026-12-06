@@ -105,8 +105,8 @@ def async_hook_scoping(crawl: AsyncCrawl) -> None:
         _bad = ctx.record.title  # type: ignore[attr-defined]
         del _bad
 
-    # Misspelled Label handle fails type-checking
-    crawl.before_request(labels=[boook])  # type: ignore[name-defined]  # noqa: F821
+    # Undefined Label handle fails type-checking
+    crawl.before_request(labels=[missing_label])  # type: ignore[name-defined]  # noqa: F821
 
     del (
         one_book,

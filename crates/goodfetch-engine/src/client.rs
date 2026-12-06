@@ -370,14 +370,14 @@ impl<R> Drop for Sent<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goodfetch_protocol::foxhound::hook::CRAWL_HOOK_HANDLE;
+    use goodfetch_protocol::page::route::ROUTE_HANDLE;
 
     #[test]
     fn sent_drop_enqueues_cancel_when_unanswered() {
         goodfetch_test_support::runtime().block_on(async {
             let (client, mut outgoing) = Client::new();
             let sent = client
-                .send::<Value>(&CRAWL_HOOK_HANDLE, &serde_json::json!({}))
+                .send::<Value>(&ROUTE_HANDLE, &serde_json::json!({}))
                 .await
                 .expect("send succeeds");
             let Ok(Outgoing::Request { id: sent_id, .. }) = outgoing.try_recv() else {

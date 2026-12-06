@@ -23,6 +23,8 @@ use std::time::Duration;
 use futures_util::TryStreamExt as _;
 use goodfetch_collie::{Collie, Schema};
 use goodfetch_collie_client::logging::engine_log_level;
+#[cfg(unix)]
+use goodfetch_foxhound::RunId;
 use goodfetch_foxhound::settings::{
     Settings, crawl as crawl_settings, fetch, politeness, secrets, session, site_preferences,
     timeout as timeout_settings,
@@ -31,8 +33,8 @@ use goodfetch_foxhound::testing::FakeError as _;
 use goodfetch_foxhound::{
     BeforeRecordCommitContext, BeforeRequestContext, ConnectOptions, Crawl, CrawlContext,
     CrawlHookStage, Dataset, DatasetDeclaration, EngineChoice, Error, ErrorCode, Foxhound, HookOn,
-    Label, LabelDeclaration, PageHookContext, RecordHookOn, RequestChange, ResponseChange, RunId,
-    Seed, blocking, error_code,
+    Label, LabelDeclaration, PageHookContext, RecordHookOn, RequestChange, ResponseChange, Seed,
+    blocking, error_code,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{Form, HelloParams, ProductVersion, Surface};
@@ -42,21 +44,27 @@ use goodfetch_protocol::foxhound::outcomes::{Ending, OutcomeKind, SkipReason};
 use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
 use goodfetch_protocol::hook::{HookDuplicateDetails, HookFailedDetails};
 use goodfetch_protocol::page::request::SecretHeader;
+#[cfg(unix)]
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::secrets::placeholders::BoundPlaceholder;
+#[cfg(unix)]
 use goodfetch_protocol::settings::HOME_VARIABLE;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    ProvingGround, SCRIPTED_DAEMON_TOKEN, SnapshotValues, TestEnv, Tool, cli, real_time_runtime,
-    reported_address, tools,
+    ProvingGround, SCRIPTED_DAEMON_TOKEN, TestEnv, Tool, real_time_runtime, reported_address, tools,
 };
+#[cfg(unix)]
+use goodfetch_test_support::{SnapshotValues, cli};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio_util::task::TaskTracker;
 
+#[cfg(unix)]
 use super::crawl_context::{StopsTheDaemon, format_frames, start_unix_daemon_tap, url_authority};
 use super::{collie_options, options};
 
+#[cfg(unix)]
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

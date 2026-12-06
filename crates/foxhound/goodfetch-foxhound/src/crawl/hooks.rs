@@ -309,9 +309,9 @@ impl DeliveredHook {
 /// ```compile_fail
 /// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
 ///
-/// fn misspelled_label_handle(crawl: &mut Crawl<'_>) {
+/// fn undefined_label_handle(crawl: &mut Crawl<'_>) {
 ///     let _book = crawl.label::<()>("book").unwrap();
-///     let _ = crawl.before_request(&boook, |_ctx: BeforeRequestContext<()>| async {
+///     let _ = crawl.before_request(&missing_label, |_ctx: BeforeRequestContext<()>| async {
 ///         Ok(RequestChange::none())
 ///     });
 /// }

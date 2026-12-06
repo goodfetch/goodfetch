@@ -631,6 +631,7 @@ mod tests {
         "locator.scroll_into_view_if_needed",
         "locator.is_visible",
         "locator.is_hidden",
+        "locator.count",
         "page.keyboard.down",
         "page.keyboard.up",
         "page.keyboard.press",

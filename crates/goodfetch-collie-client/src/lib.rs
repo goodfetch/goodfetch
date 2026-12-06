@@ -49,6 +49,7 @@ mod key_value_store;
 mod limits;
 mod line;
 mod listener_queue;
+mod locator;
 pub mod logging;
 mod markers;
 mod opening_process;
@@ -89,7 +90,7 @@ pub use generated::handles::{Locator, Page, Run, Schedule, Session, WebSocket, W
 pub use generated::plugins;
 pub use goodfetch_protocol::checkpoint::CheckpointSaved;
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
-pub use goodfetch_protocol::page::ResponseRedirect;
+pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex, ResponseRedirect};
 pub use goodfetch_protocol::run::RecordingSaved;
 pub use goodfetch_protocol::run_trace::TraceSaved;
 pub use handler::{HandlerCall, HandlerRequests};
@@ -98,6 +99,7 @@ pub use identities::Identities;
 pub use key_value_store::{KeyValueStore, StoredBytes};
 pub use limits::{Limits, Money, MoneyError, UsageKind};
 pub use listener_queue::ListenerQueue;
+pub use locator::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
 pub use raw_call::RawCall;
 pub use response::{Exchange, Response};
 pub use run::Start;
@@ -108,6 +110,6 @@ pub use schema::{Schema, SchemaError, to_json};
 /// The `schemars` whose `JsonSchema` a [`Schema`] derives from, re-exported
 /// so that a program's derive is the SDK's version (ADR 0082).
 pub use schemars;
-pub use secrets::SecretRequest;
+pub use secrets::{SecretPlaceholder, SecretRequest, TextInput, secret};
 pub use trace_context::{TraceContext, TraceContextSource};
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

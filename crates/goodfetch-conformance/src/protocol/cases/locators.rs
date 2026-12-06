@@ -10,7 +10,7 @@ use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::LOCATOR_EVALUATE_ALL;
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_NEW_PAGE};
 use goodfetch_protocol::page::{
-    LOCATOR_CLICK, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, PAGE_GOTO, RUN_NEW_PAGE,
+    LOCATOR_CLICK, LOCATOR_COUNT, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, PAGE_GOTO, RUN_NEW_PAGE,
     SELECTOR_INVALID, SelectorInvalidDetails, TARGET_NOT_UNIQUE, TargetNotUniqueDetails,
 };
 use goodfetch_protocol::result_document::OracleOutcome;
@@ -671,7 +671,56 @@ fn strict_questions_and_narrowing(
                         && hid["result"]["value"] == json!(want_hidden),
                 );
             }
+
+            check_locator_count(connection, &page_id, checks)?;
         }
     }
     finish_run(connection, run_id)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous conformance harness measures wall-clock latency to assert immediate answer"
+)]
+fn check_locator_count(
+    connection: &mut Connection,
+    page_id: &Value,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let started = Instant::now();
+    let ambiguous_count = connection.call(
+        LOCATOR_COUNT.name,
+        &json!({ "locator": { "page_id": page_id, "selector": "#items li" } }),
+    )?;
+    let count_elapsed = started.elapsed();
+    checks.check(
+        format!(
+            "`{}` on ambiguous locator answers 4 immediately without raising `{}` (got {ambiguous_count})",
+            LOCATOR_COUNT.name, TARGET_NOT_UNIQUE.name
+        ),
+        ambiguous_count["result"]["count"] == json!(4) && count_elapsed < Duration::from_secs(3),
+    );
+    let absent_count = connection.call(
+        LOCATOR_COUNT.name,
+        &json!({ "locator": { "page_id": page_id, "selector": "#does-not-exist" } }),
+    )?;
+    checks.check(
+        format!(
+            "`{}` on absent locator answers 0 immediately (got {absent_count})",
+            LOCATOR_COUNT.name
+        ),
+        absent_count["result"]["count"] == json!(0),
+    );
+    let narrowed_count = connection.call(
+        LOCATOR_COUNT.name,
+        &json!({ "locator": { "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "first" }] } }),
+    )?;
+    checks.check(
+        format!(
+            "`{}` on narrowed first() locator answers 1 (got {narrowed_count})",
+            LOCATOR_COUNT.name
+        ),
+        narrowed_count["result"]["count"] == json!(1),
+    );
+    Ok(())
 }

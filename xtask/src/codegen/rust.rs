@@ -177,6 +177,8 @@ struct Positional {
     ident: String,
     /// Its type in the member's signature.
     declared: String,
+    /// The argument expression a blocking twin forwards to `self.inner.<method>(…)`.
+    forward: String,
 }
 
 /// The parameters `positional` declares, each after a comma, as a
@@ -383,7 +385,7 @@ impl MemberModel {
     fn forwarded(&self) -> String {
         self.positional
             .iter()
-            .map(|positional| positional.ident.as_str())
+            .map(|positional| positional.forward.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -615,6 +617,8 @@ fn literal(
     params: &str,
     parameters: &Parameters,
     id: &HandleId,
+    secret_params: &BTreeMap<String, String>,
+    handle_params: &BTreeMap<String, &'static str>,
     owner: &str,
 ) -> Result<(Vec<Positional>, String)> {
     let fields = index
@@ -626,42 +630,74 @@ fn literal(
         .chain(&parameters.named)
         .chain(&parameters.optional)
         .chain([&id.param])
+        .chain(secret_params.values())
     {
         field(&fields, name, owner)?;
     }
+    let secret_field_wires: Vec<&str> = secret_params.values().map(String::as_str).collect();
     let mut positional = Vec::new();
+    let mut bindings = Vec::new();
     let mut entries = Vec::new();
-    for field in &fields {
-        if field.wire == id.param {
-            entries.push(format!("{}: self.host.id().clone()", field.ident));
-        } else if parameters.positional.contains(&field.wire) {
-            let (declared, passed) = if field.ty == "String" {
+    for item in &fields {
+        if item.wire == id.param {
+            entries.push(format!("{}: self.host.id().clone()", item.ident));
+        } else if let Some(secret_wire) = secret_params.get(&item.wire) {
+            let secret_ident = &field(&fields, secret_wire, owner)?.ident;
+            bindings.push(format!(
+                "let ({}, {secret_ident}) = {}.into().into_wire();",
+                item.ident, item.ident
+            ));
+            entries.push(item.ident.clone());
+            positional.push(Positional {
+                ident: item.ident.clone(),
+                declared: "impl Into<crate::TextInput>".to_owned(),
+                forward: item.ident.clone(),
+            });
+        } else if secret_field_wires.contains(&item.wire.as_str()) {
+            entries.push(item.ident.clone());
+        } else if let Some(&namespace) = handle_params.get(&item.wire) {
+            let handle_type = type_name(namespace)?;
+            entries.push(format!("{}: {}.id().clone()", item.ident, item.ident));
+            positional.push(Positional {
+                ident: item.ident.clone(),
+                declared: format!("&{handle_type}"),
+                forward: format!("&{}.inner", item.ident),
+            });
+        } else if parameters.positional.contains(&item.wire) {
+            let (declared, passed) = if item.ty == "String" {
                 (
                     "impl Into<String>".to_owned(),
-                    format!("{}.into()", field.ident),
+                    format!("{}.into()", item.ident),
                 )
             } else {
-                (field.ty.clone(), field.ident.clone())
+                (item.ty.clone(), item.ident.clone())
             };
-            entries.push(if passed == field.ident {
+            entries.push(if passed == item.ident {
                 passed
             } else {
-                format!("{}: {passed}", field.ident)
+                format!("{}: {passed}", item.ident)
             });
             positional.push(Positional {
-                ident: field.ident.clone(),
+                ident: item.ident.clone(),
                 declared,
+                forward: item.ident.clone(),
             });
-        } else if field.ty.starts_with("Option<") {
-            entries.push(format!("{}: None", field.ident));
-        } else if field.ty == "bool" {
-            entries.push(format!("{}: false", field.ident));
+        } else if item.ty.starts_with("Option<") {
+            entries.push(format!("{}: None", item.ident));
+        } else if item.ty == "bool" {
+            entries.push(format!("{}: false", item.ident));
         } else {
-            entries.push(format!("{}: <{}>::default()", field.ident, field.ty));
+            entries.push(format!("{}: <{}>::default()", item.ident, item.ty));
         }
     }
     let path = index.type_path(params)?;
-    Ok((positional, format!("{path} {{ {} }}", entries.join(", "))))
+    let struct_literal = format!("{path} {{ {} }}", entries.join(", "));
+    let expr = if bindings.is_empty() {
+        struct_literal
+    } else {
+        format!("{{ {} {struct_literal} }}", bindings.join(" "))
+    };
+    Ok((positional, expr))
 }
 
 /// The setter of the named parameter `field`: its argument's type and the
@@ -724,7 +760,15 @@ fn member_model(
     let operation = member.operation;
     let owner = format!("operation `{}`", operation.name);
     let params_name = &operation.params.0;
-    let (positional, literal) = literal(index, params_name, &member.parameters, id, &owner)?;
+    let (positional, literal) = literal(
+        index,
+        params_name,
+        &member.parameters,
+        id,
+        &member.secret_params,
+        &member.handle_params,
+        &owner,
+    )?;
     let params = index.type_path(params_name)?;
     let result = index.type_path(&operation.result.0)?;
     let parameters = &member.parameters;
@@ -848,7 +892,17 @@ fn builder_model(index: &Index, built: &Builder, id: &HandleId) -> Result<Builde
     if !(built.parameters.named.is_empty() && built.parameters.optional.is_empty()) {
         bail!("{owner}: a value built without a call takes only positional parameters in Rust");
     }
-    let (positional, literal) = literal(index, &built.type_name, &built.parameters, id, &owner)?;
+    let empty_secrets = BTreeMap::new();
+    let empty_handles = BTreeMap::new();
+    let (positional, literal) = literal(
+        index,
+        &built.type_name,
+        &built.parameters,
+        id,
+        &empty_secrets,
+        &empty_handles,
+        &owner,
+    )?;
     Ok(BuilderModel {
         ident: ident(&built.builds, &owner)?,
         handle: type_name(&built.builds)?,

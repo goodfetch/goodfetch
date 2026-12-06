@@ -1052,6 +1052,8 @@ fn locator_press_on_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode)
 #[case::check(&["locator", "check"])]
 /// Covers: command:locator.clear
 #[case::clear(&["locator", "clear"])]
+/// Covers: command:locator.count
+#[case::count(&["locator", "count"])]
 /// Covers: command:locator.dblclick
 #[case::dblclick(&["locator", "dblclick"])]
 /// Covers: command:locator.drag-to

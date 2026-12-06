@@ -79,6 +79,18 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "input_schema_keys": [
+        "locator"
+      ],
+      "name": "locator_count",
+      "operation": "locator.count"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": true,
@@ -786,5 +798,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 124549
+  "tools_list_bytes": 128546
 }

@@ -36,6 +36,13 @@
       "read_only": false
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "has_object_schema": true,
+      "name": "locator_count",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
       "has_object_schema": true,
       "name": "locator_dblclick",
@@ -393,6 +400,13 @@
       "name": "locator_click",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "has_object_schema": true,
+      "name": "locator_count",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -942,6 +956,13 @@
       "name": "locator_click",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+      "has_object_schema": true,
+      "name": "locator_count",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",

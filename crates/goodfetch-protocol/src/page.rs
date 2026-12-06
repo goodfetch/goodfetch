@@ -870,13 +870,13 @@ pub struct FillParams {
     pub locator: Locator,
     /// The text the field holds afterwards, or a `%name%` Secret placeholder
     /// (ADR 0092); an empty text clears it (or accompanies `secret`).
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(extend("arrived_in" = "0.1", "secret_field" = "secret"))]
     pub value: String,
     /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
     /// resolved at the moment of use only when the target field's frame is on
     /// the placeholder's bound domains and no other code may read the browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(extend("arrived_in" = "0.1", "catalog_only" = true))]
     pub secret: Option<String>,
     /// Whether to skip visibility, enabled and editable checks while keeping
     /// uniqueness and target-kind validation, marking the action unguarded in
@@ -1112,6 +1112,24 @@ pub const LOCATOR_IS_HIDDEN: Operation = Operation {
     reach: Reach::AllSurfaces,
     params: schema_of::<LocatorQueryParams>,
     result: schema_of::<LocatorBool>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `locator.count`.
+pub const LOCATOR_COUNT: Operation = Operation {
+    name: "locator.count",
+    description: "Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).",
+    class: OperationClass::Read,
+    kind: OperationKind::Query,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<LocatorQueryParams>,
+    result: schema_of::<waits::Counted>,
     events: &[],
     cancellable: true,
     input: None,
@@ -2324,6 +2342,7 @@ pub const ENTRIES: Entries = Entries {
         actions::LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED,
         LOCATOR_IS_VISIBLE,
         LOCATOR_IS_HIDDEN,
+        LOCATOR_COUNT,
         input::PAGE_KEYBOARD_DOWN,
         input::PAGE_KEYBOARD_UP,
         input::PAGE_KEYBOARD_PRESS,

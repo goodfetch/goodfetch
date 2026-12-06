@@ -5951,3 +5951,495 @@ entry = "none"
 reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103 and 0104)."
 words = ["reject"]
 form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.secrets"
+receiver = "(module)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` (ADR 0092)."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.secrets"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, bound in `secrets.placeholders` (ADR 0092)."
+words = ["name"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.secrets"
+receiver = "(module)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+words = ["secret"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.locator"
+receiver = "(module)"
+member = "TextMatch"
+entry = "none"
+reason = "Text matched by a semantic locator constructor or filter: a string or `re.Pattern[str]` (ADR 0085)."
+words = ["text", "match"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "TextMatch"
+entry = "none"
+reason = "Text matched by a semantic locator constructor or filter: a string or `re.Pattern[str]` (ADR 0085)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["text", "match"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
+member = "TextMatch"
+entry = "none"
+reason = "Text matched by a semantic locator constructor or filter: a string or `re.Pattern[str]` (ADR 0085)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["text", "match"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncPage"
+member = "get_by_role"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by WAI-ARIA role without I/O (ADR 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncPage"
+member = "get_by_text"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by normalized text without I/O (ADR 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncPage"
+member = "get_by_label"
+entry = "none"
+reason = "Builds a lazy semantic locator matching form controls by associated label without I/O (ADR 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncPage"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by placeholder text without I/O (ADR 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncPage"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by alt text without I/O (ADR 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncPage"
+member = "get_by_title"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by title attribute without I/O (ADR 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncPage"
+member = "get_by_test_id"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by `locator.test_id_attribute` without I/O (ADR 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Page"
+member = "get_by_role"
+entry = "none"
+reason = "Sync twin of `AsyncPage.get_by_role` (ADRs 0081, 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Page"
+member = "get_by_text"
+entry = "none"
+reason = "Sync twin of `AsyncPage.get_by_text` (ADRs 0081, 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Page"
+member = "get_by_label"
+entry = "none"
+reason = "Sync twin of `AsyncPage.get_by_label` (ADRs 0081, 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Page"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Sync twin of `AsyncPage.get_by_placeholder` (ADRs 0081, 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Page"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Sync twin of `AsyncPage.get_by_alt_text` (ADRs 0081, 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Page"
+member = "get_by_title"
+entry = "none"
+reason = "Sync twin of `AsyncPage.get_by_title` (ADRs 0081, 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Page"
+member = "get_by_test_id"
+entry = "none"
+reason = "Sync twin of `AsyncPage.get_by_test_id` (ADRs 0081, 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "locator"
+entry = "none"
+reason = "Chains a nested CSS or XPath locator scoped under each match without I/O (ADR 0085)."
+words = ["locator"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "get_by_role"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by WAI-ARIA role without I/O (ADR 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "get_by_text"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by normalized text without I/O (ADR 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "get_by_label"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendant form controls by label without I/O (ADR 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by placeholder text without I/O (ADR 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by alt text without I/O (ADR 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "get_by_title"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by title attribute without I/O (ADR 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "get_by_test_id"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by `locator.test_id_attribute` without I/O (ADR 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "filter"
+entry = "none"
+reason = "Appends a declarative filter step narrowing matches by text, descendant locator, or visibility without I/O (ADR 0085)."
+words = ["filter"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "and_"
+entry = "none"
+reason = "Appends a declarative intersection step keeping only elements matching both locators without I/O (ADR 0085)."
+words = ["and"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "or_"
+entry = "none"
+reason = "Appends a declarative union step matching elements from either locator in document order without I/O (ADR 0085)."
+words = ["or"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "first"
+entry = "none"
+reason = "Appends a step picking the first matched element without I/O (ADR 0085)."
+words = ["first"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "last"
+entry = "none"
+reason = "Appends a step picking the last matched element without I/O (ADR 0085)."
+words = ["last"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "nth"
+entry = "none"
+reason = "Appends a step picking the zero-based indexed match without I/O (ADR 0085)."
+words = ["nth"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "AsyncLocator"
+member = "all"
+entry = "none"
+reason = "Calls `count()` once without waiting or timeout and returns one `nth(i)` locator per match (ADR 0085)."
+words = ["all"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "locator"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.locator` (ADRs 0081, 0085)."
+words = ["locator"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "get_by_role"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.get_by_role` (ADRs 0081, 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "get_by_text"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.get_by_text` (ADRs 0081, 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "get_by_label"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.get_by_label` (ADRs 0081, 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.get_by_placeholder` (ADRs 0081, 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.get_by_alt_text` (ADRs 0081, 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "get_by_title"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.get_by_title` (ADRs 0081, 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "get_by_test_id"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.get_by_test_id` (ADRs 0081, 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "filter"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.filter` (ADRs 0081, 0085)."
+words = ["filter"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "and_"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.and_` (ADRs 0081, 0085)."
+words = ["and"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "or_"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.or_` (ADRs 0081, 0085)."
+words = ["or"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "first"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.first` (ADRs 0081, 0085)."
+words = ["first"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "last"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.last` (ADRs 0081, 0085)."
+words = ["last"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "nth"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.nth` (ADRs 0081, 0085)."
+words = ["nth"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "Locator"
+member = "all"
+entry = "none"
+reason = "Sync twin of `AsyncLocator.all` (ADRs 0081, 0085)."
+words = ["all"]
+form = "round_trip"

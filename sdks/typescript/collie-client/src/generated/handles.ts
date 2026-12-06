@@ -2,10 +2,12 @@
 
 import { typedBy, type TypedBy } from "../field-values.ts";
 import { defined, timeoutOf, type HandleHost, type Listener, type OpenedEvents, type Opens, type Subscription } from "../handle.ts";
+import { LocatorMethods, PageLocators } from "../locator.ts";
 import { warnEntry, warnExperimental } from "../markers.ts";
 import { Handle } from "../raw-call.ts";
 import { Response } from "../response.ts";
 import { Checkpoint, RunTrace } from "../run-copies.ts";
+import { SecretPlaceholder } from "../secrets.ts";
 import { collieEvents } from "./events.ts";
 import type { CollieOperationTypes } from "./operations.ts";
 import { settingsOnWire, type PageSettings, type SessionSettings } from "./settings.ts";
@@ -618,7 +620,7 @@ export function idOfPage(handle: Page): types.PageId {
 }
 
 /** A `page` a program holds: the members the catalog gives it (ADR 0099). */
-export class Page extends Handle implements AsyncDisposable {
+export class Page extends PageLocators implements AsyncDisposable {
   static {
     idInPage = (handle) => handle.#host.id;
   }
@@ -882,13 +884,23 @@ export class Page extends Handle implements AsyncDisposable {
    * (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
    * `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
    * ordered chain of composition steps resolved in one page read. Whether it
-   * reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
-   * and `getBy*` reach open roots only today.
+   * reaches inside a closed shadow root depends on the browser (ADR 0121): on
+   * Chromium CSS and `getBy*` also reach closed author shadow roots (never
+   * user-agent roots, never through XPath), so a locator unique on Firefox or
+   * WebKit can raise `target_not_unique` there.
    *
    * Built without a call (ADR 0099).
    */
   locator(selector: types.Locator["selector"]): Locator {
     return new Locator(this.#host.child<types.Locator>({ pageId: this.#host.id, selector }));
+  }
+
+  protected override pageId(): types.PageId {
+    return this.#host.id;
+  }
+
+  protected override makeLocator(value: types.Locator): Locator {
+    return new Locator(this.#host.child<types.Locator>(value));
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -904,7 +916,7 @@ export function idOfLocator(handle: Locator): types.Locator {
 }
 
 /** A `locator` a program holds: the members the catalog gives it (ADR 0099). */
-export class Locator extends Handle {
+export class Locator extends LocatorMethods {
   static {
     idInLocator = (handle) => handle.#host.id;
   }
@@ -958,6 +970,16 @@ export class Locator extends Handle {
   }
 
   /**
+   * Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+   *
+   * @experimental
+   */
+  async count(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Counted["count"]> {
+    warnExperimental("locator.count");
+    return (await this.#host.call("locator.count", { locator: this.#host.id }, { signal: options.signal })).count;
+  }
+
+  /**
    * Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
    *
    * @experimental
@@ -972,9 +994,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async dragTo(target: types.DragToParams["target"], options: { readonly force?: types.DragToParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async dragTo(target: Locator, options: { readonly force?: types.DragToParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.drag_to");
-    return this.#host.call("locator.drag_to", defined({ locator: this.#host.id, target, force: options.force }), { signal: options.signal });
+    return this.#host.call("locator.drag_to", defined({ locator: this.#host.id, target: idOfLocator(target), force: options.force }), { signal: options.signal });
   }
 
   /**
@@ -992,9 +1014,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async fill(value: types.FillParams["value"], options: { readonly force?: types.FillParams["force"] | undefined; readonly secret?: types.FillParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async fill(value: types.FillParams["value"] | SecretPlaceholder, options: { readonly force?: types.FillParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.fill");
-    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value, force: options.force, secret: options.secret }), { signal: options.signal });
+    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value: value instanceof SecretPlaceholder ? "" : value, secret: value instanceof SecretPlaceholder ? value.name : undefined, force: options.force }), { signal: options.signal });
   }
 
   /**
@@ -1052,9 +1074,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async pressSequentially(text: types.PressSequentiallyParams["text"], options: { readonly delay?: types.PressSequentiallyParams["delay"] | undefined; readonly force?: types.PressSequentiallyParams["force"] | undefined; readonly secret?: types.PressSequentiallyParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async pressSequentially(text: types.PressSequentiallyParams["text"] | SecretPlaceholder, options: { readonly delay?: types.PressSequentiallyParams["delay"] | undefined; readonly force?: types.PressSequentiallyParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.press_sequentially");
-    return this.#host.call("locator.press_sequentially", defined({ locator: this.#host.id, text, delay: options.delay, force: options.force, secret: options.secret }), { signal: options.signal });
+    return this.#host.call("locator.press_sequentially", defined({ locator: this.#host.id, text: text instanceof SecretPlaceholder ? "" : text, secret: text instanceof SecretPlaceholder ? text.name : undefined, delay: options.delay, force: options.force }), { signal: options.signal });
   }
 
   /**
@@ -1165,6 +1187,18 @@ export class Locator extends Handle {
   async waitForFunction(function_: types.LocatorWaitForFunctionParams["function"], options: { readonly arg?: types.LocatorWaitForFunctionParams["arg"] | undefined; readonly pollingInterval?: types.LocatorWaitForFunctionParams["pollingInterval"] | undefined; readonly timeout?: types.LocatorWaitForFunctionParams["timeout"] | undefined; readonly world?: types.LocatorWaitForFunctionParams["world"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.Evaluated["value"]> | null> {
     warnExperimental("locator.wait_for_function");
     return (await this.#host.call("locator.wait_for_function", defined({ locator: this.#host.id, function: function_, arg: options.arg, pollingInterval: options.pollingInterval, timeout: timeoutOf(options.timeout, "timeout.wait"), world: options.world }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } })).value ?? null;
+  }
+
+  protected override locatorId(): types.Locator {
+    return this.#host.id;
+  }
+
+  protected override makeLocator(value: types.Locator): Locator {
+    return new Locator(this.#host.child<types.Locator>(value));
+  }
+
+  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {
+    return this.count(options);
   }
 }
 

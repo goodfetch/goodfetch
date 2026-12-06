@@ -79,6 +79,37 @@ fn open_values_module(layer: &Layer, open: &[(String, OpenValues)]) -> String {
     text
 }
 
+/// Closed string-literal type aliases derived from the catalog's closed
+/// enumerations (ADR 0085): currently `AriaRoleName` from `AriaRole` so
+/// `get_by_role("button")` type-checks without hand-copying the role list.
+fn closed_values_module(layer: &Layer) -> Option<String> {
+    let definition = layer.definitions.get("AriaRole")?;
+    let variants = definition["oneOf"].as_array()?;
+    let literals: Vec<String> = variants
+        .iter()
+        .filter_map(|variant| variant["const"].as_str())
+        .map(|value| format!("{value:?}"))
+        .collect();
+    if literals.is_empty() {
+        return None;
+    }
+    let description = definition["description"]
+        .as_str()
+        .unwrap_or("WAI-ARIA 1.2 role accepted by `get_by_role` (ADR 0085).");
+    let mut text = header(&format!(
+        "{}'s closed enumerations as string literal type aliases (ADR 0085).",
+        layer.product.name()
+    ));
+    text.push_str("\nfrom typing import Literal, TypeAlias\n");
+    let _ = writeln!(
+        text,
+        "\nAriaRoleName: TypeAlias = Literal[{}]",
+        literals.join(", ")
+    );
+    let _ = writeln!(text, "\"\"\"{}\n\"\"\"", escape(description));
+    Some(text)
+}
+
 /// The hand-written module of Collie's client package that declares the
 /// base of every exception class, which every layer's classes extend.
 const GOODFETCH_ERROR_MODULE: &str = "goodfetch_collie_client.goodfetch_error";
@@ -199,6 +230,9 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     }
     if !open.is_empty() {
         files.push(("open_values.py", open_values_module(layer, &open)));
+    }
+    if let Some(closed) = closed_values_module(layer) {
+        files.push(("closed_values.py", closed));
     }
     if !handles.is_empty() {
         files.push((

@@ -35,6 +35,7 @@ pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
 mod effect;
 mod identities;
 mod key_value_store;
+mod locator;
 mod run_copies;
 mod run_view;
 mod schedules;

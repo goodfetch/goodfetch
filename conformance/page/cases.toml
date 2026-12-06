@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "50"
+version = "51"
 
 [[capability]]
 name = "sessions.default"
@@ -414,7 +414,7 @@ name = "locators.questions"
 
 [[capability.case]]
 id = "non-waiting-questions-raise-target-not-unique-at-once-and-narrowing-answers"
-covers = ["story:5-4", "operation:locator.is_visible", "operation:locator.is_hidden", "error:target_not_unique"]
+covers = ["story:5-4", "operation:locator.is_visible", "operation:locator.is_hidden", "operation:locator.count", "error:target_not_unique"]
 
 [[capability]]
 name = "locators.actions"

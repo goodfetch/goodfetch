@@ -6,7 +6,15 @@
 // `Response`, whose body reads, decodes and fails as ADRs 0085, 0118 and 0119
 // say; Rust's `tests/it/sdk/page.rs` and Python's `test_page_attached.py` are
 // their twins.
-import { BlockedError, Collie } from "@goodfetch/collie";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import {
+  BlockedError,
+  Collie,
+  SelectorInvalidError,
+  TargetNotUniqueError,
+  TargetUnsupportedError,
+} from "@goodfetch/collie";
 import {
   failure,
   goodfetchFailure,
@@ -157,7 +165,241 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
       );
     },
   );
+
+  test(
+    "exercises semantic locators, instant queries, and locator errors across Proving ground pages",
+    {
+      tags: [
+        "client_case/locators-on-proving-ground-pages",
+        "attached",
+        "story:11-78",
+        "story:11-79",
+        "story:11-80",
+        "operation:locator.select_option",
+        "operation:locator.fill",
+        "operation:locator.click",
+        "operation:locator.count",
+        "operation:locator.is_visible",
+        "operation:locator.is_hidden",
+        "error:target_not_unique",
+        "error:target_unsupported",
+        "error:selector_invalid",
+      ],
+    },
+    async ({ env, provingGround, clientCase }) => {
+      const search = await taskStartUrl(provingGround, "quotes/1");
+      const action8 = await taskStartUrl(provingGround, "actionability/8");
+      const action9 = await taskStartUrl(provingGround, "actionability/9");
+      const action34 = await taskStartUrl(provingGround, "actionability/34");
+      const action35 = await taskStartUrl(provingGround, "actionability/35");
+      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+      await using collie = await Collie.connect({ env });
+      const run = await collie.start();
+      const page = await run.newPage();
+      await page.goto(search);
+
+      await page.getByLabel("Author").selectOption([{ value: "Cleo Marsh" }]);
+      await page.getByLabel("Tag", { exact: true }).selectOption([{ value: "inspirational" }]);
+      await page.getByLabel("Confirm the tag").fill("inspirational");
+      await page.getByRole("button", { name: "Search" }).click();
+
+      const alert = page.getByRole("alert");
+      await alert.waitFor();
+      const alertText = await alert.evaluateAll("(els) => els[0]?.textContent?.trim() ?? ''");
+      const match =
+        typeof alertText === "string" ? /^Type (.+) to confirm the tag\.$/.exec(alertText) : null;
+      const code = match?.[1];
+      if (!code) {
+        throw new Error(`unexpected alert text: ${JSON.stringify(alertText)}`);
+      }
+
+      await page.getByLabel("Confirm the tag").fill(code);
+      await page.getByRole("button", { name: "Search" }).click();
+
+      await page.getByRole("heading", { name: /Quotes by Cleo Marsh/ }).waitFor();
+
+      const quotes = page.locator("ul.quotes li.quote");
+      const quoteCount = await quotes.count();
+      const quoteItems = await quotes.all();
+
+      const evaluated: unknown = await quotes.evaluateAll(
+        "(els) => els.map((el) => ({ id: el.dataset.id, text: el.querySelector('.text')?.textContent ?? '', author: el.querySelector('.author')?.textContent ?? '', tag: el.querySelector('.tag')?.textContent ?? '' }))",
+      );
+      if (!Array.isArray(evaluated)) {
+        throw new Error(`expected quote records array, got: ${JSON.stringify(evaluated)}`);
+      }
+      const records: Record<string, unknown>[] = evaluated.map((entry: unknown) => {
+        if (typeof entry !== "object" || entry === null) {
+          throw new Error(`expected quote record object, got: ${JSON.stringify(entry)}`);
+        }
+        return Object.fromEntries(Object.entries(entry));
+      });
+
+      // actionability/34: instant queries and immediate target_not_unique
+      await page.goto(action34);
+      const items = page.locator("#items li");
+      const itemsCount = await items.count();
+      const itemsAll = await items.all();
+      const firstVisible = await items.first().isVisible();
+      const firstHidden = await items.first().isHidden();
+      const lastVisible = await items.last().isVisible();
+      const lastHidden = await items.last().isHidden();
+      const absent = page.locator("#does-not-exist");
+      const absentVisible = await absent.isVisible();
+      const absentCount = await absent.count();
+      const itemsNotUnique = await failure(items.isVisible());
+
+      // actionability/35: semantic target_not_unique, target_unsupported, selector_invalid
+      await page.goto(action35);
+      const roleNotUnique = await failure(page.getByRole("button", { name: "save" }).isVisible());
+      const unsupported = await failure(page.locator("#text-wrap").fill("hi"));
+      const invalidTextEngine = await failure(page.locator("text=Save Draft").click());
+      const invalidHasText = await failure(page.locator("button:has-text('Save')").click());
+
+      await run.finish();
+
+      // Short-timeout Run on the same Collie: deadline target_not_unique (actionability/9)
+      // and force clicking through a cover with Provenance unguarded (actionability/8).
+      const shortRun = await collie.start({ settings: { timeout: { action: 300 } } });
+      const shortPage = await shortRun.newPage();
+      await shortPage.goto(action9);
+      const deadlineNotUnique = await failure(shortPage.locator("#target").click());
+      await shortPage.goto(action8);
+      await shortPage.locator("#target").click({ force: true });
+      await shortRun.finish();
+
+      const answer = await judgeTask(provingGround, {
+        task: "quotes/1",
+        records,
+      });
+
+      await clientCase.check(
+        "quotes/1 dependent-fields form is filled without sleep and verified by the oracle",
+        () => {
+          expect(quoteCount).toBeGreaterThanOrEqual(1);
+          expect(quoteItems).toHaveLength(quoteCount);
+          expect(answer.outcome).toBe("verified");
+        },
+      );
+      await clientCase.check(
+        "instant count, all, isVisible and isHidden answer immediately on actionability/34",
+        () => {
+          expect(itemsCount).toBe(4);
+          expect(itemsAll).toHaveLength(4);
+          expect([firstVisible, firstHidden, lastVisible, lastHidden]).toEqual([
+            true,
+            false,
+            false,
+            true,
+          ]);
+          expect([absentVisible, absentCount]).toEqual([false, 0]);
+        },
+      );
+      await clientCase.check(
+        "target_not_unique carries matches in TypeScript spelling with elapsed 0",
+        () => {
+          expect(itemsNotUnique).toBeInstanceOf(TargetNotUniqueError);
+          if (!(itemsNotUnique instanceof TargetNotUniqueError)) {
+            throw new Error("expected TargetNotUniqueError");
+          }
+          expect(itemsNotUnique.typedDetails?.elapsed).toBe(0);
+          expect(itemsNotUnique.limit).toBeUndefined();
+          expect(itemsNotUnique.typedDetails?.matches).toHaveLength(4);
+          expect(itemsNotUnique.typedDetails?.matches[0]?.locator).toBe(
+            "page.locator('#items li').nth(0)",
+          );
+
+          expect(roleNotUnique).toBeInstanceOf(TargetNotUniqueError);
+          if (!(roleNotUnique instanceof TargetNotUniqueError)) {
+            throw new Error("expected TargetNotUniqueError");
+          }
+          expect(roleNotUnique.typedDetails?.elapsed).toBe(0);
+          expect(roleNotUnique.typedDetails?.matches).toHaveLength(3);
+          expect(roleNotUnique.typedDetails?.matches[0]?.locator).toBe(
+            "page.getByRole('button', { name: 'save' }).nth(0)",
+          );
+        },
+      );
+      await clientCase.check(
+        "waiting click hitting timeout.action on two matches raises target_not_unique with limit and TypeScript spelling",
+        () => {
+          expect(deadlineNotUnique).toBeInstanceOf(TargetNotUniqueError);
+          if (!(deadlineNotUnique instanceof TargetNotUniqueError)) {
+            throw new Error("expected TargetNotUniqueError");
+          }
+          expect(deadlineNotUnique.typedDetails?.elapsed).toBeGreaterThan(0);
+          expect(deadlineNotUnique.limit?.key).toBe("timeout.action");
+          expect(deadlineNotUnique.typedDetails?.matches).toHaveLength(2);
+          expect(deadlineNotUnique.typedDetails?.matches[0]?.locator).toBe(
+            "page.locator('#target').nth(0)",
+          );
+        },
+      );
+      await clientCase.check(
+        "force click acts through cover on actionability/8 and marks Provenance unguarded",
+        () => {
+          const home = env["GOODFETCH_HOME"];
+          if (!home) {
+            throw new Error("expected GOODFETCH_HOME in test env");
+          }
+          const provenancePath = findRunProvenance(home, shortRun.id());
+          const entries: unknown[] = readFileSync(provenancePath, "utf8")
+            .split("\n")
+            .filter((line) => line.trim().length > 0)
+            .map((line) => JSON.parse(line));
+          expect(entries).toContainEqual(
+            expect.objectContaining({
+              action: "forced_action",
+              operation: "locator.click",
+              unguarded: true,
+            }),
+          );
+        },
+      );
+      await clientCase.check(
+        "target_unsupported names action, accepts and found on actionability/35",
+        () => {
+          expect(unsupported).toBeInstanceOf(TargetUnsupportedError);
+          if (!(unsupported instanceof TargetUnsupportedError)) {
+            throw new Error("expected TargetUnsupportedError");
+          }
+          expect(unsupported.typedDetails?.action).toBe("locator.fill");
+          expect(unsupported.typedDetails?.accepts.length).toBeGreaterThan(0);
+          expect(unsupported.typedDetails?.found).toMatch(/^<div/);
+        },
+      );
+      await clientCase.check(
+        "selector_invalid rejects text= and :has-text() naming the locator method",
+        () => {
+          expect(invalidTextEngine).toBeInstanceOf(SelectorInvalidError);
+          if (!(invalidTextEngine instanceof SelectorInvalidError)) {
+            throw new Error("expected SelectorInvalidError");
+          }
+          expect(invalidTextEngine.typedDetails?.selector).toBe("text=Save Draft");
+          expect(invalidTextEngine.fix).toContain("getByText");
+
+          expect(invalidHasText).toBeInstanceOf(SelectorInvalidError);
+          if (!(invalidHasText instanceof SelectorInvalidError)) {
+            throw new Error("expected SelectorInvalidError");
+          }
+          expect(invalidHasText.typedDetails?.selector).toBe("button:has-text('Save')");
+          expect(invalidHasText.fix).toContain("hasText");
+        },
+      );
+    },
+  );
 });
+
+/** Locates `trace/provenance.jsonl` for `runId` under a Goodfetch home's per-major folder. */
+function findRunProvenance(home: string, runId: string): string {
+  for (const entry of readdirSync(home)) {
+    const candidate = path.join(home, entry, "runs", runId, "trace", "provenance.jsonl");
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`provenance.jsonl not found for run ${runId} under ${home}`);
+}
 
 /** The Proving ground's host of edge cases of the HTTP layer. */
 const FETCH_EDGE = "fetch-edge.test";

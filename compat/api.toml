@@ -667,3 +667,35 @@ reason = "`crawl_request.handle` retires its answer `records` field in favour of
 [[announced]]
 entry = "typescript @goodfetch/foxhound Handler"
 reason = "`Handler` and `CrawlContext` are now parameterized by the Label's Payload type `P` (defaulting to `undefined`, ADR 0093, issue 1473)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie Locator"
+reason = "`Locator` inherits hand-written locator chaining constructors and combinators from `LocatorMethods` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie Page"
+reason = "`Page` inherits hand-written semantic locator constructors (`getBy*`) from `PageLocators` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client Locator"
+reason = "`Locator` inherits hand-written locator chaining constructors and combinators from `LocatorMethods` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client Page"
+reason = "`Page` inherits hand-written semantic locator constructors (`getBy*`) from `PageLocators` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated Locator"
+reason = "`Locator` inherits hand-written locator chaining constructors and combinators from `LocatorMethods` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated Page"
+reason = "`Page` inherits hand-written semantic locator constructors (`getBy*`) from `PageLocators` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound Locator"
+reason = "`Locator` inherits hand-written locator chaining constructors and combinators from `LocatorMethods` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound Page"
+reason = "`Page` inherits hand-written semantic locator constructors (`getBy*`) from `PageLocators` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."

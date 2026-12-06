@@ -58,6 +58,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
   },
   {
     "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "locator_count",
+    "operation": "locator.count"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": true,

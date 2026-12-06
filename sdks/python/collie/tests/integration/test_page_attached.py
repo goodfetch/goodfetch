@@ -9,7 +9,11 @@ ground (`with_browser`). `goto`, `reload`, `go_back`, `go_forward` and
 `page.test.ts` are its twins.
 """
 
+import json
+import re
 from collections.abc import Mapping
+from datetime import timedelta
+from pathlib import Path
 from typing import cast
 from urllib.parse import urljoin
 
@@ -21,10 +25,17 @@ from goodfetch_collie import (
     ClosedError,
     ResponseNotJSONError,
     ResponseTruncatedError,
+    SelectorInvalidError,
     SettingInvalidError,
+    TargetNotUniqueError,
+    TargetUnsupportedError,
     TooManyRedirectsError,
 )
-from goodfetch_collie_client.generated.models import FormatsRequest, PageField
+from goodfetch_collie_client.generated.models import (
+    FormatsRequest,
+    PageField,
+    SelectOption,
+)
 from goodfetch_test_support import ClientCaseRecord, ProvingGround, Way, three_ways
 
 FETCH_EDGE = "fetch-edge.test"
@@ -46,6 +57,16 @@ def with_browser() -> bool:
 async def start_url(proving_ground: ProvingGround, task: str) -> str:
     """The URL the Proving ground's task `task` starts at, read off the event loop."""
     return await anyio.to_thread.run_sync(proving_ground.start_url, task)
+
+
+def _read_provenance_entries(home: str, run_id: str) -> list[dict[str, object]]:
+    """Reads `trace/provenance.jsonl` for `run_id` under `home`."""
+    provenance_path = next(Path(home).glob(f"**/runs/{run_id}/trace/provenance.jsonl"))
+    return [
+        cast("dict[str, object]", json.loads(line))
+        for line in provenance_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 @pytest.mark.covers("story:11-84", "story:11-85", "operation:response.body")
@@ -503,3 +524,218 @@ async def test_page_request_follows_its_max_redirects_and_refuses_a_count_above_
             3,
             {"kind": "option", "name": "max_redirects", "count": 3},
         )
+
+
+@pytest.mark.covers(
+    "story:11-78",
+    "story:11-79",
+    "story:11-80",
+    "operation:locator.select_option",
+    "operation:locator.fill",
+    "operation:locator.click",
+    "operation:locator.count",
+    "operation:locator.is_visible",
+    "operation:locator.is_hidden",
+    "error:target_not_unique",
+    "error:target_unsupported",
+    "error:selector_invalid",
+)
+@pytest.mark.client_case(id="locators-on-proving-ground-pages", mode="attached")
+@three_ways
+async def test_locators_on_proving_ground_pages(
+    way: Way,
+    env: Mapping[str, str],
+    proving_ground: ProvingGround,
+    client_case: ClientCaseRecord,
+) -> None:
+    """Semantic locators, instant queries, and locator errors across Proving ground."""
+    search = await start_url(proving_ground, "quotes/1")
+    action8 = await start_url(proving_ground, "actionability/8")
+    action9 = await start_url(proving_ground, "actionability/9")
+    action34 = await start_url(proving_ground, "actionability/34")
+    action35 = await start_url(proving_ground, "actionability/35")
+    collie = await open_collie(way, env)
+    run = await collie.start()
+    page = await run.new_page()
+    await page.goto(search)
+
+    author = page.get_by_label("Author")
+    await way.api(author, author).select_option([SelectOption(value="Cleo Marsh")])
+    tag = page.get_by_label("Tag", exact=True)
+    await way.api(tag, tag).select_option([SelectOption(value="inspirational")])
+    confirm = page.get_by_label("Confirm the tag")
+    await way.api(confirm, confirm).fill("inspirational")
+    submit = page.get_by_role("button", name="Search")
+    await way.api(submit, submit).click()
+
+    alert = page.get_by_role("alert")
+    alert_api = way.api(alert, alert)
+    await alert_api.wait_for()
+    alert_text = await alert_api.evaluate_all(
+        "(els) => els[0]?.textContent?.trim() ?? ''"
+    )
+    assert isinstance(alert_text, str)
+    match = re.fullmatch(r"Type (.+) to confirm the tag\.", alert_text)
+    assert match is not None, f"unexpected alert text: {alert_text!r}"
+
+    await way.api(confirm, confirm).fill(match.group(1))
+    await way.api(submit, submit).click()
+
+    heading = page.get_by_role("heading", name=re.compile(r"Quotes by Cleo Marsh"))
+    await way.api(heading, heading).wait_for()
+
+    quotes = locator_on(way, page, "ul.quotes li.quote")
+    quote_count = await quotes.count()
+    quote_items = await quotes.all()
+
+    evaluated = await quotes.evaluate_all(
+        "(els) => els.map((el) => ({ "
+        "id: el.dataset.id, "
+        "text: el.querySelector('.text')?.textContent ?? '', "
+        "author: el.querySelector('.author')?.textContent ?? '', "
+        "tag: el.querySelector('.tag')?.textContent ?? '' "
+        "}))"
+    )
+    assert isinstance(evaluated, list)
+    records = cast("list[dict[str, object]]", evaluated)
+
+    # actionability/34: instant queries and immediate target_not_unique
+    await page.goto(action34)
+    items_raw = page.locator("#items li")
+    items = way.api(items_raw, items_raw)
+    items_count = await items.count()
+    items_all = await items.all()
+    first = way.api(items_raw.first, items_raw.first)
+    last = way.api(items_raw.last, items_raw.last)
+    first_visible = await first.is_visible()
+    first_hidden = await first.is_hidden()
+    last_visible = await last.is_visible()
+    last_hidden = await last.is_hidden()
+    absent = locator_on(way, page, "#does-not-exist")
+    absent_visible = await absent.is_visible()
+    absent_count = await absent.count()
+    items_not_unique = await failure(items.is_visible())
+
+    # actionability/35: semantic target_not_unique, target_unsupported, selector_invalid
+    await page.goto(action35)
+    save_buttons = page.get_by_role("button", name="save")
+    role_not_unique = await failure(way.api(save_buttons, save_buttons).is_visible())
+    unsupported = await failure(locator_on(way, page, "#text-wrap").fill("hi"))
+    invalid_text_engine = await failure(
+        locator_on(way, page, "text=Save Draft").click()
+    )
+    invalid_has_text = await failure(
+        locator_on(way, page, "button:has-text('Save')").click()
+    )
+
+    await run.finish()
+
+    # Short-timeout Run on the same Collie: deadline target_not_unique (actionability/9)
+    # and force clicking through a cover with Provenance unguarded (actionability/8).
+    short_run = await collie.start(
+        settings={"timeout": {"action": timedelta(milliseconds=300)}}
+    )
+    short_page = await short_run.new_page()
+    await short_page.goto(action9)
+    deadline_not_unique = await failure(locator_on(way, short_page, "#target").click())
+    await short_page.goto(action8)
+    await locator_on(way, short_page, "#target").click(force=True)
+    await short_run.finish()
+
+    await collie.close()
+
+    answer = await anyio.to_thread.run_sync(
+        proving_ground.judge,
+        {"task": "quotes/1", "status": "success", "records": records},
+    )
+    provenance_entries = await anyio.to_thread.run_sync(
+        _read_provenance_entries, env["GOODFETCH_HOME"], short_run.id
+    )
+
+    with client_case.check(
+        "quotes/1 dependent-fields form is filled without sleep and verified by oracle"
+    ):
+        assert quote_count >= 1
+        assert len(quote_items) == quote_count
+        assert answer.outcome == "verified", answer
+    with client_case.check(
+        "instant count, all, is_visible and is_hidden answer on actionability/34"
+    ):
+        assert items_count == 4
+        assert len(items_all) == 4
+        assert (first_visible, first_hidden, last_visible, last_hidden) == (
+            True,
+            False,
+            False,
+            True,
+        )
+        assert (absent_visible, absent_count) == (False, 0)
+    with client_case.check(
+        "target_not_unique carries matches in Python spelling with elapsed 0"
+    ):
+        assert isinstance(items_not_unique, TargetNotUniqueError), items_not_unique
+        assert items_not_unique.typed_details is not None
+        assert items_not_unique.typed_details.elapsed == 0
+        assert items_not_unique.limit is None
+        assert len(items_not_unique.typed_details.matches) == 4
+        assert (
+            items_not_unique.typed_details.matches[0].locator
+            == 'page.locator("#items li").nth(0)'
+        )
+
+        assert isinstance(role_not_unique, TargetNotUniqueError), role_not_unique
+        assert role_not_unique.typed_details is not None
+        assert role_not_unique.typed_details.elapsed == 0
+        assert len(role_not_unique.typed_details.matches) == 3
+        assert (
+            role_not_unique.typed_details.matches[0].locator
+            == 'page.get_by_role("button", name="save").nth(0)'
+        )
+    with client_case.check(
+        "waiting click hitting timeout.action raises target_not_unique in Python"
+    ):
+        assert isinstance(deadline_not_unique, TargetNotUniqueError), (
+            deadline_not_unique
+        )
+        assert deadline_not_unique.typed_details is not None
+        assert deadline_not_unique.typed_details.elapsed > 0
+        assert deadline_not_unique.limit is not None
+        assert deadline_not_unique.limit.key == "timeout.action"
+        assert len(deadline_not_unique.typed_details.matches) == 2
+        assert (
+            deadline_not_unique.typed_details.matches[0].locator
+            == 'page.locator("#target").nth(0)'
+        )
+    with client_case.check(
+        "force click acts through cover and marks Provenance unguarded"
+    ):
+        assert any(
+            entry.get("action") == "forced_action"
+            and entry.get("operation") == "locator.click"
+            and entry.get("unguarded") is True
+            for entry in provenance_entries
+        ), provenance_entries
+    with client_case.check(
+        "target_unsupported names action, accepts and found on actionability/35"
+    ):
+        assert isinstance(unsupported, TargetUnsupportedError), unsupported
+        assert unsupported.typed_details is not None
+        assert unsupported.typed_details.action == "locator.fill"
+        assert unsupported.typed_details.accepts
+        assert unsupported.typed_details.found.startswith("<div")
+    with client_case.check(
+        "selector_invalid rejects text= and :has-text() naming the locator method"
+    ):
+        assert isinstance(invalid_text_engine, SelectorInvalidError), (
+            invalid_text_engine
+        )
+        assert invalid_text_engine.typed_details is not None
+        assert invalid_text_engine.typed_details.selector == "text=Save Draft"
+        assert invalid_text_engine.fix is not None
+        assert "getByText" in invalid_text_engine.fix
+
+        assert isinstance(invalid_has_text, SelectorInvalidError), invalid_has_text
+        assert invalid_has_text.typed_details is not None
+        assert invalid_has_text.typed_details.selector == "button:has-text('Save')"
+        assert invalid_has_text.fix is not None
+        assert "hasText" in invalid_has_text.fix

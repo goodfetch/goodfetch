@@ -370,6 +370,14 @@ class AsyncCollieOperations:
         warn_experimental("locator.click")
         return result_of(Acted, await self._caller.call("locator.click", params))
 
+    async def locator_count(self, params: LocatorQueryParams) -> Counted:
+        """Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.count")
+        return result_of(Counted, await self._caller.call("locator.count", params))
+
     async def locator_dblclick(self, params: DblclickParams) -> Acted:
         """Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
 
@@ -1638,6 +1646,14 @@ class CollieOperations:
         warn_experimental("locator.click")
         return result_of(Acted, self._caller.call("locator.click", params))
 
+    def locator_count(self, params: LocatorQueryParams) -> Counted:
+        """Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.count")
+        return result_of(Counted, self._caller.call("locator.count", params))
+
     def locator_dblclick(self, params: DblclickParams) -> Acted:
         """Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
 
@@ -2593,6 +2609,7 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "locator.check",
     "locator.clear",
     "locator.click",
+    "locator.count",
     "locator.dblclick",
     "locator.drag_to",
     "locator.evaluate_all",
@@ -2761,6 +2778,7 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "locator.check": "effect",
     "locator.clear": "effect",
     "locator.click": "effect",
+    "locator.count": "read",
     "locator.dblclick": "effect",
     "locator.drag_to": "effect",
     "locator.evaluate_all": "effect",

@@ -62,13 +62,14 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > crawl_start, run
 exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's tools/list projection, annotations, and wire bytes match snapshot and Collie parity > foxhound-mcp-profiles-tools-list 1`] = `
 {
   "agent": {
-    "count": 51,
+    "count": 52,
     "tools": [
       "identity_list",
       "locator_blur",
       "locator_check",
       "locator_clear",
       "locator_click",
+      "locator_count",
       "locator_dblclick",
       "locator_drag_to",
       "locator_fill",
@@ -116,16 +117,17 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 124948,
+    "wireBytes": 128992,
   },
   "browser": {
-    "count": 51,
+    "count": 52,
     "tools": [
       "identity_list",
       "locator_blur",
       "locator_check",
       "locator_clear",
       "locator_click",
+      "locator_count",
       "locator_dblclick",
       "locator_drag_to",
       "locator_fill",
@@ -173,7 +175,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 124948,
+    "wireBytes": 128992,
   },
   "code": {
     "count": 0,
@@ -181,7 +183,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 12,
   },
   "crawl": {
-    "count": 59,
+    "count": 60,
     "tools": [
       "crawl_start",
       "identity_list",
@@ -189,6 +191,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "locator_check",
       "locator_clear",
       "locator_click",
+      "locator_count",
       "locator_dblclick",
       "locator_drag_to",
       "locator_fill",
@@ -243,7 +246,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 151767,
+    "wireBytes": 155811,
   },
   "data": {
     "count": 10,
@@ -262,7 +265,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 19638,
   },
   "full": {
-    "count": 124,
+    "count": 125,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -302,6 +305,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "locator_check",
       "locator_clear",
       "locator_click",
+      "locator_count",
       "locator_dblclick",
       "locator_drag_to",
       "locator_fill",
@@ -389,7 +393,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 230201,
+    "wireBytes": 234245,
   },
   "run": {
     "count": 22,

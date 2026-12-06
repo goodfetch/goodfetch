@@ -85,8 +85,9 @@ const PARALLEL_BUILD_MIN_CORES: usize = 24;
 /// Estimated peak RAM per concurrent Cargo bench build tree (thin-LTO link +
 /// rustc RSS), used to cap concurrent waves without triggering OOM (#4441).
 const PARALLEL_BUILD_MEM_PER_TREE_GIB: u64 = 30;
-/// Host RAM headroom reserved outside concurrent `xtask perf build` waves (#4441).
-const PARALLEL_BUILD_MEM_HEADROOM_GIB: u64 = 24;
+/// Host RAM headroom reserved outside concurrent `xtask perf build` waves (#4441),
+/// staying above `constrained-shuffled`'s `MemoryHigh=32G` plus OS/slab overhead.
+const PARALLEL_BUILD_MEM_HEADROOM_GIB: u64 = 40;
 /// Longest-running heap target granted inner `GUNGRAUN_PARALLEL` tokens.
 const FRONTIER_HEAP_TARGET: &str = "goodfetch-frontier/heap";
 /// Maximum inner parallelism reserved by [`FRONTIER_HEAP_TARGET`].
@@ -201,9 +202,15 @@ fn reference_tree(root: &Path) -> PathBuf {
     out(root).join("reference")
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PerfJobsBudget {
+    cores: usize,
+    explicit: bool,
+}
+
 /// Core/token budget for `xtask perf`: `GOODFETCH_PERF_JOBS` when set, else
 /// `available_parallelism()`.
-fn perf_jobs() -> Result<usize> {
+fn perf_jobs_budget() -> Result<PerfJobsBudget> {
     match std::env::var(PERF_JOBS_ENV) {
         Ok(raw) if !raw.trim().is_empty() => {
             let parsed: usize = raw.trim().parse().with_context(|| {
@@ -212,15 +219,25 @@ fn perf_jobs() -> Result<usize> {
             if parsed == 0 {
                 bail!("{PERF_JOBS_ENV} must be at least 1, got 0");
             }
-            Ok(parsed)
+            Ok(PerfJobsBudget {
+                cores: parsed,
+                explicit: true,
+            })
         }
-        Ok(_) | Err(std::env::VarError::NotPresent) => {
-            Ok(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
-        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(PerfJobsBudget {
+            cores: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            explicit: false,
+        }),
         Err(std::env::VarError::NotUnicode(_)) => {
             bail!("{PERF_JOBS_ENV} is not valid UTF-8")
         }
     }
+}
+
+/// Core/token budget for `xtask perf`: `GOODFETCH_PERF_JOBS` when set, else
+/// `available_parallelism()`.
+fn perf_jobs() -> Result<usize> {
+    Ok(perf_jobs_budget()?.cores)
 }
 
 /// Whether `GOODFETCH_PERF_CACHE_SHADOW=1` shadow verification is enabled.
@@ -254,7 +271,8 @@ pub(crate) fn resolve_perf_base(root: &Path, base: &str, records: Option<&Path>)
 /// given), and the reference build when one is pinned and not cached locally,
 /// and builds their and the head's `targets`.
 pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> Result<()> {
-    let granted_cores = perf_jobs()?;
+    let budget = perf_jobs_budget()?;
+    let granted_cores = budget.cores;
     let shadow = cache_shadow_enabled()?;
     let commit = resolve_perf_base(root, options.base, options.records)?;
     let targets = options.targets;
@@ -312,7 +330,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             ref_commit.as_deref(),
             &cache_path,
             &fingerprint,
-            granted_cores,
+            budget,
             shadow,
         )?
     };
@@ -392,8 +410,8 @@ fn read_mem_available_gib() -> Option<u64> {
 /// allowed to compile concurrently given `active_trees`, `granted_cores`, and
 /// currently available host RAM (`mem_available_gib`).
 ///
-/// Requires `>= 24` cores plus `24 GiB` headroom + `30 GiB` per concurrent
-/// tree (`>= 114 GiB` -> 3, `>= 84 GiB` -> 2, `< 84 GiB` or unknown -> 1).
+/// Requires `>= 24` cores plus `40 GiB` headroom + `30 GiB` per concurrent
+/// tree (`>= 130 GiB` -> 3, `>= 100 GiB` -> 2, `< 100 GiB` or unknown -> 1).
 fn max_parallel_perf_trees(
     active_trees: usize,
     granted_cores: usize,
@@ -421,6 +439,37 @@ enum BuildTree {
     Reference,
 }
 
+/// Resolves the `CARGO_BUILD_JOBS` override for sequential (`< 24` cores) perf
+/// tree builds.
+///
+/// - When `GOODFETCH_PERF_JOBS` is explicitly set (`explicit_perf_jobs`),
+///   enforces `Some(granted_cores.max(1))`.
+/// - When `GOODFETCH_PERF_JOBS` is unset and the caller explicitly set
+///   `CARGO_BUILD_JOBS`, preserves it (`None`) unless it exceeds
+///   `granted_cores` (e.g. an outer value larger than the current cgroup CPU
+///   grant), in which case it clamps to `Some(granted_cores.max(1))`.
+/// - When neither is set, returns `Some(granted_cores.max(1))`.
+fn serial_tree_cargo_build_jobs(
+    granted_cores: usize,
+    explicit_perf_jobs: bool,
+    caller_cargo_build_jobs: Option<&str>,
+) -> Option<usize> {
+    let cap = granted_cores.max(1);
+    if explicit_perf_jobs {
+        return Some(cap);
+    }
+    let Some(raw) = caller_cargo_build_jobs
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(cap);
+    };
+    match raw.parse::<usize>() {
+        Ok(jobs) if jobs > cap => Some(cap),
+        _ => None,
+    }
+}
+
 /// Builds `[head]`, then `[base]`, then `[reference]` sequentially (`< 24`
 /// cores) so each batched `cargo bench --no-run` gets all granted cores
 /// uncontended and a failing head or base aborts before starting later trees.
@@ -438,11 +487,16 @@ fn build_trees_serial(
     ref_commit: Option<&str>,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
-    granted_cores: usize,
+    budget: PerfJobsBudget,
     shadow: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
     let never_cancel = AtomicBool::new(false);
-    let per_tree_jobs = Some(granted_cores.max(1));
+    let caller_cargo_build_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
+    let per_tree_jobs = serial_tree_cargo_build_jobs(
+        budget.cores,
+        budget.explicit,
+        caller_cargo_build_jobs.as_deref(),
+    );
     let head_stdout = build_batches(
         "head",
         cargo,

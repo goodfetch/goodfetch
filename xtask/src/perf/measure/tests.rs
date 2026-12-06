@@ -13,8 +13,8 @@ use super::{
     Plan, PoolJob, PoolSide, PreparedRun, admission_filter, cargo_bench, cargo_bench_batches,
     has_valid_worktree, hash_head_executables_from_messages, is_clean_tree_at,
     max_parallel_perf_trees, measure_at_once_with_workers, move_tree, persist_cache_entries,
-    plan_head_jobs, reference_tree, remove_reference_tree, run_pool, size_limit, target_priority,
-    target_tokens, verify_shadow_diff,
+    plan_head_jobs, reference_tree, remove_reference_tree, run_pool, serial_tree_cargo_build_jobs,
+    size_limit, target_priority, target_tokens, verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -900,15 +900,48 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
 
 #[test]
 fn max_parallel_perf_trees_respects_cores_and_mem_thresholds() {
-    assert_eq!(max_parallel_perf_trees(0, 32, Some(128)), 0);
-    assert_eq!(max_parallel_perf_trees(1, 32, Some(128)), 1);
-    assert_eq!(max_parallel_perf_trees(3, 23, Some(128)), 1);
+    assert_eq!(max_parallel_perf_trees(0, 32, Some(140)), 0);
+    assert_eq!(max_parallel_perf_trees(1, 32, Some(140)), 1);
+    assert_eq!(max_parallel_perf_trees(3, 23, Some(140)), 1);
     assert_eq!(max_parallel_perf_trees(3, 24, None), 1);
-    assert_eq!(max_parallel_perf_trees(3, 24, Some(83)), 1);
-    assert_eq!(max_parallel_perf_trees(3, 24, Some(84)), 2);
-    assert_eq!(max_parallel_perf_trees(3, 24, Some(113)), 2);
-    assert_eq!(max_parallel_perf_trees(3, 24, Some(114)), 3);
-    assert_eq!(max_parallel_perf_trees(2, 24, Some(128)), 2);
+    // 40 GiB headroom + 30 GiB/tree: < 100 -> 1, 100..=129 (incl. 114 GiB on CCX53) -> 2, >= 130 -> 3.
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(99)), 1);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(100)), 2);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(114)), 2);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(129)), 2);
+    assert_eq!(max_parallel_perf_trees(3, 24, Some(130)), 3);
+    assert_eq!(max_parallel_perf_trees(2, 24, Some(140)), 2);
+}
+
+#[test]
+fn serial_tree_cargo_build_jobs_preserves_explicit_cargo_jobs_and_enforces_caps() {
+    // Explicit GOODFETCH_PERF_JOBS always enforces granted_cores.
+    assert_eq!(serial_tree_cargo_build_jobs(8, true, None), Some(8));
+    assert_eq!(serial_tree_cargo_build_jobs(8, true, Some("32")), Some(8));
+    assert_eq!(serial_tree_cargo_build_jobs(8, true, Some("4")), Some(8));
+
+    // Without GOODFETCH_PERF_JOBS, preserve explicit caller CARGO_BUILD_JOBS <= granted_cores.
+    assert_eq!(serial_tree_cargo_build_jobs(16, false, Some("4")), None);
+    assert_eq!(serial_tree_cargo_build_jobs(16, false, Some("16")), None);
+    assert_eq!(serial_tree_cargo_build_jobs(16, false, Some(" 6 ")), None);
+    // Non-positive-usize Cargo syntax (e.g. `-2` or `default`) is preserved for Cargo to handle.
+    assert_eq!(serial_tree_cargo_build_jobs(16, false, Some("-2")), None);
+    assert_eq!(
+        serial_tree_cargo_build_jobs(16, false, Some("default")),
+        None
+    );
+
+    // Clamp an outer CARGO_BUILD_JOBS that exceeds the cgroup/granted core cap.
+    assert_eq!(serial_tree_cargo_build_jobs(8, false, Some("32")), Some(8));
+
+    // When CARGO_BUILD_JOBS is unset or blank, pass granted_cores.
+    assert_eq!(serial_tree_cargo_build_jobs(16, false, None), Some(16));
+    assert_eq!(serial_tree_cargo_build_jobs(16, false, Some("")), Some(16));
+    assert_eq!(
+        serial_tree_cargo_build_jobs(16, false, Some("   ")),
+        Some(16)
+    );
+    assert_eq!(serial_tree_cargo_build_jobs(0, false, None), Some(1));
 }
 
 fn sample_host_fingerprint() -> HostFingerprint {

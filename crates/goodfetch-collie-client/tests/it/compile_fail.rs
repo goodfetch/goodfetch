@@ -12,4 +12,5 @@ mod forms;
 mod foxhound_settings;
 mod handler_streams;
 mod inputs;
+mod locators;
 mod settings_types;

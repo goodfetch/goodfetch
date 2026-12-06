@@ -5,10 +5,55 @@
 // reply, since a thrown error may hold a Secret value.
 import type { Served } from "./client-connection.ts";
 import { isRecord } from "./framing.ts";
-import { SecretUnavailableError } from "./generated/errors.ts";
+import { PageValueInvalidError, SecretUnavailableError } from "./generated/errors.ts";
 
 /** The handler request the engine sends for a `caller:<name>` Secret reference. */
 export const SECRETS_RESOLVE = "secrets.resolve";
+
+let createSecretPlaceholder: (name: string) => SecretPlaceholder;
+
+/**
+ * A Secret placeholder name passed to text input actions (`locator.fill`,
+ * `locator.pressSequentially`) so the engine resolves the Secret at the moment
+ * of use without exposing its value to program code (ADR 0092). Construct with
+ * {@link secret}.
+ */
+export class SecretPlaceholder {
+  static {
+    createSecretPlaceholder = (name: string) => new SecretPlaceholder(name);
+  }
+
+  /** The placeholder's name, bound in `secrets.placeholders`. */
+  readonly name: string;
+
+  private constructor(name: string) {
+    this.name = name;
+  }
+
+  /** Refuses JSON serialization so a placeholder cannot cross into page functions or arbitrary JSON (ADR 0092). */
+  toJSON(): never {
+    throw new PageValueInvalidError(
+      `SecretPlaceholder "${this.name}" cannot be serialized as JSON; pass it only to actions that accept a secret`,
+      {
+        details: {
+          direction: "argument",
+          path: "$",
+          kind: "object",
+          constructor: "SecretPlaceholder",
+          fix: "Pass `secret(...)` only to `locator.fill`, `locator.pressSequentially`, or another secret-accepting position (ADR 0092).",
+        },
+      },
+    );
+  }
+}
+
+/**
+ * Builds a {@link SecretPlaceholder} for `name`, bound in
+ * `secrets.placeholders` (ADR 0092).
+ */
+export function secret(name: string): SecretPlaceholder {
+  return createSecretPlaceholder(name);
+}
 
 /** What the engine passes to `resolveSecret` for a `caller:<name>` reference (ADR 0092). */
 export interface SecretRequest {

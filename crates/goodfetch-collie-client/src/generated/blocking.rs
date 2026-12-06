@@ -1110,8 +1110,10 @@ impl Page {
     /// (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
     /// `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
     /// ordered chain of composition steps resolved in one page read. Whether it
-    /// reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
-    /// and `getBy*` reach open roots only today.
+    /// reaches inside a closed shadow root depends on the browser (ADR 0121): on
+    /// Chromium CSS and `getBy*` also reach closed author shadow roots (never
+    /// user-agent roots, never through XPath), so a locator unique on Firefox or
+    /// WebKit can raise `target_not_unique` there.
     ///
     /// Built without a call (ADR 0099).
     #[must_use]
@@ -1248,6 +1250,19 @@ impl Locator {
         crate::blocking::Call::new(self.inner.click(), self.inner.host.runtime())
     }
 
+    /// Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn count(
+        &self,
+    ) -> crate::blocking::Query<u64, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::blocking::Query::new(self.inner.count(), self.inner.host.runtime())
+    }
+
     /// Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1273,12 +1288,12 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn drag_to(
         &self,
-        target: ::goodfetch_protocol::page::Locator,
+        target: &Locator,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::DragToParams,
     > {
-        crate::blocking::Call::new(self.inner.drag_to(target), self.inner.host.runtime())
+        crate::blocking::Call::new(self.inner.drag_to(&target.inner), self.inner.host.runtime())
     }
 
     /// Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
@@ -1307,7 +1322,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn fill(
         &self,
-        value: impl Into<String>,
+        value: impl Into<crate::TextInput>,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::FillParams,
@@ -1399,7 +1414,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn press_sequentially(
         &self,
-        text: impl Into<String>,
+        text: impl Into<crate::TextInput>,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::PressSequentiallyParams,
@@ -1742,12 +1757,6 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FillParams> {
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
-    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
-    /// resolved at the moment of use only when the target field's frame is on
-    /// the placeholder's bound domains and no other code may read the browser.
-    pub fn secret(self, secret: impl Into<String>) -> Self {
-        self.edit(move |request| request.secret = Some(secret.into()))
-    }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::GotoParams> {
@@ -1834,12 +1843,6 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::PressSeque
     /// back to `action.force`.
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
-    }
-    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
-    /// resolved at the moment of use only when the target field's frame is on
-    /// the placeholder's bound domains and no other code may read the browser.
-    pub fn secret(self, secret: impl Into<String>) -> Self {
-        self.edit(move |request| request.secret = Some(secret.into()))
     }
 }
 

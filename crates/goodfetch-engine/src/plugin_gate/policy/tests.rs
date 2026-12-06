@@ -327,6 +327,7 @@ proptest! {
 #[case::body("page.body", Some(PluginAction::PageRead))]
 #[case::is_visible("locator.is_visible", Some(PluginAction::PageRead))]
 #[case::is_hidden("locator.is_hidden", Some(PluginAction::PageRead))]
+#[case::count("locator.count", Some(PluginAction::PageRead))]
 #[case::unknown("config.policy_read", None)]
 fn page_methods_classify_to_their_action_category(
     #[case] method: &str,

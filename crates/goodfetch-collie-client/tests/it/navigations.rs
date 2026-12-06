@@ -5,6 +5,8 @@
 //! TypeScript SDK plays too.
 //! Covers: story:11-84
 
+mod locators;
+
 use goodfetch_collie_client::transport::{Endpoint, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
 use goodfetch_test_support::TestEnv;

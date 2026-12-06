@@ -64,7 +64,7 @@
 //! repository's type checkers check each against the model's own, which
 //! the handle constructs the params with.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context as _, Result, bail};
@@ -100,6 +100,8 @@ const RAW_CALL_MODULE: &str = "goodfetch_collie_client.raw_call";
 /// response returns, which reads its body through the page (ADR 0085).
 const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
+const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
+const LOCATOR_MODULE: &str = "goodfetch_collie_client.locator";
 
 /// The markers module's function a listener warns of its event's markers
 /// with, read from the events module's registries.
@@ -184,6 +186,8 @@ struct Imports {
     /// `Response`.
     response: BTreeSet<&'static str>,
     run_copies: BTreeSet<&'static str>,
+    secrets: BTreeSet<&'static str>,
+    locator_bases: BTreeSet<&'static str>,
 }
 
 impl Imports {
@@ -378,6 +382,8 @@ struct Signature {
     declared: String,
     /// The constructor call, with every parameter but the optional ones.
     construct: String,
+    /// Pairs of `(param, secret_field)` set on the model when `param` is a `SecretPlaceholder`.
+    secrets: Vec<(String, String)>,
     /// The optional ones, each set on the built model when passed.
     optional: Vec<Optional>,
 }
@@ -457,6 +463,9 @@ fn signature(
     parameters: &Parameters,
     typed: CatalogTyped<'_>,
     id: &HandleId,
+    mode: Mode,
+    secret_params: &BTreeMap<String, String>,
+    handle_params: &BTreeMap<String, &'static str>,
     overload: Overload<'_>,
     imports: &mut Imports,
 ) -> Result<Signature> {
@@ -469,10 +478,24 @@ fn signature(
     };
     let mut declared = Vec::new();
     let mut entries = vec![format!("{}=self._host.id", id.param)];
+    let mut secrets = Vec::new();
     for name in &parameters.positional {
-        let (spelled, passed) = spell(name, imports)?;
-        declared.push(format!("{name}: {spelled}"));
-        entries.push(format!("{name}={passed}"));
+        if let Some(secret_field) = secret_params.get(name) {
+            imports.secrets.insert("SecretPlaceholder");
+            declared.push(format!("{name}: str | SecretPlaceholder"));
+            entries.push(format!(
+                "{name}=\"\" if isinstance({name}, SecretPlaceholder) else {name}"
+            ));
+            secrets.push((name.clone(), secret_field.clone()));
+        } else if let Some(&namespace) = handle_params.get(name) {
+            let class = format!("{}{}", mode.prefix, pascal(namespace));
+            declared.push(format!("{name}: {class}"));
+            entries.push(format!("{name}={name}._host.id"));
+        } else {
+            let (spelled, passed) = spell(name, imports)?;
+            declared.push(format!("{name}: {spelled}"));
+            entries.push(format!("{name}={passed}"));
+        }
     }
     if !(parameters.named.is_empty() && parameters.optional.is_empty()) {
         declared.push("*".to_owned());
@@ -529,6 +552,7 @@ fn signature(
             text
         }),
         construct: format!("{model}({})", entries.join(", ")),
+        secrets,
         optional,
     })
 }
@@ -537,15 +561,21 @@ fn signature(
 /// expression that names them: the constructor call itself when no
 /// optional parameter follows.
 fn build(signature: &Signature, local: &str, text: &mut String) -> String {
-    if signature.optional.is_empty() {
+    if signature.optional.is_empty() && signature.secrets.is_empty() {
         return signature.construct.clone();
     }
-    let local = if signature.optional.iter().any(|opt| opt.name == local) {
+    let local = if signature.optional.iter().any(|opt| opt.name == local)
+        || signature.secrets.iter().any(|(param, _)| param == local)
+    {
         format!("_{local}")
     } else {
         local.to_owned()
     };
     let _ = writeln!(text, "        {local} = {}", signature.construct);
+    for (param, secret_field) in &signature.secrets {
+        let _ = writeln!(text, "        if isinstance({param}, SecretPlaceholder):");
+        let _ = writeln!(text, "            {local}.{secret_field} = {param}.name");
+    }
     for Optional {
         name,
         passed,
@@ -645,6 +675,9 @@ fn member(
             &member.parameters,
             typed,
             id,
+            mode,
+            &member.secret_params,
+            &member.handle_params,
             overload,
             imports,
         )
@@ -769,6 +802,8 @@ fn builder(
     imports: &mut Imports,
 ) -> Result<String> {
     let built = format!("{}{}", mode.prefix, pascal(&builder.builds));
+    let empty_secrets = BTreeMap::new();
+    let empty_handles = BTreeMap::new();
     let signature = signature(
         layer,
         &builder.builds,
@@ -776,6 +811,9 @@ fn builder(
         &builder.parameters,
         CatalogTyped::default(),
         id,
+        mode,
+        &empty_secrets,
+        &empty_handles,
         Overload::Every,
         imports,
     )?;
@@ -896,6 +934,7 @@ fn explain_member(
 fn classes(
     layer: &Layer,
     handle: &Handle<'_>,
+    composed_locators: bool,
     mode: Mode,
     imports: &mut Imports,
 ) -> Result<String> {
@@ -919,11 +958,16 @@ fn classes(
             text.push_str(&member(layer, held, &handle.id, mode, imports)?);
         }
     }
+    let base = if composed_locators {
+        locator_base(handle.namespace, mode, imports)
+    } else {
+        mode.base
+    };
     let own_constructor = holders::constructor(handle, &host, mode, imports);
     let _ = write!(
         text,
-        "\n\nclass {class}({}):\n    \"\"\"A `{}` a program holds: the members the catalog gives it (ADR 0099).\"\"\"\n{own_constructor}\n        super().__init__(host, {:?}, {:?})\n",
-        mode.base, handle.namespace, handle.namespace, handle.id.param
+        "\n\nclass {class}({base}):\n    \"\"\"A `{}` a program holds: the members the catalog gives it (ADR 0099).\"\"\"\n{own_constructor}\n        super().__init__(host, {:?}, {:?})\n",
+        handle.namespace, handle.namespace, handle.id.param
     );
     for sub_object in &handle.sub_objects {
         let _ = writeln!(
@@ -962,6 +1006,9 @@ fn classes(
         text.push('\n');
         text.push_str(&builder(layer, built, &handle.id, mode, imports)?);
     }
+    if composed_locators {
+        text.push_str(&locator_hooks(handle.namespace, mode));
+    }
     if handle.closes() {
         let Mode {
             asynchronous,
@@ -979,13 +1026,69 @@ fn classes(
     Ok(text)
 }
 
+/// The base class for a handle, importing the locator mixin for `page` and `locator`.
+fn locator_base(namespace: &str, mode: Mode, imports: &mut Imports) -> &'static str {
+    match namespace {
+        "page" => {
+            let base = if mode.prefix == ASYNC.prefix {
+                "AsyncPageLocators"
+            } else {
+                "PageLocators"
+            };
+            imports.locator_bases.insert(base);
+            base
+        }
+        "locator" => {
+            let base = if mode.prefix == ASYNC.prefix {
+                "AsyncLocatorMethods"
+            } else {
+                "LocatorMethods"
+            };
+            imports.locator_bases.insert(base);
+            base
+        }
+        _ => mode.base,
+    }
+}
+
+/// Private hooks linking generated `page` and `locator` handles to their hand-written mixins.
+fn locator_hooks(namespace: &str, mode: Mode) -> String {
+    let mut text = String::new();
+    if namespace == "page" {
+        let locator_class = format!("{}Locator", mode.prefix);
+        let _ = write!(
+            text,
+            "\n    def _page_id(self) -> models.PageId:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n"
+        );
+    } else if namespace == "locator" {
+        let locator_class = format!("{}Locator", mode.prefix);
+        let Mode {
+            asynchronous,
+            awaits,
+            ..
+        } = mode;
+        let _ = write!(
+            text,
+            "\n    def _locator_id(self) -> models.Locator:\n        return self._host.id\n\n    def _make_locator(self, value: models.Locator) -> {locator_class}:\n        return {locator_class}(self._host.child(value))\n\n    {asynchronous}def _count_matches(self) -> int:\n        return {awaits}self.count()\n"
+        );
+    }
+    text
+}
+
 /// The handles module: each handle's async classes, then their sync twins.
 pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
+    let composed_locators = super::super::handles::has_composed_locators(layer, handles);
     let mut imports = Imports::default();
     let mut body = String::new();
     for mode in [ASYNC, SYNC] {
         for handle in handles {
-            body.push_str(&classes(layer, handle, mode, &mut imports)?);
+            body.push_str(&classes(
+                layer,
+                handle,
+                composed_locators,
+                mode,
+                &mut imports,
+            )?);
         }
     }
     let mut text = header(&format!(
@@ -1033,6 +1136,14 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
             "from {RUN_COPIES_MODULE} import {}",
             classes.join(", ")
         );
+    }
+    if !imports.secrets.is_empty() {
+        let classes = imports.secrets.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {SECRETS_MODULE} import {}", classes.join(", "));
+    }
+    if !imports.locator_bases.is_empty() {
+        let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {LOCATOR_MODULE} import {}", bases.join(", "));
     }
     if !imports.settings.is_empty() {
         let _ = writeln!(

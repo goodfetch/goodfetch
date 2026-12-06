@@ -13,7 +13,7 @@
 // (ADR 0080) passes a state for `action` instead, `attached`, `detached`,
 // `visible` or `hidden`, or `count` with its `min` and `max`, and the check
 // only observes the matches until they are in it. Non-waiting questions
-// (`is_visible`, `is_hidden`) answer immediately without waiting. CDP sends
+// (`is_visible`, `is_hidden`, `count_now`) answer immediately without waiting. CDP sends
 // this one function, so its helpers live inside it.
 /* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
@@ -42,7 +42,7 @@ async function check(
   // The locator waits' states and non-waiting questions, whose checks arm
   // nothing and leave a gesture's arm in place.
   const WAITS = ["attached", "detached", "visible", "hidden", "count"];
-  const QUESTIONS = ["is_visible", "is_hidden"];
+  const QUESTIONS = ["is_visible", "is_hidden", "count_now"];
   // An arm a cancelled call left behind never outlives the next check.
   if (!WAITS.includes(action) && !QUESTIONS.includes(action)) world[ARM]?.disarm();
   const end = performance.now() + slice;
@@ -219,6 +219,9 @@ async function check(
       };
     }
     if (WAITS.includes(action)) return reached(found);
+    if (action === "count_now") {
+      return { state: "count", count: found.length };
+    }
     if (QUESTIONS.includes(action)) {
       if (found.length > 1) {
         return {

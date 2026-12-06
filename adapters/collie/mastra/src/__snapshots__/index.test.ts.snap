@@ -49,6 +49,15 @@ exports[`@goodfetch/collie-mastra > snapshots the converted Mastra tools per pro
       "readOnlyHint": false,
     },
     {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (\`0\` when nothing matches; never raises \`target_not_unique\`; ADR 0085).",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "locator_count",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+    },
+    {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
       "destructiveHint": true,
       "hasObjectSchema": true,
@@ -499,6 +508,15 @@ exports[`@goodfetch/collie-mastra > snapshots the converted Mastra tools per pro
       "idempotentHint": false,
       "openWorldHint": true,
       "readOnlyHint": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (\`0\` when nothing matches; never raises \`target_not_unique\`; ADR 0085).",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "locator_count",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -1195,6 +1213,15 @@ exports[`@goodfetch/collie-mastra > snapshots the converted Mastra tools per pro
       "idempotentHint": false,
       "openWorldHint": true,
       "readOnlyHint": false,
+    },
+    {
+      "description": "Answers immediately, without waiting, how many elements the locator currently matches (\`0\` when nothing matches; never raises \`target_not_unique\`; ADR 0085).",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "locator_count",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
     },
     {
       "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until \`timeout.action\` passes; \`force\` skips checks and replay while keeping uniqueness (ADR 0085).",

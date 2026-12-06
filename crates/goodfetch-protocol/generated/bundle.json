@@ -11454,6 +11454,7 @@
         },
         "secret": {
           "arrived_in": "0.1",
+          "catalog_only": true,
           "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser.",
           "type": [
             "string",
@@ -11463,6 +11464,7 @@
         "value": {
           "arrived_in": "0.1",
           "description": "The text the field holds afterwards, or a `%name%` Secret placeholder\n(ADR 0092); an empty text clears it (or accompanies `secret`).",
+          "secret_field": "secret",
           "type": "string"
         }
       },
@@ -16933,7 +16935,7 @@
     },
     "Locator": {
       "additionalProperties": false,
-      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries either a root CSS\nselector (piercing open shadow roots), an XPath expression (`//`, `..` or\n`xpath=`, never piercing shadow roots), or a semantic `by` constructor\n(`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,\n`getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional\nordered chain of composition steps resolved in one page read. Whether it\nreaches inside a closed shadow root depends on the browser (ADR 0121): CSS\nand `getBy*` reach open roots only today.",
+      "description": "A locator (ADR 0085): what an action looks for on a page, resolved\nagain at each use, never a handle on an element. Carries either a root CSS\nselector (piercing open shadow roots), an XPath expression (`//`, `..` or\n`xpath=`, never piercing shadow roots), or a semantic `by` constructor\n(`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,\n`getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional\nordered chain of composition steps resolved in one page read. Whether it\nreaches inside a closed shadow root depends on the browser (ADR 0121): on\nChromium CSS and `getBy*` also reach closed author shadow roots (never\nuser-agent roots, never through XPath), so a locator unique on Firefox or\nWebKit can raise `target_not_unique` there.",
       "properties": {
         "by": {
           "anyOf": [
@@ -26128,6 +26130,7 @@
         },
         "secret": {
           "arrived_in": "0.1",
+          "catalog_only": true,
           "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser.",
           "type": [
             "string",
@@ -26137,6 +26140,7 @@
         "text": {
           "arrived_in": "0.1",
           "description": "The text typed one character at a time; empty when `secret` is given.",
+          "secret_field": "secret",
           "type": "string"
         }
       },

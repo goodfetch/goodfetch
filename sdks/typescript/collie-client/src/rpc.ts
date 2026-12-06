@@ -20,7 +20,7 @@
 import type { CallDeadline } from "./caller.ts";
 import { replyOfError } from "./errors.ts";
 import { inCall, type ErrorLimit, type OperationNames } from "./goodfetch-error.ts";
-import { encodeMessage, isRecord, readLines, type Message, type MessageId } from "./framing.ts";
+import { encodeMessage, isRecord, LineDecoder, type Message, type MessageId } from "./framing.ts";
 import {
   CallCancelledError,
   ConnectionLostError,
@@ -849,41 +849,43 @@ export class Channel {
   #write(bytes: Uint8Array): void {
     const link = this.#link;
     this.#queuedWriteBytes += bytes.length;
-    link.writer
-      .write(bytes)
-      .finally(() => {
+    void link.writer.write(bytes).then(
+      () => {
         this.#queuedWriteBytes -= bytes.length;
-      })
-      .catch((cause: unknown) => {
+        return undefined;
+      },
+      (cause: unknown) => {
+        this.#queuedWriteBytes -= bytes.length;
         // The engine's bytes to read may stay open for ever after a rejected
         // write, so the write ends the link itself: reading stops, and its
         // end reports the first rejection's cause.
         link.writeFailure ??= { cause };
         void this.#stopReading(link, cause);
-      });
-  }
-
-  /** Each chunk of `reader`'s bytes, until they end or reading is cancelled. */
-  async *#chunks(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<Uint8Array> {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        return;
-      }
-      yield value;
-    }
+      },
+    );
   }
 
   /** Reads `link` until the engine's side of it ends: how it ended. */
   async #read(link: Link): Promise<TransportEnd> {
     let end: TransportEnd = { kind: "ended" };
+    const decoder = new LineDecoder();
     try {
-      for await (const line of readLines(this.#chunks(link.reader))) {
-        if (line.kind === "invalid") {
-          end = { kind: "invalid", line: line.line };
+      for (;;) {
+        const { done, value } = await link.reader.read();
+        if (done) {
           break;
         }
-        this.#receive(line.message);
+        const keepReading = decoder.push(value, (line) => {
+          if (line.kind === "invalid") {
+            end = { kind: "invalid", line: line.line };
+            return false;
+          }
+          this.#receive(line.message);
+          return true;
+        });
+        if (!keepReading) {
+          break;
+        }
       }
     } catch (cause) {
       end = { kind: "failed", cause };

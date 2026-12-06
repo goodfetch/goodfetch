@@ -1,7 +1,7 @@
 // The engine's side of the framing, read from bytes split and merged as a
 // pipe delivers them.
 import { describe, expect, test, vi } from "vitest";
-import { readLines, type Line } from "./framing.ts";
+import { LineDecoder, type Line } from "./framing.ts";
 
 /** A stream that delivers `chunks` as they are. */
 function delivered(...chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
@@ -16,9 +16,13 @@ function delivered(...chunks: readonly Uint8Array[]): ReadableStream<Uint8Array>
 }
 
 async function linesOf(readable: ReadableStream<Uint8Array>): Promise<Line[]> {
+  const decoder = new LineDecoder();
   const lines: Line[] = [];
-  for await (const line of readLines(readable)) {
-    lines.push(line);
+  for await (const chunk of readable) {
+    decoder.push(chunk, (line) => {
+      lines.push(line);
+      return true;
+    });
   }
   return lines;
 }
@@ -102,5 +106,26 @@ describe("readLines", () => {
     const lines = await linesOf(delivered(before, Uint8Array.of(0xff), after));
 
     expect(lines).toEqual([{ kind: "invalid", line: '{"jsonrpc":"2.0","method":"�"}' }]);
+  });
+});
+
+describe("LineDecoder", () => {
+  test("stops immediately when its consumer returns false mid-chunk", () => {
+    const decoder = new LineDecoder();
+    const seen: Line[] = [];
+    const chunk = encoder.encode(
+      '{"jsonrpc":"2.0","method":"first"}\nnot-json\n{"jsonrpc":"2.0","method":"after"}\n',
+    );
+
+    const keepReading = decoder.push(chunk, (line) => {
+      seen.push(line);
+      return line.kind !== "invalid";
+    });
+
+    expect(keepReading).toBe(false);
+    expect(seen).toEqual([
+      { kind: "message", message: { kind: "notification", method: "first", params: undefined } },
+      { kind: "invalid", line: "not-json" },
+    ]);
   });
 });

@@ -3,7 +3,7 @@
 // `StrictStdout` reads it in Rust's tests (#361): a line that is not exactly
 // one JSON-RPC message, such as a log line on an Attached engine's stdout,
 // or that is not UTF-8, is reported as invalid, never skipped. The one
-// difference, a partial line at the end, is `readLines`'s to explain.
+// difference, a partial line at the end, is `LineDecoder`'s to explain.
 
 /** A JSON-RPC request or reply id. */
 export type MessageId = number | string;
@@ -111,7 +111,8 @@ function joined(parts: readonly Uint8Array[], last: Uint8Array): Uint8Array {
 }
 
 /**
- * Each whole line the engine's bytes hold, in order, until they end. Lines
+ * Splits UTF-8 byte chunks into strict JSON-RPC 2.0 lines synchronously,
+ * avoiding per-line async generator overhead on the RPC read loop. Lines
  * are split on bytes, so a character split across chunks stays whole, and
  * each is decoded strictly. A partial line is kept as the chunks that hold
  * it and joined once, when its line feed arrives, and only the new chunk is
@@ -120,20 +121,29 @@ function joined(parts: readonly Uint8Array[], last: Uint8Array): Uint8Array {
  * is dropped rather than reported: the engine stopped mid-write, and its
  * end, with its exit status, says more than the partial line would.
  */
-export async function* readLines(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Line> {
-  const partial: Uint8Array[] = [];
-  for await (const bytes of chunks) {
+export class LineDecoder {
+  readonly #partial: Uint8Array[] = [];
+
+  /**
+   * Decodes every complete line in `bytes` and hands each to `onLine`.
+   * Stops immediately and returns `false` if `onLine` returns `false`.
+   */
+  push(bytes: Uint8Array, onLine: (line: Line) => boolean): boolean {
     let start = 0;
     let end = bytes.indexOf(LINE_FEED);
     while (end !== -1) {
-      yield lineOf(joined(partial, bytes.subarray(start, end)));
-      partial.length = 0;
+      const line = lineOf(joined(this.#partial, bytes.subarray(start, end)));
+      this.#partial.length = 0;
+      if (!onLine(line)) {
+        return false;
+      }
       start = end + 1;
       end = bytes.indexOf(LINE_FEED, start);
     }
     if (start < bytes.length) {
-      partial.push(bytes.subarray(start));
+      this.#partial.push(bytes.subarray(start));
     }
+    return true;
   }
 }
 

@@ -706,3 +706,165 @@ fn a_tracker_failure_fails_the_sweep_and_moves_no_label(#[case] routes: &[(&str,
         github.writes()
     );
 }
+
+#[test]
+fn offline_file_mode_validates_citations_without_github_token_and_enforces_spec_flag() {
+    let (workspace, read) = repository();
+    workspace.git(&["update-ref", "refs/remotes/origin/main", &read]);
+    let valid_body = listed(
+        &read,
+        &["The library keeps one thing. `src/lib.rs:3-5#keep`"],
+    );
+    workspace.write("drafts/ticket.md", valid_body.as_bytes());
+    workspace.write("drafts/spec-no-list.md", b"# Spec: Missing list\n\nBody.\n");
+    workspace.write(
+        "drafts/plain-no-list.md",
+        b"## What to build\n\nNo list here.\n",
+    );
+
+    let ok = workspace.xtask(&["existing-code", "check", "--file", "drafts/ticket.md"]);
+    assert_eq!(ok.code, 0, "stdout: {}\nstderr: {}", ok.stdout, ok.stderr);
+    assert_eq!(ok.findings(), vec![]);
+
+    // Heading starting with `Spec:` enforces an `Existing code` list automatically.
+    let spec_heading =
+        workspace.xtask(&["existing-code", "check", "--file", "drafts/spec-no-list.md"]);
+    assert_eq!(spec_heading.code, 1, "{}", spec_heading.stdout);
+    assert_eq!(
+        spec_heading.findings(),
+        vec![finding(
+            "existing-code-missing-list",
+            "drafts/spec-no-list.md"
+        )]
+    );
+
+    // Explicit `--spec` enforces an `Existing code` list even without a `Spec:` heading.
+    let explicit_spec = workspace.xtask(&[
+        "existing-code",
+        "check",
+        "--file",
+        "drafts/plain-no-list.md",
+        "--spec",
+    ]);
+    assert_eq!(explicit_spec.code, 1, "{}", explicit_spec.stdout);
+    assert_eq!(
+        explicit_spec.findings(),
+        vec![finding(
+            "existing-code-missing-list",
+            "drafts/plain-no-list.md"
+        )]
+    );
+}
+
+#[test]
+fn offline_file_mode_enforces_body_length_warn_and_fail_boundaries() {
+    let (workspace, read) = repository();
+    workspace.git(&["update-ref", "refs/remotes/origin/main", &read]);
+    let header = listed(
+        &read,
+        &["The library keeps one thing. `src/lib.rs:3-5#keep`"],
+    );
+
+    let exact_58k = format!("{header}{}", "a".repeat(58_000 - header.chars().count()));
+    workspace.write("drafts/58k.md", exact_58k.as_bytes());
+    let at_58k = workspace.xtask(&["existing-code", "check", "--file", "drafts/58k.md"]);
+    assert_eq!(at_58k.code, 0, "{}", at_58k.stdout);
+    assert_eq!(at_58k.notes(), vec![]);
+    assert_eq!(at_58k.findings(), vec![]);
+
+    let over_58k = format!("{header}{}", "a".repeat(58_001 - header.chars().count()));
+    workspace.write("drafts/58k1.md", over_58k.as_bytes());
+    let warn = workspace.xtask(&["existing-code", "check", "--file", "drafts/58k1.md"]);
+    assert_eq!(warn.code, 0, "{}", warn.stdout);
+    assert_eq!(
+        warn.notes(),
+        vec![finding("draft-body-near-limit", "drafts/58k1.md")]
+    );
+    assert_eq!(warn.findings(), vec![]);
+
+    let exact_65536 = format!("{header}{}", "a".repeat(65_536 - header.chars().count()));
+    workspace.write("drafts/65536.md", exact_65536.as_bytes());
+    let at_cap = workspace.xtask(&["existing-code", "check", "--file", "drafts/65536.md"]);
+    assert_eq!(at_cap.code, 0, "{}", at_cap.stdout);
+    assert_eq!(
+        at_cap.notes(),
+        vec![finding("draft-body-near-limit", "drafts/65536.md")]
+    );
+
+    let over_cap = format!("{header}{}", "a".repeat(65_537 - header.chars().count()));
+    workspace.write("drafts/65537.md", over_cap.as_bytes());
+    let fail = workspace.xtask(&["existing-code", "check", "--file", "drafts/65537.md"]);
+    assert_eq!(fail.code, 1, "{}", fail.stdout);
+    assert_eq!(
+        fail.findings(),
+        vec![finding("draft-body-too-long", "drafts/65537.md")]
+    );
+}
+
+#[test]
+fn offline_file_mode_rejects_placeholders_comma_ranges_claude_paths_ac_fences_and_wording() {
+    let (workspace, read) = repository();
+    workspace.git(&["update-ref", "refs/remotes/origin/main", &read]);
+    workspace.write("wording.toml", b"[[term]]\nwords = \"undetectable\"\n");
+    let body = format!(
+        "# Spec: SPEC_NUM hardening\n\n\
+         This is TBD and TODO and makes it undetectable.\n\
+         Inline code `undetectable` and `TBD` are fine.\n\n\
+         ```sh\n\
+         # Fenced code outside acceptance criteria is fine, even with TODO.\n\
+         ```\n\n\
+         ## Acceptance criteria\n\n\
+         - [ ] Passes cleanly.\n\
+         ```sh\n\
+         echo forbidden-fence\n\
+         ```\n\n\
+         ## Existing code\n\n\
+         Read at `{}`.\n\n\
+         - Keeps one thing. `src/lib.rs:1, 3` `.claude/handoff/run/script.sh` `src/lib.rs:3-5#keep`\n",
+        &read[..9]
+    );
+    workspace.write("drafts/bad.md", body.as_bytes());
+
+    let outcome = workspace.xtask(&["existing-code", "check", "--file", "drafts/bad.md"]);
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stdout);
+    let findings = outcome.findings();
+    assert!(
+        findings.contains(&finding("draft-unresolved-placeholder", "drafts/bad.md:1")),
+        "{findings:?}"
+    );
+    assert!(
+        findings.contains(&finding("draft-unresolved-placeholder", "drafts/bad.md:3")),
+        "{findings:?}"
+    );
+    assert!(
+        findings.contains(&finding("draft-ac-code-fence", "drafts/bad.md:13")),
+        "{findings:?}"
+    );
+    assert!(
+        findings.contains(&finding(
+            "draft-comma-line-range",
+            "drafts/bad.md src/lib.rs:1, 3"
+        )),
+        "{findings:?}"
+    );
+    assert!(
+        findings.contains(&finding(
+            "draft-host-local-citation",
+            "drafts/bad.md .claude/handoff/run/script.sh"
+        )),
+        "{findings:?}"
+    );
+    assert!(
+        findings.contains(&finding("wording", "drafts/bad.md:3")),
+        "{findings:?}"
+    );
+    assert!(
+        !findings.contains(&finding("wording", "drafts/bad.md:4")),
+        "inline code wording must not trigger: {findings:?}"
+    );
+    assert!(
+        !findings.contains(&finding("draft-unresolved-placeholder", "drafts/bad.md:4")),
+        "inline code placeholder mention must not trigger: {findings:?}"
+    );
+}

@@ -32,7 +32,7 @@ docs_site = ["check", "deploy_templates", "docs_samples", "environment", "output
 egress = ["check", "environment", "output", "workflow"]
 environment = []
 evict_caches = ["environment", "github", "output"]
-existing_code = ["check", "environment", "git", "github", "issues", "output"]
+existing_code = ["check", "environment", "git", "github", "issues", "output", "wording"]
 expect_invariant = ["check", "tree"]
 features = ["check", "environment", "journeys", "junit", "markdown", "metadata", "output", "products", "quarantine", "results", "runners", "rust_source", "test_facts", "tree"]
 fixture_size = ["check", "screenshots", "tree"]
@@ -147,6 +147,7 @@ deleted = []
 
 # Which of `existing_code`'s own modules may import which.
 [submodules.existing_code]
+draft = ["list"]
 evidence = ["list"]
 list = []
 sweep = []

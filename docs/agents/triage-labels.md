@@ -32,3 +32,5 @@ An issue whose list no longer holds on `main` is `needs-triage`, not `ready-for-
 A flaky or timing fix's acceptance asks only what `TESTING.md`'s [A flaky test found after merge](../testing/flaky-tests-and-live-checks.md#a-flaky-test-found-after-merge) asks: the cause named and removed, one normal run, then the gate. Describing what happened under load is fine outside the acceptance criteria and task-list items.
 
 **Check one issue** with `just load-proofs <issue>` before applying `ready-for-agent`; `just existing-code <issue>` runs it first. It fails each acceptance criterion or task-list item that asks for a proof under artificial load. `just load-proofs-sweep` runs it over every open issue and changes nothing.
+
+**Check a local draft offline** with `just check-issue-draft <file> [--spec]` before publishing, and run both open-issue sweeps explicitly on demand with `just triage-sweep`.

@@ -7,7 +7,10 @@
       "!sdks/typescript/collie-client/src/**/*.test-d.ts",
       "!sdks/typescript/collie-client/src/testing.ts",
       "!sdks/typescript/collie-client/src/test-engine.ts",
+      "!sdks/typescript/collie-client/src/fake-error.ts",
       "!sdks/typescript/collie-client/src/generated/types.ts",
+      "!sdks/typescript/collie-client/src/generated/shared-types.ts",
+      "!sdks/typescript/collie-client/src/generated/settings-types.ts",
       "!sdks/typescript/collie-client/src/generated/mcp-tools.ts"
     ],
     "limit": "250 kB"
@@ -29,7 +32,8 @@
     "name": "collie-client-testing",
     "path": [
       "sdks/typescript/collie-client/src/testing.ts",
-      "sdks/typescript/collie-client/src/test-engine.ts"
+      "sdks/typescript/collie-client/src/test-engine.ts",
+      "sdks/typescript/collie-client/src/fake-error.ts"
     ],
     "limit": "15 kB"
   },

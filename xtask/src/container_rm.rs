@@ -143,6 +143,30 @@ impl ContainerRmVisitor<'_> {
             self.check_tokens(line, &var.args);
         }
     }
+
+    fn record_var_chain(&mut self, vars: &mut BTreeMap<String, VarCommand>, expr: &Expr) -> bool {
+        let (root, calls) = unwind_method_chain(expr);
+        let Some(ident) = path_ident(root) else {
+            return false;
+        };
+        if calls.is_empty()
+            || !calls
+                .iter()
+                .any(|call| call.method == "arg" || call.method == "args")
+        {
+            return false;
+        }
+        let entry = vars.entry(ident).or_default();
+        for call in &calls {
+            collect_call_args(call, &mut entry.args, &mut entry.first_arg_line);
+        }
+        for call in calls {
+            for arg in &call.args {
+                self.visit_expr(arg);
+            }
+        }
+        true
+    }
 }
 
 impl<'ast> Visit<'ast> for ContainerRmVisitor<'_> {
@@ -155,50 +179,48 @@ impl<'ast> Visit<'ast> for ContainerRmVisitor<'_> {
                     init: Some(init),
                     ..
                 }) => {
-                    if let Some(ident) = local_ident(pat) {
-                        self.flush_var(&mut vars, &ident);
-                        let (root, calls) = unwind_method_chain(&init.expr);
-                        if is_command_new(root) {
-                            let mut entry = VarCommand {
-                                non_container: is_known_non_container_command(root),
-                                first_arg_line: None,
-                                args: Vec::new(),
-                            };
-                            for call in &calls {
-                                collect_call_args(call, &mut entry.args, &mut entry.first_arg_line);
-                            }
-                            vars.insert(ident, entry);
-                            self.visit_expr(root);
-                            for call in calls {
-                                for arg in &call.args {
-                                    self.visit_expr(arg);
-                                }
-                            }
-                            if let Some((_, diverge)) = &init.diverge {
-                                self.visit_expr(diverge);
-                            }
-                            continue;
-                        }
-                    }
-                    visit::visit_stmt(self, stmt);
-                }
-                Stmt::Expr(expr, _) => {
-                    let (root, calls) = unwind_method_chain(expr);
-                    if let Some(ident) = path_ident(root)
-                        && !calls.is_empty()
-                        && calls
-                            .iter()
-                            .any(|call| call.method == "arg" || call.method == "args")
+                    let local_name = local_ident(pat);
+                    let (root, calls) = unwind_method_chain(&init.expr);
+                    if let Some(ident) = local_name.as_deref()
+                        && let Some(program) = command_new_program(root)
                     {
-                        let entry = vars.entry(ident).or_default();
+                        self.flush_var(&mut vars, ident);
+                        let mut entry = VarCommand {
+                            non_container: program.is_known_non_container(),
+                            first_arg_line: None,
+                            args: Vec::new(),
+                        };
                         for call in &calls {
                             collect_call_args(call, &mut entry.args, &mut entry.first_arg_line);
                         }
+                        vars.insert(ident.to_owned(), entry);
+                        self.visit_expr(root);
                         for call in calls {
                             for arg in &call.args {
                                 self.visit_expr(arg);
                             }
                         }
+                        if let Some((_, diverge)) = &init.diverge {
+                            self.visit_expr(diverge);
+                        }
+                        continue;
+                    }
+                    if self.record_var_chain(&mut vars, &init.expr) {
+                        if let Some(ident) = local_name.as_deref() {
+                            self.flush_var(&mut vars, ident);
+                        }
+                        if let Some((_, diverge)) = &init.diverge {
+                            self.visit_expr(diverge);
+                        }
+                        continue;
+                    }
+                    if let Some(ident) = local_name.as_deref() {
+                        self.flush_var(&mut vars, ident);
+                    }
+                    visit::visit_stmt(self, stmt);
+                }
+                Stmt::Expr(expr, _) => {
+                    if self.record_var_chain(&mut vars, expr) {
                         continue;
                     }
                     self.visit_expr(expr);
@@ -223,9 +245,23 @@ impl<'ast> Visit<'ast> for ContainerRmVisitor<'_> {
 
 fn unwind_method_chain(mut expr: &Expr) -> (&Expr, Vec<&ExprMethodCall>) {
     let mut calls = Vec::new();
-    while let Expr::MethodCall(call) = expr {
-        calls.push(call);
-        expr = &call.receiver;
+    loop {
+        match peel_wrappers(expr) {
+            Expr::MethodCall(call) => {
+                calls.push(call);
+                expr = &call.receiver;
+            }
+            Expr::Try(try_expr) => {
+                expr = &try_expr.expr;
+            }
+            Expr::Await(await_expr) => {
+                expr = &await_expr.base;
+            }
+            other => {
+                expr = other;
+                break;
+            }
+        }
     }
     calls.reverse();
     (expr, calls)
@@ -298,49 +334,46 @@ fn peel_wrappers(mut expr: &Expr) -> &Expr {
     }
 }
 
-fn is_command_new(expr: &Expr) -> bool {
-    let Expr::Call(ExprCall { func, .. }) = peel_wrappers(expr) else {
-        return false;
+enum CommandProgram {
+    Literal(String),
+    Dynamic,
+}
+
+impl CommandProgram {
+    fn is_known_non_container(&self) -> bool {
+        matches!(self, Self::Literal(name) if !matches!(name.as_str(), "podman" | "docker"))
+    }
+}
+
+/// If `expr` is a `Command::new(...)` call (with any module prefix), returns
+/// whether its first argument names a string-literal program or a dynamic one.
+fn command_new_program(expr: &Expr) -> Option<CommandProgram> {
+    let Expr::Call(ExprCall { func, args, .. }) = peel_wrappers(expr) else {
+        return None;
     };
     let Expr::Path(ExprPath { path, .. }) = func.as_ref() else {
-        return false;
+        return None;
     };
     let mut segments = path.segments.iter().rev();
-    let Some(last) = segments.next() else {
-        return false;
+    let (Some(last), Some(prev)) = (segments.next(), segments.next()) else {
+        return None;
     };
-    let Some(prev) = segments.next() else {
-        return false;
+    if last.ident != "new" || prev.ident != "Command" {
+        return None;
+    }
+    let program = match args.first().map(peel_wrappers) {
+        Some(Expr::Lit(ExprLit {
+            lit: Lit::Str(lit), ..
+        })) => CommandProgram::Literal(lit.value()),
+        _ => CommandProgram::Dynamic,
     };
-    last.ident == "new" && prev.ident == "Command"
+    Some(program)
 }
 
 /// Returns true when `expr` is `Command::new("...")` naming a literal program
 /// that is neither `"podman"` nor `"docker"` (for example `"git"` or `"rm"`).
 fn is_known_non_container_command(expr: &Expr) -> bool {
-    let Expr::Call(ExprCall { func, args, .. }) = peel_wrappers(expr) else {
-        return false;
-    };
-    let Expr::Path(ExprPath { path, .. }) = func.as_ref() else {
-        return false;
-    };
-    let mut segments = path.segments.iter().rev();
-    let (Some(last), Some(prev)) = (segments.next(), segments.next()) else {
-        return false;
-    };
-    if last.ident != "new" || prev.ident != "Command" {
-        return false;
-    }
-    let Some(first) = args.first() else {
-        return false;
-    };
-    let Expr::Lit(ExprLit {
-        lit: Lit::Str(lit), ..
-    }) = peel_wrappers(first)
-    else {
-        return false;
-    };
-    !matches!(lit.value().as_str(), "podman" | "docker")
+    command_new_program(expr).is_some_and(|program| program.is_known_non_container())
 }
 
 fn local_ident(pat: &Pat) -> Option<String> {

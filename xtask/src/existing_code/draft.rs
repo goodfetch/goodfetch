@@ -98,31 +98,19 @@ fn check_body_length(label: &str, body: &str, notes: &mut Vec<Finding>, errors: 
 
 fn check_placeholders_and_ac_fences(label: &str, body: &str, errors: &mut Vec<Finding>) {
     let mut acceptance: Option<usize> = None;
-    let mut fence_char: Option<char> = None;
+    let mut fence: Option<(char, usize)> = None;
 
     for (index, line) in body.lines().enumerate() {
         let line_no = index + 1;
-        let trimmed = line.trim_start();
-        if let Some(open) = fence_marker(trimmed) {
-            match fence_char {
-                None => {
-                    fence_char = Some(open);
-                    if acceptance.is_some() {
-                        errors.push(Finding::new(
-                            "draft-ac-code-fence",
-                            format!("{label}:{line_no}"),
-                            "fenced code blocks are not allowed inside acceptance criteria",
-                        ));
-                    }
-                }
-                Some(current) if current == open => {
-                    fence_char = None;
-                }
-                Some(_) => {}
+        let was_in_fence = fence.is_some();
+        if wording::step_fence(&mut fence, line) {
+            if !was_in_fence && fence.is_some() && acceptance.is_some() {
+                errors.push(Finding::new(
+                    "draft-ac-code-fence",
+                    format!("{label}:{line_no}"),
+                    "fenced code blocks are not allowed inside acceptance criteria",
+                ));
             }
-            continue;
-        }
-        if fence_char.is_some() {
             continue;
         }
         if let Some(captures) = HEADING.captures(line) {
@@ -134,7 +122,7 @@ fn check_placeholders_and_ac_fences(label: &str, body: &str, errors: &mut Vec<Fi
                 acceptance = Some(level);
             }
         }
-        let prose_line = strip_inline_backticks(line);
+        let prose_line = wording::blank_code_spans(line);
         for found in PLACEHOLDER.find_iter(&prose_line) {
             errors.push(Finding::new(
                 "draft-unresolved-placeholder",
@@ -142,32 +130,6 @@ fn check_placeholders_and_ac_fences(label: &str, body: &str, errors: &mut Vec<Fi
                 format!("unresolved placeholder `{}`", found.as_str()),
             ));
         }
-    }
-}
-
-fn strip_inline_backticks(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut in_code = false;
-    for ch in line.chars() {
-        if ch == '`' {
-            in_code = !in_code;
-            out.push(' ');
-        } else if in_code {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn fence_marker(trimmed_start: &str) -> Option<char> {
-    if trimmed_start.starts_with("```") {
-        Some('`')
-    } else if trimmed_start.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
     }
 }
 
@@ -202,4 +164,30 @@ fn is_host_local_claude_path(quoted: &str) -> bool {
         || path.starts_with(".claude/")
         || path.contains("/.claude/")
         || path.ends_with("/.claude")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_backtick_fence_and_double_backtick_inline_span_do_not_trigger_placeholders() {
+        let body = concat!(
+            "# Draft\n\n",
+            "````markdown\n",
+            "```sh\n",
+            "echo example\n",
+            "```\n",
+            "Still inside outer fence: TBD TODO SPEC_NUM\n",
+            "````\n\n",
+            "Inline spans ``TBD`` and `` `TODO` `` stay code.\n",
+        );
+        let mut errors = Vec::new();
+        check_placeholders_and_ac_fences("draft.md", body, &mut errors);
+        let summary: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|finding| (finding.kind, finding.subject.as_str()))
+            .collect();
+        assert_eq!(summary, Vec::<(&str, &str)>::new());
+    }
 }

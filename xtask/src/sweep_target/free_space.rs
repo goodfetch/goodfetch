@@ -262,9 +262,9 @@ fn rearm_kept_profiles(
                         .files
                         .iter()
                         .any(|(_, times)| times.needs_rearm())
+                        && rearm(fingerprint)?
                     {
                         target.rearmed += 1;
-                        rearm(fingerprint)?;
                     }
                 }
                 drop(locks);
@@ -463,22 +463,33 @@ fn list_profile(
     Ok(())
 }
 
-/// Writes back the access time of each fingerprint file a read left
-/// unchanged since: the write moves the file's last change to now, so the
-/// next read moves the access time again.
-fn rearm(fingerprint: &Fingerprint) -> Result<()> {
+/// Re-stats each kept fingerprint file under the profile lock and writes back
+/// its fresh access time when it still needs re-arming: the write moves the
+/// file's last change to now without rewinding any concurrent read's access
+/// time, so the next read moves the access time again.
+fn rearm(fingerprint: &Fingerprint) -> Result<bool> {
+    let mut rearmed_any = false;
     for (file, times) in &fingerprint.files {
-        if times.needs_rearm() {
-            let open = match File::open(file) {
-                Ok(open) => open,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("re-arming {}", file.display()));
-                }
-            };
-            open.set_times(FileTimes::new().set_accessed(times.accessed))
-                .with_context(|| format!("re-arming {}", file.display()))?;
+        if !times.needs_rearm() {
+            continue;
         }
+        let open = match File::open(file) {
+            Ok(open) => open,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("re-arming {}", file.display()));
+            }
+        };
+        let meta = open
+            .metadata()
+            .with_context(|| format!("re-arming {}", file.display()))?;
+        let current = Times::of(&meta)?;
+        if !current.needs_rearm() {
+            continue;
+        }
+        open.set_times(FileTimes::new().set_accessed(current.accessed))
+            .with_context(|| format!("re-arming {}", file.display()))?;
+        rearmed_any = true;
     }
-    Ok(())
+    Ok(rearmed_any)
 }

@@ -33,6 +33,21 @@ fn workspace(files: &[(&str, &str)]) -> Workspace {
 #[case::git_rm_ignored(
     "fn git_rm() {\n    let _ = std::process::Command::new(\"git\").args([\"rm\", \"-f\", \"file.txt\"]).output();\n}\n"
 )]
+#[case::git_rm_local_discard_chain(
+    "fn git_rm() {\n    let mut git_cmd = std::process::Command::new(\"git\");\n    let _ = git_cmd.arg(\"rm\").output();\n}\n"
+)]
+#[case::git_rm_local_binding_chain(
+    "fn git_rm() {\n    let mut git_cmd = std::process::Command::new(\"git\");\n    let out = git_cmd.args([\"rm\", \"-f\", \"file.txt\"]).output();\n    let _ = out;\n}\n"
+)]
+#[case::podman_multi_stmt_args_and_discard(
+    "fn drop_it() {\n    let mut c = std::process::Command::new(\"podman\");\n    c.args([\"rm\", \"-f\", \"--volumes\", \"x\"]);\n    let _ = c.output();\n}\n"
+)]
+#[case::podman_volumes_in_local_discard_chain(
+    "fn drop_it() {\n    let mut c = std::process::Command::new(\"podman\");\n    c.arg(\"rm\");\n    let _ = c.args([\"-f\", \"--volumes\", \"x\"]).output();\n}\n"
+)]
+#[case::podman_volumes_in_local_binding_chain(
+    "fn drop_it() {\n    let mut c = std::process::Command::new(\"podman\");\n    c.arg(\"rm\");\n    let out = c.args([\"-f\", \"--volumes\", \"x\"]).output();\n    let _ = out;\n}\n"
+)]
 fn valid_container_and_volume_calls_pass(#[case] source: &str) {
     let workspace = workspace(&[(HELPER, source)]);
 
@@ -57,6 +72,14 @@ fn valid_container_and_volume_calls_pass(#[case] source: &str) {
 )]
 #[case::multi_statement_builder(
     "fn drop_it(engine: &str, id: &str) {\n    let mut cmd = std::process::Command::new(engine);\n    cmd.arg(\"rm\");\n    cmd.arg(\"--force\");\n    cmd.arg(id);\n    let _ = cmd.output();\n}\n",
+    3
+)]
+#[case::podman_multi_stmt_missing_volumes(
+    "fn drop_it() {\n    let mut c = std::process::Command::new(\"podman\");\n    c.args([\"rm\", \"-f\", \"x\"]);\n    let _ = c.output();\n}\n",
+    3
+)]
+#[case::podman_missing_volumes_in_local_discard_chain(
+    "fn drop_it() {\n    let mut c = std::process::Command::new(\"podman\");\n    c.arg(\"rm\");\n    let _ = c.args([\"-f\", \"x\"]).output();\n}\n",
     3
 )]
 fn container_rm_without_volumes_fails(#[case] source: &str, #[case] line: usize) {

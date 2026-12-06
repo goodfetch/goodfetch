@@ -3714,91 +3714,88 @@ fn stale_checkout_lagging_on_ci_or_justfile_emits_non_blocking_warning_and_merge
 
 /// `#4546` (`RT04`): `GOODFETCH_POST_MERGE_HOOK` runs detached strictly after
 /// releasing both quiet-share and worktree locks with FD 8 closed on a green
-/// merge, and is skipped on a failed gate.
+/// merge.
 #[test]
-fn post_merge_hook_runs_detached_after_unlock_with_fd8_closed_and_skips_on_red_gate() {
-    // 1. Green merge: hook fires detached after unlock with FD 8 closed and
-    // both locks free.
-    {
-        let (workspace, head) = pull_request();
-        let stand_in = stand_ins(&workspace, &head);
-        let lock_path = workspace.path().join("quiet-share.lock");
-        let lock_arg = lock_path.display().to_string();
-        let worktree_lock = workspace.path().join(".claude/worktrees/merge-gate.lock");
-        let marker = workspace.path().join("post-merge-hook.out");
-        let hook_path = workspace.path().join("post-merge-hook.sh");
-        let hook_script = format!(
-            "#!/usr/bin/env bash\n\
-             set -euo pipefail\n\
-             if {{ : >&8; }} 2>/dev/null; then fd8=open; else fd8=closed; fi\n\
-             if [[ -e '{}' ]]; then wt_lock=present; else wt_lock=absent; fi\n\
-             if perl -MFcntl=:flock -e 'open(my $f, \">>\", $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' '{}'; then qs_lock=free; else qs_lock=held; fi\n\
-             printf 'fd8=%s\\nwt_lock=%s\\nqs_lock=%s\\n' \"$fd8\" \"$wt_lock\" \"$qs_lock\" > '{}'\n",
-            worktree_lock.display(),
-            lock_path.display(),
-            marker.display(),
-        );
-        std::fs::write(&hook_path, hook_script).unwrap();
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let hook_arg = hook_path.display().to_string();
+fn post_merge_hook_runs_detached_after_unlock_with_fd8_closed() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let lock_path = workspace.path().join("quiet-share.lock");
+    let lock_arg = lock_path.display().to_string();
+    let worktree_lock = workspace.path().join(".claude/worktrees/merge-gate.lock");
+    let marker = workspace.path().join("post-merge-hook.out");
+    let hook_path = workspace.path().join("post-merge-hook.sh");
+    let hook_script = format!(
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         if {{ : >&8; }} 2>/dev/null; then fd8=open; else fd8=closed; fi\n\
+         if [[ -e '{}' ]]; then wt_lock=present; else wt_lock=absent; fi\n\
+         if perl -MFcntl=:flock -e 'open(my $f, \">>\", $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' '{}'; then qs_lock=free; else qs_lock=held; fi\n\
+         printf 'fd8=%s\\nwt_lock=%s\\nqs_lock=%s\\n' \"$fd8\" \"$wt_lock\" \"$qs_lock\" > '{}'\n",
+        worktree_lock.display(),
+        lock_path.display(),
+        marker.display(),
+    );
+    std::fs::write(&hook_path, hook_script).unwrap();
+    std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hook_arg = hook_path.display().to_string();
 
-        std::fs::write(stand_in.join("gate"), "quick").unwrap();
+    std::fs::write(stand_in.join("gate"), "quick").unwrap();
 
-        let run = merge_with(
-            &workspace,
-            &stand_in,
-            &[],
-            &[
-                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
-                ("GOODFETCH_QUIET_SHARE_LOCK", &lock_arg),
-                ("GOODFETCH_POST_MERGE_HOOK", &hook_arg),
-            ],
-        );
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &[],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_QUIET_SHARE_LOCK", &lock_arg),
+            ("GOODFETCH_POST_MERGE_HOOK", &hook_arg),
+        ],
+    );
 
-        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !marker.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            marker.exists(),
-            "post-merge hook did not write marker file within timeout"
-        );
-        let output = std::fs::read_to_string(&marker).unwrap();
-        assert!(output.contains("fd8=closed"), "{output}");
-        assert!(output.contains("wt_lock=absent"), "{output}");
-        assert!(output.contains("qs_lock=free"), "{output}");
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        marker.exists(),
+        "post-merge hook did not write marker file within timeout"
+    );
+    let output = std::fs::read_to_string(&marker).unwrap();
+    assert!(output.contains("fd8=closed"), "{output}");
+    assert!(output.contains("wt_lock=absent"), "{output}");
+    assert!(output.contains("qs_lock=free"), "{output}");
+}
 
-    // 2. Red gate: hook must NOT run when gate fails without merging.
-    {
-        let (workspace, head) = pull_request();
-        let stand_in = stand_ins(&workspace, &head);
-        let marker = workspace.path().join("post-merge-hook-red.out");
-        let hook_path = workspace.path().join("post-merge-hook-red.sh");
-        let hook_script = format!("#!/usr/bin/env bash\necho fired > '{}'\n", marker.display());
-        std::fs::write(&hook_path, hook_script).unwrap();
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let hook_arg = hook_path.display().to_string();
+/// `#4546` (`RT04`): `GOODFETCH_POST_MERGE_HOOK` does not run when the gate
+/// fails without merging.
+#[test]
+fn post_merge_hook_skips_on_red_gate() {
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    let marker = workspace.path().join("post-merge-hook-red.out");
+    let hook_path = workspace.path().join("post-merge-hook-red.sh");
+    let hook_script = format!("#!/usr/bin/env bash\necho fired > '{}'\n", marker.display());
+    std::fs::write(&hook_path, hook_script).unwrap();
+    std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hook_arg = hook_path.display().to_string();
 
-        std::fs::write(stand_in.join("gate"), "quick").unwrap();
-        std::fs::write(stand_in.join("failing"), "1").unwrap();
+    std::fs::write(stand_in.join("gate"), "quick").unwrap();
+    std::fs::write(stand_in.join("failing"), "1").unwrap();
 
-        let run = merge_with(
-            &workspace,
-            &stand_in,
-            &[],
-            &[
-                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
-                ("GOODFETCH_POST_MERGE_HOOK", &hook_arg),
-            ],
-        );
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &[],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("GOODFETCH_POST_MERGE_HOOK", &hook_arg),
+        ],
+    );
 
-        assert_ne!(run.code, Some(0), "expected red gate failure");
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(
-            !marker.exists(),
-            "post-merge hook must not fire when the gate fails without merging"
-        );
-    }
+    assert_ne!(run.code, Some(0), "expected red gate failure");
+    assert!(
+        !marker.exists(),
+        "post-merge hook must not fire when the gate fails without merging"
+    );
 }

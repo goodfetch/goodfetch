@@ -23,10 +23,10 @@ use anyhow::{Context as _, Result};
 use crate::check::Finding;
 use crate::justfile::Justfile;
 use crate::tree;
+use crate::wording;
 
 const AGENTS_FILE: &str = "AGENTS.md";
 const AGENTS_DOCS_DIR: &str = "docs/agents";
-const SKILLS_PREFIX: &str = ".agents/skills/";
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let justfile = Justfile::load(root)?;
@@ -56,18 +56,15 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
 }
 
 fn check_just_recipes(file: &str, text: &str, justfile: &Justfile, findings: &mut Vec<Finding>) {
-    let mut fence: Option<char> = None;
+    let mut fence: Option<(char, usize)> = None;
     let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
 
     for (index, line) in text.lines().enumerate() {
         let line_no = index + 1;
-        if update_fence(&mut fence, line) {
+        if wording::step_fence(&mut fence, line) {
             continue;
         }
-        if fence.is_some() {
-            continue;
-        }
-        for span in inline_backtick_spans(line) {
+        for span in wording::code_spans(line) {
             let trimmed = span.trim();
             let Some(rest) = trimmed.strip_prefix("just ") else {
                 continue;
@@ -105,7 +102,7 @@ fn check_markdown_links(
     classify_skills: bool,
     findings: &mut Vec<Finding>,
 ) {
-    let mut fence: Option<char> = None;
+    let mut fence: Option<(char, usize)> = None;
     let base_dir = Path::new(rel_file)
         .parent()
         .unwrap_or_else(|| Path::new(""));
@@ -113,14 +110,11 @@ fn check_markdown_links(
 
     for (index, line) in text.lines().enumerate() {
         let line_no = index + 1;
-        if update_fence(&mut fence, line) {
-            continue;
-        }
-        if fence.is_some() {
+        if wording::step_fence(&mut fence, line) {
             continue;
         }
         for raw_target in markdown_link_targets(line) {
-            let target = normalize_link_target(raw_target);
+            let target = normalize_link_target(&raw_target);
             if target.is_empty() || is_ignored_link_target(target) {
                 continue;
             }
@@ -152,71 +146,28 @@ fn check_markdown_links(
 
 fn is_skill_target(base_dir: &Path, path_only: &str) -> bool {
     let joined = normalize_relative(&base_dir.join(path_only));
-    let display = joined.to_string_lossy();
-    let trimmed = display.strip_prefix("./").unwrap_or(&display);
-    trimmed.starts_with(SKILLS_PREFIX) || trimmed == ".agents/skills"
-}
-
-fn update_fence(fence: &mut Option<char>, line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let marker = if trimmed.starts_with("```") {
-        Some('`')
-    } else if trimmed.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
-    };
-    let Some(marker) = marker else {
-        return false;
-    };
-    match *fence {
-        None => *fence = Some(marker),
-        Some(open) if open == marker => *fence = None,
-        Some(_) => {}
-    }
-    true
-}
-
-fn inline_backtick_spans(line: &str) -> Vec<&str> {
-    line.split('`')
-        .skip(1)
-        .step_by(2)
-        .filter(|span| !span.is_empty())
-        .collect()
+    joined.starts_with(Path::new(".agents").join("skills"))
 }
 
 /// Extracts Markdown link targets `[label](target)` from `line`, ignoring
-/// bracket-paren sequences that sit inside inline backtick code spans.
-fn markdown_link_targets(line: &str) -> Vec<&str> {
-    let bytes = line.as_bytes();
+/// bracket-paren sequences that sit inside inline backtick code spans
+/// (including multi-backtick spans).
+fn markdown_link_targets(line: &str) -> Vec<String> {
+    let blanked = wording::blank_code_spans(line);
+    let bytes = blanked.as_bytes();
     let mut targets = Vec::new();
     let mut i = 0;
-    let mut in_code = false;
 
     while i < bytes.len() {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
+        if bytes[i] != b'[' {
             i += 1;
             continue;
         }
-        if in_code || bytes[i] != b'[' {
-            i += 1;
-            continue;
-        }
-        // Scan label until matching `]`, allowing inline backticks inside label.
-        let mut j = i + 1;
-        let mut label_code = false;
-        let mut found_close = None;
-        while j < bytes.len() {
-            if bytes[j] == b'`' {
-                label_code = !label_code;
-            } else if !label_code && bytes[j] == b']' {
-                found_close = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        let Some(close_bracket) = found_close else {
+        let Some(close_bracket) = bytes[i + 1..]
+            .iter()
+            .position(|&b| b == b']')
+            .map(|offset| i + 1 + offset)
+        else {
             i += 1;
             continue;
         };
@@ -234,7 +185,7 @@ fn markdown_link_targets(line: &str) -> Vec<&str> {
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
-                        targets.push(&line[target_start..k]);
+                        targets.push(blanked[target_start..k].to_owned());
                         i = k + 1;
                         break;
                     }
@@ -301,11 +252,61 @@ mod tests {
 
     #[test]
     fn extracts_markdown_links_and_skips_inline_code_examples() {
-        let line = "See [`STYLE.md`](STYLE.md) and `[Spec: x](missing.md)` and [Checks](docs/testing/checks-by-role.md#top).";
+        let line = "See [`STYLE.md`](STYLE.md) and `[Spec: x](missing.md)` and ``[Double](also-missing.md)`` and [Checks](docs/testing/checks-by-role.md#top).";
         assert_eq!(
             markdown_link_targets(line),
             vec!["STYLE.md", "docs/testing/checks-by-role.md#top"]
         );
+    }
+
+    #[test]
+    fn classifies_skill_targets_by_path_components() {
+        assert!(is_skill_target(
+            Path::new(""),
+            ".agents/skills/ruff/SKILL.md"
+        ));
+        assert!(is_skill_target(
+            Path::new(""),
+            "./.agents/skills/ruff/SKILL.md"
+        ));
+        assert!(is_skill_target(
+            Path::new("docs/agents"),
+            "../../.agents/skills/ruff/SKILL.md"
+        ));
+        assert!(is_skill_target(Path::new(""), ".agents/skills"));
+        assert!(!is_skill_target(
+            Path::new(""),
+            ".agents/skills-extra/ruff/SKILL.md"
+        ));
+        assert!(!is_skill_target(Path::new(""), "docs/agents/domain.md"));
+    }
+
+    #[test]
+    fn four_backtick_outer_fence_and_double_backtick_inline_spans_do_not_false_positive() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("justfile"), "lint:\n    @true\n").unwrap();
+        std::fs::write(dir.path().join("STYLE.md"), "# Style\n").unwrap();
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            concat!(
+                "# Repo\n\n",
+                "````markdown\n",
+                "```sh\n",
+                "just fake-recipe\n",
+                "```\n",
+                "See [InsideOuter](missing.md) and `just still-inside`.\n",
+                "````\n\n",
+                "Use ``[Quoted](not-a-link.md)`` and `` `just quoted-inner` `` and [Style](STYLE.md) with ``just lint``.\n",
+            ),
+        )
+        .unwrap();
+
+        let findings = check(dir.path()).unwrap();
+        let summary: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|finding| (finding.kind, finding.subject.as_str()))
+            .collect();
+        assert_eq!(summary, Vec::<(&str, &str)>::new());
     }
 
     #[test]

@@ -756,49 +756,40 @@ fn offline_file_mode_validates_citations_without_github_token_and_enforces_spec_
     );
 }
 
-#[test]
-fn offline_file_mode_enforces_body_length_warn_and_fail_boundaries() {
+#[rstest]
+#[case::at_warn_threshold(58_000, 0, None, None)]
+#[case::above_warn_threshold(58_001, 0, Some("draft-body-near-limit"), None)]
+#[case::at_max_limit(65_536, 0, Some("draft-body-near-limit"), None)]
+#[case::above_max_limit(65_537, 1, None, Some("draft-body-too-long"))]
+fn offline_file_mode_enforces_body_length_boundaries(
+    #[case] length: usize,
+    #[case] expected_code: i32,
+    #[case] expected_note: Option<&str>,
+    #[case] expected_error: Option<&str>,
+) {
     let (workspace, read) = repository();
     workspace.git(&["update-ref", "refs/remotes/origin/main", &read]);
     let header = listed(
         &read,
         &["The library keeps one thing. `src/lib.rs:3-5#keep`"],
     );
+    let body = format!("{header}{}", "a".repeat(length - header.chars().count()));
+    let path = format!("drafts/{length}.md");
+    workspace.write(&path, body.as_bytes());
 
-    let exact_58k = format!("{header}{}", "a".repeat(58_000 - header.chars().count()));
-    workspace.write("drafts/58k.md", exact_58k.as_bytes());
-    let at_58k = workspace.xtask(&["existing-code", "check", "--file", "drafts/58k.md"]);
-    assert_eq!(at_58k.code, 0, "{}", at_58k.stdout);
-    assert_eq!(at_58k.notes(), vec![]);
-    assert_eq!(at_58k.findings(), vec![]);
+    let outcome = workspace.xtask(&["existing-code", "check", "--file", &path]);
 
-    let over_58k = format!("{header}{}", "a".repeat(58_001 - header.chars().count()));
-    workspace.write("drafts/58k1.md", over_58k.as_bytes());
-    let warn = workspace.xtask(&["existing-code", "check", "--file", "drafts/58k1.md"]);
-    assert_eq!(warn.code, 0, "{}", warn.stdout);
-    assert_eq!(
-        warn.notes(),
-        vec![finding("draft-body-near-limit", "drafts/58k1.md")]
-    );
-    assert_eq!(warn.findings(), vec![]);
-
-    let exact_65536 = format!("{header}{}", "a".repeat(65_536 - header.chars().count()));
-    workspace.write("drafts/65536.md", exact_65536.as_bytes());
-    let at_cap = workspace.xtask(&["existing-code", "check", "--file", "drafts/65536.md"]);
-    assert_eq!(at_cap.code, 0, "{}", at_cap.stdout);
-    assert_eq!(
-        at_cap.notes(),
-        vec![finding("draft-body-near-limit", "drafts/65536.md")]
-    );
-
-    let over_cap = format!("{header}{}", "a".repeat(65_537 - header.chars().count()));
-    workspace.write("drafts/65537.md", over_cap.as_bytes());
-    let fail = workspace.xtask(&["existing-code", "check", "--file", "drafts/65537.md"]);
-    assert_eq!(fail.code, 1, "{}", fail.stdout);
-    assert_eq!(
-        fail.findings(),
-        vec![finding("draft-body-too-long", "drafts/65537.md")]
-    );
+    assert_eq!(outcome.code, expected_code, "{}", outcome.stdout);
+    let expected_notes: Vec<_> = expected_note
+        .into_iter()
+        .map(|kind| finding(kind, &path))
+        .collect();
+    let expected_errors: Vec<_> = expected_error
+        .into_iter()
+        .map(|kind| finding(kind, &path))
+        .collect();
+    assert_eq!(outcome.notes(), expected_notes);
+    assert_eq!(outcome.findings(), expected_errors);
 }
 
 #[test]

@@ -65,15 +65,27 @@ fn lookup_holder(_path: &Path) -> Option<Holder> {
 fn parse_holder_pid(proc_locks: &str, major: u64, minor: u64, ino: u64) -> Option<u32> {
     for line in proc_locks.lines() {
         let mut fields = line.split_whitespace();
-        let _ordinal = fields.next()?;
-        let kind = fields.next()?;
+        let Some(_ordinal) = fields.next() else {
+            continue;
+        };
+        let Some(kind) = fields.next() else {
+            continue;
+        };
         if kind == "->" {
             continue;
         }
-        let _mode = fields.next()?;
-        let _access = fields.next()?;
-        let pid_str = fields.next()?;
-        let dev_ino = fields.next()?;
+        let Some(_mode) = fields.next() else {
+            continue;
+        };
+        let Some(_access) = fields.next() else {
+            continue;
+        };
+        let Some(pid_str) = fields.next() else {
+            continue;
+        };
+        let Some(dev_ino) = fields.next() else {
+            continue;
+        };
         let Some((maj, min, entry_ino)) = parse_dev_ino(dev_ino) else {
             continue;
         };
@@ -117,6 +129,15 @@ mod tests {
         assert_eq!(parse_holder_pid(sample, 0x00, 0x1b, 514_820), Some(4242));
         assert_eq!(parse_holder_pid(sample, 0xfe, 0x02, 123_456), Some(7777));
         assert_eq!(parse_holder_pid(sample, 0x00, 0x1b, 999_999), None);
+    }
+
+    #[test]
+    fn skips_blank_and_short_lines_before_matching_lock_entry() {
+        let sample = "\n\
+1: FLOCK\n\
+2: POSIX ADVISORY\n\
+3: FLOCK  ADVISORY  WRITE 4242 00:1b:514820 0 EOF\n";
+        assert_eq!(parse_holder_pid(sample, 0x00, 0x1b, 514_820), Some(4242));
     }
 
     #[test]

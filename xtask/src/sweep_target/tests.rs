@@ -170,3 +170,87 @@ fn restats_recency_under_profile_lock_and_skips_freshly_touched_unit() {
     assert_eq!(results[0].0.units, 2);
     assert_eq!(results[1].0.units, 0);
 }
+
+#[test]
+fn rearm_does_not_rewind_atime_updated_between_scan_and_rearm() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_a = dir.path().join("target-a");
+    let target_b = dir.path().join("target-b");
+    let prof_a = target_a.join("debug");
+    let prof_b = target_b.join("debug");
+    let oldest_a = write_unit(&prof_a, "oldest", "0000000000000021", 90);
+    // Keep unit in target-b with old mtime, then read its fingerprint after a
+    // short tick so atime > ctime (needs_rearm() == true) at Phase 1 scan.
+    let kept_b = write_unit(&prof_b, "kept", "0000000000000022", 40);
+    let tick = Duration::from_millis(25);
+    std::thread::sleep(tick);
+    fs::read(&kept_b[0]).unwrap();
+    let scan_atime = fs::symlink_metadata(&kept_b[0])
+        .unwrap()
+        .accessed()
+        .unwrap();
+    let original_mtime = fs::symlink_metadata(&kept_b[0])
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // During Phase 2 (after Phase 1 scan, before Phase 3 rearm), simulate a
+    // concurrent read advancing kept_b's atime while preserving its old mtime.
+    let fresh_atime = SystemTime::now() + Duration::from_secs(60);
+    let recorded_fresh_atime = Cell::new(None);
+    let since = SystemTime::now() - Duration::from_hours(3);
+
+    sweep_to_line_with_free(
+        &[target_a.clone(), target_b.clone()],
+        50,
+        since,
+        &[],
+        false,
+        |_path| {
+            let gone_oldest = !oldest_a[0].exists();
+            if gone_oldest && recorded_fresh_atime.get().is_none() {
+                File::open(&kept_b[0])
+                    .unwrap()
+                    .set_times(FileTimes::new().set_accessed(fresh_atime))
+                    .unwrap();
+                let on_disk = fs::symlink_metadata(&kept_b[0])
+                    .unwrap()
+                    .accessed()
+                    .unwrap();
+                recorded_fresh_atime.set(Some(on_disk));
+            }
+            Ok(u64::from(gone_oldest) * 50)
+        },
+    )
+    .unwrap();
+
+    let expected_atime = recorded_fresh_atime
+        .get()
+        .expect("test setup must trigger concurrent atime update");
+    let after_meta = fs::symlink_metadata(&kept_b[0]).unwrap();
+    let accessed_after = after_meta.accessed().unwrap();
+    let modified_after = after_meta.modified().unwrap();
+    assert!(
+        accessed_after >= expected_atime,
+        "Phase 3 rearm rewound concurrently updated atime: scan={scan_atime:?}, expected={expected_atime:?}, after={accessed_after:?}"
+    );
+    assert_eq!(
+        modified_after, original_mtime,
+        "rearm must preserve the fingerprint's mtime"
+    );
+
+    // A subsequent sweep must still spare kept_b because its fresh atime was not rewound.
+    sweep_to_line_with_free(
+        &[target_b],
+        100,
+        SystemTime::now() - Duration::from_hours(2),
+        &[],
+        false,
+        |_path| Ok(0),
+    )
+    .unwrap();
+    assert!(
+        kept_b[0].exists(),
+        "unit whose atime was freshly updated must survive a subsequent sweep"
+    );
+}

@@ -3,7 +3,7 @@
 // `StrictStdout` reads it in Rust's tests (#361): a line that is not exactly
 // one JSON-RPC message, such as a log line on an Attached engine's stdout,
 // or that is not UTF-8, is reported as invalid, never skipped. The one
-// difference, a partial line at the end, is `readLines`'s to explain.
+// difference, a partial line at the end, is `LineDecoder`'s to explain.
 
 /** A JSON-RPC request or reply id. */
 export type MessageId = number | string;
@@ -112,7 +112,14 @@ function joined(parts: readonly Uint8Array[], last: Uint8Array): Uint8Array {
 
 /**
  * Splits UTF-8 byte chunks into strict JSON-RPC 2.0 lines synchronously,
- * avoiding per-line async generator overhead on the RPC read loop.
+ * avoiding per-line async generator overhead on the RPC read loop. Lines
+ * are split on bytes, so a character split across chunks stays whole, and
+ * each is decoded strictly. A partial line is kept as the chunks that hold
+ * it and joined once, when its line feed arrives, and only the new chunk is
+ * searched for one: reading a line costs time linear in its size, however
+ * many chunks deliver it. Unlike `StrictStdout`, a partial line at the end
+ * is dropped rather than reported: the engine stopped mid-write, and its
+ * end, with its exit status, says more than the partial line would.
  */
 export class LineDecoder {
   readonly #partial: Uint8Array[] = [];
@@ -137,28 +144,6 @@ export class LineDecoder {
       this.#partial.push(bytes.subarray(start));
     }
     return true;
-  }
-}
-
-/**
- * Each whole line the engine's bytes hold, in order, until they end. Lines
- * are split on bytes, so a character split across chunks stays whole, and
- * each is decoded strictly. A partial line is kept as the chunks that hold
- * it and joined once, when its line feed arrives, and only the new chunk is
- * searched for one: reading a line costs time linear in its size, however
- * many chunks deliver it. Unlike `StrictStdout`, a partial line at the end
- * is dropped rather than reported: the engine stopped mid-write, and its
- * end, with its exit status, says more than the partial line would.
- */
-export async function* readLines(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Line> {
-  const decoder = new LineDecoder();
-  for await (const bytes of chunks) {
-    const lines: Line[] = [];
-    decoder.push(bytes, (line) => {
-      lines.push(line);
-      return true;
-    });
-    yield* lines;
   }
 }
 

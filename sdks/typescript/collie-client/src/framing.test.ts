@@ -1,7 +1,7 @@
 // The engine's side of the framing, read from bytes split and merged as a
 // pipe delivers them.
 import { describe, expect, test, vi } from "vitest";
-import { LineDecoder, readLines, type Line } from "./framing.ts";
+import { LineDecoder, type Line } from "./framing.ts";
 
 /** A stream that delivers `chunks` as they are. */
 function delivered(...chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
@@ -16,9 +16,13 @@ function delivered(...chunks: readonly Uint8Array[]): ReadableStream<Uint8Array>
 }
 
 async function linesOf(readable: ReadableStream<Uint8Array>): Promise<Line[]> {
+  const decoder = new LineDecoder();
   const lines: Line[] = [];
-  for await (const line of readLines(readable)) {
-    lines.push(line);
+  for await (const chunk of readable) {
+    decoder.push(chunk, (line) => {
+      lines.push(line);
+      return true;
+    });
   }
   return lines;
 }

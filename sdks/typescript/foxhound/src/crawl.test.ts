@@ -16,6 +16,7 @@ import {
   DeadlineExceededError,
   LabelDuplicateError,
   LabelUnknownError,
+  PayloadInvalidError,
   RecordInvalidError,
   SettingInvalidError,
   SettingNotApplicableError,
@@ -933,6 +934,252 @@ describe("a Crawl's wiring mistakes", () => {
       expect(large.getMaxInFlight()).toBeLessThanOrEqual(256);
       // 32,000 flat ~8 KiB seeds buffered in memory would retain >256 MiB; bounded streaming stays flat (< 16 MiB).
       expect(peakRetainedDelta).toBeLessThan(16 * 1024 * 1024);
+    },
+  );
+
+  test(
+    "addSeeds streams a sync iterable through a Label payload schema in order and closes the generator on sync or async payload_invalid",
+    { tags: ["operation:run.add_seeds"] },
+    async () => {
+      // 1. Valid sync iterable across multiple batches (> SEED_BATCH_MAX = 64) delivers in exact order.
+      const validEngine = createSeedScriptedEngine(true);
+      const validFoxhound = await connectOver(validEngine.transport);
+      const validCrawl = new Crawl();
+      const validItem = validCrawl.label("item", {
+        payload: z.object({ n: z.number().int().min(1) }),
+      });
+      validCrawl.handle(validItem, async () => undefined);
+      const validRun = await validFoxhound.startCrawl(validCrawl, {
+        seeds: [seed("https://shop.test/0", validItem, { n: 1 })],
+      });
+      let validClosed = false;
+      function* genValid() {
+        try {
+          for (let i = 1; i <= 100; i += 1) {
+            yield seed(`https://shop.test/${String(i)}`, validItem, { n: i });
+          }
+        } finally {
+          validClosed = true;
+        }
+      }
+      const deliveredUrls: string[] = [];
+      for await (const ans of validRun.addSeeds(genValid())) {
+        if (ans.kind === "added") deliveredUrls.push(ans.url);
+      }
+      await validFoxhound.close();
+      expect(validClosed).toBe(true);
+      expect(deliveredUrls).toEqual(
+        Array.from({ length: 100 }, (_unused, idx) => `https://shop.test/${String(idx + 1)}`),
+      );
+
+      // 2. Sync schema rejection fails with payload_invalid, sends no $/seeds, and closes the generator early.
+      const syncBadEngine = createSeedScriptedEngine(true);
+      const syncBadFoxhound = await connectOver(syncBadEngine.transport);
+      const syncBadCrawl = new Crawl();
+      const syncBadItem = syncBadCrawl.label("item", {
+        payload: z.object({ n: z.number().int().min(1) }),
+      });
+      syncBadCrawl.handle(syncBadItem, async () => undefined);
+      const syncBadRun = await syncBadFoxhound.startCrawl(syncBadCrawl, {
+        seeds: [seed("https://shop.test/0", syncBadItem, { n: 1 })],
+      });
+      let syncBadPulled = 0;
+      let syncBadClosed = false;
+      function* genSyncBad() {
+        try {
+          for (let i = 1; i <= 100; i += 1) {
+            syncBadPulled += 1;
+            yield seed(`https://shop.test/${String(i)}`, syncBadItem, { n: i === 3 ? 0 : i });
+          }
+        } finally {
+          syncBadClosed = true;
+        }
+      }
+      const syncBadReceived: unknown[] = [];
+      const syncBadErr = await goodfetchFailure(
+        (async () => {
+          for await (const ans of syncBadRun.addSeeds(genSyncBad())) {
+            syncBadReceived.push(ans);
+          }
+        })(),
+      );
+      await syncBadFoxhound.close();
+      expect(syncBadReceived).toEqual([]);
+      expect(syncBadErr).toBeInstanceOf(PayloadInvalidError);
+      expect(syncBadErr).toMatchObject({
+        code: "payload_invalid",
+        details: { label: "item", issues: [expect.objectContaining({ path: "/n" })] },
+      });
+      expect(syncBadClosed).toBe(true);
+      expect(syncBadPulled).toBeLessThanOrEqual(64);
+      expect(protocolCounts(syncBadEngine.messages).requests).not.toContain("$/seeds");
+
+      // 3. Async schema rejection fails with payload_invalid, sends no $/seeds, and closes the generator early.
+      const asyncBadEngine = createSeedScriptedEngine(true);
+      const asyncBadFoxhound = await connectOver(asyncBadEngine.transport);
+      const asyncBadCrawl = new Crawl();
+      const asyncBadItem = asyncBadCrawl.label("item", {
+        payload: z.object({ n: z.number().int().min(1) }).refine(
+          async (value) => {
+            await Promise.resolve();
+            return value.n <= 2;
+          },
+          { message: "must be at most 2" },
+        ),
+      });
+      asyncBadCrawl.handle(asyncBadItem, async () => undefined);
+      const asyncBadRun = await asyncBadFoxhound.startCrawl(asyncBadCrawl, {
+        seeds: [seed("https://shop.test/0", asyncBadItem, { n: 1 })],
+      });
+      let asyncBadPulled = 0;
+      let asyncBadClosed = false;
+      function* genAsyncBad() {
+        try {
+          for (let i = 1; i <= 100; i += 1) {
+            asyncBadPulled += 1;
+            yield seed(`https://shop.test/${String(i)}`, asyncBadItem, { n: i });
+          }
+        } finally {
+          asyncBadClosed = true;
+        }
+      }
+      const asyncBadReceived: unknown[] = [];
+      const asyncBadErr = await goodfetchFailure(
+        (async () => {
+          for await (const ans of asyncBadRun.addSeeds(genAsyncBad())) {
+            asyncBadReceived.push(ans);
+          }
+        })(),
+      );
+      await asyncBadFoxhound.close();
+      expect(asyncBadReceived).toEqual([]);
+      expect(asyncBadErr).toBeInstanceOf(PayloadInvalidError);
+      expect(asyncBadErr).toMatchObject({
+        code: "payload_invalid",
+        details: {
+          label: "item",
+          issues: [expect.objectContaining({ message: "must be at most 2" })],
+        },
+      });
+      expect(asyncBadClosed).toBe(true);
+      expect(asyncBadPulled).toBeLessThanOrEqual(64);
+      expect(protocolCounts(asyncBadEngine.messages).requests).not.toContain("$/seeds");
+    },
+  );
+
+  test(
+    "addSeeds aborts cleanly without sending a partial batch when a sync generator throws mid-batch",
+    { tags: ["operation:run.add_seeds"] },
+    async () => {
+      const engine = createSeedScriptedEngine(true);
+      const foxhound = await connectOver(engine.transport);
+      const c = new Crawl();
+      const page = c.label("page");
+      c.handle(page, async () => undefined);
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://shop.test/0", page)],
+      });
+      const boom = new Error("sync seed source boom");
+      let closed = false;
+      function* genThrow() {
+        try {
+          yield seed("https://shop.test/1", page);
+          yield seed("https://shop.test/2", page);
+          throw boom;
+        } finally {
+          closed = true;
+        }
+      }
+      const received: unknown[] = [];
+      let caught: unknown;
+      try {
+        for await (const ans of run.addSeeds(genThrow())) {
+          received.push(ans);
+        }
+      } catch (error) {
+        caught = error;
+      }
+      await foxhound.close();
+      expect(received).toEqual([]);
+      expect(caught).toBe(boom);
+      expect(closed).toBe(true);
+      expect(protocolCounts(engine.messages).requests).not.toContain("$/seeds");
+    },
+  );
+
+  test(
+    "addSeeds rejects a seed for an undeclared Label with label_unknown, sends nothing, and closes the generator",
+    { tags: ["operation:run.add_seeds", "error:label_unknown"] },
+    async () => {
+      const otherLabel = new Crawl().label("other");
+
+      // 1. Single-element array `[seedWithUnknownLabel]`.
+      const arrayEngine = createSeedScriptedEngine(true);
+      const arrayFoxhound = await connectOver(arrayEngine.transport);
+      const arrayCrawl = new Crawl();
+      const arrayPage = arrayCrawl.label("page");
+      arrayCrawl.handle(arrayPage, async () => undefined);
+      const arrayRun = await arrayFoxhound.startCrawl(arrayCrawl, {
+        seeds: [seed("https://shop.test/0", arrayPage)],
+      });
+      const arrayReceived: unknown[] = [];
+      const arrayErr = await goodfetchFailure(
+        (async () => {
+          for await (const ans of arrayRun.addSeeds([seed("https://shop.test/bad", otherLabel)])) {
+            arrayReceived.push(ans);
+          }
+        })(),
+      );
+      await arrayFoxhound.close();
+      expect(arrayReceived).toEqual([]);
+      expect(arrayErr).toBeInstanceOf(LabelUnknownError);
+      expect(arrayErr).toMatchObject({
+        code: "label_unknown",
+        details: { label: "other", declared: ["page"] },
+      });
+      expect(protocolCounts(arrayEngine.messages).requests).not.toContain("$/seeds");
+
+      // 2. Sync generator with an unknown-label seed closes early and sends nothing.
+      const genEngine = createSeedScriptedEngine(true);
+      const genFoxhound = await connectOver(genEngine.transport);
+      const genCrawl = new Crawl();
+      const genPage = genCrawl.label("page");
+      genCrawl.handle(genPage, async () => undefined);
+      const genRun = await genFoxhound.startCrawl(genCrawl, {
+        seeds: [seed("https://shop.test/0", genPage)],
+      });
+      let pulled = 0;
+      let closed = false;
+      function* genUnknown() {
+        try {
+          pulled += 1;
+          yield seed("https://shop.test/bad", otherLabel);
+          for (let i = 2; i <= 100; i += 1) {
+            pulled += 1;
+            yield seed(`https://shop.test/${String(i)}`, genPage);
+          }
+        } finally {
+          closed = true;
+        }
+      }
+      const genReceived: unknown[] = [];
+      const genErr = await goodfetchFailure(
+        (async () => {
+          for await (const ans of genRun.addSeeds(genUnknown())) {
+            genReceived.push(ans);
+          }
+        })(),
+      );
+      await genFoxhound.close();
+      expect(genReceived).toEqual([]);
+      expect(genErr).toBeInstanceOf(LabelUnknownError);
+      expect(genErr).toMatchObject({
+        code: "label_unknown",
+        details: { label: "other", declared: ["page"] },
+      });
+      expect(closed).toBe(true);
+      expect(pulled).toBeLessThanOrEqual(64);
+      expect(protocolCounts(genEngine.messages).requests).not.toContain("$/seeds");
     },
   );
 

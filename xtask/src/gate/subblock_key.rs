@@ -2007,7 +2007,41 @@ fn hash_playwright_subblock(
     hash_non_rust_member_closure(ctx, hasher, package, "ts:", ".spec.")?;
 
     if package.map(strip_runner_prefix) == Some("website") {
-        if spec.docs_site_prebuilt != Some(false) {
+        if spec.docs_site_prebuilt == Some(false) {
+            // L-09: When `target/docs-site/build` is absent at latch (`prebuilt=0`),
+            // `website/tests/build.setup.ts` builds the docs site from scratch via
+            // `xtask docs-site render` and `pnpm --filter @goodfetch/website run build`.
+            // Hash those build sources (with a narrow v2 tag) so stale `prebuilt=0`
+            // entries cannot falsely hit after edits to `docs/`, `xtask/`, owned
+            // SDK `README.md`s, or `target/docs-samples/manifest.json`.
+            hash_field(hasher, "docs_site_build_sources", "v2");
+            for path in ctx.workspace.job_input_paths(Job::Docs) {
+                hash_tree_path(hasher, "docs_site_src", ctx.tree_index, &path);
+            }
+            let xtask_crates = ctx.workspace.transitive_dependency_crates("xtask");
+            if xtask_crates.is_empty() {
+                hash_crate_folder(hasher, "docs_site_xtask", ctx.tree_index, "xtask", false);
+            } else {
+                for krate in &xtask_crates {
+                    if let Some(folder) = ctx.workspace.folder(krate) {
+                        let include_tests = ctx.tests_read_elsewhere.contains(krate);
+                        hash_crate_folder(
+                            hasher,
+                            "docs_site_xtask",
+                            ctx.tree_index,
+                            &folder,
+                            include_tests,
+                        );
+                    }
+                }
+            }
+            let manifest_digest = resolve_file_digest(
+                ctx.root,
+                "target/docs-samples/manifest.json",
+                ctx.docs_samples_manifest_digest,
+            )?;
+            hash_field(hasher, "docs_samples_manifest", &manifest_digest);
+        } else {
             let build_digest = match ctx.docs_site_build_digest {
                 Some(digest) => digest.to_owned(),
                 None => digest_directory_if_present(&ctx.root.join("target/docs-site/build"))?,
@@ -4756,6 +4790,109 @@ edition = "2021"
         assert_ne!(
             k_true_v1, k_true_v2,
             "docs_site_prebuilt=true must still hash target/docs-site/build"
+        );
+    }
+
+    #[test]
+    fn playwright_website_not_prebuilt_hashes_docs_xtask_readmes_and_manifest() {
+        let (dir, workspace, _, _, _) = make_fixture_repo();
+        let root = dir.path();
+        let rust_inputs = write_complete_dep_info(root, None);
+        let empty = BTreeSet::new();
+
+        write(root, "docs/guide.md", "# v1\n");
+        write(root, "xtask/src/docs_site.rs", "pub fn render() {}\n");
+        write(root, "xtask/tests/unit.rs", "#[test] fn t() {}\n");
+        write(root, "packages/py-pkg/README.md", "# py v1\n");
+        write(root, "target/docs-samples/manifest.json", r#"{"v":1}"#);
+        let snap1 = commit_all(root, "seed docs site build inputs");
+
+        let base_spec = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Playwright {
+                package: Some("website".to_owned()),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
+            docs_samples_expected_products: None,
+            docs_axe_separate: Some("1".to_owned()),
+            docs_links_separate: Some("1".to_owned()),
+            docs_site_prebuilt: None,
+        };
+        let prebuilt_false = base_spec.clone().with_docs_site_prebuilt(Some(false));
+        let prebuilt_true = base_spec.with_docs_site_prebuilt(Some(true));
+
+        let key_at = |snap: &(String, String, GitTreeIndex), spec: &SubblockSpec| {
+            let mut ctx = make_ctx(
+                root,
+                &snap.0,
+                &snap.1,
+                &snap.2,
+                &workspace,
+                Some(&rust_inputs),
+                &empty,
+            );
+            ctx.docs_samples_manifest_digest = None;
+            compute_subblock_key(&ctx, spec).unwrap()
+        };
+
+        let k_false_v1 = key_at(&snap1, &prebuilt_false);
+        let k_true_v1 = key_at(&snap1, &prebuilt_true);
+
+        // 1. Editing `docs/` invalidates `docs_site_prebuilt=false` without perturbing `prebuilt=true`.
+        write(root, "docs/guide.md", "# v2\n");
+        let snap_docs = commit_all(root, "edit docs");
+        let k_docs = key_at(&snap_docs, &prebuilt_false);
+        assert_ne!(
+            k_false_v1, k_docs,
+            "docs/ edit must invalidate playwright:website when docs_site_prebuilt=false"
+        );
+        assert_eq!(
+            k_true_v1,
+            key_at(&snap_docs, &prebuilt_true),
+            "docs/ edit must not perturb playwright:website when docs_site_prebuilt=true (uses built dir)"
+        );
+
+        // 2. Editing `xtask/src/` invalidates `docs_site_prebuilt=false`, while `xtask/tests/` does not.
+        write(root, "xtask/tests/unit.rs", "#[test] fn t2() {}\n");
+        let snap_xtest = commit_all(root, "edit xtask test");
+        assert_eq!(
+            k_docs,
+            key_at(&snap_xtest, &prebuilt_false),
+            "xtask/tests/ edit should not invalidate playwright:website when docs_site_prebuilt=false"
+        );
+        write(
+            root,
+            "xtask/src/docs_site.rs",
+            "pub fn render() { let _ = 1; }\n",
+        );
+        let snap_xsrc = commit_all(root, "edit xtask src");
+        let k_xsrc = key_at(&snap_xsrc, &prebuilt_false);
+        assert_ne!(
+            k_docs, k_xsrc,
+            "xtask/src/ edit must invalidate playwright:website when docs_site_prebuilt=false"
+        );
+
+        // 3. Editing an owned Python package README (`Job::Docs` input) invalidates `docs_site_prebuilt=false`.
+        write(root, "packages/py-pkg/README.md", "# py v2\n");
+        let snap_readme = commit_all(root, "edit py README");
+        let k_readme = key_at(&snap_readme, &prebuilt_false);
+        assert_ne!(
+            k_xsrc, k_readme,
+            "owned Python SDK README.md edit must invalidate playwright:website when docs_site_prebuilt=false"
+        );
+
+        // 4. Editing `target/docs-samples/manifest.json` invalidates `docs_site_prebuilt=false`.
+        write(root, "target/docs-samples/manifest.json", r#"{"v":2}"#);
+        assert_ne!(
+            k_readme,
+            key_at(&snap_readme, &prebuilt_false),
+            "target/docs-samples/manifest.json edit must invalidate playwright:website when docs_site_prebuilt=false"
         );
     }
 

@@ -1125,9 +1125,10 @@ impl ProcessStepExecutor {
                 expected_docs_products(suite_args).to_owned(),
             ),
         ];
-        if docs_site_prebuilt {
-            env.push(("GOODFETCH_DOCS_SITE_PREBUILT", "1".to_owned()));
-        }
+        env.push((
+            "GOODFETCH_DOCS_SITE_PREBUILT",
+            if docs_site_prebuilt { "1" } else { "0" }.to_owned(),
+        ));
         if step_name == "t2-suite" {
             env.push(("GOODFETCH_TEST_KEEP_GOING", "1".to_owned()));
             self.t2_flags.append_t2_env_static(&mut env);
@@ -4496,9 +4497,10 @@ fn build_non_rust_extra_env(
     ));
     sub_extra.push(("GOODFETCH_DOCS_AXE_SEPARATE".to_owned(), "1".to_owned()));
     sub_extra.push(("GOODFETCH_DOCS_LINKS_SEPARATE".to_owned(), "1".to_owned()));
-    if docs_site_prebuilt {
-        sub_extra.push(("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "1".to_owned()));
-    }
+    sub_extra.push((
+        "GOODFETCH_DOCS_SITE_PREBUILT".to_owned(),
+        if docs_site_prebuilt { "1" } else { "0" }.to_owned(),
+    ));
     sub_extra
 }
 
@@ -9431,6 +9433,33 @@ mod tests {
         assert_eq!(
             standard_step_args(&quick_req, ""),
             vec!["test", "quick", "--shuffled-all", "goodfetch-core"]
+        );
+    }
+
+    #[test]
+    fn non_rust_and_unplanned_env_emit_explicit_docs_site_prebuilt_zero_when_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let step_evidence_dirs = Arc::new(Mutex::new(Vec::new()));
+        let paths = ChunkedPaths {
+            t2_junit_dir: dir.path(),
+            t2_refs_dir: dir.path(),
+            t2_metadata_dir: dir.path(),
+            docs_counts_dir: dir.path(),
+            docs_run_id: "run-1",
+            quarantine_file: dir.path(),
+            tools_manifest: dir.path(),
+            step_evidence_dirs: &step_evidence_dirs,
+        };
+
+        let env_false = build_non_rust_extra_env(&[], &paths, false);
+        assert!(
+            env_false.contains(&("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "0".to_owned())),
+            "build_non_rust_extra_env(..., false) must explicitly emit GOODFETCH_DOCS_SITE_PREBUILT=0: {env_false:?}"
+        );
+        let env_true = build_non_rust_extra_env(&[], &paths, true);
+        assert!(
+            env_true.contains(&("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "1".to_owned())),
+            "build_non_rust_extra_env(..., true) must emit GOODFETCH_DOCS_SITE_PREBUILT=1: {env_true:?}"
         );
     }
 }

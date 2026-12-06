@@ -1594,7 +1594,12 @@ case "${1:-}" in
               printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n'
             fi
             ;;
-          phase-record) printf 'recorded=true\n' ;;
+          phase-record)
+            if [[ -n ${TEST_XTASK_PHASE_RECORD_LOG:-} ]]; then
+              printf '%s\n' "$*" >>"$TEST_XTASK_PHASE_RECORD_LOG"
+            fi
+            printf 'recorded=true\n'
+            ;;
           verify-journeys | verify-conformance)
             if [[ -n ${TEST_XTASK_VERIFY_LOG:-} ]]; then
               printf '%s\n' "$*" >>"$TEST_XTASK_VERIFY_LOG"
@@ -1603,6 +1608,12 @@ case "${1:-}" in
         esac
         ;;
     esac
+    ;;
+  docs-samples)
+    if [[ ${2:-} == check && ${TEST_FAIL_DOCS_SAMPLES_CHECK:-0} == 1 ]]; then
+      echo "simulated docs-samples check failure" >&2
+      exit 1
+    fi
     ;;
   test-tiers)
     if [[ ${2:-} == --print-filter && ${3:-} == container ]]; then
@@ -1647,6 +1658,12 @@ case "${{1:-}}" in
   _test-tools)
     mkdir -p target
     printf '{{}}\n' > target/test-tools.json
+    ;;
+  docs-site-build)
+    if [[ ${{TEST_FAIL_DOCS_SITE_BUILD:-0}} == 1 ]]; then
+      echo "simulated docs-site-build failure" >&2
+      exit 1
+    fi
     ;;
 esac
 if [[ ${{TEST_MUTATE_CGROUP_ON_TS_PYTHON:-0}} == 1 && -n ${{GOODFETCH_GATE_CGROUP_DIR:-}} && " $* " == *" --vitest-only "* ]]; then
@@ -2584,5 +2601,84 @@ fn formal_simulation_forwards_quarantine_skips_from_env_file() {
             .lines()
             .all(|line| line.contains("-- --skip simulation::quarantined_case")),
         "every simulation seed must receive quarantine skip args:\n{logged}"
+    );
+}
+
+#[test]
+fn t3_ts_python_docs_samples_check_failure_blocks_l1_promotion() {
+    let fx = setup_t3_harness_fixture();
+    let record_log = fx.root.join("phase-record.log");
+    let manifest_dir = fx.root.join("target/docs-samples");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::write(manifest_dir.join("manifest.json"), "{}\n").unwrap();
+
+    let run_phase = |extra_env: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&record_log);
+        let mut cmd = Command::new("bash");
+        for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
+            cmd.env_remove(key);
+        }
+        for (key, _) in std::env::vars() {
+            if key.starts_with("GOODFETCH_")
+                || key.starts_with("NEXTEST_")
+                || key.starts_with("INSTA_")
+            {
+                cmd.env_remove(&key);
+            }
+        }
+        cmd.current_dir(&fx.root)
+            .args([
+                "ci/t3-run.sh",
+                "--run-phase",
+                "ts-python",
+                "--allow-non-main",
+                "--records",
+            ])
+            .arg(&fx.records)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+            .env("GOODFETCH_T3_TIMINGS_FILE", &fx.timings)
+            .env("GOODFETCH_XTASK_BIN", &fx.stand_in_xtask)
+            .env("JUST", &fx.stand_in_just)
+            .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.stand_in_nextest)
+            .env("GOODFETCH_GATE_RUNTIME_T3_CORES", "4")
+            .env("TEST_XTASK_PHASE_RECORD_LOG", &record_log);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. When all three runners pass (`0`) and `docs-samples check` fails with
+    //    `ds_rc=1`, `ts-python` must still return `1` while passing a fatal
+    //    exit status (`2`) to `phase-record` so L1 does not promote passing
+    //    packages and allow the next run to reuse & skip `docs-samples check`.
+    let out = run_phase(&[("TEST_FAIL_DOCS_SAMPLES_CHECK", "1")]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ts-python must still return status 1 when docs-samples check exits 1:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded = std::fs::read_to_string(&record_log).unwrap();
+    assert!(
+        recorded.contains("--phase ts-python --exit-status 2 "),
+        "ds_rc=1 must pass non-promotable --exit-status 2 to phase-record:\n{recorded}"
+    );
+
+    // 2. When `docs-site-build` fails before runners/docs-samples run, `set -u`
+    //    must not abort on an unset `ds_rc`, and status 1 is preserved.
+    let build_fail = run_phase(&[("TEST_FAIL_DOCS_SITE_BUILD", "1")]);
+    assert_eq!(
+        build_fail.status.code(),
+        Some(1),
+        "docs-site-build failure must exit cleanly with status 1 (no unbound ds_rc):\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_fail.stdout),
+        String::from_utf8_lossy(&build_fail.stderr)
+    );
+    let recorded_build_fail = std::fs::read_to_string(&record_log).unwrap();
+    assert!(
+        recorded_build_fail.contains("--phase ts-python --exit-status 1 "),
+        "docs-site-build failure should record status 1 without ds_rc override:\n{recorded_build_fail}"
     );
 }

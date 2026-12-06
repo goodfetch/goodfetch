@@ -1,0 +1,65 @@
+#:schema ./journey.schema.json
+# Golden scenario 05, area 6's Foxhound spec (#582, ticket #1041).
+id = "J-166"
+title = "Crawl two kinds of page into a typed, keyed Dataset and read why each failed or was skipped"
+goal = """
+A crawl developer crawls Proving ground catalog listing and product pages with \
+typed Labels into a typed, keyed Dataset, exports the Dataset, and reads why \
+each failure or skip happened. A 404 MUST fail at once with `response_not_ok`, \
+a 500 MUST fail after its retries with `response_unavailable`, a 429 MUST back \
+off its domain with `progress().waiting` naming `backoff`, a missing field \
+MUST end `skipped` with `handler`, a bad Payload MUST be refused at enqueue \
+with `payload_invalid`, an off-site link MUST be answered `out_of_scope`, a \
+duplicate product MUST be answered `duplicate` and commit one Record, an \
+unwritable Export path MUST raise `path_not_writable` leaving no partial file, \
+and a crawl of nothing MUST report `nothingDone` (ADRs 0063, 0075, 0082, 0093, \
+0102, 0103, 0116, 0117, 0120)."""
+area = 6
+product = "foxhound"
+status = "active"
+covers = [
+  "story:6-224",
+  "story:6-231",
+  "story:6-232",
+  "story:6-276",
+  "row:CO-05",
+  "row:CO-25",
+  "row:CO-27",
+  "row:rel-incorrect-incomplete",
+  "row:silent-false-success",
+]
+
+[proving_ground]
+seed = 166
+
+[surfaces]
+sdk-rust = "M2"
+sdk-typescript = "M2"
+sdk-python = "M2"
+
+[[steps]]
+text = "Crawl Proving ground catalog listing and product pages into a typed, keyed Dataset while exercising 404, 500, 429 backoff, missing-field skip, invalid Payload, off-site link and duplicate checks"
+
+[[steps]]
+text = "Export the Dataset to a valid file and attempt to save it to an unwritable path"
+
+[[steps]]
+text = "Run a crawl whose seed cannot be handled and read its report"
+
+[[expect]]
+text = "All catalog listing products commit once into the typed, keyed Dataset with the duplicate link answered `duplicate` and producing a single Record"
+
+[[expect]]
+text = "The 404 page fails at once with `response_not_ok`, and the 500 page fails after its retries with `response_unavailable`"
+
+[[expect]]
+text = "The 429 page backs off its domain with `progress().waiting` naming `backoff`"
+
+[[expect]]
+text = "The missing-field page ends `skipped` with reason `handler`, the bad Payload is refused with `payload_invalid` at enqueue, and the off-site link is answered `out_of_scope`"
+
+[[expect]]
+text = "Export writes the Dataset whole to a valid path, and an unwritable Export path raises `path_not_writable` leaving no partial file"
+
+[[expect]]
+text = "The crawl of nothing reports `nothingDone`"

@@ -2011,9 +2011,15 @@ fn record_non_crate_package_spec(
 ) -> Result<(usize, usize, usize)> {
     let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
     if let Some(docs) = pkg_xmls {
+        let mut suite_level_failure = false;
+        for doc in docs {
+            if junit::has_suite_level_failure(doc)? {
+                suite_level_failure = true;
+            }
+        }
         let combined_xml = combine_junit_docs(runner.as_str(), docs)?;
         let cases = junit::test_case_outcomes(runner.as_str(), &combined_xml)?;
-        let pkg_failed = cases.iter().any(|c| c.ending == Ending::Failed);
+        let pkg_failed = suite_level_failure || cases.iter().any(|c| c.ending == Ending::Failed);
         let pkg_exit =
             non_crate_package_exit(pkg_failed, args.phase, args.exit_status, args.interrupted);
         let stage_dir = tempfile::tempdir().context("creating per-package JUnit stage dir")?;
@@ -2889,5 +2895,183 @@ mod tests {
         assert_eq!(nextest_restore_seen, vec![true, true, true]);
         assert_eq!(totals.restored_junit_files, 2);
         assert!(dir_nextest.path().join("reused/sub/nextest.xml").is_file());
+    }
+
+    fn test_phase_record_args(
+        records: &Path,
+        junit_dir: &Path,
+        head: &str,
+        host_fp: &str,
+        exit_status: i32,
+    ) -> PhaseRecordArguments {
+        PhaseRecordArguments {
+            records: records.to_path_buf(),
+            key: None,
+            head: Some(head.to_owned()),
+            phase: DeterministicPhase::TsPython,
+            exit_status,
+            interrupted: false,
+            host: Some(host_fp.to_owned()),
+            environment: String::new(),
+            target_dir: None,
+            order_seed: None,
+            stress_base: None,
+            crates: None,
+            targets: None,
+            now: Some(1_800_000_000),
+            no_resume: false,
+            junit_dir: Some(junit_dir.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn empty_failure_testsuite_blocks_l1_promotion_and_records_failed_l2_attempt() {
+        use crate::gate::subblock_key::{ComputedSubblockKey, ContentKey, SubblockId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let computed = ComputedSubblockKey {
+            subblock_id: SubblockId::parse("t3-pytest::unowned").expect("subblock id"),
+            content_key: ContentKey::parse(
+                "4444444444444444444444444444444444444444444444444444444444444444",
+            )
+            .expect("content key"),
+            pinned_to_tree: false,
+            pin_reason: None,
+        };
+        let fail_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 1);
+        let empty_fail_xml = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            "\n<testsuites name=\"pytest tests\">\n",
+            r#"  <testsuite name="pytest" errors="0" failures="1" skipped="0" tests="0" time="0.0"></testsuite>"#,
+            "\n</testsuites>\n",
+        )
+        .to_owned();
+        let docs = vec![empty_fail_xml.clone()];
+
+        let (l1_recorded, l2_recorded, ftp) = record_non_crate_package_spec(
+            JournalRunner::Pytest,
+            Some(&docs),
+            true,
+            &computed,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &fail_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_000,
+            Some(&junit_dir),
+        )
+        .expect("record empty failure testsuite");
+        assert_eq!(l1_recorded, 0);
+        assert_eq!(l2_recorded, 1);
+        assert_eq!(ftp, 0);
+
+        let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())
+            .expect("jkey");
+        let journal = l2_store.read_strict(&key, &jkey).expect("journal recorded");
+        assert_eq!(journal.attempts.len(), 1);
+        assert_eq!(journal.attempts[0].exit_status, 1);
+        assert!(!journal.allows_l1_promotion());
+
+        // Subsequent clean run with `pkg_xmls = None` must still be blocked by L2 journal.
+        let clean_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
+        let (l1_after, _, _) = record_non_crate_package_spec(
+            JournalRunner::Pytest,
+            None,
+            true,
+            &computed,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &clean_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_100,
+            Some(&junit_dir),
+        )
+        .expect("subsequent clean pass");
+        assert_eq!(l1_after, 0);
+    }
+
+    #[test]
+    fn multi_doc_empty_failure_testsuite_blocks_l1_promotion() {
+        use crate::gate::subblock_key::{ComputedSubblockKey, ContentKey, SubblockId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let fail_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 1);
+        let computed_multi = ComputedSubblockKey {
+            subblock_id: SubblockId::parse("t3-pytest:pkg-multi").expect("subblock id"),
+            content_key: ContentKey::parse(
+                "5555555555555555555555555555555555555555555555555555555555555555",
+            )
+            .expect("content key"),
+            pinned_to_tree: false,
+            pin_reason: None,
+        };
+        let passing_doc = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            "\n<testsuites name=\"pytest tests\">\n",
+            r#"  <testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1" time="0.1">"#,
+            "\n    <testcase classname=\"tests.test_ok\" name=\"test_ok\" time=\"0.1\"/>\n",
+            "  </testsuite>\n</testsuites>\n",
+        )
+        .to_owned();
+        let empty_fail_xml = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            "\n<testsuites name=\"pytest tests\">\n",
+            r#"  <testsuite name="pytest" errors="0" failures="1" skipped="0" tests="0" time="0.0"></testsuite>"#,
+            "\n</testsuites>\n",
+        )
+        .to_owned();
+        let multi_docs = vec![passing_doc, empty_fail_xml];
+        let (l1_multi, l2_multi, _) = record_non_crate_package_spec(
+            JournalRunner::Pytest,
+            Some(&multi_docs),
+            true,
+            &computed_multi,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &fail_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_200,
+            Some(&junit_dir),
+        )
+        .expect("record multi-doc empty failure testsuite");
+        assert_eq!(l1_multi, 0);
+        assert_eq!(l2_multi, 1);
     }
 }

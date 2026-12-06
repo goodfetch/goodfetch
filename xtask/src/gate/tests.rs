@@ -5700,6 +5700,66 @@ fn t3_n06_fail_closed_ingest_and_d7_checkpoint_env() {
     assert_d7_checkpoint_env(&fx.work, &fx.base_sha);
 }
 
+#[cfg(unix)]
+#[test]
+fn t3_realized_fuzz_target_seconds_matches_fuzz_nightly_deep_budget() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let mut cmd = std::process::Command::new("bash");
+    strip_ambient_t3_env(&mut cmd);
+    let out = cmd
+        .current_dir(repo_root)
+        .args([
+            "-c",
+            r#"
+            set -euo pipefail
+            fuzz_mode="deep"
+            perf_mode="full"
+            commit="0000000000000000000000000000000000000000"
+            last_green=""
+            gate_vars="GOOS=linux"
+            eval "$(awk '/^checkpoint_name_for_phase\(\)/,/^checkpoint_check\(\)/' ci/t3-run.sh | sed '$d')"
+            printf 'default=%s\n' "$(realized_fuzz_target_seconds)"
+            printf '7200=%s\n' "$(GOODFETCH_FUZZ_SECONDS=7200 realized_fuzz_target_seconds)"
+            printf '20=%s\n' "$(GOODFETCH_FUZZ_SECONDS=20 realized_fuzz_target_seconds)"
+            printf '16c=%s\n' "$(gate_cores=16 realized_fuzz_target_seconds)"
+            printf '16c_override=%s\n' "$(GOODFETCH_FUZZ_CORES=16 realized_fuzz_target_seconds)"
+            printf 'share0=%s\n' "$(GOODFETCH_FUZZ_SECONDS=1 realized_fuzz_target_seconds)"
+            printf 'invalid=%s\n' "$(GOODFETCH_FUZZ_SECONDS=abc realized_fuzz_target_seconds)"
+            printf 'target=%s\n' "$(GOODFETCH_FUZZ_SECONDS=7200 GOODFETCH_FUZZ_TARGET_SECONDS=2400 realized_fuzz_target_seconds)"
+            printf 'checkpoint=%s\n' "$(GOODFETCH_FUZZ_TARGET_SECONDS=2400 GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS=900 realized_fuzz_target_seconds)"
+            printf 'real_root_16c=%s\n' "$(root="$PWD" gate_cores=16 realized_fuzz_target_seconds)"
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "realized_fuzz_target_seconds probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for expected in [
+        "default=1800",
+        "7200=3600",
+        "20=10",
+        "16c=1200",
+        "16c_override=1200",
+        "share0=0",
+        "invalid=abc",
+        "target=2400",
+        "checkpoint=900",
+        "real_root_16c=1200",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "expected `{expected}` in realized_fuzz_target_seconds output:\n{stdout}"
+        );
+    }
+}
+
 /// Proof #6 (`N-06`): missing `/dev/fuse` in Linux `quiet-window` fails closed
 /// without `--allow-partial`; with `--allow-partial` it skips cleanly and refuses
 /// `record-green`.

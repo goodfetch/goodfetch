@@ -156,12 +156,15 @@ async function serveRun(runId: string): Promise<void> {
 
   stopController = new AbortController();
   const serving = calls.call("crawl.serve", { runId }, { signal: stopController.signal });
-  await sendToParent({ type: "ready", pid: process.pid });
-
+  // Attach a rejection handler synchronously before awaiting `sendToParent` so an
+  // early abort, cancellation, or transport close cannot trigger `ERR_UNHANDLED_REJECTION`
+  // while the ready IPC handshake is in flight.
+  void serving.catch(() => undefined);
   try {
+    await sendToParent({ type: "ready", pid: process.pid });
     await serving;
   } catch {
-    // Run ended, cancelled, or engine stopped.
+    // Run ended, cancelled, engine stopped, or parent IPC send failed.
   }
   await shutdown();
 }

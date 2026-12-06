@@ -1265,10 +1265,42 @@ realized_fuzz_target_seconds() {
     printf '%s\n' "$GOODFETCH_FUZZ_TARGET_SECONDS"
   elif [[ $fuzz_mode == quick ]]; then
     printf '600\n'
-  elif [[ -n ${GOODFETCH_FUZZ_SECONDS:-} ]]; then
-    printf '%s\n' "$GOODFETCH_FUZZ_SECONDS"
   else
-    printf '1800\n'
+    # Keep self-contained (unit tests `eval` `checkpoint_name_for_phase..checkpoint_check`
+    # with `root`/`gate_cores` unset) and match `ci/fuzz-nightly.sh` deep-mode
+    # budget: `share = total / ceil(count / cpus)`.
+    local total=${GOODFETCH_FUZZ_SECONDS:-3600}
+    if [[ ! $total =~ ^[1-9][0-9]*$ ]]; then
+      printf '%s\n' "$total"
+      return 0
+    fi
+    local cpus=${GOODFETCH_FUZZ_CORES:-${gate_cores:-32}}
+    if [[ ! $cpus =~ ^[1-9][0-9]*$ ]]; then
+      cpus=32
+    fi
+    local target_count=0 manifest name
+    if [[ -n ${root:-} ]] && git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      while IFS= read -r manifest; do
+        [[ -f "$root/$manifest" ]] || continue
+        grep -q '^cargo-fuzz = true' "$root/$manifest" || continue
+        while IFS= read -r name; do
+          if [[ -n $name ]]; then
+            target_count=$((target_count + 1))
+          fi
+        done < <(awk '/^\[\[bin\]\]/ { bin = 1; next } /^\[/ { bin = 0 }
+          bin && /^name *= *"/ { sub(/^name *= *"/, ""); sub(/".*/, ""); print }' "$root/$manifest")
+      done < <(git -C "$root" ls-files -- 'fuzz/Cargo.toml' '*/fuzz/Cargo.toml')
+    fi
+    if ((target_count == 0)); then
+      target_count=33
+    fi
+    local rounds=$(((target_count + cpus - 1) / cpus))
+    local share=$((total / rounds))
+    if ((share >= 1)); then
+      printf '%s\n' "$share"
+    else
+      printf '0\n'
+    fi
   fi
 }
 
@@ -1586,6 +1618,7 @@ run_ts_python() {
   fi
 
   local status=0
+  local ds_rc=0
   local runner_budget
   runner_budget=$(phase_timeout_seconds "ts-python")
 
@@ -1712,14 +1745,21 @@ run_ts_python() {
         fi
       done
       docs_check_args+=(--expected-runner vitest --expected-runner pytest)
-      local ds_rc=0
+      ds_rc=0
       t3_run_cmd 300 "$GOODFETCH_XTASK_BIN" "${docs_check_args[@]}" || ds_rc=$?
       status=$(t3_combine_runner_exit "$status" "$ds_rc")
     fi
   fi
 
   snapshot_phase_junit "ts-python"
-  record_t3_phase "ts-python" "$status" "$dest"
+  local record_status=$status
+  if ((ds_rc != 0)); then
+    # L-05: A failing `docs-samples check` (typically exit 1) must never pass a
+    # promotable test-failure code to `phase-record`, or passing SDK packages
+    # would enter signed L1 and let the next run reuse & skip the check.
+    record_status=$(t3_combine_runner_exit "$status" 2)
+  fi
+  record_t3_phase "ts-python" "$record_status" "$dest"
   return "$status"
 }
 

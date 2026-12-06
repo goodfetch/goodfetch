@@ -302,6 +302,49 @@ pub(crate) fn test_case_outcomes(runner: &str, text: &str) -> Result<Vec<TestCas
     Ok(cases)
 }
 
+/// Returns `true` when any `<testsuites>` or `<testsuite>` element declares a
+/// non-zero `failures` or `errors` attribute. Used alongside
+/// [`test_case_outcomes`] so suite-level runner failures with zero `<testcase>`
+/// children (e.g. pytest fatal startup/collection errors) are never mistaken
+/// for passing runs.
+pub(crate) fn has_suite_level_failure(text: &str) -> Result<bool> {
+    let mut reader = Reader::from_str(text);
+    let mut has_suite = false;
+    let mut failed = false;
+    let mut depth = 0_usize;
+    loop {
+        let event = reader.read_event().context("parsing the JUnit XML")?;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match event {
+            Event::Start(element) | Event::Empty(element)
+                if matches!(element.local_name().as_ref(), b"testsuite" | b"testsuites") =>
+            {
+                has_suite = true;
+                for attr_name in ["failures", "errors"] {
+                    if let Some(raw) = attribute(&element, attr_name)?
+                        && raw.trim().parse::<usize>().unwrap_or(0) > 0
+                    {
+                        failed = true;
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        bail!("the file ends inside an element");
+    }
+    if !has_suite {
+        bail!("the file holds no <testsuites> or <testsuite> element");
+    }
+    Ok(failed)
+}
+
 /// How many test cases the file's `<testsuites>` element declares, its
 /// `tests` attribute; none when it has no such element or attribute.
 pub(crate) fn declared_tests(text: &str) -> Result<Option<usize>> {
@@ -1872,5 +1915,25 @@ mod tests {
         );
         assert_eq!(file_runtime("metrology-counts-deep.xml"), None);
         assert_eq!(file_runtime("metrology-perf.xml"), None);
+    }
+
+    #[test]
+    fn has_suite_level_failure_detects_empty_failure_and_error_suites() {
+        use super::has_suite_level_failure;
+
+        let empty_failure = r#"<testsuites><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="0" time="0.0"></testsuite></testsuites>"#;
+        assert!(has_suite_level_failure(empty_failure).unwrap());
+
+        let empty_error = r#"<testsuites><testsuite name="pytest" errors="1" failures="0" tests="0"><system-err>fatal</system-err></testsuite></testsuites>"#;
+        assert!(has_suite_level_failure(empty_error).unwrap());
+
+        let self_closing_error =
+            r#"<testsuites><testsuite name="pytest" errors="1" tests="0"/></testsuites>"#;
+        assert!(has_suite_level_failure(self_closing_error).unwrap());
+
+        let clean = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="pytest" tests="1" failures="0" errors="0"><testcase classname="t" name="ok"/></testsuite></testsuites>"#;
+        assert!(!has_suite_level_failure(clean).unwrap());
+
+        assert!(has_suite_level_failure("<root/>").is_err());
     }
 }

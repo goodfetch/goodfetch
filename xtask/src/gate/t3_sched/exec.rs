@@ -660,8 +660,15 @@ struct SystemdPhaseRunner {
     summary_rows: Mutex<Vec<TimingSummaryRow>>,
 }
 
+/// Returns `true` when `perf` is running unexpanded on Lane M beside other
+/// Lane T phases that can claim narrowed CPUs at phase boundaries.
+///
+/// Both solo expanded (`expanded=true, folded=false`) and folded `perf`
+/// alongside `constrained-shuffled` (`expanded=true, folded=true`, `8..C-1`)
+/// have zero DAG nodes able to claim `8..C-3`, so narrowing to 2 cores only
+/// throttles `size-limit` and any in-target new-bench `admit()`.
 pub(super) fn should_narrow_perf_scope(grant: &ResolvedNodeGrant) -> bool {
-    (grant.folded || !grant.expanded) && grant.cores > PERF_TAIL_CORES
+    !grant.expanded && grant.cores > PERF_TAIL_CORES
 }
 
 impl SystemdPhaseRunner {
@@ -1929,6 +1936,7 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
     let mem_high_lane_t = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_T_MEMORY_HIGH_GB")?;
     let mem_high_lane_m = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_M_MEMORY_HIGH_GB")?;
     let caller_fuzz_target_seconds = parse_optional_pos_u64_env("GOODFETCH_FUZZ_TARGET_SECONDS")?;
+    let caller_fuzz_seconds = parse_optional_pos_u64_env("GOODFETCH_FUZZ_SECONDS")?;
     let global_timeout_override_s = parse_optional_pos_u64_env("GOODFETCH_T3_PHASE_TIMEOUT_S")?;
     let per_phase_timeout_overrides_s = collect_per_phase_timeout_overrides()?;
 
@@ -1956,6 +1964,7 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
         lane_t_memory_high: mem_high_lane_t,
         lane_m_memory_high: mem_high_lane_m,
         caller_fuzz_target_seconds,
+        caller_fuzz_seconds,
         global_timeout_override_s,
         per_phase_timeout_overrides_s,
         slice: args.slice.clone(),

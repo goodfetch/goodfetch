@@ -775,6 +775,78 @@ fn lanes_fold_scaling_and_host_size_fallbacks() {
     assert!(c8.contains("fallback="), "{c8}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn lanes_fold_honors_caller_fuzz_seconds_and_16c_disjoint_cores() {
+    let fx = setup_scheduler_fixture();
+
+    let c16 = print_plan_text(
+        &fx,
+        &[
+            "--mode",
+            "disjoint-cores",
+            "--schedule",
+            "lanes-fold",
+            "--fuzz-mode",
+            "deep",
+            "--cpus",
+            "0-15",
+        ],
+    );
+    assert!(c16.contains("fold_fuzz_cpus=8-15"), "{c16}");
+    assert!(
+        c16.lines()
+            .any(|l| l.starts_with("node=fuzz-run ") && l.contains("fuzz_target_s=1200")),
+        "{c16}"
+    );
+
+    let plan_args = [
+        "--mem-available-gib",
+        "100",
+        "--print-plan",
+        "--schedule",
+        "lanes-fold",
+        "--fuzz-mode",
+        "deep",
+        "--cpus",
+        "0-31",
+    ];
+    let out_7200 = schedule_command(&fx, &plan_args)
+        .env("GOODFETCH_FUZZ_SECONDS", "7200")
+        .output()
+        .unwrap();
+    assert!(out_7200.status.success());
+    let plan_7200 = String::from_utf8_lossy(&out_7200.stdout);
+    assert!(
+        plan_7200
+            .lines()
+            .any(|l| l.starts_with("node=fuzz-run ") && l.contains("fuzz_target_s=4800")),
+        "{plan_7200}"
+    );
+
+    let out_zero_share = schedule_command(&fx, &plan_args)
+        .env("GOODFETCH_FUZZ_SECONDS", "1")
+        .output()
+        .unwrap();
+    assert!(out_zero_share.status.success());
+    let plan_zero_share = String::from_utf8_lossy(&out_zero_share.stdout);
+    assert!(
+        plan_zero_share
+            .lines()
+            .any(|l| l.starts_with("node=fuzz-run ") && l.contains("fuzz_target_s=-")),
+        "{plan_zero_share}"
+    );
+
+    let out_invalid = schedule_command(&fx, &plan_args)
+        .env("GOODFETCH_FUZZ_SECONDS", "0")
+        .output()
+        .unwrap();
+    assert!(
+        !out_invalid.status.success(),
+        "GOODFETCH_FUZZ_SECONDS=0 must be rejected"
+    );
+}
+
 fn write_constrained_stand_ins(stand_in: &Path, systemd_log: &Path, just_env_log: &Path) {
     // Simulate running inside an `AllowedCPUs=0-7` lane scope where `nproc`
     // reports `8` (which previously caused `8 / 2 = 4` double-halving!).
@@ -1110,7 +1182,11 @@ fn t3_run_sh_run_phase_emits_deferred_records_meta_and_honors_fuzz_checkpoint_co
     let fb_meta = std::fs::read_to_string(&fx.meta_file).unwrap();
     assert!(fb_meta.contains("reused=false") && fb_meta.contains("skipped=false"));
 
-    let fr = invoke_run_phase(&fx, "fuzz-run", &[]);
+    let fr = invoke_run_phase(
+        &fx,
+        "fuzz-run",
+        &[("GOODFETCH_GATE_RUNTIME_T3_CORES", "32")],
+    );
     assert!(
         fr.status.success(),
         "{}",

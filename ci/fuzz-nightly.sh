@@ -684,7 +684,7 @@ list_engine_rlibs() {
       $seen{$File::Find::name} = 1;
     }, $dir);
     print "$_\n" for sort keys %seen;
-  ' "$dir"
+  ' -- "$dir"
 }
 
 # Unlinks regular (non-symlink) `libgoodfetch_engine-*.rlib` files under `$1`
@@ -701,7 +701,7 @@ clean_engine_rlibs() {
       return unless -f $_ && !-l $_ && /^libgoodfetch_engine-.*\.rlib$/;
       unlink $_ or die "unlink $File::Find::name: $!\n";
     }, $dir);
-  ' "$dir"
+  ' -- "$dir"
 }
 
 # Each crate builds sequentially into one shared `--target-dir` with
@@ -793,7 +793,7 @@ corpus_bytes() {
     my $sum = 0;
     find(sub { return unless !-l $_ && -f _; $sum += (-s _) // 0; }, $ARGV[0]);
     print "$sum\n";
-  ' "$1"
+  ' -- "$1"
 }
 
 # Runs target `$1` for its share; notes its corpus's size before the run and
@@ -1089,7 +1089,7 @@ if [[ $fuzz_mode != replay && -d $logs/corpus ]] && [[ $corpus_max_mb =~ ^[0-9]+
     }
     my $after_mb = int(($total + 1048575) / 1048576);
     print "== pruned $pruned corpus file(s); corpus now ${after_mb} MB\n";
-  ' "$logs/corpus" "$corpus_max_mb"
+  ' -- "$logs/corpus" "$corpus_max_mb"
 fi
 
 # N-16 (#4494): Emit a concise per-target corpus delta summary to both

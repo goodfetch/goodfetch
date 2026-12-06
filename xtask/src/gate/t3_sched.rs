@@ -79,9 +79,9 @@ pub(crate) const DEFAULT_MIN_TWO_LANE_MEM_GIB: u64 = 22;
 pub(crate) const DEFAULT_PSI_MEMORY_MAX_HUNDREDTHS: u32 = 2000;
 /// Default maximum start-only veto delay in seconds (`10 min`).
 pub(crate) const DEFAULT_VETO_MAX_WAIT_SECS: u64 = 600;
-/// Default base `GOODFETCH_FUZZ_TARGET_SECONDS` for `deep` mode on reference
-/// 32-core un-oversubscribed rounds (`3600 / 2 = 1800`).
-pub(crate) const DEFAULT_FUZZ_DEEP_TARGET_SECS: u64 = 1800;
+/// Default total `GOODFETCH_FUZZ_SECONDS` budget for `deep` mode matching
+/// `ci/fuzz-nightly.sh` (`3600`).
+pub(crate) const DEFAULT_FUZZ_DEEP_TOTAL_SECS: u64 = 3600;
 /// Default base `GOODFETCH_FUZZ_TARGET_SECONDS` for `quick` mode.
 pub(crate) const DEFAULT_FUZZ_QUICK_TARGET_SECS: u64 = 600;
 /// Default tracked fuzz target count used to predict single-round
@@ -470,6 +470,7 @@ pub(crate) struct PlanInput {
     pub(crate) lane_t_memory_high: MemoryHighLimit,
     pub(crate) lane_m_memory_high: MemoryHighLimit,
     pub(crate) caller_fuzz_target_seconds: Option<u64>,
+    pub(crate) caller_fuzz_seconds: Option<u64>,
     pub(crate) global_timeout_override_s: Option<u64>,
     pub(crate) per_phase_timeout_overrides_s: BTreeMap<String, u64>,
     pub(crate) slice: String,
@@ -492,6 +493,7 @@ pub(crate) struct T3SchedulePlan {
     pub(crate) lane_t_memory_high: MemoryHighLimit,
     pub(crate) lane_m_memory_high: MemoryHighLimit,
     pub(crate) caller_fuzz_target_seconds: Option<u64>,
+    pub(crate) caller_fuzz_seconds: Option<u64>,
     pub(crate) slice: String,
     pub(crate) nodes: Vec<T3NodeSpec>,
     pub(crate) dag_nodes: Vec<DagNode>,
@@ -836,11 +838,24 @@ pub(crate) fn parse_hundredths(raw: &str) -> Option<u32> {
 
 pub(crate) use crate::environment::parse_mem_available_gib;
 
-fn base_fuzz_target_seconds(fuzz_mode: FuzzScope, caller: Option<u64>) -> Option<u64> {
+pub(crate) fn base_fuzz_target_seconds(
+    fuzz_mode: FuzzScope,
+    total_cpus: usize,
+    caller_target_seconds: Option<u64>,
+    caller_fuzz_seconds: Option<u64>,
+) -> Option<u64> {
     match fuzz_mode {
         FuzzScope::Off | FuzzScope::Replay => None,
-        FuzzScope::Quick => Some(caller.unwrap_or(DEFAULT_FUZZ_QUICK_TARGET_SECS)),
-        FuzzScope::Deep => Some(caller.unwrap_or(DEFAULT_FUZZ_DEEP_TARGET_SECS)),
+        FuzzScope::Quick => Some(caller_target_seconds.unwrap_or(DEFAULT_FUZZ_QUICK_TARGET_SECS)),
+        FuzzScope::Deep => {
+            if let Some(target_secs) = caller_target_seconds {
+                return Some(target_secs);
+            }
+            let total = caller_fuzz_seconds.unwrap_or(DEFAULT_FUZZ_DEEP_TOTAL_SECS);
+            let rounds = DEFAULT_FUZZ_TARGET_COUNT.div_ceil(total_cpus.max(1)).max(1);
+            let share = total / u64::try_from(rounds).unwrap_or(1);
+            (share >= 1).then_some(share)
+        }
     }
 }
 
@@ -895,7 +910,7 @@ fn phase_meta(name: &'static str) -> PhaseMeta {
             30,
         ),
         "counts-deep" => meta_spec(name, &[T::TargetRelease], 6, 3, 2700, 30),
-        "perf" => meta_spec(name, &[T::TargetRelease, T::GitCommon], 24, 6, 6000, 30),
+        "perf" => meta_spec(name, &[T::TargetRelease, T::GitCommon], 30, 6, 6000, 30),
         "daemon-soak" => meta_spec(name, &[T::TargetDebug, T::JunitShared], 4, 1, 2400, 30),
         "fuzz-32" => meta_spec(name, &[T::FuzzWorktree, T::ExclusiveHost], 8, 8, 9000, 360),
         "fuzz-build" => meta_spec(name, &[T::FuzzWorktree, T::GitCommon], 6, 6, 1800, 360),
@@ -1098,6 +1113,7 @@ pub(crate) fn build_t3_plan(input: &PlanInput) -> Result<T3SchedulePlan> {
         lane_t_memory_high: input.lane_t_memory_high,
         lane_m_memory_high: input.lane_m_memory_high,
         caller_fuzz_target_seconds: input.caller_fuzz_target_seconds,
+        caller_fuzz_seconds: input.caller_fuzz_seconds,
         slice: input.slice.clone(),
         nodes,
         dag_nodes,
@@ -1244,18 +1260,21 @@ fn append_tail_nodes(
             .expect("invariant: fold_active sets fold_fuzz");
         let allow_single_round = input.mem_available_gib >= MIN_FUZZ_SINGLE_ROUND_MEM_GIB
             && fuzz_runs_shared_single_round(fold_fuzz.len(), DEFAULT_FUZZ_TARGET_COUNT, true);
-        let scaled_secs =
-            base_fuzz_target_seconds(input.fuzz_mode, input.caller_fuzz_target_seconds).map(
-                |base| {
-                    scale_fuzz_target_seconds(
-                        base,
-                        total_cpus,
-                        fold_fuzz.len(),
-                        DEFAULT_FUZZ_TARGET_COUNT,
-                        allow_single_round,
-                    )
-                },
-            );
+        let scaled_secs = base_fuzz_target_seconds(
+            input.fuzz_mode,
+            total_cpus,
+            input.caller_fuzz_target_seconds,
+            input.caller_fuzz_seconds,
+        )
+        .map(|base| {
+            scale_fuzz_target_seconds(
+                base,
+                total_cpus,
+                fold_fuzz.len(),
+                DEFAULT_FUZZ_TARGET_COUNT,
+                allow_single_round,
+            )
+        });
         let scaled_timeout =
             scale_fuzz_phase_timeout_seconds(fuzz_meta.base_timeout_s, total_cpus, fold_fuzz.len());
         let (scaled_timeout_s, has_timeout_override) =
@@ -1819,12 +1838,14 @@ impl PerfDowngradeState {
 /// `constrained-shuffled` phase to finish so `fuzz-run` launches solo on all
 /// granted CPUs instead of folding onto 24 cores.
 ///
-/// Missing historical duration (`expected == None`) or inactive fold falls back
-/// to immediate fold (`false`).
+/// Missing historical duration (`expected == None`), inactive fold, or
+/// reaching the `600s` total fold-wait cap (`now - first_fold_wait_at >= 600s`)
+/// falls back to immediate fold (`false`).
 pub(crate) fn should_hold_fuzz_run_for_constrained(
     fold_active: bool,
     constrained_started_at: Option<Duration>,
     expected_constrained_duration: Option<Duration>,
+    first_fold_wait_at: Option<Duration>,
     now: Duration,
 ) -> bool {
     if !fold_active {
@@ -1834,9 +1855,15 @@ pub(crate) fn should_hold_fuzz_run_for_constrained(
     else {
         return false;
     };
+    let threshold = Duration::from_secs(FUZZ_FOLD_WAIT_THRESHOLD_SECS);
+    if let Some(wait_started) = first_fold_wait_at
+        && now.saturating_sub(wait_started) >= threshold
+    {
+        return false;
+    }
     let elapsed = now.saturating_sub(started);
     let remaining = expected.saturating_sub(elapsed);
-    remaining <= Duration::from_secs(FUZZ_FOLD_WAIT_THRESHOLD_SECS)
+    remaining <= threshold
 }
 
 #[derive(serde::Deserialize)]
@@ -1881,13 +1908,24 @@ pub(crate) fn estimate_phase_duration_from_timings(jsonl: &str, phase: &str) -> 
     Some(Duration::from_secs(median_s))
 }
 
-struct ConstrainedRunningGuard<'a>(&'a Mutex<Option<Duration>>);
+#[derive(Default)]
+struct FoldWaitState {
+    constrained_started_at: Option<Duration>,
+    first_fold_wait_at: Option<Duration>,
+    wait_logged: bool,
+    cap_logged: bool,
+}
 
-impl Drop for ConstrainedRunningGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.0.lock() {
-            *guard = None;
-        }
+impl FoldWaitState {
+    fn clear_fuzz_wait(&mut self) {
+        self.first_fold_wait_at = None;
+        self.wait_logged = false;
+        self.cap_logged = false;
+    }
+
+    fn clear_constrained(&mut self) {
+        self.constrained_started_at = None;
+        self.clear_fuzz_wait();
     }
 }
 
@@ -1903,8 +1941,7 @@ pub(crate) struct T3ScheduledExecutor<R: PhaseRunner, P: ResourceProbe> {
     realized: Mutex<Vec<RealizedStart>>,
     perf_downgrade: PerfDowngradeState,
     expected_constrained_duration: Option<Duration>,
-    constrained_started_at: Mutex<Option<Duration>>,
-    fold_wait_logged: Mutex<bool>,
+    fold_wait: Mutex<FoldWaitState>,
     emit_logs: bool,
 }
 
@@ -1932,8 +1969,7 @@ impl<R: PhaseRunner, P: ResourceProbe> T3ScheduledExecutor<R, P> {
             realized: Mutex::new(Vec::new()),
             perf_downgrade: PerfDowngradeState::new(on_demand_downgrade),
             expected_constrained_duration: None,
-            constrained_started_at: Mutex::new(None),
-            fold_wait_logged: Mutex::new(false),
+            fold_wait: Mutex::new(FoldWaitState::default()),
             emit_logs,
         }
     }
@@ -1955,6 +1991,20 @@ impl<R: PhaseRunner, P: ResourceProbe> T3ScheduledExecutor<R, P> {
             .get(name)
             .expect("invariant: DAG node name comes from T3SchedulePlan")
     }
+
+    fn clear_fold_wait_for_node(&self, name: &str) {
+        if name == "constrained-shuffled" {
+            self.fold_wait
+                .lock()
+                .expect("invariant: fold_wait lock not poisoned")
+                .clear_constrained();
+        } else if name == "fuzz-run" {
+            self.fold_wait
+                .lock()
+                .expect("invariant: fold_wait lock not poisoned")
+                .clear_fuzz_wait();
+        }
+    }
 }
 
 impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P> {
@@ -1974,27 +2024,35 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
         let spec = self.spec_for(&node.name);
         let now = self.probe.elapsed();
         if spec.name == "fuzz-run" && running_count > 0 {
-            let started = *self
-                .constrained_started_at
+            let mut state = self
+                .fold_wait
                 .lock()
-                .expect("invariant: constrained_started_at lock not poisoned");
+                .expect("invariant: fold_wait lock not poisoned");
             if should_hold_fuzz_run_for_constrained(
                 self.plan.fold_active,
-                started,
+                state.constrained_started_at,
                 self.expected_constrained_duration,
+                state.first_fold_wait_at,
                 now,
             ) {
-                let mut logged = self
-                    .fold_wait_logged
-                    .lock()
-                    .expect("invariant: fold_wait_logged lock not poisoned");
-                if self.emit_logs && !*logged {
-                    *logged = true;
+                state.first_fold_wait_at.get_or_insert(now);
+                if self.emit_logs && !state.wait_logged {
+                    state.wait_logged = true;
                     output::line(
                         "T3 fold-wait deferred fuzz-run: constrained-shuffled expected to finish within 600s; waiting for solo full-host run",
                     );
                 }
                 return AdmissionDecision::Defer;
+            }
+            if state.first_fold_wait_at.is_some()
+                && state.constrained_started_at.is_some()
+                && self.emit_logs
+                && !state.cap_logged
+            {
+                state.cap_logged = true;
+                output::line(
+                    "T3 fold-wait cap (600s) reached for fuzz-run while constrained-shuffled is still running; releasing to fold",
+                );
             }
         }
         let sample = self.probe.sample(spec.lane);
@@ -2052,11 +2110,17 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
             &mut request.node.env_overrides,
         );
         if spec.name == "constrained-shuffled" {
-            *self
-                .constrained_started_at
+            let mut state = self
+                .fold_wait
                 .lock()
-                .expect("invariant: constrained_started_at lock not poisoned") =
-                Some(self.probe.elapsed());
+                .expect("invariant: fold_wait lock not poisoned");
+            state.clear_constrained();
+            state.constrained_started_at = Some(self.probe.elapsed());
+        } else if spec.name == "fuzz-run" {
+            self.fold_wait
+                .lock()
+                .expect("invariant: fold_wait lock not poisoned")
+                .clear_fuzz_wait();
         }
         self.grants
             .lock()
@@ -2096,15 +2160,6 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
             .cloned()
             .expect("invariant: prepare_request populated grant before execute");
         let from_cores = grant.cores;
-        let _constrained_guard = if spec.name == "constrained-shuffled" {
-            self.constrained_started_at
-                .lock()
-                .expect("invariant: constrained_started_at lock not poisoned")
-                .get_or_insert_with(|| self.probe.elapsed());
-            Some(ConstrainedRunningGuard(&self.constrained_started_at))
-        } else {
-            None
-        };
         let on_tail = |narrowed: Option<CpuSet>| {
             self.perf_downgrade.trigger(from_cores, narrowed);
         };
@@ -2116,6 +2171,7 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
 
     fn record(&self, node: &DagNode, result: &RawExecutionResult) -> Result<(), FatalGateError> {
         let spec = self.spec_for(&node.name);
+        self.clear_fold_wait_for_node(&spec.name);
         let grant = self
             .grants
             .lock()
@@ -2128,6 +2184,7 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
 
     fn on_non_executed(&self, outcome: &StepOutcome) {
         let spec = self.spec_for(&outcome.step);
+        self.clear_fold_wait_for_node(&spec.name);
         let reason = outcome.reason.as_deref().unwrap_or("skipped");
         self.runner.on_skipped_phase(spec, reason);
     }
@@ -2236,9 +2293,12 @@ fn populate_fuzz_phase_env(
             if single_round { "1" } else { "0" }.to_owned(),
         ));
     }
-    if let Some(base_secs) =
-        base_fuzz_target_seconds(plan.fuzz_mode, plan.caller_fuzz_target_seconds)
-    {
+    if let Some(base_secs) = base_fuzz_target_seconds(
+        plan.fuzz_mode,
+        plan.universe.len(),
+        plan.caller_fuzz_target_seconds,
+        plan.caller_fuzz_seconds,
+    ) {
         env.push((
             "GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS".to_owned(),
             base_secs.to_string(),

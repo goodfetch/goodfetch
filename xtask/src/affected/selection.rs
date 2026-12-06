@@ -769,9 +769,14 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     select_formal_jobs(workspace, paths, &reached, &mut jobs);
 
     let touched_sinks = names(reached.iter().filter(|krate| is_sink(krate)));
-    let t2_docker_sinks = paths
-        .iter()
-        .any(|path| path.is_in(SINKS_FOLDER) || path.is_in(GOODFETCH_SINK_FOLDER));
+    // T2-4: Exclude synthetic `/.evidence` markers injected by `readers::literals()`
+    // so non-sink changes merely read by a sink crate do not falsely trigger C4
+    // `t2_docker_sinks`, while real edits under `crates/foxhound/sinks/` or
+    // `crates/foxhound/goodfetch-sink/` still trigger it.
+    let t2_docker_sinks = paths.iter().any(|path| {
+        !path.as_str().ends_with("/.evidence")
+            && (path.is_in(SINKS_FOLDER) || path.is_in(GOODFETCH_SINK_FOLDER))
+    });
     let dual_manifest_folders = dual_manifest_folders(workspace);
     Selection {
         jobs,
@@ -1001,5 +1006,74 @@ impl fmt::Display for Selection {
         )?;
         writeln!(formatter, "codegen-tests={}", self.codegen_tests)?;
         writeln!(formatter, "gate={}", self.gate())
+    }
+}
+
+#[cfg(test)]
+mod t2_docker_sinks_tests {
+    use std::collections::BTreeSet;
+
+    use super::select;
+    use crate::affected::RepoPath;
+    use crate::affected::parts::ChangedParts;
+    use crate::affected::workspace::{Crate, Kennel, Workspace};
+
+    fn sink_workspace() -> Workspace {
+        let mut ws = Workspace {
+            crates: Vec::new(),
+            packages: Vec::new(),
+            visual_tests: Vec::new(),
+            models: Vec::new(),
+            miri_crates: BTreeSet::new(),
+            loom_crates: BTreeSet::new(),
+            kennel: Kennel::default(),
+        };
+        for (name, folder, executable) in [
+            ("goodfetch-sink", "crates/foxhound/goodfetch-sink", false),
+            (
+                "goodfetch-sink-kafka",
+                "crates/foxhound/sinks/goodfetch-sink-kafka",
+                true,
+            ),
+        ] {
+            ws.crates.push(Crate {
+                name: name.to_owned(),
+                folder: RepoPath::new(folder),
+                executable,
+                proc_macro: false,
+                dependencies: BTreeSet::new(),
+                built_from: BTreeSet::new(),
+                runs: BTreeSet::new(),
+                reads: BTreeSet::new(),
+                benches: BTreeSet::new(),
+                examples: BTreeSet::new(),
+                build_scripts: BTreeSet::new(),
+            });
+        }
+        ws
+    }
+
+    #[test]
+    fn synthetic_evidence_markers_do_not_trigger_t2_docker_sinks() {
+        let ws = sink_workspace();
+        let evidence_only = vec![
+            RepoPath::new("crates/foxhound/goodfetch-sink/.evidence"),
+            RepoPath::new("crates/foxhound/sinks/goodfetch-sink-kafka/.evidence"),
+        ];
+        let selection = select(&ws, &evidence_only, &ChangedParts::default());
+        assert!(
+            !selection.runs_docker_sinks_in_t2(),
+            "synthetic /.evidence markers must not trigger t2_docker_sinks:\n{selection}"
+        );
+
+        let real_edit = vec![
+            RepoPath::new("crates/foxhound/goodfetch-sink/.evidence"),
+            RepoPath::new("crates/foxhound/goodfetch-sink/src/lib.rs"),
+        ];
+        let real_selection = select(&ws, &real_edit, &ChangedParts::default());
+        assert!(
+            real_selection.runs_docker_sinks_in_t2(),
+            "real edits under crates/foxhound/goodfetch-sink/ must still trigger t2_docker_sinks:\n{real_selection}"
+        );
     }
 }

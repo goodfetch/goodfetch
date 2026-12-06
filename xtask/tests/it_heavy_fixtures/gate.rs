@@ -4626,6 +4626,8 @@ fn plan_real_workspace_with_changed_path(changed_path: &str) -> Outcome {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
         .current_dir(repo_root)
         .env("PATH", joined_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("GOODFETCH_GATE_RUNTIME_LISTING_CACHE", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([

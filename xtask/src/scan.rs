@@ -159,11 +159,37 @@ fn write_summary(summary_path: &Path, report: &LocalScanReport) -> Result<()> {
         .with_context(|| format!("writing health summary `{}`", summary_path.display()))
 }
 
+/// Which months of the results store [`scan`] / [`scan_local`] read (`#4474` N-03).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ScanWindow {
+    /// Current UTC month and the immediately preceding month (default bounded scan).
+    MonthAndPrevious(jiff::civil::Date),
+    /// Full history across every month in the results store (`--all`).
+    All,
+}
+
+impl ScanWindow {
+    /// Default bounded window: today's UTC month and the preceding month.
+    pub(crate) fn current_two_months() -> Self {
+        let today = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date();
+        Self::MonthAndPrevious(today)
+    }
+}
+
 /// Scans the local JUnit results store without contacting GitHub, returning
 /// every `(test_id, tree_hash, config)` pair showing both pass and fail and
 /// optionally writing the Markdown health and quarantine summary.
-pub(crate) fn scan_local(store: &Path, summary_path: Option<&Path>) -> Result<LocalScanReport> {
-    let attempts = results::read_all(store)?;
+pub(crate) fn scan_local(
+    store: &Path,
+    summary_path: Option<&Path>,
+    window: ScanWindow,
+) -> Result<LocalScanReport> {
+    let attempts = match window {
+        ScanWindow::MonthAndPrevious(today) => results::read_month_and_previous(store, today)?,
+        ScanWindow::All => results::read_all(store)?,
+    };
     let test_runs: Vec<&TestRun> = attempts
         .iter()
         .flat_map(|attempt| &attempt.test_runs)
@@ -184,10 +210,14 @@ pub(crate) fn scan(
     api: &Api<'_>,
     repository: &str,
     summary_path: Option<&Path>,
+    window: ScanWindow,
 ) -> Result<Vec<Finding>> {
     let live_checks = LiveChecks::read(root)?;
     let mut findings = Vec::new();
-    let attempts = results::read_all(store)?;
+    let attempts = match window {
+        ScanWindow::MonthAndPrevious(today) => results::read_month_and_previous(store, today)?,
+        ScanWindow::All => results::read_all(store)?,
+    };
     let test_runs: Vec<&TestRun> = attempts
         .iter()
         .flat_map(|attempt| &attempt.test_runs)
@@ -513,7 +543,12 @@ mod tests {
         );
 
         let summary_path = dir.path().join("t3-health-summary.md");
-        let report = scan_local(&store, Some(&summary_path)).unwrap();
+        let report = scan_local(
+            &store,
+            Some(&summary_path),
+            ScanWindow::current_two_months(),
+        )
+        .unwrap();
 
         assert_eq!(report.flaky.len(), 1, "expected exactly 1 flaky candidate");
         let candidate = &report.flaky[0];
@@ -563,7 +598,7 @@ mod tests {
             "42",
         );
 
-        let report = scan_local(&store, None).unwrap();
+        let report = scan_local(&store, None, ScanWindow::current_two_months()).unwrap();
         assert_eq!(
             report.flaky.len(),
             1,
@@ -577,5 +612,70 @@ mod tests {
         );
         assert_eq!(candidate.passes, 1);
         assert_eq!(candidate.failures, 1);
+    }
+
+    fn find_archives(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                find_archives(&path, out);
+            } else if path.to_string_lossy().ends_with(".tar.gz") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// N-03: bounded `MonthAndPrevious` window skips archives older than two
+    /// months while `ScanWindow::All` (`--all`) includes them.
+    #[test]
+    fn scan_window_bounds_to_two_months_unless_all_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("results-store");
+        let commit_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tree_a = "1111111111111111111111111111111111111111";
+
+        ingest_fixture(
+            dir.path(),
+            &store,
+            "recent.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0">
+  <testsuite name="goodfetch-engine::it" tests="1" failures="0">
+    <testcase classname="goodfetch-engine::it" name="recent::ok" time="0.1"/>
+  </testsuite>
+</testsuites>"#,
+            LocalGateStatus::Pass,
+            commit_a,
+            tree_a,
+            "42",
+        );
+
+        // Move the ingested archive into an older month folder (2024/01) so
+        // only ScanWindow::All reads it when scanning as of 2026-12-05.
+        let runs_dir = store.join("runs");
+        let mut archives = Vec::new();
+        find_archives(&runs_dir, &mut archives);
+        assert_eq!(archives.len(), 1);
+        let old_dir = runs_dir.join("2024").join("01");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let archive_name = archives[0].file_name().unwrap().to_owned();
+        std::fs::rename(&archives[0], old_dir.join(archive_name)).unwrap();
+
+        let bounded = scan_local(
+            &store,
+            None,
+            ScanWindow::MonthAndPrevious(jiff::civil::date(2026, 12, 5)),
+        )
+        .unwrap();
+        assert_eq!(
+            bounded.total_runs, 0,
+            "bounded scan must skip archives outside current and previous month"
+        );
+
+        let full = scan_local(&store, None, ScanWindow::All).unwrap();
+        assert_eq!(
+            full.total_runs, 1,
+            "--all scan must include historical archives from older months"
+        );
     }
 }

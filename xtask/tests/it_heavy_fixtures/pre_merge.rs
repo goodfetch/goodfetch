@@ -4489,8 +4489,33 @@ fn xtask_gate_host_check_cli_matches_shell_fallback_and_gate_host_delegation_bra
         .unwrap();
     let xtask_bin = env!("CARGO_BIN_EXE_xtask");
 
+    let strip_budget_env = |cmd: &mut std::process::Command| {
+        for key in [
+            "GOODFETCH_GATE_IN_CGROUP",
+            "GOODFETCH_GATE_CORES",
+            "GOODFETCH_GATE_CPUS",
+            "GOODFETCH_GATE_MEMORY_HIGH_GB",
+            "GOODFETCH_GATE_CO_TENANT_CORES",
+            "GOODFETCH_GATE_RESERVE_PCT",
+            "GOODFETCH_GATE_FLOOR_PCT",
+            "GOODFETCH_GATE_CEILING_PCT",
+            "GOODFETCH_GATE_CO_TENANT_SLOT_PCT",
+            "GATE_CGROUP_ROOT",
+            "GATE_PROC_CGROUP",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, _) in std::env::vars() {
+            if key.starts_with("GOODFETCH_GATE_RUNTIME_LAUNCHER_") {
+                cmd.env_remove(&key);
+            }
+        }
+    };
+
     // 1. Direct CLI invocation `xtask gate host-check --lock-held` matches shell fallback.
-    let cli_out = std::process::Command::new(xtask_bin)
+    let mut cli_cmd = std::process::Command::new(xtask_bin);
+    strip_budget_env(&mut cli_cmd);
+    let cli_out = cli_cmd
         .args([
             "gate",
             "host-check",
@@ -4519,15 +4544,13 @@ printf 'allocated_cpus=%s\nallowed_cpus=%s\nmemory_high_gib=%s\nnextest_test_thr
 "#,
         repo_root.join("ci/gate-host.sh").display()
     );
-    let fallback_out = std::process::Command::new("bash")
+    let mut fallback_cmd = std::process::Command::new("bash");
+    strip_budget_env(&mut fallback_cmd);
+    let fallback_out = fallback_cmd
         .args(["-c", &shell_probe])
         .current_dir(&repo_root)
         .env("GOODFETCH_GATE_HOST_SHELL_ONLY", "1")
         .env("GOODFETCH_GATE_CO_TENANT_SLOTS", "0")
-        .env_remove("GOODFETCH_GATE_CORES")
-        .env_remove("GOODFETCH_GATE_CPUS")
-        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
-        .env_remove("GOODFETCH_GATE_CO_TENANT_CORES")
         .output()
         .unwrap();
     assert!(
@@ -4544,16 +4567,14 @@ printf 'allocated_cpus=%s\nallowed_cpus=%s\nmemory_high_gib=%s\nnextest_test_thr
     }
 
     // 2. Delegation branch in `ci/gate-host.sh` with `GOODFETCH_XTASK_BIN` (no SHELL_ONLY).
-    let delegated_out = std::process::Command::new("bash")
+    let mut delegated_cmd = std::process::Command::new("bash");
+    strip_budget_env(&mut delegated_cmd);
+    let delegated_out = delegated_cmd
         .args(["-c", &shell_probe])
         .current_dir(&repo_root)
         .env("GOODFETCH_XTASK_BIN", xtask_bin)
         .env_remove("GOODFETCH_GATE_HOST_SHELL_ONLY")
         .env("GOODFETCH_GATE_CO_TENANT_SLOTS", "0")
-        .env_remove("GOODFETCH_GATE_CORES")
-        .env_remove("GOODFETCH_GATE_CPUS")
-        .env_remove("GOODFETCH_GATE_MEMORY_HIGH_GB")
-        .env_remove("GOODFETCH_GATE_CO_TENANT_CORES")
         .output()
         .unwrap();
     assert!(

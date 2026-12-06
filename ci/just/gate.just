@@ -277,8 +277,9 @@ _quick-record by head base form status:
 # T3` on green. `--mode quiet-window` (default) covers all suites plus
 # `counts --deep`, `xtask perf`, and isolated `Daemon soak`; `--mode
 # disjoint-cores` reserves 16 cores / 64 GiB RAM via `cgroup v2` for functional
-# suites and 32-target fuzzing. `--schedule serial|lanes|lanes-fold` (default
-# `serial` until 3x3 A/A parity passes; `--serial` alias) selects strict serial
+# suites and 33-target fuzzing. `--schedule serial|lanes|lanes-fold` (default
+# `lanes-fold`, falling back to `serial` when host prerequisites are unmet;
+# `--serial` alias) selects strict serial
 # order, two disjoint-`cpuset` Linux sibling scopes (`lanes`), or `lanes` plus
 # `PR-E` folding `fuzz-run` on `8..C-1` beside `constrained-shuffled` on `0-7`
 # (`lanes-fold`, opting into up-to-1.5x single-round oversubscription when

@@ -156,7 +156,7 @@ if $t3_mode; then
     perl -e '
       use strict;
       use warnings;
-      my ($cpus, $mem, $quota, $seed) = @ARGV;
+      my ($cpus, $mem, $quota, $seed, $detect_leaks) = @ARGV;
       sub json_str {
         my ($s) = @_;
         $s =~ s/\\/\\\\/g;
@@ -171,8 +171,13 @@ if $t3_mode; then
       push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
       push @parts, "  \"cpu_quota\": " . json_str($quota) if defined $quota && $quota ne "";
       push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
+      if (defined $detect_leaks && $detect_leaks eq "1") {
+        push @parts, "  \"detect_async_leaks\": true";
+      } elsif (defined $detect_leaks && $detect_leaks eq "0") {
+        push @parts, "  \"detect_async_leaks\": false";
+      }
       print "{\n" . join(",\n", @parts) . "\n}\n";
-    ' "$allowed_cpus" "${reduced_mem_gb}G" "${cpu_quota}%" "$seed" >"$GOODFETCH_PHASE_ENV_PATH"
+    ' "$allowed_cpus" "${reduced_mem_gb}G" "${cpu_quota}%" "$seed" "${GOODFETCH_DETECT_ASYNC_LEAKS:-}" >"$GOODFETCH_PHASE_ENV_PATH"
   fi
 
   just_args=(test pre-merge)

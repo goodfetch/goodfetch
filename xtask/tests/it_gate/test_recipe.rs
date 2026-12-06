@@ -912,6 +912,7 @@ fn insta_nextest_wrapper_prepends_nextest_subcommand_and_records_raw_exit_codes(
             ])
             .env_remove("CARGO")
             .env_remove("GOODFETCH_REAL_CARGO_NEXTEST")
+            .env_remove("GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE")
             .env(env_var, &probe)
             .env("PROBE_EXIT", expected_code.to_string())
             .env("GOODFETCH_NEXTEST_EXIT_FILE", &exit_file);
@@ -1571,6 +1572,7 @@ fn resume_filter_wrappers_combine_existing_filters_in_a_single_e_flag() {
         .env("GOODFETCH_REAL_CARGO_NEXTEST", &probe)
         .env("GOODFETCH_QUICK_PACKAGES", "crate-a crate-b")
         .env("GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE", &resume_file)
+        .env_remove("GOODFETCH_NEXTEST_EXIT_FILE")
         .output()
         .unwrap();
     assert!(
@@ -1607,6 +1609,7 @@ fn resume_filter_wrappers_combine_existing_filters_in_a_single_e_flag() {
         .args(["run", "--filterset=test(/unit/)", "--profile", "ci"])
         .env("GOODFETCH_REAL_CARGO_NEXTEST", &probe)
         .env("GOODFETCH_GATE_RUNTIME_RESUME_FILTER_FILE", &resume_file)
+        .env_remove("GOODFETCH_NEXTEST_EXIT_FILE")
         .output()
         .unwrap();
     assert!(

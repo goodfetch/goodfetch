@@ -746,6 +746,9 @@ enum ResultsCommand {
         /// Scan locally and emit the quarantine report without calling GitHub's API.
         #[arg(long)]
         local_only: bool,
+        /// Read the entire results store instead of only the current and previous UTC month.
+        #[arg(long)]
+        all: bool,
         /// The repository whose issues the scan keeps, and GitHub's API.
         #[command(flatten)]
         github: github::Arguments,
@@ -1056,11 +1059,13 @@ fn run_results(command: ResultsCommand, environment: &Environment) -> anyhow::Re
             store,
             summary,
             local_only,
+            all,
             github,
         } => run_results_scan(
             store.as_deref(),
             summary.as_deref(),
             local_only,
+            all,
             &github,
             environment,
         ),
@@ -1095,14 +1100,20 @@ fn run_results_scan(
     store: Option<&std::path::Path>,
     summary: Option<&std::path::Path>,
     local_only: bool,
+    all: bool,
     github: &github::Arguments,
     environment: &Environment,
 ) -> anyhow::Result<ExitCode> {
     let store_dir =
         results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
     let summary_path = summary.map(|file| environment.path(file));
+    let window = if all {
+        scan::ScanWindow::All
+    } else {
+        scan::ScanWindow::current_two_months()
+    };
     if local_only {
-        let report = scan::scan_local(&store_dir, summary_path.as_deref())?;
+        let report = scan::scan_local(&store_dir, summary_path.as_deref(), window)?;
         output::line(report.render_markdown_summary().trim_end());
         return Ok(ExitCode::SUCCESS);
     }
@@ -1112,6 +1123,7 @@ fn run_results_scan(
         &github.api(environment.token()),
         &github.repository,
         summary_path.as_deref(),
+        window,
     )?))
 }
 

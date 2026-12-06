@@ -1549,6 +1549,33 @@ struct T3HarnessFixture {
 const T3_STAND_IN_XTASK: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
+  quarantine)
+    if [[ ${2:-} == exclude ]]; then
+      if [[ -n ${TEST_QUARANTINE_JSON:-} ]]; then
+        printf '%s\n' "$TEST_QUARANTINE_JSON"
+      else
+        printf '{"nextest":[],"vitest":[],"playwright":[],"pytest":[]}\n'
+      fi
+    fi
+    ;;
+  journeys)
+    if [[ ${2:-} == listings ]]; then
+      out_dir=""
+      shift 2
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --out) out_dir=$2; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [[ -n $out_dir && ${TEST_SKIP_LISTING_WRITES:-0} != 1 ]]; then
+        mkdir -p "$out_dir"
+        printf '{}\n' >"$out_dir/nextest.json"
+        printf '[]\n' >"$out_dir/vitest.json"
+        printf '{"tests":[]}\n' >"$out_dir/pytest.json"
+      fi
+    fi
+    ;;
   gate)
     case "${2:-}" in
       host-check) printf 'cores=4\nmemory_high_gb=8\n' ;;
@@ -1560,11 +1587,33 @@ case "${1:-}" in
         ;;
       t3)
         case "${3:-}" in
-          phase-plan) printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n' ;;
-          phase-record) printf 'recorded=true\n' ;;
+          phase-plan)
+            if [[ -n ${TEST_NEXTEST_PHASE_PLAN_OUT:-} && " $* " == *" --phase nextest-t3 "* ]]; then
+              printf '%b\n' "$TEST_NEXTEST_PHASE_PLAN_OUT"
+            else
+              printf 'action=run\nreason=fresh\nmissing_crates=\nresume_exclude_expr=\n'
+            fi
+            ;;
+          phase-record)
+            if [[ -n ${TEST_XTASK_PHASE_RECORD_LOG:-} ]]; then
+              printf '%s\n' "$*" >>"$TEST_XTASK_PHASE_RECORD_LOG"
+            fi
+            printf 'recorded=true\n'
+            ;;
+          verify-journeys | verify-conformance)
+            if [[ -n ${TEST_XTASK_VERIFY_LOG:-} ]]; then
+              printf '%s\n' "$*" >>"$TEST_XTASK_VERIFY_LOG"
+            fi
+            ;;
         esac
         ;;
     esac
+    ;;
+  docs-samples)
+    if [[ ${2:-} == check && ${TEST_FAIL_DOCS_SAMPLES_CHECK:-0} == 1 ]]; then
+      echo "simulated docs-samples check failure" >&2
+      exit 1
+    fi
     ;;
   test-tiers)
     if [[ ${2:-} == --print-filter && ${3:-} == container ]]; then
@@ -1596,7 +1645,7 @@ fn write_t3_stand_ins(
             r#"#!/usr/bin/env bash
 set -euo pipefail
 while [[ ${{1:-}} == *=* ]]; do shift; done
-printf '%s\tsuite=%s\tmcp_full=%s\n' "$*" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{just_log}'
+printf '%s\tsuite=%s\tmcp_full=%s\tquarantine_file=%s\n' "$*" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" "${{GOODFETCH_TEST_QUARANTINE_FILE:-}}" >> '{just_log}'
 case "${{1:-}}" in
   _test-nextest-prepare)
     meta_dir="$3"
@@ -1609,6 +1658,12 @@ case "${{1:-}}" in
   _test-tools)
     mkdir -p target
     printf '{{}}\n' > target/test-tools.json
+    ;;
+  docs-site-build)
+    if [[ ${{TEST_FAIL_DOCS_SITE_BUILD:-0}} == 1 ]]; then
+      echo "simulated docs-site-build failure" >&2
+      exit 1
+    fi
     ;;
 esac
 if [[ ${{TEST_MUTATE_CGROUP_ON_TS_PYTHON:-0}} == 1 && -n ${{GOODFETCH_GATE_CGROUP_DIR:-}} && " $* " == *" --vitest-only "* ]]; then
@@ -1632,15 +1687,23 @@ fi
 set -euo pipefail
 prof=""
 filter=""
+skips=()
+in_skips=false
 while [[ $# -gt 0 ]]; do
+  if $in_skips; then
+    skips+=("$1")
+    shift
+    continue
+  fi
   case "$1" in
     -P | --profile) prof="$2"; shift 2 ;;
     -E) filter="$2"; shift 2 ;;
+    --) in_skips=true; skips+=("--"); shift ;;
     *) shift ;;
   esac
 done
-printf 'profile=%s\tfilter=%s\tsuite=%s\tmcp_full=%s\n' \
-  "$prof" "$filter" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" >> '{nextest_log}'
+printf 'profile=%s\tfilter=%s\tsuite=%s\tmcp_full=%s\tskips=%s\n' \
+  "$prof" "$filter" "${{GOODFETCH_TEST_SUITE:-}}" "${{GOODFETCH_MCP_MATRIX_FULL:-}}" "${{skips[*]:-}}" >> '{nextest_log}'
 if [[ $prof == t3 && $filter != binary_id\(goodfetch-foxhound::it\)* && $filter != *prop_* ]]; then
   mkdir -p target/nextest/t3
   printf '<testsuites tests="1"/>\n' > target/nextest/t3/junit.xml
@@ -1682,6 +1745,8 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
         "gate-variables.sh",
         "output-value.sh",
         "t3-debt.sh",
+        "nextest-skips.sh",
+        "os-services.sh",
     ] {
         #[cfg(unix)]
         std::os::unix::fs::symlink(
@@ -1746,11 +1811,23 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
     let _ = std::fs::remove_file(&fx.just_log);
     let _ = std::fs::remove_file(&fx.nextest_log);
     let mut cmd = Command::new("bash");
+    for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars() {
+        if key.starts_with("GOODFETCH_") || key.starts_with("NEXTEST_") || key.starts_with("INSTA_")
+        {
+            cmd.env_remove(&key);
+        }
+    }
     cmd.current_dir(&fx.root)
         .args([
             "ci/t3-run.sh",
             "--mode",
             "quiet-window",
+            "--serial",
+            "--allow-non-main",
+            "--allow-partial",
             "--no-resume",
             "--records",
         ])
@@ -1762,20 +1839,6 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
         .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.stand_in_nextest)
         .env("GOODFETCH_T3_AUTO_TRIAGE", "0")
         .env("GOODFETCH_LAZYFS", "");
-    for key in [
-        "GOODFETCH_GATE_IN_CGROUP",
-        "GOODFETCH_GATE_CORES",
-        "GOODFETCH_T3_CORES",
-        "GATE_CGROUP_ROOT",
-        "GATE_PROC_CGROUP",
-    ] {
-        cmd.env_remove(key);
-    }
-    for (key, _) in std::env::vars() {
-        if key.starts_with("GOODFETCH_GATE_RUNTIME_") {
-            cmd.env_remove(&key);
-        }
-    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1899,6 +1962,40 @@ fn t3_run_writes_timings_jsonl_summary_table_and_preserves_junit_on_exit_trap() 
         .expect("nextest-t3 row");
     assert_eq!(nextest_row["exit_code"], 124, "got {nextest_row}");
     assert!(snapshotted.is_file(), "JUnit XML must be preserved");
+}
+
+/// Proof #2 (`N-02` + `N-18`): `run_prebuilt_nextest` feeds `ci/nextest-skips.sh`
+/// into `cargo-nextest` AND `ci/t3-run.sh` exports `GOODFETCH_TEST_QUARANTINE_FILE`
+/// so `ts-python` / `_test-unreferenced-snapshots` see active quarantines.
+#[test]
+fn t3_n02_n18_wires_quarantine_skips_into_prebuilt_nextest_and_exports_file() {
+    let fx = setup_t3_harness_fixture();
+    let q_json = r#"{"nextest":["--","--skip","quarantined::demo_case"],"vitest":[],"playwright":[],"pytest":[]}"#;
+    let out = run_real_t3_script(&fx, &[("TEST_QUARANTINE_JSON", q_json)]);
+    assert!(
+        out.status.success(),
+        "real ci/t3-run.sh with quarantine JSON failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let nextest_calls = std::fs::read_to_string(&fx.nextest_log).unwrap();
+    assert!(
+        nextest_calls.contains("skips=-- --skip quarantined::demo_case"),
+        "expected nextest-skips.sh args forwarded to prebuilt nextest:\n{nextest_calls}"
+    );
+    let just_calls = std::fs::read_to_string(&fx.just_log).unwrap();
+    let expected_q_path = fx
+        .root
+        .join("target/t3-nextest-metadata/quarantine-exclusions.json");
+    assert!(
+        just_calls.contains(&format!("quarantine_file={}", expected_q_path.display())),
+        "expected GOODFETCH_TEST_QUARANTINE_FILE exported to ts-python:\n{just_calls}"
+    );
+    let written = std::fs::read_to_string(&expected_q_path).unwrap();
+    assert!(
+        written.contains("quarantined::demo_case"),
+        "quarantine file must contain exclusions JSON:\n{written}"
+    );
 }
 
 fn write_fake_cgroup_fixtures(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -2102,6 +2199,30 @@ exec "$@"
         ),
         "expected fuzz-32 phase to invoke timeout with --kill-after=360s and 9000s budget:\n{timeout_calls}"
     );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 3600s") && line.contains(" stress ")),
+        "expected heavy-stress phase to invoke timeout with 3600s budget (H1-B):\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("journeys check")),
+        "expected journeys phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("mcp check")),
+        "expected conformance phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
+    );
+    assert!(
+        timeout_calls
+            .lines()
+            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("results scan")),
+        "expected junit-scan phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
+    );
 }
 
 fn setup_formal_simulation_fixture(
@@ -2170,17 +2291,21 @@ printf '%s\n' "${{GOODFETCH_TEST_SEED:-}}" >> '{seeds_log}'
 fn assert_formal_simulation_worker_pool(repo_root: &Path, base_path: &str) {
     let (sim_dir, sim_bin, fake_nextest, seeds_log) = setup_formal_simulation_fixture(repo_root);
     let sim_root = sim_dir.path();
+    let run_sim = |path: &str| {
+        Command::new("just")
+            .current_dir(sim_root)
+            .arg("simulation")
+            .env("PATH", path)
+            .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
+            .env("GOODFETCH_SIMULATION_JOBS", "4")
+            .env_remove("GOODFETCH_SWARM_T3")
+            .env_remove("GOODFETCH_TEST_QUARANTINE_FILE")
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap()
+    };
     let sim_path = format!("{}:{base_path}", sim_bin.display());
-    let sim_ok = Command::new("just")
-        .current_dir(sim_root)
-        .arg("simulation")
-        .env("PATH", &sim_path)
-        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
-        .env("GOODFETCH_SIMULATION_JOBS", "4")
-        .env_remove("GOODFETCH_SWARM_T3")
-        .env_remove("CARGO_TARGET_DIR")
-        .output()
-        .unwrap();
+    let sim_ok = run_sim(&sim_path);
     assert!(
         sim_ok.status.success(),
         "formal.just simulation failed:\nstdout:\n{}\nstderr:\n{}",
@@ -2236,16 +2361,7 @@ exec '{real_mv_path}' "$@"
     make_executable(&fake_mv);
     let _ = std::fs::remove_file(&seeds_log);
     let sim_empty_rc_path = format!("{}:{}:{base_path}", mv_bin.display(), sim_bin.display());
-    let sim_empty = Command::new("just")
-        .current_dir(sim_root)
-        .arg("simulation")
-        .env("PATH", &sim_empty_rc_path)
-        .env("GOODFETCH_REAL_CARGO_NEXTEST", &fake_nextest)
-        .env("GOODFETCH_SIMULATION_JOBS", "4")
-        .env_remove("GOODFETCH_SWARM_T3")
-        .env_remove("CARGO_TARGET_DIR")
-        .output()
-        .unwrap();
+    let sim_empty = run_sim(&sim_empty_rc_path);
     assert!(
         !sim_empty.status.success(),
         "0-byte rc file must fail closed:\nstdout:\n{}\nstderr:\n{}",
@@ -2326,4 +2442,243 @@ fn w2a_inphase_parallelism_and_timeout_headroom_contracts() {
     let base_path = std::env::var("PATH").unwrap_or_default();
     assert_t3_runtime_timeout_headroom(&base_path);
     assert_formal_simulation_worker_pool(repo_root, &base_path);
+}
+
+#[test]
+fn t3_n12_per_carrier_reuse_preserves_verification_and_missing_listings_fail_closed() {
+    let fx = setup_t3_harness_fixture();
+    let verify_log = fx.root.join("verify-calls.log");
+
+    // 1. Partial reuse of an unrelated crate (`reused=1`, all Journey and
+    //    Conformance producers present in `missing_targets`) must keep BOTH
+    //    `--require-result-documents` and `--require-case-logs` enabled.
+    let out_unrelated = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_XTASK_VERIFY_LOG", &verify_log.display().to_string()),
+            (
+                "TEST_NEXTEST_PHASE_PLAN_OUT",
+                "action=run\\nreused=1\\nmissing_crates=goodfetch-collie goodfetch-foxhound goodfetch-conformance goodfetch-collie-client\\nmissing_targets=goodfetch-collie::it goodfetch-foxhound::it goodfetch-conformance::it goodfetch-collie-client::it\\nresume_exclude_expr=\\nreason=partial",
+            ),
+        ],
+    );
+    assert!(
+        out_unrelated.status.success(),
+        "unrelated partial reuse run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_unrelated.stdout),
+        String::from_utf8_lossy(&out_unrelated.stderr)
+    );
+    let calls = std::fs::read_to_string(&verify_log).unwrap();
+    assert!(
+        calls.contains("verify-journeys") && calls.contains("--require-result-documents"),
+        "fresh journey producers must keep --require-result-documents:\n{calls}"
+    );
+    assert!(
+        calls.contains("verify-conformance") && calls.contains("--require-case-logs"),
+        "fresh conformance producers must keep --require-case-logs:\n{calls}"
+    );
+
+    // 2. Reusing `goodfetch-conformance::it` (absent from `missing_targets`)
+    //    disables `--require-result-documents` while keeping `--require-case-logs`
+    //    because all client conformance case-log producers ran fresh.
+    let _ = std::fs::remove_file(&verify_log);
+    let out_journey_reused = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_XTASK_VERIFY_LOG", &verify_log.display().to_string()),
+            (
+                "TEST_NEXTEST_PHASE_PLAN_OUT",
+                "action=run\\nreused=1\\nmissing_crates=goodfetch-collie goodfetch-foxhound goodfetch-collie-client\\nmissing_targets=goodfetch-collie::it goodfetch-foxhound::it goodfetch-collie-client::it\\nresume_exclude_expr=\\nreason=partial",
+            ),
+        ],
+    );
+    assert!(
+        out_journey_reused.status.success(),
+        "partial journey reuse run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_journey_reused.stdout),
+        String::from_utf8_lossy(&out_journey_reused.stderr)
+    );
+    let calls_partial = std::fs::read_to_string(&verify_log).unwrap();
+    assert!(
+        calls_partial.contains("verify-journeys")
+            && !calls_partial.contains("--require-result-documents"),
+        "reused journey producer should omit --require-result-documents:\n{calls_partial}"
+    );
+    assert!(
+        calls_partial.contains("verify-conformance")
+            && calls_partial.contains("--require-case-logs"),
+        "fresh client conformance producers must keep --require-case-logs:\n{calls_partial}"
+    );
+
+    // 3. Missing listing JSON files must fail closed with clear diagnostics
+    //    instead of silently skipping verify-journeys / verify-conformance.
+    let _ = std::fs::remove_file(&verify_log);
+    let out_missing = run_real_t3_script(
+        &fx,
+        &[
+            ("TEST_XTASK_VERIFY_LOG", &verify_log.display().to_string()),
+            ("TEST_SKIP_LISTING_WRITES", "1"),
+        ],
+    );
+    assert!(
+        !out_missing.status.success(),
+        "missing listing JSON files must fail closed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_missing.stdout),
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_missing.stdout),
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    assert!(
+        combined.contains("missing expected listing JSON file(s)"),
+        "expected fail-closed listing diagnostic:\n{combined}"
+    );
+}
+
+#[test]
+fn formal_simulation_forwards_quarantine_skips_from_env_file() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let (sim_dir, sim_bin, _fake_nextest, _seeds_log) = setup_formal_simulation_fixture(repo_root);
+    let sim_root = sim_dir.path();
+    std::fs::create_dir_all(sim_root.join("ci")).unwrap();
+    for script in ["nextest-skips.sh", "os-services.sh"] {
+        let src = repo_root.join("ci").join(script);
+        let dst = sim_root.join("ci").join(script);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src, &dst).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(&src, &dst).unwrap();
+    }
+    let args_log = sim_root.join("nextest-args.log");
+    let capture_nextest = sim_bin.join("cargo-nextest-args");
+    std::fs::write(
+        &capture_nextest,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&capture_nextest);
+
+    let quarantine_file = sim_root.join("quarantine.json");
+    std::fs::write(
+        &quarantine_file,
+        r#"{"nextest":["--","--skip","simulation::quarantined_case"],"vitest":[],"playwright":[],"pytest":[]}"#,
+    )
+    .unwrap();
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let sim_path = format!("{}:{base_path}", sim_bin.display());
+    let out = Command::new("just")
+        .current_dir(sim_root)
+        .arg("simulation")
+        .env("PATH", &sim_path)
+        .env("GOODFETCH_REAL_CARGO_NEXTEST", &capture_nextest)
+        .env("GOODFETCH_TEST_QUARANTINE_FILE", &quarantine_file)
+        .env("GOODFETCH_SIMULATION_JOBS", "2")
+        .env_remove("GOODFETCH_SWARM_T3")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "just simulation with quarantine file failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert_eq!(
+        logged.lines().count(),
+        16,
+        "expected 16 seed runs:\n{logged}"
+    );
+    assert!(
+        logged
+            .lines()
+            .all(|line| line.contains("-- --skip simulation::quarantined_case")),
+        "every simulation seed must receive quarantine skip args:\n{logged}"
+    );
+}
+
+#[test]
+fn t3_ts_python_docs_samples_check_failure_blocks_l1_promotion() {
+    let fx = setup_t3_harness_fixture();
+    let record_log = fx.root.join("phase-record.log");
+    let manifest_dir = fx.root.join("target/docs-samples");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::write(manifest_dir.join("manifest.json"), "{}\n").unwrap();
+
+    let run_phase = |extra_env: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&record_log);
+        let mut cmd = Command::new("bash");
+        for key in ["CARGO_TARGET_DIR", "GATE_CGROUP_ROOT", "GATE_PROC_CGROUP"] {
+            cmd.env_remove(key);
+        }
+        for (key, _) in std::env::vars() {
+            if key.starts_with("GOODFETCH_")
+                || key.starts_with("NEXTEST_")
+                || key.starts_with("INSTA_")
+            {
+                cmd.env_remove(&key);
+            }
+        }
+        cmd.current_dir(&fx.root)
+            .args([
+                "ci/t3-run.sh",
+                "--run-phase",
+                "ts-python",
+                "--allow-non-main",
+                "--records",
+            ])
+            .arg(&fx.records)
+            .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
+            .env("GOODFETCH_T3_TIMINGS_FILE", &fx.timings)
+            .env("GOODFETCH_XTASK_BIN", &fx.stand_in_xtask)
+            .env("JUST", &fx.stand_in_just)
+            .env("GOODFETCH_REAL_CARGO_NEXTEST", &fx.stand_in_nextest)
+            .env("GOODFETCH_GATE_RUNTIME_T3_CORES", "4")
+            .env("TEST_XTASK_PHASE_RECORD_LOG", &record_log);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. When all three runners pass (`0`) and `docs-samples check` fails with
+    //    `ds_rc=1`, `ts-python` must still return `1` while passing a fatal
+    //    exit status (`2`) to `phase-record` so L1 does not promote passing
+    //    packages and allow the next run to reuse & skip `docs-samples check`.
+    let out = run_phase(&[("TEST_FAIL_DOCS_SAMPLES_CHECK", "1")]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ts-python must still return status 1 when docs-samples check exits 1:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded = std::fs::read_to_string(&record_log).unwrap();
+    assert!(
+        recorded.contains("--phase ts-python --exit-status 2 "),
+        "ds_rc=1 must pass non-promotable --exit-status 2 to phase-record:\n{recorded}"
+    );
+
+    // 2. When `docs-site-build` fails before runners/docs-samples run, `set -u`
+    //    must not abort on an unset `ds_rc`, and status 1 is preserved.
+    let build_fail = run_phase(&[("TEST_FAIL_DOCS_SITE_BUILD", "1")]);
+    assert_eq!(
+        build_fail.status.code(),
+        Some(1),
+        "docs-site-build failure must exit cleanly with status 1 (no unbound ds_rc):\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_fail.stdout),
+        String::from_utf8_lossy(&build_fail.stderr)
+    );
+    let recorded_build_fail = std::fs::read_to_string(&record_log).unwrap();
+    assert!(
+        recorded_build_fail.contains("--phase ts-python --exit-status 1 "),
+        "docs-site-build failure should record status 1 without ds_rc override:\n{recorded_build_fail}"
+    );
 }

@@ -8,7 +8,12 @@ import {
   toWire,
   type ClientConnection,
 } from "@goodfetch/collie-client/runtime";
-import { checkCrawlStartable, checkSeedPayloads, type Crawl } from "./crawl.ts";
+import {
+  checkCrawlStartable,
+  checkSeedPayloads,
+  crawlHasPayloadSchemas,
+  type Crawl,
+} from "./crawl.ts";
 import type { Enqueued, RunAddSeedsParams, Seed, SeedAttempt } from "./generated/index.ts";
 import { foxhoundWire } from "./generated/wire.ts";
 
@@ -25,6 +30,16 @@ export interface SeedStreamInput {
   readonly attempt: SeedAttempt | undefined;
   readonly source: Iterable<Seed> | AsyncIterable<Seed>;
   readonly signal: AbortSignal | undefined;
+}
+
+/** Whether `value` is a Promise-like thenable that requires awaiting. */
+function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "then" in value &&
+    typeof value.then === "function"
+  );
 }
 
 /** Pulls from either a sync `Iterable` or an `AsyncIterable` of seeds. */
@@ -88,7 +103,8 @@ export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
             const limit = Math.min(engineCredits, consumerRoom, SEED_BATCH_MAX);
             const batch: Seed[] = [];
             while (batch.length < limit && !isStopped()) {
-              const step = await iterator.next();
+              const next = iterator.next();
+              const step = isPromiseLike(next) ? await next : next;
               if (step.done === true) {
                 ended = true;
                 break;
@@ -99,7 +115,9 @@ export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
             if (batch.length === 0 && !ended) break;
             if (input.crawl !== undefined && batch.length > 0) {
               checkCrawlStartable(input.crawl, batch);
-              await checkSeedPayloads(input.crawl, batch);
+              if (crawlHasPayloadSchemas(input.crawl)) {
+                await checkSeedPayloads(input.crawl, batch);
+              }
             }
             engineCredits -= batch.length;
             consumerRoom -= batch.length;
@@ -174,6 +192,8 @@ export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
 
       const result = Promise.race([realStream.result, localFailure]).finally(() => {
         stopped = true;
+        // Settle the losing sentinel promise so async-leak tracking does not report it as unsettled.
+        failStream?.(undefined);
         void closeIterator(iterator);
       });
 

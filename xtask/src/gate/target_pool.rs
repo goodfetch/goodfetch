@@ -1154,7 +1154,7 @@ fn evict_lru_parked(
             .slots
             .iter()
             .filter(|(k, _)| !keep.contains(&k.as_str()))
-            .min_by_key(|(k, rec)| (rec.last_used_epoch, k.as_str()))
+            .min_by_key(|(k, rec)| (k.as_str() == MAIN_SEED_KEY, rec.last_used_epoch, k.as_str()))
             .map(|(k, _)| k.clone());
         let Some(victim) = victim else {
             break;
@@ -1779,10 +1779,12 @@ pub(super) fn sweep_parked_slots_with_free(
 
     let mut free_gb_after = read_free_bytes(&config.pool_dir)? / GIB;
     while free_gb_after < config.evict_line_gb && !index.slots.is_empty() {
+        // Evict `main-seed` strictly last so the warm baseline seed survives
+        // disk-floor pressure until all regular parked PR slots have been reclaimed.
         let victim = index
             .slots
             .iter()
-            .min_by_key(|(k, rec)| (rec.last_used_epoch, k.as_str()))
+            .min_by_key(|(k, rec)| (k.as_str() == MAIN_SEED_KEY, rec.last_used_epoch, k.as_str()))
             .map(|(k, _)| k.clone());
         let Some(victim) = victim else {
             break;
@@ -2671,6 +2673,61 @@ mod tests {
         assert!(!slot_dir(&cfg.pool_dir, "pr-1").exists());
         assert!(slot_dir(&cfg.pool_dir, "pr-2").is_dir());
         assert!(cfg.worktree.join("target").is_dir());
+    }
+
+    #[test]
+    fn sweep_disk_floor_evicts_main_seed_last_even_when_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path(), 4, false);
+        let pr1 = SlotKey::parse("pr-1").unwrap();
+        let pr3 = SlotKey::parse("pr-3").unwrap();
+
+        // Create main-seed at an OLDER timestamp (10) than pr-1 (50) and pr-2 (60).
+        activate_slot(&cfg, &pr1, 10, 200).unwrap();
+        on_merge_slot(&cfg, &pr1, 10).unwrap(); // creates main-seed with last_used_epoch=10
+        assert!(slot_dir(&cfg.pool_dir, MAIN_SEED_KEY).is_dir());
+
+        // Now populate pr-1 (epoch 50), pr-2 (epoch 60), and active pr-3 (epoch 70).
+        // Park pr-1 and pr-2 without claiming main-seed by writing slots directly via index.
+        let mut index = load_index(&cfg.pool_dir);
+        for (key, epoch) in [("pr-1", 50_u64), ("pr-2", 60_u64)] {
+            fs::create_dir_all(slot_dir(&cfg.pool_dir, key)).unwrap();
+            index.slots.insert(
+                key.to_owned(),
+                SlotRecord {
+                    last_used_epoch: epoch,
+                    head_commit: None,
+                },
+            );
+        }
+        index.active_key = Some(pr3.as_str().to_owned());
+        save_index(&cfg.pool_dir, &index).unwrap();
+        fs::create_dir_all(cfg.worktree.join("target")).unwrap();
+
+        let sweep_cfg = SweepConfig {
+            worktree: cfg.worktree.clone(),
+            pool_dir: cfg.pool_dir.clone(),
+            sweep_line_gb: 85,
+            evict_line_gb: 75,
+            keep_hours: 2,
+            include_active: false,
+            dry_run: false,
+            force_symlink_mode: false,
+        };
+        // Keep free space below evict_line_gb until all 3 parked slots are evicted so we observe full order.
+        let report = sweep_parked_slots_with_free(&sweep_cfg, SystemTime::now(), |_| {
+            if slot_dir(&cfg.pool_dir, MAIN_SEED_KEY).exists() {
+                Ok(50 * GIB)
+            } else {
+                Ok(100 * GIB)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            report.evicted_slots,
+            vec!["pr-1", "pr-2", MAIN_SEED_KEY],
+            "main-seed must be evicted strictly last despite having the oldest last_used_epoch"
+        );
     }
 
     #[test]

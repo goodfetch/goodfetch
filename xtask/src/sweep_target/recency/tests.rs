@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use rstest::rstest;
 
-use super::{Candidate, Swept, Times, least_read_first};
+use super::{Candidate, CandidateKind, Swept, Times, least_read_first};
 
 /// A moment, `hours` after an arbitrary origin.
 fn at(hours: u64) -> SystemTime {
@@ -56,8 +56,9 @@ fn candidate(last: u64, target: usize, name: &str) -> Candidate {
     Candidate {
         last: at(last),
         target,
+        profile: 0,
         paths: vec![PathBuf::from(name)],
-        unit: None,
+        kind: CandidateKind::Orphan,
     }
 }
 

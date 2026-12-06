@@ -49,6 +49,18 @@ impl Times {
     }
 }
 
+/// What kind of removable artifact a [`Candidate`] represents, so deletion can
+/// re-stat recency under its profile lock before unlinking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CandidateKind {
+    /// A build unit indexed in the sweep's fingerprints table.
+    Unit(usize),
+    /// A hashed artifact with no matching fingerprint folder.
+    Orphan,
+    /// A crate's `incremental/<crate>` folder.
+    Incremental,
+}
+
 /// What the free-space sweep may remove: a unit's hashed files, then its
 /// fingerprint, or a file with no unit, or an incremental folder.
 #[derive(Debug)]
@@ -57,9 +69,11 @@ pub(super) struct Candidate {
     pub(super) last: SystemTime,
     /// Its target's index.
     pub(super) target: usize,
+    /// Its profile's index in the sweep's scanned profile list.
+    pub(super) profile: usize,
     pub(super) paths: Vec<PathBuf>,
-    /// The unit's index in the fingerprints, for a unit.
-    pub(super) unit: Option<usize>,
+    /// What kind of candidate this is (unit fingerprint, orphan file, or incremental dir).
+    pub(super) kind: CandidateKind,
 }
 
 /// Takes `candidates`, least recently read first, each while `under_line`

@@ -95,10 +95,54 @@ export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
       };
       opened.signal?.addEventListener("abort", finishOnAbort, { once: true });
 
-      const pump = async (): Promise<void> => {
-        if (pumping || ended || isStopped()) return;
-        pumping = true;
+      const sendBatch = (batch: Seed[]): void => {
+        const wireSeeds = batch.map((item) => toWire(item, { type: "Seed" }, foxhoundWire.types));
+        realStream.notify?.("$/seeds", {
+          id: realStream.id,
+          seeds: wireSeeds,
+          ...(ended ? { end: true } : {}),
+        });
+      };
+
+      const finishAsyncPump = async (
+        initialBatch: Seed[],
+        pendingStep: PromiseLike<IteratorResult<Seed>> | undefined,
+        initialLimit: number,
+      ): Promise<void> => {
         try {
+          if (pendingStep !== undefined) {
+            const first = await pendingStep;
+            if (isStopped()) return;
+            if (first.done === true) {
+              ended = true;
+            } else {
+              initialBatch.push(first.value);
+            }
+            while (!ended && initialBatch.length < initialLimit && !isStopped()) {
+              const next = iterator.next();
+              const step = isPromiseLike(next) ? await next : next;
+              if (step.done === true) {
+                ended = true;
+                break;
+              }
+              initialBatch.push(step.value);
+            }
+          }
+          if (!isStopped() && (initialBatch.length > 0 || ended)) {
+            if (input.crawl !== undefined && initialBatch.length > 0) {
+              if (pendingStep !== undefined) {
+                checkCrawlStartable(input.crawl, initialBatch);
+              }
+              if (crawlHasPayloadSchemas(input.crawl)) {
+                await checkSeedPayloads(input.crawl, initialBatch);
+              }
+            }
+            if (!isStopped()) {
+              engineCredits -= initialBatch.length;
+              consumerRoom -= initialBatch.length;
+              sendBatch(initialBatch);
+            }
+          }
           while (engineCredits > 0 && consumerRoom > 0 && !ended && !isStopped()) {
             const limit = Math.min(engineCredits, consumerRoom, SEED_BATCH_MAX);
             const batch: Seed[] = [];
@@ -119,16 +163,10 @@ export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
                 await checkSeedPayloads(input.crawl, batch);
               }
             }
+            if (isStopped()) break;
             engineCredits -= batch.length;
             consumerRoom -= batch.length;
-            const wireSeeds = batch.map((item) =>
-              toWire(item, { type: "Seed" }, foxhoundWire.types),
-            );
-            realStream.notify?.("$/seeds", {
-              id: realStream.id,
-              seeds: wireSeeds,
-              ...(ended ? { end: true } : {}),
-            });
+            sendBatch(batch);
           }
         } catch (error) {
           stopped = true;
@@ -139,9 +177,58 @@ export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
           pumping = false;
         }
       };
+
+      const pump = (): void => {
+        if (pumping || ended || isStopped()) return;
+        pumping = true;
+        let handedOff = false;
+        try {
+          while (engineCredits > 0 && consumerRoom > 0 && !ended && !isStopped()) {
+            const limit = Math.min(engineCredits, consumerRoom, SEED_BATCH_MAX);
+            const batch: Seed[] = [];
+            while (batch.length < limit && !isStopped()) {
+              const next = iterator.next();
+              if (isPromiseLike(next)) {
+                handedOff = true;
+                void finishAsyncPump(batch, next, limit);
+                return;
+              }
+              if (next.done === true) {
+                ended = true;
+                break;
+              }
+              batch.push(next.value);
+            }
+            if (isStopped()) break;
+            if (batch.length === 0 && !ended) break;
+            if (input.crawl !== undefined && batch.length > 0) {
+              checkCrawlStartable(input.crawl, batch);
+              if (crawlHasPayloadSchemas(input.crawl)) {
+                handedOff = true;
+                void finishAsyncPump(batch, undefined, limit);
+                return;
+              }
+            }
+            engineCredits -= batch.length;
+            consumerRoom -= batch.length;
+            sendBatch(batch);
+          }
+        } catch (error) {
+          stopped = true;
+          localAbort.abort(error);
+          void closeIterator(iterator).then(() => {
+            failStream?.(error);
+            return undefined;
+          });
+        } finally {
+          if (!handedOff) {
+            pumping = false;
+          }
+        }
+      };
       const resume = (): void => {
         if (engineCredits > 0 && consumerRoom > 0 && !ended && !stopped) {
-          void pump();
+          pump();
         }
       };
 
@@ -192,6 +279,7 @@ export function openSeedStream(input: SeedStreamInput): Sequence<Enqueued> {
 
       const result = Promise.race([realStream.result, localFailure]).finally(() => {
         stopped = true;
+        opened.signal?.removeEventListener("abort", finishOnAbort);
         // Settle the losing sentinel promise so async-leak tracking does not report it as unsettled.
         failStream?.(undefined);
         void closeIterator(iterator);

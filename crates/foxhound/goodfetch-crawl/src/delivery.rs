@@ -176,19 +176,26 @@ use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuc
 use goodfetch_protocol::foxhound::progress::{HELD_DOMAINS, InFlightPhase, InFlightRequest};
 
 mod attempt;
+pub use attempt::count_hook_wire_message;
+pub(crate) use attempt::{
+    hook_raised_failure, invalid_hook_change_failure, status_failure, unexpected_ending_failure,
+    validate_before_request_headers,
+};
 mod document_answer;
 mod failure;
 mod merged;
 
-use failure::{AttemptFailure, RETRY_AFTER_FIX, Why, kept_failure, retried_or_failed};
+pub(crate) use failure::AttemptFailure;
+use failure::{RETRY_AFTER_FIX, Why, kept_failure, retried_or_failed};
 mod pages;
 mod politeness;
 mod watch;
 mod websub;
 
+pub(crate) use attempt::run_hand_over;
 use attempt::{
     Answer, Attempt, Escalating, Handling, Lessons, Tiering, TransportSession, effect,
-    handler_lease, leased_count, run_hand_over,
+    handler_lease, leased_count,
 };
 use merged::merged;
 use pages::{Pages, Start};
@@ -298,8 +305,9 @@ pub(crate) async fn drive(
     ),
 ) {
     let resolved = settings.resolved();
-    // Each stage's chain is built once, as the Run opens (ADR 0104).
-    let hooks = std::sync::Arc::new(Hooks::of(hooks, resolved, labels.hook_timeouts()));
+    let work = run.identity().metrics().counted_work();
+    // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
+    let hooks = std::sync::Arc::new(Hooks::of(hooks, resolved, labels.hook_timeouts(), work));
     let mut servers = vec![Serving {
         context,
         left: None,
@@ -1836,7 +1844,11 @@ pub(crate) async fn resume(
             parts
         }
     };
-    let egress = resumed_domain_policy(settings.resolved(), run.identity().id());
+    let replaying = context
+        .engine()
+        .recordings()
+        .is_replaying(run.identity().id());
+    let egress = resumed_domain_policy(settings.resolved(), run.identity().id(), replaying);
     let invariants = invariants.with_partition_router(crawls.router(run.identity().id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
     opening.finish();
@@ -2079,6 +2091,9 @@ impl Fetching<'_> {
             extractor: label_overrides.extractor,
             encoding: label_overrides.encoding,
             content_types: label_overrides.content_types,
+            handle_statuses: self
+                .labels
+                .handle_statuses(label, &of_run.following.handled),
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
             kept_config: {
@@ -2444,6 +2459,7 @@ fn in_flight_request(
         tier: fetches.map(|tier| tier.as_str().to_owned()),
         attempt: leased.attempt,
         started_at,
+        waiting: None,
     }
 }
 
@@ -2818,6 +2834,7 @@ async fn warn_domains_behind(
 struct Settling {
     server: usize,
     waiting: Waiting,
+    domain_key: Option<String>,
     domain: Ended,
     held: Option<SystemTime>,
 }
@@ -3219,6 +3236,7 @@ fn planned_unsuccessful_revisit(
             Some(clear_revisit_schedule(attempt, prev_row, previous))
         }
         Answer::Refused(_)
+        | Answer::HookSkipped(_)
         | Answer::RobotsTxtUnreachable(_)
         | Answer::HopsRobotsTxtUnreachable(_)
             if is_revisit =>
@@ -3548,6 +3566,7 @@ fn scored(
         settlings.push(Settling {
             server: attempt.server,
             waiting,
+            domain_key: attempt.domain_key.clone(),
             domain,
             held,
         });
@@ -3574,20 +3593,23 @@ async fn returned(
     for (settling, again) in settled {
         let Settling {
             waiting,
+            domain_key,
             domain,
             held,
             ..
         } = settling;
+        let effective_key = domain_key.as_deref().unwrap_or(&waiting.key);
         if let Some(asked) = held {
             let clock = run.identity().clock();
             if let Ok(wait) = asked.duration_since(clock.wall()) {
-                admission.refuse(&waiting.key, clock.now() + wait, asked);
+                admission.refuse(effective_key, clock.now() + wait, asked);
             }
         }
         admission
             .ended(
                 &waiting.id,
                 &waiting.key,
+                domain_key.as_deref(),
                 run.identity().clock().now(),
                 domain,
             )
@@ -3857,7 +3879,7 @@ async fn admit(
             .any(|drawn| drawn.leased.crawl_request.id == *id)
             && !pooled.state.waits_to_draw(id)
         {
-            admission.ended(id, key, now, Ended::Done).await;
+            admission.ended(id, key, None, now, Ended::Done).await;
         }
     }
     for key in drained {
@@ -4074,6 +4096,22 @@ async fn queue_outcome(
         retried_or_failed(policy, tries, failure, why, retryable)
     };
     let mut commits = false;
+    let ended_reason = match &answer {
+        Answer::Handled(CrawlRequestHandled {
+            skipped: Some(_), ..
+        })
+        | Answer::HookSkipped(_) => "skipped",
+        Answer::Handled(_) => "returned",
+        Answer::LeaseEnded => "lease_lost",
+        Answer::ClientGone | Answer::Released => "run_closed",
+        Answer::Failed(failed) => match failed.code.as_str() {
+            "retry_requested" => "retry_requested",
+            "handler_failed" => "handler_failed",
+            "deadline_exceeded" => "handler_timeout",
+            _ => "failed",
+        },
+        _ => "ended",
+    };
     let unsuccessful = match answer {
         Answer::Handled(CrawlRequestHandled {
             skipped: Some(skip),
@@ -4083,6 +4121,10 @@ async fn queue_outcome(
             message: Some(skip.message),
         },
         Answer::Refused(reason) => refused(reason),
+        Answer::HookSkipped(message) => Unsuccessful::Skipped {
+            reason: SkipReason::Hook,
+            message: Some(message),
+        },
         Answer::RobotsTxtUnreachable(message) | Answer::HopsRobotsTxtUnreachable(message)
             if policy.may_retry(leased.tries) =>
         {
@@ -4195,6 +4237,7 @@ async fn queue_outcome(
         unsuccessful,
         ended_at: run.identity().point_in_time(),
     };
+    lease.release_with_reason(ended_reason);
     queued(
         on,
         (leased, lease),

@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use goodfetch_engine::admission::{PermitAnswer, Wakes};
 use goodfetch_engine::lease::PermitWait;
 use goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE;
+use goodfetch_protocol::foxhound::progress::DOMAIN_DELAY;
+use goodfetch_protocol::foxhound::settings::POLITENESS_DOMAIN_DELAY;
 use goodfetch_protocol::governor::WorkKind;
 
 use super::super::failure::unsent;
@@ -53,7 +55,21 @@ impl On<'_> {
         // so every task obeys the global lock order (Politeness -> WorkKind::Http).
         let released = self.hand_over.fetch_admission.give_back();
         let (clock, leased, lease) = (self.run.identity().clock(), self.leased, self.lease);
-        let (id, key) = (&leased.waiting.id, &leased.waiting.key);
+        let rewritten_url = self
+            .before_request
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|changes| changes.url.clone());
+        let effective_url = rewritten_url
+            .as_deref()
+            .unwrap_or(&leased.crawl_request.url);
+        let effective_key = if rewritten_url.is_some() {
+            self.hand_over.of_run.keys.key(effective_url)
+        } else {
+            leased.waiting.key.clone()
+        };
+        let (id, key) = (&leased.waiting.id, &effective_key);
         let mut waiting: Option<PermitWait> = None;
         loop {
             let answer = tokio::select! {
@@ -84,7 +100,11 @@ impl On<'_> {
                 Err(_) => return Some(Answer::LeaseEnded),
             };
             if waiting.is_none() {
-                waiting = Some(self.hand_over.lease.permit_wait(&leased.crawl_request.url));
+                waiting = Some(self.hand_over.lease.permit_wait_for(
+                    effective_url,
+                    DOMAIN_DELAY,
+                    Some(POLITENESS_DOMAIN_DELAY.name),
+                ));
             }
             tokio::select! {
                 biased;

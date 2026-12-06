@@ -742,6 +742,13 @@ impl Response {
         self.inner.from_service_worker()
     }
 
+    /// Redirect hops followed to reach this response, in order, each refresh
+    /// hop marked (`refresh: true`; ADR 0118).
+    #[must_use]
+    pub fn redirect_chain(&self) -> &[goodfetch_protocol::page::ResponseRedirect] {
+        self.inner.redirect_chain()
+    }
+
     /// Reads the body of the response a page's request got, once the
     /// request finished, as a page body's handle: kept already for a
     /// response `page.wait_for_request_finished` answered, and otherwise

@@ -84,3 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Naming Hooks for `runHook`
+
+In Foxhound's testing kit, `engine.runHook(crawl, name, input)` (Python and Rust `run_hook`) runs one Hook in code by the name it carries on a built stage context and returns `answered` (with its change), `skipped`, `retry_requested`, `dropped`, `rejected`, `blocked`, or `failed`; an unknown name throws `HookUnknownError` (`hook_unknown`) naming the closest Hook on the crawl (ADRs 0104, 0105). Give every Hook in code an explicit name (`{ name }` in TypeScript, `name=...` in Python, `.named(...)` in Rust) rather than relying on positional `stage#position` defaults so test calls, Run traces, and `hook_failed` reports remain stable as Hooks are added or reordered.

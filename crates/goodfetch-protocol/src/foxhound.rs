@@ -36,6 +36,8 @@ pub mod provenance;
 pub mod record;
 pub mod rejections;
 pub mod report;
+pub mod run_handler;
+pub mod run_hook;
 pub mod search;
 pub mod session_pool;
 pub mod settings;

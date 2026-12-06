@@ -22,6 +22,7 @@ use Service::{
 /// its calls belongs to.
 #[rstest::rstest]
 #[case::read(Row::Read, Some("page.formats"), [S, S, S, S, S])]
+#[case::read_content(Row::Read, Some("page.content"), [S, S, S, S, S])]
 #[case::question(Row::Question, Some("locator.is_visible"), [M, M, M, S, S])]
 #[case::state_wait(Row::StateWait, Some("locator.wait_for"), [W, W, W, S, S])]
 #[case::network_wait(Row::NetworkWait, Some("page.wait_for_response"), [E, R, E, S, S])]
@@ -51,6 +52,8 @@ fn each_row_on_each_tier_serves_what_the_specs_table_writes(
 #[rstest::rstest]
 #[case::served_under_auto("page.formats", FetchTier::Http, false, Verdict::Serve(S))]
 #[case::served_when_forced("page.formats", FetchTier::Http, true, Verdict::Serve(S))]
+#[case::content_served_under_auto("page.content", FetchTier::Http, false, Verdict::Serve(S))]
+#[case::content_served_when_forced("page.content", FetchTier::Http, true, Verdict::Serve(S))]
 #[case::replayed_when_forced(
     "page.wait_for_response",
     FetchTier::DiscoveredApi,

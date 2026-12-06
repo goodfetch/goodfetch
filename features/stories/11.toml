@@ -2569,6 +2569,204 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1026
+title = "As a developer, I want one `CrawlContext` on every fetch tier, holding `request` (id, url, label, typed payload, depth, attempt), `page`, `response`, `tier()`, `run`, `enqueue`, `enqueueLinks`, `push`, `skip` and `retry`, so that moving a Label between `http` and `browser` is a setting, not a rewrite (ADR 0093; K03; P11, P49)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1027
+title = "As a developer, I want `ctx.page` to be Collie's `Page` with its AI verbs, served from the Crawl request's document on the document tiers and the browser's page on `browser`, each call bound to the lease and counted in the crawl's own Run, so that a handler reads a page one way on every tier and no Collie Run opens inside a crawl (ADRs 0085, 0093; P20, K03)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1029
+title = "As a developer, I want `ctx.response` to hold the final response after redirects with its status, headers as received, redirect chain (a refresh hop marked) and body, `text()` decoding with the document's own encoding so that it agrees with `page.content()`, and `json()` reading UTF-8, so that a handler reads the bytes the crawl saw (ADRs 0118, 0119; H16, H17, H25, D04)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1030
+title = "As a developer, I want `crawl.content_types` per Label to skip other types as `skipped` with reason `content_type`, and a listed non-document type to give a `page` with no document where a locator, `content()`, `evaluate`, screenshot or AI verb fails `response_not_document` naming the type and pointing at `ctx.response`, so that a PDF Label reads its bytes without a browser download (ADR 0119; D04)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1031
+title = "As a developer, I want `keptResponse(url)` and `keptResponses(url?)` to read the responses the Label's `fetch.kept_responses.urls` kept, with bodies, and `responses_not_kept` with `{ label }` when none were asked for, so that a handler reads the JSON a page fetched without waiting for it (ADR 0110; P30)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1032
+title = "As a developer, I want the context to have no `log`, `session`, `sendRequest`, selector API or `extendTimeout()`, the docs pointing at my own logger, `page.session()`, `page.request`, `page.locator` and the Label's `timeout.handler`, so that one way exists for each task (ADR 0093; S2, G4)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1033
+title = "As a developer, I want a context to belong to one attempt, a later call on it (an un-awaited `enqueue`, a stored context) to fail `attempt_ended` naming why the attempt ended, and Python's `AttemptEndedError` to derive from `BaseException` so that `except Exception:` lets it through, so that a stale context never writes into a later attempt (ADR 0093; P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1034
+title = "As a developer, I want `ctx.skip(message)` and `ctx.retry(message)` to unwind (TypeScript `never`, Python `NoReturn`, Rust `return Err(ctx.skip(…))`), ending the request `skipped` with reason `handler` or `retry_requested` counted against `crawl.retry.max` (2), so that ending a request early reads as control flow (ADRs 0093, 0109; P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1035
+title = "As a developer, I want my handler's own exception to end the attempt as `handler_failed` with `exceptionType`, `exceptionMessage` and `stack`, retried only under `crawl.retry.handler_failed`, and a `GoodfetchError` it raises to keep its code and retryable flag, so that retry follows the Error code (ADRs 0079, 0093; RT-05; P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1036
+title = "As a developer, I want a response to reach my handler only after the status rules (a Block cause ends `blocked`; 5xx and 408 retry, then `response_unavailable` with a nullable `status` and `retryAfter` as a point in time; other 4xx `response_not_ok` naming `crawl.handle_statuses`), so that a handler never sees a soft failure it did not ask for (ADRs 0093, 0118; U12, U13, H24)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1037
+title = "As a developer, I want redirects followed up to `fetch.redirect.max` (20) and then `too_many_redirects` whose details carry `max` and whose `limit` names the setting, a redirect status listed in `crawl.handle_statuses` to reach the handler unfollowed, and a cut body to fail `response_truncated`, retried and never handed over whole, so that a link checker and a crawler of listings both see the truth (ADR 0118; H02, H05, H07, H15)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1038
+title = "As a developer, I want a handler's navigation that Site preferences refuse (`robots_txt`, `crawl_delay`, `use_signals`) to raise `SitePreferencesRefusedError` with `{ url, reason }`, ending the request `skipped` with that reason when it escapes, and a refusal inside `page.agent` to be a failed action given to the model, so that politeness holds for what a handler does as well as what the crawl fetches (ADRs 0086, 0093, 0100; P12)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1039
+title = "As a developer, I want `ctx.page.lend()` to be bound to the lease and the navigation gate to keep gating the lent page, and a discarded attempt's model calls to count in Usage, so that handing the page to Playwright or Browser Use leaves the crawl's Politeness and Limits intact (ADRs 0089, 0093; P20)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1040
+title = "As a developer, I want `CrawlContext.page`'s doc to open with its navigation rule and a permit's wait to count against neither `timeout.navigation` nor `timeout.handler`, the live status naming the wait and its setting, so that a slow crawl explains itself (ADRs 0080, 0093, 0117; P08)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "reach"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1041
+title = "As a developer, I want to declare Hooks in code on the `Crawl` with one method per stage (`beforeRequest`, `afterResponse`, `beforeNavigation`, `afterNavigation`, `pageReady`, `beforeRecordCommit`; Python snake_case decorators returning the function unchanged; Rust `HookOn` and `RecordHookOn`), scoped by typed Label and Dataset handles (single Label typed, several a union, none `unknown`), so that Hooks share the catalog's stages and type safety (ADR 0104; RT-07, P46, K12)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1042
+title = "As a developer, I want Hooks per stage to run in declaration order after Hooks named in settings, with no integer priorities, and with a foreign Label or Dataset failing at once with `label_unknown` or `dataset_unknown`, so that Hook ordering is explicit and mistakes fail before the crawl runs (ADR 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1043
+title = "As a developer, I want each Hook stage to return only its own typed change (`beforeRequest` `{ url?, headers? }` with `null` removal, Secret placeholders, scope/domain-policy checks and `header_forbidden`; `afterResponse` `{ body? }`; page stages nothing; `beforeRecordCommit` the Record re-checked against its schema), so that the type states what each stage may change (ADRs 0092, 0103, 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1044
+title = "As a developer, I want non-returning ending calls per Hook stage (`skip`, `block(cause, message?)`, `retry`, `drop(reason)`, `reject(reason)`; `never` in TypeScript, `NoReturn` in Python, returned `BoxError` in Rust) and a Record-stage error to discard everything the attempt staged, with `rejectedRecords()` showing rejected Records and the report counting dropped Records by reason, so that Hook endings are explicit and atomic (ADRs 0103, 0104, 0109)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1045
+title = "As a developer, I want a Hook that can never run (empty `labels` or `datasets`, or a navigation Hook whose Labels all force `http`, `discovered_api` or `browser_fetch`) to fail with `hook_ineffective`, a duplicate name with `hook_duplicate`, and an unnamed Hook to default to its function's name (Python `__qualname__`) or `stage#position`, so that ineffective or colliding Hooks never hide silently (ADR 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1046
+title = "As a developer, I want a Hook that throws to end the work `hook_failed` with `stage`, `hook`, `label` (`null` at a lifecycle stage), the exception's type, message and stack and `wrappedCode`, a program exception retried only under `crawl.retry.handler_failed` and a wrapped retryable code by its flag, both drawing on `crawl.retry.max`, with `HookFailedError` and its details in the Collie client package and caught from either connection, so that Hook failures behave consistently across Products (ADRs 0079, 0104; RT-04)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1047
+title = "As a developer, I want each Hook call bounded by `timeout.hook` (10 s, settable down to a Label) and failing `deadline_exceeded` naming the setting when exceeded, so that a slow Hook never stalls a crawl (ADRs 0080, 0104)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1048
+title = "As a developer, I want no SDK member to register a `request_ended` Hook or a failed-request handler (`run.outcomes({ kinds, labels, after: \"now\" })` and `failedRequests()` read endings from committed state while `request_ended` reaches only Plugins and Script Hooks) and docs explaining Hook cost (`crawl.handler.concurrency`, non-detachable, Script Hook in settings as the way down), so that failure handling and Hook cost stay clear (ADRs 0080, 0102, 0104; RT-04, G8)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1057
 title = "As a developer, I want `crawl.dataset(name, { schema, key })` to return a typed `Dataset<I, O>` with no I/O (Python `dataset(name, schema=…, key=…)`; Rust one `crawl.dataset` with no `dataset_with`), the key being top-level fields the schema requires and `dataset_key_invalid` otherwise, so that a Dataset is declared as a Label is (ADRs 0099, 0103; CO-25)."
 milestone = "M2 Client surfaces"
@@ -2679,6 +2877,15 @@ status = "active"
 [[story]]
 id = 1082
 title = "As a developer, I want a crawl's `stop()` to stop it at the next safe point with a Checkpoint and return its `stopped` report, a Run that ended `failed` to make `finish()` and `stop()` raise its error, a `timeout`, signal or dropped future to end only the wait, and `startCrawl` to take the Run's ID, tags and Limits, so that I end a crawl on my terms without losing its work (ADRs 0080, 0093, 0102)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1084
+title = "As a developer, I want `startCrawl` with a handler and `collie.start` to take no `detached` in TypeScript and Python, a code-free crawl to take `detached` on a Daemon, and a Run with a Hook in code or an SDK handler chosen by settings or `registered` to refuse a detach with `detach_unsupported` naming the choosing key, so that attached work never outlives the program serving it (ADRs 0078, 0102, 0104; G3)."
 milestone = "M2 Client surfaces"
 journey = false
 not_journey = "part"
@@ -2936,6 +3143,68 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1111
+title = "As a developer testing a crawl, I want Foxhound's `TestEngine` and `runHandler` to run one Label's handler on a saved document (inline or file) in Vitest, `node:test`, pytest with AnyIO, `unittest` and `cargo test`, returning staged Records parsed by their Dataset schema, enqueues, seeds, Key-value store writes, Effects and Usage even when the attempt ends early, so that I can unit-test crawl handlers offline in my own test runner (ADRs 0069, 0105; P31)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1112
+title = "As a developer testing a crawl, I want `runHandler` to return every typed `ended` kind (`returned`, `skipped`, `retry_requested`, `escalated`, `blocked`, `failed`, and an unknown kind kept as received) and throw `response_not_recorded`, `payload_invalid`, `label_unknown`, `label_unhandled` or `setting_invalid` when it cannot run the handler, so that attempt endings are assertions and invalid test setups fail clearly (ADRs 0079, 0093, 0105; K07, P48)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1113
+title = "As a developer testing a crawl, I want Foxhound's `TestEngine.start()` to run in a temporary Goodfetch home that closes its connection and removes its home on `await using`, `async with`, `with`, `close()` or scope end, so that tests leave no processes or files behind (ADRs 0069, 0105; P31)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1114
+title = "As a developer, I want `runHook(crawl, name, input)` to build one Hook's stage context, run that Hook and return its change, its ending call or `hook_failed`, an unknown name throwing `HookUnknownError` naming the closest, so that a Hook is a unit test by the name it carries (ADRs 0104, 0105; K12)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1115
+title = "As a developer, I want `startCrawl(crawl, { seeds, recording: { mode: \"replay\", path } })` on the test engine to answer every request from the recording, with an empty recording when none is named, a request it lacks failing `response_not_recorded` with method, URL and the nearest recorded URLs, and the report's `recording.misses` empty on success, so that a test that would reach the network fails saying which address (ADR 0105; P55)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1116
+title = "As a developer, I want a replay to take no Politeness slot, delay or backoff, and the report's `recording` to give `recordedFrom`, `recordedTo` and the writing engine, age reported and never a failure, a refresh being a reviewed `record` Run, so that tests are fast and a stale recording is visible (ADRs 0086, 0105; K07)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1117
+title = "As a developer, I want a test engine to have no Model provider unless I register one, a model call failing `model_not_configured`, `settings: { plan: { frozen: true } }` to fail a missing step with `plan_step_missing`, and the Scripted model's `scriptedExtraction(data)` to answer an extraction, so that no test calls a real model (ADRs 0091, 0105; P03)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1124
 title = "As a developer in a notebook, I want the async client to run on the notebook's own loop and the sync client on a private thread that works inside a running loop, so that a cell can `await` a crawl (ADRs 0078, 0081; P05)."
 milestone = "M2 Client surfaces"
@@ -2947,6 +3216,15 @@ status = "active"
 [[story]]
 id = 1125
 title = "As a developer behind a pre-fork server, I want a Connection used in a child process to fail `connection_forked` and a Python value used from another loop or thread to fail `event_loop_mismatch`, each with a `fix`, so that I connect in the child process (ADRs 0078, 0081; P05)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1126
+title = "As a developer on Cloudflare Workers (`workerd`) or Vercel's edge runtime against a Daemon, I want a crawl's handlers, a Hook in code, `fetchBackends` and `sinks` to fail with `edge_handlers_unsupported` and a `fix` naming a Recipe on the Daemon, while a code-free crawl detaches, so that request-scoped edge functions never start work that needs callbacks after the request ends (ADR 0049)."
 milestone = "M2 Client surfaces"
 journey = false
 not_journey = "part"

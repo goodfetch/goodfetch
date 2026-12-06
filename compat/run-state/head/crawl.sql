@@ -102,6 +102,7 @@ CREATE TABLE labels (
             name TEXT NOT NULL PRIMARY KEY,
             declaration TEXT NOT NULL
         ) STRICT;
+INSERT INTO "labels" VALUES('archived','{}');
 INSERT INTO "labels" VALUES('guarded','{}');
 INSERT INTO "labels" VALUES('home','{"payload":{"type":["object","null"]}}');
 INSERT INTO "labels" VALUES('listed','{}');
@@ -207,6 +208,7 @@ CREATE TABLE payload_labels (
             schema TEXT,
             hash TEXT
         ) STRICT, WITHOUT ROWID;
+INSERT INTO "payload_labels" VALUES('archived',NULL,NULL);
 INSERT INTO "payload_labels" VALUES('guarded',NULL,NULL);
 INSERT INTO "payload_labels" VALUES('home','{"type":["object","null"]}','5d4827562aefcfb1c3413607ff8ccbcce66217250c6ee5c6565bd52ef9eebc64');
 INSERT INTO "payload_labels" VALUES('listed',NULL,NULL);
@@ -261,6 +263,12 @@ CREATE TABLE record_counts (
         ) STRICT;
 INSERT INTO "record_counts" VALUES('pages',3,0,1);
 INSERT INTO "record_counts" VALUES('links',3,0,0);
+CREATE TABLE record_drop_counts (
+            dataset TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (dataset, reason)
+        ) STRICT;
 CREATE VIRTUAL TABLE record_search USING fts5(
             dataset UNINDEXED,
             number UNINDEXED,

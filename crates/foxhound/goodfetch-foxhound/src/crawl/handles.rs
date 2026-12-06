@@ -37,6 +37,12 @@ impl<P> Label<P> {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// The crawl this Label belongs to.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn crawl_id(&self) -> CrawlId {
+        self.crawl
+    }
 }
 
 impl<P: Serialize + DeserializeOwned> Label<P> {
@@ -84,6 +90,12 @@ impl<I> Dataset<I> {
     /// The Dataset's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The crawl this Dataset belongs to.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn crawl_id(&self) -> CrawlId {
+        self.crawl
     }
 }
 

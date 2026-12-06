@@ -41,6 +41,7 @@ async def detaches_only_a_code_free_crawl(
         AsyncCrawlRun,
     )
     await foxhound.start_crawl(crawl, seeds=seeds, detached=True)  # type: ignore[call-overload]
+    await foxhound.start(detached=True)  # type: ignore[call-arg]
 
 
 def detaches_only_a_code_free_crawl_in_sync_code(
@@ -50,3 +51,4 @@ def detaches_only_a_code_free_crawl_in_sync_code(
     seeds = [seed("https://shop.test/", "page")]
     assert_type(foxhound.start_crawl(declaration, seeds=seeds, detached=True), CrawlRun)
     foxhound.start_crawl(crawl, seeds=seeds, detached=True)  # type: ignore[call-overload]
+    foxhound.start(detached=True)  # type: ignore[call-arg]

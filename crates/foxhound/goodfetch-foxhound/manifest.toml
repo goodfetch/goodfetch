@@ -1380,8 +1380,36 @@ receiver = "CrawlContext"
 member = "attempt"
 entry = "none"
 reason = "The attempt's number, 1 for the first, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
+member = "depth"
+entry = "none"
+reason = "The request's depth in the crawl, 0 for a seed, from `crawl_request.handle`, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
+member = "tier"
+entry = "none"
+reason = "The fetch tier serving this attempt, from `crawl_request.handle`, read without a round trip (ADR 0093)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
+member = "response"
+entry = "none"
+reason = "The main document's final response, after redirects, from `crawl_request.handle` as Collie's `Response` (ADRs 0093, 0118 and 0119)."
+words = ["response"]
 form = "read"
 
 [[member]]
@@ -1390,7 +1418,7 @@ receiver = "CrawlContext"
 member = "run_id"
 entry = "none"
 reason = "The Run's ID, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's read the Run's ID from `ctx.run`."
 words = ["run", "id"]
 form = "read"
 
@@ -1400,7 +1428,6 @@ receiver = "CrawlContext"
 member = "skip"
 entry = "none"
 reason = "Ends the attempt `skipped` with the reason `handler`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["skip"]
 form = "read"
 
@@ -1410,7 +1437,6 @@ receiver = "CrawlContext"
 member = "retry"
 entry = "none"
 reason = "Ends the attempt with `retry_requested`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["retry"]
 form = "read"
 
@@ -2648,8 +2674,36 @@ receiver = "blocking::CrawlContext"
 member = "attempt"
 entry = "none"
 reason = "The attempt's number, 1 for the first, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
 words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "depth"
+entry = "none"
+reason = "The request's depth in the crawl, 0 for a seed, from `crawl_request.handle`, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "tier"
+entry = "none"
+reason = "The fetch tier serving this attempt, from `crawl_request.handle`, read without a round trip (ADR 0093)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "response"
+entry = "none"
+reason = "The main document's final response, after redirects, as a blocking `Response` (ADRs 0081, 0093, 0118 and 0119)."
+words = ["response"]
 form = "read"
 
 [[member]]
@@ -2658,7 +2712,7 @@ receiver = "blocking::CrawlContext"
 member = "run_id"
 entry = "none"
 reason = "The Run's ID, from `crawl_request.handle`, read without a round trip."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
+only = "TypeScript's and Python's read the Run's ID from `ctx.run`."
 words = ["run", "id"]
 form = "read"
 
@@ -2668,7 +2722,6 @@ receiver = "blocking::CrawlContext"
 member = "skip"
 entry = "none"
 reason = "Ends the attempt `skipped` with the reason `handler`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["skip"]
 form = "read"
 
@@ -2678,7 +2731,6 @@ receiver = "blocking::CrawlContext"
 member = "retry"
 entry = "none"
 reason = "Ends the attempt with `retry_requested`, answered with `crawl_request.handle`'s reply (ADRs 0093 and 0109)."
-only = "TypeScript's `CrawlContext` holds the page and the calls that add to the crawl, not the request's fields or the attempt's own ends; Python's holds the request's fields in one `CrawlRequest`, its `request`."
 words = ["retry"]
 form = "read"
 
@@ -3360,6 +3412,1796 @@ reason = "Frees only the view (ADR 0102): the Run goes on."
 only = "TypeScript has no blocking API (ADR 0081)."
 words = ["close"]
 form = "closer"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "HookOn"
+entry = "none"
+reason = "Scope and name builder for request and page Hooks in code (ADR 0104)."
+only = "Rust's Hook scope builder; TypeScript and Python pass `labels` and `name` options (ADR 0104)."
+words = ["hook", "on"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "HookOn"
+member = "every_label"
+entry = "none"
+reason = "Scopes a Hook to every Label the crawl declares, Payload as JSON Value (ADR 0104)."
+words = ["every", "label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "HookOn"
+member = "labels"
+entry = "none"
+reason = "Scopes a Hook to an iterator of Labels, Payload as JSON Value (ADR 0104)."
+words = ["labels"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "HookOn"
+member = "only"
+entry = "none"
+reason = "Adds a Label to the Hook scope, widening Payload to JSON Value (ADR 0104)."
+words = ["only"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "HookOn"
+member = "named"
+entry = "none"
+reason = "Sets the Hook's name explicitly (ADR 0104)."
+words = ["named"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "RecordHookOn"
+entry = "none"
+reason = "Scope and name builder for `before_record_commit` Hooks in code (ADR 0104)."
+only = "Rust's Record-stage Hook scope builder; TypeScript and Python pass `datasets`, `labels` and `name` options (ADR 0104)."
+words = ["record", "hook", "on"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RecordHookOn"
+member = "every_dataset"
+entry = "none"
+reason = "Scopes a Record Hook to every Dataset the crawl declares, Record as JSON Value (ADR 0104)."
+words = ["every", "dataset"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RecordHookOn"
+member = "datasets"
+entry = "none"
+reason = "Scopes a Record Hook to an iterator of Datasets, Record as JSON Value (ADR 0104)."
+words = ["datasets"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RecordHookOn"
+member = "only_dataset"
+entry = "none"
+reason = "Adds a Dataset to the Record Hook scope, widening Record to JSON Value (ADR 0104)."
+words = ["only", "dataset"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RecordHookOn"
+member = "only"
+entry = "none"
+reason = "Narrows the Record Hook to requests of a Label while preserving its Record type (ADR 0104)."
+words = ["only"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RecordHookOn"
+member = "labels"
+entry = "none"
+reason = "Narrows the Record Hook to an iterator of Labels while preserving its Record type (ADR 0104)."
+words = ["labels"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RecordHookOn"
+member = "named"
+entry = "none"
+reason = "Sets the Record Hook's name explicitly (ADR 0104)."
+words = ["named"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Crawl"
+member = "before_request"
+entry = "none"
+reason = "Declares a `before_request` Hook in code on the Crawl (ADR 0104)."
+words = ["before", "request"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Crawl"
+member = "after_response"
+entry = "none"
+reason = "Declares an `after_response` Hook in code on the Crawl (ADR 0104)."
+words = ["after", "response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Crawl"
+member = "before_navigation"
+entry = "none"
+reason = "Declares a `before_navigation` Hook in code on the Crawl (ADR 0104)."
+words = ["before", "navigation"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Crawl"
+member = "after_navigation"
+entry = "none"
+reason = "Declares an `after_navigation` Hook in code on the Crawl (ADR 0104)."
+words = ["after", "navigation"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Crawl"
+member = "page_ready"
+entry = "none"
+reason = "Declares a `page_ready` Hook in code on the Crawl (ADR 0104)."
+words = ["page", "ready"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Crawl"
+member = "before_record_commit"
+entry = "none"
+reason = "Declares a `before_record_commit` Hook in code on the Crawl (ADR 0104)."
+words = ["before", "record", "commit"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Crawl"
+member = "before_request"
+entry = "none"
+reason = "Declares a blocking `before_request` Hook on the Crawl (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["before", "request"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Crawl"
+member = "after_response"
+entry = "none"
+reason = "Declares a blocking `after_response` Hook on the Crawl (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["after", "response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Crawl"
+member = "before_navigation"
+entry = "none"
+reason = "Declares a blocking `before_navigation` Hook on the Crawl (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["before", "navigation"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Crawl"
+member = "after_navigation"
+entry = "none"
+reason = "Declares a blocking `after_navigation` Hook on the Crawl (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["after", "navigation"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Crawl"
+member = "page_ready"
+entry = "none"
+reason = "Declares a blocking `page_ready` Hook on the Crawl (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["page", "ready"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Crawl"
+member = "before_record_commit"
+entry = "none"
+reason = "Declares a blocking `before_record_commit` Hook on the Crawl (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["before", "record", "commit"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "BeforeRequestContext"
+entry = "none"
+reason = "Context given to a `before_request` Hook in code (ADR 0104)."
+words = ["before", "request", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier about to fetch this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "method"
+entry = "none"
+reason = "HTTP method as enqueued, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["method"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "body"
+entry = "none"
+reason = "HTTP body as enqueued, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["body"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "headers"
+entry = "none"
+reason = "Headers built so far, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["headers"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "previous_error"
+entry = "none"
+reason = "Previous attempt error, if any, read without a round trip."
+words = ["previous", "error"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRequestContext"
+member = "skip"
+entry = "none"
+reason = "Ends the request `skipped` with reason `hook` (ADRs 0104 and 0109)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "RequestChange"
+entry = "none"
+reason = "What a `before_request` Hook returns to change the request (ADRs 0092 and 0104)."
+words = ["request", "change"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "none"
+entry = "none"
+reason = "Empty `before_request` change builder (ADR 0104)."
+only = "Rust builder for `RequestChange`; TypeScript and Python return `{ url?, headers? }` or nothing."
+words = ["none"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "url"
+entry = "none"
+reason = "Rewrites the request's URL (ADR 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python use `{ url }`."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "header"
+entry = "none"
+reason = "Adds or sets a plain header on the request (ADR 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python use `{ headers }`."
+words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "remove_header"
+entry = "none"
+reason = "Removes a plain header from the request (ADR 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python set the header to `null`/`None`."
+words = ["remove", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "RequestChange"
+member = "secret_header"
+entry = "none"
+reason = "Adds or sets a Secret-placeholder header on the request (ADRs 0092 and 0104)."
+only = "Rust builder method on `RequestChange`; TypeScript and Python pass `SecretHeader` in `headers` or `secretHeaders`/`secret_headers`."
+words = ["secret", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "ResponseChange"
+entry = "none"
+reason = "What an `after_response` Hook returns to replace the response body (ADR 0104)."
+words = ["response", "change"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "ResponseChange"
+member = "none"
+entry = "none"
+reason = "Empty `after_response` change builder (ADR 0104)."
+only = "Rust builder for `ResponseChange`; TypeScript and Python return `{ body? }` or nothing."
+words = ["none"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "ResponseChange"
+member = "body"
+entry = "none"
+reason = "Replaces the response body bytes (ADR 0104)."
+only = "Rust builder method on `ResponseChange`; TypeScript and Python use `{ body }`."
+words = ["body"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "AfterResponseContext"
+entry = "none"
+reason = "Context given to an `after_response` Hook in code (ADR 0104)."
+words = ["after", "response", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "response"
+entry = "none"
+reason = "Final response after redirects, read without a round trip."
+words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "block"
+entry = "none"
+reason = "Ends the attempt `blocked` with a Block cause and optional message (ADRs 0021, 0104 and 0109)."
+words = ["block"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "AfterResponseContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested` (ADRs 0093, 0104 and 0109)."
+words = ["retry"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "PageHookContext"
+entry = "none"
+reason = "Context given to a `before_navigation`, `after_navigation` or `page_ready` Hook in code (ADR 0104)."
+words = ["page", "hook", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "stage"
+entry = "none"
+reason = "Page Hook stage currently executing, read without a round trip."
+words = ["stage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "PageHookContext"
+member = "page"
+entry = "none"
+reason = "Collie Page for this attempt, read without a round trip."
+words = ["page"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "(crate)"
+member = "BeforeRecordCommitContext"
+entry = "none"
+reason = "Context given to a `before_record_commit` Hook in code (ADR 0104)."
+words = ["before", "record", "commit", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload as JSON Value, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript's and Python's hold the request's fields on `ctx.request`."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "dataset"
+entry = "none"
+reason = "Target Dataset name, read without a round trip."
+words = ["dataset"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "record"
+entry = "none"
+reason = "Staged Record about to commit, read without a round trip."
+words = ["record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "into_record"
+entry = "none"
+reason = "Consumes the context and returns the owned Record without cloning (ADR 0104)."
+only = "Rust ownership helper; TypeScript and Python pass references directly."
+words = ["into", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "drop_record"
+entry = "none"
+reason = "Drops the Record under a reason, counted in the report and never stored (ADRs 0103, 0104 and 0109)."
+only = "Named `drop_record` in Rust to avoid shadowing `std::mem::drop`; TypeScript and Python name it `drop` (ADR 0104)."
+words = ["drop", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "BeforeRecordCommitContext"
+member = "reject"
+entry = "none"
+reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103, 0104 and 0109)."
+words = ["reject"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking"
+member = "BeforeRequestContext"
+entry = "none"
+reason = "Blocking twin of `BeforeRequestContext` (ADRs 0081 and 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["before", "request", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier about to fetch this attempt, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "method"
+entry = "none"
+reason = "HTTP method as enqueued, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["method"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "body"
+entry = "none"
+reason = "HTTP body as enqueued, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["body"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "headers"
+entry = "none"
+reason = "Headers built so far, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["headers"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "previous_error"
+entry = "none"
+reason = "Previous attempt error, if any, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["previous", "error"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRequestContext"
+member = "skip"
+entry = "none"
+reason = "Ends the request `skipped` with reason `hook` (ADRs 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["skip"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking"
+member = "AfterResponseContext"
+entry = "none"
+reason = "Blocking twin of `AfterResponseContext` (ADRs 0081 and 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["after", "response", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "response"
+entry = "none"
+reason = "Final response after redirects, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "block"
+entry = "none"
+reason = "Ends the attempt `blocked` with a Block cause and optional message (ADRs 0021, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["block"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::AfterResponseContext"
+member = "retry"
+entry = "none"
+reason = "Ends the attempt with `retry_requested` (ADRs 0093, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["retry"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking"
+member = "PageHookContext"
+entry = "none"
+reason = "Blocking twin of `PageHookContext` (ADRs 0081 and 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["page", "hook", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "tier"
+entry = "none"
+reason = "Fetch tier running this attempt, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "stage"
+entry = "none"
+reason = "Page Hook stage currently executing, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["stage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::PageHookContext"
+member = "page"
+entry = "none"
+reason = "Collie Page for this attempt, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["page"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking"
+member = "BeforeRecordCommitContext"
+entry = "none"
+reason = "Blocking twin of `BeforeRecordCommitContext` (ADRs 0081 and 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["before", "record", "commit", "context"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "id"
+entry = "none"
+reason = "Crawl request ID, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "url"
+entry = "none"
+reason = "Crawl request URL, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["url"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "label"
+entry = "none"
+reason = "Crawl request Label name, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "payload"
+entry = "none"
+reason = "Crawl request Payload as JSON Value, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "depth"
+entry = "none"
+reason = "Crawl request depth, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "attempt"
+entry = "none"
+reason = "Attempt number, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "run"
+entry = "none"
+reason = "Attempt-bound Run handle, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["run"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "dataset"
+entry = "none"
+reason = "Target Dataset name, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["dataset"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "record"
+entry = "none"
+reason = "Staged Record about to commit, read without a round trip."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "into_record"
+entry = "none"
+reason = "Consumes the context and returns the owned Record without cloning (ADR 0104)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["into", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "drop_record"
+entry = "none"
+reason = "Drops the Record under a reason, counted in the report and never stored (ADRs 0103, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["drop", "record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::BeforeRecordCommitContext"
+member = "reject"
+entry = "none"
+reason = "Rejects the Record under a reason into the Dataset's rejection table (ADRs 0103, 0104 and 0109)."
+only = "TypeScript has no blocking API (ADR 0081)."
+words = ["reject"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "TestEngine"
+entry = "none"
+reason = "A real Foxhound engine for a test (ADR 0105), linked in its process, in a temporary Goodfetch home with a cleared environment, `egress.offline` on and short durations, replaying an empty recording by default."
+words = ["test", "engine"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "start"
+entry = "none"
+reason = "Starts a Foxhound test engine with the options given, a test's settings over the kit's."
+words = ["start"]
+form = "opener"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "connection"
+entry = "none"
+reason = "The `Foxhound` connection to the test engine, on which the code under test runs unchanged."
+words = ["connection"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer (`Happened` or `DidNotHappen`) about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "run_handler"
+entry = "crawl.run_handler"
+reason = "Runs one Label's handler on a saved document or Response recording in an ephemeral Run of its own and returns how the attempt ended and everything it staged (ADR 0105)."
+words = ["run", "handler"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "run_hook"
+entry = "crawl.run_hook"
+reason = "Builds one Hook's stage context from `HookInput`, runs that Hook by name in an ephemeral Run, and returns how it ended with its change or ending call (ADRs 0104 and 0105)."
+words = ["run", "hook"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::TestEngine"
+member = "close"
+entry = "none"
+reason = "Closes the connection, then removes the temporary Goodfetch home."
+words = ["close"]
+form = "closer"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "HandlerInput"
+entry = "none"
+reason = "Builder of the inputs to `TestEngine::run_handler` (ADR 0105)."
+only = "Rust input builder (ADR 0099); TypeScript takes the `HandlerInput` options object and Python takes keyword arguments on `run_handler`."
+words = ["handler", "input"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "new"
+entry = "none"
+reason = "Creates a `HandlerInput` for the given request URL."
+only = "Rust constructor (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "payload"
+entry = "none"
+reason = "Sets the request Payload for a Label that declares one."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "response"
+entry = "none"
+reason = "Sets the inline saved document response (`SavedResponse`)."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "response_file"
+entry = "none"
+reason = "Reads the saved document body from a file on the program's machine."
+only = "Rust builder method (ADR 0099); TypeScript accepts `{ path }` in `response` and Python accepts `path` on `SavedResponse`."
+words = ["response", "file"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "recording"
+entry = "none"
+reason = "Sets a Response recording replayed for further requests and for the document when no response is given."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["recording"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "tier"
+entry = "none"
+reason = "Sets the fetch tier to serve the document on."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "attempt"
+entry = "none"
+reason = "Sets the 1-based attempt number seen on `ctx.attempt()`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "depth"
+entry = "none"
+reason = "Sets the crawl depth seen on `ctx.request().depth`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "effect"
+entry = "none"
+reason = "Seeds a prior Effect journal answer by key (ADRs 0105 and 0106)."
+only = "Rust builder method (ADR 0099); TypeScript and Python pass an `effects` map."
+words = ["effect"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HandlerInput"
+member = "settings"
+entry = "none"
+reason = "Sets Run-layer settings layered beneath Label settings."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["settings"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "AttemptResult"
+entry = "none"
+reason = "What `TestEngine::run_handler` returns: how the attempt ended and everything it staged, kept even when the attempt ended early (ADR 0105)."
+words = ["attempt", "result"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "ended"
+entry = "none"
+reason = "How the attempt ended (`AttemptEnd`)."
+words = ["ended"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "tier"
+entry = "none"
+reason = "The fetch tier the attempt ran on."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "records"
+entry = "none"
+reason = "Every Record the attempt staged into `dataset`, parsed as the Dataset's Rust type and kept even when the attempt ended early."
+words = ["records"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "enqueued"
+entry = "none"
+reason = "Every enqueue and `enqueueLinks` answer recorded during the attempt."
+words = ["enqueued"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "seeds"
+entry = "none"
+reason = "Every live seed answer recorded during the attempt."
+words = ["seeds"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "key_value_writes"
+entry = "none"
+reason = "Every Key-value store write staged during the attempt."
+words = ["key", "value", "writes"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "effects"
+entry = "none"
+reason = "Every Effect declared during the attempt."
+words = ["effects"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::AttemptResult"
+member = "usage"
+entry = "none"
+reason = "Resource and model usage of the attempt's Run."
+words = ["usage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "HookInput"
+entry = "none"
+reason = "Builder of the inputs to `TestEngine::run_hook` (ADRs 0104 and 0105)."
+only = "Rust input builder (ADR 0099); TypeScript takes the `HookInput` options object and Python takes keyword arguments on `run_hook`."
+words = ["hook", "input"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "new"
+entry = "none"
+reason = "Creates a `HookInput` for the given request URL."
+only = "Rust constructor (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "label"
+entry = "none"
+reason = "Sets the target Label for `run_hook`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "payload"
+entry = "none"
+reason = "Sets the request Payload for `run_hook`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["payload"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "attempt"
+entry = "none"
+reason = "Sets the 1-based attempt number."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["attempt"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "depth"
+entry = "none"
+reason = "Sets the crawl depth."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["depth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "method"
+entry = "none"
+reason = "Sets the HTTP method for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["method"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "header"
+entry = "none"
+reason = "Adds one request header for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "headers"
+entry = "none"
+reason = "Sets the request headers map for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["headers"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "body"
+entry = "none"
+reason = "Sets the request body for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["body"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "secret_header"
+entry = "none"
+reason = "Adds a Secret placeholder header already present before `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["secret", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "tier"
+entry = "none"
+reason = "Sets the fetch tier (`http` by default, or the Label's forced `fetch.tier`)."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "previous_error"
+entry = "none"
+reason = "Sets the previous attempt's error for `before_request`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["previous", "error"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "response"
+entry = "none"
+reason = "Sets the inline saved document response for `after_response` and page stages."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["response"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "response_file"
+entry = "none"
+reason = "Reads the saved document body from a file on the program's machine."
+only = "Rust builder method (ADR 0099); TypeScript passes `{ path }` on `response` and Python passes `SavedResponse(path=...)`."
+words = ["response", "file"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "recording"
+entry = "none"
+reason = "Sets a Response recording file replayed for further requests and missing documents."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["recording"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "dataset"
+entry = "none"
+reason = "Sets the target Dataset for `before_record_commit`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["dataset"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "record"
+entry = "none"
+reason = "Sets the staged Record for `before_record_commit`."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["record"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookInput"
+member = "settings"
+entry = "none"
+reason = "Sets Run-layer settings layered beneath Label settings."
+only = "Rust builder method (ADR 0099); TypeScript takes an options object and Python takes keyword arguments."
+words = ["settings"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing"
+member = "HookResult"
+entry = "none"
+reason = "What `TestEngine::run_hook` returns: how the Hook ended, its change or ending call, stage, tier and Run usage (ADRs 0104 and 0105)."
+words = ["hook", "result"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "ended"
+entry = "none"
+reason = "How the Hook ended (`HookEnd`)."
+words = ["ended"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "stage"
+entry = "none"
+reason = "The stage the Hook ran at."
+words = ["stage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "tier"
+entry = "none"
+reason = "The fetch tier the Hook ran on."
+words = ["tier"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "usage"
+entry = "none"
+reason = "Resource and model usage of the ephemeral Run."
+words = ["usage"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "testing::HookResult"
+member = "record"
+entry = "none"
+reason = "Parses a replacement Record returned by `before_record_commit` as the Dataset's Rust type."
+only = "Rust typed deserializer for `HookEnd::Answered { record }`; TypeScript and Python read `ended.record` directly."
+words = ["record"]
+form = "read"
 
 [[unreached]]
 entries = ["sample.crawl"]

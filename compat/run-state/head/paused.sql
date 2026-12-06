@@ -212,6 +212,12 @@ CREATE TABLE record_counts (
             dropped INTEGER NOT NULL,
             rejected INTEGER NOT NULL
         ) STRICT;
+CREATE TABLE record_drop_counts (
+            dataset TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (dataset, reason)
+        ) STRICT;
 CREATE VIRTUAL TABLE record_search USING fts5(
             dataset UNINDEXED,
             number UNINDEXED,

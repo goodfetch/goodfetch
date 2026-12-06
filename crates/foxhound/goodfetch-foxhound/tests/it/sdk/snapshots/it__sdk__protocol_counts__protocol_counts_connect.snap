@@ -1,0 +1,7 @@
+---
+source: crates/foxhound/goodfetch-foxhound/tests/it/sdk/protocol_counts.rs
+expression: summary
+---
+1 x received response, 1239 bytes
+1 x sent request hello, 258 bytes
+totals: sent_requests=1 received_answers=1 received_events=0 sent_bytes=258 received_bytes=1239

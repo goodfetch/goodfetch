@@ -228,8 +228,9 @@ impl StartCrawl {
         self
     }
 
-    /// Sets the Response recording the crawl replays or records, as
-    /// [`Start::recording`](crate::Start::recording) does (ADR 0105).
+    /// Sets the Response recording the crawl replays or records (ADR 0105):
+    /// an input of the Run, so a start that names the Run again with
+    /// another fails with `run_conflict`.
     pub fn recording(mut self, recording: Recording) -> Self {
         if let Ok(params) = &mut self.params {
             params.recording = Some(recording);
@@ -294,10 +295,16 @@ impl IntoFuture for StartCrawl {
             params.project = connection.project().cloned();
             requests.open(&connection)?;
             let detached = params.detached;
-            Ok(connection.start_held_with(
+            let recording = params.recording.take();
+            Ok(connection.start_held_with_recording(
                 CRAWL_START.name,
-                params,
+                recording,
                 detached,
+                move |recording, recording_bytes| {
+                    params.recording = recording;
+                    params.recording_bytes = recording_bytes;
+                    params
+                },
                 |started: CrawlStarted| (started.started, started.seeds),
             ))
         });

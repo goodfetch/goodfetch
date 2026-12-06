@@ -19,6 +19,7 @@ use goodfetch_protocol::foxhound::dataset::{
     CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
 };
 use goodfetch_protocol::foxhound::error_code;
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{
     CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_ENQUEUE_LINKS, CRAWL_REQUEST_LINKS,
     CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestLinks,
@@ -64,12 +65,32 @@ enum Ending {
     RetryRequested(String),
 }
 
+/// The terminal state of an attempt in the SDK once ended by `skip`, `retry`,
+/// or handler completion/failure.
+#[derive(Clone, Debug)]
+enum AttemptState {
+    Explicit(Ending),
+    Finished(&'static str),
+}
+
+impl AttemptState {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Explicit(Ending::Skipped(_)) => "skipped",
+            Self::Explicit(Ending::RetryRequested(_)) => "retry_requested",
+            Self::Finished(reason) => reason,
+        }
+    }
+}
+
 /// Immutable per-attempt delivery data owned by [`Attempt`].
 #[derive(Debug)]
 struct AttemptData {
     connection: ClientConnection,
     /// The page `params` names, served from the request's document.
     page: Page,
+    /// The main document's final response, after redirects.
+    response: Response,
     params: CrawlRequestHandleParams,
     crawl: CrawlId,
     /// The names of the Labels the crawl declares, in order, which the
@@ -81,8 +102,8 @@ struct AttemptData {
 #[derive(Debug)]
 struct Attempt {
     data: AttemptData,
-    /// How the handler ended the attempt itself, once it did.
-    ended: Mutex<Option<Ending>>,
+    /// Terminal state of the attempt once ended explicitly or by return/failure.
+    ended: Mutex<Option<AttemptState>>,
 }
 
 impl Attempt {
@@ -104,6 +125,16 @@ impl Attempt {
                 lease_epoch: params.lease_epoch,
             }),
         );
+        let response = page.response_of(params.response.clone().unwrap_or_else(|| PageResponse {
+            url: params.crawl_request.url.clone(),
+            status: 0,
+            status_text: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            encoding: None,
+            request_id: String::new(),
+            from_service_worker: false,
+            redirect_chain: Vec::new(),
+        }));
         let attempt_run = AttemptRun::new(
             run,
             connection.clone(),
@@ -115,6 +146,7 @@ impl Attempt {
             data: AttemptData {
                 connection,
                 page,
+                response,
                 params,
                 crawl,
                 declared,
@@ -170,26 +202,46 @@ impl Attempt {
     }
 
     /// The `attempt_ended` of a call on an attempt that already ended.
-    fn ended_error(&self) -> Error {
+    fn ended_error(&self, reason: &'static str) -> Error {
         Error::of_sdk(
             &ATTEMPT_ENDED,
             &format!(
-                "the attempt {} of the crawl request `{}` already ended",
+                "the attempt {} of the crawl request `{}` already ended ({reason})",
                 self.data.params.attempt, self.data.params.crawl_request.id
             ),
             "Make the call before the handler skips, retries or returns.",
-            &json!({ "crawl_request_id": &self.data.params.crawl_request.id }),
+            &json!({
+                "crawl_request_id": &self.data.params.crawl_request.id,
+                "reason": reason,
+            }),
         )
     }
 
     /// How the handler ended the attempt itself, if it did.
     fn ending(&self) -> Option<Ending> {
-        self.ended.lock().clone()
+        match self.ended.lock().as_ref() {
+            Some(AttemptState::Explicit(ending)) => Some(ending.clone()),
+            _ => None,
+        }
+    }
+
+    /// Marks the attempt finished once the handler returned or failed, if not
+    /// already ended by `ctx.skip` or `ctx.retry`, so any stored context or
+    /// un-awaited call fails with `attempt_ended` naming `reason` (ADR 0093).
+    fn finish(&self, reason: &'static str) {
+        self.ended
+            .lock()
+            .get_or_insert(AttemptState::Finished(reason));
     }
 
     /// Answers the engine's `call` with `outcome`, honouring any `ctx.skip`
     /// or `ctx.retry` recorded on this attempt (ADR 0109).
     fn answer(&self, call: HandlerCall, outcome: Result<(), BoxError>) -> Result<(), Error> {
+        self.finish(if outcome.is_ok() {
+            "returned"
+        } else {
+            "handler_failed"
+        });
         match (self.ending(), outcome) {
             (Some(Ending::Skipped(message)), _) => call.answer(
                 serde_json::to_value(CrawlRequestHandled {
@@ -217,16 +269,17 @@ impl Attempt {
         let mut ended = self.ended.lock();
         let error = match (&*ended, &ending) {
             (None, Ending::RetryRequested(message)) => retry_requested(message),
-            (None, Ending::Skipped(_)) | (Some(_), _) => self.ended_error(),
+            (None, Ending::Skipped(_)) => self.ended_error("skipped"),
+            (Some(existing), _) => self.ended_error(existing.reason()),
         };
-        ended.get_or_insert(ending);
+        ended.get_or_insert(AttemptState::Explicit(ending));
         Box::new(error)
     }
 
-    /// `attempt_ended` once the handler ended the attempt itself.
+    /// `attempt_ended` once the attempt ended.
     fn ensure_running(&self) -> Result<(), Error> {
-        match self.ending() {
-            Some(_) => Err(self.ended_error()),
+        match self.ended.lock().as_ref() {
+            Some(state) => Err(self.ended_error(state.reason())),
             None => Ok(()),
         }
     }
@@ -607,6 +660,23 @@ impl<P> CrawlContext<P> {
         self.attempt.number()
     }
 
+    /// The request's depth in the crawl: 0 for a seed, `parent + 1` for an
+    /// enqueued child request (ADR 0093).
+    pub fn depth(&self) -> u32 {
+        self.attempt.data.params.crawl_request.depth
+    }
+
+    /// The fetch tier serving this attempt, as an open value (ADR 0093).
+    pub fn tier(&self) -> &FetchTier {
+        &self.attempt.data.params.tier
+    }
+
+    /// The main document's final response, after redirects, with its status,
+    /// headers, redirect chain and body (ADRs 0093, 0118 and 0119).
+    pub fn response(&self) -> &Response {
+        &self.attempt.data.response
+    }
+
     /// The Run's ID.
     pub fn run_id(&self) -> &RunId {
         self.attempt.run_id()
@@ -631,10 +701,23 @@ impl<P> CrawlContext<P> {
     /// lease and count in the crawl's own Run; the handler reads it, or
     /// finds links on it for [`CrawlContext::enqueue_links`], as any page.
     ///
+    /// When the Label's `crawl.content_types` accepts a non-document type
+    /// (such as `application/pdf`), the page holds no document: calls that
+    /// read, wait on or act on the document (locators, `content()`,
+    /// `evaluate`, screenshots, AI verbs) fail at once with
+    /// `response_not_document` naming the type and pointing at
+    /// [`CrawlContext::response`], never escalating, while
+    /// `ctx.response().body()` holds the bytes and no download starts
+    /// (ADR 0119). A handler's own `goto` or `reload` is not checked by
+    /// `crawl.content_types`: navigating to a non-document response returns
+    /// its `Response` with its body, starts no download, and leaves the page
+    /// holding no document until another navigation loads HTML or XHTML.
+    ///
     /// # Errors
     ///
-    /// `response_not_document` when the request's response is no document
-    /// the engine serves as a page.
+    /// Always succeeds for a live attempt; document calls on the returned
+    /// [`Page`] fail with `response_not_document` when the page holds no
+    /// document (ADR 0119).
     pub fn page(&self) -> Result<&Page, Error> {
         Ok(self.attempt.page())
     }

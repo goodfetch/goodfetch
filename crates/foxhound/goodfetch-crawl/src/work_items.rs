@@ -134,6 +134,14 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             dropped INTEGER NOT NULL,
             rejected INTEGER NOT NULL
         ) STRICT",
+        // Dropped Record counts per Dataset and reason (ADRs 0103 and 0104),
+        // updated alongside `record_counts` when a Hook drops a Record.
+        "CREATE TABLE IF NOT EXISTS record_drop_counts (
+            dataset TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (dataset, reason)
+        ) STRICT",
     ],
 };
 
@@ -561,7 +569,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
     let mut statement = connection.prepare_cached("UPDATE work_items SET status = 'leased', attempts = attempts + 1, lease_epoch = lease_epoch + 1
          WHERE id = ?1 AND status = 'pending'
          RETURNING id, url, label, attempts, lease_epoch, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms, secret_headers")?;
+             forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms, secret_headers, depth")?;
     leased_rows(connection, &mut statement, ids)
 }
 
@@ -571,7 +579,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
 pub(crate) fn leasable(connection: &Connection, ids: &[String]) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, url, label, attempts + 1, lease_epoch + 1, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms, secret_headers
+             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms, secret_headers, depth
          FROM work_items WHERE id = ?1 AND status = 'pending'",
     )?;
     leased_rows(connection, &mut statement, ids)
@@ -702,7 +710,7 @@ pub(crate) fn leasable_revisits(
     let mut statement = connection.prepare_cached(
         "SELECT w.id, w.url, w.label, w.attempts + 1, w.lease_epoch + 1, w.domain_key,
                 w.priority, w.position, w.forefront IS NOT NULL, w.method, w.body, 1, w.headers,
-                w.initial_interval_ms, w.secret_headers
+                w.initial_interval_ms, w.secret_headers, w.depth
          FROM work_items w
          WHERE w.id = ?1 AND w.status IN ('succeeded', 'failed', 'unchanged')",
     )?;
@@ -784,7 +792,7 @@ pub(crate) fn claim(connection: &Connection, claims: &[Claiming]) -> rusqlite::R
     Ok(unclaimed)
 }
 
-/// Parses a leased work-item row from the standard 15-column projection.
+/// Parses a leased work-item row from the standard 16-column projection.
 fn parse_leased_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Leased> {
     Ok(Leased {
         crawl_request: CrawlRequest {
@@ -792,6 +800,7 @@ fn parse_leased_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Leased> {
             url: row.get(1)?,
             label: row.get(2)?,
             payload: None,
+            depth: row.get(15)?,
             method: parse_http_method(row, 9)?,
             headers: decode_optional_sql_json(row, 12)?,
             body: row.get::<_, Option<Vec<u8>>>(10)?.map(HttpBody::new),
@@ -1390,6 +1399,33 @@ pub(crate) fn label_of(connection: &Connection, id: &str) -> rusqlite::Result<Op
         .optional()
 }
 
+/// The most recent attempt error recorded for `work_item`, if any (used to
+/// populate `previous_error` on `before_request` Hooks on retry attempts,
+/// ADR 0104).
+pub(crate) fn last_attempt_error(
+    connection: &Connection,
+    work_item: &str,
+) -> rusqlite::Result<Option<AttemptError>> {
+    connection
+        .prepare_cached(
+            "SELECT attempt, code, message, details FROM attempt_errors
+             WHERE work_item = ?1
+             ORDER BY attempt DESC LIMIT 1",
+        )?
+        .query_row([work_item], |row| {
+            Ok(AttemptError {
+                attempt: row.get(0)?,
+                code: row.get(1)?,
+                message: row.get(2)?,
+                details: row
+                    .get::<_, Option<String>>(3)?
+                    .and_then(|details| serde_json::from_str(&details).ok())
+                    .unwrap_or_default(),
+            })
+        })
+        .optional()
+}
+
 /// Removes earlier outcome rows for `id`, keeping only the latest outcome row
 /// while `request_counts` and `revisits` keep the counters (ADR 0139).
 pub(crate) fn prune_old_outcomes(connection: &Connection, id: &str) -> rusqlite::Result<()> {
@@ -1546,7 +1582,8 @@ fn counted_as(ending: &Ending) -> CountedAs {
     (ending.kind(), name)
 }
 
-/// Applies a `+1` or `-1` delta to per-Dataset committed/dropped/rejected totals.
+/// Applies a `+1` or `-1` delta to per-Dataset committed/dropped/rejected totals
+/// and per-reason dropped Record counts.
 fn count_record_totals(
     connection: &Connection,
     records: &[DatasetRecords],
@@ -1568,6 +1605,17 @@ fn count_record_totals(
             integer(dataset.rejected),
             by,
         ))?;
+        if !dataset.dropped_by_reason.is_empty() {
+            let mut drop_counted = connection.prepare_cached(
+                "INSERT INTO record_drop_counts (dataset, reason, count)
+                 VALUES (?1, ?2, ?3 * ?4)
+                 ON CONFLICT (dataset, reason) DO UPDATE SET
+                     count = count + excluded.count",
+            )?;
+            for (reason, count) in &dataset.dropped_by_reason {
+                drop_counted.execute((&dataset.dataset, reason, integer(*count), by))?;
+            }
+        }
     }
     Ok(())
 }
@@ -1604,18 +1652,39 @@ fn read_request_counts(connection: &Connection) -> rusqlite::Result<Vec<KindCoun
         .collect()
 }
 
-/// Reads per-Dataset committed, dropped and rejected Record totals.
+/// Reads per-Dataset committed, dropped and rejected Record totals, with
+/// per-reason drop counts when any exist.
 fn read_record_counts(connection: &Connection) -> rusqlite::Result<Vec<DatasetRecords>> {
+    let mut drop_by_dataset: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut drops = connection.prepare_cached(
+        "SELECT dataset, reason, count FROM record_drop_counts WHERE count > 0 ORDER BY dataset, reason",
+    )?;
+    for row in drops.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            parse_u64(row, 2)?,
+        ))
+    })? {
+        let (dataset, reason, count) = row?;
+        drop_by_dataset
+            .entry(dataset)
+            .or_default()
+            .insert(reason, count);
+    }
     connection
         .prepare_cached(
             "SELECT dataset, committed, dropped, rejected FROM record_counts ORDER BY dataset",
         )?
         .query_map([], |row| {
+            let dataset: String = row.get(0)?;
+            let dropped_by_reason = drop_by_dataset.remove(&dataset).unwrap_or_default();
             Ok(DatasetRecords {
-                dataset: row.get(0)?,
+                dataset,
                 committed: parse_u64(row, 1)?,
                 dropped: parse_u64(row, 2)?,
                 rejected: parse_u64(row, 3)?,
+                dropped_by_reason,
             })
         })?
         .collect()

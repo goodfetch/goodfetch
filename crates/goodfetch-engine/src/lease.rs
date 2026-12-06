@@ -50,6 +50,20 @@ pub trait LeaseCheck: Debug + Send + Sync {
         PermitWait::none()
     }
 
+    /// Holds the lease while its page waits for a navigation gate's permit
+    /// for `url` for a known `reason` and optional `setting_key`, naming
+    /// both on the in-flight request in the Run's live status (ADRs 0093
+    /// and 0102). Defaults to [`Self::permit_wait`].
+    fn permit_wait_for(
+        &self,
+        url: &str,
+        reason: &'static str,
+        setting_key: Option<&'static str>,
+    ) -> PermitWait {
+        let _ = (reason, setting_key);
+        self.permit_wait(url)
+    }
+
     /// Holds the lease while its page waits in a Human pause, a wait that
     /// counts against no timeout (ADR 0092): the lease is renewed and the
     /// enclosing handler's clock pauses until the answer is dropped. A lease

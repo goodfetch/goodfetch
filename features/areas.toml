@@ -527,6 +527,16 @@ kind = "operation"
 prefix = "crawl.serve"
 
 [[area]]
+number = 11
+kind = "operation"
+prefix = "crawl.run_handler"
+
+[[area]]
+number = 11
+kind = "operation"
+prefix = "crawl.run_hook"
+
+[[area]]
 number = 3
 kind = "error"
 prefix = "lease_lost"
@@ -1463,6 +1473,13 @@ prefix = "page.go_"
 number = 6
 kind = "operation"
 prefix = "page.formats"
+
+# Area 11, Client surfaces (spec #611): a page's HTML content on every tier
+# (ADR 0093, #1473).
+[[area]]
+number = 11
+kind = "operation"
+prefix = "page.content"
 
 # Area 6, Collection (spec #580): a page's fields read in one call on
 # every tier (ADR 0147, #2402).

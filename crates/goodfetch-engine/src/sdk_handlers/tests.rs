@@ -14,7 +14,8 @@ use goodfetch_protocol::settings::{SETTING_INVALID, SettingsLayer};
 use serde_json::{Map, Value, json};
 
 use super::{
-    check_ambiguous, check_clashes, check_extractor_known, chosen_sdk_handler_key, registered,
+    carried, check_ambiguous, check_clashes, check_extractor_known, chosen_sdk_handler_key,
+    chosen_sdk_handler_key_in_resolved, registered,
 };
 use crate::plugin_store::PluginStore;
 use crate::settings::{Layers, Values, resolve};
@@ -287,6 +288,211 @@ fn chosen_sdk_handler_key_detects_single_key_and_map_valued_handlers() {
             &Map::new()
         )
         .as_deref(),
+        Some("secrets.placeholders.otp.code_source")
+    );
+}
+
+/// Non-`by_entry` map-valued settings (`sinks`) replace whole across layers
+/// (`settings::values::over`), so `sinks: {}` or a replacement map naming only
+/// built-in sinks in `run_settings` drops a connection-level SDK sink and lets
+/// the Run detach (ADR 0104).
+#[test]
+fn non_by_entry_map_valued_sdk_handler_replaces_whole_in_run_settings() {
+    let kinds = carried(Product::Foxhound);
+    let sink_only = handlers(&[("sink", &["own-sink"])]);
+    let mut connection_settings = Map::new();
+    connection_settings.insert(
+        "sinks".to_owned(),
+        json!({ "own-sink": { "datasets": ["pages"], "mode": "append" } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &sink_only,
+            &kinds,
+            &Map::new(),
+            &Map::new(),
+            &connection_settings
+        )
+        .as_deref(),
+        Some("sinks.own-sink")
+    );
+
+    // Replacing `sinks` with `{}` in `run_settings` drops the connection sink.
+    let mut empty_run = Map::new();
+    empty_run.insert("sinks".to_owned(), json!({}));
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &sink_only,
+            &kinds,
+            &Map::new(),
+            &empty_run,
+            &connection_settings
+        ),
+        None
+    );
+
+    // Replacing `sinks` with a different built-in sink map replaces `sinks`
+    // whole (does NOT keep `own-sink` from `connection_settings`).
+    let mut builtin_replacement = Map::new();
+    builtin_replacement.insert(
+        "sinks".to_owned(),
+        json!({
+            "warehouse": {
+                "type": "sqlite",
+                "datasets": ["pages"],
+                "mode": "append",
+                "destination": "env:WAREHOUSE"
+            }
+        }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &sink_only,
+            &kinds,
+            &Map::new(),
+            &builtin_replacement,
+            &connection_settings
+        ),
+        None
+    );
+}
+
+/// `secrets.placeholders` merges by placeholder key (`connection` then `run`),
+/// while `secrets` and `model` shadow (`run` over `connection`) (ADR 0104).
+#[test]
+fn secrets_placeholders_merges_by_key_and_secrets_and_model_shadow_connection() {
+    let kinds: &[&PluginKind] = &[];
+
+    // 1. `secrets.placeholders`: run overriding the placeholder's `code_source`
+    // to a built-in drops the SDK handler, while adding a sibling placeholder
+    // preserves the connection's SDK `code_source`.
+    let code_only = handlers(&[("code", &["own-otp"])]);
+    let mut conn_placeholders = Map::new();
+    conn_placeholders.insert(
+        "secrets.placeholders".to_owned(),
+        json!({ "otp": { "code_source": "own-otp", "domains": ["example.com"] } }),
+    );
+    let mut run_override_otp = Map::new();
+    run_override_otp.insert(
+        "secrets.placeholders".to_owned(),
+        json!({ "otp": { "code_source": "imap", "domains": ["example.com"] } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &code_only,
+            kinds,
+            &Map::new(),
+            &run_override_otp,
+            &conn_placeholders
+        ),
+        None
+    );
+
+    let mut run_sibling = Map::new();
+    run_sibling.insert(
+        "secrets.placeholders".to_owned(),
+        json!({ "sms": { "code_source": "imap", "domains": ["example.com"] } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &code_only,
+            kinds,
+            &Map::new(),
+            &run_sibling,
+            &conn_placeholders
+        )
+        .as_deref(),
+        Some("secrets.placeholders.otp.code_source")
+    );
+
+    // 2. `secrets` shadows (`run` over `connection`).
+    let secret_only = handlers(&[("secret", &["vault"])]);
+    let mut conn_secrets = Map::new();
+    conn_secrets.insert("secrets".to_owned(), json!({ "api": "plugin:vault:k" }));
+    let mut run_secrets = Map::new();
+    run_secrets.insert("secrets".to_owned(), json!({ "api": "env:API_KEY" }));
+    assert_eq!(
+        chosen_sdk_handler_key(
+            &secret_only,
+            kinds,
+            &Map::new(),
+            &run_secrets,
+            &conn_secrets
+        ),
+        None
+    );
+
+    // 3. `model` shadows (`run` over `connection`).
+    let model_only = handlers(&[("model", &["own-llm"])]);
+    let mut conn_model = Map::new();
+    conn_model.insert("model".to_owned(), json!({ "default": "own-llm/small" }));
+    let mut run_model = Map::new();
+    run_model.insert(
+        "model".to_owned(),
+        json!({ "default": "anthropic/claude-sonnet-4-5" }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(&model_only, kinds, &Map::new(), &run_model, &conn_model),
+        None
+    );
+}
+
+/// `chosen_sdk_handler_key_in_resolved` catches SDK handlers resolved from
+/// `project`/user-config layers and from a Label's `secrets.placeholders`
+/// layered via `Resolved::beneath` (ADR 0104).
+#[test]
+fn chosen_sdk_handler_key_in_resolved_detects_config_and_label_code_source() {
+    let kinds = carried(Product::Foxhound);
+
+    // Project layer chooses an SDK sink (`sinks.own-sink`).
+    let mut project_map = Map::new();
+    project_map.insert(
+        "sinks".to_owned(),
+        json!({ "own-sink": { "datasets": ["pages"], "mode": "append" } }),
+    );
+    let project_values = Values::read(
+        SettingsLayer::ProjectConfiguration,
+        &project_map,
+        Product::Foxhound,
+    )
+    .expect("project sink");
+    let resolved = resolve(
+        &Layers {
+            project_configuration: project_values,
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .expect("resolve project sink");
+    let sink_only = handlers(&[("sink", &["own-sink"])]);
+    assert_eq!(
+        chosen_sdk_handler_key_in_resolved(&sink_only, &kinds, &resolved).as_deref(),
+        Some("sinks.own-sink")
+    );
+
+    // Label-level `secrets.placeholders.otp.code_source` layered via `beneath`.
+    let mut label_map = Map::new();
+    label_map.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "otp": { "code_source": "own-otp", "domains": ["example.com"] }
+            }
+        }),
+    );
+    let label_values = Values::read(SettingsLayer::Run, &label_map, Product::Foxhound)
+        .expect("label placeholders");
+    let base =
+        resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).expect("resolve base");
+    let label_resolved = base.beneath(&label_values).expect("beneath label");
+    let code_only = handlers(&[("code", &["own-otp"])]);
+    assert_eq!(
+        chosen_sdk_handler_key_in_resolved(&code_only, &kinds, &base),
+        None
+    );
+    assert_eq!(
+        chosen_sdk_handler_key_in_resolved(&code_only, &kinds, &label_resolved).as_deref(),
         Some("secrets.placeholders.otp.code_source")
     );
 }

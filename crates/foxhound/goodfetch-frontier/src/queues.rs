@@ -503,6 +503,79 @@ impl DomainQueues {
             }
         }
     }
+
+    fn apply_ending(&mut self, key: &str, now: Instant, ended: Ended, release_in_flight: bool) {
+        let wall = self.wall(now);
+        // The moment a shared Politeness named comes as `Until`, its rule
+        // already applied; any other ending has the queues apply that rule
+        // themselves, over the state they keep of the domain, as a Run
+        // sharing no Politeness passes them every ending (ADR 0138).
+        let ending = match ended {
+            Ended::Done => Some(Ending::Done),
+            Ended::BackOff(until) => Some(Ending::BackOff(until.map(|until| self.wall(until)))),
+            Ended::Until(_) => None,
+            Ended::TooManyRequests(until) => {
+                Some(Ending::TooManyRequests(until.map(|until| self.wall(until))))
+            }
+        };
+        let domain = self.domains.entry(key.to_owned()).or_default();
+        if release_in_flight {
+            domain.in_flight = domain.in_flight.saturating_sub(1);
+        }
+        if domain_waiting_empty(domain) && domain.in_flight == 0 {
+            self.idle.insert(key.to_owned());
+        }
+        let backed_off = domain.backoffs > 0;
+        let wall_now = milliseconds(wall);
+        let others = u64::try_from(domain.in_flight).unwrap_or(u64::MAX);
+        let wait_until = match ending {
+            None => match ended {
+                Ended::Until(until) => Some(until),
+                _ => None,
+            },
+            Some(ending) => {
+                // A request that ended well changes nothing of a domain
+                // whose state is clear, so most endings draw no lock.
+                if !(matches!(ending, Ending::Done) && domain.limits.is_clear()) {
+                    let mut entropy = self.entropy.lock();
+                    domain.limits = domain.limits.ended(
+                        others,
+                        ending,
+                        wall_now,
+                        &self.waiting_for,
+                        &mut entropy,
+                    );
+                }
+                domain.limits.wait_duration(wall_now).map(|wait| now + wait)
+            }
+        };
+        domain.backoffs = match ended {
+            Ended::Done => 0,
+            Ended::BackOff(_) | Ended::TooManyRequests(_) if self.waiting_for.backs_off() => {
+                domain.backoffs.saturating_add(1)
+            }
+            _ => domain.backoffs,
+        };
+        if let Some(until) = wait_until {
+            domain.ready_at = Some(
+                domain
+                    .ready_at
+                    .map_or(until, |ready_at| ready_at.max(until)),
+            );
+        } else if domain_is_ready(domain, now) {
+            domain.ready_at = None;
+        }
+        if !self.fenced.contains(key) {
+            let standing = domain_standing(domain);
+            self.turns
+                .stand(&mut domain.turn, key, domain.in_flight, standing);
+        }
+        if wait_until.is_some() || backed_off || domain.journaled {
+            self.changed.insert(key.to_owned());
+        }
+        self.recount.insert(key.to_owned());
+        self.release_drained(now);
+    }
 }
 
 impl Gate for DomainQueues {
@@ -740,74 +813,11 @@ impl Gate for DomainQueues {
     }
 
     fn ended(&mut self, key: &str, now: Instant, ended: Ended) {
-        let wall = self.wall(now);
-        // The moment a shared Politeness named comes as `Until`, its rule
-        // already applied; any other ending has the queues apply that rule
-        // themselves, over the state they keep of the domain, as a Run
-        // sharing no Politeness passes them every ending (ADR 0138).
-        let ending = match ended {
-            Ended::Done => Some(Ending::Done),
-            Ended::BackOff(until) => Some(Ending::BackOff(until.map(|until| self.wall(until)))),
-            Ended::Until(_) => None,
-            Ended::TooManyRequests(until) => {
-                Some(Ending::TooManyRequests(until.map(|until| self.wall(until))))
-            }
-        };
-        let domain = self.domains.entry(key.to_owned()).or_default();
-        domain.in_flight = domain.in_flight.saturating_sub(1);
-        if domain_waiting_empty(domain) && domain.in_flight == 0 {
-            self.idle.insert(key.to_owned());
-        }
-        let backed_off = domain.backoffs > 0;
-        let wall_now = milliseconds(wall);
-        let others = u64::try_from(domain.in_flight).unwrap_or(u64::MAX);
-        let wait_until = match ending {
-            None => match ended {
-                Ended::Until(until) => Some(until),
-                _ => None,
-            },
-            Some(ending) => {
-                // A request that ended well changes nothing of a domain
-                // whose state is clear, so most endings draw no lock.
-                if !(matches!(ending, Ending::Done) && domain.limits.is_clear()) {
-                    let mut entropy = self.entropy.lock();
-                    domain.limits = domain.limits.ended(
-                        others,
-                        ending,
-                        wall_now,
-                        &self.waiting_for,
-                        &mut entropy,
-                    );
-                }
-                domain.limits.wait_duration(wall_now).map(|wait| now + wait)
-            }
-        };
-        domain.backoffs = match ended {
-            Ended::Done => 0,
-            Ended::BackOff(_) | Ended::TooManyRequests(_) if self.waiting_for.backs_off() => {
-                domain.backoffs.saturating_add(1)
-            }
-            _ => domain.backoffs,
-        };
-        if let Some(until) = wait_until {
-            domain.ready_at = Some(
-                domain
-                    .ready_at
-                    .map_or(until, |ready_at| ready_at.max(until)),
-            );
-        } else if domain_is_ready(domain, now) {
-            domain.ready_at = None;
-        }
-        if !self.fenced.contains(key) {
-            let standing = domain_standing(domain);
-            self.turns
-                .stand(&mut domain.turn, key, domain.in_flight, standing);
-        }
-        if wait_until.is_some() || backed_off || domain.journaled {
-            self.changed.insert(key.to_owned());
-        }
-        self.recount.insert(key.to_owned());
-        self.release_drained(now);
+        self.apply_ending(key, now, ended, true);
+    }
+
+    fn record_ending(&mut self, key: &str, now: Instant, ended: Ended) {
+        self.apply_ending(key, now, ended, false);
     }
 
     fn journal(&mut self, wall: SystemTime, now: Instant) -> Option<Journal> {

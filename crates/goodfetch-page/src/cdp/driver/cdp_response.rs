@@ -88,6 +88,7 @@ pub(crate) fn response_of(request_id: &str, response: &network::Response) -> Pag
         encoding: None,
         request_id: request_id.to_owned(),
         from_service_worker: response.from_service_worker == Some(true),
+        redirect_chain: Vec::new(),
     }
 }
 

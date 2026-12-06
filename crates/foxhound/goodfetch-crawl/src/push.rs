@@ -50,13 +50,16 @@ pub(crate) async fn stage(
             format!("The push into the Dataset `{dataset}` holds no Record: push one or several."),
         ));
     }
-    let ended = || {
+    let ended = |reason: &'static str| {
         CallError::new(
             &ATTEMPT_ENDED,
             format!(
-                "Attempt {lease_epoch} of crawl request `{crawl_request_id}` of the crawl `{run_id}` already ended, so no Record was staged."
+                "Attempt {lease_epoch} of crawl request `{crawl_request_id}` of the crawl `{run_id}` already ended ({reason}), so no Record was staged."
             ),
-            &(),
+            &serde_json::json!({
+                "crawl_request_id": crawl_request_id,
+                "reason": reason,
+            }),
         )
     };
     let Some(LiveCrawl {
@@ -66,8 +69,9 @@ pub(crate) async fn stage(
         ..
     }) = crawls.live(run_id).await
     else {
-        return Err(ended());
+        return Err(ended("run_closed"));
     };
+    let reason_staging = staging.clone();
     // The attempt's staging is the push's only state: its entry is there
     // until the attempt's commit takes it or its end discards it, so a push
     // either rides that commit or is refused, with no write of its own. Its
@@ -92,7 +96,9 @@ pub(crate) async fn stage(
     match staged {
         Some(Ok(())) => Ok(()),
         Some(Err(refused)) => Err(refused),
-        None => Err(ended()),
+        None => Err(ended(
+            reason_staging.ended_reason(crawl_request_id, lease_epoch),
+        )),
     }
 }
 

@@ -15,6 +15,8 @@
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
 
+use std::collections::BTreeMap;
+
 use goodfetch_protocol::point_in_time;
 
 use goodfetch_engine::runs::CompletenessReason;
@@ -93,6 +95,7 @@ fn succeeded() -> Ending {
             committed: 1,
             dropped: 0,
             rejected: 0,
+            dropped_by_reason: BTreeMap::new(),
         }],
         nothing_committed: None,
         not_added: Vec::new(),

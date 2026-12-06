@@ -15,11 +15,15 @@ use crate::catalog::{
     Entries, ErrorCodeDefinition, ErrorGroup, HandlerRequest, ProtocolVersion, Stability, schema_of,
 };
 use crate::connection::WaitedFor;
-use crate::foxhound::frontier::CrawlRequest;
-use crate::foxhound::record::PushedRecord;
+use crate::foxhound::block::BlockCause;
+use crate::foxhound::fetch::FetchTier;
+use crate::foxhound::frontier::{CrawlRequest, HttpBody};
+use crate::foxhound::outcomes::AttemptError;
+use crate::foxhound::record::{PushedRecord, RecordData};
 use crate::hook::ReportedHookStage;
 use crate::open_value::UnknownValue;
 use crate::page::request::SecretHeader;
+use crate::page::{PageId, PageResponse};
 use crate::run::RunId;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -179,19 +183,94 @@ pub struct CrawlHookHandleParams {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub secret_headers: BTreeMap<String, SecretHeader>,
-}
-
-/// What a Hook answers once it returned: at `before_request`, optional plain
-/// `headers` and Secret-placeholder `secret_headers` to attach to the request
-/// (ADRs 0092 and 0104); at any other stage, empty.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CrawlHookHandled {
-    /// Plain headers a `before_request` Hook adds to or sets on the request,
-    /// matched without regard to case; a header already claimed by an earlier
-    /// Hook's `secret_headers` is never overwritten (ADR 0104).
+    /// The Fetch tier running this attempt (`before_request`, and the page
+    /// stages when known; ADR 0104).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub headers: Option<BTreeMap<String, String>>,
+    pub tier: Option<FetchTier>,
+    /// At `before_request`, the error of the attempt before; absent on the
+    /// first attempt (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub previous_error: Option<AttemptError>,
+    /// At `after_response`, the final response after redirects (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub response: Option<PageResponse>,
+    /// At `before_navigation`, `after_navigation` and `page_ready`, Collie's
+    /// page ID for this attempt (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: Option<PageId>,
+}
+
+/// How a Hook ended the work with a non-returning call in place of returning
+/// a change (ADRs 0103, 0104 and 0109).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CrawlHookEnding {
+    /// A `before_request` Hook's `skip(message)`: ends the request `skipped`
+    /// with reason `hook`.
+    Skip {
+        /// Why the Hook skipped the request.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        message: String,
+    },
+    /// An `after_response` Hook's `block(cause, message?)`: ends the attempt
+    /// `blocked` with that Block cause.
+    Block {
+        /// The Block cause the Hook diagnosed.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        cause: BlockCause,
+        /// Optional diagnostic message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        message: Option<String>,
+    },
+    /// An `after_response` Hook's `retry(message)`: ends the attempt with
+    /// `retry_requested`.
+    Retry {
+        /// Why the Hook asked to retry the attempt.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        message: String,
+    },
+    /// A `before_record_commit` Hook's `drop(reason)`: drops the Record,
+    /// counted by reason in the outcome and Run report, never stored.
+    Drop {
+        /// Why the Hook dropped the Record.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        reason: String,
+    },
+    /// A `before_record_commit` Hook's `reject(reason)`: writes the Record
+    /// into the Dataset's rejection table naming this Hook and `reason`.
+    Reject {
+        /// Why the Hook rejected the Record.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        reason: String,
+    },
+}
+
+/// What a Hook answers once it returned or called an ending call (ADRs 0092,
+/// 0103 and 0104): at `before_request`, optional `url`, plain `headers`
+/// (`null` removes a header), Secret-placeholder `secret_headers`, or `skip`;
+/// at `after_response`, optional replacement `body`, or `block`/`retry`; at
+/// `before_record_commit`, optional replacement `record`, or `drop`/`reject`;
+/// at page stages, empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlHookHandled {
+    /// A rewritten URL returned by a `before_request` Hook (ADR 0104): checked
+    /// against the crawl's scope and the Run's domain policy; leaving them
+    /// ends the request `skipped` (`out_of_scope` or `domain_policy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: Option<String>,
+    /// Plain headers a `before_request` Hook adds, sets, or removes (`null`)
+    /// on the request, matched without regard to case; a header already
+    /// claimed by an earlier Hook's `secret_headers` is never overwritten or
+    /// removed (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub headers: Option<BTreeMap<String, Option<String>>>,
     /// Headers a `before_request` Hook sets whose values hold Secret
     /// placeholders (ADRs 0092 and 0104): the engine resolves them after the
     /// last `before_request` Hook, checks them against the request's URL at
@@ -202,6 +281,22 @@ pub struct CrawlHookHandled {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub secret_headers: Option<BTreeMap<String, SecretHeader>>,
+    /// Replacement response body returned by an `after_response` Hook, in
+    /// Base64 (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub body: Option<HttpBody>,
+    /// Replacement Record returned by a `before_record_commit` Hook (ADRs 0103
+    /// and 0104): re-checked against its Dataset's schema, and rejected into
+    /// the Dataset's rejection table if it no longer fits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub record: Option<RecordData>,
+    /// How the Hook ended the work with a non-returning call (`skip`, `block`,
+    /// `retry`, `drop`, `reject`) in place of returning a change (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub ending: Option<CrawlHookEnding>,
 }
 
 /// `crawl_hook.handle`.
@@ -258,6 +353,37 @@ pub struct HookUnknownDetails {
     /// Hook.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub closest: Option<String>,
+}
+
+/// The name in `candidates` closest by character edit distance to `asked`, or
+/// `None` when `candidates` is empty (ADR 0105, `hook_unknown`). Ties break
+/// lexicographically so the suggestion is deterministic.
+pub fn closest_hook_name<'a>(
+    asked: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    candidates
+        .into_iter()
+        .map(|candidate| (edit_distance(asked, candidate), candidate))
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right_chars: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right_chars.len()).collect();
+    for (row, left_char) in left.chars().enumerate() {
+        let mut current = Vec::with_capacity(right_chars.len() + 1);
+        current.push(row + 1);
+        for (column, right_char) in right_chars.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != *right_char);
+            let insertion = current[column] + 1;
+            let deletion = previous[column + 1] + 1;
+            current.push(substitution.min(insertion).min(deletion));
+        }
+        previous = current;
+    }
+    previous[right_chars.len()]
 }
 
 /// A reopen with no start of a Run whose crawl declared Hooks in code

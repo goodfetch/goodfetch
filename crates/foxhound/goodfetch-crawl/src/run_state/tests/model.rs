@@ -2590,7 +2590,12 @@ fn run_state_all_bodies_tier_race_downgrade_and_hedge_pre_reserve() {
     )
     .unwrap();
     let labels = Declared::none(&resolved);
-    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
+    let hooks = Hooks::of(
+        Vec::new(),
+        &resolved,
+        labels.hook_timeouts(),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
     let drawing = Drawing {
         labels: &labels,
         settings: PoolSettings::of(&resolved),
@@ -2703,7 +2708,12 @@ fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
     )
     .unwrap();
     let labels = Declared::none(&resolved);
-    let hooks = Hooks::of(Vec::new(), &resolved, labels.hook_timeouts());
+    let hooks = Hooks::of(
+        Vec::new(),
+        &resolved,
+        labels.hook_timeouts(),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
     let browser_drawing = Drawing {
         labels: &labels,
         settings: PoolSettings::of(&resolved),

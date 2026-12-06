@@ -92,6 +92,11 @@ class _ResponseHead:
         """
         return self._response.from_service_worker
 
+    @property
+    def redirect_chain(self) -> list[models.ResponseRedirect]:
+        """Redirect hops followed to reach this response, in order (ADR 0118)."""
+        return list(self._response.redirect_chain or [])
+
     def __repr__(self) -> str:
         """Its status and URL, as Playwright's `<Response url=… request=…>` shows."""
         return f"<{type(self).__name__} url={self.url!r} status={self.status}>"

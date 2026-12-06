@@ -53,6 +53,28 @@
     "limit": "15 kB"
   },
   {
+    "name": "foxhound",
+    "path": [
+      "sdks/typescript/foxhound/src/**/*.ts",
+      "!sdks/typescript/foxhound/src/**/*.test.ts",
+      "!sdks/typescript/foxhound/src/**/*.test-d.ts",
+      "!sdks/typescript/foxhound/src/testing.ts",
+      "!sdks/typescript/foxhound/src/test-engine.ts",
+      "!sdks/typescript/foxhound/src/generated/types.ts",
+      "!sdks/typescript/foxhound/src/generated/shared-types.ts",
+      "!sdks/typescript/foxhound/src/generated/mcp-tools.ts"
+    ],
+    "limit": "150 kB"
+  },
+  {
+    "name": "foxhound-testing",
+    "path": [
+      "sdks/typescript/foxhound/src/testing.ts",
+      "sdks/typescript/foxhound/src/test-engine.ts"
+    ],
+    "limit": "15 kB"
+  },
+  {
     "name": "collie-ai-sdk",
     "path": "adapters/collie/ai-sdk/src/index.ts",
     "limit": "25 kB"
@@ -74,7 +96,10 @@
   },
   {
     "name": "foxhound-langchain",
-    "path": "adapters/foxhound/langchain/src/index.ts",
+    "path": [
+      "adapters/foxhound/langchain/src/index.ts",
+      "adapters/foxhound/langchain/src/loader.ts"
+    ],
     "limit": "25 kB"
   },
   {
@@ -107,11 +132,26 @@
     "limit": "25 kB"
   },
   {
+    "name": "foxhound-integrations-core",
+    "path": "integrations/foxhound/core/src/index.ts",
+    "limit": "25 kB"
+  },
+  {
     "name": "n8n-nodes-foxhound",
     "path": [
       "integrations/foxhound/n8n/index.ts",
       "integrations/foxhound/n8n/credentials/*.ts",
       "integrations/foxhound/n8n/nodes/**/*.ts"
+    ],
+    "limit": "25 kB"
+  },
+  {
+    "name": "activepieces-foxhound",
+    "path": [
+      "integrations/foxhound/activepieces/src/index.ts",
+      "integrations/foxhound/activepieces/src/actions/*.ts",
+      "integrations/foxhound/activepieces/src/common/*.ts",
+      "integrations/foxhound/activepieces/src/triggers/*.ts"
     ],
     "limit": "25 kB"
   }

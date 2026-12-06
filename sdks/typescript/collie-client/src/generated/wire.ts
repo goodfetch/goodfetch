@@ -182,6 +182,7 @@ export type CollieWireType =
   | "PageAttempt"
   | "PageBodyParams"
   | "PageCloseParams"
+  | "PageContentParams"
   | "PageCrashedDetails"
   | "PageDownload"
   | "PageExchange"
@@ -540,6 +541,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageAttempt": f("crawl_request_id", "lease_epoch"),
     "PageBodyParams": f("run_id"),
     "PageCloseParams": f("page_id", "run_before_unload"),
+    "PageContentParams": f("page_id"),
     "PageCrashedDetails": f("browser_exit"),
     "PageDownload": f("page_id", "suggested_filename"),
     "PageExchange": f(["request", t("PageRequest")], ["response", t("PageResponse")]),
@@ -560,7 +562,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageReadParams": f(["fields", v(t("PageField"))], "page_id"),
     "PageRequest": f(["failure", t("RequestFailure")], "is_navigation_request", "page_id", "post_data", "redirect_chain", "redirected_from", "request_id", "resource_type"),
     "PageRequestParams": f("json_secrets", "max_redirects", "page_id", "post_data", "secret_headers"),
-    "PageResponse": f("from_service_worker", "request_id", "status_text"),
+    "PageResponse": f("from_service_worker", "redirect_chain", "request_id", "status_text"),
     "PageRouteParams": f("page_id"),
     "PageStorageParams": f("page_id"),
     "PageWebSocket": f("page_id", "web_socket_id"),
@@ -775,6 +777,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.add_init_script": t("AddInitScriptParams"),
     "page.body": t("PageBodyParams"),
     "page.close": t("PageCloseParams"),
+    "page.content": t("PageContentParams"),
     "page.evaluate": t("EvaluateParams"),
     "page.formats": t("FormatsParams"),
     "page.go_back": t("PageParams"),

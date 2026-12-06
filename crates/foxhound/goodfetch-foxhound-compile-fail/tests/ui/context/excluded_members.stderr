@@ -1,0 +1,59 @@
+error[E0599]: no method named `log` found for struct `goodfetch_foxhound::CrawlContext<P>` in the current scope
+ --> tests/ui/context/excluded_members.rs:6:17
+  |
+6 |     let _ = ctx.log("hello");
+  |                 ^^^ method not found in `goodfetch_foxhound::CrawlContext<()>`
+
+error[E0599]: no method named `session` found for struct `goodfetch_foxhound::CrawlContext<P>` in the current scope
+ --> tests/ui/context/excluded_members.rs:7:17
+  |
+7 |     let _ = ctx.session();
+  |                 ^^^^^^^ method not found in `goodfetch_foxhound::CrawlContext<()>`
+
+error[E0599]: no method named `send_request` found for struct `goodfetch_foxhound::CrawlContext<P>` in the current scope
+ --> tests/ui/context/excluded_members.rs:8:17
+  |
+8 |     let _ = ctx.send_request("https://shop.test/");
+  |                 ^^^^^^^^^^^^ method not found in `goodfetch_foxhound::CrawlContext<()>`
+
+error[E0599]: no method named `locator` found for struct `goodfetch_foxhound::CrawlContext<P>` in the current scope
+ --> tests/ui/context/excluded_members.rs:9:17
+  |
+9 |     let _ = ctx.locator("h1");
+  |                 ^^^^^^^ method not found in `goodfetch_foxhound::CrawlContext<()>`
+
+error[E0599]: no method named `extend_timeout` found for struct `goodfetch_foxhound::CrawlContext<P>` in the current scope
+  --> tests/ui/context/excluded_members.rs:10:17
+   |
+10 |     let _ = ctx.extend_timeout();
+   |                 ^^^^^^^^^^^^^^ method not found in `goodfetch_foxhound::CrawlContext<()>`
+
+error[E0599]: no method named `log` found for struct `goodfetch_foxhound::blocking::CrawlContext<P>` in the current scope
+  --> tests/ui/context/excluded_members.rs:14:17
+   |
+14 |     let _ = ctx.log("hello");
+   |                 ^^^ method not found in `goodfetch_foxhound::blocking::CrawlContext<()>`
+
+error[E0599]: no method named `session` found for struct `goodfetch_foxhound::blocking::CrawlContext<P>` in the current scope
+  --> tests/ui/context/excluded_members.rs:15:17
+   |
+15 |     let _ = ctx.session();
+   |                 ^^^^^^^ method not found in `goodfetch_foxhound::blocking::CrawlContext<()>`
+
+error[E0599]: no method named `send_request` found for struct `goodfetch_foxhound::blocking::CrawlContext<P>` in the current scope
+  --> tests/ui/context/excluded_members.rs:16:17
+   |
+16 |     let _ = ctx.send_request("https://shop.test/");
+   |                 ^^^^^^^^^^^^ method not found in `goodfetch_foxhound::blocking::CrawlContext<()>`
+
+error[E0599]: no method named `locator` found for struct `goodfetch_foxhound::blocking::CrawlContext<P>` in the current scope
+  --> tests/ui/context/excluded_members.rs:17:17
+   |
+17 |     let _ = ctx.locator("h1");
+   |                 ^^^^^^^ method not found in `goodfetch_foxhound::blocking::CrawlContext<()>`
+
+error[E0599]: no method named `extend_timeout` found for struct `goodfetch_foxhound::blocking::CrawlContext<P>` in the current scope
+  --> tests/ui/context/excluded_members.rs:18:17
+   |
+18 |     let _ = ctx.extend_timeout();
+   |                 ^^^^^^^^^^^^^^ method not found in `goodfetch_foxhound::blocking::CrawlContext<()>`

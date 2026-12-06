@@ -99,7 +99,7 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    fn ended(&self) -> CallError {
+    fn ended(&self, reason: &'static str) -> CallError {
         let AttemptKey {
             work_item,
             lease_epoch,
@@ -107,10 +107,13 @@ impl Attempt<'_> {
         CallError::new(
             &ATTEMPT_ENDED,
             format!(
-                "Attempt {lease_epoch} of crawl request `{work_item}` of the crawl `{}` already ended, so no link was read or enqueued.",
+                "Attempt {lease_epoch} of crawl request `{work_item}` of the crawl `{}` already ended ({reason}), so no link was read or enqueued.",
                 self.run_id
             ),
-            &(),
+            &serde_json::json!({
+                "crawl_request_id": work_item,
+                "reason": reason,
+            }),
         )
     }
 
@@ -179,12 +182,14 @@ async fn links(
         key: AttemptKey::new(params.crawl_request_id.as_str(), params.lease_epoch),
     };
     let Some(LiveCrawl { run, staging, .. }) = crawls.live(&params.run_id).await else {
-        return Err(attempt.ended());
+        return Err(attempt.ended("run_closed"));
     };
     // The Lease is held in memory: the run file may not hold its claim yet,
     // in a batch its readers do not see (ADR 0142).
     if !staging.holds(&params.crawl_request_id, params.lease_epoch) {
-        return Err(attempt.ended());
+        return Err(
+            attempt.ended(staging.ended_reason(&params.crawl_request_id, params.lease_epoch))
+        );
     }
     let (served, base) = served(
         &tiers,
@@ -221,11 +226,14 @@ pub(crate) async fn enqueue_links(
         run_id: &params.run_id,
         key: AttemptKey::new(params.crawl_request_id.as_str(), params.lease_epoch),
     };
-    let (asking, _, batch) = prepared(&params, context.form(), &crawls, &tiers).await?;
+    let (asking, staging, batch) = prepared(&params, context.form(), &crawls, &tiers).await?;
     match asking.links(batch).await {
         Ok(Some(answered)) => answered,
         // The crawl ended with its attempts.
-        Ok(None) | Err(StateError::Closed) => Err(attempt.ended()),
+        Ok(None) => {
+            Err(attempt.ended(staging.ended_reason(&params.crawl_request_id, params.lease_epoch)))
+        }
+        Err(StateError::Closed) => Err(attempt.ended("run_closed")),
         Err(error) => Err(attempt.unavailable(error)),
     }
 }
@@ -253,14 +261,17 @@ async fn enqueue_links_by_clicking_elements(
         egress,
         invariants,
         asking,
+        staging,
         ..
-    }) = crawls.live(&params.run_id).await.filter(|live| {
-        live.staging
-            .holds(&params.crawl_request_id, params.lease_epoch)
-    })
+    }) = crawls.live(&params.run_id).await
     else {
-        return Err(attempt.ended());
+        return Err(attempt.ended("run_closed"));
     };
+    if !staging.holds(&params.crawl_request_id, params.lease_epoch) {
+        return Err(
+            attempt.ended(staging.ended_reason(&params.crawl_request_id, params.lease_epoch))
+        );
+    }
     invariants.payloads().declares(&params.label)?;
     let work = run.identity().metrics().counted_work().clone();
     let include = Patterns::cached(&work, Row::BatchCompilations, &params.include)
@@ -322,7 +333,12 @@ async fn enqueue_links_by_clicking_elements(
     };
     let enqueued = match asking.links(batch).await {
         Ok(Some(answered)) => answered?,
-        Ok(None) | Err(StateError::Closed) => return Err(attempt.ended()),
+        Ok(None) => {
+            return Err(
+                attempt.ended(staging.ended_reason(&params.crawl_request_id, params.lease_epoch))
+            );
+        }
+        Err(StateError::Closed) => return Err(attempt.ended("run_closed")),
         Err(error) => return Err(attempt.unavailable(error)),
     };
     let aborted = discovered
@@ -369,7 +385,9 @@ pub(crate) async fn defer_links(
     let (_, staging, batch) = prepared(params, Form::Catalog, crawls, tiers).await?;
     match batch.defer(&staging) {
         Some(deferred) => deferred,
-        None => Err(attempt.ended()),
+        None => {
+            Err(attempt.ended(staging.ended_reason(&params.crawl_request_id, params.lease_epoch)))
+        }
     }
 }
 
@@ -404,7 +422,7 @@ async fn prepared(
         ..
     }) = crawls.live(&params.run_id).await
     else {
-        return Err(attempt.ended());
+        return Err(attempt.ended("run_closed"));
     };
     // A Label the crawl does not declare adds no link, even from a page
     // with none (ADR 0093).

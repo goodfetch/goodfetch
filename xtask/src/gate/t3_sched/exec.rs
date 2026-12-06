@@ -36,9 +36,10 @@ use super::{
     PhaseRunner, PlanInput, ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleArguments,
     ScheduleMode, T3NodeSpec, T3SchedulePlan, T3ScheduledExecutor, build_t3_plan,
     check_print_plan_or_records, collect_per_phase_timeout_overrides, ensure_valid_commit_label,
-    execute_t3_plan, exit_code_from_status, format_realized_order, parse_mem_available_gib,
-    parse_optional_pos_u64_env, parse_optional_u64_env, read_lane_m_override, read_memory_high_env,
-    read_veto_policy, render_plan,
+    estimate_phase_duration_from_timings, execute_t3_plan, exit_code_from_status,
+    format_realized_order, parse_mem_available_gib, parse_optional_pos_u64_env,
+    parse_optional_u64_env, read_lane_m_override, read_memory_high_env, read_veto_policy,
+    render_plan,
 };
 use crate::child_cargo;
 use crate::environment::Environment;
@@ -567,6 +568,32 @@ enum DeferredRecord {
     },
 }
 
+impl DeferredRecord {
+    fn phase(&self) -> &str {
+        match self {
+            Self::PhaseRecord { phase, .. } | Self::PhaseCheckpoint { phase, .. } => phase,
+        }
+    }
+}
+
+/// Returns whether a deferred record's `phase` belongs to the T3 scheduler
+/// phase currently being flushed (`E4` defense-in-depth against foreign-phase
+/// records written by nested `ci/t3-run.sh` invocations).
+///
+/// Exact phase matches are always accepted, plus the three multi-record
+/// sub-phase mappings emitted by `ci/t3-run.sh`:
+/// - `visual-docs` -> `visual`, `lint-docs` (`run_visual_docs`)
+/// - `fuzz-run` -> `fuzz-32` (`checkpoint_name_for_phase`)
+fn deferred_record_belongs_to_phase(executed_phase: &str, record_phase: &str) -> bool {
+    if record_phase == executed_phase {
+        return true;
+    }
+    matches!(
+        (executed_phase, record_phase),
+        ("visual-docs", "visual" | "lint-docs") | ("fuzz-run", "fuzz-32")
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 struct PhaseMetaFile {
     reused: bool,
@@ -631,6 +658,17 @@ struct SystemdPhaseRunner {
     active: ActiveNodeRegistry,
     phase_states: Mutex<BTreeMap<String, PhaseTimingState>>,
     summary_rows: Mutex<Vec<TimingSummaryRow>>,
+}
+
+/// Returns `true` when `perf` is running unexpanded on Lane M beside other
+/// Lane T phases that can claim narrowed CPUs at phase boundaries.
+///
+/// Both solo expanded (`expanded=true, folded=false`) and folded `perf`
+/// alongside `constrained-shuffled` (`expanded=true, folded=true`, `8..C-1`)
+/// have zero DAG nodes able to claim `8..C-3`, so narrowing to 2 cores only
+/// throttles `size-limit` and any in-target new-bench `admit()`.
+pub(super) fn should_narrow_perf_scope(grant: &ResolvedNodeGrant) -> bool {
+    !grant.expanded && grant.cores > PERF_TAIL_CORES
 }
 
 impl SystemdPhaseRunner {
@@ -730,7 +768,7 @@ impl SystemdPhaseRunner {
 
     fn narrow_perf_scope(unit: Option<&str>, grant: &ResolvedNodeGrant) -> Option<CpuSet> {
         let unit = unit?;
-        if grant.cores <= PERF_TAIL_CORES {
+        if !should_narrow_perf_scope(grant) {
             return None;
         }
         let top = grant.cpus.top_n(PERF_TAIL_CORES)?;
@@ -761,6 +799,14 @@ impl SystemdPhaseRunner {
             }
             match serde_json::from_str::<DeferredRecord>(trimmed) {
                 Ok(entry) => {
+                    if !deferred_record_belongs_to_phase(phase, entry.phase()) {
+                        all_ok = false;
+                        output::error(&format!(
+                            "warning: ignoring foreign-phase deferred record '{}' while flushing T3 phase {phase}",
+                            entry.phase()
+                        ));
+                        continue;
+                    }
                     if !self.apply_deferred_record(phase, &entry) {
                         all_ok = false;
                     }
@@ -1036,6 +1082,44 @@ impl SystemdPhaseRunner {
         ));
         output::line(&format!("Timings JSONL: {}", self.timings_file.display()));
     }
+    fn snapshot_and_record_phase_env(
+        &self,
+        request: &StepExecutionRequest,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+    ) {
+        snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir);
+        let order_seed = request
+            .node
+            .env_overrides
+            .iter()
+            .find_map(|(k, v)| (k == "GOODFETCH_ORDER_SEED").then_some(v.as_str()))
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .or_else(|| {
+                std::env::var("GOODFETCH_ORDER_SEED")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+            });
+        let detect_async_leaks = request
+            .node
+            .env_overrides
+            .iter()
+            .find_map(|(k, v)| (k == "GOODFETCH_DETECT_ASYNC_LEAKS").then_some(v.as_str()))
+            .and_then(parse_bool_flag)
+            .or_else(|| {
+                std::env::var("GOODFETCH_DETECT_ASYNC_LEAKS")
+                    .ok()
+                    .and_then(|raw| parse_bool_flag(&raw))
+            });
+        write_phase_env_json(
+            &self.junit_dir.join(&spec.name),
+            &grant.cpus.format_spec(),
+            &grant.memory_high.systemd_value(),
+            order_seed,
+            detect_async_leaks,
+        );
+    }
+
     fn log_phase_start(
         spec: &T3NodeSpec,
         grant: &ResolvedNodeGrant,
@@ -1073,7 +1157,7 @@ impl SystemdPhaseRunner {
         on_perf_tail: &(dyn Fn(Option<CpuSet>) + Send + Sync),
     ) -> Result<i32, FatalGateError> {
         let grace = self.active.grace_for(spec);
-        if spec.name == "perf" {
+        if spec.name == "perf" && should_narrow_perf_scope(grant) {
             spawn_and_tee_perf(
                 cmd,
                 log_file,
@@ -1126,24 +1210,7 @@ impl PhaseRunner for SystemdPhaseRunner {
             let _ = std::fs::remove_dir_all(self.target_root.join("stress-base"));
         }
         if spec.name != "junit-scan" {
-            snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir);
-            let order_seed = request
-                .node
-                .env_overrides
-                .iter()
-                .find_map(|(k, v)| (k == "GOODFETCH_ORDER_SEED").then_some(v.as_str()))
-                .and_then(|raw| raw.parse::<u64>().ok())
-                .or_else(|| {
-                    std::env::var("GOODFETCH_ORDER_SEED")
-                        .ok()
-                        .and_then(|raw| raw.parse::<u64>().ok())
-                });
-            write_phase_env_json(
-                &self.junit_dir.join(&spec.name),
-                &grant.cpus.format_spec(),
-                &grant.memory_high.systemd_value(),
-                order_seed,
-            );
+            self.snapshot_and_record_phase_env(request, spec, grant);
         }
         let elapsed_secs = started.elapsed().as_secs();
         let end_utc = utc_now_iso();
@@ -1617,15 +1684,25 @@ pub(super) fn snapshot_phase_junit_files(
     }
 }
 
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// Persists `<t3_junit_dir>/<phase>/phase-env.json` with the phase's
-/// authoritative cgroup CPU/memory limits and optional `order_seed`, preserving
-/// any `order_seed` or inner enforced `cpu_quota` / `memory_high` already
+/// authoritative cgroup CPU/memory limits, optional `order_seed`, and
+/// `detect_async_leaks` (`F-11`), preserving any `order_seed`,
+/// `detect_async_leaks`, or inner enforced `cpu_quota` / `memory_high` already
 /// recorded by the phase (for example `constrained-shuffled`).
 pub(super) fn write_phase_env_json(
     phase_junit_dir: &Path,
     allowed_cpus: &str,
     memory_high: &str,
     order_seed: Option<u64>,
+    detect_async_leaks: Option<bool>,
 ) {
     let env_path = phase_junit_dir.join("phase-env.json");
     let existing = std::fs::read_to_string(&env_path)
@@ -1644,13 +1721,17 @@ pub(super) fn write_phase_env_json(
             memory_high: prev.memory_high.or(grant_mem),
             cpu_quota: prev.cpu_quota,
             order_seed: order_seed.or(prev.order_seed),
+            detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
         }
     } else {
+        let prev_order = existing.as_ref().and_then(|env| env.order_seed);
+        let prev_leaks = existing.as_ref().and_then(|env| env.detect_async_leaks);
         crate::phase_env::PhaseEnv {
             allowed_cpus: grant_cpus,
             memory_high: grant_mem,
             cpu_quota: None,
-            order_seed: order_seed.or_else(|| existing.and_then(|env| env.order_seed)),
+            order_seed: order_seed.or(prev_order),
+            detect_async_leaks: prev_leaks.or(detect_async_leaks),
         }
     };
     if std::fs::create_dir_all(phase_junit_dir).is_ok()
@@ -1855,6 +1936,7 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
     let mem_high_lane_t = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_T_MEMORY_HIGH_GB")?;
     let mem_high_lane_m = read_memory_high_env("GOODFETCH_GATE_RUNTIME_T3_LANE_M_MEMORY_HIGH_GB")?;
     let caller_fuzz_target_seconds = parse_optional_pos_u64_env("GOODFETCH_FUZZ_TARGET_SECONDS")?;
+    let caller_fuzz_seconds = parse_optional_pos_u64_env("GOODFETCH_FUZZ_SECONDS")?;
     let global_timeout_override_s = parse_optional_pos_u64_env("GOODFETCH_T3_PHASE_TIMEOUT_S")?;
     let per_phase_timeout_overrides_s = collect_per_phase_timeout_overrides()?;
 
@@ -1882,6 +1964,7 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
         lane_t_memory_high: mem_high_lane_t,
         lane_m_memory_high: mem_high_lane_m,
         caller_fuzz_target_seconds,
+        caller_fuzz_seconds,
         global_timeout_override_s,
         per_phase_timeout_overrides_s,
         slice: args.slice.clone(),
@@ -1940,29 +2023,8 @@ pub(super) fn run_schedule_cli(
         ));
     }
 
-    let runner = build_systemd_runner(args, environment, &root, &records, &plan)?;
-    let probe = HostResourceProbe::new(started, runner.target_root.clone());
-    let veto_policy = read_veto_policy(args.min_free_gb)?;
-    let downgrade_cb = Arc::new(|ev: &DemandDowngradeEvent| {
-        let narrowed = ev
-            .narrowed_cpus
-            .as_ref()
-            .map_or_else(|| "unchanged".to_owned(), CpuSet::format_spec);
-        output::line(&format!(
-            "=== T3 demand downgrade: {} emitted '{}' ({} -> {} cores, scope AllowedCPUs={narrowed}) ===",
-            ev.phase, PERF_TAIL_ACTIVE_MARKER, ev.from_cores, ev.to_cores
-        ));
-    });
-
+    let executor = build_scheduled_executor(args, environment, started, &root, &records, &plan)?;
     signals::install();
-    let executor = Arc::new(T3ScheduledExecutor::new(
-        plan.clone(),
-        runner,
-        probe,
-        veto_policy,
-        Some(downgrade_cb),
-        true,
-    ));
     let summary = match execute_t3_plan(&plan, Arc::clone(&executor)) {
         Ok(s) => s,
         Err(fatal) => {
@@ -1983,6 +2045,7 @@ pub(super) fn run_schedule_cli(
     } else {
         summary.first_red_status.unwrap_or(0)
     };
+    write_t3_junit_manifest_best_effort(&executor.runner.junit_dir, verdict);
     executor.runner.print_summary_table(verdict);
     if !summary.red.is_empty() {
         let failed: Vec<String> = summary
@@ -1996,6 +2059,51 @@ pub(super) fn run_schedule_cli(
         ));
     }
     Ok(exit_code_from_status(verdict))
+}
+
+fn build_scheduled_executor(
+    args: &ScheduleArguments,
+    environment: &Environment,
+    started: Instant,
+    root: &Path,
+    records: &Path,
+    plan: &T3SchedulePlan,
+) -> Result<Arc<T3ScheduledExecutor<SystemdPhaseRunner, HostResourceProbe>>> {
+    let runner = build_systemd_runner(args, environment, root, records, plan)?;
+    let expected_constrained_duration = std::fs::read_to_string(&runner.timings_file)
+        .ok()
+        .and_then(|raw| estimate_phase_duration_from_timings(&raw, "constrained-shuffled"));
+    let probe = HostResourceProbe::new(started, runner.target_root.clone());
+    let veto_policy = read_veto_policy(args.min_free_gb)?;
+    let downgrade_cb = Arc::new(|ev: &DemandDowngradeEvent| {
+        let narrowed = ev
+            .narrowed_cpus
+            .as_ref()
+            .map_or_else(|| "unchanged".to_owned(), CpuSet::format_spec);
+        output::line(&format!(
+            "=== T3 demand downgrade: {} emitted '{}' ({} -> {} cores, scope AllowedCPUs={narrowed}) ===",
+            ev.phase, PERF_TAIL_ACTIVE_MARKER, ev.from_cores, ev.to_cores
+        ));
+    });
+    Ok(Arc::new(
+        T3ScheduledExecutor::new(
+            plan.clone(),
+            runner,
+            probe,
+            veto_policy,
+            Some(downgrade_cb),
+            true,
+        )
+        .with_expected_constrained_duration(expected_constrained_duration),
+    ))
+}
+
+fn write_t3_junit_manifest_best_effort(junit_dir: &Path, verdict: i32) {
+    if let Err(err) = crate::junit::manifest::write_canonical_t3_manifest(junit_dir, verdict) {
+        output::error(&format!(
+            "warning: failed to write canonical T3 JUnit manifest: {err:#}"
+        ));
+    }
 }
 
 fn build_systemd_runner(
@@ -2092,4 +2200,171 @@ fn build_systemd_runner(
         phase_states: Mutex::new(BTreeMap::new()),
         summary_rows: Mutex::new(Vec::new()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_record_phase_ownership_allows_exact_and_known_subphases_only() {
+        for (executed, record) in [
+            ("nextest-t3", "nextest-t3"),
+            ("ts-python", "ts-python"),
+            ("docker-sinks", "docker-sinks"),
+            ("heavy-stress", "heavy-stress"),
+            ("counts-deep", "counts-deep"),
+            ("perf", "perf"),
+            ("daemon-soak", "daemon-soak"),
+            ("fuzz-32", "fuzz-32"),
+            ("swarm-dst-proptest", "swarm-dst-proptest"),
+            ("constrained-shuffled", "constrained-shuffled"),
+            ("visual-docs", "visual"),
+            ("visual-docs", "lint-docs"),
+            ("fuzz-run", "fuzz-32"),
+        ] {
+            assert!(
+                deferred_record_belongs_to_phase(executed, record),
+                "expected ({executed}, {record}) to be accepted"
+            );
+        }
+
+        for (executed, record) in [
+            ("nextest-t3", "ts-python"),
+            ("nextest-t3", "visual"),
+            ("nextest-t3", "lint-docs"),
+            ("nextest-t3", "fuzz-32"),
+            ("nextest-t3", "heavy-stress"),
+            ("fuzz-build", "fuzz-32"),
+            ("visual-docs", "nextest-t3"),
+            ("fuzz-run", "ts-python"),
+        ] {
+            assert!(
+                !deferred_record_belongs_to_phase(executed, record),
+                "expected foreign ({executed}, {record}) to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_stub_phase_runner(dir: &Path) -> (SystemdPhaseRunner, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = dir.join("repo");
+        let records = dir.join("records");
+        let logs_dir = dir.join("logs");
+        let junit_dir = dir.join("junit");
+        let meta_dir = dir.join("meta");
+        for p in [&root, &records, &logs_dir, &junit_dir, &meta_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let calls_log = dir.join("xtask-calls.log");
+        let stub_xtask = dir.join("stub-xtask");
+        std::fs::write(
+            &stub_xtask,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\nprintf 'recorded=true\\n'\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_xtask, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = SystemdPhaseRunner {
+            root: root.clone(),
+            target_dir: root.join("target"),
+            target_root: root.join("target"),
+            records,
+            commit: "1111111111111111111111111111111111111111".to_owned(),
+            mode: T3Mode::QuietWindow,
+            fuzz_mode: FuzzScope::Deep,
+            perf_mode: PerfScope::Full,
+            effective_schedule: ScheduleMode::LanesFold,
+            slice: "goodfetch-gate.slice".to_owned(),
+            parent_scope_unit: None,
+            no_resume: false,
+            last_green: None,
+            gate_vars: String::new(),
+            gate_key: None,
+            phase_runner: root.join("ci/t3-run.sh"),
+            xtask_bin: stub_xtask,
+            logs_dir,
+            junit_dir,
+            meta_dir,
+            timings_file: dir.join("timings.jsonl"),
+            active: ActiveNodeRegistry::new(None),
+            phase_states: Mutex::new(BTreeMap::new()),
+            summary_rows: Mutex::new(Vec::new()),
+        };
+        (runner, calls_log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_deferred_records_rejects_foreign_phase_and_accepts_legitimate_subphases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runner, calls_log) = make_stub_phase_runner(dir.path());
+
+        // 1. Foreign records during `nextest-t3` are skipped; own `nextest-t3` record applies.
+        let mixed = dir.path().join("mixed.jsonl");
+        std::fs::write(
+            &mixed,
+            concat!(
+                r#"{"kind":"phase-record","phase":"ts-python","exit_status":0}"#,
+                "\n",
+                r#"{"kind":"phase-checkpoint","phase":"fuzz-32"}"#,
+                "\n",
+                r#"{"kind":"phase-record","phase":"nextest-t3","exit_status":0}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        runner.flush_deferred_records(&mixed, "nextest-t3");
+        let calls = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(
+            calls.contains("--phase nextest-t3"),
+            "own phase record must apply:\n{calls}"
+        );
+        assert!(
+            !calls.contains("--phase ts-python") && !calls.contains("--phase fuzz-32"),
+            "foreign phase records must be rejected:\n{calls}"
+        );
+        assert!(
+            mixed.exists(),
+            "defer file with rejected foreign records should be retained for inspection"
+        );
+
+        // 2. Legitimate `visual-docs` sub-phases (`visual`, `lint-docs`) apply and clean up.
+        let _ = std::fs::remove_file(&calls_log);
+        let vdocs = dir.path().join("visual-docs.jsonl");
+        std::fs::write(
+            &vdocs,
+            concat!(
+                r#"{"kind":"phase-record","phase":"visual","exit_status":0}"#,
+                "\n",
+                r#"{"kind":"phase-record","phase":"lint-docs","exit_status":0}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        runner.flush_deferred_records(&vdocs, "visual-docs");
+        let vcalls = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(
+            vcalls.contains("--phase visual") && vcalls.contains("--phase lint-docs"),
+            "visual-docs sub-phases must apply:\n{vcalls}"
+        );
+        assert!(!vdocs.exists(), "clean defer file must be removed");
+
+        // 3. Legitimate `fuzz-run` -> `fuzz-32` checkpoint applies and cleans up.
+        let _ = std::fs::remove_file(&calls_log);
+        let fuzz = dir.path().join("fuzz-run.jsonl");
+        std::fs::write(&fuzz, r#"{"kind":"phase-checkpoint","phase":"fuzz-32"}"#).unwrap();
+        runner.flush_deferred_records(&fuzz, "fuzz-run");
+        let fcalls = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(
+            fcalls.contains("phase-checkpoint record") && fcalls.contains("--phase fuzz-32"),
+            "fuzz-run -> fuzz-32 checkpoint must apply:\n{fcalls}"
+        );
+        assert!(!fuzz.exists(), "clean defer file must be removed");
+    }
 }

@@ -22,9 +22,43 @@ use anyhow::{Context as _, Result};
 use serde::Serialize;
 
 use crate::environment::Environment;
+use crate::junit::{self, Ending, TestCase};
 use crate::output;
 use crate::phase_env::{PhaseEnv, probe_systemd_scope_for_phase_env, wrap_command_for_phase_env};
 use crate::runners::{self, Runner, TestId};
+
+/// Synthetic Vitest JUnit classname emitted for unhandled rejections/errors
+/// outside any test case; cannot be replayed by test name (`F-12`).
+pub(crate) const VITEST_UNHANDLED_ERRORS_CLASSNAME: &str = "vitest unhandled errors";
+const VITEST_UNHANDLED_ERRORS_PREFIX: &str = "vitest unhandled errors > ";
+
+/// Returns `true` when a Vitest JUnit `<testcase>` classname or composite test
+/// ID represents a synthetic `vitest unhandled errors` entry that cannot be
+/// targeted by `--testNamePattern`.
+pub(crate) fn is_vitest_unhandled_error(runner: Runner, classname: &str) -> bool {
+    if runner != Runner::Vitest {
+        return false;
+    }
+    let trimmed = classname.trim();
+    trimmed.eq_ignore_ascii_case(VITEST_UNHANDLED_ERRORS_CLASSNAME)
+        || trimmed
+            .get(..VITEST_UNHANDLED_ERRORS_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(VITEST_UNHANDLED_ERRORS_PREFIX))
+}
+
+/// Outcome of a single replay iteration verified against fresh JUnit XML (`F-12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayOutcome {
+    /// Fresh JUnit XML positively proved the intended test executed and passed.
+    Passed,
+    /// Replay failed (either intended test failed in JUnit with
+    /// `junit_failed: true`, or runner exited non-zero after executing the
+    /// intended test with `junit_failed: false`).
+    Failed { exit_code: i32, junit_failed: bool },
+    /// Replay did not positively prove the intended test executed in fresh JUnit XML
+    /// (zero matching cases, missing/malformed JUnit, or test was skipped).
+    Inconclusive { exit_code: i32, reason: String },
+}
 
 /// Default number of isolated repetitions for `just flake-check`.
 pub(crate) const DEFAULT_REPETITIONS: u32 = 5;
@@ -59,6 +93,23 @@ pub(crate) fn iteration_seeds(base_seed: u64, iteration: u32) -> IterationSeeds 
     }
 }
 
+/// Derives the `IterationSeeds` pair for one replay iteration, pinning
+/// `entropy_seed` to `captured_test_seed` on iteration 1 when present (`F-04`)
+/// so replays reproduce the exact failing `goodfetch-test-seed=` first.
+pub(crate) fn iteration_seeds_with_captured_test_seed(
+    base_seed: u64,
+    iteration: u32,
+    captured_test_seed: Option<u64>,
+) -> IterationSeeds {
+    let mut seeds = iteration_seeds(base_seed, iteration);
+    if iteration == 1
+        && let Some(seed) = captured_test_seed
+    {
+        seeds.entropy_seed = seed;
+    }
+    seeds
+}
+
 /// CLI arguments for `xtask flake-check`.
 #[derive(clap::Args)]
 pub(crate) struct Arguments {
@@ -78,6 +129,10 @@ pub(crate) struct Arguments {
     /// Optional base seed; iteration `i` derives distinct order & entropy seeds.
     #[arg(long)]
     seed: Option<u64>,
+    /// Optional exact `GOODFETCH_TEST_SEED` captured from JUnit failure/output
+    /// (`goodfetch-test-seed=<n>`) to replay on iteration 1 (`F-04`).
+    #[arg(long)]
+    test_seed: Option<u64>,
     /// Optional Cargo profile forwarded to `cargo nextest run --cargo-profile`.
     #[arg(long)]
     cargo_profile: Option<String>,
@@ -145,7 +200,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         let IterationSeeds {
             order_seed,
             entropy_seed,
-        } = iteration_seeds(base_seed, iteration);
+        } = iteration_seeds_with_captured_test_seed(base_seed, iteration, arguments.test_seed);
         let started = Instant::now();
         let exit_code = run_once(
             runner,
@@ -324,6 +379,200 @@ pub(crate) fn run_once_with_tools_and_env(
     Ok(status.code().unwrap_or(1))
 }
 
+/// Runs one isolated replay iteration and requires fresh JUnit XML positive
+/// proof that the intended test case actually executed (`F-12`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-iteration verified runner inputs are distinct values from triage/bisect"
+)]
+pub(crate) fn run_once_verified(
+    runner: Runner,
+    test: &TestId,
+    root: &Path,
+    cargo: &std::ffi::OsStr,
+    cargo_profile: Option<&str>,
+    order_seed: u64,
+    entropy_seed: u64,
+    iteration: u32,
+    test_tools: Option<&Path>,
+    phase_env: Option<&PhaseEnv>,
+    swarm_t3: bool,
+) -> Result<ReplayOutcome> {
+    let existing_rustflags = std::env::var("RUSTFLAGS").ok();
+    let existing_encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    let existing_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let cargo_env = CargoEnv {
+        rustflags: existing_rustflags.as_deref(),
+        encoded_rustflags: existing_encoded_rustflags.as_deref(),
+        target_dir: existing_target_dir.as_deref(),
+    };
+    let junit_dir = tempfile::tempdir().context("creating temporary replay JUnit folder")?;
+    let replay_junit_path = match runner {
+        Runner::Nextest => {
+            let path = nextest_replay_junit_path(root, test, cargo_env);
+            let _ = std::fs::remove_file(&path);
+            path
+        }
+        Runner::Vitest | Runner::Playwright | Runner::Pytest => {
+            junit_dir.path().join(format!("{}.xml", runner.name()))
+        }
+    };
+    let mut command = build_command_with_junit(
+        runner,
+        test,
+        root,
+        cargo,
+        cargo_profile,
+        order_seed,
+        cargo_env,
+        swarm_t3,
+        Some(&replay_junit_path),
+    );
+    command
+        .current_dir(root)
+        .env("GOODFETCH_ORDER_SEED", order_seed.to_string())
+        .env("GOODFETCH_TEST_SEED", entropy_seed.to_string())
+        .env("GOODFETCH_FLAKE_CHECK_ITERATION", iteration.to_string())
+        .env("GOODFETCH_TEST_SUITE", "pre-merge");
+    if let Some(manifest) = test_tools {
+        command.env("GOODFETCH_TEST_TOOLS", manifest);
+    }
+    let mut command = wrap_command_for_phase_env(
+        command,
+        phase_env,
+        probe_systemd_scope_for_phase_env(phase_env),
+    );
+    let status = command.status().with_context(|| {
+        format!(
+            "running {} for `{test}` (iteration {iteration})",
+            runner.name()
+        )
+    })?;
+    let exit_code = status.code().unwrap_or(1);
+    Ok(verify_replay_junit(
+        runner,
+        test,
+        &replay_junit_path,
+        exit_code,
+    ))
+}
+
+/// Resolves Cargo's target directory anchored against `root` when
+/// `CARGO_TARGET_DIR` is relative, matching Cargo's own resolution in `root`.
+fn resolve_target_dir(root: &Path, existing_target_dir: Option<&Path>) -> PathBuf {
+    match existing_target_dir.filter(|path| !path.as_os_str().is_empty()) {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => root.join(path),
+        None => root.join("target"),
+    }
+}
+
+fn nextest_replay_junit_path(root: &Path, test: &TestId, cargo_env: CargoEnv<'_>) -> PathBuf {
+    let target_dir = if is_simulation_test(test) {
+        simulation_target_dir(root, cargo_env.target_dir)
+    } else {
+        resolve_target_dir(root, cargo_env.target_dir)
+    };
+    target_dir.join("nextest/ci/junit.xml")
+}
+
+/// Checks whether `case` in a fresh replay JUnit XML proves `test` executed.
+fn replay_case_matches(runner: Runner, test: &TestId, case: &TestCase) -> bool {
+    if is_vitest_unhandled_error(runner, &case.classname) {
+        return false;
+    }
+    if case.test == test.as_str() {
+        return true;
+    }
+    runner == Runner::Vitest
+        && !case.classname.is_empty()
+        && format!("{} > {}", case.classname, case.test) == test.as_str()
+}
+
+/// Verifies a replay iteration's fresh JUnit XML positively proves `test`
+/// executed (`F-12`). Zero matching cases, missing/malformed JUnit, or skipped
+/// outcomes classify as `ReplayOutcome::Inconclusive` — never `Passed`.
+pub(crate) fn verify_replay_junit(
+    runner: Runner,
+    test: &TestId,
+    junit_path: &Path,
+    exit_code: i32,
+) -> ReplayOutcome {
+    if !junit_path.is_file() {
+        return ReplayOutcome::Inconclusive {
+            exit_code,
+            reason: format!(
+                "replay produced no fresh JUnit XML at `{}` (exit={exit_code}); cannot prove `{}` executed",
+                junit_path.display(),
+                test.as_str()
+            ),
+        };
+    }
+    let xml = match std::fs::read_to_string(junit_path) {
+        Ok(xml_body) => xml_body,
+        Err(err) => {
+            return ReplayOutcome::Inconclusive {
+                exit_code,
+                reason: format!(
+                    "failed to read fresh replay JUnit `{}`: {err}",
+                    junit_path.display()
+                ),
+            };
+        }
+    };
+    let cases = match junit::test_cases(runner.name(), &xml) {
+        Ok(cases) => cases,
+        Err(err) => {
+            return ReplayOutcome::Inconclusive {
+                exit_code,
+                reason: format!(
+                    "fresh replay JUnit `{}` is malformed: {err:#}",
+                    junit_path.display()
+                ),
+            };
+        }
+    };
+    let matched: Vec<&TestCase> = cases
+        .iter()
+        .filter(|case| replay_case_matches(runner, test, case))
+        .collect();
+    if matched.is_empty() {
+        return ReplayOutcome::Inconclusive {
+            exit_code,
+            reason: format!(
+                "fresh replay JUnit `{}` contained 0 matching test cases for `{}` (total cases={}; exit={exit_code})",
+                junit_path.display(),
+                test.as_str(),
+                cases.len()
+            ),
+        };
+    }
+    if matched.iter().any(|case| case.ending == Ending::Failed) {
+        return ReplayOutcome::Failed {
+            exit_code: if exit_code == 0 { 1 } else { exit_code },
+            junit_failed: true,
+        };
+    }
+    if matched.iter().all(|case| case.ending == Ending::Skipped) {
+        return ReplayOutcome::Inconclusive {
+            exit_code,
+            reason: format!(
+                "target test `{}` was skipped (not executed) in fresh replay JUnit `{}`",
+                test.as_str(),
+                junit_path.display()
+            ),
+        };
+    }
+    if exit_code == 0 {
+        ReplayOutcome::Passed
+    } else {
+        ReplayOutcome::Failed {
+            exit_code,
+            junit_failed: false,
+        }
+    }
+}
+
 /// Ambient Cargo environment captured at the process boundary so `build_command`
 /// stays deterministic and independent of host env in unit tests (ADR 0059).
 #[derive(Clone, Copy, Default)]
@@ -428,9 +677,7 @@ fn simulation_encoded_rustflags(existing: &str) -> String {
 /// Resolves the isolated `simulation` Cargo target directory matching
 /// `just simulate` (`${CARGO_TARGET_DIR:-<root>/target}/simulation`).
 fn simulation_target_dir(root: &Path, existing_target_dir: Option<&Path>) -> PathBuf {
-    let base = existing_target_dir
-        .filter(|path| !path.as_os_str().is_empty())
-        .map_or_else(|| root.join("target"), Path::to_path_buf);
+    let base = resolve_target_dir(root, existing_target_dir);
     if base.file_name() == Some(OsStr::new("simulation")) {
         base
     } else {
@@ -452,6 +699,34 @@ fn build_command(
     cargo_env: CargoEnv<'_>,
     swarm_t3: bool,
 ) -> Command {
+    build_command_with_junit(
+        runner,
+        test,
+        root,
+        cargo,
+        cargo_profile,
+        order_seed,
+        cargo_env,
+        swarm_t3,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runner command builder takes explicit boundary inputs to stay host-env independent"
+)]
+fn build_command_with_junit(
+    runner: Runner,
+    test: &TestId,
+    root: &Path,
+    cargo: &std::ffi::OsStr,
+    cargo_profile: Option<&str>,
+    order_seed: u64,
+    cargo_env: CargoEnv<'_>,
+    swarm_t3: bool,
+    replay_junit_path: Option<&Path>,
+) -> Command {
     let mut cmd = match runner {
         Runner::Nextest => {
             let filter = format!(
@@ -467,6 +742,9 @@ fn build_command(
                 cmd.arg("--workspace");
             }
             cmd.args(["--profile", "ci"]);
+            if replay_junit_path.is_some() {
+                cmd.args(["--no-tests", "fail"]);
+            }
             if let Some(profile) = cargo_profile {
                 cmd.args(["--cargo-profile", profile]);
             }
@@ -499,6 +777,13 @@ fn build_command(
                 &format!("--sequence.seed={vitest_seed}"),
                 &format!("--testNamePattern={pattern}"),
             ]);
+            if let Some(junit_path) = replay_junit_path {
+                cmd.args([
+                    "--reporter=default",
+                    "--reporter=junit",
+                    &format!("--outputFile.junit={}", junit_path.display()),
+                ]);
+            }
             cmd
         }
         Runner::Playwright => {
@@ -511,16 +796,18 @@ fn build_command(
                 &format!("--shuffle={order_seed}"),
                 &format!("--grep={pattern}"),
             ]);
+            if let Some(junit_path) = replay_junit_path {
+                cmd.env("PLAYWRIGHT_JUNIT_OUTPUT_FILE", junit_path);
+            }
             cmd
         }
         Runner::Pytest => {
             let mut cmd = Command::new("uv");
-            cmd.args([
-                "run",
-                "pytest",
-                &format!("--randomly-seed={order_seed}"),
-                test.as_str(),
-            ]);
+            cmd.args(["run", "pytest", &format!("--randomly-seed={order_seed}")]);
+            if let Some(junit_path) = replay_junit_path {
+                cmd.arg(format!("--junitxml={}", junit_path.display()));
+            }
+            cmd.arg(test.as_str());
             cmd
         }
     };
@@ -593,6 +880,7 @@ mod tests {
             memory_high: Some("24G".to_owned()),
             cpu_quota: None,
             order_seed: Some(42),
+            detect_async_leaks: None,
         };
         let wrapped = wrap_command_for_phase_env(inner, Some(&env), true);
         assert_eq!(wrapped.get_program(), "systemd-run");
@@ -639,6 +927,7 @@ mod tests {
             memory_high: None,
             cpu_quota: None,
             order_seed: Some(7),
+            detect_async_leaks: None,
         };
         let unwrapped = wrap_command_for_phase_env(inner, Some(&env), false);
         assert_eq!(unwrapped.get_program(), "cargo");
@@ -650,6 +939,7 @@ mod tests {
             memory_high: None,
             cpu_quota: None,
             order_seed: Some(7),
+            detect_async_leaks: None,
         };
         let unwrapped2 = wrap_command_for_phase_env(inner2, Some(&seed_only), true);
         assert_eq!(unwrapped2.get_program(), "cargo");
@@ -774,6 +1064,58 @@ mod tests {
             simulation_target_dir(root, Some(Path::new("/vol/slot-6/simulation"))),
             PathBuf::from("/vol/slot-6/simulation")
         );
+        assert_eq!(
+            simulation_target_dir(root, Some(Path::new("target-t3"))),
+            PathBuf::from("/repo/target-t3/simulation")
+        );
+        assert_eq!(
+            simulation_target_dir(root, Some(Path::new("target-t3/simulation"))),
+            PathBuf::from("/repo/target-t3/simulation")
+        );
+    }
+
+    #[test]
+    fn nextest_replay_junit_path_anchors_relative_target_dir_against_root() {
+        let root = Path::new("/repo/bisect-worktree");
+        let regular = TestId::parse(Runner::Nextest, "goodfetch-engine::it governor::basic")
+            .expect("valid regular test");
+        let sim = TestId::parse(
+            Runner::Nextest,
+            "goodfetch-engine::it simulation::control_state::fault_plans",
+        )
+        .expect("valid simulation test");
+        let rel_env = CargoEnv {
+            target_dir: Some(Path::new("target-t3")),
+            ..CargoEnv::default()
+        };
+        assert_eq!(
+            super::nextest_replay_junit_path(root, &regular, rel_env),
+            PathBuf::from("/repo/bisect-worktree/target-t3/nextest/ci/junit.xml")
+        );
+        assert_eq!(
+            super::nextest_replay_junit_path(root, &sim, rel_env),
+            PathBuf::from("/repo/bisect-worktree/target-t3/simulation/nextest/ci/junit.xml")
+        );
+    }
+
+    #[test]
+    fn is_vitest_unhandled_error_matches_exact_and_prefixed_but_not_bare_name() {
+        assert!(super::is_vitest_unhandled_error(
+            Runner::Vitest,
+            "vitest unhandled errors"
+        ));
+        assert!(super::is_vitest_unhandled_error(
+            Runner::Vitest,
+            "  Vitest Unhandled Errors > Unhandled Rejection "
+        ));
+        assert!(!super::is_vitest_unhandled_error(
+            Runner::Vitest,
+            "Unhandled Rejection"
+        ));
+        assert!(!super::is_vitest_unhandled_error(
+            Runner::Nextest,
+            "vitest unhandled errors > Unhandled Rejection"
+        ));
     }
 
     #[test]
@@ -900,5 +1242,102 @@ mod tests {
                 .any(|(k, _)| *k == OsStr::new("GOODFETCH_SWARM_T3")),
             "swarm_t3=false must not set GOODFETCH_SWARM_T3: {encoded_envs:?}"
         );
+    }
+
+    #[test]
+    fn iteration_seeds_with_captured_test_seed_pins_iteration_one_only() {
+        let iter1 = super::iteration_seeds_with_captured_test_seed(100, 1, Some(42_424_242));
+        let iter2 = super::iteration_seeds_with_captured_test_seed(100, 2, Some(42_424_242));
+        assert_eq!(iter1.entropy_seed, 42_424_242);
+        assert_ne!(iter2.entropy_seed, 42_424_242);
+        assert_eq!(iter2, iteration_seeds(100, 2));
+    }
+
+    #[test]
+    fn verify_replay_junit_requires_fresh_positive_match_and_never_passes_zero_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.xml");
+        let test = TestId::parse(Runner::Pytest, "tests/test_zero.py::test_vanished").unwrap();
+
+        assert!(matches!(
+            super::verify_replay_junit(Runner::Pytest, &test, &missing, 0),
+            super::ReplayOutcome::Inconclusive { .. }
+        ));
+
+        let empty_xml = dir.path().join("empty.xml");
+        std::fs::write(&empty_xml, r#"<testsuites tests="0" failures="0"/>"#).unwrap();
+        assert!(matches!(
+            super::verify_replay_junit(Runner::Pytest, &test, &empty_xml, 0),
+            super::ReplayOutcome::Inconclusive { .. }
+        ));
+
+        let skipped_xml = dir.path().join("skipped.xml");
+        std::fs::write(
+            &skipped_xml,
+            r#"<testsuites tests="1"><testsuite name="pytest"><testcase classname="tests.test_zero" name="test_vanished"><skipped/></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            super::verify_replay_junit(Runner::Pytest, &test, &skipped_xml, 0),
+            super::ReplayOutcome::Inconclusive { .. }
+        ));
+
+        let passed_xml = dir.path().join("passed.xml");
+        std::fs::write(
+            &passed_xml,
+            r#"<testsuites tests="1"><testsuite name="pytest"><testcase classname="tests.test_zero" name="test_vanished" time="0.01"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &passed_xml, 0),
+            super::ReplayOutcome::Passed
+        );
+
+        let failed_xml = dir.path().join("failed.xml");
+        std::fs::write(
+            &failed_xml,
+            r#"<testsuites tests="1" failures="1"><testsuite name="pytest"><testcase classname="tests.test_zero" name="test_vanished" time="0.01"><failure message="boom">trace</failure></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &failed_xml, 1),
+            super::ReplayOutcome::Failed {
+                exit_code: 1,
+                junit_failed: true,
+            }
+        );
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &failed_xml, 0),
+            super::ReplayOutcome::Failed {
+                exit_code: 1,
+                junit_failed: true,
+            }
+        );
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &failed_xml, 125),
+            super::ReplayOutcome::Failed {
+                exit_code: 125,
+                junit_failed: true,
+            }
+        );
+        assert_eq!(
+            super::verify_replay_junit(Runner::Pytest, &test, &passed_xml, 101),
+            super::ReplayOutcome::Failed {
+                exit_code: 101,
+                junit_failed: false,
+            }
+        );
+
+        let unhandled = TestId::parse(Runner::Vitest, "Unhandled Rejection").unwrap();
+        let unhandled_xml = dir.path().join("vitest.xml");
+        std::fs::write(
+            &unhandled_xml,
+            r#"<testsuites tests="1"><testsuite name="vitest unhandled errors"><testcase classname="vitest unhandled errors" name="Unhandled Rejection" time="0.01"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            super::verify_replay_junit(Runner::Vitest, &unhandled, &unhandled_xml, 0),
+            super::ReplayOutcome::Inconclusive { .. }
+        ));
     }
 }

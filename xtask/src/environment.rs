@@ -296,3 +296,35 @@ fn is_truthy_flag(value: Option<&OsStr>) -> bool {
             && !trimmed.eq_ignore_ascii_case("no")
     })
 }
+
+/// Parses `MemAvailable:` from `/proc/meminfo` (KiB -> whole GiB).
+pub(crate) fn parse_mem_available_gib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kib / 1_048_576);
+        }
+    }
+    None
+}
+
+/// Reads currently available host memory in whole GiB from `/proc/meminfo` on
+/// Linux; returns `None` on other operating systems or if unreadable.
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "xtask is a synchronous CLI binary reading /proc/meminfo"
+    )
+)]
+pub(crate) fn read_mem_available_gib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_mem_available_gib(&meminfo)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}

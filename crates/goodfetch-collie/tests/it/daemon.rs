@@ -336,19 +336,22 @@ fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
 /// Covers: story:3-19
 #[test]
 fn the_daemon_stays_up_while_a_client_is_connected_and_stops_after_it_disconnects() {
+    const IDLE_TIMEOUT_MS: u64 = 1_000;
     let env = TestEnv::new();
-    short_idle(&env, 300);
+    short_idle(&env, IDLE_TIMEOUT_MS);
     let _stops = StopsTheDaemon::of(&env, COLLIE);
 
-    json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
-    let before = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
+    let started = json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
     let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+    // Connect immediately after `daemon start` instead of spawning another
+    // CLI subprocess first so the Daemon cannot go idle on a loaded host.
     let client = crate::daemon_client(&found);
+    assert_eq!(started["pid"], json!(found.pid), "{started}");
 
-    // Hold the Connection open past `daemon.idle_timeout` (300 ms).
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    // Hold the Connection open past `daemon.idle_timeout`.
+    std::thread::sleep(std::time::Duration::from_millis(IDLE_TIMEOUT_MS + 300));
     let during = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
-    assert_eq!(during["pid"], before["pid"], "{during}");
+    assert_eq!(during["pid"], started["pid"], "{during}");
 
     drop(client);
     wait_until_stopped(&env);

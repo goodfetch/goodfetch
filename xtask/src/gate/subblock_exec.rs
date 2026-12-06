@@ -457,6 +457,7 @@ impl SubblockSession {
             docs_samples_expected_products,
             docs_axe_separate: is_website_playwright.then(|| "1".to_owned()),
             docs_links_separate: is_website_playwright.then(|| "1".to_owned()),
+            docs_site_prebuilt: None,
         }
     }
 
@@ -511,12 +512,13 @@ impl SubblockSession {
         content_key: &ContentKey,
     ) -> Result<bool> {
         let audit_entries = journal::read_resume_audit(&self.records, &self.key)?;
-        Ok(audit_entries.iter().any(|entry| {
-            entry.head == self.head
-                && entry.step == step
-                && entry.subblock_id == subblock_id.as_str()
-                && entry.content_key == content_key.as_str()
-        }))
+        Ok(audit_entries_block_subblock(
+            &audit_entries,
+            &self.head,
+            step,
+            subblock_id,
+            content_key,
+        ))
     }
 
     /// Records a verified passing sub-block into `SubblockStore` unless policy
@@ -661,26 +663,8 @@ impl SubblockSession {
 
         let nextest_paths =
             crate::junit::manifest::resolved_nextest_junit_paths(chunk_ev_dir, &manifest)?;
-        let mut combined_by_crate: BTreeMap<String, String> = BTreeMap::new();
-        let mut combined_by_binary: BTreeMap<String, String> = BTreeMap::new();
-        for xml_path in &nextest_paths {
-            let text = std::fs::read_to_string(xml_path)
-                .with_context(|| format!("reading {}", xml_path.display()))?;
-            if needs_crate_split {
-                for (krate, xml) in junit::split_nextest_by_crate(&text)
-                    .with_context(|| format!("splitting {} by crate", xml_path.display()))?
-                {
-                    combined_by_crate.insert(krate, xml);
-                }
-            }
-            if needs_binary_split {
-                for (binary_id, xml) in junit::split_nextest_by_binary(&text)
-                    .with_context(|| format!("splitting {} by binary", xml_path.display()))?
-                {
-                    combined_by_binary.insert(binary_id, xml);
-                }
-            }
-        }
+        let split_xmls =
+            split_nextest_xmls_unique(&nextest_paths, needs_crate_split, needs_binary_split)?;
         let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
         let records_by_crate = test_records_dir
             .filter(|dir| dir.is_dir())
@@ -702,10 +686,10 @@ impl SubblockSession {
                 None => vec![None],
             };
             for binary in targets {
-                let found_xml = match &binary {
-                    Some(bin) => combined_by_binary.get(&junit::nextest_binary_id(krate, bin)),
-                    None => combined_by_crate.get(krate),
-                };
+                if split_xmls.is_duplicate(krate, binary.as_deref()) {
+                    continue;
+                }
+                let found_xml = split_xmls.get(krate, binary.as_deref());
                 let xml = if let Some(xml) = found_xml {
                     if junit::test_case_outcomes("nextest", xml)?
                         .iter()
@@ -807,6 +791,7 @@ impl SubblockSession {
         nextest_profile: &str,
         runner: Runner,
         packages: Option<&[String]>,
+        docs_site_prebuilt: Option<bool>,
         ev_dir: &Path,
         docs_counts_dir: &Path,
         now: u64,
@@ -822,17 +807,15 @@ impl SubblockSession {
         let Some(runner_ev) = manifest.runners.iter().find(|r| r.runner == runner_name) else {
             return Ok(0);
         };
-        if runner_ev.exit_status != 0 || runner_ev.junit_paths.is_empty() {
+        if runner_ev.exit_status != 0 || runner_ev.junit_paths.len() != 1 {
             return Ok(0);
         }
 
-        // Single explicit package: cache `ev_dir` directly under that package.
-        if let Some([single]) = packages {
-            let pkg_opt = if single == "::unowned" {
-                None
-            } else {
-                Some(strip_runner_prefix(single).to_owned())
-            };
+        // Single explicit concrete package: cache `ev_dir` directly under that
+        // package. Skip the shortcut for unowned sentinels because running
+        // unowned executes the full runner and must split cleanly below.
+        if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
+            let pkg_opt = Some(pkg_name);
             let stage = tempfile::tempdir().context("creating non-rust sub-block stage dir")?;
             let mut sides = SideFragments::default();
             if let Some(counts_stage) = stage_non_rust_docs_counts(
@@ -844,7 +827,9 @@ impl SubblockSession {
                 sides.docs_samples_counts_dir = Some(counts_stage);
             }
             let kind = non_rust_kind(runner, pkg_opt);
-            let spec = self.spec_for(step, kind, suite, Some(nextest_profile));
+            let spec = self
+                .spec_for(step, kind, suite, Some(nextest_profile))
+                .with_docs_site_prebuilt(docs_site_prebuilt);
             let ok = self.record_passing_subblock(&spec, Some(ev_dir), &sides, now)?;
             return Ok(usize::from(ok));
         }
@@ -857,7 +842,7 @@ impl SubblockSession {
         let mut target_pkgs: BTreeSet<Option<String>> = split.keys().cloned().collect();
         if let Some(explicit) = packages {
             for pkg in explicit {
-                if pkg == "::unowned" {
+                if is_unowned_sentinel(pkg) {
                     target_pkgs.insert(None);
                 } else {
                     target_pkgs.insert(Some(strip_runner_prefix(pkg).to_owned()));
@@ -874,7 +859,9 @@ impl SubblockSession {
         for pkg_opt in target_pkgs {
             let xml = split.get(&pkg_opt).cloned().unwrap_or_else(empty_junit_xml);
             let cases = junit::test_case_outcomes(runner_name, &xml)?;
-            if cases.iter().any(|c| c.ending == Ending::Failed) {
+            if cases.iter().any(|c| c.ending == Ending::Failed)
+                || junit::has_suite_level_failure(&xml)?
+            {
                 continue;
             }
             let stage = tempfile::tempdir().context("creating split non-rust stage dir")?;
@@ -897,7 +884,9 @@ impl SubblockSession {
                 sides.docs_samples_counts_dir = Some(counts_stage);
             }
             let kind = non_rust_kind(runner, pkg_opt);
-            let spec = self.spec_for(step, kind, suite, Some(nextest_profile));
+            let spec = self
+                .spec_for(step, kind, suite, Some(nextest_profile))
+                .with_docs_site_prebuilt(docs_site_prebuilt);
             if self.record_passing_subblock(&spec, Some(&ev_stage), &sides, now)? {
                 recorded += 1;
             }
@@ -923,7 +912,7 @@ impl SubblockSession {
         }
         let mut recorded = 0_usize;
         for runner_ev in &manifest.runners {
-            if runner_ev.exit_status != 0 || runner_ev.junit_paths.is_empty() {
+            if runner_ev.exit_status != 0 || runner_ev.junit_paths.len() != 1 {
                 continue;
             }
             let Some(runner) = Runner::from_name(&runner_ev.runner) else {
@@ -1022,7 +1011,7 @@ impl SubblockSession {
             let stage = tempfile::tempdir().context("creating stress sub-block stage dir")?;
             let ev_stage = stage.path().join("evidence");
             let summary_xml = render_stress_summary_xml(selected_tests);
-            let slug_member = strip_runner_prefix(member).replace('/', "_");
+            let slug_member = strip_runner_prefix(member).replace(['/', ':'], "_");
             stage_single_runner_evidence(
                 &ev_stage,
                 "stress",
@@ -1465,6 +1454,7 @@ impl SubblockSession {
         nextest_profile: &str,
         runner: Runner,
         pkg_opt: Option<String>,
+        docs_site_prebuilt: Option<bool>,
         xml_path: &Path,
         exit_status: i32,
         interrupted: bool,
@@ -1474,12 +1464,14 @@ impl SubblockSession {
         let stage = tempfile::tempdir().context("creating non-rust journal stage dir")?;
         let counts_stage =
             stage_non_rust_docs_counts(stage.path(), runner, pkg_opt.as_deref(), docs_counts_dir)?;
-        let spec = self.spec_for(
-            step,
-            non_rust_kind(runner, pkg_opt),
-            suite,
-            Some(nextest_profile),
-        );
+        let spec = self
+            .spec_for(
+                step,
+                non_rust_kind(runner, pkg_opt),
+                suite,
+                Some(nextest_profile),
+            )
+            .with_docs_site_prebuilt(docs_site_prebuilt);
         let computed = compute_subblock_key_detailed(&self.key_context(), &spec)?;
         let jkey = JournalKey::new(&self.head, &self.host, step, computed.subblock_id)?;
         let _ = self.record_subblock_junit_attempt(
@@ -1514,6 +1506,7 @@ impl SubblockSession {
         nextest_profile: &str,
         runner: Runner,
         packages: Option<&[String]>,
+        docs_site_prebuilt: Option<bool>,
         xml_path: &Path,
         exit_status: i32,
         interrupted: bool,
@@ -1529,18 +1522,25 @@ impl SubblockSession {
         if xml_text.trim().is_empty() {
             return Ok(0);
         }
-        if let Some([single]) = packages {
-            if junit::test_case_outcomes(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty()) {
-                let pkg_opt =
-                    (single != "::unowned").then(|| strip_runner_prefix(single).to_owned());
+        if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
+            let has_cases =
+                junit::test_case_outcomes(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty());
+            let suite_failed = junit::has_suite_level_failure(&xml_text).unwrap_or(false);
+            if has_cases || suite_failed {
+                let pkg_exit = if suite_failed && exit_status == 0 {
+                    1
+                } else {
+                    exit_status
+                };
                 self.record_one_non_rust_package_journal(
                     step,
                     suite,
                     nextest_profile,
                     runner,
-                    pkg_opt,
+                    Some(pkg_name),
+                    docs_site_prebuilt,
                     xml_path,
-                    exit_status,
+                    pkg_exit,
                     interrupted,
                     docs_counts_dir,
                     now,
@@ -1558,25 +1558,25 @@ impl SubblockSession {
             let Ok(cases) = junit::test_case_outcomes(runner.name(), &pkg_xml) else {
                 continue;
             };
-            if cases.is_empty() {
+            let suite_failed = junit::has_suite_level_failure(&pkg_xml).unwrap_or(false);
+            if cases.is_empty() && !suite_failed {
                 continue;
             }
             let stage = tempfile::tempdir().context("creating split non-rust journal stage dir")?;
             let tmp_xml = stage.path().join("attempt.xml");
             std::fs::write(&tmp_xml, &pkg_xml)?;
-            let pkg_exit = if cases.iter().any(|c| c.ending == Ending::Failed) {
-                if exit_status != 0 { exit_status } else { 1 }
-            } else if interrupted {
-                exit_status
-            } else {
-                0
-            };
+            let pkg_exit = non_rust_package_exit(
+                suite_failed || cases.iter().any(|c| c.ending == Ending::Failed),
+                exit_status,
+                interrupted,
+            );
             self.record_one_non_rust_package_journal(
                 step,
                 suite,
                 nextest_profile,
                 runner,
                 pkg_opt,
+                docs_site_prebuilt,
                 &tmp_xml,
                 pkg_exit,
                 interrupted,
@@ -1941,6 +1941,7 @@ impl SubblockSession {
         nextest_profile: &str,
         runner: Runner,
         packages: Option<&[String]>,
+        docs_site_prebuilt: Option<bool>,
         xml_path: &Path,
         filter_root: &Path,
         retried_subblocks: &BTreeSet<String>,
@@ -1958,16 +1959,16 @@ impl SubblockSession {
             return Ok(None);
         }
         let jrunner = JournalRunner::from(runner);
-        let split: BTreeMap<Option<String>, String> = if let Some([single]) = packages {
-            let pkg_opt = (single != "::unowned").then(|| strip_runner_prefix(single).to_owned());
-            BTreeMap::from([(pkg_opt, xml_text)])
-        } else {
-            let Ok(map) = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace)
-            else {
-                return Ok(None);
+        let split: BTreeMap<Option<String>, String> =
+            if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
+                BTreeMap::from([(Some(pkg_name), xml_text)])
+            } else {
+                let Ok(map) = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace)
+                else {
+                    return Ok(None);
+                };
+                map
             };
-            map
-        };
 
         let mut total_new_failures = 0_usize;
         let mut retry_targets: Vec<(Option<String>, BTreeSet<String>, Vec<String>)> = Vec::new();
@@ -1977,6 +1978,11 @@ impl SubblockSession {
             let Ok(cases) = junit::test_case_outcomes(runner.name(), &pkg_xml) else {
                 return Ok(None);
             };
+            if junit::has_suite_level_failure(&pkg_xml).unwrap_or(false)
+                && !cases.iter().any(|c| c.ending == Ending::Failed)
+            {
+                return Ok(None);
+            }
             let mut failed = Vec::new();
             let mut passed = BTreeSet::new();
             for case in cases {
@@ -2019,12 +2025,14 @@ impl SubblockSession {
 
         let mut retries = Vec::with_capacity(retry_targets.len());
         for (pkg_opt, passed, new_fails) in retry_targets {
-            let spec = self.spec_for(
-                step,
-                non_rust_kind(runner, pkg_opt.clone()),
-                suite,
-                Some(nextest_profile),
-            );
+            let spec = self
+                .spec_for(
+                    step,
+                    non_rust_kind(runner, pkg_opt.clone()),
+                    suite,
+                    Some(nextest_profile),
+                )
+                .with_docs_site_prebuilt(docs_site_prebuilt);
             let pkg_slug = pkg_opt.as_deref().unwrap_or("unowned").replace('/', "_");
             let filter_dir = filter_root.join(format!("retry-{}-{pkg_slug}", runner.name()));
             let pkg_paths: Vec<String> = pkg_opt.iter().cloned().collect();
@@ -2363,6 +2371,145 @@ pub(super) fn subblock_suite_for(step: &str, form: Form, layer: Layer) -> Subblo
     }
 }
 
+fn fail_to_pass_subblock_matches(
+    entry_id: &str,
+    entry_key: &str,
+    subblock_id: &str,
+    content_key: &str,
+) -> bool {
+    if entry_id == subblock_id && entry_key == content_key {
+        return true;
+    }
+    // Multi-binary crates (e.g. `xtask`, `goodfetch-kennel`) log crate-level
+    // `nextest:<krate>` in L2/`resume-audit.tsv` while L1 promotes binary-level
+    // `nextest:<krate>::<bin>` (or vice versa). Because crate-level and
+    // binary-level keys differ, match across that granularity boundary on the
+    // same `(head, step)` (ADR 0064).
+    for prefix in ["nextest:", "t3-nextest:"] {
+        let (Some(entry_rest), Some(target_rest)) = (
+            entry_id.strip_prefix(prefix),
+            subblock_id.strip_prefix(prefix),
+        ) else {
+            continue;
+        };
+        match (entry_rest.split_once("::"), target_rest.split_once("::")) {
+            (None, Some((target_krate, _))) if entry_rest == target_krate => return true,
+            (Some((entry_krate, _)), None) if entry_krate == target_rest => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn audit_entries_block_subblock(
+    audit_entries: &[journal::ResumeAuditEntry],
+    head: &str,
+    step: &str,
+    subblock_id: &SubblockId,
+    content_key: &ContentKey,
+) -> bool {
+    audit_entries.iter().any(|entry| {
+        entry.head == head
+            && entry.step == step
+            && fail_to_pass_subblock_matches(
+                &entry.subblock_id,
+                &entry.content_key,
+                subblock_id.as_str(),
+                content_key.as_str(),
+            )
+    })
+}
+
+pub(super) use super::subblock_key::is_unowned_sentinel;
+
+/// Returns `Some(bare_package)` only when `packages` names a single concrete
+/// package (never an unowned sentinel, whose full-runner XML must be split).
+fn single_concrete_non_rust_package(packages: Option<&[String]>) -> Option<String> {
+    match packages {
+        Some([single]) if !is_unowned_sentinel(single) => {
+            Some(strip_runner_prefix(single).to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct SplitNextestXmls {
+    by_crate: BTreeMap<String, String>,
+    by_binary: BTreeMap<String, String>,
+    duplicate_crates: BTreeSet<String>,
+    duplicate_binaries: BTreeSet<String>,
+}
+
+impl SplitNextestXmls {
+    fn is_duplicate(&self, krate: &str, binary: Option<&str>) -> bool {
+        match binary {
+            Some(bin) => self
+                .duplicate_binaries
+                .contains(&junit::nextest_binary_id(krate, bin)),
+            None => self.duplicate_crates.contains(krate),
+        }
+    }
+
+    fn get(&self, krate: &str, binary: Option<&str>) -> Option<&String> {
+        match binary {
+            Some(bin) => self.by_binary.get(&junit::nextest_binary_id(krate, bin)),
+            None => self.by_crate.get(krate),
+        }
+    }
+}
+
+fn split_nextest_xmls_unique(
+    nextest_paths: &[PathBuf],
+    needs_crate_split: bool,
+    needs_binary_split: bool,
+) -> Result<SplitNextestXmls> {
+    let mut split = SplitNextestXmls::default();
+    for xml_path in nextest_paths {
+        let text = std::fs::read_to_string(xml_path)
+            .with_context(|| format!("reading {}", xml_path.display()))?;
+        if needs_crate_split {
+            for (krate, xml) in junit::split_nextest_by_crate(&text)
+                .with_context(|| format!("splitting {} by crate", xml_path.display()))?
+            {
+                insert_unique_xml(&mut split.by_crate, &mut split.duplicate_crates, krate, xml);
+            }
+        }
+        if needs_binary_split {
+            for (binary_id, xml) in junit::split_nextest_by_binary(&text)
+                .with_context(|| format!("splitting {} by binary", xml_path.display()))?
+            {
+                insert_unique_xml(
+                    &mut split.by_binary,
+                    &mut split.duplicate_binaries,
+                    binary_id,
+                    xml,
+                );
+            }
+        }
+    }
+    Ok(split)
+}
+
+/// Inserts `(key, xml)` unless `key` already appeared in an earlier XML file;
+/// collisions mark `key` in `duplicates` so callers fail closed rather than
+/// silently overwriting earlier outcomes.
+fn insert_unique_xml(
+    map: &mut BTreeMap<String, String>,
+    duplicates: &mut BTreeSet<String>,
+    key: String,
+    xml: String,
+) {
+    match map.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            duplicates.insert(entry.key().clone());
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(xml);
+        }
+    }
+}
+
 /// Builds the canonical [`SubblockKind`] for a non-Rust runner + optional package.
 pub(super) fn non_rust_kind(runner: Runner, package: Option<String>) -> SubblockKind {
     match runner {
@@ -2378,11 +2525,19 @@ pub(super) fn non_rust_kind(runner: Runner, package: Option<String>) -> Subblock
 
 /// Parses `selection.tsv` lines (`<runner>\t<argument>`) grouped by [`Runner`]
 /// together with each runner's owning workspace members.
+///
+/// Fails closed: if any selection line for a runner cannot be mapped to a
+/// concrete owned workspace member (e.g. nextest `--filterset=test(...)`,
+/// vitest `--tags-filter=...`, pytest `-m`/`journey(...)`, or an unowned test
+/// file) or if `owning_members` is empty, expands to every workspace member of
+/// that runner's ecosystem (preserving `ts:`/`pytest:` prefixes) plus
+/// [`affected::UNOWNED`] for non-Rust runners.
 pub(super) fn parse_smoke_selection_by_runner(
     selection_text: &str,
     workspace: &WorkspaceMembers,
 ) -> BTreeMap<Runner, (Vec<String>, BTreeSet<String>)> {
     let mut grouped: BTreeMap<Runner, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut unmapped_runners: BTreeSet<Runner> = BTreeSet::new();
     for raw in selection_text.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -2398,6 +2553,25 @@ pub(super) fn parse_smoke_selection_by_runner(
         entry.0.push(trimmed.to_owned());
         if let Some(owner) = infer_member_from_selection_arg(runner, arg.trim(), workspace) {
             entry.1.insert(owner);
+        } else {
+            unmapped_runners.insert(runner);
+        }
+    }
+    for (&runner, (_, owners)) in &mut grouped {
+        if unmapped_runners.contains(&runner) || owners.is_empty() {
+            let target_kind = match runner {
+                Runner::Nextest => affected::Kind::Crate,
+                Runner::Vitest | Runner::Playwright => affected::Kind::TypeScript,
+                Runner::Pytest => affected::Kind::Python,
+            };
+            for (name, kind) in workspace.all() {
+                if kind == target_kind {
+                    owners.insert(name);
+                }
+            }
+            if runner != Runner::Nextest {
+                owners.insert(affected::UNOWNED.to_owned());
+            }
         }
     }
     grouped
@@ -2467,9 +2641,19 @@ fn infer_member_from_selection_arg(
         }
         Runner::Vitest | Runner::Playwright | Runner::Pytest => {
             let path = arg.split("::").next().unwrap_or(arg);
-            workspace
-                .owner(path)
-                .map(|m| strip_runner_prefix(&m).to_owned())
+            let owner = workspace.owner(path)?;
+            let prefix_hint = if runner == Runner::Pytest {
+                "pytest:"
+            } else {
+                "ts:"
+            };
+            let bare = strip_runner_prefix(&owner);
+            let prefixed = format!("{prefix_hint}{bare}");
+            if workspace.kind(&prefixed).is_some() {
+                Some(prefixed)
+            } else {
+                Some(owner)
+            }
         }
     }
 }
@@ -2493,17 +2677,43 @@ fn infer_member_from_test_id(
                 .next()
                 .unwrap_or(test_id)
                 .trim();
-            workspace.owner(path).map_or_else(
-                || "unowned".to_owned(),
-                |m| strip_runner_prefix(&m).to_owned(),
-            )
+            let Some(owner) = workspace.owner(path) else {
+                return affected::UNOWNED.to_owned();
+            };
+            if owner.starts_with("ts:") || owner.starts_with("pytest:") {
+                let prefix_hint = if runner == Runner::Pytest {
+                    "pytest:"
+                } else {
+                    "ts:"
+                };
+                format!("{prefix_hint}{}", strip_runner_prefix(&owner))
+            } else {
+                owner
+            }
         }
+    }
+}
+
+/// Maps a non-Rust multi-package runner exit code onto one split package's
+/// journal attempt exit status (`L-05` strict allowlist): only normal pass (`0`)
+/// or normal sibling test failure (`1`) yields `0` for an all-passing package;
+/// fatal/abnormal runner exits (e.g. pytest `2..=5`, panic `101`, timeout `124`,
+/// OOM `137`) stay non-zero so partial passing XML is never masked as `0`.
+fn non_rust_package_exit(pkg_failed: bool, exit_status: i32, interrupted: bool) -> i32 {
+    if pkg_failed {
+        if exit_status != 0 { exit_status } else { 1 }
+    } else if interrupted {
+        exit_status
+    } else if exit_status == 0 || exit_status == 1 {
+        0
+    } else {
+        exit_status
     }
 }
 
 /// Splits a non-Rust (`vitest`, `playwright`, `pytest`) JUnit XML document by
 /// owning workspace package (`Some(pkg)` vs `None` for unowned tests),
-/// verifying round-trip test-case count parity.
+/// verifying round-trip test-case count and `(test, suite, ending)` parity.
 pub(super) fn split_non_rust_junit_by_package(
     runner: Runner,
     xml_text: &str,
@@ -2512,52 +2722,100 @@ pub(super) fn split_non_rust_junit_by_package(
     let input_cases = junit::test_case_outcomes(runner.name(), xml_text)?;
     let mut by_pkg: BTreeMap<Option<String>, NonRustSplitAcc> = BTreeMap::new();
     let mut reader = Reader::from_str(xml_text);
-    let mut active_suite: Option<(Option<String>, usize)> = None;
+    let mut active_suite: Option<ActiveNonRustSuite> = None;
 
     loop {
+        let before = usize::try_from(reader.buffer_position())
+            .expect("invariant: XML buffer offset fits in usize");
         let event = reader
             .read_event()
             .context("parsing non-Rust JUnit XML for package split")?;
-        match &event {
-            Event::Eof => break,
-            Event::Start(element) => {
-                if active_suite.is_none() && element.name().as_ref() == b"testsuite" {
-                    let pkg = suite_package_owner(element, workspace);
+        let after = usize::try_from(reader.buffer_position())
+            .expect("invariant: XML buffer offset fits in usize");
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        process_non_rust_split_event(
+            runner,
+            workspace,
+            xml_text.as_bytes(),
+            &event,
+            (before, after),
+            &mut active_suite,
+            &mut by_pkg,
+        )?;
+    }
+
+    finalize_non_rust_split(runner, &input_cases, by_pkg)
+}
+
+fn process_non_rust_split_event(
+    runner: Runner,
+    workspace: &WorkspaceMembers,
+    input_bytes: &[u8],
+    event: &Event<'_>,
+    (before, after): (usize, usize),
+    active_suite: &mut Option<ActiveNonRustSuite>,
+    by_pkg: &mut BTreeMap<Option<String>, NonRustSplitAcc>,
+) -> Result<()> {
+    match event {
+        Event::Start(element) => match active_suite.as_mut() {
+            None if element.local_name().as_ref() == b"testsuite" => {
+                let pkg = suite_package_owner(element, workspace);
+                if runner == Runner::Pytest && pkg.is_none() {
+                    *active_suite = Some(ActiveNonRustSuite::PytestCases(PytestSuiteSplit::new(
+                        element, before,
+                    )));
+                } else {
                     let acc = by_pkg.entry(pkg.clone()).or_default();
                     acc.record_suite_attrs(element);
                     Writer::new(&mut acc.suites_xml)
                         .write_event(Event::Start(element.to_owned()))
                         .context("writing split non-Rust <testsuite>")?;
-                    active_suite = Some((pkg, 1));
-                } else if let Some((ref pkg, ref mut depth)) = active_suite {
-                    *depth += 1;
-                    let acc = by_pkg
-                        .get_mut(pkg)
-                        .expect("invariant: active suite package exists");
-                    Writer::new(&mut acc.suites_xml)
-                        .write_event(Event::Start(element.to_owned()))
-                        .context("writing split non-Rust element")?;
+                    *active_suite = Some(ActiveNonRustSuite::Whole { pkg, depth: 1 });
                 }
             }
-            Event::Empty(element) => {
-                if active_suite.is_none() && element.name().as_ref() == b"testsuite" {
-                    let pkg = suite_package_owner(element, workspace);
-                    let acc = by_pkg.entry(pkg).or_default();
-                    acc.record_suite_attrs(element);
-                    Writer::new(&mut acc.suites_xml)
-                        .write_event(Event::Empty(element.to_owned()))
-                        .context("writing empty non-Rust <testsuite>")?;
-                } else if let Some((ref pkg, _)) = active_suite {
-                    let acc = by_pkg
-                        .get_mut(pkg)
-                        .expect("invariant: active suite package exists");
-                    Writer::new(&mut acc.suites_xml)
-                        .write_event(Event::Empty(element.to_owned()))
-                        .context("writing split non-Rust empty element")?;
-                }
+            None => {}
+            Some(ActiveNonRustSuite::Whole { pkg, depth }) => {
+                *depth += 1;
+                let acc = by_pkg
+                    .get_mut(pkg)
+                    .expect("invariant: active suite package exists");
+                Writer::new(&mut acc.suites_xml)
+                    .write_event(Event::Start(element.to_owned()))
+                    .context("writing split non-Rust element")?;
             }
-            Event::End(element) => {
-                if let Some((pkg, depth)) = active_suite.as_mut() {
+            Some(ActiveNonRustSuite::PytestCases(split)) => {
+                split.handle_start(element, before, workspace);
+            }
+        },
+        Event::Empty(element) => match active_suite.as_mut() {
+            None if element.local_name().as_ref() == b"testsuite" => {
+                let pkg = suite_package_owner(element, workspace);
+                let acc = by_pkg.entry(pkg).or_default();
+                acc.record_suite_attrs(element);
+                Writer::new(&mut acc.suites_xml)
+                    .write_event(Event::Empty(element.to_owned()))
+                    .context("writing empty non-Rust <testsuite>")?;
+            }
+            None => {}
+            Some(ActiveNonRustSuite::Whole { pkg, .. }) => {
+                let acc = by_pkg
+                    .get_mut(pkg)
+                    .expect("invariant: active suite package exists");
+                Writer::new(&mut acc.suites_xml)
+                    .write_event(Event::Empty(element.to_owned()))
+                    .context("writing split non-Rust empty element")?;
+            }
+            Some(ActiveNonRustSuite::PytestCases(split)) => {
+                split.handle_empty(element, before, after, workspace);
+            }
+        },
+        Event::End(element) => {
+            let mut finished_pytest = None;
+            let mut close_whole = false;
+            match active_suite.as_mut() {
+                Some(ActiveNonRustSuite::Whole { pkg, depth }) => {
                     let acc = by_pkg
                         .get_mut(pkg)
                         .expect("invariant: active suite package exists");
@@ -2567,38 +2825,308 @@ pub(super) fn split_non_rust_junit_by_package(
                     *depth -= 1;
                     if *depth == 0 {
                         acc.suites_xml.push(b'\n');
-                        active_suite = None;
+                        close_whole = true;
                     }
                 }
-            }
-            other => {
-                if let Some((ref pkg, _)) = active_suite {
-                    let acc = by_pkg
-                        .get_mut(pkg)
-                        .expect("invariant: active suite package exists");
-                    Writer::new(&mut acc.suites_xml)
-                        .write_event(other.borrow())
-                        .context("writing split non-Rust content event")?;
+                Some(ActiveNonRustSuite::PytestCases(split)) => {
+                    if split.handle_end(after) {
+                        finished_pytest = active_suite.take();
+                    }
                 }
+                None => {}
+            }
+            if close_whole {
+                *active_suite = None;
+            }
+            if let Some(ActiveNonRustSuite::PytestCases(split)) = finished_pytest {
+                split.flush_into(input_bytes, by_pkg)?;
+            }
+        }
+        other => {
+            if let Some(ActiveNonRustSuite::Whole { pkg, .. }) = active_suite.as_ref() {
+                let acc = by_pkg
+                    .get_mut(pkg)
+                    .expect("invariant: active suite package exists");
+                Writer::new(&mut acc.suites_xml)
+                    .write_event(other.borrow())
+                    .context("writing split non-Rust content event")?;
             }
         }
     }
+    Ok(())
+}
 
+fn finalize_non_rust_split(
+    runner: Runner,
+    input_cases: &[junit::TestCaseOutcome],
+    by_pkg: BTreeMap<Option<String>, NonRustSplitAcc>,
+) -> Result<BTreeMap<Option<String>, String>> {
     let mut out = BTreeMap::new();
     let mut split_total = 0_usize;
+    let mut split_outcomes: BTreeMap<(String, String, Ending), usize> = BTreeMap::new();
     for (pkg, acc) in by_pkg {
         let xml = wrap_testsuites_xml(acc.tests, acc.failures, acc.errors, &acc.suites_xml)?;
         let cases = junit::test_case_outcomes(runner.name(), &xml)?;
         split_total += cases.len();
+        for case in cases {
+            *split_outcomes
+                .entry((case.test, case.suite, case.ending))
+                .or_insert(0) += 1;
+        }
         out.insert(pkg, xml);
     }
+    let mut input_outcomes: BTreeMap<(String, String, Ending), usize> = BTreeMap::new();
+    for case in input_cases {
+        *input_outcomes
+            .entry((case.test.clone(), case.suite.clone(), case.ending))
+            .or_insert(0) += 1;
+    }
     ensure!(
-        split_total == input_cases.len(),
-        "split {} JUnit XML lost/duplicated test cases: input={}, split={split_total}",
+        split_total == input_cases.len() && split_outcomes == input_outcomes,
+        "split {} JUnit XML lost/duplicated or altered test cases: input={}, split={split_total}",
         runner.name(),
         input_cases.len()
     );
     Ok(out)
+}
+
+enum ActiveNonRustSuite {
+    Whole { pkg: Option<String>, depth: usize },
+    PytestCases(PytestSuiteSplit),
+}
+
+struct ActivePytestCase {
+    pkg: Option<String>,
+    start_byte: usize,
+    depth: usize,
+    has_failure: bool,
+    has_error: bool,
+    has_skipped: bool,
+}
+
+#[derive(Default)]
+struct PytestPkgAcc {
+    tests: usize,
+    failures: usize,
+    errors: usize,
+    skipped: usize,
+    case_ranges: Vec<(usize, usize)>,
+}
+
+struct PytestSuiteSplit {
+    suite_name: String,
+    suite_start_byte: usize,
+    suite_end_byte: usize,
+    suite_tests: usize,
+    suite_failures: usize,
+    suite_errors: usize,
+    suite_depth: usize,
+    active_case: Option<ActivePytestCase>,
+    by_pkg: BTreeMap<Option<String>, PytestPkgAcc>,
+}
+
+impl PytestSuiteSplit {
+    fn new(element: &BytesStart<'_>, start_byte: usize) -> Self {
+        let suite_name = element_attr(element, b"name").unwrap_or_else(|| "pytest".to_owned());
+        let suite_tests = element_attr(element, b"tests")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let suite_failures = element_attr(element, b"failures")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let suite_errors = element_attr(element, b"errors")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        Self {
+            suite_name,
+            suite_start_byte: start_byte,
+            suite_end_byte: start_byte,
+            suite_tests,
+            suite_failures,
+            suite_errors,
+            suite_depth: 1,
+            active_case: None,
+            by_pkg: BTreeMap::new(),
+        }
+    }
+
+    fn handle_start(
+        &mut self,
+        element: &BytesStart<'_>,
+        before: usize,
+        workspace: &WorkspaceMembers,
+    ) {
+        if let Some(case) = self.active_case.as_mut() {
+            case.depth += 1;
+            match element.local_name().as_ref() {
+                b"failure" => case.has_failure = true,
+                b"error" => case.has_error = true,
+                b"skipped" => case.has_skipped = true,
+                _ => {}
+            }
+        } else if self.suite_depth == 1 && element.local_name().as_ref() == b"testcase" {
+            let pkg = pytest_testcase_package_owner(element, workspace);
+            self.active_case = Some(ActivePytestCase {
+                pkg,
+                start_byte: before,
+                depth: 1,
+                has_failure: false,
+                has_error: false,
+                has_skipped: false,
+            });
+        }
+        self.suite_depth += 1;
+    }
+
+    fn handle_empty(
+        &mut self,
+        element: &BytesStart<'_>,
+        before: usize,
+        after: usize,
+        workspace: &WorkspaceMembers,
+    ) {
+        if let Some(case) = self.active_case.as_mut() {
+            match element.local_name().as_ref() {
+                b"failure" => case.has_failure = true,
+                b"error" => case.has_error = true,
+                b"skipped" => case.has_skipped = true,
+                _ => {}
+            }
+        } else if self.suite_depth == 1 && element.local_name().as_ref() == b"testcase" {
+            let pkg = pytest_testcase_package_owner(element, workspace);
+            let acc = self.by_pkg.entry(pkg).or_default();
+            acc.tests += 1;
+            acc.case_ranges.push((before, after));
+        }
+    }
+
+    /// Returns `true` when the closing `</testsuite>` tag was consumed.
+    fn handle_end(&mut self, after: usize) -> bool {
+        self.suite_depth = self.suite_depth.saturating_sub(1);
+        if let Some(case) = self.active_case.as_mut() {
+            case.depth = case.depth.saturating_sub(1);
+            if case.depth == 0
+                && let Some(done) = self.active_case.take()
+            {
+                let acc = self.by_pkg.entry(done.pkg).or_default();
+                acc.tests += 1;
+                if done.has_failure {
+                    acc.failures += 1;
+                }
+                if done.has_error {
+                    acc.errors += 1;
+                }
+                if done.has_skipped && !done.has_failure && !done.has_error {
+                    acc.skipped += 1;
+                }
+                acc.case_ranges.push((done.start_byte, after));
+            }
+        }
+        if self.suite_depth == 0 {
+            self.suite_end_byte = after;
+            return true;
+        }
+        false
+    }
+
+    fn flush_into(
+        self,
+        input_bytes: &[u8],
+        out: &mut BTreeMap<Option<String>, NonRustSplitAcc>,
+    ) -> Result<()> {
+        if self.by_pkg.is_empty() {
+            if self.suite_errors > 0 || self.suite_failures > 0 {
+                let dest = out.entry(None).or_default();
+                dest.tests += self.suite_tests;
+                dest.failures += self.suite_failures;
+                dest.errors += self.suite_errors;
+                dest.suites_xml
+                    .extend_from_slice(&input_bytes[self.suite_start_byte..self.suite_end_byte]);
+                dest.suites_xml.push(b'\n');
+            }
+            return Ok(());
+        }
+        for (pkg, pkg_acc) in self.by_pkg {
+            let dest = out.entry(pkg).or_default();
+            dest.tests += pkg_acc.tests;
+            dest.failures += pkg_acc.failures;
+            dest.errors += pkg_acc.errors;
+            let mut suite_el = BytesStart::new("testsuite");
+            let t = pkg_acc.tests.to_string();
+            let f = pkg_acc.failures.to_string();
+            let e = pkg_acc.errors.to_string();
+            let s = pkg_acc.skipped.to_string();
+            suite_el.push_attribute(("name", self.suite_name.as_str()));
+            suite_el.push_attribute(("tests", t.as_str()));
+            suite_el.push_attribute(("failures", f.as_str()));
+            suite_el.push_attribute(("errors", e.as_str()));
+            suite_el.push_attribute(("skipped", s.as_str()));
+            Writer::new(&mut dest.suites_xml)
+                .write_event(Event::Start(suite_el))
+                .context("writing split pytest <testsuite>")?;
+            dest.suites_xml.push(b'\n');
+            for (start, end) in pkg_acc.case_ranges {
+                dest.suites_xml.extend_from_slice(&input_bytes[start..end]);
+                dest.suites_xml.push(b'\n');
+            }
+            Writer::new(&mut dest.suites_xml)
+                .write_event(Event::End(BytesEnd::new("testsuite")))
+                .context("writing split pytest </testsuite>")?;
+            dest.suites_xml.push(b'\n');
+        }
+        Ok(())
+    }
+}
+
+fn element_attr(element: &BytesStart<'_>, attr_name: &[u8]) -> Option<String> {
+    for attr in element.attributes().flatten() {
+        if attr.key.as_ref() == attr_name
+            && let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        {
+            return Some(val.into_owned());
+        }
+    }
+    None
+}
+
+fn pytest_testcase_package_owner(
+    element: &BytesStart<'_>,
+    workspace: &WorkspaceMembers,
+) -> Option<String> {
+    if let Some(classname) = element_attr(element, b"classname")
+        && !classname.trim().is_empty()
+    {
+        let file_path = junit::pytest_module_file_path(classname.trim()).replace('\\', "/");
+        if let Some(owner) = workspace.owner(&file_path) {
+            return Some(strip_runner_prefix(&owner).to_owned());
+        }
+    }
+    if let Some(file) = element_attr(element, b"file")
+        && !file.trim().is_empty()
+    {
+        let normalized = file.trim().replace('\\', "/");
+        let file_path = normalized.trim_start_matches("./");
+        if let Some(owner) = workspace.owner(file_path) {
+            return Some(strip_runner_prefix(&owner).to_owned());
+        }
+    }
+    if let Some(name) = element_attr(element, b"name")
+        && !name.trim().is_empty()
+    {
+        let trimmed = name.trim();
+        let file_path = if trimmed.contains('/') || trimmed.contains('\\') {
+            trimmed
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned()
+        } else {
+            junit::pytest_module_file_path(trimmed).replace('\\', "/")
+        };
+        if let Some(owner) = workspace.owner(&file_path) {
+            return Some(strip_runner_prefix(&owner).to_owned());
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -3046,6 +3574,597 @@ reason = "different runner must not exclude nextest"
                 true,
             ),
             None
+        );
+    }
+
+    fn make_pytest_split_fixture_workspace() -> (tempfile::TempDir, WorkspaceMembers) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/stub\"]\n",
+        );
+        write(
+            "crates/stub/Cargo.toml",
+            "[package]\nname = \"stub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("crates/stub/src/lib.rs", "");
+        write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'adapters/collie/langchain'\n",
+        );
+        write(
+            "adapters/collie/langchain/package.json",
+            r#"{"name":"@goodfetch/collie-langchain","version":"0.0.0"}"#,
+        );
+        write(
+            "pyproject.toml",
+            concat!(
+                "[tool.uv.workspace]\nmembers = [\n",
+                "  \"test-support/python\",\n",
+                "  \"sdks/python/collie\",\n",
+                "  \"sdks/python/collie-client\",\n",
+                "  \"adapters/collie/langchain\",\n",
+                "]\n",
+            ),
+        );
+        for (folder, name) in [
+            ("test-support/python", "goodfetch-test-support"),
+            ("sdks/python/collie", "goodfetch-collie"),
+            ("sdks/python/collie-client", "goodfetch-collie-client"),
+            ("adapters/collie/langchain", "goodfetch-collie-langchain"),
+        ] {
+            write(
+                &format!("{folder}/pyproject.toml"),
+                &format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
+        let workspace = WorkspaceMembers::read(std::ffi::OsStr::new("cargo"), root).unwrap();
+        (dir, workspace)
+    }
+
+    #[test]
+    fn split_non_rust_junit_by_package_splits_single_pytest_suite_by_testcase_owner() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="1" failures="1" skipped="1" tests="6" time="1.234">
+    <testcase classname="test-support.python.tests.unit.test_play_script" name="test_play" time="0.010" />
+    <testcase classname="sdks.python.collie-client.tests.test_rpc.TestRpc.TestNested" name="test_call[a]" time="0.020">
+      <skipped type="pytest.skip" message="env skipped">skipped body</skipped>
+      <system-out>stdout line &amp; escaped</system-out>
+    </testcase>
+    <testcase classname="sdks.python.collie.tests.integration.test_browser_setup.TestBrowserSetupOnProvingGround" name="test_setup@group1" time="0.100">
+      <failure message="boom">traceback</failure>
+    </testcase>
+    <testcase classname="adapters.collie.langchain.tests.test_tools" name="test_tool" time="0.050">
+      <properties><property name="k" value="v" /></properties>
+    </testcase>
+    <testcase classname="adapters.collie.langchain.tests.test_tools" name="test_err" time="0.060">
+      <error message="err">error body</error>
+    </testcase>
+    <testcase classname="adapters.foxhound.llamaindex.tests.test_reader" name="test_unowned" time="0.030" />
+  </testsuite>
+</testsuites>
+"#;
+
+        let split = split_non_rust_junit_by_package(Runner::Pytest, xml, &workspace).unwrap();
+
+        let expected_counts: BTreeMap<Option<String>, usize> = BTreeMap::from([
+            (Some("test-support/python".to_owned()), 1),
+            (Some("sdks/python/collie-client".to_owned()), 1),
+            (Some("sdks/python/collie".to_owned()), 1),
+            (Some("adapters/collie/langchain".to_owned()), 2),
+            (None, 1),
+        ]);
+        let actual_counts: BTreeMap<Option<String>, usize> = split
+            .iter()
+            .map(|(pkg, pkg_xml)| {
+                let cases = junit::test_case_outcomes("pytest", pkg_xml).unwrap();
+                (pkg.clone(), cases.len())
+            })
+            .collect();
+        assert_eq!(actual_counts, expected_counts);
+
+        // Verify exact identity + ending + suite parity across all split XMLs.
+        let mut input_outcomes: Vec<(String, String, Ending)> =
+            junit::test_case_outcomes("pytest", xml)
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.test, c.suite, c.ending))
+                .collect();
+        input_outcomes.sort();
+
+        let mut split_outcomes: Vec<(String, String, Ending)> = split
+            .values()
+            .flat_map(|pkg_xml| junit::test_case_outcomes("pytest", pkg_xml).unwrap())
+            .map(|c| (c.test, c.suite, c.ending))
+            .collect();
+        split_outcomes.sort();
+        assert_eq!(split_outcomes, input_outcomes);
+
+        // Verify skipped/failure/error counts are preserved on each split <testsuite>.
+        let client_xml = &split[&Some("sdks/python/collie-client".to_owned())];
+        assert!(
+            client_xml.contains(r#"skipped="1""#),
+            "expected skipped=1 in client xml:\n{client_xml}"
+        );
+        assert!(
+            client_xml.contains("stdout line &amp; escaped"),
+            "expected escaped XML text preserved:\n{client_xml}"
+        );
+        let collie_xml = &split[&Some("sdks/python/collie".to_owned())];
+        assert!(
+            collie_xml.contains(r#"failures="1""#),
+            "expected failures=1 in collie xml:\n{collie_xml}"
+        );
+        let lc_xml = &split[&Some("adapters/collie/langchain".to_owned())];
+        assert!(
+            lc_xml.contains(r#"errors="1""#) && lc_xml.contains(r#"tests="2""#),
+            "expected tests=2 errors=1 in langchain xml:\n{lc_xml}"
+        );
+    }
+
+    #[test]
+    fn parse_smoke_selection_fails_closed_on_unmapped_unowned_and_dual_manifest_args() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+
+        // Real smoke selection lines: filtersets / tag filters / `-m` expressions
+        // cannot be mapped to one concrete workspace member and must fail closed
+        // to the full runner ecosystem (preserving `ts:`/`pytest:` prefixes) +
+        // `:unowned` for non-Rust runners.
+        let real_selection = concat!(
+            "nextest\t--filterset=test(/(^|::)journeys::j001::cli$/) | test(/(^|::)journeys::j002::sdk_rust$/)\n",
+            "vitest\t--tags-filter=(J-002 && sdk-typescript)\n",
+            "vitest\tadapters/collie/langchain/tests/J-002.test.ts\n",
+            "pytest\t-m\n",
+            "pytest\tjourney(id=\"J-002\", surface=\"sdk-python\")\n",
+        );
+        let grouped = parse_smoke_selection_by_runner(real_selection, &workspace);
+
+        let (_, nextest_owners) = grouped.get(&Runner::Nextest).expect("nextest group");
+        assert!(
+            nextest_owners.contains("stub"),
+            "unmapped nextest filterset must include all workspace crates: {nextest_owners:?}"
+        );
+
+        let (_, vitest_owners) = grouped.get(&Runner::Vitest).expect("vitest group");
+        assert!(
+            vitest_owners.contains("ts:adapters/collie/langchain"),
+            "vitest owners must preserve ts: prefix on dual-manifest member: {vitest_owners:?}"
+        );
+        assert!(
+            vitest_owners.contains(crate::affected::UNOWNED),
+            "unmapped vitest --tags-filter must include :unowned: {vitest_owners:?}"
+        );
+
+        let (_, pytest_owners) = grouped.get(&Runner::Pytest).expect("pytest group");
+        assert!(
+            pytest_owners.contains("pytest:adapters/collie/langchain"),
+            "unmapped pytest -m must include dual-manifest python member with pytest: prefix: {pytest_owners:?}"
+        );
+        assert!(
+            pytest_owners.contains("sdks/python/collie"),
+            "unmapped pytest -m must include all python workspace members: {pytest_owners:?}"
+        );
+        assert!(
+            pytest_owners.contains(crate::affected::UNOWNED),
+            "unmapped pytest -m must include :unowned: {pytest_owners:?}"
+        );
+
+        // Concrete owned dual-manifest python file keeps its `pytest:` prefix and
+        // stays narrowed (no `:unowned` widening needed).
+        let owned_dual_py = "pytest\tadapters/collie/langchain/tests/test_j002.py\n";
+        let grouped_owned = parse_smoke_selection_by_runner(owned_dual_py, &workspace);
+        let (_, py_owned) = grouped_owned.get(&Runner::Pytest).expect("pytest owned");
+        assert_eq!(
+            py_owned,
+            &BTreeSet::from(["pytest:adapters/collie/langchain".to_owned()]),
+            "concrete dual-manifest python path must keep pytest: prefix"
+        );
+
+        // Unowned journey file (`tests/journeys/test_j081.py`) must fail closed
+        // to full python ecosystem + `:unowned`.
+        let unowned_py = "pytest\ttests/journeys/test_j081.py\n";
+        let grouped_unowned = parse_smoke_selection_by_runner(unowned_py, &workspace);
+        let (_, py_unowned) = grouped_unowned
+            .get(&Runner::Pytest)
+            .expect("pytest unowned");
+        assert!(
+            py_unowned.contains(crate::affected::UNOWNED)
+                && py_unowned.contains("sdks/python/collie")
+                && py_unowned.contains("pytest:adapters/collie/langchain"),
+            "unowned python journey file must fail closed to full python ecosystem + :unowned: {py_unowned:?}"
+        );
+    }
+
+    #[test]
+    fn fail_to_pass_blocks_cross_granularity_nextest_crate_and_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        journal::append_resume_audit(
+            &records,
+            &key,
+            &[
+                journal::ResumeAuditEntry {
+                    at: 100,
+                    head: head.to_owned(),
+                    host: "host-a".to_owned(),
+                    step: "t2-suite".to_owned(),
+                    subblock_id: "nextest:xtask".to_owned(),
+                    runner: JournalRunner::Nextest,
+                    content_key: "2222222222222222222222222222222222222222222222222222222222222222"
+                        .to_owned(),
+                    test_id: "xtask::it_gate test_flake".to_owned(),
+                    prev_attempt: 1,
+                    curr_attempt: 2,
+                },
+                journal::ResumeAuditEntry {
+                    at: 101,
+                    head: head.to_owned(),
+                    host: "host-a".to_owned(),
+                    step: "t2-suite".to_owned(),
+                    subblock_id: "nextest:goodfetch-kennel::it_alpha".to_owned(),
+                    runner: JournalRunner::Nextest,
+                    content_key: "3333333333333333333333333333333333333333333333333333333333333333"
+                        .to_owned(),
+                    test_id: "goodfetch-kennel::it_alpha test_flake".to_owned(),
+                    prev_attempt: 1,
+                    curr_attempt: 2,
+                },
+            ],
+        )
+        .unwrap();
+
+        let entries = journal::read_resume_audit(&records, &key).unwrap();
+        let bin_id = SubblockId::parse("nextest:xtask::it_gate").unwrap();
+        let bin_key =
+            ContentKey::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .unwrap();
+        assert!(
+            audit_entries_block_subblock(&entries, head, "t2-suite", &bin_id, &bin_key),
+            "crate-level FAIL->PASS audit for nextest:xtask must block binary-level nextest:xtask::it_gate"
+        );
+
+        let kennel_crate = SubblockId::parse("nextest:goodfetch-kennel").unwrap();
+        assert!(
+            audit_entries_block_subblock(&entries, head, "t2-suite", &kennel_crate, &bin_key),
+            "binary-level FAIL->PASS audit must block crate-level nextest:goodfetch-kennel"
+        );
+
+        let kennel_other_bin = SubblockId::parse("nextest:goodfetch-kennel::it_beta").unwrap();
+        assert!(
+            !audit_entries_block_subblock(&entries, head, "t2-suite", &kennel_other_bin, &bin_key),
+            "unrelated binary of same crate must not be blocked by a different binary's flake"
+        );
+
+        let other_crate = SubblockId::parse("nextest:goodfetch-engine::it_gate").unwrap();
+        assert!(
+            !audit_entries_block_subblock(&entries, head, "t2-suite", &other_crate, &bin_key),
+            "unrelated crate must not be blocked"
+        );
+    }
+
+    #[test]
+    fn unowned_sentinel_matches_both_forms_and_skips_single_package_shortcut() {
+        assert!(is_unowned_sentinel(crate::affected::UNOWNED));
+        assert!(is_unowned_sentinel(":unowned"));
+        assert!(is_unowned_sentinel("::unowned"));
+        assert!(!is_unowned_sentinel("sdks/ts/collie"));
+        assert!(!is_unowned_sentinel("unowned"));
+
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&[":unowned".to_owned()])),
+            None
+        );
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&["::unowned".to_owned()])),
+            None
+        );
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&["ts:adapters/collie/langchain".to_owned()])),
+            Some("adapters/collie/langchain".to_owned())
+        );
+        assert_eq!(
+            single_concrete_non_rust_package(Some(&[
+                "sdks/ts/collie".to_owned(),
+                ":unowned".to_owned(),
+            ])),
+            None
+        );
+        assert_eq!(single_concrete_non_rust_package(None), None);
+    }
+
+    #[test]
+    fn insert_unique_xml_marks_duplicate_keys_without_overwriting() {
+        let mut by_crate = BTreeMap::new();
+        let mut dupes = BTreeSet::new();
+
+        insert_unique_xml(
+            &mut by_crate,
+            &mut dupes,
+            "crate-a".to_owned(),
+            "<first/>".to_owned(),
+        );
+        insert_unique_xml(
+            &mut by_crate,
+            &mut dupes,
+            "crate-b".to_owned(),
+            "<only/>".to_owned(),
+        );
+        insert_unique_xml(
+            &mut by_crate,
+            &mut dupes,
+            "crate-a".to_owned(),
+            "<second/>".to_owned(),
+        );
+
+        assert!(dupes.contains("crate-a"));
+        assert!(!dupes.contains("crate-b"));
+        assert_eq!(by_crate["crate-a"], "<first/>");
+        assert_eq!(by_crate["crate-b"], "<only/>");
+    }
+
+    #[test]
+    fn parse_stress_selection_preserves_unowned_sentinel_and_dual_manifest_prefixes() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+        let selection = concat!(
+            "3\tvitest\tadapters/collie/langchain/tests/foo.test.ts > suite > test\n",
+            "3\tpytest\tadapters/collie/langchain/tests/test_bar.py::test_bar\n",
+            "2\tpytest\tsdks/python/collie/tests/test_ok.py::test_ok\n",
+            "2\tvitest\ttests/unowned_helper.test.ts > suite > test\n",
+            "2\tpytest\ttests/test_unowned.py::test_x\n",
+            "2\tplaywright\ttests/unowned.spec.ts > suite > test\n",
+        );
+        let grouped = parse_stress_selection_by_group(selection, &workspace);
+
+        assert!(
+            grouped.contains_key(&(Runner::Vitest, "ts:adapters/collie/langchain".to_owned())),
+            "vitest dual-manifest owner must preserve ts: prefix: {grouped:?}"
+        );
+        assert!(
+            grouped.contains_key(&(
+                Runner::Pytest,
+                "pytest:adapters/collie/langchain".to_owned()
+            )),
+            "pytest dual-manifest owner must preserve pytest: prefix: {grouped:?}"
+        );
+        assert!(
+            grouped.contains_key(&(Runner::Pytest, "sdks/python/collie".to_owned())),
+            "single-manifest owner must remain bare: {grouped:?}"
+        );
+        for runner in [Runner::Vitest, Runner::Pytest, Runner::Playwright] {
+            assert!(
+                grouped.contains_key(&(runner, crate::affected::UNOWNED.to_owned())),
+                "{runner:?} unowned stress tests must use affected::UNOWNED (`:unowned`): {grouped:?}"
+            );
+            assert!(
+                !grouped.contains_key(&(runner, "unowned".to_owned())),
+                "{runner:?} must never use bare `unowned`: {grouped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_non_rust_junit_routes_empty_classname_and_preserves_empty_error_testsuite() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+
+        // Collection errors emit `classname=""` with module path in `file` or `name`
+        // (including leading `./` relative paths).
+        let collection_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="2" failures="0" skipped="0" tests="2" time="0.1">
+    <testcase classname="" file="./sdks/python/collie/tests/test_broken.py" name="test_broken" time="0.0">
+      <error message="collection failure">ImportError</error>
+    </testcase>
+    <testcase classname="" name="adapters.collie.langchain.tests.test_collect" time="0.0">
+      <error message="collection failure">SyntaxError</error>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#;
+        let split =
+            split_non_rust_junit_by_package(Runner::Pytest, collection_xml, &workspace).unwrap();
+        assert!(
+            split.contains_key(&Some("sdks/python/collie".to_owned())),
+            "empty classname must fall back to file attribute: {:?}",
+            split.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            split.contains_key(&Some("adapters/collie/langchain".to_owned())),
+            "empty classname must fall back to name module path: {:?}",
+            split.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !split.contains_key(&None),
+            "owned collection errors must not fall through to unowned: {:?}",
+            split.keys().collect::<Vec<_>>()
+        );
+
+        // Non-self-closing `<testsuite>` with 0 `<testcase>` children and non-zero
+        // `errors` or `failures` must not be silently dropped.
+        let empty_err_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="1" failures="0" skipped="0" tests="0" time="0.0">
+    <system-err>fatal internal error</system-err>
+  </testsuite>
+</testsuites>
+"#;
+        let split_err =
+            split_non_rust_junit_by_package(Runner::Pytest, empty_err_xml, &workspace).unwrap();
+        let preserved = split_err
+            .get(&None)
+            .expect("empty error-bearing non-self-closing testsuite must be preserved under None");
+        assert!(
+            preserved.contains(r#"errors="1""#) && preserved.contains("fatal internal error"),
+            "preserved suite must keep errors=1 and inner diagnostics:\n{preserved}"
+        );
+
+        let empty_fail_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="0" failures="1" skipped="0" tests="0" time="0.0"></testsuite>
+</testsuites>
+"#;
+        let split_fail =
+            split_non_rust_junit_by_package(Runner::Pytest, empty_fail_xml, &workspace).unwrap();
+        let preserved_fail = split_fail.get(&None).expect(
+            "empty failure-bearing non-self-closing testsuite must be preserved under None",
+        );
+        assert!(
+            preserved_fail.contains(r#"failures="1""#),
+            "preserved suite must keep failures=1:\n{preserved_fail}"
+        );
+    }
+
+    #[test]
+    fn non_rust_package_exit_blocks_fatal_codes_from_zero() {
+        assert_eq!(non_rust_package_exit(false, 0, false), 0);
+        assert_eq!(non_rust_package_exit(false, 1, false), 0);
+        assert_eq!(non_rust_package_exit(true, 0, false), 1);
+        assert_eq!(non_rust_package_exit(true, 1, false), 1);
+        assert_eq!(non_rust_package_exit(true, 2, false), 2);
+        assert_eq!(non_rust_package_exit(false, 143, true), 143);
+        for blocked in [2, 3, 4, 5, 101, 124, 125, 126, 127, 137] {
+            assert_eq!(
+                non_rust_package_exit(false, blocked, false),
+                blocked,
+                "fatal non-Rust exit={blocked} must not be masked as 0"
+            );
+        }
+    }
+
+    fn make_pytest_subblock_session() -> (tempfile::TempDir, SubblockSession) {
+        let (dir, workspace) = make_pytest_split_fixture_workspace();
+        let root = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8(out.stdout)
+                .expect("utf8 git")
+                .trim()
+                .to_owned()
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+        let tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+        let records = dir.path().join("records");
+        let host = "3333333333333333333333333333333333333333333333333333333333333333".to_owned();
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let tree_index = GitTreeIndex::from_git(root, &tree).expect("tree index");
+        let precomputed = PrecomputedKeyData::build(root, &workspace, &tree_index, None)
+            .expect("precomputed key data");
+        let session = SubblockSession {
+            root: root.to_path_buf(),
+            cargo: OsString::from("cargo"),
+            records: records.clone(),
+            head,
+            tree,
+            host,
+            layer: Layer::Merge,
+            policy: SubblockCachePolicy::standard(Layer::Merge),
+            key,
+            store: SubblockStore::new(records.clone()),
+            journal_store: JournalStore::new(records),
+            listing_cache: None,
+            workspace,
+            tree_index,
+            tests_read_elsewhere: BTreeSet::new(),
+            rust_inputs: None,
+            precomputed,
+            order_seed: "seed-1".to_owned(),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: false,
+            mcp_conformance_t2: false,
+            docs_samples_expected_products: None,
+            ci: false,
+            variables_bytes: 65_536,
+        };
+        (dir, session)
+    }
+
+    #[test]
+    fn record_non_rust_journal_records_empty_failure_testsuite_and_blocks_l1_promotion() {
+        let (dir, session) = make_pytest_subblock_session();
+        let xml_path = dir.path().join("pytest.xml");
+        let empty_fail_xml = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            "\n<testsuites name=\"pytest tests\">\n",
+            r#"  <testsuite name="pytest" errors="0" failures="1" skipped="0" tests="0" time="0.0"></testsuite>"#,
+            "\n</testsuites>\n",
+        );
+        std::fs::write(&xml_path, empty_fail_xml).expect("write pytest.xml");
+        let docs_counts_dir = dir.path().join("docs-counts");
+        std::fs::create_dir_all(&docs_counts_dir).expect("create docs-counts");
+
+        let recorded = session
+            .record_non_rust_journal(
+                "t2-suite",
+                SubblockSuite::T2,
+                "ci",
+                Runner::Pytest,
+                None,
+                Some(false),
+                &xml_path,
+                1,
+                false,
+                &docs_counts_dir,
+                1_800_000_000,
+            )
+            .expect("record_non_rust_journal");
+        assert_eq!(
+            recorded, 1,
+            "empty failure-bearing <testsuite> must NOT be silently dropped by record_non_rust_journal"
+        );
+
+        let spec = session
+            .spec_for(
+                "t2-suite",
+                non_rust_kind(Runner::Pytest, None),
+                SubblockSuite::T2,
+                Some("ci"),
+            )
+            .with_docs_site_prebuilt(Some(false));
+        let computed = compute_subblock_key_detailed(&session.key_context(), &spec).expect("key");
+        let jkey = JournalKey::new(
+            &session.head,
+            &session.host,
+            "t2-suite",
+            computed.subblock_id,
+        )
+        .expect("jkey");
+        let journal = session
+            .journal_store
+            .read_strict(&session.key, &jkey)
+            .expect("journal recorded");
+        assert_eq!(journal.attempts.len(), 1);
+        assert_eq!(journal.attempts[0].exit_status, 1);
+        assert!(
+            !journal.allows_l1_promotion(),
+            "recorded empty failure-bearing <testsuite> attempt must block L1 promotion"
         );
     }
 }

@@ -15,10 +15,26 @@ import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
 import { foxhound } from "./product.ts";
 import type { ParentToWorkerMessage, WorkerToParentMessage } from "./workers.ts";
 
-function sendToParent(message: WorkerToParentMessage): void {
-  if (typeof process.send === "function" && process.connected) {
-    process.send(message);
+let pendingSend: Promise<void> = Promise.resolve();
+
+function sendToParent(message: WorkerToParentMessage): Promise<void> {
+  if (typeof process.send !== "function" || !process.connected) {
+    return Promise.resolve();
   }
+  const send = process.send.bind(process);
+  const sent = new Promise<void>((resolveSend) => {
+    try {
+      send(message, () => {
+        // Parent disconnect/EPIPE during exit is expected; resolve so shutdown continues.
+        resolveSend();
+      });
+    } catch {
+      // Parent already disconnected or exited.
+      resolveSend();
+    }
+  });
+  pendingSend = pendingSend.then(() => sent);
+  return sent;
 }
 
 function isParentMessage(value: unknown): value is ParentToWorkerMessage {
@@ -46,6 +62,7 @@ async function shutdown(): Promise<void> {
   } catch {
     // Closing an already-ended worker connection is best-effort.
   }
+  await pendingSend;
   process.exit(0);
 }
 
@@ -56,7 +73,7 @@ async function initWorker(
   try {
     loaded = await import(message.moduleUrl);
   } catch (cause) {
-    sendToParent({
+    await sendToParent({
       type: "error",
       kind: "not_importable",
       message: `worker failed to import Crawl module ${message.module}: ${String(cause)}`,
@@ -70,7 +87,7 @@ async function initWorker(
       ? Reflect.get(loaded, message.exportName)
       : undefined;
   if (!(exported instanceof Crawl)) {
-    sendToParent({
+    await sendToParent({
       type: "error",
       kind: "not_importable",
       message: `export "${message.exportName}" of ${message.module} is not a Crawl`,
@@ -84,21 +101,21 @@ async function initWorker(
   try {
     activeConnection = await openWorkerConnection(foxhound, message.target);
   } catch (cause) {
-    sendToParent({
+    await sendToParent({
       type: "error",
       kind: "other",
       message: `worker failed to connect to engine: ${String(cause)}`,
     });
     process.exit(1);
   }
-  sendToParent({ type: "connected", pid: process.pid });
+  await sendToParent({ type: "connected", pid: process.pid });
 }
 
 async function serveRun(runId: string): Promise<void> {
   const connection = activeConnection;
   const crawl = loadedCrawl;
   if (connection === undefined || crawl === undefined) {
-    sendToParent({
+    await sendToParent({
       type: "error",
       kind: "other",
       message: "worker received serve before init completed",
@@ -139,12 +156,15 @@ async function serveRun(runId: string): Promise<void> {
 
   stopController = new AbortController();
   const serving = calls.call("crawl.serve", { runId }, { signal: stopController.signal });
-  sendToParent({ type: "ready", pid: process.pid });
-
+  // Attach a rejection handler synchronously before awaiting `sendToParent` so an
+  // early abort, cancellation, or transport close cannot trigger `ERR_UNHANDLED_REJECTION`
+  // while the ready IPC handshake is in flight.
+  void serving.catch(() => undefined);
   try {
+    await sendToParent({ type: "ready", pid: process.pid });
     await serving;
   } catch {
-    // Run ended, cancelled, or engine stopped.
+    // Run ended, cancelled, engine stopped, or parent IPC send failed.
   }
   await shutdown();
 }

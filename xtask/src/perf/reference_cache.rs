@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +52,21 @@ pub(crate) const MAX_HEAD_EXE_ENTRIES: usize = 256;
 
 /// Environment variable that alters Callgrind symbol naming and invalidates cache.
 const CALLGRIND_NAMES_ENV: &str = "GOODFETCH_CALLGRIND_NAMES";
+
+/// Binary-benchmark targets whose compiled bench driver only spawns an external
+/// `CARGO_BIN_EXE_*` executable and reads runtime fixtures (e.g. `hello.jsonl`),
+/// so hashing the bench driver executable alone can produce false cache hits
+/// when the tested binary or fixture changes (`#4474` N-01). Excluded from
+/// `head_executables` reuse (clean-commit `commit_targets` caching remains valid).
+pub(crate) const HEAD_EXECUTABLE_EXCLUDED_TARGETS: &[&str] =
+    &["goodfetch-collie/startup", "goodfetch-foxhound/startup"];
+
+/// Returns `true` when `target` is safe to reuse from the `head_executables`
+/// SHA-256 cache (i.e. not a binary-benchmark wrapper whose measured payload
+/// lives outside the bench driver executable).
+pub(crate) fn allows_head_executable_cache(target: &str) -> bool {
+    !HEAD_EXECUTABLE_EXCLUDED_TARGETS.contains(&target)
+}
 
 /// Monotonic counter for unique atomic temp filenames within one process.
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -217,6 +232,15 @@ impl CacheStore {
         self.next_seq
     }
 
+    /// Removes any legacy `head_executables` entries for targets excluded by
+    /// [`allows_head_executable_cache`], returning how many entries were purged.
+    fn purge_excluded_head_executables(&mut self) -> usize {
+        let before = self.head_executables.len();
+        self.head_executables
+            .retain(|record| allows_head_executable_cache(&record.target));
+        before.saturating_sub(self.head_executables.len())
+    }
+
     fn enforce_bounds(
         &mut self,
         max_commit_targets: usize,
@@ -267,7 +291,95 @@ impl CacheHits {
 
 enum StoreLoad {
     Loaded(CacheStore),
-    Miss(&'static str),
+    Missing,
+    SchemaMismatch { found: u64 },
+    Corrupt,
+    IoError(std::io::Error),
+}
+
+/// Companion advisory lock filename for `perf-reference-cache.json` RMW
+/// serialization (`#4491` / `D1`).
+fn cache_lock_path(cache_path: &Path) -> PathBuf {
+    let mut lock_os = cache_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    PathBuf::from(lock_os)
+}
+
+/// Runs `op` while holding an exclusive advisory `flock` on
+/// `<cache_path>.lock` (`#4491` / `D1`).
+fn with_cache_lock<T>(cache_path: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(parent) = cache_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating perf cache folder `{}`", parent.display()))?;
+    }
+    let lock_path = cache_lock_path(cache_path);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening perf cache lock `{}`", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("acquiring perf cache lock `{}`", lock_path.display()))?;
+    let outcome = op();
+    let _ = lock_file.unlock();
+    outcome
+}
+
+fn quarantine_bad_store(path: &Path, suffix: &str, detail: &str) -> Result<PathBuf> {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let pid = std::process::id();
+    let mut dest_os = path.as_os_str().to_os_string();
+    dest_os.push(format!(".{suffix}-{unix}-{pid}"));
+    let mut dest = PathBuf::from(dest_os);
+    while dest.exists() {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut alt_os = path.as_os_str().to_os_string();
+        alt_os.push(format!(".{suffix}-{unix}-{pid}-{seq}"));
+        dest = PathBuf::from(alt_os);
+    }
+    std::fs::rename(path, &dest).with_context(|| {
+        format!(
+            "quarantining {detail} perf cache `{}` to `{}`",
+            path.display(),
+            dest.display()
+        )
+    })?;
+    crate::output::error(&format!(
+        "perf cache: quarantined {detail} store `{}` to `{}` before writing fresh v{SCHEMA_VERSION} store",
+        path.display(),
+        dest.display()
+    ));
+    Ok(dest)
+}
+
+fn load_store_for_write(path: &Path) -> Result<CacheStore> {
+    match load_store(path) {
+        StoreLoad::Loaded(store) => Ok(store),
+        StoreLoad::Missing => Ok(CacheStore::empty()),
+        StoreLoad::SchemaMismatch { found } => {
+            quarantine_bad_store(
+                path,
+                &format!("schema-v{found}"),
+                &format!("schema v{found} (expected v{SCHEMA_VERSION})"),
+            )?;
+            Ok(CacheStore::empty())
+        }
+        StoreLoad::Corrupt => {
+            quarantine_bad_store(path, "corrupt", "corrupt JSON")?;
+            Ok(CacheStore::empty())
+        }
+        StoreLoad::IoError(err) => Err(anyhow::Error::new(err).context(format!(
+            "reading perf cache `{}` before write",
+            path.display()
+        ))),
+    }
 }
 
 /// Default strictly host-local path inside Cargo's `target_directory`.
@@ -299,8 +411,10 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
 }
 
 fn load_store(path: &Path) -> StoreLoad {
-    let Ok(bytes) = std::fs::read(path) else {
-        return StoreLoad::Miss("no host-local cache file");
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return StoreLoad::Missing,
+        Err(err) => return StoreLoad::IoError(err),
     };
     if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(version) = raw
@@ -308,13 +422,15 @@ fn load_store(path: &Path) -> StoreLoad {
             .and_then(serde_json::Value::as_u64)
         && version != u64::from(SCHEMA_VERSION)
     {
-        return StoreLoad::Miss("cache schema version mismatch");
+        return StoreLoad::SchemaMismatch { found: version };
     }
     let Ok(store) = serde_json::from_slice::<CacheStore>(&bytes) else {
-        return StoreLoad::Miss("cache file unreadable or invalid JSON");
+        return StoreLoad::Corrupt;
     };
     if store.schema_version != SCHEMA_VERSION {
-        return StoreLoad::Miss("cache schema version mismatch");
+        return StoreLoad::SchemaMismatch {
+            found: u64::from(store.schema_version),
+        };
     }
     StoreLoad::Loaded(store)
 }
@@ -342,7 +458,10 @@ pub(crate) fn lookup_commit_side(
 ) -> Lookup {
     let store = match load_store(path) {
         StoreLoad::Loaded(store) => store,
-        StoreLoad::Miss(reason) => return Lookup::Miss(reason),
+        StoreLoad::Missing => return Lookup::Miss("no host-local cache file"),
+        StoreLoad::SchemaMismatch { .. } => return Lookup::Miss("cache schema version mismatch"),
+        StoreLoad::Corrupt => return Lookup::Miss("cache file invalid JSON"),
+        StoreLoad::IoError(_) => return Lookup::Miss("cache file unreadable"),
     };
     let mut gungraun_by_target = BTreeMap::new();
     for record in &store.commit_targets {
@@ -448,13 +567,18 @@ pub(crate) fn lookup_commit_target(
 }
 
 /// Looks up one head executable SHA-256 cache entry `(target, exe_sha256,
-/// fingerprint)`.
+/// fingerprint)`. Returns `None` for targets excluded by
+/// [`allows_head_executable_cache`] even if a legacy cache file still contains
+/// an entry for them.
 pub(crate) fn lookup_head_executable(
     path: &Path,
     target: &str,
     exe_sha256: &str,
     fingerprint: &HostFingerprint,
 ) -> Option<String> {
+    if !allows_head_executable_cache(target) {
+        return None;
+    }
     let StoreLoad::Loaded(store) = load_store(path) else {
         return None;
     };
@@ -467,6 +591,22 @@ pub(crate) fn lookup_head_executable(
                 && record.fingerprint == *fingerprint
         })
         .map(|record| record.gungraun_jsonl)
+}
+
+/// Purges any legacy `head_executables` entries for targets excluded by
+/// [`allows_head_executable_cache`] from the cache store at `path`, rewriting
+/// the file atomically only when at least one legacy entry was removed.
+pub(crate) fn purge_excluded_head_executables(path: &Path) -> Result<usize> {
+    with_cache_lock(path, || {
+        let StoreLoad::Loaded(mut store) = load_store(path) else {
+            return Ok(0);
+        };
+        let purged = store.purge_excluded_head_executables();
+        if purged > 0 {
+            save_store(path, &store)?;
+        }
+        Ok(purged)
+    })
 }
 
 /// Convenience wrapper merging and saving a pinned drift reference entry
@@ -543,81 +683,84 @@ fn merge_and_save_commit_side_bounded(
     max_sides: usize,
     max_head_exes: usize,
 ) -> Result<()> {
-    let mut store = match load_store(path) {
-        StoreLoad::Loaded(store) => store,
-        StoreLoad::Miss(_) => CacheStore::empty(),
-    };
-    let seq = store.bump_seq();
-    let measured_keys: BTreeSet<String> = measured_by_target.keys().cloned().collect();
-    for (target, gungraun_jsonl) in measured_by_target {
-        if let Some(existing) = store.commit_targets.iter_mut().find(|record| {
+    with_cache_lock(path, || {
+        let mut store = load_store_for_write(path)?;
+        let seq = store.bump_seq();
+        let measured_keys: BTreeSet<String> = measured_by_target.keys().cloned().collect();
+        for (target, gungraun_jsonl) in measured_by_target {
+            if let Some(existing) = store.commit_targets.iter_mut().find(|record| {
+                record.commit == commit
+                    && record.target == target
+                    && record.tree_position == tree_position
+                    && record.fingerprint == *fingerprint
+            }) {
+                existing.gungraun_jsonl = gungraun_jsonl;
+                existing.last_used_seq = seq;
+            } else {
+                store.commit_targets.push(CommitTargetRecord {
+                    commit: commit.to_owned(),
+                    target,
+                    tree_position,
+                    fingerprint: fingerprint.clone(),
+                    gungraun_jsonl,
+                    last_used_seq: seq,
+                });
+            }
+        }
+        let present_targets: BTreeSet<String> = store
+            .commit_targets
+            .iter()
+            .filter(|r| {
+                r.commit == commit
+                    && r.tree_position == tree_position
+                    && r.fingerprint == *fingerprint
+            })
+            .map(|r| r.target.clone())
+            .collect();
+        if let Some(side) = store.commit_sides.iter_mut().find(|record| {
             record.commit == commit
-                && record.target == target
                 && record.tree_position == tree_position
                 && record.fingerprint == *fingerprint
         }) {
-            existing.gungraun_jsonl = gungraun_jsonl;
-            existing.last_used_seq = seq;
+            for target in &measured_keys {
+                side.absent_targets.remove(target);
+            }
+            for target in absent_targets {
+                if !present_targets.contains(&target) {
+                    side.absent_targets.insert(target);
+                }
+            }
+            if size_json.is_some() {
+                side.size_json = size_json;
+            }
+            if protocol_json.is_some() {
+                side.protocol_json = protocol_json;
+            }
+            side.last_used_seq = seq;
         } else {
-            store.commit_targets.push(CommitTargetRecord {
+            let filtered_absent: BTreeSet<String> = absent_targets
+                .into_iter()
+                .filter(|target| !present_targets.contains(target))
+                .collect();
+            store.commit_sides.push(CommitSideRecord {
                 commit: commit.to_owned(),
-                target,
                 tree_position,
                 fingerprint: fingerprint.clone(),
-                gungraun_jsonl,
+                absent_targets: filtered_absent,
+                size_json,
+                protocol_json,
                 last_used_seq: seq,
             });
         }
-    }
-    let present_targets: BTreeSet<String> = store
-        .commit_targets
-        .iter()
-        .filter(|r| {
-            r.commit == commit && r.tree_position == tree_position && r.fingerprint == *fingerprint
-        })
-        .map(|r| r.target.clone())
-        .collect();
-    if let Some(side) = store.commit_sides.iter_mut().find(|record| {
-        record.commit == commit
-            && record.tree_position == tree_position
-            && record.fingerprint == *fingerprint
-    }) {
-        for target in &measured_keys {
-            side.absent_targets.remove(target);
-        }
-        for target in absent_targets {
-            if !present_targets.contains(&target) {
-                side.absent_targets.insert(target);
-            }
-        }
-        if size_json.is_some() {
-            side.size_json = size_json;
-        }
-        if protocol_json.is_some() {
-            side.protocol_json = protocol_json;
-        }
-        side.last_used_seq = seq;
-    } else {
-        let filtered_absent: BTreeSet<String> = absent_targets
-            .into_iter()
-            .filter(|target| !present_targets.contains(target))
-            .collect();
-        store.commit_sides.push(CommitSideRecord {
-            commit: commit.to_owned(),
-            tree_position,
-            fingerprint: fingerprint.clone(),
-            absent_targets: filtered_absent,
-            size_json,
-            protocol_json,
-            last_used_seq: seq,
-        });
-    }
-    store.enforce_bounds(max_commit_targets, max_sides, max_head_exes);
-    save_store(path, &store)
+        store.purge_excluded_head_executables();
+        store.enforce_bounds(max_commit_targets, max_sides, max_head_exes);
+        save_store(path, &store)
+    })
 }
 
 /// Saves head executable SHA-256 entries `(target, exe_sha256, gungraun_jsonl)`
-/// into the bounded multi-entry store at `path`.
+/// into the bounded multi-entry store at `path`, skipping targets excluded by
+/// [`allows_head_executable_cache`] and purging any legacy entries for them.
 pub(crate) fn save_head_executables(
     path: &Path,
     fingerprint: &HostFingerprint,
@@ -641,34 +784,63 @@ fn save_head_executables_bounded(
     max_sides: usize,
     max_head_exes: usize,
 ) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let mut store = match load_store(path) {
-        StoreLoad::Loaded(store) => store,
-        StoreLoad::Miss(_) => CacheStore::empty(),
-    };
-    let seq = store.bump_seq();
-    for (target, exe_sha256, gungraun_jsonl) in entries {
-        if let Some(existing) = store.head_executables.iter_mut().find(|record| {
-            record.target == *target
-                && record.exe_sha256 == *exe_sha256
-                && record.fingerprint == *fingerprint
-        }) {
-            existing.gungraun_jsonl.clone_from(gungraun_jsonl);
-            existing.last_used_seq = seq;
-        } else {
-            store.head_executables.push(HeadExecutableRecord {
-                target: target.clone(),
-                exe_sha256: exe_sha256.clone(),
-                fingerprint: fingerprint.clone(),
-                gungraun_jsonl: gungraun_jsonl.clone(),
-                last_used_seq: seq,
-            });
+    let cacheable: Vec<&(String, String, String)> = entries
+        .iter()
+        .filter(|(target, _, _)| allows_head_executable_cache(target))
+        .collect();
+    with_cache_lock(path, || {
+        let mut store = match load_store(path) {
+            StoreLoad::Loaded(store) => store,
+            StoreLoad::IoError(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "reading perf cache `{}` before write",
+                    path.display()
+                )));
+            }
+            _ if cacheable.is_empty() => return Ok(()),
+            StoreLoad::Missing => CacheStore::empty(),
+            StoreLoad::SchemaMismatch { found } => {
+                quarantine_bad_store(
+                    path,
+                    &format!("schema-v{found}"),
+                    &format!("schema v{found} (expected v{SCHEMA_VERSION})"),
+                )?;
+                CacheStore::empty()
+            }
+            StoreLoad::Corrupt => {
+                quarantine_bad_store(path, "corrupt", "corrupt JSON")?;
+                CacheStore::empty()
+            }
+        };
+        let purged = store.purge_excluded_head_executables();
+        if cacheable.is_empty() {
+            if purged > 0 {
+                save_store(path, &store)?;
+            }
+            return Ok(());
         }
-    }
-    store.enforce_bounds(max_commit_targets, max_sides, max_head_exes);
-    save_store(path, &store)
+        let seq = store.bump_seq();
+        for (target, exe_sha256, gungraun_jsonl) in cacheable {
+            if let Some(existing) = store.head_executables.iter_mut().find(|record| {
+                record.target == *target
+                    && record.exe_sha256 == *exe_sha256
+                    && record.fingerprint == *fingerprint
+            }) {
+                existing.gungraun_jsonl.clone_from(gungraun_jsonl);
+                existing.last_used_seq = seq;
+            } else {
+                store.head_executables.push(HeadExecutableRecord {
+                    target: target.clone(),
+                    exe_sha256: exe_sha256.clone(),
+                    fingerprint: fingerprint.clone(),
+                    gungraun_jsonl: gungraun_jsonl.clone(),
+                    last_used_seq: seq,
+                });
+            }
+        }
+        store.enforce_bounds(max_commit_targets, max_sides, max_head_exes);
+        save_store(path, &store)
+    })
 }
 
 /// Bumps `last_used_seq` for every matching hit key in `hits` under
@@ -682,60 +854,76 @@ pub(crate) fn touch_used(
     if hits.is_empty() {
         return Ok(());
     }
-    let StoreLoad::Loaded(mut store) = load_store(path) else {
-        return Ok(());
-    };
-    let seq = store.bump_seq();
-    let mut touched = false;
-    for record in &mut store.commit_targets {
-        if record.fingerprint == *fingerprint
-            && hits.commit_targets.iter().any(|(commit, target, pos)| {
-                record.commit == *commit && record.target == *target && record.tree_position == *pos
-            })
-        {
-            record.last_used_seq = seq;
+    with_cache_lock(path, || {
+        let StoreLoad::Loaded(mut store) = load_store(path) else {
+            return Ok(());
+        };
+        let seq = store.bump_seq();
+        let mut touched = false;
+        for record in &mut store.commit_targets {
+            if record.fingerprint == *fingerprint
+                && hits.commit_targets.iter().any(|(commit, target, pos)| {
+                    record.commit == *commit
+                        && record.target == *target
+                        && record.tree_position == *pos
+                })
+            {
+                record.last_used_seq = seq;
+                touched = true;
+            }
+        }
+        for record in &mut store.commit_sides {
+            if record.fingerprint == *fingerprint
+                && hits
+                    .commit_sides
+                    .iter()
+                    .any(|(commit, pos)| record.commit == *commit && record.tree_position == *pos)
+            {
+                record.last_used_seq = seq;
+                touched = true;
+            }
+        }
+        for record in &mut store.head_executables {
+            if record.fingerprint == *fingerprint
+                && hits
+                    .head_executables
+                    .iter()
+                    .any(|(target, sha)| record.target == *target && record.exe_sha256 == *sha)
+            {
+                record.last_used_seq = seq;
+                touched = true;
+            }
+        }
+        if store.purge_excluded_head_executables() > 0 {
             touched = true;
         }
-    }
-    for record in &mut store.commit_sides {
-        if record.fingerprint == *fingerprint
-            && hits
-                .commit_sides
-                .iter()
-                .any(|(commit, pos)| record.commit == *commit && record.tree_position == *pos)
-        {
-            record.last_used_seq = seq;
-            touched = true;
+        if touched {
+            save_store(path, &store)?;
         }
-    }
-    for record in &mut store.head_executables {
-        if record.fingerprint == *fingerprint
-            && hits
-                .head_executables
-                .iter()
-                .any(|(target, sha)| record.target == *target && record.exe_sha256 == *sha)
-        {
-            record.last_used_seq = seq;
-            touched = true;
-        }
-    }
-    if touched {
-        save_store(path, &store)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
-/// Writes `store` atomically to `path` (via temp file + rename in the same
-/// directory) so concurrent or interrupted runs never observe partial JSON.
+/// Writes `store` atomically to `path` (via temp file + `sync_all` + rename in
+/// the same directory) so concurrent or interrupted runs never observe partial
+/// JSON.
 fn save_store(path: &Path, store: &CacheStore) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(store).context("serializing perf cache store")?;
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    let mut file =
+        std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    file.write_all(&bytes)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("syncing {}", tmp.display()))?;
+    drop(file);
     std::fs::rename(&tmp, path)
         .with_context(|| format!("moving {} to {}", tmp.display(), path.display()))?;
     Ok(())
@@ -1245,6 +1433,357 @@ mod tests {
                 &fp,
             ),
             Lookup::Miss("cache schema version mismatch")
+        );
+    }
+
+    fn legacy_startup_cache_store(
+        driver_sha: &str,
+        engine_sha: &str,
+        fp: &HostFingerprint,
+    ) -> CacheStore {
+        CacheStore {
+            schema_version: SCHEMA_VERSION,
+            next_seq: 3,
+            commit_targets: vec![CommitTargetRecord {
+                commit: "1111111111111111111111111111111111111111".to_owned(),
+                target: "goodfetch-collie/startup".to_owned(),
+                tree_position: TreePosition::Head,
+                fingerprint: fp.clone(),
+                gungraun_jsonl: "{\"id\":\"clean-commit-startup\"}\n".to_owned(),
+                last_used_seq: 1,
+            }],
+            commit_sides: Vec::new(),
+            head_executables: vec![
+                HeadExecutableRecord {
+                    target: "goodfetch-collie/startup".to_owned(),
+                    exe_sha256: driver_sha.to_owned(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"stale-collie-startup\"}\n".to_owned(),
+                    last_used_seq: 2,
+                },
+                HeadExecutableRecord {
+                    target: "goodfetch-foxhound/startup".to_owned(),
+                    exe_sha256: driver_sha.to_owned(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"stale-foxhound-startup\"}\n".to_owned(),
+                    last_used_seq: 2,
+                },
+                HeadExecutableRecord {
+                    target: "goodfetch-engine/instructions".to_owned(),
+                    exe_sha256: engine_sha.to_owned(),
+                    fingerprint: fp.clone(),
+                    gungraun_jsonl: "{\"id\":\"valid-engine\"}\n".to_owned(),
+                    last_used_seq: 3,
+                },
+            ],
+        }
+    }
+
+    /// Proof #1 (`#4474` N-01): startup binary-benchmark drivers invoke external
+    /// `CARGO_BIN_EXE_*` binaries and `hello.jsonl` fixtures, so keeping the
+    /// bench driver bytes identical while changing the tested binary or fixture
+    /// must NEVER produce a `head_executables` cache hit, and legacy cached
+    /// startup entries are purged while clean-commit and normal bench entries
+    /// stay intact.
+    #[test]
+    fn startup_benches_excluded_from_head_executable_cache_and_legacy_entries_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("perf-reference-cache.json");
+        let driver = dir.path().join("startup-driver");
+        let bin_exe = dir.path().join("goodfetch-collie");
+        let hello_fixture = dir.path().join("hello.jsonl");
+        let engine_exe = dir.path().join("engine-instructions");
+        std::fs::write(&driver, b"unchanged-startup-bench-driver").unwrap();
+        std::fs::write(&bin_exe, b"goodfetch-collie-bin-v1").unwrap();
+        std::fs::write(&hello_fixture, b"{\"method\":\"hello\"}\n").unwrap();
+        std::fs::write(&engine_exe, b"engine-bench-v1").unwrap();
+
+        let driver_sha = sha256_file(&driver).unwrap();
+        let engine_sha = sha256_file(&engine_exe).unwrap();
+        let fp = sample_fingerprint();
+
+        // Seed a legacy v3 store containing startup head_executables entries
+        // alongside a normal head_executables entry and a clean-commit startup entry.
+        let legacy = legacy_startup_cache_store(&driver_sha, &engine_sha, &fp);
+        save_store(&cache_path, &legacy).unwrap();
+
+        // Mutate CARGO_BIN_EXE_* and hello.jsonl while leaving driver bytes unchanged.
+        std::fs::write(&bin_exe, b"goodfetch-collie-bin-v2-regressed").unwrap();
+        std::fs::write(&hello_fixture, b"{\"method\":\"hello\",\"v\":2}\n").unwrap();
+        assert_eq!(sha256_file(&driver).unwrap(), driver_sha);
+
+        // Lookup MUST MISS for both startup targets even with exact legacy driver hash.
+        assert_eq!(
+            lookup_head_executable(&cache_path, "goodfetch-collie/startup", &driver_sha, &fp),
+            None
+        );
+        assert_eq!(
+            lookup_head_executable(&cache_path, "goodfetch-foxhound/startup", &driver_sha, &fp),
+            None
+        );
+        // Normal bench executable still hits.
+        assert_eq!(
+            lookup_head_executable(
+                &cache_path,
+                "goodfetch-engine/instructions",
+                &engine_sha,
+                &fp
+            )
+            .as_deref(),
+            Some("{\"id\":\"valid-engine\"}\n")
+        );
+
+        // Purging removes both legacy startup head_executables entries from disk
+        // while keeping the normal bench entry and clean-commit startup entry.
+        assert_eq!(purge_excluded_head_executables(&cache_path).unwrap(), 2);
+        assert_eq!(purge_excluded_head_executables(&cache_path).unwrap(), 0);
+
+        let StoreLoad::Loaded(reloaded) = load_store(&cache_path) else {
+            panic!("expected reloaded store");
+        };
+        assert_eq!(reloaded.head_executables.len(), 1);
+        assert_eq!(
+            reloaded.head_executables[0].target,
+            "goodfetch-engine/instructions"
+        );
+        assert_eq!(
+            lookup_commit_target(
+                &cache_path,
+                "1111111111111111111111111111111111111111",
+                "goodfetch-collie/startup",
+                TreePosition::Head,
+                &fp,
+            )
+            .as_deref(),
+            Some("{\"id\":\"clean-commit-startup\"}\n")
+        );
+
+        // Attempting to re-save startup entries into head_executables is a no-op.
+        save_head_executables(
+            &cache_path,
+            &fp,
+            &[(
+                "goodfetch-collie/startup".to_owned(),
+                driver_sha,
+                "{\"id\":\"must-not-save\"}\n".to_owned(),
+            )],
+        )
+        .unwrap();
+        let StoreLoad::Loaded(after_save) = load_store(&cache_path) else {
+            panic!("expected store after save");
+        };
+        assert_eq!(after_save.head_executables.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_rmw_writers_preserve_all_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join(DEFAULT_CACHE_FILE);
+        let fp = sample_fingerprint();
+
+        std::thread::scope(|scope| {
+            for worker in 0..8_u32 {
+                let path = cache_path.clone();
+                let fp_clone = fp.clone();
+                scope.spawn(move || {
+                    for iter in 0..4_u32 {
+                        let target = format!("goodfetch-engine/w{worker}-i{iter}");
+                        let sha = format!("{worker:032x}{iter:032x}");
+                        let mut measured = BTreeMap::new();
+                        measured
+                            .insert(target.clone(), format!("{{\"w\":{worker},\"i\":{iter}}}\n"));
+                        merge_and_save_commit_side(
+                            &path,
+                            &format!("{worker:040x}"),
+                            TreePosition::Head,
+                            &fp_clone,
+                            measured,
+                            BTreeSet::new(),
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                        save_head_executables(
+                            &path,
+                            &fp_clone,
+                            &[(target, sha, format!("{{\"exe\":{worker}}}\n"))],
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+
+        let StoreLoad::Loaded(store) = load_store(&cache_path) else {
+            panic!("expected valid store after concurrent writes");
+        };
+        assert_eq!(store.commit_targets.len(), 32);
+        assert_eq!(store.head_executables.len(), 32);
+        assert!(cache_lock_path(&cache_path).exists());
+    }
+
+    #[test]
+    fn schema_mismatch_and_corrupt_stores_are_quarantined_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = sample_fingerprint();
+
+        // Schema mismatch (future v99) must be preserved via quarantine, not silently overwritten.
+        let future_path = dir.path().join("future.json");
+        let future_payload = r#"{"schema_version":99,"future_field":"preserve-me"}"#;
+        std::fs::write(&future_path, future_payload).unwrap();
+        assert_eq!(
+            lookup(
+                &future_path,
+                "1111111111111111111111111111111111111111",
+                &["goodfetch-engine/instructions".to_owned()],
+                &fp,
+            ),
+            Lookup::Miss("cache schema version mismatch")
+        );
+        // Read-only lookup must NOT quarantine.
+        assert_eq!(
+            std::fs::read_to_string(&future_path).unwrap(),
+            future_payload
+        );
+
+        let mut measured = BTreeMap::new();
+        measured.insert(
+            "goodfetch-engine/instructions".to_owned(),
+            "{\"id\":\"new\"}\n".to_owned(),
+        );
+        merge_and_save_commit_side(
+            &future_path,
+            "1111111111111111111111111111111111111111",
+            TreePosition::Head,
+            &fp,
+            measured.clone(),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let quarantined_schema: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("future.json.schema-v99-"))
+            })
+            .collect();
+        assert_eq!(
+            quarantined_schema.len(),
+            1,
+            "expected quarantined schema-v99 backup"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&quarantined_schema[0]).unwrap(),
+            future_payload
+        );
+        assert!(matches!(load_store(&future_path), StoreLoad::Loaded(_)));
+
+        // Corrupt JSON must also be quarantined before writing fresh store.
+        let corrupt_path = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt_path, "{not valid json").unwrap();
+        save_head_executables(
+            &corrupt_path,
+            &fp,
+            &[(
+                "goodfetch-engine/instructions".to_owned(),
+                "a".repeat(64),
+                "{\"id\":\"recovered\"}\n".to_owned(),
+            )],
+        )
+        .unwrap();
+        let quarantined_corrupt: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("corrupt.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(
+            quarantined_corrupt.len(),
+            1,
+            "expected quarantined corrupt backup"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&quarantined_corrupt[0]).unwrap(),
+            "{not valid json"
+        );
+        assert!(matches!(load_store(&corrupt_path), StoreLoad::Loaded(_)));
+        let pid_suffix = format!("-{}", std::process::id());
+        assert!(
+            quarantined_corrupt[0]
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(&pid_suffix)),
+            "expected quarantine filename `{}` to include PID `{pid_suffix}`",
+            quarantined_corrupt[0].display()
+        );
+    }
+
+    #[test]
+    fn non_not_found_io_error_does_not_quarantine_store() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at `cache_path` triggers a non-NotFound I/O error (EISDIR)
+        // deterministically on every platform and even when running as root.
+        let cache_dir_as_file = dir.path().join("cache-is-dir.json");
+        std::fs::create_dir(&cache_dir_as_file).unwrap();
+        let fp = sample_fingerprint();
+
+        let err_commit = merge_and_save(
+            &cache_dir_as_file,
+            "cccc",
+            &fp,
+            BTreeMap::new(),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .expect_err("EISDIR must propagate as error instead of quarantining");
+        assert!(
+            format!("{err_commit:#}").contains("cache-is-dir.json"),
+            "unexpected error: {err_commit:#}"
+        );
+
+        let err_exe = save_head_executables(
+            &cache_dir_as_file,
+            &fp,
+            &[(
+                "goodfetch-engine/instructions".to_owned(),
+                "b".repeat(64),
+                "{\"id\":\"x\"}\n".to_owned(),
+            )],
+        )
+        .expect_err("EISDIR on save_head_executables must propagate without quarantining");
+        assert!(
+            format!("{err_exe:#}").contains("cache-is-dir.json"),
+            "unexpected error: {err_exe:#}"
+        );
+
+        assert!(
+            cache_dir_as_file.is_dir(),
+            "original path must remain untouched on non-NotFound I/O error"
+        );
+        let quarantined: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".corrupt-"))
+            })
+            .collect();
+        assert!(
+            quarantined.is_empty(),
+            "non-NotFound I/O error must never quarantine path: {quarantined:?}"
         );
     }
 }

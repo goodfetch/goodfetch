@@ -250,4 +250,142 @@ describe("a sequence's iterator", () => {
       expect(await reading).toEqual({ done: true, value: undefined });
     },
   );
+
+  test(
+    "compacts its read cursor across pipelined reads without losing order or credit cadence",
+    { tags: ["story:11-62"] },
+    async () => {
+      const stream = sequenced();
+      const total = 150;
+      // Keep the producer at least 2 items ahead so `head === received.length`
+      // never triggers before compaction (`head >= 64`).
+      stream.send(1, 2);
+      const read: number[] = [];
+      for (let i = 1; i <= total; i += 1) {
+        if (i + 2 <= total) stream.send(i + 2);
+        const result = await stream.sequence.next();
+        expect(result.done).toBe(false);
+        if (!result.done) read.push(result.value);
+      }
+
+      expect(read).toEqual(Array.from({ length: total }, (_, index) => index + 1));
+      expect(stream.granted).toEqual([4, ...Array.from({ length: 74 }, () => 2)]);
+      stream.end();
+      expect(await stream.sequence.next()).toEqual({ done: true, value: undefined });
+    },
+  );
+
+  test(
+    "preserves FIFO order across mixed promised and synchronous items when a follow-up chains on p1",
+    { tags: ["story:11-62"] },
+    async () => {
+      let resolveFirst: ((value: number) => void) | undefined;
+      const stream = sequenced(undefined, (method, params) => {
+        const item = numberOf(method, params);
+        if (item === undefined) return undefined;
+        if (item === 1) {
+          return new Promise<number>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return item * 10;
+      });
+
+      stream.send(1, 2, 3);
+      const p1 = stream.sequence.next();
+      const p2 = stream.sequence.next();
+      const p3 = p1.then(() => stream.sequence.next());
+      resolveFirst?.(10);
+
+      const results = await Promise.all([p1, p2, p3]);
+      expect(results).toEqual([
+        { done: false, value: 10 },
+        { done: false, value: 20 },
+        { done: false, value: 30 },
+      ]);
+      stream.end();
+      expect(await stream.sequence.next()).toEqual({ done: true, value: undefined });
+    },
+  );
+
+  test(
+    "recovers to the fast path after a promised item rejects with a queued read behind it",
+    { tags: ["story:11-62"] },
+    async () => {
+      let rejectFirst: ((error: unknown) => void) | undefined;
+      const stream = sequenced(undefined, (method, params) => {
+        const item = numberOf(method, params);
+        if (item === undefined) return undefined;
+        if (item === 1) {
+          return new Promise<number>((_, reject) => {
+            rejectFirst = reject;
+          });
+        }
+        return item;
+      });
+
+      stream.send(1, 2);
+      const p1 = stream.sequence.next();
+      const p2 = stream.sequence.next();
+      const failed = new Error("record_invalid");
+      rejectFirst?.(failed);
+
+      await expect(p1).rejects.toBe(failed);
+      expect(await p2).toEqual({ done: true, value: undefined });
+      expect(await stream.sequence.next()).toEqual({ done: true, value: undefined });
+    },
+  );
+
+  test(
+    "does not grant credits when aborted at a regrant boundary before the next read",
+    { tags: ["story:11-62"] },
+    async () => {
+      const stop = new AbortController();
+      const stream = sequenced(stop.signal);
+      stream.send(1, 2, 3);
+
+      expect(await stream.sequence.next()).toEqual({ done: false, value: 1 });
+      expect(await stream.sequence.next()).toEqual({ done: false, value: 2 });
+      expect(stream.granted).toEqual([4]);
+
+      stop.abort(new Error("stop"));
+      await expect(stream.sequence.next()).rejects.toThrow("stop");
+      expect(stream.granted).toEqual([4]);
+    },
+  );
+
+  test(
+    "returns a rejected promise when stream.grant throws synchronously on the fast path",
+    { tags: ["story:11-62"] },
+    async () => {
+      let given: ChannelOpenOptions | undefined;
+      let calls = 0;
+      const sequence = new Sequence<number>({
+        open: (options) => {
+          given = options;
+          const result = new Promise<void>((resolve) => {
+            options.signal?.addEventListener("abort", () => resolve());
+          });
+          return {
+            result,
+            grant: () => {
+              calls += 1;
+              if (calls === 2) throw new Error("grant_failed");
+            },
+          };
+        },
+        itemOf: numberOf,
+        credits: 2,
+        regrant: 1,
+      });
+
+      given?.notified?.("$/item", 1);
+      given?.notified?.("$/item", 2);
+      expect(await sequence.next()).toEqual({ done: false, value: 1 });
+
+      const second = sequence.next();
+      await expect(second).rejects.toThrow("grant_failed");
+      sequence.close();
+    },
+  );
 });

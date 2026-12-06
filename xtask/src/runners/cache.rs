@@ -47,6 +47,11 @@ impl CleanHeadCache {
         {
             return None;
         }
+        let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR");
+        Self::probe_with_target_dir(root, cargo_target_dir.as_deref())
+    }
+
+    fn probe_with_target_dir(root: &Path, cargo_target_dir: Option<&OsStr>) -> Option<Self> {
         let head = git::text(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok()?;
         let head_sha = head.trim().to_owned();
         if head_sha.len() < 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -58,9 +63,7 @@ impl CleanHeadCache {
             return None;
         }
         let canonical_root = std::fs::canonicalize(root).ok()?;
-        let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR");
-        let cache_root =
-            resolve_cache_root_with_env(root, &canonical_root, cargo_target_dir.as_deref())?;
+        let cache_root = resolve_cache_root_with_env(root, &canonical_root, cargo_target_dir)?;
         let cache_dir = cache_root.join(&head_sha);
         Some(Self {
             head_sha,
@@ -439,8 +442,10 @@ mod tests {
                 .join(TARGET_CACHE_SUBDIR)
         );
 
-        // Writing through CleanHeadCache::probe must leave git status completely clean.
-        let cache = CleanHeadCache::probe(root).expect("clean repo probes cache");
+        // Writing through CleanHeadCache::probe_with_target_dir must leave git status completely clean
+        // and stay inside the synthetic repo without touching any ambient CARGO_TARGET_DIR.
+        let cache =
+            CleanHeadCache::probe_with_target_dir(root, None).expect("clean repo probes cache");
         cache.write_output("sample-key", b"payload");
         assert_eq!(
             cache.read_output("sample-key").as_deref(),
@@ -458,7 +463,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo_without_gitignore(root);
-        let cache = CleanHeadCache::probe(root).expect("clean repo probes cache");
+        let cache =
+            CleanHeadCache::probe_with_target_dir(root, None).expect("clean repo probes cache");
 
         let base_opts = ListingOptions {
             test_suite: Some("pre-merge"),

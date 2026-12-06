@@ -1445,6 +1445,29 @@ _repeat count *selection:
     mapfile -t pytest_order < <(ci/order-arguments.sh pytest)
     vitest_seed="${vitest_order[2]#--sequence.seed=}"
     echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed; set GOODFETCH_ORDER_SEED to repeat an order)"
+    # Derive pytest-xdist workers with the same precedence as `_suite`
+    # (`GOODFETCH_PYTEST_WORKERS`, then `GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS`,
+    # then `NEXTEST_TEST_THREADS` / `CI ? 8 : 4` capped at 8), using
+    # `--dist=loadgroup` with the shared `--randomly-seed` from `pytest_order`.
+    # Never clamp `-n` to the raw selected ID count before `count`x expansion.
+    pytest_workers=()
+    if [[ -n "${GOODFETCH_PYTEST_WORKERS:-}" ]]; then
+      pytest_workers=(-n "$GOODFETCH_PYTEST_WORKERS" --dist=loadgroup)
+    elif [[ -n "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS:-}" && "${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}" =~ ^[1-9][0-9]*$ ]]; then
+      pytest_workers=(-n "$((10#${GOODFETCH_GATE_RUNTIME_GRANT_PYTEST_WORKERS}))" --dist=loadgroup)
+    else
+      pw="${NEXTEST_TEST_THREADS:-}"
+      if [[ "$pw" =~ ^[0-9]+$ ]]; then
+        pw=$((10#$pw))
+      else
+        pw=0
+      fi
+      if (( pw < 1 )); then
+        if [[ -n "${CI:-}" ]]; then pw=8; else pw=4; fi
+      fi
+      (( pw > 8 )) && pw=8
+      pytest_workers=(-n "$pw" --dist=loadgroup)
+    fi
     # Each runner's commands, as JSON: `{"<runner>": [[<argument>, …], …]}`,
     # one list of arguments a command, a batch of its tests.
     batched=$({{ _xtask }} repeat --count "{{ count }}" "$@")
@@ -1490,7 +1513,7 @@ _repeat count *selection:
             pnpm exec playwright test "${playwright_order[@]}" "${selected[@]}" || ended=$?
             report=target/junit/playwright.xml name=playwright ;;
           pytest)
-            uv run pytest "${pytest_order[@]}" "${selected[@]}" || ended=$?
+            uv run pytest "${pytest_workers[@]}" "${pytest_order[@]}" "${selected[@]}" || ended=$?
             report=target/junit/pytest.xml name=pytest ;;
         esac
         if (( ended != 0 )); then

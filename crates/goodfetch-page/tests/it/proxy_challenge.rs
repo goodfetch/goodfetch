@@ -137,7 +137,10 @@ impl Cdp {
         let params = &event["params"];
         let request_id = params["requestId"].clone();
         let answer = match event["method"].as_str() {
-            Some("Fetch.requestPaused") if params.get("responseStatusCode").is_some() => {
+            Some("Fetch.requestPaused")
+                if params.get("responseStatusCode").is_some()
+                    || params.get("responseErrorReason").is_some() =>
+            {
                 ("Fetch.continueResponse", json!({ "requestId": request_id }))
             }
             Some("Fetch.requestPaused") => {
@@ -393,6 +396,17 @@ fn fetch_refuses_authentication_requests_with_no_request_pattern() {
     );
 }
 
+/// Diagnostic tuple for one `Fetch.requestPaused` event:
+/// `(resourceType, url, requestId, networkId, status, errorReason)`.
+type PausedEvent = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+);
+
 /// Case 3: a request raises `Fetch.authRequired` only when a pattern
 /// pauses it at the request stage: the document's request alone does, and
 /// a pattern the page's requests never meet, or one for responses only,
@@ -440,25 +454,41 @@ fn a_request_paused_at_its_request_stage_raises_the_proxy_challenge(
             .await;
         let navigated = cdp.navigate(&page, &url(port, SCRIPTED_PAGE)).await;
         let challenges = cdp.raised(&page, "Fetch.authRequired").len();
-        let paused: Vec<String> = cdp
+        let paused_events: Vec<PausedEvent> = cdp
             .raised(&page, "Fetch.requestPaused")
             .iter()
             .map(|event| {
-                event["params"]["resourceType"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
+                let params = &event["params"];
+                (
+                    params["resourceType"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    params["request"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    params["requestId"].as_str().unwrap_or_default().to_owned(),
+                    params["networkId"].as_str().map(str::to_owned),
+                    params["responseStatusCode"].as_u64(),
+                    params["responseErrorReason"].as_str().map(str::to_owned),
+                )
             })
             .collect();
-        (enabled, navigated, challenges, paused)
+        let paused: Vec<String> = paused_events
+            .iter()
+            .map(|(resource_type, ..)| resource_type.clone())
+            .collect();
+        (enabled, navigated, challenges, paused, paused_events)
     });
 
+    let (enabled, navigated_found, challenges_found, paused_found, paused_events) = found;
     let navigated = (navigated.0.map(str::to_owned), navigated.1);
     let paused: Vec<String> = paused.iter().map(|kind| (*kind).to_owned()).collect();
     assert_eq!(
-        found,
+        (enabled, navigated_found, challenges_found, paused_found),
         (Ok(json!({})), navigated, challenges, paused),
-        "{patterns}"
+        "{patterns}\npaused_events={paused_events:#?}"
     );
 }
 

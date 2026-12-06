@@ -22,7 +22,6 @@ use goodfetch_test_support::{TestEnv, cli};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use crate::governor::wait_group;
 use crate::run_file;
 use crate::site::Site;
 
@@ -261,7 +260,36 @@ fn an_operator_policy_cap_bounds_the_rate_of_a_crawl_that_set_none() {
     };
     engine.send(&json!({ "jsonrpc": "2.0", "id": first["id"], "result": {} }));
 
-    let group = wait_group(&mut engine, "paced", "rate_cap");
+    // Wait until the first request's outcome is written and counted
+    // (`requests.succeeded == 1`) AND `b.test` is waiting under `rate_cap`;
+    // otherwise `run.abort` can race ahead of `a.test/1`'s commit and return
+    // it to `pending`.
+    let group = {
+        let mut params = json!({ "run_id": "paced" });
+        loop {
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "progress",
+                "method": "run.progress",
+                "params": params,
+            }));
+            let progress = loop {
+                let message = engine.next().unwrap();
+                if message["id"] == "progress" {
+                    break message["result"].clone();
+                }
+            };
+            if progress["requests"]["succeeded"] == 1
+                && let Some(group) = progress["waiting"]
+                    .as_array()
+                    .and_then(|groups| groups.iter().find(|group| group["reason"] == "rate_cap"))
+            {
+                break group.clone();
+            }
+            assert_eq!(progress["last"], false, "the crawl ended: {progress}");
+            params["after"] = progress["position"].clone();
+        }
+    };
     let held = json!([
         &group["count"],
         &group["domains"][0]["domain"],

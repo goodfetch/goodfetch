@@ -712,12 +712,31 @@ pub(super) async fn start_local_redirect(peering: &Peering) -> Option<LocalRedir
 
 impl Peering {
     async fn start_local_redirect_server(&self) -> Option<LocalRedirect> {
-        let ledger = self.services.ledger.clone()?;
-        let home = self.services.home.clone()?;
-        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
-        let endpoint = listener.local_addr().ok()?.to_string();
+        let Some(ledger) = self.services.ledger.clone() else {
+            tracing::warn!("group redirect server skipped: usage ledger unavailable");
+            return None;
+        };
+        let Some(home) = self.services.home.clone() else {
+            tracing::warn!("group redirect server skipped: home directory unavailable");
+            return None;
+        };
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(%error, "failed to bind group redirect listener");
+                return None;
+            }
+        };
+        let endpoint = match listener.local_addr() {
+            Ok(address) => address.to_string(),
+            Err(error) => {
+                tracing::warn!(%error, "failed to read group redirect listener address");
+                return None;
+            }
+        };
         let mut raw = [0_u8; 32];
-        if getrandom::fill(&mut raw).is_err() {
+        if let Err(error) = getrandom::fill(&mut raw) {
+            tracing::warn!(%error, "failed to generate group redirect bearer token");
             return None;
         }
         let token = SecretString::from(HEXLOWER.encode(&raw));

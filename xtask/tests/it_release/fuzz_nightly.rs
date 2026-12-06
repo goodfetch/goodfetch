@@ -15,6 +15,26 @@ use crate::common::helpers::runs;
 use crate::common::helpers::until;
 use crate::common::workspace::{Started, Workspace, write_executable};
 
+/// Ambient fuzz/gate environment variables stripped before explicit `.env(...)`
+/// overrides in dry-run subtests (`E11`).
+const AMBIENT_FUZZ_ENV_VARS: &[&str] = &[
+    "GOODFETCH_FUZZ_MODE",
+    "GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND",
+    "GOODFETCH_FUZZ_STAGE",
+    "GOODFETCH_FUZZ_DRY_RUN",
+    "GOODFETCH_FUZZ_CMIN_TARGET_SECONDS",
+    "GOODFETCH_FUZZ_UNIT_TIMEOUT_S",
+    "GOODFETCH_FUZZ_TARGET_SECONDS",
+    "GOODFETCH_GATE_CORES",
+];
+
+fn clear_ambient_fuzz_env(cmd: &mut Command) -> &mut Command {
+    for var in AMBIENT_FUZZ_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 /// The toolchain of the repository's `ci/sanitizer-toolchain.toml`, which the
 /// fixture holds.
 fn pinned_toolchain() -> String {
@@ -872,15 +892,15 @@ fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
     std::fs::create_dir_all(&isolated_bin).unwrap();
     write_isolated_sudo(&isolated_bin);
 
-    let ok_out = Command::new(&script)
+    let mut ok_cmd = Command::new(&script);
+    clear_ambient_fuzz_env(&mut ok_cmd)
         .arg("--dry-run")
         .current_dir(repo_root)
         .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
         .env("GOODFETCH_FUZZ_IN_T3", "1")
         .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
-        .env("GH_CONFIG_DIR", &gh_config)
-        .output()
-        .unwrap();
+        .env("GH_CONFIG_DIR", &gh_config);
+    let ok_out = ok_cmd.output().unwrap();
     let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
     let ok_stderr = String::from_utf8_lossy(&ok_out.stderr);
     assert!(
@@ -906,15 +926,15 @@ fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
     std::fs::create_dir_all(&leaky_bin).unwrap();
     write_executable(&leaky_bin.join("sudo"), "#!/bin/sh\nexit 0\n");
 
-    let fail_out = Command::new(&script)
+    let mut fail_cmd = Command::new(&script);
+    clear_ambient_fuzz_env(&mut fail_cmd)
         .arg("--dry-run")
         .current_dir(repo_root)
         .env("PATH", format!("{}:/usr/bin:/bin", leaky_bin.display()))
         .env("GOODFETCH_FUZZ_IN_T3", "1")
         .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
-        .env("GH_CONFIG_DIR", &gh_config)
-        .output()
-        .unwrap();
+        .env("GH_CONFIG_DIR", &gh_config);
+    let fail_out = fail_cmd.output().unwrap();
     let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
     assert!(
         !fail_out.status.success(),
@@ -1185,12 +1205,12 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
 
     let run_dry = |envs: &[(&str, &str)]| -> String {
         let mut cmd = Command::new(&script);
-        cmd.arg("--dry-run")
+        clear_ambient_fuzz_env(&mut cmd)
+            .arg("--dry-run")
             .current_dir(repo_root)
             .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
             .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
             .env("GOODFETCH_FUZZ_IN_T3", "1")
-            .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS")
             .envs(envs.iter().copied());
         let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1282,15 +1302,15 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
     // Invalid `GOODFETCH_FUZZ_TARGET_SECONDS` values and sub-1s computed shares
     // must fail closed rather than passing `-max_total_time=0` to libFuzzer.
     for bad in ["0", "-5", "abc"] {
-        let out = Command::new(&script)
+        let mut bad_cmd = Command::new(&script);
+        clear_ambient_fuzz_env(&mut bad_cmd)
             .arg("--dry-run")
             .current_dir(repo_root)
             .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
             .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
             .env("GOODFETCH_FUZZ_IN_T3", "1")
-            .env("GOODFETCH_FUZZ_TARGET_SECONDS", bad)
-            .output()
-            .unwrap();
+            .env("GOODFETCH_FUZZ_TARGET_SECONDS", bad);
+        let out = bad_cmd.output().unwrap();
         assert!(
             !out.status.success(),
             "expected dry-run to fail closed for GOODFETCH_FUZZ_TARGET_SECONDS={bad}, stdout:\n{}",
@@ -1303,17 +1323,16 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
         );
     }
 
-    let zero_share = Command::new(&script)
+    let mut zero_cmd = Command::new(&script);
+    clear_ambient_fuzz_env(&mut zero_cmd)
         .arg("--dry-run")
         .current_dir(repo_root)
         .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
         .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
         .env("GOODFETCH_FUZZ_IN_T3", "1")
-        .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS")
         .env("GOODFETCH_FUZZ_CORES", "4")
-        .env("GOODFETCH_FUZZ_SECONDS", "1")
-        .output()
-        .unwrap();
+        .env("GOODFETCH_FUZZ_SECONDS", "1");
+    let zero_share = zero_cmd.output().unwrap();
     assert!(
         !zero_share.status.success(),
         "expected dry-run to fail closed when computed share < 1, stdout:\n{}",
@@ -2429,14 +2448,14 @@ fn assert_stage_dry_run_flags(repo_root: &Path) {
     std::fs::create_dir_all(&isolated_bin).unwrap();
     write_isolated_sudo(&isolated_bin);
 
-    let dry_build = Command::new(&script)
+    let mut dry_build_cmd = Command::new(&script);
+    clear_ambient_fuzz_env(&mut dry_build_cmd)
         .args(["--dry-run", "--stage", "build"])
         .current_dir(repo_root)
         .env("PATH", format!("{}:/usr/bin:/bin", isolated_bin.display()))
         .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
-        .env("GOODFETCH_FUZZ_IN_T3", "1")
-        .output()
-        .unwrap();
+        .env("GOODFETCH_FUZZ_IN_T3", "1");
+    let dry_build = dry_build_cmd.output().unwrap();
     assert!(
         dry_build.status.success(),
         "dry-run --stage build failed: {}",
@@ -2448,11 +2467,11 @@ fn assert_stage_dry_run_flags(repo_root: &Path) {
         String::from_utf8_lossy(&dry_build.stdout)
     );
 
-    let bad_stage = Command::new(&script)
+    let mut bad_stage_cmd = Command::new(&script);
+    clear_ambient_fuzz_env(&mut bad_stage_cmd)
         .args(["--dry-run", "--stage", "bogus"])
-        .current_dir(repo_root)
-        .output()
-        .unwrap();
+        .current_dir(repo_root);
+    let bad_stage = bad_stage_cmd.output().unwrap();
     assert_eq!(bad_stage.status.code(), Some(2));
 }
 
@@ -3087,4 +3106,64 @@ exec "$@"
         "top-level symlink target must never be deleted"
     );
     let _ = std::fs::remove_file(&bad_link);
+}
+
+#[test]
+fn fuzz_nightly_prints_per_target_corpus_delta_summary_to_stdout() {
+    let crate_a = "crates/alpha/fuzz";
+    let workspace = fuzz_repository_with_files(
+        &[
+            (
+                &format!("{crate_a}/Cargo.toml"),
+                manifest("alpha-fuzz", true, &["parse_a", "parse_b"]).into_bytes(),
+            ),
+            (
+                &format!("{crate_a}/fuzz_targets/parse_a.rs"),
+                b"fn main() {}\n".to_vec(),
+            ),
+            (
+                &format!("{crate_a}/fuzz_targets/parse_b.rs"),
+                b"fn main() {}\n".to_vec(),
+            ),
+        ],
+        "Add two fuzz targets for N-16 corpus delta summary",
+    );
+    let stand_in = stand_ins(&workspace);
+
+    let logs = workspace.path().join("fuzz-logs");
+    let seed_corpus_a = logs.join("corpus/alpha/parse_a");
+    std::fs::create_dir_all(&seed_corpus_a).unwrap();
+    std::fs::write(seed_corpus_a.join("seed0"), b"12345").unwrap();
+
+    let out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_LOG", &logs.display().to_string()),
+            ("GOODFETCH_FUZZ_MODE", "quick"),
+            ("GOODFETCH_FUZZ_TARGET_SECONDS", "1"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "fuzz-nightly quick run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("== corpus delta summary (units, bytes)"),
+        "expected N-16 corpus delta header in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout
+            .contains("corpus_delta target=alpha/parse_a units=1->3 (+2) bytes=5->5 (+0) status=0"),
+        "expected parse_a corpus delta line in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout
+            .contains("corpus_delta target=alpha/parse_b units=0->2 (+2) bytes=0->0 (+0) status=0"),
+        "expected parse_b corpus delta line in stdout:\n{stdout}"
+    );
 }

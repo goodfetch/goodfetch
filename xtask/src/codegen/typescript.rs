@@ -8,8 +8,9 @@
 //! what Collie's client package defines.
 //!
 //! Size: one concern, emitting the generated TypeScript modules (`operations`,
-//! `events`, `errors`, `plugins`, `connection`, `shared-types`, `handles`)
-//! from one `Layer` alongside the shared `TSDoc` and import helpers.
+//! `events`, `errors`, `plugins`, `connection`, `shared-types`, `handles`,
+//! `settings-types`, `settings`) from one `Layer` alongside the shared `TSDoc`
+//! and import helpers.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -107,14 +108,14 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
         },
     ));
     // Collie's client package types each scope's `settings` (ADR 0083);
-    // Foxhound's types a crawl's and a Label's (ADR 0093).
-    files.push((
-        "settings.ts",
-        match layer.product {
-            Product::Collie => settings::settings_module(&layer.settings)?,
-            Product::Foxhound => settings::foxhound_settings_module(&layer.settings)?,
-        },
-    ));
+    // Foxhound's types a crawl's and a Label's (ADR 0093). Pure TypeScript
+    // interfaces live in `settings-types.ts` and are re-exported by `settings.ts`.
+    let settings_files = match layer.product {
+        Product::Collie => settings::settings_files(&layer.settings)?,
+        Product::Foxhound => settings::foxhound_settings_files(&layer.settings)?,
+    };
+    files.push(("settings-types.ts", settings_files.types));
+    files.push(("settings.ts", settings_files.runtime));
     Ok(Generated {
         files,
         types: TypesFile {
@@ -201,65 +202,27 @@ fn index(layer: &Layer, handles: &[Handle<'_>]) -> String {
         .iter()
         .map(|handle| pascal(handle.namespace))
         .collect();
+    let types: Vec<&str> = layer
+        .definitions
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !classes.iter().any(|class| class == name))
+        .collect();
     let mut text = format!("{HEADER}\n{PACKAGE_MAP}\n");
-    if layer.product == Product::Collie {
-        if !layer.definitions.is_empty() {
-            text.push_str("export type * from \"./types.ts\";\n");
-        }
-    } else {
-        let types: Vec<&str> = layer
-            .definitions
-            .keys()
-            .map(String::as_str)
-            .filter(|name| !classes.iter().any(|class| class == name))
-            .collect();
-        if !types.is_empty() {
-            let _ = writeln!(
-                text,
-                "export type {{ {} }} from \"./types.ts\";",
-                types.join(", ")
-            );
-        }
+    if !types.is_empty() {
+        let _ = writeln!(
+            text,
+            "export type {{ {} }} from \"./types.ts\";",
+            types.join(", ")
+        );
     }
     text.push_str("export * from \"./connection.ts\";\n");
     text.push_str("export * from \"./operations.ts\";\nexport * from \"./events.ts\";\nexport * from \"./errors.ts\";\nexport * from \"./plugins.ts\";\n");
     if !layer.shared_types.is_empty() {
         text.push_str("export type * from \"./shared-types.ts\";\n");
-        if layer.product == Product::Collie {
-            let shared_in_types: Vec<String> = layer
-                .shared_types
-                .iter()
-                .map(|shared| pascal(&shared.name))
-                .filter(|name| {
-                    layer.definitions.contains_key(name)
-                        && !classes.iter().any(|class| class == name)
-                })
-                .collect();
-            if !shared_in_types.is_empty() {
-                let _ = writeln!(
-                    text,
-                    "export type {{ {} }} from \"./types.ts\";",
-                    shared_in_types.join(", ")
-                );
-            }
-        }
     }
     if !handles.is_empty() {
         text.push_str("export * from \"./handles.ts\";\n");
-        if layer.product == Product::Collie {
-            let shadowed: Vec<&str> = classes
-                .iter()
-                .map(String::as_str)
-                .filter(|class| layer.definitions.contains_key(*class))
-                .collect();
-            if !shadowed.is_empty() {
-                let _ = writeln!(
-                    text,
-                    "export {{ {} }} from \"./handles.ts\";",
-                    shadowed.join(", ")
-                );
-            }
-        }
     }
     match layer.product {
         Product::Collie => text.push_str("export type { PageSettings, RunSettings, SessionSettings, Settings } from \"./settings.ts\";\n"),
@@ -483,12 +446,12 @@ fn operation_markers(text: &mut String, layer: &Layer, product: &str) {
         .any(|op| op.stability == Stability::Experimental && op.deprecated.is_none());
     if has_stable {
         text.push_str(
-            "const STABLE: EntryMarkers = { experimental: false, deprecated: undefined };\n",
+            "const STABLE: EntryMarkers = Object.freeze({ experimental: false, deprecated: undefined });\n",
         );
     }
     if has_experimental {
         text.push_str(
-            "const EXPERIMENTAL: EntryMarkers = { experimental: true, deprecated: undefined };\n",
+            "const EXPERIMENTAL: EntryMarkers = Object.freeze({ experimental: true, deprecated: undefined });\n",
         );
     }
     if has_stable || has_experimental {
@@ -1176,3 +1139,6 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     }
     Ok(text)
 }
+
+#[cfg(test)]
+mod tests;

@@ -7,46 +7,9 @@ import {
   type Spelling,
   warnDeprecatedOnWire,
 } from "../settings.ts";
+import type { Settings } from "./settings-types.ts";
 
-/**
- * The settings `connect()` takes, which every Run it starts inherits (ADR 0083).
- *
- * A key left out inherits, `null` clears a setting that can be cleared,
- * and a value sets it; the program needs `exactOptionalPropertyTypes`, so
- * that `undefined` is never a value.
- */
-export interface Settings {
-}
-
-/**
- * The settings starting a Run takes, which its Sessions and pages inherit (ADR 0083).
- *
- * A key left out inherits, `null` clears a setting that can be cleared,
- * and a value sets it; the program needs `exactOptionalPropertyTypes`, so
- * that `undefined` is never a value.
- */
-export interface RunSettings {
-}
-
-/**
- * The settings opening a Session takes, over its Run's, which its pages inherit (ADR 0083).
- *
- * A key left out inherits, `null` clears a setting that can be cleared,
- * and a value sets it; the program needs `exactOptionalPropertyTypes`, so
- * that `undefined` is never a value.
- */
-export interface SessionSettings {
-}
-
-/**
- * The settings opening a page takes, over its Session's and its Run's (ADR 0083).
- *
- * A key left out inherits, `null` clears a setting that can be cleared,
- * and a value sets it; the program needs `exactOptionalPropertyTypes`, so
- * that `undefined` is never a value.
- */
-export interface PageSettings {
-}
+export type * from "./settings-types.ts";
 
 /**
  * Each segment's wire spelling, by its camelCase one: every setting's,

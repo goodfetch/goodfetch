@@ -319,9 +319,13 @@ describe("wireCamel and compact wire builders", () => {
     ["use_https", "useHTTPS"],
     ["use_api", "useAPI"],
     ["use_ai", "useAI"],
+    ["use_cdp", "useCDP"],
     ["use_css", "useCSS"],
+    ["use_dom", "useDOM"],
     ["use_html", "useHTML"],
+    ["use_http", "useHTTP"],
     ["use_js", "useJS"],
+    ["use_mcp", "useMCP"],
     ["use_xml", "useXML"],
   ])("spells %s as %s per ADR 0099", (wire, expected) => {
     expect(wireCamel(wire)).toBe(expected);

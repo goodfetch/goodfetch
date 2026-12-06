@@ -155,8 +155,8 @@ export interface CollieOperationTypes {
   "usage.set": { params: UsageSetParams; result: LimitUsage };
 }
 
-const STABLE: EntryMarkers = { experimental: false, deprecated: undefined };
-const EXPERIMENTAL: EntryMarkers = { experimental: true, deprecated: undefined };
+const STABLE: EntryMarkers = Object.freeze({ experimental: false, deprecated: undefined });
+const EXPERIMENTAL: EntryMarkers = Object.freeze({ experimental: true, deprecated: undefined });
 
 /** The registry of Collie's operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */
 export const collieOperations: Readonly<Record<keyof CollieOperationTypes, EntryMarkers>> = {

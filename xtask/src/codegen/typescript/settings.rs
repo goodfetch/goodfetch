@@ -139,65 +139,74 @@ fn spelled<'a, 'b>(
     Ok(spelled)
 }
 
-/// The settings module of Collie's client package: each scope's type, and
-/// `settingsOnWire`, which sends a scope's settings by their wire spelling.
-pub(super) fn settings_module(settings: &[Setting]) -> Result<String> {
-    module(settings, &COLLIE_SCOPES, COLLIE_WALKER)
+/// The two generated settings files for a layer: pure TypeScript types
+/// (`settings-types.ts`, zero runtime declarations) and the runtime walker
+/// (`settings.ts`) that re-exports them.
+#[derive(Debug)]
+pub(super) struct SettingsFiles {
+    pub(super) types: String,
+    pub(super) runtime: String,
 }
 
-/// The settings module of Foxhound's package: its Connection's, a
-/// crawl's and a Label's types, and `settingsOnWire`, which sends any of
-/// them by its wire spelling.
-pub(super) fn foxhound_settings_module(settings: &[Setting]) -> Result<String> {
-    let mut text = module(settings, &FOXHOUND_SCOPES, FOXHOUND_WALKER)?;
+/// The settings files of Collie's client package: each scope's type in
+/// `settings-types.ts`, and `settingsOnWire` in `settings.ts`.
+pub(super) fn settings_files(settings: &[Setting]) -> Result<SettingsFiles> {
+    files(settings, &COLLIE_SCOPES, COLLIE_WALKER)
+}
+
+/// The settings files of Foxhound's package: its Connection's, a crawl's and
+/// a Label's types in `settings-types.ts`, and `settingsOnWire` in `settings.ts`.
+pub(super) fn foxhound_settings_files(settings: &[Setting]) -> Result<SettingsFiles> {
+    let mut generated = files(settings, &FOXHOUND_SCOPES, FOXHOUND_WALKER)?;
     if settings.iter().any(|setting| setting.name == "sinks") {
-        text.push_str(
+        generated.types.push_str(
             "\n/** One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103). */\nexport type SinkSettings = NonNullable<FoxhoundSettings[\"sinks\"]>[string];\n",
         );
     }
     if settings.iter().any(|setting| setting.name == "datasets") {
-        text.push_str(
+        generated.types.push_str(
             "\n/** One Dataset's entry in `datasets.<name>.*` (ADR 0016). */\nexport type DatasetSettings = NonNullable<FoxhoundSettings[\"datasets\"]>[string];\n",
         );
     }
-    Ok(text)
+    Ok(generated)
 }
 
-/// A settings module: each of `scopes`' types, and `settingsOnWire`, which
-/// takes the outermost's, with the walker imported from `walker`.
-fn module(settings: &[Setting], scopes: &[ScopeType], walker: &str) -> Result<String> {
+/// Builds the split `settings-types.ts` (zero-runtime interfaces) and
+/// `settings.ts` (runtime wire tables and walker wrappers re-exporting types).
+fn files(settings: &[Setting], scopes: &[ScopeType], walker: &str) -> Result<SettingsFiles> {
     let outermost = scopes
         .first()
         .context("a settings module types one scope at least")?
         .name;
-    let mut text = format!(
-        "{HEADER}\nimport {{\n  type DeprecatedSettings,\n  onWire,\n  type SettingsOnWire,\n  type Spelling,\n  warnDeprecatedOnWire,\n}} from \"{walker}\";\n"
-    );
+    let mut types = HEADER.to_owned();
     for scope in scopes {
         let level = tree(settings, Some(scope.scope))?;
         let _ = write!(
-            text,
+            types,
             "\n/**\n * {}\n *\n * A key left out inherits, `null` clears a setting that can be cleared,\n * and a value sets it; the program needs `exactOptionalPropertyTypes`, so\n * that `undefined` is never a value.\n */\nexport interface {} ",
             scope.doc, scope.name
         );
-        text.push_str(&area_type(&level, "")?);
-        text.push('\n');
+        types.push_str(&area_type(&level, "")?);
+        types.push('\n');
     }
+    let mut runtime = format!(
+        "{HEADER}\nimport {{\n  type DeprecatedSettings,\n  onWire,\n  type SettingsOnWire,\n  type Spelling,\n  warnDeprecatedOnWire,\n}} from \"{walker}\";\nimport type {{ {outermost} }} from \"./settings-types.ts\";\n\nexport type * from \"./settings-types.ts\";\n"
+    );
     let _ = write!(
-        text,
+        runtime,
         "\n/**\n * Each segment's wire spelling, by its camelCase one: every setting's,\n * those only a file sets included, which the engine refuses naming it.\n */\nconst SPELLING: Spelling = {};\n",
         spelling(&every(settings)?, "")?
     );
-    text.push_str(&deprecated_settings(settings));
+    runtime.push_str(&deprecated_settings(settings));
     let _ = write!(
-        text,
+        runtime,
         "\n/** @internal A scope's `settings` as the wire takes them; `undefined` when left out. */\nexport function settingsOnWire(settings: {outermost} | undefined): SettingsOnWire | undefined {{\n  return onWire(settings, SPELLING, DEPRECATED_SETTINGS);\n}}\n",
     );
     let _ = write!(
-        text,
+        runtime,
         "\n/** @internal Warns once per process of each deprecated setting `settings`, raw as the wire takes them, set (ADR 0099). */\nexport function {WARN_DEPRECATED_SETTINGS}(settings: SettingsOnWire | undefined): void {{\n  warnDeprecatedOnWire(settings, DEPRECATED_SETTINGS);\n}}\n",
     );
-    Ok(text)
+    Ok(SettingsFiles { types, runtime })
 }
 
 /// The registry of the deprecated settings, by dotted wire key, with each

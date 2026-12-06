@@ -40,8 +40,8 @@ export interface FoxhoundOperationTypes {
   "sink.probe": { params: SinkProbeParams; result: SinkProbe };
 }
 
-const STABLE: EntryMarkers = { experimental: false, deprecated: undefined };
-const EXPERIMENTAL: EntryMarkers = { experimental: true, deprecated: undefined };
+const STABLE: EntryMarkers = Object.freeze({ experimental: false, deprecated: undefined });
+const EXPERIMENTAL: EntryMarkers = Object.freeze({ experimental: true, deprecated: undefined });
 
 /** The registry of Foxhound's operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */
 export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, EntryMarkers>> = {

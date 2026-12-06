@@ -5,7 +5,7 @@
 // `Session`, `Page` and `Locator`; `@goodfetch/foxhound` holds
 // `Foxhound`, `Crawl`, `Label`, `Dataset` and `CrawlContext`.
 
-export type * from "./types.ts";
+export type { HelloParams, SampleEchoParams, SampleEchoResult, SampleEchoed, SampleStorePutParams, SampleStorePutResult } from "./types.ts";
 export * from "./connection.ts";
 export * from "./operations.ts";
 export * from "./events.ts";

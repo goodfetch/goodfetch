@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use serde_json::{Map, Value, json};
 
-use super::{Field, Wire, WirePath, camel_fields, wire, with_date_types};
+use super::{Field, Wire, WirePath, camel_fields, format_path, wire, with_date_types};
 
 /// A definitions map from a JSON object.
 fn definitions(value: Value) -> Map<String, Value> {
@@ -447,5 +450,72 @@ fn every_point_in_time_is_typed_as_a_date() {
     assert_eq!(
         input["$defs"]["Seen"]["properties"]["name"].get("tsType"),
         None
+    );
+}
+
+#[test]
+fn typescript_wire_initialisms_match_protocol_naming() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdks/typescript/collie-client/src/wire.ts");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+    let marker = "const INITIALISMS = new Set([";
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing `{marker}` in {}", path.display()))
+        + marker.len();
+    let end = source[start..]
+        .find("]);")
+        .unwrap_or_else(|| panic!("unterminated `INITIALISMS` set in {}", path.display()))
+        + start;
+    let body = &source[start..end];
+    let ts_initialisms: Vec<&str> = body.split('"').skip(1).step_by(2).collect();
+
+    assert_eq!(
+        ts_initialisms,
+        goodfetch_protocol::naming::INITIALISMS,
+        "sdks/typescript/collie-client/src/wire.ts INITIALISMS drifted from goodfetch_protocol::naming::INITIALISMS"
+    );
+}
+
+#[test]
+fn compact_format_path_falls_back_to_literal_fields_when_name_differs_from_camel() {
+    let path = fields(vec![
+        field("custom_key", "explicitAlias", None),
+        field("nested_item", "nestedItem", Some(named("Nested"))),
+    ]);
+    let mut imports = BTreeSet::new();
+
+    let rendered = format_path(&path, Some(&mut imports));
+
+    assert_eq!(
+        rendered,
+        r#"{ fields: { "custom_key": "explicitAlias", "nested_item": ["nestedItem", t("Nested")] } }"#
+    );
+    assert_eq!(
+        imports.into_iter().collect::<Vec<_>>(),
+        vec!["wireType as t"]
+    );
+}
+
+#[test]
+fn compact_format_path_compacts_nested_paths_inside_open_union() {
+    let path = WirePath::Union {
+        tag: "kind".to_owned(),
+        known: vec!["pause".to_owned()],
+        path: Some(Box::new(named("Pause"))),
+        common: Some(Box::new(fields(vec![field("run_id", "runId", None)]))),
+    };
+    let mut imports = BTreeSet::new();
+
+    let rendered = format_path(&path, Some(&mut imports));
+
+    assert_eq!(
+        rendered,
+        r#"{ union: { tag: "kind", known: ["pause"], path: t("Pause"), common: f("run_id") } }"#
+    );
+    assert_eq!(
+        imports.into_iter().collect::<Vec<_>>(),
+        vec!["wireFields as f", "wireType as t"]
     );
 }

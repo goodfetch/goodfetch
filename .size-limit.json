@@ -10,6 +10,7 @@
       "!sdks/typescript/collie-client/src/fake-error.ts",
       "!sdks/typescript/collie-client/src/generated/types.ts",
       "!sdks/typescript/collie-client/src/generated/shared-types.ts",
+      "!sdks/typescript/collie-client/src/generated/settings-types.ts",
       "!sdks/typescript/collie-client/src/generated/mcp-tools.ts"
     ],
     "limit": "250 kB"

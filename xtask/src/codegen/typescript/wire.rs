@@ -586,26 +586,34 @@ fn literal(text: &str) -> String {
     Value::String(text.to_owned()).to_string()
 }
 
-/// `path` as the runtime's `WirePath` value.
-pub(super) fn path_value(path: &WirePath) -> String {
+/// `path` as a TypeScript `WirePath` expression: literal descriptors when
+/// `compact` is `None`, or `../wire.ts`'s ADR 0099 builder calls recording
+/// each needed helper import into `compact` when `Some`.
+fn format_path(path: &WirePath, mut compact: Option<&mut BTreeSet<&'static str>>) -> String {
     match path {
         WirePath::Time => literal("time"),
-        WirePath::Type(name) => format!("{{ type: {} }}", literal(name)),
-        WirePath::Fields(fields) => {
-            let fields: Vec<String> = fields
-                .iter()
-                .map(|(key, field)| {
-                    let value = match &field.path {
-                        None => literal(&field.name),
-                        Some(path) => format!("[{}, {}]", literal(&field.name), path_value(path)),
-                    };
-                    format!("{}: {value}", literal(key))
-                })
-                .collect();
-            format!("{{ fields: {{ {} }} }}", fields.join(", "))
-        }
-        WirePath::Items(path) => format!("{{ items: {} }}", path_value(path)),
-        WirePath::Values(path) => format!("{{ values: {} }}", path_value(path)),
+        WirePath::Type(name) => match compact {
+            Some(imports) => {
+                imports.insert("wireType as t");
+                format!("t({})", literal(name))
+            }
+            None => format!("{{ type: {} }}", literal(name)),
+        },
+        WirePath::Fields(fields) => format_fields(fields, compact),
+        WirePath::Items(path) => match compact {
+            Some(imports) => {
+                imports.insert("wireItems as i");
+                format!("i({})", format_path(path, Some(imports)))
+            }
+            None => format!("{{ items: {} }}", format_path(path, None)),
+        },
+        WirePath::Values(path) => match compact {
+            Some(imports) => {
+                imports.insert("wireValues as v");
+                format!("v({})", format_path(path, Some(imports)))
+            }
+            None => format!("{{ values: {} }}", format_path(path, None)),
+        },
         WirePath::Union {
             tag,
             known,
@@ -613,20 +621,63 @@ pub(super) fn path_value(path: &WirePath) -> String {
             common,
         } => {
             let known: Vec<String> = known.iter().map(|name| literal(name)).collect();
-            let entry = |name: &str, path: &Option<Box<WirePath>>| {
-                path.as_ref()
-                    .map(|path| format!(", {name}: {}", path_value(path)))
-                    .unwrap_or_default()
-            };
+            let path_text = path
+                .as_ref()
+                .map(|path| format!(", path: {}", format_path(path, compact.as_deref_mut())))
+                .unwrap_or_default();
+            let common_text = common
+                .as_ref()
+                .map(|path| format!(", common: {}", format_path(path, compact)))
+                .unwrap_or_default();
             format!(
-                "{{ union: {{ tag: {}, known: [{}]{}{} }} }}",
+                "{{ union: {{ tag: {}, known: [{}]{path_text}{common_text} }} }}",
                 literal(tag),
                 known.join(", "),
-                entry("path", path),
-                entry("common", common)
             )
         }
     }
+}
+
+/// Emits a `WirePath::Fields` map: compact `f(...)` when every field name
+/// matches ADR 0099's `camel(key)` and `compact` is `Some`, otherwise a
+/// literal `{ fields: { ... } }` object.
+fn format_fields(
+    fields: &BTreeMap<String, Field>,
+    mut compact: Option<&mut BTreeSet<&'static str>>,
+) -> String {
+    if let Some(imports) = compact.as_deref_mut()
+        && fields.iter().all(|(key, field)| camel(key) == field.name)
+    {
+        imports.insert("wireFields as f");
+        let entries: Vec<String> = fields
+            .iter()
+            .map(|(key, field)| match &field.path {
+                None => literal(key),
+                Some(path) => format!("[{}, {}]", literal(key), format_path(path, Some(imports))),
+            })
+            .collect();
+        return format!("f({})", entries.join(", "));
+    }
+    let entries: Vec<String> = fields
+        .iter()
+        .map(|(key, field)| {
+            let value = match &field.path {
+                None => literal(&field.name),
+                Some(path) => format!(
+                    "[{}, {}]",
+                    literal(&field.name),
+                    format_path(path, compact.as_deref_mut())
+                ),
+            };
+            format!("{}: {value}", literal(key))
+        })
+        .collect();
+    format!("{{ fields: {{ {} }} }}", entries.join(", "))
+}
+
+/// `path` as the runtime's `WirePath` value.
+pub(super) fn path_value(path: &WirePath) -> String {
+    format_path(path, None)
 }
 
 /// The name of `product`'s table.
@@ -640,13 +691,19 @@ fn section(
     name: &str,
     spread: Option<&str>,
     paths: &BTreeMap<String, WirePath>,
+    mut compact: Option<&mut BTreeSet<&'static str>>,
 ) {
     let _ = writeln!(text, "  {name}: {{");
     if let Some(spread) = spread {
         let _ = writeln!(text, "    ...{spread},");
     }
     for (key, path) in paths {
-        let _ = writeln!(text, "    {}: {},", literal(key), path_value(path));
+        let _ = writeln!(
+            text,
+            "    {}: {},",
+            literal(key),
+            format_path(path, compact.as_deref_mut())
+        );
     }
     text.push_str("  },\n");
 }
@@ -678,98 +735,6 @@ fn table(layer: &Layer) -> Result<Wire> {
     )
 }
 
-/// `path` as a compact builder call using `../wire.ts`'s ADR 0099 helpers,
-/// recording each helper import in `imports`.
-fn compact_path_value(path: &WirePath, imports: &mut BTreeSet<&'static str>) -> String {
-    match path {
-        WirePath::Time => literal("time"),
-        WirePath::Type(name) => {
-            imports.insert("wireType as t");
-            format!("t({})", literal(name))
-        }
-        WirePath::Fields(fields) => {
-            if fields.iter().all(|(key, field)| camel(key) == field.name) {
-                imports.insert("wireFields as f");
-                let entries: Vec<String> = fields
-                    .iter()
-                    .map(|(key, field)| match &field.path {
-                        None => literal(key),
-                        Some(path) => {
-                            format!("[{}, {}]", literal(key), compact_path_value(path, imports))
-                        }
-                    })
-                    .collect();
-                format!("f({})", entries.join(", "))
-            } else {
-                let entries: Vec<String> = fields
-                    .iter()
-                    .map(|(key, field)| {
-                        let value = match &field.path {
-                            None => literal(&field.name),
-                            Some(path) => {
-                                format!(
-                                    "[{}, {}]",
-                                    literal(&field.name),
-                                    compact_path_value(path, imports)
-                                )
-                            }
-                        };
-                        format!("{}: {value}", literal(key))
-                    })
-                    .collect();
-                format!("{{ fields: {{ {} }} }}", entries.join(", "))
-            }
-        }
-        WirePath::Items(path) => {
-            imports.insert("wireItems as i");
-            format!("i({})", compact_path_value(path, imports))
-        }
-        WirePath::Values(path) => {
-            imports.insert("wireValues as v");
-            format!("v({})", compact_path_value(path, imports))
-        }
-        WirePath::Union {
-            tag,
-            known,
-            path,
-            common,
-        } => {
-            let known: Vec<String> = known.iter().map(|name| literal(name)).collect();
-            let mut entry = |name: &str, path: &Option<Box<WirePath>>| {
-                path.as_ref()
-                    .map(|path| format!(", {name}: {}", compact_path_value(path, imports)))
-                    .unwrap_or_default()
-            };
-            let path_text = entry("path", path);
-            let common_text = entry("common", common);
-            format!(
-                "{{ union: {{ tag: {}, known: [{}]{path_text}{common_text} }} }}",
-                literal(tag),
-                known.join(", "),
-            )
-        }
-    }
-}
-
-/// One compact section of Collie's wire table, each entry by its literal key.
-fn compact_section(
-    text: &mut String,
-    name: &str,
-    paths: &BTreeMap<String, WirePath>,
-    imports: &mut BTreeSet<&'static str>,
-) {
-    let _ = writeln!(text, "  {name}: {{");
-    for (key, path) in paths {
-        let _ = writeln!(
-            text,
-            "    {}: {},",
-            literal(key),
-            compact_path_value(path, imports)
-        );
-    }
-    text.push_str("  },\n");
-}
-
 /// The layer's `wire.ts`: Collie's table, or Foxhound's, which adds its
 /// own types to Collie's.
 pub(super) fn file(layer: &Layer) -> Result<String> {
@@ -782,69 +747,49 @@ pub(super) fn file(layer: &Layer) -> Result<String> {
     if names.is_empty() {
         names.push("never".to_owned());
     }
-    if layer.product == Product::Collie {
-        let mut imports = BTreeSet::from(["type Wire"]);
-        let mut body = String::new();
-        let _ = writeln!(
-            body,
-            "/** The names of the types {product}'s table holds. */\nexport type {product}WireType =\n  | {};\n",
-            names.join("\n  | ")
-        );
-        let _ = writeln!(
-            body,
-            "/** Where {product}'s types, operation params and results and event payloads hold fields the engine names otherwise, and points in time, which a program reads as `Date`s (ADRs 0092 and 0099). */"
-        );
-        let _ = writeln!(
-            body,
-            "export const {}: Wire<keyof {product}OperationTypes & string, keyof {product}EventPayloads & string, {product}WireType> = {{",
-            table_name(layer.product)
-        );
-        compact_section(&mut body, "types", &table.types, &mut imports);
-        compact_section(&mut body, "params", &table.params, &mut imports);
-        compact_section(&mut body, "results", &table.results, &mut imports);
-        compact_section(&mut body, "events", &table.events, &mut imports);
-        body.push_str("};\n");
-        let imports: Vec<&str> = imports.into_iter().collect();
-        let mut text = format!("{HEADER}\n");
-        let _ = writeln!(
-            text,
-            "import {{ {} }} from \"../wire.ts\";",
-            imports.join(", ")
-        );
-        let _ = writeln!(
-            text,
-            "import type {{ {product}EventPayloads }} from \"./events.ts\";\nimport type {{ {product}OperationTypes }} from \"./operations.ts\";\n"
-        );
-        text.push_str(&body);
-        return Ok(text);
-    }
-    let mut text = format!("{HEADER}\n");
-    text.push_str(
-        "import { collieWire, type CollieWireType, type Wire } from \"@goodfetch/collie-client/runtime\";\n",
-    );
+    let mut compact = (layer.product == Product::Collie).then(|| BTreeSet::from(["type Wire"]));
+    let spread = (layer.product == Product::Foxhound).then_some("collieWire.types");
+    let mut body = String::new();
     let _ = writeln!(
-        text,
-        "import type {{ {product}EventPayloads }} from \"./events.ts\";\nimport type {{ {product}OperationTypes }} from \"./operations.ts\";\n"
-    );
-    let _ = writeln!(
-        text,
+        body,
         "/** The names of the types {product}'s table holds. */\nexport type {product}WireType =\n  | {};\n",
         names.join("\n  | ")
     );
     let _ = writeln!(
-        text,
+        body,
         "/** Where {product}'s types, operation params and results and event payloads hold fields the engine names otherwise, and points in time, which a program reads as `Date`s (ADRs 0092 and 0099). */"
     );
     let _ = writeln!(
-        text,
+        body,
         "export const {}: Wire<keyof {product}OperationTypes & string, keyof {product}EventPayloads & string, {product}WireType> = {{",
         table_name(layer.product)
     );
-    section(&mut text, "types", Some("collieWire.types"), &table.types);
-    section(&mut text, "params", None, &table.params);
-    section(&mut text, "results", None, &table.results);
-    section(&mut text, "events", None, &table.events);
-    text.push_str("};\n");
+    section(&mut body, "types", spread, &table.types, compact.as_mut());
+    section(&mut body, "params", None, &table.params, compact.as_mut());
+    section(&mut body, "results", None, &table.results, compact.as_mut());
+    section(&mut body, "events", None, &table.events, compact.as_mut());
+    body.push_str("};\n");
+    let mut text = format!("{HEADER}\n");
+    match compact {
+        Some(imports) => {
+            let imports: Vec<&str> = imports.into_iter().collect();
+            let _ = writeln!(
+                text,
+                "import {{ {} }} from \"../wire.ts\";",
+                imports.join(", ")
+            );
+        }
+        None => {
+            text.push_str(
+                "import { collieWire, type CollieWireType, type Wire } from \"@goodfetch/collie-client/runtime\";\n",
+            );
+        }
+    }
+    let _ = writeln!(
+        text,
+        "import type {{ {product}EventPayloads }} from \"./events.ts\";\nimport type {{ {product}OperationTypes }} from \"./operations.ts\";\n"
+    );
+    text.push_str(&body);
     Ok(text)
 }
 

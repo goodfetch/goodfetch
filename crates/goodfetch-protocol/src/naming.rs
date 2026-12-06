@@ -11,7 +11,7 @@ use crate::catalog::Event;
 use crate::connection::Form;
 
 /// ADR 0099's closed list of initialisms.
-const INITIALISMS: [&str; 16] = [
+pub const INITIALISMS: [&str; 16] = [
     "ai", "api", "cdp", "css", "dom", "html", "http", "https", "js", "json", "mcp", "ok", "pdf",
     "uri", "url", "xml",
 ];

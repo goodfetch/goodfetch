@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{foxhound_settings_module, scope_type, settings_module};
+use super::{foxhound_settings_files, scope_type, settings_files};
 use crate::codegen::layer::Setting;
 
 fn setting(name: &str, value: Value, clearable: bool, scopes: &[&str]) -> Setting {
@@ -56,9 +56,9 @@ fn each_scope_types_the_settings_it_sets_by_their_camel_case_segments() {
         ),
     ];
 
-    let module = settings_module(&settings).unwrap();
+    let files = settings_files(&settings).unwrap();
 
-    let page = interface(&module, "PageSettings");
+    let page = interface(&files.types, "PageSettings");
     assert!(
         page.contains("readonly extractor?: \"dom_smoothie\" | \"trafilatura\";"),
         "{page}"
@@ -67,27 +67,41 @@ fn each_scope_types_the_settings_it_sets_by_their_camel_case_segments() {
         !page.contains("proxy") && !page.contains("timeout"),
         "{page}"
     );
-    let session = interface(&module, "SessionSettings");
+    let session = interface(&files.types, "SessionSettings");
     assert!(
         session.contains("readonly baseURL?: string | null;"),
         "{session}"
     );
     assert!(!session.contains("timeout"), "{session}");
-    let run = interface(&module, "RunSettings");
+    let run = interface(&files.types, "RunSettings");
     assert!(run.contains("readonly navigation?: number;"), "{run}");
     assert!(
         ["Settings", "RunSettings", "SessionSettings", "PageSettings"]
             .iter()
-            .all(|name| !interface(&module, name).contains("trustedCas")),
-        "{module}"
+            .all(|name| !interface(&files.types, name).contains("trustedCas")),
+        "{}",
+        files.types
     );
     assert!(
-        module.contains("tls: [\"tls\", {\n    trustedCas: \"trusted_cas\",\n  }],"),
-        "{module}"
+        files
+            .runtime
+            .contains("export type * from \"./settings-types.ts\";"),
+        "{}",
+        files.runtime
     );
     assert!(
-        module.contains("proxy: [\"proxy\", {\n    baseURL: \"base_url\",\n  }],"),
-        "{module}"
+        files
+            .runtime
+            .contains("tls: [\"tls\", {\n    trustedCas: \"trusted_cas\",\n  }],"),
+        "{}",
+        files.runtime
+    );
+    assert!(
+        files
+            .runtime
+            .contains("proxy: [\"proxy\", {\n    baseURL: \"base_url\",\n  }],"),
+        "{}",
+        files.runtime
     );
 }
 
@@ -112,11 +126,12 @@ fn a_value_schema_types_its_objects_lists_and_alternatives() {
         &["connection", "run"],
     )];
 
-    let module = settings_module(&settings).unwrap();
+    let files = settings_files(&settings).unwrap();
 
     assert!(
-        module.contains("readonly providers?: { readonly [key: string]: { readonly kinds?: readonly (\"a\" | \"b\")[]; readonly price?: number | \"free\"; readonly url: string } };"),
-        "{module}"
+        files.types.contains("readonly providers?: { readonly [key: string]: { readonly kinds?: readonly (\"a\" | \"b\")[]; readonly price?: number | \"free\"; readonly url: string } };"),
+        "{}",
+        files.types
     );
 }
 
@@ -129,7 +144,7 @@ fn a_value_schema_keyword_without_a_typescript_form_is_refused() {
         &["run"],
     )];
 
-    let error = settings_module(&settings).unwrap_err();
+    let error = settings_files(&settings).unwrap_err();
 
     assert!(format!("{error:#}").contains("`$ref`"), "{error:#}");
 }
@@ -169,9 +184,9 @@ fn a_crawl_types_collie_and_foxhound_run_settings_and_a_label_only_its_own() {
         ),
     ];
 
-    let module = foxhound_settings_module(&settings).unwrap();
+    let files = foxhound_settings_files(&settings).unwrap();
 
-    let crawl = interface(&module, "CrawlSettings");
+    let crawl = interface(&files.types, "CrawlSettings");
     for typed in [
         "readonly tier?:",
         "readonly concurrency?: number;",
@@ -180,7 +195,7 @@ fn a_crawl_types_collie_and_foxhound_run_settings_and_a_label_only_its_own() {
     ] {
         assert!(crawl.contains(typed), "{typed} in {crawl}");
     }
-    let label = interface(&module, "LabelSettings");
+    let label = interface(&files.types, "LabelSettings");
     assert!(
         label.contains("readonly tier?: \"auto\" | \"http\" | \"browser\";")
             && label.contains("readonly extractor?:"),
@@ -191,10 +206,24 @@ fn a_crawl_types_collie_and_foxhound_run_settings_and_a_label_only_its_own() {
         "{label}"
     );
     assert!(
-        module.contains("from \"@goodfetch/collie-client/runtime\";"),
-        "{module}"
+        files
+            .runtime
+            .contains("from \"@goodfetch/collie-client/runtime\";"),
+        "{}",
+        files.runtime
     );
-    assert!(!module.contains("interface RunSettings"), "{module}");
+    assert!(
+        files
+            .runtime
+            .contains("export type * from \"./settings-types.ts\";"),
+        "{}",
+        files.runtime
+    );
+    assert!(
+        !files.types.contains("interface RunSettings"),
+        "{}",
+        files.types
+    );
 }
 
 #[test]
@@ -214,10 +243,10 @@ fn foxhounds_connect_types_its_connection_settings_and_sends_every_scopes_by_the
         ),
     ];
 
-    let module = foxhound_settings_module(&settings).unwrap();
+    let files = foxhound_settings_files(&settings).unwrap();
 
-    let connection = interface(&module, "FoxhoundSettings");
-    let crawl = interface(&module, "CrawlSettings");
+    let connection = interface(&files.types, "FoxhoundSettings");
+    let crawl = interface(&files.types, "CrawlSettings");
     assert!(
         connection.contains("readonly run?: number | null;")
             && connection.contains("readonly maxDepth?: number;"),
@@ -225,8 +254,11 @@ fn foxhounds_connect_types_its_connection_settings_and_sends_every_scopes_by_the
     );
     assert!(!crawl.contains("readonly run?:"), "{crawl}");
     assert!(
-        module.contains("settingsOnWire(settings: FoxhoundSettings | undefined)"),
-        "{module}"
+        files
+            .runtime
+            .contains("settingsOnWire(settings: FoxhoundSettings | undefined)"),
+        "{}",
+        files.runtime
     );
 }
 
@@ -251,19 +283,25 @@ fn a_value_names_its_declared_fields_in_camel_case_and_the_spelling_sends_them_b
         setting("session.name", json!({ "type": "string" }), false, &["run"]),
     ];
 
-    let module = settings_module(&settings).unwrap();
+    let files = settings_files(&settings).unwrap();
 
     assert!(
-        module.contains("readonly pageCheck?: { readonly headers?: { readonly [key: string]: string }; readonly loginPage?: string | null } | null;"),
-        "{module}"
+        files.types.contains("readonly pageCheck?: { readonly headers?: { readonly [key: string]: string }; readonly loginPage?: string | null } | null;"),
+        "{}",
+        files.types
     );
     assert!(
-        module.contains(
+        files.runtime.contains(
             "pageCheck: { setting: \"page_check\", value: { fields: { \"login_page\": \"loginPage\" } } },"
         ),
-        "{module}"
+        "{}",
+        files.runtime
     );
-    assert!(module.contains("name: \"name\","), "{module}");
+    assert!(
+        files.runtime.contains("name: \"name\","),
+        "{}",
+        files.runtime
+    );
 }
 
 #[test]
@@ -281,7 +319,7 @@ fn two_fields_of_a_value_that_spell_one_name_are_refused() {
         &["run"],
     )];
 
-    let error = settings_module(&settings).unwrap_err();
+    let error = settings_files(&settings).unwrap_err();
 
     assert!(format!("{error:#}").contains("loginPage"), "{error:#}");
 }
@@ -302,23 +340,28 @@ fn a_deprecated_setting_carries_its_deprecation_in_its_tsdoc_and_the_walkers_reg
     });
     let text = "Since 0.1, removed no earlier than 1.0: use `timeout.navigation` instead. Gone.";
 
-    let module = settings_module(&[old]).unwrap();
+    let files = settings_files(&[old]).unwrap();
 
     assert!(
-        interface(&module, "RunSettings").contains(&format!(
+        interface(&files.types, "RunSettings").contains(&format!(
             "     * `timeout.wait`.\n     *\n     * @deprecated {text}\n     */\n    readonly wait?: number;"
         )),
-        "{module}"
+        "{}",
+        files.types
     );
     assert!(
-        module.contains(&format!(
+        files.runtime.contains(&format!(
             "const DEPRECATED_SETTINGS: DeprecatedSettings = new Map([\n  [\"timeout.wait\", {text:?}],\n]);"
         )),
-        "{module}"
+        "{}",
+        files.runtime
     );
     assert!(
-        module.contains("return onWire(settings, SPELLING, DEPRECATED_SETTINGS);"),
-        "{module}"
+        files
+            .runtime
+            .contains("return onWire(settings, SPELLING, DEPRECATED_SETTINGS);"),
+        "{}",
+        files.runtime
     );
 }
 
@@ -334,9 +377,10 @@ fn settings_module_accepts_personal_data_keyword() {
         false,
         &["run"],
     )];
-    let module = settings_module(&settings).unwrap();
+    let files = settings_files(&settings).unwrap();
     assert!(
-        interface(&module, "RunSettings").contains("readonly email?: string;"),
-        "{module}"
+        interface(&files.types, "RunSettings").contains("readonly email?: string;"),
+        "{}",
+        files.types
     );
 }

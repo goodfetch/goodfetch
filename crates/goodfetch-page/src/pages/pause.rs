@@ -170,6 +170,7 @@ impl CompiledUntil {
                     }),
                     form,
                     owner: &page.owner,
+                    test_id_attribute: &page.test_id_attribute,
                 };
                 guard::wait(&page.driver, wait, &page.clock).await.is_ok()
             }
@@ -202,6 +203,7 @@ impl CompiledUntil {
                     window: None,
                     form,
                     owner: &page.owner,
+                    test_id_attribute: &page.test_id_attribute,
                 };
                 guard::wait(&page.driver, wait, &page.clock).await?;
                 Ok(())

@@ -527,7 +527,9 @@ pub trait BrowserPages: Send + Sync {
     /// `page_id` (ADR 0019), with `argument`; when `cosmetic` is
     /// [`CosmeticSelectors::Include`] and `argument` is an object, the engine
     /// sets `cosmetic` to the selectors of the cosmetic rules the page's live
-    /// hiding applies now (ADR 0047), empty without live hiding, and when
+    /// hiding applies now (ADR 0047), empty without live hiding, and supplies
+    /// `test_id_attribute` from the page's `locator.test_id_attribute` when
+    /// non-default and not already set in `argument`; when
     /// [`CosmeticSelectors::Omit`] no cosmetic selectors are read or attached.
     /// Answers its value, none when its document went or the function threw.
     /// A failure raises the code of the operation `operation`.

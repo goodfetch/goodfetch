@@ -195,6 +195,12 @@ max_viewers = 4
 [settings.content]
 extractor = "dom_smoothie"
 
+[settings.locator]
+test_id_attribute = "example"
+
+[settings.action]
+force = true
+
 [settings.extraction]
 removal_share = "estimate"
 readability = "retry"
@@ -825,6 +831,12 @@ max_viewers = 4
 
 [lock.content]
 extractor = "dom_smoothie"
+
+[lock.locator]
+test_id_attribute = "example"
+
+[lock.action]
+force = true
 
 [lock.extraction]
 removal_share = "estimate"

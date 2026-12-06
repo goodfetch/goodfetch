@@ -8,6 +8,16 @@ from datetime import timedelta
 from typing import Final, Literal, NotRequired, TypedDict
 
 
+class ConnectionActionSettings(TypedDict):
+    """The `action` settings of `Settings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
+
+
 class ConnectionAdmissionSettings(TypedDict):
     """The `admission` settings of `Settings`."""
 
@@ -789,6 +799,16 @@ class ConnectionLiveViewSettings(TypedDict):
     """Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
 
     `live_view.hiding`.
+    """
+
+
+class ConnectionLocatorSettings(TypedDict):
+    """The `locator` settings of `Settings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
     """
 
 
@@ -1748,6 +1768,8 @@ class Settings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[ConnectionActionSettings]
+
     admission: NotRequired[ConnectionAdmissionSettings]
 
     browser: NotRequired[ConnectionBrowserSettings]
@@ -1794,6 +1816,8 @@ class Settings(TypedDict):
 
     live_view: NotRequired[ConnectionLiveViewSettings]
 
+    locator: NotRequired[ConnectionLocatorSettings]
+
     network: NotRequired[ConnectionNetworkSettings]
 
     plugins: NotRequired[Mapping[str, PluginsEntry]]
@@ -1831,6 +1855,16 @@ class Settings(TypedDict):
     tls: NotRequired[ConnectionTlsSettings]
 
     wall: NotRequired[ConnectionWallSettings]
+
+
+class RunActionSettings(TypedDict):
+    """The `action` settings of `RunSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class RunAdmissionSettings(TypedDict):
@@ -2374,6 +2408,16 @@ class RunLiveViewSettings(TypedDict):
     """Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
 
     `live_view.hiding`.
+    """
+
+
+class RunLocatorSettings(TypedDict):
+    """The `locator` settings of `RunSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
     """
 
 
@@ -2990,6 +3034,8 @@ class RunSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[RunActionSettings]
+
     admission: NotRequired[RunAdmissionSettings]
 
     browser: NotRequired[RunBrowserSettings]
@@ -3034,6 +3080,8 @@ class RunSettings(TypedDict):
 
     live_view: NotRequired[RunLiveViewSettings]
 
+    locator: NotRequired[RunLocatorSettings]
+
     network: NotRequired[RunNetworkSettings]
 
     plugins: NotRequired[Mapping[str, PluginsEntry]]
@@ -3071,6 +3119,16 @@ class RunSettings(TypedDict):
     tls: NotRequired[RunTlsSettings]
 
     wall: NotRequired[RunWallSettings]
+
+
+class SessionActionSettings(TypedDict):
+    """The `action` settings of `SessionSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class SessionBrowserSettings(TypedDict):
@@ -3242,6 +3300,16 @@ class SessionLiveViewSettings(TypedDict):
     """Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
 
     `live_view.hiding`.
+    """
+
+
+class SessionLocatorSettings(TypedDict):
+    """The `locator` settings of `SessionSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
     """
 
 
@@ -3422,6 +3490,8 @@ class SessionSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[SessionActionSettings]
+
     browser: NotRequired[SessionBrowserSettings]
 
     code_sources: NotRequired[Mapping[str, CodeSourcesEntry]]
@@ -3442,6 +3512,8 @@ class SessionSettings(TypedDict):
 
     live_view: NotRequired[SessionLiveViewSettings]
 
+    locator: NotRequired[SessionLocatorSettings]
+
     network: NotRequired[SessionNetworkSettings]
 
     proxy: NotRequired[SessionProxySettings]
@@ -3451,6 +3523,16 @@ class SessionSettings(TypedDict):
     session: NotRequired[SessionSessionSettings]
 
     stealth: NotRequired[SessionStealthSettings]
+
+
+class PageActionSettings(TypedDict):
+    """The `action` settings of `PageSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class PageContentSettings(TypedDict):
@@ -3463,6 +3545,16 @@ class PageContentSettings(TypedDict):
     """
 
 
+class PageLocatorSettings(TypedDict):
+    """The `locator` settings of `PageSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class PageSettings(TypedDict):
     """The settings opening a page takes, over its Session's and its Run's (ADR 0083).
 
@@ -3470,7 +3562,11 @@ class PageSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[PageActionSettings]
+
     content: NotRequired[PageContentSettings]
+
+    locator: NotRequired[PageLocatorSettings]
 
 
 DEPRECATED_SETTINGS: Final[Mapping[str, str]] = {

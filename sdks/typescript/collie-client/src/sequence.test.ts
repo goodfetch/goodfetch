@@ -2,7 +2,7 @@
 // credits granted and sends notifications as the engine does: it subscribes
 // when made, reads in order, and leaving it any way (`break`, `return()`,
 // `close()`, `Symbol.dispose`) cancels its stream at once.
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 import type { Stream } from "./client-connection.ts";
 import type { ChannelOpenOptions } from "./rpc.ts";
 import { Sequence } from "./sequence.ts";
@@ -36,6 +36,9 @@ function sequenced(
     credits: 4,
     regrant: 2,
     signal,
+  });
+  onTestFinished(() => {
+    sequence.close();
   });
   return {
     sequence,

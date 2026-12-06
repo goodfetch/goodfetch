@@ -49,6 +49,7 @@ describe("serveStatic", { tags: ["hermetic"] }, () => {
     const server = await served();
 
     const response = await fetch(new URL(path ?? "", server.url));
+    await response.body?.cancel();
 
     expect(response.status).toBe(404);
   });
@@ -57,6 +58,7 @@ describe("serveStatic", { tags: ["hermetic"] }, () => {
     const server = await served();
 
     const response = await fetch(new URL("missing/", server.url));
+    await response.body?.cancel();
 
     expect(response.status).toBe(404);
   });

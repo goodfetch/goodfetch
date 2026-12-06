@@ -198,8 +198,13 @@ describe("a program's crawls on an Attached engine", { tags: ["browser"] }, () =
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const first = await Foxhound.connect({ env });
       // Its handler never answers, so the connection closes with both books pending.
-      await startBooks(first, isbn, async () => new Promise<void>(() => undefined));
-      await first.close();
+      const { promise: stalled, resolve: release } = Promise.withResolvers<void>();
+      try {
+        await startBooks(first, isbn, async () => stalled);
+        await first.close();
+      } finally {
+        release();
+      }
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const second = await Foxhound.connect({ env });
       const refused = await startBooks(second, required, async () => undefined).catch(

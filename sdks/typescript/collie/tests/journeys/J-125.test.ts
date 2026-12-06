@@ -208,7 +208,7 @@ test(
 
     try {
       await run.step(STEP_START, async () => {
-        const cert = createSelfSignedCert(run.testEnv.folder);
+        const cert = await createSelfSignedCert(run.testEnv.folder);
         certPem = cert.certPem;
         setDefaultCACertificates([...defaultCAs, certPem]);
 

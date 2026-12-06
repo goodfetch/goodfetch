@@ -1,6 +1,7 @@
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { generateKeyPair, randomBytes, sign } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 function derLength(length: number): Buffer {
   if (length < 0x80) {
@@ -49,12 +50,14 @@ function toPem(label: string, der: Buffer): string {
 }
 
 /** Generates a self-signed EC P-256 X.509v3 cert for localhost / 127.0.0.1 in pure Node. */
-export function createSelfSignedCert(folder: string): {
+export async function createSelfSignedCert(folder: string): Promise<{
   readonly certFile: string;
   readonly keyFile: string;
   readonly certPem: string;
-} {
-  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+}> {
+  const { publicKey, privateKey } = await promisify(generateKeyPair)("ec", {
+    namedCurve: "prime256v1",
+  });
   const spki = publicKey.export({ format: "der", type: "spki" });
   const keyPem = privateKey.export({ format: "pem", type: "pkcs8" });
 

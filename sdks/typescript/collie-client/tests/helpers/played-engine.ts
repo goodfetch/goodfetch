@@ -33,6 +33,9 @@ export function playedEngine(): PlayedEngine {
     start(controller) {
       engine = controller;
     },
+    cancel() {
+      closed = true;
+    },
   });
   const closeEngine = (): void => {
     if (!closed) {

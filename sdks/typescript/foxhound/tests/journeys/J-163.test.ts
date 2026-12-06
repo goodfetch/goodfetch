@@ -85,15 +85,14 @@ test(
     const shelf = crawl.label("shelf");
     const items = crawl.dataset<ShelfItem>("items", { key: ["id"] });
 
-    let gatingRetry = false;
-    let retryEntered = Promise.withResolvers<void>();
-    let releaseRetry = Promise.withResolvers<void>();
+    let retryGate: { readonly entered: () => void; readonly release: Promise<void> } | undefined;
 
     crawl.handle(shelf, async (context) => {
-      if (gatingRetry) {
-        gatingRetry = false;
-        retryEntered.resolve();
-        await releaseRetry.promise;
+      if (retryGate !== undefined) {
+        const gate = retryGate;
+        retryGate = undefined;
+        gate.entered();
+        await gate.release;
       }
       const { values } = await context.page.read({
         ids: { list: { locator: { kind: "css", selector: "article .id" } } },
@@ -169,20 +168,21 @@ test(
         "Call `retryFailed()` once the incident has cleared and read the re-admitted count, the new outcomes and the Dataset's Records as the Run returns to `running` and finishes",
         async () => {
           if (crawlRun === undefined) throw new Error("crawl not started");
-          retryEntered = Promise.withResolvers<void>();
-          releaseRetry = Promise.withResolvers<void>();
-          gatingRetry = true;
-          firstReadmitted = await crawlRun.retryFailed({
-            settings: settingsFor(provingGround, 1),
-          });
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          retryGate = { entered: entered.resolve, release: release.promise };
           try {
-            await retryEntered.promise;
+            firstReadmitted = await crawlRun.retryFailed({
+              settings: settingsFor(provingGround, 1),
+            });
+            await entered.promise;
             for await (const progress of crawlRun.progress()) {
               runningLifecycle = progress.lifecycle;
               break;
             }
           } finally {
-            releaseRetry.resolve();
+            retryGate = undefined;
+            release.resolve();
           }
           const report = await crawlRun.finish();
           afterRetryLifecycle = report.lifecycle;

@@ -2,6 +2,7 @@
 
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
+import { wireOperationNames } from "../wire.ts";
 import type { SampleEchoParams, SampleEchoResult } from "./types.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -17,9 +18,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
 };
 
 /** The name of each of Collie's operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */
-export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, string>> = {
-  "sample.echo": "sample.echo",
-};
+export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, string>> = wireOperationNames(collieOperations);
 
 /** The class of each of Collie's operations (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079). */
 export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes, "read" | "idempotent_write" | "effect">> = {

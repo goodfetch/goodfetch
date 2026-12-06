@@ -84,9 +84,9 @@ function keysOfSettingsInterface(fileUrl: URL, interfaceName: string): Map<strin
   return found;
 }
 
-const FOXHOUND_SETTINGS_FILE = new URL("./generated/settings.ts", import.meta.url);
+const FOXHOUND_SETTINGS_FILE = new URL("./generated/settings-types.ts", import.meta.url);
 const COLLIE_SETTINGS_FILE = new URL(
-  "../../collie-client/src/generated/settings.ts",
+  "../../collie-client/src/generated/settings-types.ts",
   import.meta.url,
 );
 

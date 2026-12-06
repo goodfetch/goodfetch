@@ -7,36 +7,9 @@ import {
   type Spelling,
   warnDeprecatedOnWire,
 } from "@goodfetch/collie-client/runtime";
+import type { FoxhoundSettings } from "./settings-types.ts";
 
-/**
- * The settings `Foxhound.connect()` takes, Collie's and Foxhound's, which every Run it starts inherits (ADR 0083).
- *
- * A key left out inherits, `null` clears a setting that can be cleared,
- * and a value sets it; the program needs `exactOptionalPropertyTypes`, so
- * that `undefined` is never a value.
- */
-export interface FoxhoundSettings {
-}
-
-/**
- * The settings starting a crawl takes, Collie's and Foxhound's, which its Labels and requests inherit (ADRs 0083 and 0093).
- *
- * A key left out inherits, `null` clears a setting that can be cleared,
- * and a value sets it; the program needs `exactOptionalPropertyTypes`, so
- * that `undefined` is never a value.
- */
-export interface CrawlSettings {
-}
-
-/**
- * The settings a crawl's Label takes, over its Run's, which its requests inherit (ADR 0093); a Label is refused every other key.
- *
- * A key left out inherits, `null` clears a setting that can be cleared,
- * and a value sets it; the program needs `exactOptionalPropertyTypes`, so
- * that `undefined` is never a value.
- */
-export interface LabelSettings {
-}
+export type * from "./settings-types.ts";
 
 /**
  * Each segment's wire spelling, by its camelCase one: every setting's,

@@ -1,7 +1,8 @@
 // The Channel over a transport the test plays the engine's side of: what it
 // writes, the replies it reads in any order, and how a call that cannot be
 // sent fails alone.
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { getEventListeners } from "node:events";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { isRecord } from "./framing.ts";
 import {
   CallCancelledError,
@@ -11,7 +12,13 @@ import {
   RunNotFoundError,
 } from "./generated/index.ts";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
-import { Channel, type ChannelOwner, type ChannelRelinking, type TransportEnd } from "./rpc.ts";
+import {
+  Channel,
+  type ChannelBounds,
+  type ChannelOwner,
+  type ChannelRelinking,
+  type TransportEnd,
+} from "./rpc.ts";
 
 const owner: ChannelOwner = {
   operationNames: {},
@@ -34,10 +41,20 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("the call succeeded");
 }
 
+/** Opens a Channel over `engine` and ends both when the test finishes. */
+function openedChannel(engine: PlayedEngine, bounds?: ChannelBounds): Channel {
+  const channel = new Channel(engine.transport, owner, bounds);
+  onTestFinished(async () => {
+    engine.end();
+    await channel.ended;
+  });
+  return channel;
+}
+
 describe("a Channel", () => {
   test("fails a call whose params cannot be encoded, and leaves nothing to cancel", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
 
     const error = await failure(channel.call("run.start", { tags: [1n] }));
     channel.cancelAll(new CallCancelledError("the call's Connection was closed"));
@@ -51,7 +68,7 @@ describe("a Channel", () => {
 
   test("answers each of 50 calls in flight by its id, whatever order the replies come in", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
     const calls = Array.from({ length: 50 }, (_, index) => channel.call("sample.echo", { index }));
     await settled();
 
@@ -65,7 +82,7 @@ describe("a Channel", () => {
 
   test("fails a call in flight with the error its cancellation gives, and tells the engine", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
     const call = failure(channel.call("run.abort", { run_id: "nightly" }));
     await engine.next();
 
@@ -82,7 +99,7 @@ describe("a Channel", () => {
 
   test("fails a call in flight with its owner's error once the engine's side ends", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
     const call = failure(channel.call("run.start", {}));
     await settled();
 
@@ -96,7 +113,7 @@ describe("a Channel", () => {
     { tags: ["error:connection_overloaded"] },
     async () => {
       const engine = playedEngine();
-      const channel = new Channel(engine.transport, owner, { maxPendingCalls: 2 });
+      const channel = openedChannel(engine, { maxPendingCalls: 2 });
       const earlier = [channel.call("sample.echo", {}), channel.call("sample.echo", {})];
 
       const error = await failure(channel.call("sample.echo", {}));
@@ -125,15 +142,24 @@ describe("a Channel", () => {
       );
       const transport = { readable: new ReadableStream<Uint8Array>(), writable };
       const channel = new Channel(transport, owner, { maxQueuedWriteBytes: 100 });
+      const pending: Promise<unknown>[] = [];
+      onTestFinished(async () => {
+        while (writes.length > 0) {
+          writes.shift()?.();
+        }
+        channel.abandon();
+        await channel.ended;
+        await Promise.all(pending);
+      });
       const text = "x".repeat(100);
 
       // One message larger than the bound is taken while nothing waits, or it could never be sent.
-      void channel.call("sample.echo", { text });
+      pending.push(channel.call("sample.echo", { text }).catch(() => undefined));
       const error = await failure(channel.call("sample.echo", {}));
       await settled();
       writes.shift()?.();
       await settled();
-      void channel.call("sample.echo", {});
+      pending.push(channel.call("sample.echo", {}).catch(() => undefined));
       await settled();
 
       expect(error).toMatchObject({
@@ -230,12 +256,86 @@ describe("a Channel", () => {
       ends: [{ kind: "write_failed", cause: refused }],
     });
   });
+
+  test("rejects with signal.reason, sends $/cancel, and frees listeners and slots when aborted synchronously during write", async () => {
+    const reason = new CallCancelledError("aborted during write");
+    const aborting = new AbortController();
+    const decoder = new TextDecoder();
+    const written: unknown[] = [];
+    const writable = new WritableStream<Uint8Array>({
+      write: (chunk) => {
+        const message: unknown = JSON.parse(decoder.decode(chunk).trim());
+        written.push(message);
+        if (written.length === 1) {
+          aborting.abort(reason);
+        }
+      },
+    });
+    const transport = { readable: new ReadableStream<Uint8Array>(), writable };
+    const channel = new Channel(transport, owner, { maxPendingCalls: 1 });
+    const pending: Promise<unknown>[] = [];
+    onTestFinished(async () => {
+      channel.abandon();
+      await channel.ended;
+      await Promise.all(pending);
+    });
+    // Let the WritableStream finish its start() microtask so write() runs synchronously inside open().
+    await settled();
+
+    const call = channel.call("run.start", {}, { signal: aborting.signal });
+    const outcome = await Promise.race([
+      call.then(
+        () => "resolved",
+        (error: unknown) => error,
+      ),
+      settled().then(() => "pending"),
+    ]);
+    await settled();
+    const next = channel.call("sample.echo", {}).catch((error: unknown) => error);
+    pending.push(next);
+    await settled();
+
+    expect(outcome).toBe(reason);
+    expect(getEventListeners(aborting.signal, "abort")).toHaveLength(0);
+    expect(written).toEqual([
+      { jsonrpc: "2.0", id: 0, method: "run.start", params: {} },
+      { jsonrpc: "2.0", method: "$/cancel", params: { id: 0 } },
+      { jsonrpc: "2.0", id: 1, method: "sample.echo", params: {} },
+    ]);
+  });
+
+  test("returns a rejected Promise when relinking.resends throws synchronously", async () => {
+    const engine = playedEngine();
+    const closing = new AbortController();
+    const channel = new Channel(engine.transport, owner);
+    onTestFinished(async () => {
+      closing.abort();
+      engine.end();
+      await channel.ended;
+    });
+    const boom = new Error("resends failed");
+    channel.relinkWith({
+      resends: () => {
+        throw boom;
+      },
+      within: 1_000,
+      signal: closing.signal,
+      reopen: () => Promise.reject(new Error("unreachable")),
+      greet: () => Promise.resolve(),
+      gaveUp: (cause) => new ConnectionLostError("reconnect failed", { cause }),
+    });
+
+    const caught = await channel.call("run.report", {}).catch((error: unknown) => error);
+
+    expect(caught).toBe(boom);
+    expect(engine.written).toEqual([]);
+  });
 });
 
 describe("a Channel under the engine's cap on calls in flight", () => {
   test("keeps 300 calls at most at the cap in flight, sends the rest in the order they were made, and answers them all", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
     channel.capCallsInFlight(256);
     const calls = Array.from({ length: 300 }, (_, index) => channel.call("sample.echo", { index }));
     await settled();
@@ -263,7 +363,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     { tags: ["error:deadline_exceeded"] },
     async () => {
       const engine = playedEngine();
-      const channel = new Channel(engine.transport, owner);
+      const channel = openedChannel(engine);
       channel.capCallsInFlight(1);
       const first = channel.call("sample.echo", {});
 
@@ -292,7 +392,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       const engine = playedEngine();
-      const channel = new Channel(engine.transport, owner);
+      const channel = openedChannel(engine);
       channel.capCallsInFlight(1);
       const first = channel.call("sample.echo", {});
       const queued = channel.call(
@@ -322,7 +422,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     { tags: ["error:deadline_exceeded"] },
     async () => {
       const engine = playedEngine();
-      const channel = new Channel(engine.transport, owner);
+      const channel = openedChannel(engine);
       channel.capCallsInFlight(1);
       channel.boundByTimeoutSettings([
         { key: "timeout.navigation", value: 5, layer: "user_configuration" },
@@ -354,7 +454,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       const engine = playedEngine();
-      const channel = new Channel(engine.transport, owner);
+      const channel = openedChannel(engine);
       channel.capCallsInFlight(1);
       channel.boundByTimeoutSettings([
         { key: "timeout.wait", value: null, layer: "run", origin: "settings" },
@@ -393,7 +493,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     process.on("warning", onWarning);
     try {
       const engine = playedEngine();
-      const channel = new Channel(engine.transport, owner);
+      const channel = openedChannel(engine);
       channel.capCallsInFlight(1);
       const first = channel.call("sample.echo", {});
       const thirtyDays = 30 * 24 * 60 * 60 * 1000;
@@ -425,7 +525,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
 
   test("never sends a queued call its signal aborts, and sends the next one in its place", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
     channel.capCallsInFlight(1);
     const first = channel.call("sample.echo", {});
     const aborting = new AbortController();
@@ -450,10 +550,11 @@ describe("a Channel under the engine's cap on calls in flight", () => {
 
   test("sends a queued stream's credits right after the call itself, never before", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
     channel.capCallsInFlight(1);
     const first = channel.call("sample.echo", {});
-    const { id } = channel.open("events.subscribe", {});
+    const { id, result } = channel.open("events.subscribe", {});
+    void result.catch(() => undefined);
     channel.notify("$/credit", { id, credits: 8 });
     await engine.next();
     await settled();
@@ -473,7 +574,7 @@ describe("a Channel under the engine's cap on calls in flight", () => {
 
   test("holds a sent call's place until the engine answers its $/cancel", async () => {
     const engine = playedEngine();
-    const channel = new Channel(engine.transport, owner);
+    const channel = openedChannel(engine);
     channel.capCallsInFlight(1);
     const aborting = new AbortController();
     const cancelled = failure(channel.call("sample.echo", {}, { signal: aborting.signal }));
@@ -502,10 +603,10 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     { tags: ["error:connection_overloaded"] },
     async () => {
       const engine = playedEngine();
-      const channel = new Channel(engine.transport, owner, { maxPendingCalls: 2 });
+      const channel = openedChannel(engine, { maxPendingCalls: 2 });
       channel.capCallsInFlight(1);
-      void channel.call("sample.echo", {});
-      void channel.call("sample.echo", {});
+      void channel.call("sample.echo", {}).catch(() => undefined);
+      void channel.call("sample.echo", {}).catch(() => undefined);
 
       const error = await failure(channel.call("sample.echo", {}));
       await settled();
@@ -524,11 +625,16 @@ function servingChannel(
   engine: PlayedEngine,
   served: (params: unknown, signal: AbortSignal) => Promise<unknown>,
 ): Channel {
-  return new Channel(engine.transport, {
+  const channel = new Channel(engine.transport, {
     ...owner,
     serve: (method, params, signal) =>
       method === "crawl_request.handle" ? served(params, signal) : undefined,
   });
+  onTestFinished(async () => {
+    engine.end();
+    await channel.ended;
+  });
+  return channel;
 }
 
 describe("a Channel serving the engine's requests", () => {
@@ -635,7 +741,9 @@ describe("a Channel serving the engine's requests", () => {
     const { promise: received, resolve: onSignal } = Promise.withResolvers<AbortSignal>();
     const channel = servingChannel(engine, (_params, signal) => {
       onSignal(signal);
-      return new Promise(() => undefined);
+      return new Promise((resolve) => {
+        signal.addEventListener("abort", () => resolve(undefined), { once: true });
+      });
     });
 
     engine.send({ id: 0, method: "crawl_request.handle", params: {} });
@@ -679,8 +787,16 @@ function relinkingChannel(
         cause,
       }),
   };
+  const allLinks = [first, ...links];
   const channel = new Channel(first.transport, owner);
   channel.relinkWith(relinking);
+  onTestFinished(async () => {
+    closing.abort();
+    for (const link of allLinks) {
+      link.end();
+    }
+    await channel.ended;
+  });
   return { channel, reopened: () => reopened, closing };
 }
 
@@ -818,6 +934,7 @@ describe("a Channel that reconnects after its link dropped", () => {
           resume: () => ({ params: { after: { engine_instance: "a", position: 2 } }, credits: 14 }),
         },
       );
+      void stream.result.catch(() => undefined);
       channel.notify("$/credit", { id: stream.id, credits: 16 });
       await settled();
 
@@ -936,6 +1053,47 @@ describe("a Channel that reconnects after its link dropped", () => {
         expect.objectContaining({ ...held, operation: "run.report" }),
         expect.objectContaining({ ...held, operation: "run.list" }),
       ]);
+    },
+  );
+
+  test(
+    "detaches its abort listener from the reopen attempt signal once a new link is greeted",
+    { tags: ["story:11-6"] },
+    async () => {
+      const [first, second] = [playedEngine(), playedEngine()];
+      const closing = new AbortController();
+      let attemptSignal: AbortSignal | undefined;
+      const channel = new Channel(first.transport, owner);
+      channel.relinkWith({
+        resends: () => true,
+        within: 30_000,
+        signal: closing.signal,
+        reopen: (signal) => {
+          attemptSignal = signal;
+          return Promise.resolve(second.transport);
+        },
+        greet: async (call) => {
+          await call("hello", { protocol_version: "1" });
+        },
+        gaveUp: (cause) => new ConnectionLostError("reconnect failed", { cause }),
+      });
+
+      try {
+        first.end();
+        await vi.advanceTimersByTimeAsync(250);
+        await settled();
+        answerHello(second);
+        await settled();
+
+        if (attemptSignal === undefined) {
+          throw new Error("expected reopen to receive an AbortSignal");
+        }
+        expect(getEventListeners(attemptSignal, "abort")).toHaveLength(0);
+      } finally {
+        closing.abort();
+        second.end();
+        await channel.ended;
+      }
     },
   );
 });

@@ -4,10 +4,11 @@
 // refused token and protocol version errors, S2 fail-closed webhook trigger
 // verification + idempotent re-subscribe + single-fire dedup, and `n8n-scanner`.
 import { execFileSync } from "node:child_process";
-import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, createHmac, generateKeyPair, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   GoodfetchCollie,
   GoodfetchCollieApi,
@@ -576,7 +577,7 @@ describe("@goodfetch/n8n-nodes-collie", () => {
       ).toBe(false);
 
       // v2a Ed25519 signature verifies with matching endpoint and fails closed without endpoint.
-      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const { publicKey, privateKey } = await promisify(generateKeyPair)("ed25519");
       const rawPub = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
       const whpk = `whpk_${rawPub.toString("base64")}`;
       const endpoint = "ep_collie";

@@ -5,7 +5,7 @@
 // event's credit goes back once each listener's own queue took it, so a
 // stalled listener delays no other and, past its queue's bound, ends with
 // `listener_events_lost` once it got the events it held.
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 import type { Stream } from "./client-connection.ts";
 import type { Listener } from "./handle.ts";
 import { ListenerEventsLostError } from "./generated/errors.ts";
@@ -71,8 +71,15 @@ function connection(logger?: Logger, listenerQueue = MAX_LISTENER_QUEUE) {
   const shared = new SharedSubscription(calls.open("events.subscribe"), logger, listenerQueue);
   const failures: unknown[] = [];
   const endings: unknown[] = [];
-  const listen = (session: string, listener: Listener<unknown>) =>
-    subscribePublished(
+  const subscriptions: { close(): void }[] = [];
+  onTestFinished(async () => {
+    for (const subscription of subscriptions) {
+      subscription.close();
+    }
+    await settled();
+  });
+  const listen = (session: string, listener: Listener<unknown>) => {
+    const subscription = subscribePublished(
       calls.open("session.on"),
       shared,
       (data) =>
@@ -84,6 +91,9 @@ function connection(logger?: Logger, listenerQueue = MAX_LISTENER_QUEUE) {
         ended: (error) => endings.push(error),
       },
     );
+    subscriptions.push(subscription);
+    return subscription;
+  };
   return {
     ...calls,
     listen,
@@ -149,7 +159,11 @@ describe("a listener of published events", () => {
     "gives a stalled listener's events back as its own queue takes them, so another listener's pages are not delayed",
     { tags: ["story:11-63"] },
     async () => {
-      const { promise: never } = Promise.withResolvers<void>();
+      const { promise: never, resolve: release } = Promise.withResolvers<void>();
+      onTestFinished(async () => {
+        release();
+        await settled();
+      });
       const other: unknown[] = [];
       const connected = connection();
       connected.listen("session-1", async () => {
@@ -221,7 +235,11 @@ describe("a listener of published events", () => {
     "cancels the Subscription once its last listener leaves, settling the events it still held, and sends another for the next",
     { tags: ["story:11-62"] },
     async () => {
-      const { promise: never } = Promise.withResolvers<void>();
+      const { promise: never, resolve: release } = Promise.withResolvers<void>();
+      onTestFinished(async () => {
+        release();
+        await settled();
+      });
       const connected = connection();
       const held = connected.listen("session-1", async () => {
         await never;

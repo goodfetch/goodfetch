@@ -129,6 +129,7 @@ run_documents_fallback() {
   step --after xtask xtask-features 'true'
   step --after xtask xtask-wording 'true'
   step --after xtask xtask-nextest-parity 'true'
+  step --after xtask xtask-agents-drift 'true'
   step --after xtask xtask-journeys 'true'
   step --after xtask xtask-docs-samples 'true'
   step repository-files 'ci/repository-files.sh'
@@ -147,6 +148,9 @@ run_drift_fallback() {
   step --after xtask xtask-compat 'true'
   step --after xtask xtask-api-check 'true'
   step --after xtask xtask-sdk-api 'true'
+  if [[ $profile != all ]]; then
+    step --after xtask xtask-agents-drift 'true'
+  fi
 }
 
 case $profile in

@@ -3,6 +3,7 @@
 acceptance = ["github"]
 advisories = ["check", "environment", "git", "github", "pinned"]
 affected = ["child_cargo", "codegen", "environment", "features", "foxhound_side", "gate_narrowed", "git", "kennel", "metadata", "output", "package_dependencies", "perf", "register", "screenshots", "test_tiers", "tlc", "tree"]
+agents_drift = ["check", "justfile", "tree"]
 all_green = ["affected", "check", "environment", "github", "workflow"]
 allure = ["results"]
 api_baseline = ["check", "git"]

@@ -14,6 +14,7 @@
 mod acceptance;
 mod advisories;
 mod affected;
+mod agents_drift;
 mod all_green;
 mod allure;
 mod api_baseline;
@@ -158,6 +159,10 @@ enum Command {
     /// Prints which jobs of the pull-request tier a change needs and what
     /// each test runner selects, as `key=value` lines (ADRs 0032 and 0061).
     Affected(affected::Arguments),
+    /// Fails on stale `just` recipe references, broken local Markdown links,
+    /// or missing `.agents/skills/` pointers in repository agent instructions
+    /// (`AGENTS.md` and `docs/agents/*.md`; spec #4542 / #4547).
+    AgentsDrift,
     /// The "all green" check: every needed job succeeded, and no earlier
     /// attempt of the run had a failed test step (ADR 0064).
     AllGreen(all_green::Arguments),
@@ -854,6 +859,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
     match command {
         Command::Advisories { command } => advisories::run(&command, environment),
         Command::Affected(arguments) => affected::run(arguments, environment),
+        Command::AgentsDrift => Ok(check::report(&agents_drift::check(root)?)),
         Command::AllGreen(arguments) => all_green::run(&arguments, environment),
         Command::ApiCheck => api_check::run(root),
         Command::Artifacts { command } => artifacts::run(&command, environment),

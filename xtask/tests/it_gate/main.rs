@@ -14,6 +14,7 @@ mod common;
 
 mod advisories;
 mod affected;
+mod agents_drift;
 mod all_green;
 mod allure;
 mod budgets;

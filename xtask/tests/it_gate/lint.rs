@@ -47,6 +47,7 @@ fn list_mode_prints_declarative_checks_without_running_them() {
     );
     assert!(stdout.contains("xtask -- notices --competitors-dir goodfetch-bench/competitors  # xtask-notices, after competitors-install"));
     assert!(stdout.contains("xtask -- container-rm  # xtask-container-rm"));
+    assert!(stdout.contains("xtask -- agents-drift  # xtask-agents-drift"));
     assert!(!workspace.path().join("target").exists());
 }
 

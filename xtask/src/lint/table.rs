@@ -374,6 +374,14 @@ pub(crate) fn checks_for_profile_scoped(
             &["nextest-parity"],
         ),
         xtask(
+            "xtask-agents-drift",
+            &[Documents, Drift, All],
+            &[],
+            ReadOnly,
+            Scrubbed,
+            &["agents-drift"],
+        ),
+        xtask(
             "xtask-journeys",
             &[Documents, All],
             &[],

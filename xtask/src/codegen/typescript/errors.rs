@@ -114,10 +114,11 @@ pub(super) fn errors(layer: &Layer) -> Result<String> {
         .flatten()
         .map(|details| details.name.to_owned())
         .collect();
-    let wire_import = typed
+    let wire_table = typed
         .iter()
         .flatten()
-        .find_map(|details| details.through.as_ref())
+        .find_map(|details| details.through.as_ref());
+    let wire_import = wire_table
         .map(|table| format!("import {{ {table} }} from \"./wire.ts\";\n"))
         .unwrap_or_default();
     match layer.product {
@@ -149,7 +150,14 @@ pub(super) fn errors(layer: &Layer) -> Result<String> {
             );
         }
     }
+    if let Some(table) = wire_table {
+        let _ = write!(
+            text,
+            "\nfunction wireDetails<Details extends object>(\n  details: Readonly<Record<string, unknown>> | undefined,\n  required: readonly (keyof Details & string)[],\n  type: string,\n): Readonly<Details> | undefined {{\n  return detailsOf<Details>(details, required, {{ path: {{ type }}, types: {table}.types }});\n}}\n"
+        );
+    }
     let mut registry = Vec::new();
+    let mut group_codes = Vec::new();
     // Each code's class with its code as a literal, which `code` narrows
     // without `instanceof` (ADR 0079).
     let mut members = Vec::new();
@@ -158,6 +166,7 @@ pub(super) fn errors(layer: &Layer) -> Result<String> {
         // A code named like its group is raised as its group's class,
         // which every code the registry lacks falls back to.
         if code.name == code.group {
+            group_codes.push(format!("{:?}", code.name));
             members.push(format!("{group}<{:?}>", code.name));
             continue;
         }
@@ -166,6 +175,7 @@ pub(super) fn errors(layer: &Layer) -> Result<String> {
         members.push(class.clone());
         registry.push((code.name.clone(), class));
     }
+    let has_registry = !registry.is_empty();
     let _ = write!(
         text,
         "\n/** The error class of each of {product}'s Error codes. */\nexport const {lower}ErrorClasses: Readonly<Record<string, ErrorClass>> = {{\n"
@@ -174,7 +184,7 @@ pub(super) fn errors(layer: &Layer) -> Result<String> {
         let _ = writeln!(text, "  {code}: {class},");
     }
     text.push_str("};\n");
-    text.push_str(&product_errors(layer, &members));
+    text.push_str(&product_errors(layer, &members, has_registry, &group_codes));
     Ok(text)
 }
 
@@ -256,16 +266,19 @@ fn error_class(
             field,
             "{TYPED_DETAILS_DOC}  readonly typedDetails: Readonly<{name}> | undefined;\n\n"
         );
-        let through = typed
-            .through
-            .as_ref()
-            .map(|table| format!(", {{ path: {{ type: {name:?} }}, types: {table}.types }}"))
-            .unwrap_or_default();
-        let _ = write!(
-            set,
-            "\n    this.typedDetails = detailsOf<{name}>(fields.details, [{}]{through});",
-            required.join(", ")
-        );
+        if typed.through.is_some() {
+            let _ = write!(
+                set,
+                "\n    this.typedDetails = wireDetails<{name}>(fields.details, [{}], {name:?});",
+                required.join(", ")
+            );
+        } else {
+            let _ = write!(
+                set,
+                "\n    this.typedDetails = detailsOf<{name}>(fields.details, [{}]);",
+                required.join(", ")
+            );
+        }
     }
     let _ = write!(
         text,
@@ -279,7 +292,12 @@ fn error_class(
 /// and the guard that tells one of them by its code, which holds across two
 /// copies of the package in one bundle where `instanceof` fails (ADR 0079).
 /// Foxhound's union and guard take Collie's in, since it raises them too.
-fn product_errors(layer: &Layer, members: &[String]) -> String {
+fn product_errors(
+    layer: &Layer,
+    members: &[String],
+    has_registry: bool,
+    group_codes: &[String],
+) -> String {
     let product = layer.product.name();
     let lower = product.to_lowercase();
     let codes: Vec<String> = layer
@@ -297,10 +315,15 @@ fn product_errors(layer: &Layer, members: &[String]) -> String {
         }
         text.push_str(";\n");
     }
+    let mut set_parts = Vec::new();
+    if has_registry {
+        set_parts.push(format!("...Object.keys({lower}ErrorClasses)"));
+    }
+    set_parts.extend(group_codes.iter().cloned());
     let _ = write!(
         text,
-        "\nconst {lower}ErrorCodes: ReadonlySet<string> = new Set<{product}ErrorCode>([{}]);\n",
-        codes.join(", ")
+        "\nconst {lower}ErrorCodes: ReadonlySet<string> = new Set([{}]);\n",
+        set_parts.join(", ")
     );
     let mut union: Vec<String> = members.to_vec();
     let mut guard = format!("isGoodfetchError(value) && {lower}ErrorCodes.has(value.code)");

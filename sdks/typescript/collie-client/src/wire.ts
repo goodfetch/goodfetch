@@ -313,3 +313,88 @@ export function toWire(value: unknown, path: WirePath | undefined, types: WireTy
 export function toWireJson(value: unknown, path: WirePath | undefined, types: WireTypes): unknown {
   return toWireInner(value, path, types, true);
 }
+
+/** ADR 0099's closed list of initialisms, matching `goodfetch_protocol::naming::INITIALISMS`. */
+const INITIALISMS = new Set([
+  "ai",
+  "api",
+  "cdp",
+  "css",
+  "dom",
+  "html",
+  "http",
+  "https",
+  "js",
+  "json",
+  "mcp",
+  "ok",
+  "pdf",
+  "uri",
+  "url",
+  "xml",
+]);
+
+/** Spells a `snake_case` catalog name in camelCase per ADR 0099. */
+export function wireCamel(name: string): string {
+  const words = name.split(/[._]/).filter((word) => word.length > 0);
+  const [first = "", ...rest] = words;
+  return (
+    first +
+    rest
+      .map((word) =>
+        INITIALISMS.has(word) ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1),
+      )
+      .join("")
+  );
+}
+
+/** Compact field descriptor for generated wire tables: `"wire_key"` or `["wire_key", path]`. */
+export type CompactWireField = string | readonly [string, WirePath];
+
+/** Builds a `{ fields }` `WirePath` from compact ADR 0099 field descriptors. */
+export function wireFields(...entries: readonly CompactWireField[]): WirePath {
+  const fields: Record<string, WireField> = {};
+  for (const entry of entries) {
+    if (typeof entry === "string") {
+      setOwn(fields, entry, wireCamel(entry));
+    } else {
+      const [key, path] = entry;
+      setOwn(fields, key, [wireCamel(key), path]);
+    }
+  }
+  return { fields };
+}
+
+/** Builds a `{ type }` `WirePath`. */
+export function wireType(type: string): WirePath {
+  return { type };
+}
+
+/** Builds an `{ items }` `WirePath`. */
+export function wireItems(items: WirePath): WirePath {
+  return { items };
+}
+
+/** Builds a `{ values }` `WirePath`. */
+export function wireValues(values: WirePath): WirePath {
+  return { values };
+}
+
+/** Builds each operation's TypeScript name from its catalog key per ADR 0099. */
+export function wireOperationNames<Operation extends string>(
+  operations: Readonly<Record<Operation, unknown>>,
+): Readonly<Record<Operation, string>> {
+  const names: Record<string, string> = {};
+  for (const name of Object.keys(operations)) {
+    setOwn(
+      names,
+      name,
+      name
+        .split(".")
+        .map((part) => wireCamel(part))
+        .join("."),
+    );
+  }
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- every key of `operations` is written into `names` with its ADR 0099 TypeScript spelling.
+  return names as Readonly<Record<Operation, string>>;
+}

@@ -9,9 +9,11 @@ export interface FoxhoundOperationTypes {
   "sample.crawl": { params: SampleCrawlParams; result: SampleCrawlResult };
 }
 
+const STABLE: EntryMarkers = { experimental: false, deprecated: undefined };
+
 /** The registry of Foxhound's operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */
 export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, EntryMarkers>> = {
-  "sample.crawl": { experimental: false, deprecated: undefined },
+  "sample.crawl": STABLE,
 };
 
 /** The name of each of Foxhound's operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */

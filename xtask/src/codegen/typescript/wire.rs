@@ -678,22 +678,103 @@ fn table(layer: &Layer) -> Result<Wire> {
     )
 }
 
+/// `path` as a compact builder call using `../wire.ts`'s ADR 0099 helpers,
+/// recording each helper import in `imports`.
+fn compact_path_value(path: &WirePath, imports: &mut BTreeSet<&'static str>) -> String {
+    match path {
+        WirePath::Time => literal("time"),
+        WirePath::Type(name) => {
+            imports.insert("wireType as t");
+            format!("t({})", literal(name))
+        }
+        WirePath::Fields(fields) => {
+            if fields.iter().all(|(key, field)| camel(key) == field.name) {
+                imports.insert("wireFields as f");
+                let entries: Vec<String> = fields
+                    .iter()
+                    .map(|(key, field)| match &field.path {
+                        None => literal(key),
+                        Some(path) => {
+                            format!("[{}, {}]", literal(key), compact_path_value(path, imports))
+                        }
+                    })
+                    .collect();
+                format!("f({})", entries.join(", "))
+            } else {
+                let entries: Vec<String> = fields
+                    .iter()
+                    .map(|(key, field)| {
+                        let value = match &field.path {
+                            None => literal(&field.name),
+                            Some(path) => {
+                                format!(
+                                    "[{}, {}]",
+                                    literal(&field.name),
+                                    compact_path_value(path, imports)
+                                )
+                            }
+                        };
+                        format!("{}: {value}", literal(key))
+                    })
+                    .collect();
+                format!("{{ fields: {{ {} }} }}", entries.join(", "))
+            }
+        }
+        WirePath::Items(path) => {
+            imports.insert("wireItems as i");
+            format!("i({})", compact_path_value(path, imports))
+        }
+        WirePath::Values(path) => {
+            imports.insert("wireValues as v");
+            format!("v({})", compact_path_value(path, imports))
+        }
+        WirePath::Union {
+            tag,
+            known,
+            path,
+            common,
+        } => {
+            let known: Vec<String> = known.iter().map(|name| literal(name)).collect();
+            let mut entry = |name: &str, path: &Option<Box<WirePath>>| {
+                path.as_ref()
+                    .map(|path| format!(", {name}: {}", compact_path_value(path, imports)))
+                    .unwrap_or_default()
+            };
+            let path_text = entry("path", path);
+            let common_text = entry("common", common);
+            format!(
+                "{{ union: {{ tag: {}, known: [{}]{path_text}{common_text} }} }}",
+                literal(tag),
+                known.join(", "),
+            )
+        }
+    }
+}
+
+/// One compact section of Collie's wire table, each entry by its literal key.
+fn compact_section(
+    text: &mut String,
+    name: &str,
+    paths: &BTreeMap<String, WirePath>,
+    imports: &mut BTreeSet<&'static str>,
+) {
+    let _ = writeln!(text, "  {name}: {{");
+    for (key, path) in paths {
+        let _ = writeln!(
+            text,
+            "    {}: {},",
+            literal(key),
+            compact_path_value(path, imports)
+        );
+    }
+    text.push_str("  },\n");
+}
+
 /// The layer's `wire.ts`: Collie's table, or Foxhound's, which adds its
 /// own types to Collie's.
 pub(super) fn file(layer: &Layer) -> Result<String> {
     let table = table(layer)?;
     let product = layer.product.name();
-    let mut text = format!("{HEADER}\n");
-    match layer.product {
-        Product::Collie => text.push_str("import type { Wire } from \"../wire.ts\";\n"),
-        Product::Foxhound => text.push_str(
-            "import { collieWire, type CollieWireType, type Wire } from \"@goodfetch/collie-client/runtime\";\n",
-        ),
-    }
-    let _ = writeln!(
-        text,
-        "import type {{ {product}EventPayloads }} from \"./events.ts\";\nimport type {{ {product}OperationTypes }} from \"./operations.ts\";\n"
-    );
     let mut names: Vec<String> = table.types.keys().map(|name| literal(name)).collect();
     if layer.product == Product::Foxhound {
         names.insert(0, "CollieWireType".to_owned());
@@ -701,6 +782,50 @@ pub(super) fn file(layer: &Layer) -> Result<String> {
     if names.is_empty() {
         names.push("never".to_owned());
     }
+    if layer.product == Product::Collie {
+        let mut imports = BTreeSet::from(["type Wire"]);
+        let mut body = String::new();
+        let _ = writeln!(
+            body,
+            "/** The names of the types {product}'s table holds. */\nexport type {product}WireType =\n  | {};\n",
+            names.join("\n  | ")
+        );
+        let _ = writeln!(
+            body,
+            "/** Where {product}'s types, operation params and results and event payloads hold fields the engine names otherwise, and points in time, which a program reads as `Date`s (ADRs 0092 and 0099). */"
+        );
+        let _ = writeln!(
+            body,
+            "export const {}: Wire<keyof {product}OperationTypes & string, keyof {product}EventPayloads & string, {product}WireType> = {{",
+            table_name(layer.product)
+        );
+        compact_section(&mut body, "types", &table.types, &mut imports);
+        compact_section(&mut body, "params", &table.params, &mut imports);
+        compact_section(&mut body, "results", &table.results, &mut imports);
+        compact_section(&mut body, "events", &table.events, &mut imports);
+        body.push_str("};\n");
+        let imports: Vec<&str> = imports.into_iter().collect();
+        let mut text = format!("{HEADER}\n");
+        let _ = writeln!(
+            text,
+            "import {{ {} }} from \"../wire.ts\";",
+            imports.join(", ")
+        );
+        let _ = writeln!(
+            text,
+            "import type {{ {product}EventPayloads }} from \"./events.ts\";\nimport type {{ {product}OperationTypes }} from \"./operations.ts\";\n"
+        );
+        text.push_str(&body);
+        return Ok(text);
+    }
+    let mut text = format!("{HEADER}\n");
+    text.push_str(
+        "import { collieWire, type CollieWireType, type Wire } from \"@goodfetch/collie-client/runtime\";\n",
+    );
+    let _ = writeln!(
+        text,
+        "import type {{ {product}EventPayloads }} from \"./events.ts\";\nimport type {{ {product}OperationTypes }} from \"./operations.ts\";\n"
+    );
     let _ = writeln!(
         text,
         "/** The names of the types {product}'s table holds. */\nexport type {product}WireType =\n  | {};\n",
@@ -715,8 +840,7 @@ pub(super) fn file(layer: &Layer) -> Result<String> {
         "export const {}: Wire<keyof {product}OperationTypes & string, keyof {product}EventPayloads & string, {product}WireType> = {{",
         table_name(layer.product)
     );
-    let spread = (layer.product == Product::Foxhound).then_some("collieWire.types");
-    section(&mut text, "types", spread, &table.types);
+    section(&mut text, "types", Some("collieWire.types"), &table.types);
     section(&mut text, "params", None, &table.params);
     section(&mut text, "results", None, &table.results);
     section(&mut text, "events", None, &table.events);

@@ -201,27 +201,65 @@ fn index(layer: &Layer, handles: &[Handle<'_>]) -> String {
         .iter()
         .map(|handle| pascal(handle.namespace))
         .collect();
-    let types: Vec<&str> = layer
-        .definitions
-        .keys()
-        .map(String::as_str)
-        .filter(|name| !classes.iter().any(|class| class == name))
-        .collect();
     let mut text = format!("{HEADER}\n{PACKAGE_MAP}\n");
-    if !types.is_empty() {
-        let _ = writeln!(
-            text,
-            "export type {{ {} }} from \"./types.ts\";",
-            types.join(", ")
-        );
+    if layer.product == Product::Collie {
+        if !layer.definitions.is_empty() {
+            text.push_str("export type * from \"./types.ts\";\n");
+        }
+    } else {
+        let types: Vec<&str> = layer
+            .definitions
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !classes.iter().any(|class| class == name))
+            .collect();
+        if !types.is_empty() {
+            let _ = writeln!(
+                text,
+                "export type {{ {} }} from \"./types.ts\";",
+                types.join(", ")
+            );
+        }
     }
     text.push_str("export * from \"./connection.ts\";\n");
     text.push_str("export * from \"./operations.ts\";\nexport * from \"./events.ts\";\nexport * from \"./errors.ts\";\nexport * from \"./plugins.ts\";\n");
     if !layer.shared_types.is_empty() {
         text.push_str("export type * from \"./shared-types.ts\";\n");
+        if layer.product == Product::Collie {
+            let shared_in_types: Vec<String> = layer
+                .shared_types
+                .iter()
+                .map(|shared| pascal(&shared.name))
+                .filter(|name| {
+                    layer.definitions.contains_key(name)
+                        && !classes.iter().any(|class| class == name)
+                })
+                .collect();
+            if !shared_in_types.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "export type {{ {} }} from \"./types.ts\";",
+                    shared_in_types.join(", ")
+                );
+            }
+        }
     }
     if !handles.is_empty() {
         text.push_str("export * from \"./handles.ts\";\n");
+        if layer.product == Product::Collie {
+            let shadowed: Vec<&str> = classes
+                .iter()
+                .map(String::as_str)
+                .filter(|class| layer.definitions.contains_key(*class))
+                .collect();
+            if !shadowed.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "export {{ {} }} from \"./handles.ts\";",
+                    shadowed.join(", ")
+                );
+            }
+        }
     }
     match layer.product {
         Product::Collie => text.push_str("export type { PageSettings, RunSettings, SessionSettings, Settings } from \"./settings.ts\";\n"),
@@ -384,6 +422,7 @@ fn operations(layer: &Layer) -> String {
                 MARKERS_MODULE,
                 &[ENTRY_MARKERS],
             ));
+            text.push_str("import { wireOperationNames } from \"../wire.ts\";\n");
             text.push_str(&type_imports(layer, &types));
             text.push_str(&raw_settings_import);
             let _ = writeln!(
@@ -416,20 +455,8 @@ fn operations(layer: &Layer) -> String {
             operation.name, operation.params.0, operation.result.0
         );
     }
-    let _ = write!(
-        text,
-        "}}\n\n/** The registry of {product}'s operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */\nexport const {}Operations: Readonly<Record<keyof {product}OperationTypes, EntryMarkers>> = {{\n",
-        product.to_lowercase()
-    );
-    for operation in &layer.operations {
-        let _ = writeln!(
-            text,
-            "  {:?}: {},",
-            operation.name,
-            entry_markers(operation.stability, operation.deprecated.as_ref())
-        );
-    }
-    text.push_str("};\n\n");
+    text.push_str("}\n\n");
+    operation_markers(&mut text, layer, product);
     operation_names(&mut text, layer, product);
     operation_classes(&mut text, layer, product);
     let _ = write!(
@@ -444,12 +471,60 @@ fn operations(layer: &Layer) -> String {
     text
 }
 
-/// The map from each operation's catalog name to its TypeScript form.
-fn operation_names(text: &mut String, layer: &Layer, product: &str) {
+/// The registry of each operation's stability and deprecation markers.
+fn operation_markers(text: &mut String, layer: &Layer, product: &str) {
+    let has_stable = layer
+        .operations
+        .iter()
+        .any(|op| op.stability == Stability::Stable && op.deprecated.is_none());
+    let has_experimental = layer
+        .operations
+        .iter()
+        .any(|op| op.stability == Stability::Experimental && op.deprecated.is_none());
+    if has_stable {
+        text.push_str(
+            "const STABLE: EntryMarkers = { experimental: false, deprecated: undefined };\n",
+        );
+    }
+    if has_experimental {
+        text.push_str(
+            "const EXPERIMENTAL: EntryMarkers = { experimental: true, deprecated: undefined };\n",
+        );
+    }
+    if has_stable || has_experimental {
+        text.push('\n');
+    }
     let _ = write!(
         text,
-        "/** The name of each of {product}'s operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */\nexport const {}OperationNames: Readonly<Record<keyof {product}OperationTypes, string>> = {{\n",
+        "/** The registry of {product}'s operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */\nexport const {}Operations: Readonly<Record<keyof {product}OperationTypes, EntryMarkers>> = {{\n",
         product.to_lowercase()
+    );
+    for operation in &layer.operations {
+        let markers = if operation.deprecated.is_some() {
+            entry_markers(operation.stability, operation.deprecated.as_ref())
+        } else if operation.stability == Stability::Experimental {
+            "EXPERIMENTAL".to_owned()
+        } else {
+            "STABLE".to_owned()
+        };
+        let _ = writeln!(text, "  {:?}: {markers},", operation.name);
+    }
+    text.push_str("};\n\n");
+}
+
+/// The map from each operation's catalog name to its TypeScript form.
+fn operation_names(text: &mut String, layer: &Layer, product: &str) {
+    let lower = product.to_lowercase();
+    if layer.product == Product::Collie {
+        let _ = write!(
+            text,
+            "/** The name of each of {product}'s operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */\nexport const {lower}OperationNames: Readonly<Record<keyof {product}OperationTypes, string>> = wireOperationNames({lower}Operations);\n\n"
+        );
+        return;
+    }
+    let _ = write!(
+        text,
+        "/** The name of each of {product}'s operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */\nexport const {lower}OperationNames: Readonly<Record<keyof {product}OperationTypes, string>> = {{\n",
     );
     for operation in &layer.operations {
         let _ = writeln!(

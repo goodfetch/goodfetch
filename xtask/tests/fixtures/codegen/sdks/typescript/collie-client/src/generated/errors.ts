@@ -148,7 +148,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
 export type CollieErrorCode =
   | "sample_refused";
 
-const collieErrorCodes: ReadonlySet<string> = new Set<CollieErrorCode>(["sample_refused"]);
+const collieErrorCodes: ReadonlySet<string> = new Set([...Object.keys(collieErrorClasses)]);
 
 /** An error with one of the Error codes Collie raises, which its `code` narrows to the code's class. */
 export type CollieError =

@@ -916,7 +916,7 @@ fn sdk_rust() {
     let mut stopped_has_checkpoint = false;
     let mut stopped_is_abort = false;
     let mut live_after_disconnect = usize::MAX;
-    let mut browsers_after_disconnect = Vec::new();
+    let mut browsers_after_disconnect: Vec<(u32, String)> = Vec::new();
 
     run.step(
         "Call `/books?category=slow` on the browser tier, disconnect the caller mid-crawl, and inspect the stopped Run and lingering resources",

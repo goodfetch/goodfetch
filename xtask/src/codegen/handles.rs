@@ -1343,3 +1343,22 @@ fn builders(layer: &Layer, handles: &[Handle<'_>]) -> Result<Vec<(usize, Builder
     }
     Ok(builders)
 }
+
+/// Whether `layer` and `handles` carry the composed locator protocol types and
+/// `locator.count` required by the hand-written `PageLocators` and
+/// `LocatorMethods` mixins (ADR 0085). Minimal synthetic catalogs (such as
+/// `codegen-forms`) declare a plain `Locator` value handle without composed
+/// locators and keep `Handle` as the base class.
+pub(super) fn has_composed_locators(layer: &Layer, handles: &[Handle<'_>]) -> bool {
+    layer.definitions.contains_key("LocatorBy")
+        && layer.definitions.contains_key("LocatorStep")
+        && layer.definitions.contains_key("AriaRole")
+        && handles.iter().any(|handle| handle.namespace == "page")
+        && handles.iter().any(|handle| {
+            handle.namespace == "locator"
+                && handle
+                    .members
+                    .iter()
+                    .any(|member| member.operation.name == "locator.count")
+        })
+}

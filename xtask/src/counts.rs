@@ -267,7 +267,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 174] = [
+static ROWS: [Row; 177] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -1357,6 +1357,9 @@ static ROWS: [Row; 174] = [
         happens: true,
         valgrind: None,
     },
+    b1("F5.messages_no_hook", "stages", false),
+    b1("F5.calls", "hook_calls", false),
+    b1("F5.builds", "stages", false),
 ];
 
 /// A row of a Shared path whose code does not exist yet: it holds its limit
@@ -1374,25 +1377,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const NOT_RUN_YET: [NotRunYet; 17] = [
-    NotRunYet {
-        name: "F5.messages_no_hook",
-        family: "B1",
-        builder: "#1481",
-        capped: true,
-    },
-    NotRunYet {
-        name: "F5.calls",
-        family: "B1",
-        builder: "#1481",
-        capped: true,
-    },
-    NotRunYet {
-        name: "F5.builds",
-        family: "B1",
-        builder: "#1481",
-        capped: true,
-    },
+const NOT_RUN_YET: [NotRunYet; 14] = [
     NotRunYet {
         name: "F6.opens",
         family: "B1",

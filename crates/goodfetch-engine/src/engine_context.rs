@@ -1131,6 +1131,13 @@ impl EngineContext {
             .await
     }
 
+    /// An empty replay recording bound to the engine's secret masks that
+    /// refuses every request with `response_not_recorded` (ADR 0105).
+    #[must_use]
+    pub fn empty_replay(&self) -> Replayed {
+        Replayed::empty(self.held.masks.clone())
+    }
+
     /// Where reads and writes of these stores block, which the Run registry
     /// waits for before it stops; a call outside any Run that blocks, such
     /// as `sink.probe` opening a Sink's destination, blocks there too.

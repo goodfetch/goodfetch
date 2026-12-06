@@ -271,6 +271,7 @@ fn detector_classify_handles_mixed_case_headers_and_markup() {
         encoding: None,
         request_id: "req-1".to_owned(),
         from_service_worker: false,
+        redirect_chain: Vec::new(),
     };
     let block = Detector
         .classify(&response, Party::Site, "")

@@ -51,6 +51,7 @@ async fn crawled(
         "run_id": run_id,
         "seeds": seeds(1),
         "labels": { "page": label },
+        "datasets": [{ "name": "pages" }, { "name": "reviews" }],
         "settings": settings,
         "hooks": hooks,
     });
@@ -446,7 +447,10 @@ fn a_requests_hooks_run_per_stage_in_the_order_declared_before_its_handler() {
             let start = json!({
                 "run_id": "staged",
                 "seeds": seeds(1),
-                "labels": { "page": {}, "detail": {} },
+                "labels": {
+                    "page": {},
+                    "detail": { "settings": { "fetch": { "tier": "auto" } } },
+                },
                 "hooks": [
                     { "name": "sign", "stage": "before_request" },
                     { "name": "detail_only", "stage": "before_request", "labels": ["detail"] },

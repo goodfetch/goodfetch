@@ -213,6 +213,154 @@ fn a_crawl_stops_at_its_next_safe_point_once_a_limit_has_nothing_left() {
     );
 }
 
+/// Builds an in-memory Foxhound test engine with a test-only `test.charge_model`
+/// operation that charges `model_calls` and `model_tokens` onto a live Run.
+fn engine_with_model_charge() -> goodfetch_engine::Engine {
+    use goodfetch_engine::{
+        CallContext, Channel, Composition, Contribution, Engine, Handler, Identity,
+    };
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
+        schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_protocol::usage::{MODEL_CALLS, MODEL_TOKENS};
+
+    const CHARGE_MODEL: Operation = Operation {
+        name: "test.charge_model",
+        description: "Test-only: charges model_calls and model_tokens on a live Run.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    Engine::new(
+        Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        },
+        &Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_session_pool::contribution())
+            .with(goodfetch_dataset::contribution(crate::url_of))
+            .with(crate::start::contribution(
+                super::tiers(),
+                goodfetch_sink::Sinks::new(),
+            ))
+            .with(
+                Contribution::new("test-charge-model").with_handler(Handler::new(
+                    &CHARGE_MODEL,
+                    async move |params: Value, context: CallContext| {
+                        let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                        let calls = params["calls"].as_u64().unwrap();
+                        let tokens = params["tokens"].as_u64().unwrap();
+                        let run = context.runs().live(run_id).await.unwrap();
+                        run.charging.charge(MODEL_CALLS, calls).await.unwrap();
+                        run.charging.charge(MODEL_TOKENS, tokens).await.unwrap();
+                        Ok(json!({ "charged": true }))
+                    },
+                )),
+            ),
+    )
+    .unwrap()
+}
+
+/// A discarded attempt's model calls still count in the Run report's Usage
+/// (ADR 0093; #1479): attempt 1 charges `model_calls` and `model_tokens` then
+/// is discarded with `retry_requested`, a second seed charges and is skipped,
+/// and the final Run report's `usage.model` includes every call made.
+///
+/// Covers: story:11-1039
+#[test]
+fn a_discarded_attempts_model_calls_count_in_the_reports_usage() {
+    let env = TestEnv::new();
+    let engine_with_charge = engine_with_model_charge();
+
+    let (report, _) = super::crawl_on(
+        &engine_with_charge,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "discarded-model",
+                        "seeds": seeds(2),
+                        "labels": { "page": {} },
+                        "settings": { "crawl": { "retry": { "max": 1 } } },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let mut handler = |params: &Value| {
+                let page = page_of(params);
+                let attempt = params["attempt"].as_u64().unwrap_or(1);
+                let extra = vec![(
+                    "test.charge_model",
+                    json!({
+                        "run_id": "discarded-model",
+                        "calls": if attempt == 1 { 2 } else { 1 },
+                        "tokens": if attempt == 1 { 300 } else { 150 },
+                    }),
+                )];
+                if page.ends_with("/1") && attempt == 1 {
+                    Reply::Calls(
+                        extra,
+                        Box::new(Reply::FailsWith(
+                            "retry_requested",
+                            true,
+                            json!({ "message": "discard attempt 1" }),
+                        )),
+                    )
+                } else if page.ends_with("/2") {
+                    Reply::Calls(extra, Box::new(Reply::Skips("discard via skip")))
+                } else {
+                    Reply::Calls(
+                        extra,
+                        Box::new(Reply::Records(vec![json!({ "page": page })])),
+                    )
+                }
+            };
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "discarded-model" }),
+                    &mut handler,
+                )
+                .await
+        },
+    );
+
+    assert_eq!(
+        report["result"]["lifecycle"],
+        json!("finished"),
+        "{report:#?}"
+    );
+    // Seed 1 attempt 1 (discarded: 2 calls, 300 tokens) +
+    // Seed 1 attempt 2 (succeeded: 1 call, 150 tokens) +
+    // Seed 2 attempt 1 (skipped: 2 calls, 300 tokens) = 5 calls, 750 tokens.
+    assert_eq!(
+        (
+            &report["result"]["usage"]["model"]["calls"],
+            &report["result"]["usage"]["model"]["tokens"],
+        ),
+        (&json!(5), &json!(750)),
+        "discarded attempts' model calls must be in report.usage: {report:#?}"
+    );
+}
+
 /// A `timeout` given on `crawl.start` overrides `timeout.run` for that crawl,
 /// stopping a slow crawl early as `stopped` and `incomplete` with stop reason
 /// `timeout`, while `timeout: 0` fails before the Run opens with

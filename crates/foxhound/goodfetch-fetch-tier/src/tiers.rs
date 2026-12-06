@@ -47,8 +47,8 @@ use goodfetch_extractor::fields::Found;
 use goodfetch_page::BrowserRun;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::page_value::{
-    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, HandlerPages,
-    Observer, OwnFetch, PageOpening, PageValue, PooledSession, ProgramPages, Reader,
+    BeforeNavigate, BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking,
+    HandlerPages, Observer, OwnFetch, PageOpening, PageValue, PooledSession, ProgramPages, Reader,
     ServedDocument,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
@@ -63,7 +63,7 @@ use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, Encodin
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::read::PageField;
 use goodfetch_protocol::page::{
-    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId,
+    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, ResponseRedirect, SessionId,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -555,6 +555,69 @@ impl FetchTiers {
         .map_err(Unfollowed::from)
     }
 
+    /// Serves a saved document response directly on a document tier without
+    /// fetching from the network, robots.txt or Politeness (ADR 0105,
+    /// `crawl.run_handler`). Opens a served page through [`Self::open_served`]
+    /// so document parsing, encoding, block classification and served-call
+    /// escalation behave identically to a live crawl.
+    ///
+    /// # Errors
+    ///
+    /// `browser_required` under a forced tier when the document's encoding
+    /// requires a guess (ADR 0119).
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::open_served`]'s.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `open_served`'s inputs without inventing a single-use parameter bag"
+    )]
+    pub async fn serve_saved(
+        &self,
+        tier: &HttpTier,
+        run: &Arc<BrowserRun>,
+        choice: &TierChoice,
+        hand_over: &Arc<HandOver>,
+        url: Url,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
+    ) -> Result<PageId, Stop> {
+        let ahead = self.read_ahead(run, hand_over).await;
+        let fetched = crate::driver::Fetched {
+            url,
+            status,
+            headers: crate::headers::Headers::from_pairs(headers),
+            body,
+            unaccepted: None,
+            certificate_exception: None,
+            origin,
+            forwarded: false,
+            text: None,
+            pass: None,
+        };
+        self.open_served(
+            tier,
+            run,
+            choice,
+            Followed {
+                fetched,
+                read: None,
+                redirects: Vec::new(),
+                body_guard: None,
+            },
+            (
+                hand_over,
+                hand_over.encoding,
+                ahead,
+                cached::DeferredStores::default(),
+            ),
+        )
+        .await
+    }
+
     /// What the hand-off of each document a crawl request of `run` ends on
     /// reads beside its untouched readers (issue 2189): a code-free crawl's
     /// formats, which the hand-over's readers name, read with its
@@ -765,7 +828,15 @@ impl FetchTiers {
             local_cdp: Some(session.ws_url().to_owned()),
         };
         let opened = self
-            .browser_opening(hand_over, &light_pooled, request, context, false, false)
+            .browser_opening(
+                hand_over,
+                &light_pooled,
+                request,
+                context,
+                false,
+                false,
+                None,
+            )
             .await;
         match opened {
             Ok((page_id, navigated)) => {
@@ -835,6 +906,149 @@ impl FetchTiers {
     /// document now, read as one value ([`PageFacts`]); `None` once the
     /// page closed, when [`FetchTiers::close`] answered its last.
     pub fn facts(&self, page_id: &PageId) -> Option<PageFacts> {
+        self.served.facts(page_id)
+    }
+
+    /// Replaces the response body of `page_id` after an `after_response` Hook
+    /// returned `{ body }` (ADR 0104): on a served HTTP / `browser_fetch` /
+    /// `discovered_api` / in-memory `light_browser` page, re-decodes and
+    /// replaces the document and response bytes in place and returns the
+    /// updated [`PageFacts`]; on a live `browser` or `light_browser` page,
+    /// stores the replaced response bytes for `response.body` and updates the
+    /// main frame's document content unless the response is non-document.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before completion leaves a served page unchanged
+    /// and may leave a live browser page partially updated until its attempt
+    /// closes the page.
+    pub async fn replace_body(
+        &self,
+        run: &Arc<BrowserRun>,
+        page_id: &PageId,
+        request_id: Option<&str>,
+        body: Vec<u8>,
+    ) -> Option<PageFacts> {
+        let body = bytes::Bytes::from(body);
+        if let Some(page) = self.served.served_page(page_id) {
+            return self.replace_served_body(run, page_id, &page, body).await;
+        }
+        if self
+            .served
+            .replace_browser_not_document_body(page_id, body.clone())
+        {
+            return None;
+        }
+        if self.served.is_light_page(page_id) {
+            if let Some(request_id) = request_id {
+                match run.files.store_body(body.clone()).await {
+                    Ok(stored) => {
+                        self.served
+                            .keep_light_body(page_id, request_id.to_owned(), stored);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            page_id = %page_id.0,
+                            %error,
+                            "after_response hook body replacement failed to store light_browser body"
+                        );
+                    }
+                }
+            }
+        } else if let Some(request_id) = request_id {
+            self.served.replace_browser_body(
+                page_id,
+                request_id.to_owned(),
+                body.clone(),
+                Arc::clone(run),
+            );
+        }
+        if let Some(browser) = self.served.browser() {
+            let html = String::from_utf8_lossy(&body).into_owned();
+            if let Err(error) = browser
+                .read(
+                    page_id,
+                    "(html) => { document.open(); document.write(html); document.close(); return true; }",
+                    serde_json::Value::String(html),
+                    CosmeticSelectors::Omit,
+                    "crawl_hook.handle",
+                )
+                .await
+            {
+                tracing::warn!(
+                    page_id = %page_id.0,
+                    code = error.code(),
+                    message = error.message(),
+                    "after_response hook body replacement failed to update browser document"
+                );
+            }
+        }
+        None
+    }
+
+    async fn replace_served_body(
+        &self,
+        run: &Arc<BrowserRun>,
+        page_id: &PageId,
+        page: &served::ServedPage,
+        body: bytes::Bytes,
+    ) -> Option<PageFacts> {
+        let hand_over = page.hand_over();
+        let (url, status, headers) = if let Some(response) = page.own_response() {
+            let url = Url::parse(&response.url)
+                .or_else(|_| Url::parse(&page.document().url))
+                .unwrap_or_else(|_| {
+                    Url::parse("http://localhost/").expect("invariant: valid fallback URL")
+                });
+            let mut hdrs = crate::headers::Headers::new();
+            for (name, value) in &response.headers {
+                hdrs.push(name.clone(), value.clone());
+            }
+            (url, response.status, hdrs)
+        } else {
+            let url = Url::parse(&page.document().url).unwrap_or_else(|_| {
+                Url::parse("http://localhost/").expect("invariant: valid fallback URL")
+            });
+            (url, page.status(), crate::headers::Headers::new())
+        };
+        let fetched = crate::driver::Fetched {
+            url,
+            status,
+            headers,
+            body: body.clone(),
+            unaccepted: None,
+            certificate_exception: None,
+            origin: None,
+            forwarded: false,
+            text: None,
+            pass: None,
+        };
+        let ahead = self.read_ahead(run, hand_over).await;
+        let decoding = Decoding::of(
+            &run.identity,
+            &fetched,
+            (hand_over.encoding, &hand_over.untouched, None),
+        );
+        let opened = if decoding.on_pool(&ahead) {
+            let reading = Arc::clone(run);
+            let extractor = hand_over.extractor;
+            let readers = Arc::clone(&hand_over.untouched);
+            run.identity
+                .owner()
+                .analysis(run.identity.metrics().counted_work(), move || {
+                    decoding.finish_for_serve(&reading, &fetched, extractor, &readers, Some(&ahead))
+                })
+                .await
+        } else {
+            decoding.finish_for_serve(
+                run,
+                &fetched,
+                hand_over.extractor,
+                &hand_over.untouched,
+                None,
+            )
+        };
+        self.served.replace_body(page_id, opened, body);
         self.served.facts(page_id)
     }
 
@@ -1374,8 +1588,36 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, false, false)
+        self.browser_opening(hand_over, pooled, request, context, false, false, None)
             .await
+    }
+
+    /// As [`FetchTiers::browser`], invoking `before_navigate` with the newly
+    /// opened page ID after settings-named `before_navigation` Hooks and before
+    /// the browser navigates (ADR 0104).
+    ///
+    /// # Errors
+    ///
+    /// As [`FetchTiers::browser`], or the error returned by `before_navigate`.
+    pub async fn browser_with_before_navigation(
+        &self,
+        hand_over: &Arc<HandOver>,
+        pooled: &PooledSession,
+        request: &CrawlRequest,
+        filter_lists_off: bool,
+        before_navigate: Option<BeforeNavigate<'_>>,
+        context: &CallContext,
+    ) -> Result<(PageId, Navigated), CallError> {
+        self.browser_opening(
+            hand_over,
+            pooled,
+            request,
+            context,
+            false,
+            filter_lists_off,
+            before_navigate,
+        )
+        .await
     }
 
     /// As [`FetchTiers::browser`], disabling Filter-list blocking for the
@@ -1396,7 +1638,7 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, false, true)
+        self.browser_opening(hand_over, pooled, request, context, false, true, None)
             .await
     }
 
@@ -1463,8 +1705,16 @@ impl FetchTiers {
         context: &CallContext,
         filter_lists_off: bool,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, true, filter_lists_off)
-            .await
+        self.browser_opening(
+            hand_over,
+            pooled,
+            request,
+            context,
+            true,
+            filter_lists_off,
+            None,
+        )
+        .await
     }
 
     /// Filter-list blocking counts and extraction removal fields recorded on
@@ -1480,6 +1730,10 @@ impl FetchTiers {
         pages.sample_facts(page_id).await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal browser-page opening path uniting normal, raced, light, and before_navigation Hook openings"
+    )]
     async fn browser_opening(
         &self,
         hand_over: &Arc<HandOver>,
@@ -1488,6 +1742,7 @@ impl FetchTiers {
         context: &CallContext,
         bypass_cache: bool,
         filter_lists_off: bool,
+        before_navigate: Option<BeforeNavigate<'_>>,
     ) -> Result<(PageId, Navigated), CallError> {
         let Some(pages) = self.served.browser() else {
             return Err(CallError::protocol(
@@ -1522,7 +1777,26 @@ impl FetchTiers {
             page_reuse: page_reuse_enabled(&hand_over.run().identity),
             attempt: Some(&attempt),
         };
-        let opened = pages.open(run_id, pooled, own, context).await?;
+        let mut opened = if before_navigate.is_some() {
+            pages
+                .open_with_before_navigation(run_id, pooled, own, before_navigate, context)
+                .await?
+        } else {
+            pages.open(run_id, pooled, own, context).await?
+        };
+        let chain = hand_over.browser_chain.redirects();
+        if !chain.is_empty()
+            && let Some(response) = &mut opened.1.response
+        {
+            response.redirect_chain = chain
+                .iter()
+                .map(|hop| ResponseRedirect {
+                    url: hop.from.to_string(),
+                    status: hop.status,
+                    refresh: hop.refresh,
+                })
+                .collect();
+        }
         if let Some(kept) = &hand_over.kept_responses {
             kept.bind_page(&opened.0);
             if let Some(response) = &opened.1.response {

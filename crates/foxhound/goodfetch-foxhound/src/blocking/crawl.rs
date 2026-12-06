@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use goodfetch_collie_client::{Answer, BoxError, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod};
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
@@ -25,10 +26,14 @@ use goodfetch_protocol::run::{Recording, RunFinishParams, RunId, RunParams, RunS
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{Call, EventIter, Foxhound, Run, blocking};
+use super::{
+    AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, Call, EventIter,
+    Foxhound, PageHookContext, Run, blocking,
+};
 use crate::settings::Settings;
 use crate::{
-    Dataset, DatasetDeclaration, DatasetRecord, Label, LabelDeclaration, LinkPayload, Seed,
+    Dataset, DatasetDeclaration, DatasetRecord, HookOn, Label, LabelDeclaration, LinkPayload,
+    RecordHookOn, Seed,
 };
 
 /// A crawl the program declares, as [`crate::Crawl`], whose handlers are
@@ -138,6 +143,181 @@ impl Crawl {
             })
     }
 
+    /// Declares a `before_request` Hook, as [`crate::Crawl::before_request`]
+    /// does, running `hook` on one of the connection's tracked blocking
+    /// threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Crawl::before_request`].
+    pub fn before_request<P, F>(&mut self, on: impl Into<HookOn<P>>, hook: F) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'static,
+        F: Fn(BeforeRequestContext<P>) -> Result<crate::RequestChange, BoxError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let hook = Arc::new(hook);
+        self.inner.before_request(
+            on,
+            move |inner: crate::BeforeRequestContext<P>| async move {
+                let connection = inner.connection().clone();
+                match connection
+                    .run_blocking(move || Ok(hook(BeforeRequestContext::new(inner))))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(Box::new(error) as BoxError),
+                }
+            },
+        )
+    }
+
+    /// Declares an `after_response` Hook, as [`crate::Crawl::after_response`]
+    /// does, running `hook` on one of the connection's tracked blocking
+    /// threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Crawl::after_response`].
+    pub fn after_response<P, F>(&mut self, on: impl Into<HookOn<P>>, hook: F) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'static,
+        F: Fn(AfterResponseContext<P>) -> Result<crate::ResponseChange, BoxError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let hook = Arc::new(hook);
+        self.inner.after_response(
+            on,
+            move |inner: crate::AfterResponseContext<P>| async move {
+                let connection = inner.connection().clone();
+                match connection
+                    .run_blocking(move || Ok(hook(AfterResponseContext::new(inner))))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(Box::new(error) as BoxError),
+                }
+            },
+        )
+    }
+
+    /// Declares a `before_navigation` Hook, as
+    /// [`crate::Crawl::before_navigation`] does, running `hook` on one of the
+    /// connection's tracked blocking threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Crawl::before_navigation`].
+    pub fn before_navigation<P, F>(
+        &mut self,
+        on: impl Into<HookOn<P>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'static,
+        F: Fn(PageHookContext<P>) -> Result<(), BoxError> + Send + Sync + 'static,
+    {
+        let hook = Arc::new(hook);
+        self.inner
+            .before_navigation(on, move |inner: crate::PageHookContext<P>| async move {
+                let connection = inner.connection().clone();
+                match connection
+                    .run_blocking(move || Ok(hook(PageHookContext::new(inner))))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(Box::new(error) as BoxError),
+                }
+            })
+    }
+
+    /// Declares an `after_navigation` Hook, as
+    /// [`crate::Crawl::after_navigation`] does, running `hook` on one of the
+    /// connection's tracked blocking threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Crawl::after_navigation`].
+    pub fn after_navigation<P, F>(&mut self, on: impl Into<HookOn<P>>, hook: F) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'static,
+        F: Fn(PageHookContext<P>) -> Result<(), BoxError> + Send + Sync + 'static,
+    {
+        let hook = Arc::new(hook);
+        self.inner
+            .after_navigation(on, move |inner: crate::PageHookContext<P>| async move {
+                let connection = inner.connection().clone();
+                match connection
+                    .run_blocking(move || Ok(hook(PageHookContext::new(inner))))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(Box::new(error) as BoxError),
+                }
+            })
+    }
+
+    /// Declares a `page_ready` Hook, as [`crate::Crawl::page_ready`] does,
+    /// running `hook` on one of the connection's tracked blocking threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Crawl::page_ready`].
+    pub fn page_ready<P, F>(&mut self, on: impl Into<HookOn<P>>, hook: F) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'static,
+        F: Fn(PageHookContext<P>) -> Result<(), BoxError> + Send + Sync + 'static,
+    {
+        let hook = Arc::new(hook);
+        self.inner
+            .page_ready(on, move |inner: crate::PageHookContext<P>| async move {
+                let connection = inner.connection().clone();
+                match connection
+                    .run_blocking(move || Ok(hook(PageHookContext::new(inner))))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(Box::new(error) as BoxError),
+                }
+            })
+    }
+
+    /// Declares a `before_record_commit` Hook, as
+    /// [`crate::Crawl::before_record_commit`] does, running `hook` on one of
+    /// the connection's tracked blocking threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Crawl::before_record_commit`].
+    pub fn before_record_commit<T, F>(
+        &mut self,
+        on: impl Into<RecordHookOn<T>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        T: DeserializeOwned + Serialize + Send + 'static,
+        F: Fn(BeforeRecordCommitContext<T>) -> Result<T, BoxError> + Send + Sync + 'static,
+    {
+        let hook = Arc::new(hook);
+        self.inner.before_record_commit(
+            on,
+            move |inner: crate::BeforeRecordCommitContext<T>| async move {
+                let connection = inner.connection().clone();
+                match connection
+                    .run_blocking(move || Ok(hook(BeforeRecordCommitContext::new(inner))))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(Box::new(error) as BoxError),
+                }
+            },
+        )
+    }
+
     /// Serves `run`, a Run this crawl started, as [`crate::Crawl::serve`]
     /// does, and blocks the calling thread, and only it, until the Run
     /// ends; returns the Run's report.
@@ -163,6 +343,10 @@ pub struct AttemptRun {
 }
 
 impl AttemptRun {
+    pub(super) fn new(inner: crate::AttemptRun, connection: blocking::ClientConnection) -> Self {
+        Self { inner, connection }
+    }
+
     /// The Run's ID, read without a round trip.
     pub fn id(&self) -> &RunId {
         self.inner.id()
@@ -293,6 +477,24 @@ impl<P> CrawlContext<P> {
     /// The attempt's number, 1 for the first.
     pub fn attempt(&self) -> u32 {
         self.inner.attempt()
+    }
+
+    /// The request's depth in the crawl: 0 for a seed, `parent + 1` for an
+    /// enqueued child request (ADR 0093).
+    pub fn depth(&self) -> u32 {
+        self.inner.depth()
+    }
+
+    /// The fetch tier serving this attempt, as an open value (ADR 0093).
+    pub fn tier(&self) -> &FetchTier {
+        self.inner.tier()
+    }
+
+    /// The main document's final response, after redirects, as
+    /// [`crate::CrawlContext::response`], whose body reads by blocking.
+    #[must_use]
+    pub fn response(&self) -> blocking::Response {
+        blocking::Response::from_async(self.inner.response().clone())
     }
 
     /// The Run's ID.

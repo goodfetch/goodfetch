@@ -11,31 +11,125 @@
 //! so what it stages meanwhile, after its handler answered, is discarded.
 //! A Run with no Hook at the Record stage sends no message here.
 
+use goodfetch_dataset::Rejection;
+use goodfetch_engine::mask::Scope;
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandled;
+use goodfetch_protocol::foxhound::hook::{CrawlHookEnding, CrawlHookStage};
 
 use super::Answer;
-use super::hook_call::{HookTarget, called};
-use crate::staging::SetAside;
+use super::hook_call::{
+    HookTarget, call_record_hook, run_settings_hooks, unexpected_ending_in_hook,
+};
 
 /// The answer of an attempt whose handler answered `handled`, once each
 /// Record it is about to commit went through the Record stage's Hooks:
-/// `handled` when every call returned, else how the first that did not
-/// ended the attempt.
+/// `handled` when every call returned (with changed Records re-checked once
+/// against their Dataset's schema, dropped Records counted by reason, and
+/// rejected Records staged into the rejection table), else how the first
+/// raising Hook ended the attempt (discarding everything staged).
 pub(super) async fn passed(target: HookTarget<'_>, handled: CrawlRequestHandled) -> Answer {
     let label = target.leased.crawl_request.label.as_str();
-    let pushed = target.lease.set_aside();
-    let records = pushed.iter().flat_map(SetAside::records);
+    let Some(mut pushed) = target.lease.set_aside() else {
+        return Answer::Handled(handled);
+    };
+    let checked = pushed.records_mut();
+    let (staged_records, staged_hashes) = checked.take_staged();
+    let mut kept_records = Vec::with_capacity(staged_records.len());
+    let mut kept_hashes = Vec::with_capacity(staged_hashes.len());
     let mut ended = None;
-    'records: for record in records {
+    let work = target.run.identity().metrics().counted_work();
+    let datasets = target.lease.datasets();
+
+    'records: for (mut record, schema_hash) in staged_records.into_iter().zip(staged_hashes) {
+        if let Err(answer) = run_settings_hooks(
+            target,
+            &CrawlHookStage::BeforeRecordCommit,
+            target.hooks.settings_on_record(label, &record.dataset),
+            &target.leased.crawl_request.url,
+            None,
+        )
+        .await
+        {
+            ended = Some(answer);
+            break 'records;
+        }
+        let mut changed_by: Option<String> = None;
+        let mut rejected_by: Option<(String, String)> = None;
+        let mut disposed = false;
         for hook in target.hooks.on_record(label, &record.dataset) {
-            if let Some(answer) = called(target, hook, Some(record)).await {
-                ended = Some(answer);
-                break 'records;
+            let answer = match call_record_hook(target, hook, &record).await {
+                Ok(answer) => answer,
+                Err(answer) => {
+                    ended = Some(answer);
+                    break 'records;
+                }
+            };
+            if let Some(ending) = answer.ending {
+                match ending {
+                    CrawlHookEnding::Drop { reason } => {
+                        checked.record_drop(&record.dataset, mask_kept(target, &reason));
+                        disposed = true;
+                        break;
+                    }
+                    CrawlHookEnding::Reject { reason } => {
+                        rejected_by = Some((reason, hook.name.clone()));
+                        disposed = true;
+                        break;
+                    }
+                    other => {
+                        ended = Some(unexpected_ending_in_hook(hook, label, &other));
+                        break 'records;
+                    }
+                }
+            }
+            if let Some(replacement) = answer.record
+                && replacement != record.data
+            {
+                record.data = replacement;
+                changed_by = Some(hook.name.clone());
             }
         }
+        if let Some((reason, hook_name)) = rejected_by {
+            checked.record_rejection(Rejection::from_hook(
+                record.dataset,
+                record.data,
+                reason,
+                hook_name,
+            ));
+            continue;
+        }
+        if disposed {
+            continue;
+        }
+        if let Some(hook_name) = changed_by {
+            match datasets.check_hook_record(&record.dataset, record.data, &hook_name, work) {
+                Ok(valid_data) => {
+                    record.data = valid_data;
+                    kept_records.push(record);
+                    kept_hashes.push(schema_hash);
+                }
+                Err(rejection) => {
+                    checked.record_rejection(rejection);
+                }
+            }
+        } else {
+            kept_records.push(record);
+            kept_hashes.push(schema_hash);
+        }
     }
-    if let Some(pushed) = pushed {
-        target.lease.put_back(pushed);
-    }
+
+    checked.restore_staged(kept_records, kept_hashes);
+    target.lease.put_back(pushed);
     ended.unwrap_or(Answer::Handled(handled))
+}
+
+fn mask_kept(target: HookTarget<'_>, text: &str) -> String {
+    target
+        .run
+        .keys()
+        .secrets()
+        .mask()
+        .masks()
+        .apply(text, Scope::Kept)
+        .into_owned()
 }

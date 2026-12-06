@@ -8,6 +8,10 @@
 //! answers its requests itself reads them from
 //! [`CrawlRun::crawl_requests`], the stream beneath the serve. The SDK
 //! spawns no task.
+//!
+//! Size: one concern, the async `Crawl` declaration and `serve` loop
+//! dispatching both handler attempts and Hook-in-code calls on its Labels,
+//! Datasets and Hooks.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -22,7 +26,7 @@ use std::sync::atomic::Ordering;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt as _, StreamExt as _};
 use goodfetch_collie_client::{
-    Answer, BoxError, ClientConnection, Error, EventStream, HandlerCall, Run,
+    Answer, BoxError, ClientConnection, Error, ErrorCode, EventStream, HandlerCall, Run,
 };
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_REQUEST_HANDLE, CRAWL_SERVE, CRAWL_START, CrawlRequestHandleParams, CrawlStartParams,
@@ -32,7 +36,14 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::dataset::{
     DATASET_DUPLICATE, DatasetDeclaration as WireDataset, DatasetDuplicateDetails,
 };
+#[cfg(feature = "test-util")]
+use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails};
 use goodfetch_protocol::foxhound::error_code;
+#[cfg(feature = "test-util")]
+use goodfetch_protocol::foxhound::hook::{
+    CrawlHookDeclaration, HOOK_UNKNOWN, HookUnknownDetails, closest_hook_name,
+};
+use goodfetch_protocol::foxhound::hook::{CrawlHookHandleParams, CrawlHookHandled, CrawlHookStage};
 use goodfetch_protocol::foxhound::report::CrawlRunReport;
 use goodfetch_protocol::run::{RunId, RunParams, Tags};
 use serde::Serialize;
@@ -46,6 +57,7 @@ mod context;
 mod declaration;
 mod export;
 mod handles;
+mod hooks;
 mod outcomes;
 mod records;
 mod run;
@@ -61,6 +73,14 @@ pub use declaration::{DatasetDeclaration, LabelDeclaration};
 pub use export::{Export, ExportDataset};
 use handles::Seeded;
 pub use handles::{Dataset, Label, Seed};
+pub use hooks::{
+    AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, HookOn, PageHookContext,
+    RecordHookOn, RequestChange, ResponseChange,
+};
+use hooks::{
+    DeclaredHook, DeliveredHook, HookFuture, build_declaration, decode_payload, decode_record,
+    encode_hook_record, hook_panicked, hook_params_unread,
+};
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use records::{DatasetRecord, ReadRecords, ReadRejectedRecords};
 pub use run::{CrawlCall, CrawlRun};
@@ -130,6 +150,8 @@ pub struct Crawl<'a> {
     /// Each Label in the order declared.
     labels: Vec<Declared<'a>>,
     datasets: Vec<WireDataset>,
+    /// Each Hook in code in the order declared (ADR 0104).
+    hooks: Vec<DeclaredHook<'a>>,
 }
 
 /// A Label a crawl declares: its name, what `crawl.start` declares it
@@ -154,12 +176,39 @@ impl fmt::Debug for Crawl<'_> {
             .iter()
             .map(|declared| (&*declared.name, declared.handler.is_some()))
             .collect();
+        let hooks: Vec<(&str, &str)> = self
+            .hooks
+            .iter()
+            .map(|hook| (hook.wire.name.as_str(), hook.wire.stage.as_str()))
+            .collect();
         formatter
             .debug_struct("Crawl")
             .field("labels", &labels)
             .field("datasets", &self.datasets)
+            .field("hooks", &hooks)
             .finish_non_exhaustive()
     }
+}
+
+/// Wire declarations returned for `crawl.run_handler` (ADR 0105).
+#[cfg(feature = "test-util")]
+pub(crate) type RunHandlerDeclarations = (
+    CrawlId,
+    BTreeMap<String, WireLabel>,
+    BTreeMap<String, WireDataset>,
+    Arc<[String]>,
+);
+
+/// Wire declarations returned for `crawl.run_hook` (ADR 0105).
+#[cfg(feature = "test-util")]
+pub(crate) struct RunHookDeclarations {
+    pub(crate) crawl_id: CrawlId,
+    pub(crate) labels: BTreeMap<String, WireLabel>,
+    pub(crate) datasets: BTreeMap<String, WireDataset>,
+    pub(crate) hooks: Vec<CrawlHookDeclaration>,
+    pub(crate) label: String,
+    pub(crate) dataset: Option<String>,
+    pub(crate) declared: Arc<[String]>,
 }
 
 impl<'a> Crawl<'a> {
@@ -169,16 +218,18 @@ impl<'a> Crawl<'a> {
             id: CrawlId::next(),
             labels: Vec::new(),
             datasets: Vec::new(),
+            hooks: Vec::new(),
         }
     }
 
-    /// The same crawl, its Labels, handlers and Datasets shared: what a
+    /// The same crawl, its Labels, handlers, Datasets and Hooks shared: what a
     /// blocking serve moves to the connection's runtime.
     pub(crate) fn shared(&self) -> Self {
         Self {
             id: self.id,
             labels: self.labels.clone(),
             datasets: self.datasets.clone(),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -303,6 +354,265 @@ impl<'a> Crawl<'a> {
         })
     }
 
+    /// Declares a `before_request` Hook in code on this crawl (ADR 0104):
+    /// runs before each fetch attempt (including retries), after any
+    /// settings-named `before_request` Hooks, in declaration order.
+    ///
+    /// Every Hook in code is a round trip per Crawl request counted in
+    /// `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
+    /// (10 s, settable per Label), and makes the Run non-detachable; declare a
+    /// Script Hook in settings instead to avoid the round trip (ADR 0080).
+    /// There is no `request_ended` Hook or failed-request handler in code:
+    /// read endings from committed state with [`CrawlRun::outcomes`] and
+    /// [`CrawlRun::failed_requests`] (ADRs 0102, 0104).
+    ///
+    /// Name the Hook explicitly with [`HookOn::named`] so `hook_failed`, the
+    /// Run trace and `runHook` identify it clearly; closures without one get
+    /// `before_request#position`.
+    ///
+    /// ```compile_fail
+    /// use goodfetch_foxhound::Crawl;
+    /// let mut crawl = Crawl::new();
+    /// let _ = crawl.request_ended(|_| async { Ok(()) });
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use goodfetch_foxhound::Crawl;
+    /// let mut crawl = Crawl::new();
+    /// let _ = crawl.on_failed_request(|_| async { Ok(()) });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `hook_ineffective` for an empty Label scope, `label_unknown` for a
+    /// Label of another crawl, and `hook_duplicate` for a second Hook of one
+    /// name on this crawl.
+    pub fn before_request<P, F, Fut>(
+        &mut self,
+        on: impl Into<HookOn<P>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'a,
+        F: FnOnce(BeforeRequestContext<P>) -> Fut + Clone + Send + Sync + 'a,
+        Fut: Future<Output = Result<RequestChange, BoxError>> + Send + 'a,
+    {
+        let (labels, name) = on.into().into_parts();
+        let wire = build_declaration(
+            self.id,
+            &self.declared(),
+            &self.declared_datasets(),
+            &self.hooks,
+            CrawlHookStage::BeforeRequest,
+            labels,
+            None,
+            name,
+        )?;
+        let run = Arc::new(move |delivered: DeliveredHook| {
+            let payload = decode_payload::<P>(delivered.payload.clone())?;
+            let hook = hook.clone();
+            let future: HookFuture<'a> = Box::pin(async move {
+                let change = hook(BeforeRequestContext::new(delivered, payload)).await?;
+                Ok(change.into_handled())
+            });
+            Ok(future)
+        });
+        self.hooks.push(DeclaredHook { wire, run });
+        Ok(())
+    }
+
+    /// Declares an `after_response` Hook in code on this crawl (ADR 0104):
+    /// runs after the final response arrives, before status rules, after any
+    /// settings-named `after_response` Hooks, in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// `hook_ineffective` for an empty Label scope, `label_unknown` for a
+    /// Label of another crawl, and `hook_duplicate` for a second Hook of one
+    /// name on this crawl.
+    pub fn after_response<P, F, Fut>(
+        &mut self,
+        on: impl Into<HookOn<P>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'a,
+        F: FnOnce(AfterResponseContext<P>) -> Fut + Clone + Send + Sync + 'a,
+        Fut: Future<Output = Result<ResponseChange, BoxError>> + Send + 'a,
+    {
+        let (labels, name) = on.into().into_parts();
+        let wire = build_declaration(
+            self.id,
+            &self.declared(),
+            &self.declared_datasets(),
+            &self.hooks,
+            CrawlHookStage::AfterResponse,
+            labels,
+            None,
+            name,
+        )?;
+        let run = Arc::new(move |delivered: DeliveredHook| {
+            let payload = decode_payload::<P>(delivered.payload.clone())?;
+            let ctx = AfterResponseContext::new(delivered, payload)?;
+            let hook = hook.clone();
+            let future: HookFuture<'a> = Box::pin(async move {
+                let change = hook(ctx).await?;
+                Ok(change.into_handled())
+            });
+            Ok(future)
+        });
+        self.hooks.push(DeclaredHook { wire, run });
+        Ok(())
+    }
+
+    /// Declares a `before_navigation` Hook in code on this crawl (ADR 0104):
+    /// runs before main-frame navigation on navigating tiers (`browser`,
+    /// `light_browser`), after any settings-named `before_navigation` Hooks,
+    /// in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// `hook_ineffective` for an empty Label scope (or at Run start when all
+    /// target Labels force a non-navigating tier), `label_unknown` for a
+    /// Label of another crawl, and `hook_duplicate` for a second Hook of one
+    /// name on this crawl.
+    pub fn before_navigation<P, F, Fut>(
+        &mut self,
+        on: impl Into<HookOn<P>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'a,
+        F: FnOnce(PageHookContext<P>) -> Fut + Clone + Send + Sync + 'a,
+        Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
+    {
+        self.page_hook(CrawlHookStage::BeforeNavigation, on, hook)
+    }
+
+    /// Declares an `after_navigation` Hook in code on this crawl (ADR 0104):
+    /// runs after main-frame navigation on navigating tiers (`browser`,
+    /// `light_browser`), after any settings-named `after_navigation` Hooks,
+    /// in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// `hook_ineffective` for an empty Label scope (or at Run start when all
+    /// target Labels force a non-navigating tier), `label_unknown` for a
+    /// Label of another crawl, and `hook_duplicate` for a second Hook of one
+    /// name on this crawl.
+    pub fn after_navigation<P, F, Fut>(
+        &mut self,
+        on: impl Into<HookOn<P>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'a,
+        F: FnOnce(PageHookContext<P>) -> Fut + Clone + Send + Sync + 'a,
+        Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
+    {
+        self.page_hook(CrawlHookStage::AfterNavigation, on, hook)
+    }
+
+    /// Declares a `page_ready` Hook in code on this crawl (ADR 0104):
+    /// runs on every tier just before the handler, with its page, after any
+    /// settings-named `page_ready` Hooks, in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// `hook_ineffective` for an empty Label scope, `label_unknown` for a
+    /// Label of another crawl, and `hook_duplicate` for a second Hook of one
+    /// name on this crawl.
+    pub fn page_ready<P, F, Fut>(&mut self, on: impl Into<HookOn<P>>, hook: F) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'a,
+        F: FnOnce(PageHookContext<P>) -> Fut + Clone + Send + Sync + 'a,
+        Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
+    {
+        self.page_hook(CrawlHookStage::PageReady, on, hook)
+    }
+
+    fn page_hook<P, F, Fut>(
+        &mut self,
+        stage: CrawlHookStage,
+        on: impl Into<HookOn<P>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        P: DeserializeOwned + Send + 'a,
+        F: FnOnce(PageHookContext<P>) -> Fut + Clone + Send + Sync + 'a,
+        Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
+    {
+        let (labels, name) = on.into().into_parts();
+        let wire = build_declaration(
+            self.id,
+            &self.declared(),
+            &self.declared_datasets(),
+            &self.hooks,
+            stage,
+            labels,
+            None,
+            name,
+        )?;
+        let run = Arc::new(move |delivered: DeliveredHook| {
+            let payload = decode_payload::<P>(delivered.payload.clone())?;
+            let ctx = PageHookContext::new(delivered, payload)?;
+            let hook = hook.clone();
+            let future: HookFuture<'a> = Box::pin(async move {
+                hook(ctx).await?;
+                Ok(CrawlHookHandled::default())
+            });
+            Ok(future)
+        });
+        self.hooks.push(DeclaredHook { wire, run });
+        Ok(())
+    }
+
+    /// Declares a `before_record_commit` Hook in code on this crawl
+    /// (ADR 0104): runs before each staged Record commits, after any
+    /// settings-named `before_record_commit` Hooks, in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// `hook_ineffective` for an empty Dataset or Label scope,
+    /// `dataset_unknown` / `label_unknown` for another crawl's handle, and
+    /// `hook_duplicate` for a second Hook of one name on this crawl.
+    pub fn before_record_commit<T, F, Fut>(
+        &mut self,
+        on: impl Into<RecordHookOn<T>>,
+        hook: F,
+    ) -> Result<(), Error>
+    where
+        T: DeserializeOwned + Serialize + Send + 'a,
+        F: FnOnce(BeforeRecordCommitContext<T>) -> Fut + Clone + Send + Sync + 'a,
+        Fut: Future<Output = Result<T, BoxError>> + Send + 'a,
+    {
+        let (datasets, labels, name) = on.into().into_parts();
+        let wire = build_declaration(
+            self.id,
+            &self.declared(),
+            &self.declared_datasets(),
+            &self.hooks,
+            CrawlHookStage::BeforeRecordCommit,
+            labels,
+            datasets,
+            name,
+        )?;
+        let run = Arc::new(move |mut delivered: DeliveredHook| {
+            let dataset = delivered.record_dataset.take().unwrap_or_default();
+            let original = delivered.record_raw.take();
+            let record = decode_record::<T>(delivered.record_value.take())?;
+            let ctx = BeforeRecordCommitContext::new(delivered, dataset, record);
+            let hook = hook.clone();
+            let future: HookFuture<'a> = Box::pin(async move {
+                let updated = hook(ctx).await?;
+                encode_hook_record(&updated, original.as_ref())
+            });
+            Ok(future)
+        });
+        self.hooks.push(DeclaredHook { wire, run });
+        Ok(())
+    }
+
     /// Serves `run`, a Run this crawl started: answers each of the Run's
     /// Crawl requests with its Label's handler, as many at once as the
     /// engine sends, each polled inside this future and caught at a panic,
@@ -328,7 +638,7 @@ impl<'a> Crawl<'a> {
         let run_id = run.id().clone();
         let _reader = run.requests.enter(&run_id);
         let declared: Arc<[String]> = self.declared().into();
-        let mut report = run.ended();
+        let mut report = run.report().no_timeout().into_future();
         let mut extra_serves = FuturesUnordered::new();
         for _ in 1..run.workers {
             let connection = run.connection.clone();
@@ -357,20 +667,102 @@ impl<'a> Crawl<'a> {
         ended.map(Answer::into_inner)
     }
 
-    /// One serving loop polling `run.requests` and driving attempts until the
-    /// stream closes.
+    /// One serving loop polling `run.requests` (both handler requests and Hook
+    /// calls) and driving attempts until both streams close.
     async fn serve_loop(&self, run_id: &RunId, run: &CrawlRun, declared: &Arc<[String]>) {
-        let mut attempts = FuturesUnordered::new();
-        let mut reading = true;
-        while reading || !attempts.is_empty() {
+        let mut attempts: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
+            FuturesUnordered::new();
+        let mut reading_requests = true;
+        let mut reading_hooks = true;
+        while reading_requests || reading_hooks || !attempts.is_empty() {
             tokio::select! {
                 biased;
                 Some(()) = attempts.next(), if !attempts.is_empty() => {}
-                call = run.requests.next(run_id), if reading => match call {
-                    Some(call) => attempts.push(self.attempt(call, run, declared)),
-                    None => reading = false,
+                call = run.requests.next(run_id), if reading_requests => match call {
+                    Some(call) => attempts.push(Box::pin(self.attempt(call, run, declared))),
+                    None => reading_requests = false,
+                },
+                call = run.requests.next_hook(run_id), if reading_hooks => match call {
+                    Some(call) => attempts.push(Box::pin(self.hook_call(call, run, declared))),
+                    None => reading_hooks = false,
                 },
             }
+        }
+    }
+
+    /// Runs one `crawl_hook.handle` call with its declared Hook and answers
+    /// the engine, catching panics as `hook_failed` (ADRs 0104 and 0109).
+    async fn hook_call(&self, call: HandlerCall, run: &CrawlRun, declared: &Arc<[String]>) {
+        self.hook_call_on(call, &run.connection, &run.run, declared)
+            .await;
+    }
+
+    /// Runs one ephemeral `crawl.run_hook` call on `run` (ADR 0105).
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn hook_ephemeral(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
+        self.hook_call_on(call, connection, run, declared).await;
+    }
+
+    /// Shared Hook executor for both `Crawl::serve` and `TestEngine::run_hook`.
+    async fn hook_call_on(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
+        let params: CrawlHookHandleParams = match call.deserialize_params() {
+            Ok(params) => params,
+            Err(error) => {
+                sent(call.fail(hook_params_unread(&error), ErrorCode::HOOK_FAILED));
+                return;
+            }
+        };
+        let stage = params.stage.clone();
+        let hook_name = params.hook.clone();
+        let label = params.crawl_request.label.clone();
+        let Some(declared_hook) = self
+            .hooks
+            .iter()
+            .find(|candidate| candidate.wire.name == hook_name)
+        else {
+            let error = Error::refused(
+                goodfetch_protocol::foxhound::hook::CRAWL_HOOK_HANDLE.name,
+                &format!("the crawl declares no Hook named `{hook_name}`"),
+                "Declare every Hook on the Crawl before starting and serving its Run.",
+            );
+            sent(call.fail(error, ErrorCode::HOOK_FAILED));
+            return;
+        };
+        let hook_fn = Arc::clone(&declared_hook.run);
+        let delivered = DeliveredHook::new(
+            connection.clone(),
+            run,
+            params,
+            self.id,
+            Arc::clone(declared),
+        );
+        let finisher = delivered.finisher();
+        let outcome = tokio::select! {
+            biased;
+            () = call.cancelled() => return,
+            outcome = AssertUnwindSafe(async move { hook_fn(delivered)?.await }).catch_unwind() => {
+                outcome.unwrap_or_else(|panic| {
+                    Err(Box::new(hook_panicked(&stage, &hook_name, &label, &*panic)) as BoxError)
+                })
+            }
+        };
+        match finisher.resolve(outcome) {
+            Ok(handled) => sent(call.answer(
+                serde_json::to_value(handled).expect("invariant: a Hook answer serializes"),
+            )),
+            Err(error) => sent(call.fail(error, ErrorCode::HOOK_FAILED)),
         }
     }
 
@@ -378,7 +770,31 @@ impl<'a> Crawl<'a> {
     /// a `ctx.skip` or `ctx.retry` the handler called ends the attempt as
     /// it asked, whatever the handler then returned (ADR 0109).
     async fn attempt(&self, call: HandlerCall, run: &CrawlRun, declared: &Arc<[String]>) {
-        match self.handler_of(&call, run, declared) {
+        self.attempt_on(call, &run.connection, &run.run, declared)
+            .await;
+    }
+
+    /// Runs one ephemeral `crawl.run_handler` attempt on `run` (ADR 0105).
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn attempt_ephemeral(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
+        self.attempt_on(call, connection, run, declared).await;
+    }
+
+    /// Shared attempt executor for both `Crawl::serve` and `TestEngine::run_handler`.
+    async fn attempt_on(
+        &self,
+        call: HandlerCall,
+        connection: &ClientConnection,
+        run: &Run,
+        declared: &Arc<[String]>,
+    ) {
+        match self.handler_of(&call, connection, run, declared) {
             Ok((label, handler, delivered)) => {
                 let finisher = delivered.finisher();
                 let outcome = AssertUnwindSafe(async move { handler(delivered)?.await })
@@ -398,10 +814,11 @@ impl<'a> Crawl<'a> {
     fn handler_of(
         &self,
         call: &HandlerCall,
-        run: &CrawlRun,
+        connection: &ClientConnection,
+        run: &Run,
         declared: &Arc<[String]>,
     ) -> Result<(Arc<str>, &Handler<'a>, Delivered), Error> {
-        let delivered = delivered(call, &run.connection, &run.run, self.id, declared)
+        let delivered = delivered(call, connection, run, self.id, declared)
             .map_err(|error| params_unread(&error))?;
         let label = delivered.label();
         let Some(Declared {
@@ -413,6 +830,210 @@ impl<'a> Crawl<'a> {
             return Err(label_unknown(label, declared.to_vec()));
         };
         Ok((Arc::clone(name), handler, delivered))
+    }
+
+    /// Validates that `label_name` belongs to this crawl and has an attached
+    /// handler, and returns the wire Label/Dataset maps for `crawl.run_handler`.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn run_handler_declarations(
+        &self,
+        label_name: &str,
+        label_crawl: CrawlId,
+    ) -> Result<RunHandlerDeclarations, Error> {
+        if label_crawl != self.id {
+            return Err(self.label_unknown(label_name));
+        }
+        let Some(target) = self
+            .labels
+            .iter()
+            .find(|declared| *declared.name == *label_name)
+        else {
+            return Err(self.label_unknown(label_name));
+        };
+        if target.handler.is_none() {
+            return Err(Error::of_sdk(
+                &LABEL_UNHANDLED,
+                &format!("the crawl attaches no handler to the Label `{label_name}`"),
+                "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
+                &json!({ "label": label_name }),
+            ));
+        }
+        let labels = self
+            .labels
+            .iter()
+            .map(|declared| (declared.name.to_string(), declared.wire.clone()))
+            .collect();
+        let datasets = self
+            .datasets
+            .iter()
+            .map(|dataset| (dataset.name.clone(), dataset.clone()))
+            .collect();
+        let declared: Arc<[String]> = self.declared().into();
+        Ok((self.id, labels, datasets, declared))
+    }
+
+    /// Validates that `hook_name` exists on this crawl, resolves the target
+    /// Label and optional Dataset, and returns wire declarations for
+    /// `crawl.run_hook` (ADR 0105).
+    #[cfg(feature = "test-util")]
+    pub(crate) fn run_hook_declarations(
+        &self,
+        hook_name: &str,
+        label: Option<(&str, CrawlId)>,
+        dataset: Option<(&str, CrawlId)>,
+    ) -> Result<RunHookDeclarations, Error> {
+        let target = self
+            .hooks
+            .iter()
+            .find(|declared| declared.wire.name == hook_name)
+            .ok_or_else(|| self.hook_unknown(hook_name))?;
+
+        let resolved_label = self.resolve_hook_label(hook_name, &target.wire, label)?;
+        let resolved_dataset = self.resolve_hook_dataset(hook_name, &target.wire, dataset)?;
+
+        let labels = self
+            .labels
+            .iter()
+            .map(|declared| (declared.name.to_string(), declared.wire.clone()))
+            .collect();
+        let datasets = self
+            .datasets
+            .iter()
+            .map(|dataset| (dataset.name.clone(), dataset.clone()))
+            .collect();
+        let hooks = self.hooks.iter().map(|hook| hook.wire.clone()).collect();
+        let declared: Arc<[String]> = self.declared().into();
+        Ok(RunHookDeclarations {
+            crawl_id: self.id,
+            labels,
+            datasets,
+            hooks,
+            label: resolved_label,
+            dataset: resolved_dataset,
+            declared,
+        })
+    }
+
+    #[cfg(feature = "test-util")]
+    fn hook_unknown(&self, hook_name: &str) -> Error {
+        let closest = closest_hook_name(
+            hook_name,
+            self.hooks
+                .iter()
+                .map(|declared| declared.wire.name.as_str()),
+        )
+        .map(str::to_owned);
+        let message = match closest.as_deref() {
+            Some(suggestion) => {
+                format!("the crawl holds no Hook named `{hook_name}`; did you mean `{suggestion}`?")
+            }
+            None => {
+                format!("the crawl holds no Hook named `{hook_name}` (the crawl declares no Hooks)")
+            }
+        };
+        let fix = match closest.as_deref() {
+            Some(suggestion) => {
+                format!("Pass `{suggestion}` or name the Hook explicitly with `.named(...)`.")
+            }
+            None => "Declare a Hook on the Crawl before calling `run_hook`.".to_owned(),
+        };
+        Error::of_sdk(
+            &HOOK_UNKNOWN,
+            &message,
+            &fix,
+            &HookUnknownDetails {
+                hook: hook_name.to_owned(),
+                closest,
+            },
+        )
+    }
+
+    #[cfg(feature = "test-util")]
+    fn resolve_hook_label(
+        &self,
+        hook_name: &str,
+        wire: &CrawlHookDeclaration,
+        label: Option<(&str, CrawlId)>,
+    ) -> Result<String, Error> {
+        match label {
+            Some((name, crawl_id)) => {
+                if crawl_id != self.id
+                    || !self.labels.iter().any(|declared| *declared.name == *name)
+                {
+                    return Err(self.label_unknown(name));
+                }
+                if let Some(scoped) = &wire.labels
+                    && !scoped.iter().any(|allowed| allowed == name)
+                {
+                    return Err(Error::of_sdk(
+                        &goodfetch_protocol::key_value_store::VALUE_INVALID,
+                        &format!("Hook `{hook_name}` is scoped to Labels {scoped:?}, not `{name}`"),
+                        "Pass a Label that this Hook is scoped to.",
+                        &json!({ "field": "label", "hook": hook_name, "label": name }),
+                    ));
+                }
+                Ok(name.to_owned())
+            }
+            None => match wire.labels.as_deref() {
+                Some([single]) => Ok(single.clone()),
+                _ if self.labels.len() == 1 => Ok(self.labels[0].name.to_string()),
+                _ => Err(Error::of_sdk(
+                    &goodfetch_protocol::key_value_store::VALUE_INVALID,
+                    &format!(
+                        "`run_hook` for `{hook_name}` requires a `.label(&label)` when multiple or no Labels match"
+                    ),
+                    "Pass `.label(&label)` on `HookInput` naming one of the Labels this Hook is scoped to.",
+                    &json!({ "field": "label", "hook": hook_name }),
+                )),
+            },
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    fn resolve_hook_dataset(
+        &self,
+        hook_name: &str,
+        wire: &CrawlHookDeclaration,
+        dataset: Option<(&str, CrawlId)>,
+    ) -> Result<Option<String>, Error> {
+        match dataset {
+            Some((name, crawl_id)) => {
+                if crawl_id != self.id
+                    || !self.datasets.iter().any(|declared| declared.name == name)
+                {
+                    return Err(Error::of_sdk(
+                        &DATASET_UNKNOWN,
+                        &format!("the crawl does not declare the Dataset `{name}`"),
+                        "Use a Dataset declared on the same Crawl passed to `run_hook`.",
+                        &DatasetUnknownDetails {
+                            dataset: name.to_owned(),
+                            declared: self.declared_datasets(),
+                        },
+                    ));
+                }
+                if let Some(scoped) = &wire.datasets
+                    && !scoped.iter().any(|allowed| allowed == name)
+                {
+                    return Err(Error::of_sdk(
+                        &goodfetch_protocol::key_value_store::VALUE_INVALID,
+                        &format!(
+                            "Hook `{hook_name}` is scoped to Datasets {scoped:?}, not `{name}`"
+                        ),
+                        "Pass a Dataset that this Hook is scoped to.",
+                        &json!({ "field": "dataset", "hook": hook_name, "dataset": name }),
+                    ));
+                }
+                Ok(Some(name.to_owned()))
+            }
+            None if wire.stage == CrawlHookStage::BeforeRecordCommit => {
+                match wire.datasets.as_deref() {
+                    Some([single]) => Ok(Some(single.clone())),
+                    _ if self.datasets.len() == 1 => Ok(Some(self.datasets[0].name.clone())),
+                    _ => Ok(None),
+                }
+            }
+            None => Ok(None),
+        }
     }
 
     /// The `label_unhandled` of the crawl's first Label with no handler,
@@ -435,6 +1056,14 @@ impl<'a> Crawl<'a> {
         self.labels
             .iter()
             .map(|declared| declared.name.to_string())
+            .collect()
+    }
+
+    /// The names of the Datasets the crawl declares, in order.
+    fn declared_datasets(&self) -> Vec<String> {
+        self.datasets
+            .iter()
+            .map(|declared| declared.name.clone())
             .collect()
     }
 
@@ -467,6 +1096,7 @@ impl<'a> Crawl<'a> {
                 .map(|declared| (declared.name.to_string(), declared.wire.clone()))
                 .collect(),
             datasets: self.datasets.clone(),
+            hooks: self.hooks.iter().map(|hook| hook.wire.clone()).collect(),
             ..start_params(requests)?
         })
     }
@@ -598,6 +1228,7 @@ fn start_params(seeds: Vec<SeedRequest>) -> Result<CrawlStartParams, Error> {
         limits: Vec::new(),
         timeout: None,
         recording: None,
+        recording_bytes: None,
         detached: false,
         group_member: None,
         partitions: None,
@@ -829,4 +1460,10 @@ const _: () = {
     send_static::<EnqueueLinks>();
     send_static::<<EnqueueLinks as IntoFuture>::IntoFuture>();
     send_static::<LinkPayload<()>>();
+    send_sync_static::<HookOn<serde_json::Value>>();
+    send_sync_static::<RecordHookOn<serde_json::Value>>();
+    send_sync_static::<BeforeRequestContext<serde_json::Value>>();
+    send_sync_static::<AfterResponseContext<serde_json::Value>>();
+    send_sync_static::<PageHookContext<serde_json::Value>>();
+    send_sync_static::<BeforeRecordCommitContext<serde_json::Value>>();
 };

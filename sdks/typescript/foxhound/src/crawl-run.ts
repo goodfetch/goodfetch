@@ -5,7 +5,14 @@
 // is answered once the handler's result settles; closing the Run stops
 // every attempt still running. `records(dataset)` reads a Dataset's
 // committed Records as the engine streams them, one per credit granted.
-import { ClosedError, GoodfetchError, Run, type CallOptions } from "@goodfetch/collie-client";
+import {
+  ClosedError,
+  GoodfetchError,
+  HookFailedError,
+  ProgramError,
+  Run,
+  type CallOptions,
+} from "@goodfetch/collie-client";
 import {
   collieOperations,
   type Caller,
@@ -46,25 +53,44 @@ import {
   declaredLabel,
   enqueueLinksOptions,
   handlerOf,
+  hookOf,
   isLinkPayload,
   payloadAndOptions,
   payloadOf,
+  readHookRecord,
+  readPayload,
   readRecord,
   recordsRefused,
   requestOptions,
+  type AfterResponseContext,
+  type AttemptRun,
+  type BeforeRecordCommitContext,
+  type BeforeRequestContext,
   type Crawl,
   type CrawlContext,
+  type CrawlRequest,
   type Dataset,
   type DatasetRecord,
   type Label,
+  type PageHookContext,
   type PayloadThen,
   type RequestOptions,
 } from "./crawl.ts";
 import { makeExport, type Export, type ExportOptions } from "./export.ts";
 import { openSeedStream } from "./seed-stream.ts";
-import { HandlerFailedError, RecordInvalidError } from "./generated/errors.ts";
+import {
+  AttemptEndedError,
+  HandlerFailedError,
+  RecordInvalidError,
+  RetryRequestedError,
+} from "./generated/errors.ts";
+import type { SecretHeader } from "@goodfetch/collie-client/generated";
 import {
   foxhoundOperations,
+  type BlockCause,
+  type CrawlHookEnding,
+  type CrawlHookHandleParams,
+  type CrawlHookHandled,
   type CrawlRequestEnqueueLinksParams,
   type CrawlRequestHandleParams,
   type CrawlRequestHandled,
@@ -76,6 +102,7 @@ import {
   type CrawlStarted,
   type DatasetRecord as WireDatasetRecord,
   type Enqueued,
+  type FetchTier,
   type FoxhoundOperationTypes,
   type OutcomeKind,
   type OutcomesAfter,
@@ -173,12 +200,19 @@ let handleIn: (
   signal: AbortSignal,
 ) => Promise<CrawlRequestHandled>;
 
+let handleHookIn: (
+  run: CrawlRun,
+  request: CrawlHookHandleParams,
+  signal: AbortSignal,
+) => Promise<CrawlHookHandled>;
+
 let attachWorkersIn: (run: CrawlRun, stop: () => Promise<void>) => void;
 
 /** A crawl's Run, opened by `Foxhound.startCrawl` (ADR 0102). */
 export class CrawlRun extends Run {
   static {
     handleIn = (run, request, signal) => run.#handle(request, signal);
+    handleHookIn = (run, request, signal) => run.#handleHook(request, signal);
     attachWorkersIn = (run, stop) => {
       run.#stopWorkers = stop;
     };
@@ -206,9 +240,10 @@ export class CrawlRun extends Run {
     crawl: Crawl | undefined,
     crawlHost: CrawlHost,
     detached = false,
+    recordPath?: string,
   ) {
     // Its report and progress are a crawl's (ADR 0120).
-    super(crawlRunHost(host), started, detached);
+    super(crawlRunHost(host), started, detached, recordPath);
     // A crawl's Run takes the `crawl` operations beside a Run's (ADR 0099).
     alsoInNamespace(this, "crawl");
     this.#crawl = crawl;
@@ -780,51 +815,335 @@ export class CrawlRun extends Run {
     }
     const attempt = new AbortController();
     this.#attempts.add(attempt);
+    let ending:
+      | { readonly kind: "skipped"; readonly message: string }
+      | { readonly kind: "retry"; readonly message: string }
+      | undefined;
+    const attemptEnded = (reason: string): AttemptEndedError =>
+      new AttemptEndedError(
+        `the attempt ${String(request.attempt)} of the crawl request \`${request.crawlRequest.id}\` already ended (${reason})`,
+        {
+          fix: "Make the call before the handler skips, retries or returns.",
+          details: { crawl_request_id: request.crawlRequest.id, reason },
+        },
+      );
+    let endReason: string | undefined;
+    const end = (
+      next:
+        | { readonly kind: "skipped"; readonly message: string }
+        | { readonly kind: "retry"; readonly message: string },
+    ): never => {
+      const first = ending === undefined;
+      ending ??= next;
+      const reason = endReason ?? (next.kind === "skipped" ? "skipped" : "retry_requested");
+      endReason ??= reason;
+      const ended = attemptEnded(reason);
+      if (!attempt.signal.aborted) attempt.abort(ended);
+      if (first && next.kind === "retry") throw retryRequested(next.message);
+      throw ended;
+    };
+    let finishReason: string = "returned";
     try {
-      await handler(this.#contextOf(crawl, request, AbortSignal.any([attempt.signal, served])));
-      return {};
+      const requestPayload = await readPayload(crawl, label, request.crawlRequest.payload);
+      await handler(
+        this.#contextOf(
+          crawl,
+          request,
+          requestPayload,
+          AbortSignal.any([attempt.signal, served]),
+          end,
+        ),
+      );
     } catch (error) {
+      finishReason =
+        error instanceof AttemptEndedError && typeof error.details?.reason === "string"
+          ? error.details.reason
+          : "handler_failed";
+      if (ending?.kind === "skipped") return { skipped: { message: ending.message } };
+      if (ending?.kind === "retry") throw retryRequested(ending.message);
       if (error instanceof GoodfetchError) throw error;
       throw handlerFailed(label, error);
     } finally {
+      endReason ??= finishReason;
+      if (!attempt.signal.aborted) attempt.abort(attemptEnded(endReason));
+      this.#attempts.delete(attempt);
+    }
+    if (ending?.kind === "skipped") return { skipped: { message: ending.message } };
+    if (ending?.kind === "retry") throw retryRequested(ending.message);
+    return {};
+  }
+
+  async #handleHook(
+    request: CrawlHookHandleParams,
+    served: AbortSignal,
+  ): Promise<CrawlHookHandled> {
+    const { label } = request.crawlRequest;
+    const crawl = this.#crawl;
+    const declared = crawl === undefined ? undefined : hookOf(crawl, request.hook);
+    if (crawl === undefined || declared === undefined) {
+      throw new HookFailedError(
+        `the Crawl declares no Hook named \`${request.hook}\` at stage \`${request.stage}\``,
+        {
+          fix: "Declare the Hook on the Crawl before starting the crawl.",
+          details: {
+            stage: request.stage,
+            hook: request.hook,
+            label,
+            exception_type: "Error",
+            exception_message: `the Crawl declares no Hook named \`${request.hook}\``,
+            exception_stack: "",
+            wrapped_code: null,
+          },
+        },
+      );
+    }
+    const attempt = new AbortController();
+    this.#attempts.add(attempt);
+    const attemptEnded = (reason: string): AttemptEndedError =>
+      new AttemptEndedError(
+        `the attempt ${String(request.attempt)} of the crawl request \`${request.crawlRequest.id}\` already ended (${reason})`,
+        {
+          fix: "Make the call before the Hook returns.",
+          details: { crawl_request_id: request.crawlRequest.id, reason },
+        },
+      );
+    let finishReason = "returned";
+    let hookEnding: CrawlHookEnding | undefined;
+    let hookClosed = false;
+    const endHook = (ending: CrawlHookEnding, reason: string): never => {
+      if (hookClosed) {
+        throw attemptEnded(finishReason);
+      }
+      if (hookEnding === undefined) {
+        hookEnding = ending;
+        finishReason = reason;
+        if (!attempt.signal.aborted) attempt.abort(attemptEnded(reason));
+      }
+      throw new HookEndingSignal();
+    };
+    let returned: unknown;
+    let initialRecordJson: string | undefined;
+    try {
+      const signal = AbortSignal.any([attempt.signal, served]);
+      const requestPayload = await readPayload(crawl, label, request.crawlRequest.payload);
+      const { context, record } = await this.#hookContextOf(
+        crawl,
+        request,
+        requestPayload,
+        signal,
+        endHook,
+      );
+      initialRecordJson =
+        request.stage === "before_record_commit" ? canonicalJson(record) : undefined;
+      returned = await declared.fn(context);
+      if (hookEnding !== undefined) {
+        return { ending: hookEnding };
+      }
+      return encodeHookResult(request.stage, returned, initialRecordJson);
+    } catch (error) {
+      if (hookEnding !== undefined) {
+        return { ending: hookEnding };
+      }
+      finishReason = "hook_failed";
+      if (
+        error instanceof GoodfetchError &&
+        (error.code === "call_cancelled" || error.code === "closed")
+      ) {
+        throw error;
+      }
+      throw hookFailed(request.stage, request.hook, label, error);
+    } finally {
+      hookClosed = true;
+      if (!attempt.signal.aborted) attempt.abort(attemptEnded(finishReason));
       this.#attempts.delete(attempt);
     }
   }
 
-  #contextOf(crawl: Crawl, request: CrawlRequestHandleParams, signal: AbortSignal): CrawlContext {
+  async #hookContextOf(
+    crawl: Crawl,
+    request: CrawlHookHandleParams,
+    requestPayload: object | undefined,
+    signal: AbortSignal,
+    endHook: (ending: CrawlHookEnding, reason: string) => never,
+  ): Promise<{
+    readonly context:
+      | BeforeRequestContext
+      | AfterResponseContext
+      | PageHookContext
+      | BeforeRecordCommitContext;
+    readonly record?: unknown;
+  }> {
+    const lease = { crawlRequestId: request.crawlRequest.id, leaseEpoch: request.leaseEpoch };
+    const runId = this.id();
+    const run = this.#attemptRunOf(runId, lease, signal);
+    const crawlRequest: CrawlRequest<unknown> = {
+      ...request.crawlRequest,
+      payload: requestPayload,
+      depth: request.crawlRequest.depth ?? 0,
+      attempt: request.attempt,
+    };
+    const tier = (): FetchTier | undefined => request.tier ?? undefined;
+    switch (request.stage) {
+      case "before_request": {
+        const ctx: BeforeRequestContext = {
+          request: crawlRequest,
+          run,
+          tier,
+          previousError: request.previousError ?? null,
+          skip: (message: string): never => endHook({ kind: "skip", message }, "skipped"),
+        };
+        return { context: ctx };
+      }
+      case "after_response": {
+        const response = responseOf(
+          this,
+          request.pageId ?? "",
+          "",
+          signal,
+          request.response ?? {
+            url: request.crawlRequest.url,
+            status: 0,
+            statusText: "",
+            headers: {},
+            requestId: "",
+            fromServiceWorker: false,
+          },
+        );
+        const ctx: AfterResponseContext = {
+          request: crawlRequest,
+          run,
+          tier,
+          response,
+          block: (cause: BlockCause, message?: string): never =>
+            endHook(
+              message === undefined ? { kind: "block", cause } : { kind: "block", cause, message },
+              "blocked",
+            ),
+          retry: (message: string): never => endHook({ kind: "retry", message }, "retry_requested"),
+        };
+        return { context: ctx };
+      }
+      case "before_navigation":
+      case "after_navigation":
+      case "page_ready": {
+        const page = pageOf(this, request.pageId ?? "", "", signal, lease);
+        const ctx: PageHookContext = {
+          request: crawlRequest,
+          run,
+          tier,
+          stage: request.stage,
+          page,
+        };
+        return { context: ctx };
+      }
+      case "before_record_commit": {
+        const dataset = request.record?.dataset ?? "";
+        const record =
+          request.record === undefined || request.record === null
+            ? undefined
+            : await readHookRecord(crawl, dataset, request.record.data);
+        const ctx: BeforeRecordCommitContext = {
+          request: crawlRequest,
+          run,
+          dataset,
+          record,
+          drop: (reason: string): never => endHook({ kind: "drop", reason }, "dropped"),
+          reject: (reason: string): never => endHook({ kind: "reject", reason }, "rejected"),
+        };
+        return { context: ctx, record };
+      }
+      default: {
+        const stage = String(request.stage);
+        throw new ProgramError(`Unsupported Hook stage \`${stage}\`.`, {
+          code: "hook_failed",
+          group: "program",
+          retryable: false,
+          details: {
+            stage,
+            hook: request.hook,
+            label: request.crawlRequest.label,
+            exception_type: "HookFailedError",
+            exception_message: `Unsupported Hook stage \`${stage}\`.`,
+            exception_stack: "",
+            wrapped_code: "invalid_params",
+          },
+        });
+      }
+    }
+  }
+
+  #attemptRunOf(runId: string, lease: SeedAttempt, signal: AbortSignal): AttemptRun {
+    return {
+      id: () => runId,
+      keyValueStore: attemptStoreOf(this, lease, signal),
+      records: (dataset, reading = {}) => this.#records(dataset, reading, "committed"),
+      rejectedRecords: (dataset, reading = {}) =>
+        this.#rejectedRecords(dataset, reading, "committed"),
+      addSeed: (
+        seedOrUrl: Seed | string,
+        labelOrOptions?: Label<object | undefined> | CallOptions,
+        ...rest: unknown[]
+      ) => this.#addSeed(seedOrUrl, labelOrOptions, rest, lease, signal),
+      addSeeds: (source, seedOptions = {}) =>
+        this.#addSeeds(
+          source,
+          {
+            ...seedOptions,
+            signal:
+              seedOptions.signal === undefined
+                ? signal
+                : AbortSignal.any([signal, seedOptions.signal]),
+          },
+          lease,
+        ),
+    };
+  }
+
+  #contextOf(
+    crawl: Crawl,
+    request: CrawlRequestHandleParams,
+    requestPayload: object | undefined,
+    signal: AbortSignal,
+    end: (
+      next:
+        | { readonly kind: "skipped"; readonly message: string }
+        | { readonly kind: "retry"; readonly message: string },
+    ) => never,
+  ): CrawlContext<object | undefined> {
     const lease = { crawlRequestId: request.crawlRequest.id, leaseEpoch: request.leaseEpoch };
     const attempt = { runId: this.id(), ...lease };
     const calls = this.#crawlHost.calls;
     const options: CallOptions = { signal };
     const pageId = request.pageId;
     const page = pageOf(this, pageId, request.session.id, signal, lease);
-    return {
-      request: request.crawlRequest,
-      run: {
-        id: () => attempt.runId,
-        keyValueStore: attemptStoreOf(this, lease, signal),
-        records: (dataset, reading = {}) => this.#records(dataset, reading, "committed"),
-        rejectedRecords: (dataset, reading = {}) =>
-          this.#rejectedRecords(dataset, reading, "committed"),
-        addSeed: (
-          seedOrUrl: Seed | string,
-          labelOrOptions?: Label<object | undefined> | CallOptions,
-          ...rest: unknown[]
-        ) => this.#addSeed(seedOrUrl, labelOrOptions, rest, lease, signal),
-        addSeeds: (source, seedOptions = {}) =>
-          this.#addSeeds(
-            source,
-            {
-              ...seedOptions,
-              signal:
-                seedOptions.signal === undefined
-                  ? signal
-                  : AbortSignal.any([signal, seedOptions.signal]),
-            },
-            lease,
-          ),
+    const mainResponse = responseOf(
+      this,
+      pageId,
+      request.session.id,
+      signal,
+      request.response ?? {
+        url: request.crawlRequest.url,
+        status: 0,
+        statusText: "",
+        headers: {},
+        requestId: "",
+        fromServiceWorker: false,
       },
+    );
+    const crawlRequest: CrawlRequest<object | undefined> = {
+      ...request.crawlRequest,
+      payload: requestPayload,
+      depth: request.crawlRequest.depth ?? 0,
+      attempt: request.attempt,
+    };
+    return {
+      request: crawlRequest,
+      run: this.#attemptRunOf(attempt.runId, lease, signal),
       page,
+      response: mainResponse,
+      tier: () => request.tier,
+      skip: (message) => end({ kind: "skipped", message }),
+      retry: (message) => end({ kind: "retry", message }),
       async enqueue(url, label, ...rest) {
         warnEntry(foxhoundOperations, "crawl_request.enqueue");
         signal.throwIfAborted();
@@ -960,6 +1279,14 @@ export class CrawlRun extends Run {
   }
 }
 
+/** Builds the `retry_requested` error of a handler's `ctx.retry(message)` (ADR 0093). */
+function retryRequested(message: string): RetryRequestedError {
+  return new RetryRequestedError(`the handler asked to retry its attempt: ${message}`, {
+    fix: "The request is retried under `crawl.retry.max`: raise it for more attempts.",
+    details: { message },
+  });
+}
+
 /** Combines two optional abort signals without allocating when at most one is set. */
 function mergeSignals(
   first: AbortSignal | undefined,
@@ -977,6 +1304,15 @@ export function handleRequest(
   signal: AbortSignal,
 ): Promise<CrawlRequestHandled> {
   return handleIn(run, request, signal);
+}
+
+/** Answers the engine's `crawl_hook.handle` request for `run`. */
+export function handleHook(
+  run: CrawlRun,
+  request: CrawlHookHandleParams,
+  signal: AbortSignal,
+): Promise<CrawlHookHandled> {
+  return handleHookIn(run, request, signal);
 }
 
 /** Attaches worker-process shutdown to `run` when `workers > 1` (ADR 0024). */
@@ -1084,6 +1420,167 @@ function recordOf(method: string, params: unknown): WireDatasetRecord | undefine
   );
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine messages are not validated beyond `hello`'s protocol version (STYLE.md): a `$/record` carries a Dataset's Record, its declared fields in camelCase and its points in time read as `Date`s.
   return record as WireDatasetRecord;
+}
+
+/** Internal sentinel thrown by a Hook's non-returning ending call (`skip`, `block`, `retry`, `drop`, `reject`). */
+class HookEndingSignal extends Error {
+  constructor() {
+    super("Hook ended the work");
+  }
+}
+
+/** Whether `value` is a wire `SecretHeader` object (`{ form: "value" | "basic", ... }`). */
+function isSecretHeader(value: unknown): value is SecretHeader {
+  if (typeof value !== "object" || value === null || !("form" in value)) return false;
+  return (value.form === "value" || value.form === "basic") && "placeholder" in value;
+}
+
+/** Whether `value` is a non-null, non-array object suitable as a wire Record. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Encodes a Hook's returned value for `stage` into a wire `CrawlHookHandled`. */
+function encodeHookResult(
+  stage: CrawlHookHandleParams["stage"],
+  returned: unknown,
+  initialRecordJson: string | undefined,
+): CrawlHookHandled {
+  if (returned === undefined) return {};
+  if (stage === "before_request") {
+    if (typeof returned !== "object" || returned === null) return {};
+    const handled: {
+      url?: string;
+      headers?: Record<string, string | null>;
+      secretHeaders?: Record<string, SecretHeader>;
+    } = {};
+    if ("url" in returned && typeof returned.url === "string") {
+      handled.url = returned.url;
+    }
+    const headers: Record<string, string | null> = {};
+    const secretHeaders: Record<string, SecretHeader> = {};
+    if (
+      "headers" in returned &&
+      typeof returned.headers === "object" &&
+      returned.headers !== null
+    ) {
+      for (const [name, value] of Object.entries(returned.headers)) {
+        if (value === null) {
+          headers[name] = null;
+        } else if (typeof value === "string") {
+          headers[name] = value;
+        } else if (isSecretHeader(value)) {
+          secretHeaders[name] = value;
+        }
+      }
+    }
+    if (
+      "secretHeaders" in returned &&
+      typeof returned.secretHeaders === "object" &&
+      returned.secretHeaders !== null
+    ) {
+      for (const [name, value] of Object.entries(returned.secretHeaders)) {
+        if (isSecretHeader(value)) {
+          secretHeaders[name] = value;
+        }
+      }
+    }
+    if (Object.keys(headers).length > 0) handled.headers = headers;
+    if (Object.keys(secretHeaders).length > 0) handled.secretHeaders = secretHeaders;
+    return handled;
+  }
+  if (stage === "after_response") {
+    if (typeof returned !== "object" || returned === null || !("body" in returned)) return {};
+    const { body } = returned;
+    if (typeof body === "string") {
+      return { body: Buffer.from(body, "utf8").toString("base64") };
+    }
+    if (body instanceof Uint8Array) {
+      return {
+        body: Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString("base64"),
+      };
+    }
+    return {};
+  }
+  if (stage === "before_record_commit") {
+    if (!isPlainRecord(returned)) {
+      throw new TypeError("beforeRecordCommit Hook must return a record object.");
+    }
+    if (initialRecordJson !== undefined && canonicalJson(returned) === initialRecordJson) {
+      return {};
+    }
+    return { record: returned };
+  }
+  return {};
+}
+
+/** Deterministic JSON string with sorted object keys for comparing Record payloads. */
+function canonicalJson(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  return JSON.stringify(canonicalValue(value));
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalValue);
+  }
+  if (isPlainRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).toSorted()) {
+      sorted[key] = canonicalValue(value[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/**
+ * The `hook_failed` of a Hook that threw `thrown` (ADRs 0079 and 0104):
+ * carries `stage`, `hook`, `label`, exception type/message/stack, and
+ * `wrapped_code` (`null` for the program's own exception).
+ */
+function hookFailed(stage: string, hook: string, label: string, thrown: unknown): ProgramError {
+  const isNestedHookFailed = thrown instanceof GoodfetchError && thrown.code === "hook_failed";
+  const innerWrapped =
+    isNestedHookFailed && typeof thrown.details?.wrapped_code === "string"
+      ? thrown.details.wrapped_code
+      : thrown instanceof HookFailedError && typeof thrown.typedDetails?.wrappedCode === "string"
+        ? thrown.typedDetails.wrappedCode
+        : null;
+  const wrappedCode = isNestedHookFailed
+    ? innerWrapped
+    : thrown instanceof GoodfetchError
+      ? thrown.code
+      : null;
+  const { type, message } = thrownException(thrown);
+  const stack = thrown instanceof Error ? (thrown.stack ?? "") : "";
+  const header = message === "" ? type : `${type}: ${message}`;
+  const frames =
+    stack === header
+      ? ""
+      : stack.startsWith(`${header}\n`)
+        ? stack.slice(header.length + 1)
+        : stack;
+  const formatted = `the \`${stage}\` Hook \`${hook}\` failed with ${type}: ${message}`;
+  const details = {
+    stage,
+    hook,
+    label,
+    exception_type: type,
+    exception_message: message,
+    exception_stack: frames,
+    wrapped_code: wrappedCode,
+  };
+  if (thrown instanceof GoodfetchError) {
+    return new ProgramError(formatted, {
+      code: "hook_failed",
+      group: "program",
+      retryable: thrown.retryable,
+      cause: thrown,
+      details,
+    });
+  }
+  return new HookFailedError(formatted, { cause: thrown, details });
 }
 
 /**

@@ -190,6 +190,9 @@ Blocking internal invariants (`tier = "enforced"`). Historical per-row measureme
 | `E5.file_opens` | E5 | B1, B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `E6.transactions` | E6 | B1, B2 | `marginal_slope` | `counts_fast` | 0 (ADR 0142's contract for a key one Run uses, or Runs of one engine share) | 0 | must not grow | 0 | — |
 | `E6.opens` | E6 | B1, B2 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
+| `F5.messages_no_hook` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
+| `F5.calls` | F5 | B1 | `marginal_slope` | `counts_fast` | 1 each | 1 | must not grow | 0 | — |
+| `F5.builds` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 
 ### Measured, not yet enforced
 
@@ -319,9 +322,6 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C7.hop_pauses` | C7 | B2 | `marginal_slope` | `counts_fast` | set by the same rule | 2 | must not grow | 0 | — |
 | `E4.cpu_stat_opens` | E4 | B3 | `marginal_slope` | `counts_fast` | ≤ 1 | not run yet (#1306) | must not grow | 0 | — |
 | `F2.effect_syncs` | F2 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1550) | must not grow | 0 | — |
-| `F5.messages_no_hook` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1481) | must not grow | 0 | — |
-| `F5.calls` | F5 | B1 | `marginal_slope` | `counts_fast` | 1 each | not run yet (#1481) | must not grow | 0 | — |
-| `F5.builds` | F5 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1481) | must not grow | 0 | — |
 | `F6.opens` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | must not grow | 0 | — |
 | `F6.transactions` | F6 | B1 | `marginal_slope` | `counts_fast` | 1 | not run yet (#1121) | must not grow | 0 | — |
 | `F6.writer_reads` | F6 | B1 | `marginal_slope` | `counts_fast` | 0 | not run yet (#1121) | must not grow | 0 | — |

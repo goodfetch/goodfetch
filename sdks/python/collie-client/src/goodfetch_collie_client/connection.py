@@ -340,6 +340,12 @@ class ClientConnection:
         """Marks this Connection as belonging to a `TestEngine` (ADR 0105)."""
         self._default_empty_replay = True
 
+    async def prepare_recording(
+        self, recording: Recording | None
+    ) -> tuple[Recording | None, str | None]:
+        """Reads a replay recording's bytes or applies `TestEngine`'s empty default."""
+        return await _prepare_recording(recording, self._default_empty_replay)
+
     @classmethod
     async def open(
         cls,
@@ -1547,10 +1553,13 @@ def _log_start(started: RunStarted) -> None:
             )
 
 
-async def _prepare_recording(
+def prepare_recording_sync(
     recording: Recording | None, default_empty_replay: bool
 ) -> tuple[Recording | None, str | None]:
-    """Reads a replay recording's bytes on the program's machine (ADR 0105)."""
+    """Reads a replay recording's bytes synchronously on the program's machine.
+
+    See ADR 0105.
+    """
     if recording is None:
         if default_empty_replay:
             return Recording(mode=RecordingMode.replay, path=""), ""
@@ -1558,7 +1567,7 @@ async def _prepare_recording(
     if recording.mode != RecordingMode.replay:
         return recording, None
     try:
-        raw = await anyio.to_thread.run_sync(Path(recording.path).read_bytes)
+        raw = Path(recording.path).read_bytes()
     except OSError as error:
         reason = str(error)
         raise RecordingInvalidError(
@@ -1567,6 +1576,17 @@ async def _prepare_recording(
             fix="Record the file again, or name another.",
         ) from error
     return recording, base64.b64encode(raw).decode("ascii")
+
+
+async def _prepare_recording(
+    recording: Recording | None, default_empty_replay: bool
+) -> tuple[Recording | None, str | None]:
+    """Reads a replay recording's bytes on the program's machine (ADR 0105)."""
+    if recording is None or recording.mode != RecordingMode.replay:
+        return prepare_recording_sync(recording, default_empty_replay)
+    return await anyio.to_thread.run_sync(
+        prepare_recording_sync, recording, default_empty_replay
+    )
 
 
 def _start_fields(

@@ -62,7 +62,10 @@ async fn next(fetched: &Fetched, following: &Following) -> Option<String> {
         .await
         .unwrap_or_else(|_| panic!("the stub fails its chain"))
     {
-        Step::Next(hop) => Some(hop.url.to_string()),
+        Step::Next { hop, refresh } => {
+            assert!(refresh, "refresh stub must mark hop as refresh");
+            Some(hop.url.to_string())
+        }
         Step::End(_) => None,
     }
 }

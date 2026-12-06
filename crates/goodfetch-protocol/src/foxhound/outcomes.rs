@@ -13,6 +13,7 @@
 //! Also defines `response_unavailable` (ADR 0118). Foxhound's own.
 
 use crate::point_in_time::PointInTime;
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use schemars::JsonSchema;
@@ -206,9 +207,14 @@ pub struct DatasetRecords {
     /// How many a Hook dropped.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub dropped: u64,
-    /// How many the Dataset's schema rejected.
+    /// How many the Dataset's schema or a Hook rejected.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub rejected: u64,
+    /// How many a Hook dropped, counted by reason (ADRs 0103 and 0104);
+    /// absent when none were dropped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dropped_by_reason: BTreeMap<String, u64>,
 }
 
 /// Why a succeeded request committed no Record (ADR 0103).

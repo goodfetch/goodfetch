@@ -15,7 +15,7 @@
 //! choices from `LABEL_SETTINGS`, kept together so every Label-scoped key
 //! follows one validation and inheritance rule.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use encoding_rs::Encoding;
 use goodfetch_engine::settings::Values;
@@ -30,7 +30,8 @@ use goodfetch_protocol::foxhound::continuous::{
     REVISIT_SITE_HINTS_RETRY_AFTER, RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_RETRY_HANDLER_FAILED, LabelDeclaration,
+    ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_HANDLE_STATUSES, CRAWL_RETRY_HANDLER_FAILED,
+    LabelDeclaration,
 };
 use goodfetch_protocol::foxhound::fetch::{
     BROWSER_REQUIRED, BrowserRequiredDetails, FETCH_ENCODING, FETCH_HTTP_FROM,
@@ -73,6 +74,7 @@ pub struct LabelSettings {
     http_from: BTreeMap<String, HttpFrom>,
     encodings: BTreeMap<String, String>,
     content_types: BTreeMap<String, ContentTypes>,
+    handle_statuses: BTreeMap<String, BTreeSet<u16>>,
     page_checks: BTreeMap<String, PageCheck>,
     fragments: BTreeMap<String, bool>,
     avoid_trap_links: BTreeMap<String, bool>,
@@ -199,6 +201,7 @@ impl LabelSettings {
             http_from: BTreeMap::new(),
             encodings: BTreeMap::new(),
             content_types: BTreeMap::new(),
+            handle_statuses: BTreeMap::new(),
             page_checks: BTreeMap::new(),
             fragments: BTreeMap::new(),
             avoid_trap_links: BTreeMap::new(),
@@ -250,6 +253,9 @@ impl LabelSettings {
             let types =
                 ContentTypes::of(value).map_err(|reason| invalid(name, &key, value, &reason))?;
             self.content_types.insert(name.to_owned(), types);
+        } else if key == CRAWL_HANDLE_STATUSES.name {
+            let statuses = handle_statuses_of(name, &key, value)?;
+            self.handle_statuses.insert(name.to_owned(), statuses);
         } else if key == SESSION_PAGE_CHECK.name {
             if let Some(check) = page_check_of(name, value)? {
                 self.page_checks.insert(name.to_owned(), check);
@@ -613,6 +619,13 @@ impl LabelSettings {
         self.content_types.get(label).unwrap_or(run).clone()
     }
 
+    /// The statuses `crawl.handle_statuses` hands to the handler as they are
+    /// for a request of `label` (ADRs 0093 and 0118): its Label's, else `run`,
+    /// the Run's.
+    pub fn handle_statuses(&self, label: &str, run: &BTreeSet<u16>) -> BTreeSet<u16> {
+        self.handle_statuses.get(label).unwrap_or(run).clone()
+    }
+
     /// The Page check the Label `label` declares of its own, if it does.
     pub fn page_check(&self, label: &str) -> Option<&PageCheck> {
         self.page_checks.get(label)
@@ -796,6 +809,32 @@ fn boolean(name: &str, key: &str, value: &Value) -> Result<bool, CallError> {
     value
         .as_bool()
         .ok_or_else(|| invalid(name, key, value, "is no Boolean"))
+}
+
+/// The HTTP status codes the Label `name` sets `crawl.handle_statuses` to.
+///
+/// # Errors
+///
+/// `setting_invalid` for a `value` that is no list of HTTP status codes.
+fn handle_statuses_of(name: &str, key: &str, value: &Value) -> Result<BTreeSet<u16>, CallError> {
+    let Some(items) = value.as_array() else {
+        return Err(invalid(name, key, value, "is no list of HTTP status codes"));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .and_then(|code| u16::try_from(code).ok())
+                .ok_or_else(|| {
+                    invalid(
+                        name,
+                        key,
+                        value,
+                        &format!("holds {item}, which is no HTTP status code"),
+                    )
+                })
+        })
+        .collect()
 }
 
 /// The WHATWG Encoding label the Label `name` sets `fetch.encoding` to, as

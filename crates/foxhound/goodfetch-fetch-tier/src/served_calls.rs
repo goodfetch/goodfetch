@@ -81,12 +81,13 @@ use goodfetch_protocol::page::waits::{
 };
 use goodfetch_protocol::page::{
     LOCATOR_CLICK, LOCATOR_COUNT, LOCATOR_FILL, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE,
-    LOCATOR_PRESS, PAGE_BODY, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD,
-    RUN_NEW_PAGE,
+    LOCATOR_PRESS, PAGE_BODY, PAGE_CONTENT, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO,
+    PAGE_RELOAD, RUN_NEW_PAGE,
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 93] = [
+const ROWS: [(&Operation, Row); 94] = [
+    (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
     (&LOCATOR_IS_VISIBLE, Row::Question),

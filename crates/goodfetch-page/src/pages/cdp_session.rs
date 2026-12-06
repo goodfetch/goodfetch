@@ -32,7 +32,7 @@ use goodfetch_protocol::page::cdp_session::{
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{Pages, check_chromium_family, in_call};
+use super::{Pages, check_chromium_family, check_lease, in_call};
 use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
 use crate::errors::Call;
@@ -463,15 +463,6 @@ pub(crate) fn refused_command(
         }
         CommandDecision::Refuse(reason) => Some(reason),
     }
-}
-
-fn check_lease(page: &OpenPage, method: &str) -> Result<(), CallError> {
-    if let Some(lease) = page.lease()
-        && let Err(ended) = lease.check()
-    {
-        return Err(page.life.withheld(lease.withheld(ended, method)));
-    }
-    Ok(())
 }
 
 fn cdp_session_closed(id: &CdpSessionId) -> CallError {

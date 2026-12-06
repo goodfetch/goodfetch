@@ -50,8 +50,18 @@ async fn resolve_kept(
     lease_epoch: u64,
     operation: &'static str,
 ) -> Result<ResolvedKept, CallError> {
-    let ended = || attempt_ended(run_id, crawl_request_id, lease_epoch);
-    let live = crawls.live(run_id).await.ok_or_else(ended)?;
+    let live = crawls
+        .live(run_id)
+        .await
+        .ok_or_else(|| attempt_ended(run_id, crawl_request_id, lease_epoch, "run_closed"))?;
+    let ended = || {
+        attempt_ended(
+            run_id,
+            crawl_request_id,
+            lease_epoch,
+            live.staging.ended_reason(crawl_request_id, lease_epoch),
+        )
+    };
     let active = live
         .staging
         .active_page(crawl_request_id, lease_epoch)
@@ -125,6 +135,7 @@ async fn kept_response(
                         &params.run_id,
                         &params.crawl_request_id,
                         params.lease_epoch,
+                        resolved.live.staging.ended_reason(&params.crawl_request_id, params.lease_epoch),
                     )),
                     answered = replayed => answered,
                     () = clock.sleep(limit.duration()) => Err(tiers.unserved_wait(
@@ -139,6 +150,7 @@ async fn kept_response(
                         &params.run_id,
                         &params.crawl_request_id,
                         params.lease_epoch,
+                        resolved.live.staging.ended_reason(&params.crawl_request_id, params.lease_epoch),
                     )),
                     answered = replayed => answered,
                 }
@@ -173,6 +185,7 @@ async fn kept_responses(
                     &params.run_id,
                     &params.crawl_request_id,
                     params.lease_epoch,
+                    resolved.live.staging.ended_reason(&params.crawl_request_id, params.lease_epoch),
                 )),
                 answered = tiers.replayed_kept_responses(&resolved.active.page_id, filter.as_ref()) => answered?,
             }
@@ -185,13 +198,17 @@ fn attempt_ended(
     run_id: &goodfetch_protocol::run::RunId,
     crawl_request_id: &str,
     lease_epoch: u64,
+    reason: &'static str,
 ) -> CallError {
     CallError::new(
         &ATTEMPT_ENDED,
         format!(
-            "Attempt {lease_epoch} of crawl request `{crawl_request_id}` of the crawl `{run_id}` already ended, so no kept response can be read."
+            "Attempt {lease_epoch} of crawl request `{crawl_request_id}` of the crawl `{run_id}` already ended ({reason}), so no kept response can be read."
         ),
-        &(),
+        &serde_json::json!({
+            "crawl_request_id": crawl_request_id,
+            "reason": reason,
+        }),
     )
 }
 

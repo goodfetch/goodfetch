@@ -90,7 +90,7 @@ pub mod accounts;
 mod detached;
 mod starts;
 
-pub use detached::{InProgram, client_start};
+pub use detached::{InProgram, check_detached_resolved, client_start, client_start_preflight};
 
 /// The minimal `run.*` handlers a Browser host serves beside Collie's page
 /// handlers (ADRs 0022 and 0096): only starting, finishing and aborting its

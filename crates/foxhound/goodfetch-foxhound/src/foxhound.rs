@@ -169,6 +169,17 @@ impl ConnectOptions {
         self
     }
 
+    /// Builds Foxhound options around already-built Collie options (used by
+    /// `testing::TestEngine`).
+    #[cfg(feature = "test-util")]
+    pub(crate) fn from_collie(collie: goodfetch_collie::ConnectOptions) -> Self {
+        Self {
+            collie,
+            fetch_backends: BTreeSet::new(),
+            sinks: BTreeSet::new(),
+        }
+    }
+
     /// Collie's options, changed by `change`.
     fn collie(
         mut self,

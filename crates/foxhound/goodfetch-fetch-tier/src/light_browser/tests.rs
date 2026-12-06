@@ -27,6 +27,7 @@ fn lightpanda_sends_only_a_get_with_no_body(
         url: "https://shop.test/".to_owned(),
         label: "page".to_owned(),
         payload: None,
+        depth: 0,
         method: HttpMethod::parse(method).unwrap(),
         headers: std::collections::BTreeMap::new(),
         body: body.map(|body| HttpBody::new(body.as_bytes().to_vec())),

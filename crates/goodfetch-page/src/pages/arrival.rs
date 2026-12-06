@@ -19,7 +19,7 @@ pub(super) async fn arrived(
     events: &Events,
 ) -> Option<PageResponse> {
     match arrived {
-        Arrived::Document(response) => response,
+        Arrived::Document(response) => response.map(|response| *response),
         Arrived::Download {
             url,
             suggested_filename,

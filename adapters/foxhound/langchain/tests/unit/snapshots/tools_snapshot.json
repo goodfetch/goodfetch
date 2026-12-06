@@ -471,6 +471,22 @@
       "read_only": false
     },
     {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "name": "page_content",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
       "name": "page_formats",
       "operation_class": "read",
@@ -1712,6 +1728,22 @@
       "read_only": false
     },
     {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "name": "page_content",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
       "name": "page_formats",
       "operation_class": "read",
@@ -2542,6 +2574,10 @@
             "default": null,
             "description": "The Response recording the crawl replays or records (ADR 0105)."
           },
+          "recording_bytes": {
+            "default": null,
+            "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording."
+          },
           "run_id": {
             "default": null,
             "description": "The Run's ID, as `run.start` takes it."
@@ -3045,6 +3081,22 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "name": "page_content",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",
@@ -4725,6 +4777,10 @@
             "default": null,
             "description": "The Response recording the crawl replays or records (ADR 0105)."
           },
+          "recording_bytes": {
+            "default": null,
+            "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording."
+          },
           "run_id": {
             "default": null,
             "description": "The Run's ID, as `run.start` takes it."
@@ -5761,6 +5817,22 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "name": "page_content",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "page_id": {
+            "description": "The page.",
+            "type": "string"
+          }
+        },
+        "required": ["page_id"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: \"none\"`, a value. It needs neither layout nor pixels, so every tier serves it.",

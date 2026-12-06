@@ -165,6 +165,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "hasObjectSchema": true,
+      "name": "page_content",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
       "hasObjectSchema": true,
       "name": "page_formats",
@@ -522,6 +529,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "page_close",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "hasObjectSchema": true,
+      "name": "page_content",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
@@ -889,6 +903,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "page_close",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "hasObjectSchema": true,
+      "name": "page_content",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
@@ -1614,6 +1635,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "page_close",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "hasObjectSchema": true,
+      "name": "page_content",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",

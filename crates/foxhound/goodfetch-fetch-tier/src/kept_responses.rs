@@ -384,6 +384,7 @@ impl ResponseObserver for KeptResponses {
                 encoding: None,
                 request_id: response.request_id.to_owned(),
                 from_service_worker: response.from_service_worker,
+                redirect_chain: Vec::new(),
             };
             let body_len = u64::try_from(response.body_length).unwrap_or(u64::MAX);
             let kept_body = match body {
@@ -584,7 +585,10 @@ fn attempt_ended(crawl_request_id: &str) -> CallError {
     CallError::new(
         &ATTEMPT_ENDED,
         format!("The attempt of crawl request `{crawl_request_id}` already ended."),
-        &(),
+        &serde_json::json!({
+            "crawl_request_id": crawl_request_id,
+            "reason": "ended",
+        }),
     )
 }
 

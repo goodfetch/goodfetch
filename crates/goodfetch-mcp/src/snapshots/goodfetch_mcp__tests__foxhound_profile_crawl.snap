@@ -23,6 +23,7 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "partitions",
         "project",
         "recording",
+        "recording_bytes",
         "run_id",
         "seeds",
         "settings",
@@ -352,6 +353,17 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       ],
       "name": "page_close",
       "operation": "page.close"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "page_id"
+      ],
+      "name": "page_content",
+      "operation": "page.content"
     },
     {
       "annotations": {
@@ -868,5 +880,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 154503
+  "tools_list_bytes": 155177
 }

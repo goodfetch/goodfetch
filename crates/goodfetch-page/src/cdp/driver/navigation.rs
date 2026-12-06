@@ -35,10 +35,10 @@ use goodfetch_cdp::{Event as _, RawEvent, Subscription};
 use goodfetch_engine::CallError;
 use goodfetch_engine::egress::{self, Navigator};
 use goodfetch_engine::net_error::NetError;
-use goodfetch_protocol::page::{PageResponse, WaitUntil};
+use goodfetch_protocol::page::{PageResponse, ResponseRedirect, WaitUntil};
 
 use super::cdp_response::{
-    cut_by, cut_though_finished, declared_length, from_the_network, response_of,
+    cut_by, cut_though_finished, declared_length, from_the_network, response_of, status,
 };
 
 /// The event of a target whose renderer crashed.
@@ -102,7 +102,7 @@ pub(crate) enum Expected {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Arrived {
     /// At a document, whose response it holds when a server answered it.
-    Document(Option<PageResponse>),
+    Document(Option<Box<PageResponse>>),
     /// At a file the browser downloads.
     Download {
         /// The file's URL.
@@ -157,6 +157,8 @@ pub(crate) struct Navigation {
     requests: BTreeMap<RequestId, LoaderId>,
     /// The URLs each document's request went to, through its redirects.
     chains: BTreeMap<LoaderId, Vec<String>>,
+    /// The HTTP redirect hops each document's request followed.
+    redirect_hops: BTreeMap<LoaderId, Vec<ResponseRedirect>>,
     responses: BTreeMap<LoaderId, PageResponse>,
     /// The bytes of each document's body that arrived, decoded.
     received: BTreeMap<LoaderId, u64>,
@@ -211,6 +213,7 @@ impl Navigation {
             within_document: false,
             requests: BTreeMap::new(),
             chains: BTreeMap::new(),
+            redirect_hops: BTreeMap::new(),
             responses: BTreeMap::new(),
             received: BTreeMap::new(),
             failed: BTreeMap::new(),
@@ -360,8 +363,19 @@ impl Navigation {
                 // counts a hop; any other send starts the chain anew, as
                 // the page's events number a request's hops.
                 let chain = self.chains.entry(sent.loader_id.clone()).or_default();
-                if sent.redirect_response.is_none() {
+                let hops = self
+                    .redirect_hops
+                    .entry(sent.loader_id.clone())
+                    .or_default();
+                if let Some(redirect) = &sent.redirect_response {
+                    hops.push(ResponseRedirect {
+                        url: redirect.url.clone(),
+                        status: status(redirect.status),
+                        refresh: false,
+                    });
+                } else {
                     chain.clear();
+                    hops.clear();
                 }
                 chain.push(sent.request.url);
                 self.requests.insert(sent.request_id, sent.loader_id);
@@ -380,10 +394,12 @@ impl Navigation {
                 } else {
                     self.from_the_network.remove(&received.loader_id);
                 }
-                self.responses.insert(
-                    received.loader_id,
-                    response_of(&hop_id(&received.request_id, redirects), &received.response),
-                );
+                let mut response =
+                    response_of(&hop_id(&received.request_id, redirects), &received.response);
+                if let Some(hops) = self.redirect_hops.get(&received.loader_id) {
+                    response.redirect_chain.clone_from(hops);
+                }
+                self.responses.insert(received.loader_id, response);
             }
         } else if let Some(finished) = event.read::<network::LoadingFinishedEvent>() {
             if let Some(loader) = self.requests.get(&finished.request_id)
@@ -530,7 +546,7 @@ impl Navigation {
             if *error == NetError::HttpResponseCodeFailure
                 && let Some(response) = self.responses.get(loader)
             {
-                return Some(Ok(Arrived::Document(Some(response.clone()))));
+                return Some(Ok(Arrived::Document(Some(Box::new(response.clone())))));
             }
             return Some(Err(self.ended(loader, error, superseded)));
         }
@@ -539,7 +555,7 @@ impl Navigation {
             && self.committed.contains(loader)
             && let Some(response) = response
         {
-            return Some(Ok(Arrived::Document(Some(response.clone()))));
+            return Some(Ok(Arrived::Document(Some(Box::new(response.clone())))));
         }
         if let Some(error) = self.failed.get(loader) {
             return Some(Err(self.ended(loader, error, superseded)));
@@ -558,7 +574,7 @@ impl Navigation {
         }
         let current = self.committed.last()?;
         self.reached(current, wait_until)
-            .then(|| Ok(Arrived::Document(response.cloned())))
+            .then(|| Ok(Arrived::Document(response.cloned().map(Box::new))))
     }
 
     /// Where the navigation of `loader` is among those the main frame

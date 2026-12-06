@@ -34,8 +34,8 @@ how = "holds no value: each WARC file's sequence number, filename and committed 
 
 [[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/work_items.rs"
-count = 6
-how = "masked: a handler's failure is masked as `Scope::Kept` where the delivery receives it, a refused Record's `record_invalid` too; work items and outcomes hold URLs and the program's own data, and the reserved positions only a number; the request and Record counts hold an outcome's kind, its skip reason, Error code or Block cause (a code, never its message) and numbers"
+count = 7
+how = "masked: a handler's failure is masked as `Scope::Kept` where the delivery receives it, a refused Record's `record_invalid` and a Hook's dropped-Record reason (`record_drop_counts`, in `record_stage.rs`) too; work items and outcomes hold URLs and the program's own data, and the reserved positions only a number; the request and Record counts hold an outcome's kind, its skip reason, Error code or Block cause (a code, never its message) and numbers"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-dataset/src/lib.rs"

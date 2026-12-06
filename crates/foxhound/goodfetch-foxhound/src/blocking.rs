@@ -25,6 +25,9 @@ pub use goodfetch_collie_client::blocking::{
     HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall,
     Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
 };
+pub use hooks::{
+    AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, PageHookContext,
+};
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use seeds::{AddSeed, AddSeeds};
 pub use view::CrawlRunView;
@@ -34,6 +37,7 @@ use crate::foxhound::{ConnectOptions, ENGINE};
 
 mod crawl;
 mod export;
+mod hooks;
 mod outcomes;
 mod seeds;
 mod view;

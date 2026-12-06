@@ -83,16 +83,18 @@ impl BrowserReader {
     /// Turns a followable refresh directive on the crawl request's own document
     /// into [`Reading::Redirect`] (or [`Reading::Abort`] when `fetch.redirect.max`
     /// is exceeded, ADR 0118).
-    fn follow_refresh(&self, url: &Url, refresh: &Refresh) -> Option<Reading> {
+    fn follow_refresh(&self, url: &Url, status: u16, refresh: &Refresh) -> Option<Reading> {
         let following = &self.hand_over.of_run.following;
         if !chain::follows(refresh, following.refresh_max_delay, url) {
             return None;
         }
         match self.hand_over.browser_chain.check_limit(url, following.max) {
             Ok(()) => {
-                self.hand_over
-                    .browser_chain
-                    .stage_refresh(url.clone(), refresh.url.clone());
+                self.hand_over.browser_chain.stage_refresh(
+                    url.clone(),
+                    refresh.url.clone(),
+                    status,
+                );
                 Some(Reading::Redirect(refresh.url.to_string()))
             }
             Err(error) => {
@@ -138,8 +140,9 @@ impl DocumentReader for BrowserReader {
             .learn_browser_ended_at(&self.hand_over, document.page_id, document.url);
         let following = &self.hand_over.of_run.following;
         let parsed_url = Url::parse(document.url).ok();
-        let refresh_allowed =
-            document.own && following.refresh && !following.handled.contains(&document.status);
+        let refresh_allowed = document.own
+            && following.refresh
+            && !self.hand_over.handle_statuses.contains(&document.status);
         let header = document
             .headers
             .iter()
@@ -161,7 +164,7 @@ impl DocumentReader for BrowserReader {
             }
             let accepts = Accepts {
                 types: self.hand_over.content_types.clone(),
-                handled: following.handled.clone(),
+                handled: self.hand_over.handle_statuses.clone(),
             };
             if let Some(refused) = accepts.refused(document.status, &essence) {
                 self.served
@@ -179,7 +182,7 @@ impl DocumentReader for BrowserReader {
                 .iter()
                 .filter(|(name, _)| name == "refresh")
                 .find_map(|(_, value)| refresh::parse(value, url))
-            && let Some(action) = self.follow_refresh(url, &refresh)
+            && let Some(action) = self.follow_refresh(url, document.status, &refresh)
         {
             return action;
         }
@@ -200,7 +203,7 @@ impl DocumentReader for BrowserReader {
             };
             let work = self.hand_over.run().identity.metrics().counted_work();
             if let Some(refresh) = self.hand_over.untouched.markup_refresh(url, &html, work)
-                && let Some(action) = self.follow_refresh(url, &refresh)
+                && let Some(action) = self.follow_refresh(url, document.status, &refresh)
             {
                 return action;
             }

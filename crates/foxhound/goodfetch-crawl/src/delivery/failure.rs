@@ -193,6 +193,14 @@ impl AttemptFailure {
         &self.why
     }
 
+    /// Replaces the internal failure classification (for example, marking a
+    /// forward proxy's own 502/503 as [`Why::Proxy`] so it never backs off the
+    /// target site's domain).
+    pub(crate) fn with_why(mut self, why: Why) -> Self {
+        self.why = why;
+        self
+    }
+
     /// The time its site asked for no request before, when it named one.
     pub(crate) fn retry_after(&self) -> Option<SystemTime> {
         self.retry_after

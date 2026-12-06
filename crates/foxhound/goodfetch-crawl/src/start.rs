@@ -51,8 +51,8 @@ use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run::{
-    InProgram, ResumeSource, StartLimits, checkpoint_interval, client_start, resume_run, run_error,
-    run_id, run_layer, settings_error, start_error,
+    InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
+    client_start_preflight, resume_run, run_error, run_id, run_layer, settings_error, start_error,
 };
 use goodfetch_engine::runs::{
     CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
@@ -99,7 +99,7 @@ use crate::invariants::Invariants;
 use crate::labels;
 use crate::outcomes;
 use crate::partition::{MembershipWriter, PartitionRouter, PartitionStartOptions};
-use crate::policy::domain_policy;
+use crate::policy::crawl_domain_policy;
 use crate::push;
 use crate::redeclare::Redeclared;
 use crate::retry;
@@ -502,6 +502,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let sinks = runtime.sinks;
     let starting = tiers.clone();
     let serving = crawls.clone();
+    let run_handler_crawls = crawls.clone();
+    let run_hook_crawls = crawls.clone();
     let enqueuing = crawls.clone();
     let pushing = crawls.clone();
     let retrying = crawls.clone();
@@ -536,6 +538,11 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))
+        .with_handler(crate::run_handler::handler(
+            run_handler_crawls,
+            tiers.clone(),
+        ))
+        .with_handler(crate::run_hook::handler(run_hook_crawls, tiers.clone()))
         .with_handler(enqueue::handler(enqueuing, tiers.clone()))
         .with_handler(push::handler(pushing))
         .with_handler(read_links)
@@ -668,16 +675,6 @@ fn seed_inputs(
     inputs
 }
 
-fn check_client_start(params: &CrawlStartParams, context: &CallContext) -> Result<(), CallError> {
-    client_start(
-        &params.tags,
-        params.detached,
-        in_program(params),
-        &params.settings,
-        context,
-    )
-}
-
 async fn start(
     params: CrawlStartParams,
     context: CallContext,
@@ -753,13 +750,23 @@ async fn validate_crawl_config(
     check_websub_listener(settings.resolved())?;
     check_analysis_budget(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    check_label_session_settings(settings, &label_settings, context)?;
+    let label_resolved = check_label_session_settings(settings, &label_settings, context)?;
+    if params.detached {
+        check_detached_resolved(settings.resolved(), &label_resolved, context)?;
+    }
     servable::check(settings.resolved(), &label_settings)?;
     let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
     let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
+    hooks::validate(
+        &params.hooks,
+        &params.labels,
+        &datasets,
+        &label_settings,
+        settings.resolved(),
+    )?;
     check_fetch_tiers(settings.resolved(), &label_settings, context).await?;
     let registered_sinks: BTreeSet<String> = context
         .runs()
@@ -796,24 +803,18 @@ async fn start_with_options(
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
     let (run_id, checkpoint) = parse_start_identity(&mut params)?;
-    check_client_start(&params, &context)?;
-    // A `timeout` of 0 is refused before any Run starts; one given is the
-    // Run's `timeout.run`, over what its settings say (ADR 0080).
-    let given_timeout = params
-        .timeout
-        .map(|given| {
-            given
-                .map(|millis| Deadline::argument(&TIMEOUT_RUN, millis).map(|own| own.duration()))
-                .transpose()
-        })
-        .transpose()?;
+    client_start_preflight(&params.tags, params.detached, in_program(&params))?;
+    let given_timeout = parse_given_timeout(&params)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
     let work = context.runs().counted_work();
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
-    let timeout = given_timeout.unwrap_or_else(|| settings.resolved().get(&TIMEOUT_RUN));
+    let timeout = match given_timeout {
+        GivenTimeout::Explicit(timeout) => timeout,
+        GivenTimeout::Inherit => settings.resolved().get(&TIMEOUT_RUN),
+    };
     let (fragments, avoid_trap_links, labels, datasets) =
         validate_crawl_config(&params, &settings, pages, sinks, &own_sinks, &context).await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
@@ -824,7 +825,6 @@ async fn start_with_options(
         avoid_trap_links.clone(),
     )?
     .with_partition_router(unpacked.router.clone());
-    let egress = domain_policy(settings.resolved())?;
     let existing_seeds = schema_unchanged(
         &context,
         run_id.as_ref(),
@@ -837,7 +837,14 @@ async fn start_with_options(
     let seeds: Vec<Seed> = override_seeds.unwrap_or_else(|| params.seeds.iter().cloned().collect());
     let record_path = record_output_path(params.recording.as_ref());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
-    let replayed = open_replay(params.recording.as_ref(), settings.resolved(), &context).await?;
+    let replayed = open_replay(
+        params.recording.as_ref(),
+        params.recording_bytes.as_deref(),
+        settings.resolved(),
+        &context,
+    )
+    .await?;
+    let egress = crawl_domain_policy(settings.resolved(), replayed.is_some())?;
     let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
     let crawl = CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone());
     let hooks = params.hooks;
@@ -927,6 +934,24 @@ fn parse_start_identity(
     Ok((run_id, checkpoint))
 }
 
+enum GivenTimeout {
+    Inherit,
+    Explicit(Option<std::time::Duration>),
+}
+
+/// Validates a per-call `timeout` argument before any Run opens; `0` is refused
+/// as `setting_invalid` naming `timeout.run` (ADR 0080).
+fn parse_given_timeout(params: &CrawlStartParams) -> Result<GivenTimeout, CallError> {
+    match params.timeout {
+        None => Ok(GivenTimeout::Inherit),
+        Some(None) => Ok(GivenTimeout::Explicit(None)),
+        Some(Some(millis)) => {
+            let own = Deadline::argument(&TIMEOUT_RUN, millis)?;
+            Ok(GivenTimeout::Explicit(Some(own.duration())))
+        }
+    }
+}
+
 async fn open_crawl_run(
     context: &CallContext,
     (run_id, tags, inputs, detached, timeout): (
@@ -980,23 +1005,29 @@ fn check_label_session_settings(
     settings: &RunSettings,
     label_settings: &goodfetch_fetch_tier::LabelSettings,
     context: &CallContext,
-) -> Result<(), CallError> {
+) -> Result<Vec<Resolved>, CallError> {
+    let mut resolved = Vec::new();
     for (_, own) in label_settings.labels_with_session_values() {
         let own = if context.surface().acts_for_model() {
             own.from_model()
         } else {
             own
         };
-        settings
+        let label_view = settings
             .resolved()
             .beneath(&own)
             .map_err(|error| goodfetch_engine::run::settings_error(&error, context))?;
+        resolved.push(label_view);
     }
-    Ok(())
+    Ok(resolved)
 }
 
+/// Opens a replay Response recording from `recording_bytes` (Base64) or
+/// `recording_path` on disk, mapping invalid Base64 to `recording_invalid`
+/// and preserving `recording_path` even for 0-byte recordings (ADR 0105).
 async fn open_replay(
     recording: Option<&goodfetch_protocol::run::Recording>,
+    recording_bytes: Option<&str>,
     settings: &goodfetch_engine::settings::Resolved,
     context: &CallContext,
 ) -> Result<Option<goodfetch_engine::response_recording::Replayed>, CallError> {
@@ -1005,9 +1036,7 @@ async fn open_replay(
     else {
         return Ok(None);
     };
-    context
-        .engine()
-        .open_replay(&recording.path, settings)
+    crate::policy::open_replay_bytes_or_path(&recording.path, recording_bytes, settings, context)
         .await
         .map(Some)
 }

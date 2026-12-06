@@ -44,7 +44,9 @@ impl On<'_> {
                 // #565): a refused address ends it `skipped` with
                 // `domain_policy`, never retried and never backing its
                 // domain off.
-                if let Err(refused) = address_check(run.identity(), http, leased).await {
+                if let Err(refused) =
+                    address_check(run.identity(), http, leased, &leased.crawl_request.url).await
+                {
                     return refused;
                 }
                 let hand_over = self.hand_over;
@@ -118,7 +120,9 @@ impl On<'_> {
         tokio::select! {
             biased;
             answer = async {
-                if let Err(refused) = address_check(run.identity(), http, leased).await {
+                if let Err(refused) =
+                    address_check(run.identity(), http, leased, &leased.crawl_request.url).await
+                {
                     return refused;
                 }
                 let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) else {

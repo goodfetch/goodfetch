@@ -152,6 +152,7 @@ fn a_record_stage_call_names_the_hook_its_request_and_the_record() {
             url: "https://example.com/".to_owned(),
             label: "detail".to_owned(),
             payload: None,
+            depth: 0,
             method: HttpMethod::get(),
             body: None,
             headers: std::collections::BTreeMap::new(),
@@ -163,6 +164,10 @@ fn a_record_stage_call_names_the_hook_its_request_and_the_record() {
             data: crate::foxhound::dataset::RecordData::of(&json!({ "name": "Kettle" })).unwrap(),
         }),
         secret_headers: std::collections::BTreeMap::new(),
+        tier: None,
+        previous_error: None,
+        response: None,
+        page_id: None,
     };
 
     assert_eq!(
@@ -175,6 +180,7 @@ fn a_record_stage_call_names_the_hook_its_request_and_the_record() {
                 "id": "r1",
                 "url": "https://example.com/",
                 "label": "detail",
+                "depth": 0,
                 "method": "GET",
             },
             "attempt": 1,
@@ -196,6 +202,7 @@ fn a_hook_call_at_a_stage_this_reader_does_not_know_keeps_it() {
             "id": "r1",
             "url": "https://example.com/",
             "label": "detail",
+            "depth": 0,
             "method": "GET",
         },
         "attempt": 1,

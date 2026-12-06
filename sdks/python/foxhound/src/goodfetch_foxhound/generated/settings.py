@@ -8,6 +8,16 @@ from datetime import timedelta
 from typing import Final, Literal, NotRequired, TypedDict
 
 
+class ConnectionActionSettings(TypedDict):
+    """The `action` settings of `FoxhoundSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
+
+
 class ConnectionAdmissionSettings(TypedDict):
     """The `admission` settings of `FoxhoundSettings`."""
 
@@ -1769,6 +1779,16 @@ class ConnectionLiveViewSettings(TypedDict):
     """
 
 
+class ConnectionLocatorSettings(TypedDict):
+    """The `locator` settings of `FoxhoundSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class NetworkThrottle(TypedDict):
     """Chromium network throttling conditions for `network.throttle` (ADR 0083;
     spec #578).
@@ -3286,6 +3306,8 @@ class FoxhoundSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[ConnectionActionSettings]
+
     admission: NotRequired[ConnectionAdmissionSettings]
 
     browser: NotRequired[ConnectionBrowserSettings]
@@ -3350,6 +3372,8 @@ class FoxhoundSettings(TypedDict):
 
     live_view: NotRequired[ConnectionLiveViewSettings]
 
+    locator: NotRequired[ConnectionLocatorSettings]
+
     network: NotRequired[ConnectionNetworkSettings]
 
     paid_fetch: NotRequired[ConnectionPaidFetchSettings]
@@ -3403,6 +3427,16 @@ class FoxhoundSettings(TypedDict):
     wall: NotRequired[ConnectionWallSettings]
 
     warc: NotRequired[ConnectionWarcSettings]
+
+
+class RunActionSettings(TypedDict):
+    """The `action` settings of `CrawlSettings`."""
+
+    force: NotRequired[bool]
+    """Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+
+    `action.force`.
+    """
 
 
 class RunAdmissionSettings(TypedDict):
@@ -4645,6 +4679,16 @@ class RunLiveViewSettings(TypedDict):
     """
 
 
+class RunLocatorSettings(TypedDict):
+    """The `locator` settings of `CrawlSettings`."""
+
+    test_id_attribute: NotRequired[str]
+    """The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+
+    `locator.test_id_attribute`.
+    """
+
+
 class RunNetworkSettings(TypedDict):
     """The `network` settings of `CrawlSettings`."""
 
@@ -5596,6 +5640,8 @@ class CrawlSettings(TypedDict):
     and a value sets it; durations are `timedelta`s (ADR 0083).
     """
 
+    action: NotRequired[RunActionSettings]
+
     admission: NotRequired[RunAdmissionSettings]
 
     browser: NotRequired[RunBrowserSettings]
@@ -5657,6 +5703,8 @@ class CrawlSettings(TypedDict):
     identified: NotRequired[RunIdentifiedSettings]
 
     live_view: NotRequired[RunLiveViewSettings]
+
+    locator: NotRequired[RunLocatorSettings]
 
     network: NotRequired[RunNetworkSettings]
 

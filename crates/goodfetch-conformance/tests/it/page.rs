@@ -54,7 +54,16 @@ const NAVIGATION: Part = (
 const FORMATS: Part = ("formats", &["formats"]);
 const FORMATS_EXTRACTOR: Part = ("formats-extractor", &["formats.extractor"]);
 const LAUNCH: Part = ("launch", &["launch", "launch.stealth"]);
-const LOCATORS: Part = ("locators", &["locators.guard", "locators.input"]);
+const LOCATORS: Part = (
+    "locators",
+    &[
+        "locators.guard",
+        "locators.input",
+        "locators.constructors",
+        "locators.questions",
+        "locators.actions",
+    ],
+);
 const ROUTES: Part = ("routes", &["routes", "routes.interception_order"]);
 const CLEAN_UP_BLOCKING: Part = (
     "clean-up-blocking",

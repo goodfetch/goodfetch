@@ -54,9 +54,9 @@ use goodfetch_engine::egress::{self, Navigator};
 use goodfetch_engine::hostile_input::check_headers;
 use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_engine::run::{limit_not_understood, limit_reached};
+use goodfetch_engine::run::{limit_not_understood, limit_reached, settings_error};
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::settings::RunSettings;
+use goodfetch_engine::settings::{RunSettings, SettingsError};
 use goodfetch_engine::{
     CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall,
     SessionSettingsAnswer, named,
@@ -92,13 +92,15 @@ use goodfetch_protocol::page::session_pages::{
     self, PageCloseParams, PageClosed, SESSION_ON, SESSION_PAGES, SessionEventName, SessionOnParams,
 };
 use goodfetch_protocol::page::{
-    Acted, ClickParams, FillParams, FormatsParams, FormatsRequest, GotoParams, LOCATOR_CLICK,
-    LOCATOR_FILL, LOCATOR_PRESS, Locator, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK,
-    PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams,
-    PageResponse, PressParams, RUN_NEW_PAGE, SessionId, WaitUntil,
+    ACTION_FORCE, Acted, DEFAULT_TEST_ID_ATTRIBUTE, FillParams, FormatsParams, FormatsRequest,
+    GotoParams, LOCATOR_FILL, Locator, LocatorBool, Navigated, NewPageParams, PAGE_FORMATS,
+    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened,
+    PageParams, PageResponse, RUN_NEW_PAGE, SessionId, WaitUntil,
 };
 use goodfetch_protocol::run::RunId;
-use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
+use goodfetch_protocol::settings::{
+    SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
+};
 use goodfetch_protocol::usage::REQUESTS;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -147,6 +149,7 @@ mod hooks;
 mod identity;
 mod input;
 mod lend;
+mod locator_actions;
 mod pause;
 mod plugin_extractor;
 mod recovery_ladder;
@@ -342,7 +345,7 @@ pub fn contribution_with(
     let contribution = with_save_identity_handler(contribution, &pages.sessions);
     let contribution = storage::with_storage_handlers(contribution, &pages);
     let contribution = recovery_ladder::with_recovery_handlers(contribution, &pages);
-    let contribution = with_locator_handlers(contribution, &pages);
+    let contribution = locator_actions::with_locator_handlers(contribution, &pages);
     let contribution = input::with_input_handlers(contribution, &pages);
     let contribution = with_event_handlers(contribution, &pages);
     let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
@@ -464,6 +467,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                 let pages = evaluating_all.clone();
                 async move {
                     let world = params.world.unwrap_or_default();
+                    let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
                     let prepared = page_functions::prepare_on_locator(
                         &params.function,
                         params.arg.as_ref(),
@@ -471,6 +475,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                             crate::locator::LocatorRef::of(&params.locator),
                             Matches::All,
                         ),
+                        &test_id_attribute,
                         world,
                     )?;
                     pages
@@ -648,6 +653,7 @@ async fn gesture(
     operation: &'static str,
     locator: &Locator,
     action: Action,
+    force: bool,
     spent: Duration,
     form: Form,
 ) -> Result<guard::Acted, CallError> {
@@ -657,6 +663,7 @@ async fn gesture(
         locator: crate::locator::LocatorRef::of(locator),
         handle: None,
         action,
+        force,
         window: Window {
             limit,
             duration,
@@ -674,6 +681,7 @@ async fn gesture(
             lease: page.lease(),
         },
         human_input: page.human_input.clone(),
+        test_id_attribute: &page.test_id_attribute,
     };
     let acted = page
         .life
@@ -1222,49 +1230,6 @@ async fn in_call<T>(
     call.await.map_err(|error| error.in_call(operation, form))
 }
 
-/// Adds the handlers of the locator actions.
-fn with_locator_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (clicking, filling, pressing) = (pages.clone(), pages.clone(), pages.clone());
-    contribution
-        .with_handler(Handler::new(
-            &LOCATOR_CLICK,
-            move |params: ClickParams, context: CallContext| {
-                let pages = clicking.clone();
-                in_call((LOCATOR_CLICK.name, context.form()), async move {
-                    pages
-                        .act(
-                            LOCATOR_CLICK.name,
-                            params.locator,
-                            Ok(Action::Click),
-                            &context,
-                        )
-                        .await
-                })
-            },
-        ))
-        .with_handler(Handler::new(
-            &LOCATOR_FILL,
-            move |params: FillParams, context: CallContext| {
-                let pages = filling.clone();
-                in_call((LOCATOR_FILL.name, context.form()), async move {
-                    pages.fill(params, &context).await
-                })
-            },
-        ))
-        .with_handler(Handler::new(
-            &LOCATOR_PRESS,
-            move |params: PressParams, context: CallContext| {
-                let pages = pressing.clone();
-                in_call((LOCATOR_PRESS.name, context.form()), async move {
-                    let action = Action::press(&params.key);
-                    pages
-                        .act(LOCATOR_PRESS.name, params.locator, action, &context)
-                        .await
-                })
-            },
-        ))
-}
-
 /// The browser pages the Product opens for its handlers itself: each in the
 /// Session of its Session pool that serves the handler, navigated as
 /// `page.goto` navigates.
@@ -1725,14 +1690,16 @@ impl BrowserPages for Opener {
         cosmetic: CosmeticSelectors,
         operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
-        /// Borrows the read's object fields and the page's applied cosmetic
-        /// selectors directly into CDP serialization with zero selector clones
-        /// (C2-2).
+        /// Borrows the read's object fields, the page's applied cosmetic
+        /// selectors, and any non-default `locator.test_id_attribute` directly
+        /// into CDP serialization with zero selector clones (C2-2).
         #[derive(Serialize)]
         struct WithCosmetic<'a> {
             #[serde(flatten)]
             argument: &'a Map<String, Value>,
             cosmetic: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            test_id_attribute: Option<&'a str>,
         }
 
         Box::pin(async move {
@@ -1740,12 +1707,16 @@ impl BrowserPages for Opener {
             match (cosmetic, argument) {
                 (CosmeticSelectors::Include, Value::Object(mut fields)) => {
                     fields.remove("cosmetic");
+                    let test_id_attribute = (!fields.contains_key("test_id_attribute")
+                        && page.test_id_attribute.as_ref() != DEFAULT_TEST_ID_ATTRIBUTE)
+                        .then_some(page.test_id_attribute.as_ref());
                     page.life
                         .call(PageEvent::Read, async {
                             let applied = page.owner.hiding().applied().await;
                             let argument = WithCosmetic {
                                 argument: &fields,
                                 cosmetic: &applied,
+                                test_id_attribute,
                             };
                             page.owner
                                 .reads(CdpPage::of(&page.driver))
@@ -2219,6 +2190,45 @@ impl Pages {
         Ok(navigated)
     }
 
+    /// Returns the page's snapshotted `locator.test_id_attribute` (zero settings
+    /// lookup per call; ADR 0140).
+    pub(super) fn test_id_attribute(&self, page_id: &PageId) -> Arc<str> {
+        self.sessions.test_id_attribute(page_id)
+    }
+
+    /// Answers a non-waiting strict question (`locator.is_visible`,
+    /// `locator.is_hidden`) in one page read, never taking a Gesture turn and
+    /// raising `target_not_unique` immediately on more than one match (ADR 0085).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = operation, run_id = tracing::field::Empty))]
+    async fn ask(
+        &self,
+        operation: &'static str,
+        locator: Locator,
+        question: guard::Question,
+        context: &CallContext,
+    ) -> Result<LocatorBool, CallError> {
+        let (page, _) = self
+            .open(&locator.page_id, |_| Ok(None), Some(context))
+            .await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        let value = page
+            .life
+            .call(
+                PageEvent::read(context.surface().acts_for_model()),
+                guard::ask(
+                    &page.driver,
+                    &page.owner,
+                    operation,
+                    crate::locator::LocatorRef::of(&locator),
+                    &page.test_id_attribute,
+                    context.form(),
+                    question,
+                ),
+            )
+            .await?;
+        Ok(LocatorBool { value })
+    }
+
     /// Fills `params.locator` with either a literal `value` or a bound
     /// `secret` placeholder (ADR 0092, ticket #733). Literal strings such as
     /// `"%PATH%"` are typed verbatim; Secret placeholders are always passed
@@ -2248,8 +2258,14 @@ impl Pages {
         } else {
             Ok(Action::Fill(params.value))
         };
-        self.act(LOCATOR_FILL.name, params.locator, action, context)
-            .await
+        self.act(
+            LOCATOR_FILL.name,
+            params.locator,
+            action,
+            params.force,
+            context,
+        )
+        .await
     }
 
     /// Binds one Secret placeholder for typing into a form field on `page`,
@@ -2275,15 +2291,34 @@ impl Pages {
     }
 
     /// Performs `action` on the element `locator` matches, through the
-    /// guard; `action` is the params' own failure when they name none.
-    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = operation, run_id = tracing::field::Empty))]
+    /// guard, returning [`Acted`].
     async fn act(
         &self,
         operation: &'static str,
         locator: Locator,
         action: Result<Action, CallError>,
+        force: Option<bool>,
         context: &CallContext,
     ) -> Result<Acted, CallError> {
+        let _ = self
+            .act_outcome(operation, locator, action, force, context)
+            .await?;
+        Ok(Acted {})
+    }
+
+    /// Performs `action` on the element `locator` matches, through the
+    /// guard; `action` is the params' own failure when they name none.
+    /// Marks Provenance unguarded when `force` (or `action.force`) is on
+    /// (ADRs 0023 and 0085).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = operation, run_id = tracing::field::Empty))]
+    async fn act_outcome(
+        &self,
+        operation: &'static str,
+        locator: Locator,
+        action: Result<Action, CallError>,
+        force: Option<bool>,
+        context: &CallContext,
+    ) -> Result<guard::Acted, CallError> {
         let action = action?;
         let (page, spent) = self
             .open(
@@ -2293,8 +2328,35 @@ impl Pages {
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let outcome = gesture(&page, operation, &locator, action, spent, context.form()).await?;
-        if let Some(pending) = outcome.needs_human_pause {
+        let forced = if action.supports_force() {
+            resolve_call_force(&page, force, context)?
+        } else {
+            false
+        };
+        let outcome = gesture(
+            &page,
+            operation,
+            &locator,
+            action,
+            forced,
+            spent,
+            context.form(),
+        )
+        .await?;
+        if forced {
+            trace::provenance(
+                &page.run.trace,
+                serde_json::json!({
+                    "action": "forced_action",
+                    "operation": operation,
+                    "page_id": locator.page_id,
+                    "session_id": page.session,
+                    "unguarded": true,
+                }),
+            )
+            .await;
+        }
+        if let Some(pending) = outcome.needs_human_pause.clone() {
             let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
                 page_id: locator.page_id.clone(),
                 reason: Some(pending.reason),
@@ -2330,7 +2392,7 @@ impl Pages {
             page.page_check.login.note_password_filled();
         }
         self.sessions.persist_page_state(&page).await;
-        Ok(Acted {})
+        Ok(outcome)
     }
 
     /// Sends the request `params` names from its page's Session, through
@@ -3322,4 +3384,135 @@ async fn record_consent_pause_accepted(
             page.run.identity.clock().timestamp(),
         )
         .await;
+}
+
+/// Resolves whether a locator action runs under `force` (`action.force`, ADRs
+/// 0023, 0083 and 0085), enforcing any lower-layer lock and preventing a Client
+/// acting for a model from weakening `action.force` to `true` via a per-call
+/// override when the page's resolved layers keep it `false`.
+fn check_call_force(
+    effective: Option<&goodfetch_engine::settings::Effective>,
+    page_action_force: bool,
+    force: Option<bool>,
+    for_model: bool,
+) -> Result<bool, SettingsError> {
+    let Some(requested) = force else {
+        return Ok(page_action_force);
+    };
+    if let Some(effective) = effective
+        && let Some(layer) = effective.locked_by
+        && Value::Bool(requested) != effective.value
+    {
+        let limit = SettingLimit {
+            key: ACTION_FORCE.name.to_owned(),
+            value: effective.value.clone(),
+            layer,
+            origin: None,
+        };
+        return Err(SettingsError::Locked {
+            key: ACTION_FORCE.name.to_owned(),
+            layer: SettingsLayer::Run,
+            fix: format!(
+                "leave `force` out of the call: the `{}` layer locks `{}` to {} for the Run",
+                layer.as_str(),
+                ACTION_FORCE.name,
+                effective.value,
+            ),
+            limit,
+        });
+    }
+    if requested && for_model && !page_action_force {
+        let limit = SettingLimit {
+            key: ACTION_FORCE.name.to_owned(),
+            value: Value::Bool(page_action_force),
+            layer: effective.map_or(SettingsLayer::Default, |eff| eff.layer),
+            origin: effective.and_then(|eff| eff.origin),
+        };
+        return Err(SettingsError::Locked {
+            key: ACTION_FORCE.name.to_owned(),
+            layer: SettingsLayer::Run,
+            fix: format!(
+                "a Client acting for a model never sets `{}` to true via per-call `force`, which weakens the run, unless the layers below already give it: set it in the program's own code, in configuration or in an Operator policy",
+                ACTION_FORCE.name,
+            ),
+            limit,
+        });
+    }
+    Ok(requested)
+}
+
+fn resolve_call_force(
+    page: &OpenPage,
+    force: Option<bool>,
+    context: &CallContext,
+) -> Result<bool, CallError> {
+    let settings = page.run.identity.settings();
+    let effective = settings
+        .as_ref()
+        .and_then(|settings| settings.resolved().effective(&ACTION_FORCE));
+    check_call_force(
+        effective,
+        page.action_force,
+        force,
+        context.surface().acts_for_model(),
+    )
+    .map_err(|error| settings_error(&error, context))
+}
+
+#[cfg(test)]
+mod force_tests {
+    use goodfetch_engine::settings::{Effective, Layers, Policy, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::page::ACTION_FORCE;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::{Value, json};
+
+    use super::check_call_force;
+    use crate::guard::Action;
+
+    fn effective_with_policy(policy_force: bool, locked: bool) -> Effective {
+        let mut policy = Policy::default();
+        let Value::Object(table) = json!({ "action": { "force": policy_force } }) else {
+            unreachable!();
+        };
+        let values = Values::read(SettingsLayer::OperatorPolicy, &table, Product::Collie)
+            .expect("valid operator policy");
+        if locked {
+            policy.lock = values;
+        } else {
+            policy.settings = values;
+        }
+        let layers = Layers {
+            operator_policy: policy,
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Collie, Product::Collie).expect("resolve");
+        resolved
+            .effective(&ACTION_FORCE)
+            .expect("action.force effective")
+            .clone()
+    }
+
+    #[test]
+    fn per_call_force_respects_operator_lock_and_model_weakening_guard() {
+        let locked_false = effective_with_policy(false, true);
+        let err = check_call_force(Some(&locked_false), false, Some(true), false).unwrap_err();
+        assert_eq!(err.code(), "setting_locked");
+        assert!(!check_call_force(Some(&locked_false), false, Some(false), false).unwrap());
+
+        let unlocked_false = effective_with_policy(false, false);
+        assert!(check_call_force(Some(&unlocked_false), false, Some(true), false).unwrap());
+        let model_err =
+            check_call_force(Some(&unlocked_false), false, Some(true), true).unwrap_err();
+        assert_eq!(model_err.code(), "setting_locked");
+        assert!(check_call_force(Some(&unlocked_false), true, Some(true), true).unwrap());
+    }
+
+    #[test]
+    fn focus_and_blur_do_not_support_force() {
+        assert!(!Action::Focus.supports_force());
+        assert!(!Action::Blur.supports_force());
+        assert!(Action::ScrollIntoViewIfNeeded.supports_force());
+        assert!(Action::Hover.supports_force());
+    }
 }

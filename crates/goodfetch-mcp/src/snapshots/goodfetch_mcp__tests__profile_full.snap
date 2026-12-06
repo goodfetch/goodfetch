@@ -404,8 +404,56 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
+      "input_schema_keys": [
+        "locator"
+      ],
+      "name": "locator_blur",
+      "operation": "locator.blur"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator"
+      ],
+      "name": "locator_check",
+      "operation": "locator.check"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator"
+      ],
+      "name": "locator_clear",
+      "operation": "locator.clear"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "input_schema_keys": [
+        "button",
+        "click_count",
+        "delay",
+        "force",
         "locator"
       ],
       "name": "locator_click",
@@ -418,8 +466,42 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "input_schema_keys": [
+        "button",
+        "delay",
+        "force",
+        "locator"
+      ],
+      "name": "locator_dblclick",
+      "operation": "locator.dblclick"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator",
+        "target"
+      ],
+      "name": "locator_drag_to",
+      "operation": "locator.drag_to"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.",
       "input_schema_keys": [
+        "force",
         "locator",
         "secret",
         "value"
@@ -434,13 +516,193 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Focuses the element the locator matches once it is attached and unique (ADR 0085).",
+      "input_schema_keys": [
+        "locator"
+      ],
+      "name": "locator_focus",
+      "operation": "locator.focus"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator"
+      ],
+      "name": "locator_hover",
+      "operation": "locator.hover"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "input_schema_keys": [
+        "locator"
+      ],
+      "name": "locator_is_hidden",
+      "operation": "locator.is_hidden"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "input_schema_keys": [
+        "locator"
+      ],
+      "name": "locator_is_visible",
+      "operation": "locator.is_visible"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "input_schema_keys": [
+        "delay",
+        "force",
         "key",
         "locator"
       ],
       "name": "locator_press",
       "operation": "locator.press"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).",
+      "input_schema_keys": [
+        "delay",
+        "force",
+        "locator",
+        "secret",
+        "text"
+      ],
+      "name": "locator_press_sequentially",
+      "operation": "locator.press_sequentially"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).",
+      "input_schema_keys": [
+        "locator"
+      ],
+      "name": "locator_scroll_into_view_if_needed",
+      "operation": "locator.scroll_into_view_if_needed"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator",
+        "values"
+      ],
+      "name": "locator_select_option",
+      "operation": "locator.select_option"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator"
+      ],
+      "name": "locator_select_text",
+      "operation": "locator.select_text"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).",
+      "input_schema_keys": [
+        "checked",
+        "force",
+        "locator"
+      ],
+      "name": "locator_set_checked",
+      "operation": "locator.set_checked"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Sets the files on the `<input type=\"file\">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).",
+      "input_schema_keys": [
+        "files",
+        "force",
+        "locator"
+      ],
+      "name": "locator_set_input_files",
+      "operation": "locator.set_input_files"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator"
+      ],
+      "name": "locator_tap",
+      "operation": "locator.tap"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).",
+      "input_schema_keys": [
+        "force",
+        "locator"
+      ],
+      "name": "locator_uncheck",
+      "operation": "locator.uncheck"
     },
     {
       "annotations": {
@@ -1284,5 +1546,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 228633
+  "tools_list_bytes": 184474
 }

@@ -232,10 +232,12 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                     (LOCATOR_WAIT_FOR_FUNCTION.name, context.form()),
                     async move {
                         let world = params.world.unwrap_or_default();
+                        let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
                         let prepared = page_functions::prepare_on_locator(
                             &params.function,
                             params.arg.as_ref(),
                             (LocatorRef::of(&params.locator), Matches::One),
+                            &test_id_attribute,
                             world,
                         )?;
                         let wait = FunctionWait {
@@ -391,6 +393,7 @@ impl Pages {
             }),
             form: context.form(),
             owner: &page.owner,
+            test_id_attribute: &page.test_id_attribute,
         };
         page.life
             .call(

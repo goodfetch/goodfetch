@@ -485,6 +485,14 @@
       "start_url": "http://34.actionability.test/"
     },
     {
+      "description": "Click the Save Draft button using semantic locators.",
+      "digest": "877b8199577592631dadc31a94f960f73823586133937c7714a0cacdc015e4be",
+      "family": "actionability",
+      "id": "actionability/35",
+      "kind": "act",
+      "start_url": "http://35.actionability.test/"
+    },
+    {
       "description": "Click the link Detail, which changes the page's route without loading a new page.",
       "digest": "5ed39e416fa3db774aa67169844d8289e217871c496122522f5b0df3174928c3",
       "family": "navigation",

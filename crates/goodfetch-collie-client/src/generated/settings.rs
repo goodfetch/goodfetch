@@ -39,6 +39,23 @@ pub const PLUGINS: crate::settings::Setting<
     ],
 );
 
+/// The `action.*` settings.
+pub mod action {
+
+    /// Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+    ///
+    /// `action.force`.
+    pub const FORCE: crate::settings::Setting<bool> = crate::settings::Setting::new(
+        "action.force",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Session,
+            ::goodfetch_protocol::catalog::SettingScope::Page,
+        ],
+    );
+}
+
 /// The `admission.*` settings.
 pub mod admission {
 
@@ -1340,6 +1357,23 @@ pub mod live_view {
             }
         }
     }
+}
+
+/// The `locator.*` settings.
+pub mod locator {
+
+    /// The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+    ///
+    /// `locator.test_id_attribute`.
+    pub const TEST_ID_ATTRIBUTE: crate::settings::Setting<String> = crate::settings::Setting::new(
+        "locator.test_id_attribute",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Session,
+            ::goodfetch_protocol::catalog::SettingScope::Page,
+        ],
+    );
 }
 
 /// The `network.*` settings.

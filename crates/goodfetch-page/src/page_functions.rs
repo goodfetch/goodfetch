@@ -131,6 +131,7 @@ pub(crate) fn prepare_on_locator(
     function: &str,
     arg: Option<&Value>,
     (locator, matches): (LocatorRef<'_>, Matches),
+    test_id_attribute: &str,
     world: World,
 ) -> Result<Prepared, CallError> {
     locator::validate(locator)?;
@@ -138,6 +139,10 @@ pub(crate) fn prepare_on_locator(
     let steps_json =
         serde_json::to_string(locator.steps).expect("invariant: LocatorStep serializes to JSON");
     let steps_literal = Value::String(steps_json).to_string();
+    let by_json = serde_json::to_string(&locator.by)
+        .expect("invariant: Option<LocatorBy> serializes to JSON");
+    let by_literal = Value::String(by_json).to_string();
+    let test_id_literal = Value::String(test_id_attribute.to_owned()).to_string();
     let one = matches == Matches::One;
     Ok(match world {
         World::Main => {
@@ -145,14 +150,16 @@ pub(crate) fn prepare_on_locator(
             Prepared::Main(called(
                 function,
                 arg,
-                &format!("({TARGETS})({selector}, JSON.parse({steps_literal}), {one}, {resolve})"),
+                &format!(
+                    "({TARGETS})({selector}, JSON.parse({steps_literal}), {one}, {resolve}, JSON.parse({by_literal}), {test_id_literal})"
+                ),
             ))
         }
         World::Isolated => Prepared::Isolated(on_handle(
             function,
             arg,
             &format!(
-                "this.targets({selector}, JSON.parse({steps_literal}), {one}, this.resolveLocator)"
+                "this.targets({selector}, JSON.parse({steps_literal}), {one}, this.resolveLocator, JSON.parse({by_literal}), {test_id_literal})"
             ),
             "undefined",
         )),
@@ -171,6 +178,7 @@ pub(crate) fn prepare_scroll_collect(
     function: &str,
     arg: Option<&Value>,
     locator: LocatorRef<'_>,
+    test_id_attribute: &str,
     world: World,
 ) -> Result<Prepared, CallError> {
     match world {
@@ -178,6 +186,7 @@ pub(crate) fn prepare_scroll_collect(
             &format!("({COLLECT})(\n{function}\n)"),
             arg,
             (locator, Matches::All),
+            test_id_attribute,
             World::Main,
         ),
         World::Isolated => {
@@ -186,11 +195,15 @@ pub(crate) fn prepare_scroll_collect(
             let steps_json = serde_json::to_string(locator.steps)
                 .expect("invariant: LocatorStep serializes to JSON");
             let steps_literal = Value::String(steps_json).to_string();
+            let by_json = serde_json::to_string(&locator.by)
+                .expect("invariant: Option<LocatorBy> serializes to JSON");
+            let by_literal = Value::String(by_json).to_string();
+            let test_id_literal = Value::String(test_id_attribute.to_owned()).to_string();
             Ok(Prepared::Isolated(on_handle(
                 function,
                 arg,
                 &format!(
-                    "this.targets({selector}, JSON.parse({steps_literal}), false, this.resolveLocator)"
+                    "this.targets({selector}, JSON.parse({steps_literal}), false, this.resolveLocator, JSON.parse({by_literal}), {test_id_literal})"
                 ),
                 "this.collect",
             )))

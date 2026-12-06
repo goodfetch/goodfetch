@@ -86,6 +86,7 @@ impl Collection<'_> {
             LOCATOR_SCROLL_COLLECT.name,
             self.locator,
             Action::Scroll,
+            false,
             Duration::ZERO,
             self.form,
         )
@@ -187,6 +188,7 @@ impl Pages {
                 &params.function,
                 params.arg.as_ref(),
                 crate::locator::LocatorRef::of(&params.locator),
+                &page.test_id_attribute,
                 world,
             )?,
             form,

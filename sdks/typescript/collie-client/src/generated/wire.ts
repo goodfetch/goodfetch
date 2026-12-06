@@ -61,6 +61,7 @@ export type CollieWireType =
   | "DaemonState"
   | "DaemonStopping"
   | "DatasetRecord"
+  | "DblclickParams"
   | "DeadlineExceededDetails"
   | "Dialog"
   | "DialogAcceptParams"
@@ -70,6 +71,7 @@ export type CollieWireType =
   | "DomainCookieExpiry"
   | "DownloadProgress"
   | "DownloadSaveAsParams"
+  | "DragToParams"
   | "EffectAttempt"
   | "EffectCloseParams"
   | "EffectClosed"
@@ -88,6 +90,7 @@ export type CollieWireType =
   | "FieldTransform"
   | "FileWriteFailedDetails"
   | "FillParams"
+  | "ForceLocatorParams"
   | "FormatsParams"
   | "FullNotification"
   | "GotoParams"
@@ -110,6 +113,7 @@ export type CollieWireType =
   | "IdentityList"
   | "IdentityStorageStateExported"
   | "IndexEntry"
+  | "InputFile"
   | "InstalledPluginApprovals"
   | "InstalledPluginInfo"
   | "JoinTokenMinted"
@@ -134,8 +138,11 @@ export type CollieWireType =
   | "LimitUsage"
   | "ListField"
   | "Locator"
+  | "LocatorActionParams"
+  | "LocatorBy"
   | "LocatorEvaluateAllParams"
   | "LocatorQuery"
+  | "LocatorQueryParams"
   | "LocatorScrollCollectParams"
   | "LocatorStep"
   | "LocatorWaitForFunctionParams"
@@ -224,6 +231,7 @@ export type CollieWireType =
   | "PluginUpdated"
   | "PolitenessStoreDegraded"
   | "PressParams"
+  | "PressSequentiallyParams"
   | "PreviewOccurrence"
   | "PrivateEndpoint"
   | "ProtocolVersionUnsupportedDetails"
@@ -301,6 +309,7 @@ export type CollieWireType =
   | "SecretsResolveParams"
   | "Seed"
   | "SeedBatch"
+  | "SelectOptionParams"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
   | "SessionLoginHandleParams"
@@ -311,6 +320,8 @@ export type CollieWireType =
   | "SessionReservedDetails"
   | "SessionRouteParams"
   | "SessionSource"
+  | "SetCheckedParams"
+  | "SetInputFilesParams"
   | "SetLogLevelParams"
   | "SettingsExplanation"
   | "SignatureBundle"
@@ -396,7 +407,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "CleanUpRulesReport": { fields: { "published_at": ["publishedAt", "time"], "switches": ["switches", { items: { type: "CleanUpRulesSwitch" } }] } },
     "CleanUpRulesSwitch": { fields: { "from_version": "fromVersion", "published_at": ["publishedAt", "time"], "switched_at": ["switchedAt", "time"], "to_version": "toVersion" } },
     "ClearCookiesParams": { fields: { "session_id": "sessionId" } },
-    "ClickParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
+    "ClickParams": { fields: { "click_count": "clickCount", "locator": ["locator", { type: "Locator" }] } },
     "Concurrency": { fields: { "browser_page": ["browserPage", { type: "KindConcurrency" }], "http": ["http", { type: "KindConcurrency" }], "model_call": ["modelCall", { type: "KindConcurrency" }] } },
     "ConfigExplainParams": { fields: { "missing_project": "missingProject", "run_id": "runId", "session_id": "sessionId" } },
     "ConformanceResult": { fields: { "engine_version": "engineVersion" } },
@@ -408,6 +419,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DaemonState": { fields: { "http_listener": "httpListener", "idle_timeout": "idleTimeout", "kept_alive": "keptAlive", "live_runs": "liveRuns", "live_view": "liveView", "product_version": "productVersion" } },
     "DaemonStopping": { fields: { "live_runs": "liveRuns" } },
     "DatasetRecord": { fields: { "committed_at": ["committedAt", "time"], "provenance": ["provenance", { type: "RecordProvenance" }], "request_id": "requestId" } },
+    "DblclickParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "DeadlineExceededDetails": { fields: { "ended_by": ["endedBy", { type: "EnclosingCall" }], "waited_for": "waitedFor" } },
     "Dialog": { fields: { "default_value": "defaultValue" } },
     "DialogAcceptParams": { fields: { "dialog_id": "dialogId", "prompt_text": "promptText" } },
@@ -417,6 +429,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DomainCookieExpiry": { fields: { "earliest_expiry": ["earliestExpiry", "time"] } },
     "DownloadProgress": { fields: { "received_bytes": "receivedBytes", "total_bytes": "totalBytes" } },
     "DownloadSaveAsParams": { fields: { "download_id": "downloadId" } },
+    "DragToParams": { fields: { "locator": ["locator", { type: "Locator" }], "target": ["target", { type: "Locator" }] } },
     "EffectAttempt": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch" } },
     "EffectCloseParams": { fields: { "run_id": "runId" } },
     "EffectClosed": { fields: { "effect": ["effect", { type: "UncertainEffect" }], "performed_at": ["performedAt", "time"] } },
@@ -435,6 +448,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "FieldTransform": { fields: { "time_zone": "timeZone" } },
     "FileWriteFailedDetails": { fields: { "os_code": "osCode" } },
     "FillParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
+    "ForceLocatorParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "FormatsParams": { fields: { "page_id": "pageId" } },
     "FullNotification": { fields: { "event_id": "eventId", "run_id": "runId", "schedule_id": "scheduleId" } },
     "GotoParams": { fields: { "page_id": "pageId", "wait_until": "waitUntil" } },
@@ -457,6 +471,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "IdentityList": { fields: { "identities": ["identities", { items: { type: "SavedIdentityInfo" } }] } },
     "IdentityStorageStateExported": { fields: { "cookie_count": "cookieCount", "origin_count": "originCount", "storage_state": "storageState" } },
     "IndexEntry": { fields: { "conformance": ["conformance", { items: { type: "ConformanceResult" } }] } },
+    "InputFile": { fields: { "content_base64": "contentBase64", "mime_type": "mimeType" } },
     "InstalledPluginApprovals": { fields: { "approved": ["approved", { type: "Approvals" }] } },
     "InstalledPluginInfo": { fields: { "approvals": ["approvals", { type: "InstalledPluginApprovals" }], "available_in_product": "availableInProduct", "conformance": ["conformance", { items: { type: "ConformanceResult" } }], "network_level": "networkLevel", "settings_schema": "settingsSchema", "unsupported_kinds": "unsupportedKinds" } },
     "JoinTokenMinted": { fields: { "authority_key": "authorityKey", "expires_at": ["expiresAt", "time"] } },
@@ -480,9 +495,12 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitRaiseRefusedDetails": { fields: { "usage_kind": "usageKind" } },
     "LimitUsage": { fields: { "limit": ["limit", { type: "Limit" }], "managed_major": "managedMajor", "period_started_at": ["periodStartedAt", "time"], "resets_at": ["resetsAt", "time"] } },
     "ListField": { fields: { "list": ["list", { type: "ValueField" }] } },
-    "Locator": { fields: { "page_id": "pageId", "steps": ["steps", { items: { type: "LocatorStep" } }] } },
+    "Locator": { fields: { "by": ["by", { type: "LocatorBy" }], "page_id": "pageId", "steps": ["steps", { items: { type: "LocatorStep" } }] } },
+    "LocatorActionParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
+    "LocatorBy": { fields: { "include_hidden": "includeHidden", "test_id": "testId" } },
     "LocatorEvaluateAllParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
-    "LocatorQuery": { fields: { "steps": ["steps", { items: { type: "LocatorStep" } }] } },
+    "LocatorQuery": { fields: { "by": ["by", { type: "LocatorBy" }], "steps": ["steps", { items: { type: "LocatorStep" } }] } },
+    "LocatorQueryParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "LocatorScrollCollectParams": { fields: { "idle_steps": "idleSteps", "locator": ["locator", { type: "Locator" }], "max_rows": "maxRows", "step_wait": "stepWait" } },
     "LocatorStep": { fields: { "has": ["has", { type: "LocatorQuery" }], "has_not": ["hasNot", { type: "LocatorQuery" }], "has_not_text": "hasNotText", "has_text": "hasText", "locator": ["locator", { type: "LocatorQuery" }] } },
     "LocatorWaitForFunctionParams": { fields: { "locator": ["locator", { type: "Locator" }], "polling_interval": "pollingInterval" } },
@@ -571,6 +589,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PluginUpdated": { fields: { "diff": ["diff", { type: "PermissionDiff" }], "previous_digest": "previousDigest", "previous_signer": "previousSigner", "previous_version": "previousVersion", "signer_changed": "signerChanged" } },
     "PolitenessStoreDegraded": { fields: { "admission_stopped": "admissionStopped", "degraded_max_ms": "degradedMaxMs", "run_id": "runId" } },
     "PressParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
+    "PressSequentiallyParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "PreviewOccurrence": { fields: { "at": ["at", "time"] } },
     "PrivateEndpoint": { fields: { "token_file": "tokenFile" } },
     "ProtocolVersionUnsupportedDetails": { fields: { "client_protocol_version": "clientProtocolVersion", "engine_protocol_version": "engineProtocolVersion" } },
@@ -648,6 +667,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SecretsResolveParams": { fields: { "run_id": "runId" } },
     "Seed": { type: "RequestSeed" },
     "SeedBatch": { fields: { "seeds": ["seeds", { items: { type: "Seed" } }] } },
+    "SelectOptionParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "SessionCookiesParams": { fields: { "session_id": "sessionId" } },
     "SessionCookiesResult": { fields: { "cookies": ["cookies", { items: { type: "Cookie" } }] } },
     "SessionLoginHandleParams": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
@@ -658,6 +678,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SessionReservedDetails": { fields: { "session_id": "sessionId" } },
     "SessionRouteParams": { fields: { "session_id": "sessionId" } },
     "SessionSource": { fields: { "chromium_profile": "chromiumProfile" } },
+    "SetCheckedParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
+    "SetInputFilesParams": { fields: { "files": ["files", { items: { type: "InputFile" } }], "locator": ["locator", { type: "Locator" }] } },
     "SetLogLevelParams": { fields: { "log_level": "logLevel" } },
     "SettingsExplanation": { fields: { "policy_version": "policyVersion", "settings": ["settings", { items: { type: "ExplainedSetting" } }] } },
     "SignatureBundle": { fields: { "key_id": "keyId" } },
@@ -724,11 +746,28 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "key_value_store.keys": { type: "KeyValueStoreKeysParams" },
     "key_value_store.set": { type: "KeyValueStoreSetParams" },
     "key_value_store.set_bytes": { type: "KeyValueStoreSetBytesParams" },
+    "locator.blur": { type: "LocatorActionParams" },
+    "locator.check": { type: "ForceLocatorParams" },
+    "locator.clear": { type: "ForceLocatorParams" },
     "locator.click": { type: "ClickParams" },
+    "locator.dblclick": { type: "DblclickParams" },
+    "locator.drag_to": { type: "DragToParams" },
     "locator.evaluate_all": { type: "LocatorEvaluateAllParams" },
     "locator.fill": { type: "FillParams" },
+    "locator.focus": { type: "LocatorActionParams" },
+    "locator.hover": { type: "ForceLocatorParams" },
+    "locator.is_hidden": { type: "LocatorQueryParams" },
+    "locator.is_visible": { type: "LocatorQueryParams" },
     "locator.press": { type: "PressParams" },
+    "locator.press_sequentially": { type: "PressSequentiallyParams" },
     "locator.scroll_collect": { type: "LocatorScrollCollectParams" },
+    "locator.scroll_into_view_if_needed": { type: "LocatorActionParams" },
+    "locator.select_option": { type: "SelectOptionParams" },
+    "locator.select_text": { type: "ForceLocatorParams" },
+    "locator.set_checked": { type: "SetCheckedParams" },
+    "locator.set_input_files": { type: "SetInputFilesParams" },
+    "locator.tap": { type: "ForceLocatorParams" },
+    "locator.uncheck": { type: "ForceLocatorParams" },
     "locator.wait_for": { type: "LocatorWaitForParams" },
     "locator.wait_for_count": { type: "WaitForCountParams" },
     "locator.wait_for_function": { type: "LocatorWaitForFunctionParams" },

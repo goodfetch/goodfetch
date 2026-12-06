@@ -162,5 +162,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "run.report"
     }
   ],
-  "tools_list_bytes": 40706
+  "tools_list_bytes": 19239
 }

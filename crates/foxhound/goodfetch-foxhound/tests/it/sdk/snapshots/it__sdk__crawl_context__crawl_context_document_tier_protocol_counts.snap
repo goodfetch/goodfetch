@@ -4,7 +4,7 @@ expression: summary
 ---
 1 x received notification $/record, 527 bytes
 1 x received request crawl_request.handle, 667 bytes
-7 x received response, 172940 bytes
+7 x received response, 173327 bytes
 1 x sent notification $/credit, 68 bytes
 1 x sent request crawl.start, 281 bytes
 1 x sent request crawl_request.push, 256 bytes
@@ -14,4 +14,4 @@ expression: summary
 1 x sent request run.records, 104 bytes
 1 x sent request run.report, 85 bytes
 1 x sent response, 36 bytes
-totals: sent_requests=8 received_answers=7 received_events=1 sent_bytes=1375 received_bytes=174134
+totals: sent_requests=8 received_answers=7 received_events=1 sent_bytes=1375 received_bytes=174521

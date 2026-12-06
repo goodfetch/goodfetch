@@ -2,7 +2,7 @@
 
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
-import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorActionParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -51,11 +51,28 @@ export interface CollieOperationTypes {
   "key_value_store.keys": { params: KeyValueStoreKeysParams; result: KeyValueStoreKeysEnded };
   "key_value_store.set": { params: KeyValueStoreSetParams; result: KeyValueStoreSet };
   "key_value_store.set_bytes": { params: KeyValueStoreSetBytesParams; result: KeyValueStoreSet };
+  "locator.blur": { params: LocatorActionParams; result: Acted };
+  "locator.check": { params: ForceLocatorParams; result: Acted };
+  "locator.clear": { params: ForceLocatorParams; result: Acted };
   "locator.click": { params: ClickParams; result: Acted };
+  "locator.dblclick": { params: DblclickParams; result: Acted };
+  "locator.drag_to": { params: DragToParams; result: Acted };
   "locator.evaluate_all": { params: LocatorEvaluateAllParams; result: Evaluated };
   "locator.fill": { params: FillParams; result: Acted };
+  "locator.focus": { params: LocatorActionParams; result: Acted };
+  "locator.hover": { params: ForceLocatorParams; result: Acted };
+  "locator.is_hidden": { params: LocatorQueryParams; result: LocatorBool };
+  "locator.is_visible": { params: LocatorQueryParams; result: LocatorBool };
   "locator.press": { params: PressParams; result: Acted };
+  "locator.press_sequentially": { params: PressSequentiallyParams; result: Acted };
   "locator.scroll_collect": { params: LocatorScrollCollectParams; result: ScrollCollected };
+  "locator.scroll_into_view_if_needed": { params: LocatorActionParams; result: Acted };
+  "locator.select_option": { params: SelectOptionParams; result: SelectedOptions };
+  "locator.select_text": { params: ForceLocatorParams; result: Acted };
+  "locator.set_checked": { params: SetCheckedParams; result: Acted };
+  "locator.set_input_files": { params: SetInputFilesParams; result: Acted };
+  "locator.tap": { params: ForceLocatorParams; result: Acted };
+  "locator.uncheck": { params: ForceLocatorParams; result: Acted };
   "locator.wait_for": { params: LocatorWaitForParams; result: Reached };
   "locator.wait_for_count": { params: WaitForCountParams; result: Counted };
   "locator.wait_for_function": { params: LocatorWaitForFunctionParams; result: Evaluated };
@@ -199,11 +216,28 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "key_value_store.keys": { experimental: true, deprecated: undefined },
   "key_value_store.set": { experimental: true, deprecated: undefined },
   "key_value_store.set_bytes": { experimental: true, deprecated: undefined },
+  "locator.blur": { experimental: true, deprecated: undefined },
+  "locator.check": { experimental: true, deprecated: undefined },
+  "locator.clear": { experimental: true, deprecated: undefined },
   "locator.click": { experimental: true, deprecated: undefined },
+  "locator.dblclick": { experimental: true, deprecated: undefined },
+  "locator.drag_to": { experimental: true, deprecated: undefined },
   "locator.evaluate_all": { experimental: true, deprecated: undefined },
   "locator.fill": { experimental: true, deprecated: undefined },
+  "locator.focus": { experimental: true, deprecated: undefined },
+  "locator.hover": { experimental: true, deprecated: undefined },
+  "locator.is_hidden": { experimental: true, deprecated: undefined },
+  "locator.is_visible": { experimental: true, deprecated: undefined },
   "locator.press": { experimental: true, deprecated: undefined },
+  "locator.press_sequentially": { experimental: true, deprecated: undefined },
   "locator.scroll_collect": { experimental: true, deprecated: undefined },
+  "locator.scroll_into_view_if_needed": { experimental: true, deprecated: undefined },
+  "locator.select_option": { experimental: true, deprecated: undefined },
+  "locator.select_text": { experimental: true, deprecated: undefined },
+  "locator.set_checked": { experimental: true, deprecated: undefined },
+  "locator.set_input_files": { experimental: true, deprecated: undefined },
+  "locator.tap": { experimental: true, deprecated: undefined },
+  "locator.uncheck": { experimental: true, deprecated: undefined },
   "locator.wait_for": { experimental: true, deprecated: undefined },
   "locator.wait_for_count": { experimental: true, deprecated: undefined },
   "locator.wait_for_function": { experimental: true, deprecated: undefined },
@@ -347,11 +381,28 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "key_value_store.keys": "keyValueStore.keys",
   "key_value_store.set": "keyValueStore.set",
   "key_value_store.set_bytes": "keyValueStore.setBytes",
+  "locator.blur": "locator.blur",
+  "locator.check": "locator.check",
+  "locator.clear": "locator.clear",
   "locator.click": "locator.click",
+  "locator.dblclick": "locator.dblclick",
+  "locator.drag_to": "locator.dragTo",
   "locator.evaluate_all": "locator.evaluateAll",
   "locator.fill": "locator.fill",
+  "locator.focus": "locator.focus",
+  "locator.hover": "locator.hover",
+  "locator.is_hidden": "locator.isHidden",
+  "locator.is_visible": "locator.isVisible",
   "locator.press": "locator.press",
+  "locator.press_sequentially": "locator.pressSequentially",
   "locator.scroll_collect": "locator.scrollCollect",
+  "locator.scroll_into_view_if_needed": "locator.scrollIntoViewIfNeeded",
+  "locator.select_option": "locator.selectOption",
+  "locator.select_text": "locator.selectText",
+  "locator.set_checked": "locator.setChecked",
+  "locator.set_input_files": "locator.setInputFiles",
+  "locator.tap": "locator.tap",
+  "locator.uncheck": "locator.uncheck",
   "locator.wait_for": "locator.waitFor",
   "locator.wait_for_count": "locator.waitForCount",
   "locator.wait_for_function": "locator.waitForFunction",
@@ -495,11 +546,28 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "key_value_store.keys": "read",
   "key_value_store.set": "idempotent_write",
   "key_value_store.set_bytes": "idempotent_write",
+  "locator.blur": "effect",
+  "locator.check": "effect",
+  "locator.clear": "effect",
   "locator.click": "effect",
+  "locator.dblclick": "effect",
+  "locator.drag_to": "effect",
   "locator.evaluate_all": "effect",
   "locator.fill": "effect",
+  "locator.focus": "effect",
+  "locator.hover": "effect",
+  "locator.is_hidden": "read",
+  "locator.is_visible": "read",
   "locator.press": "effect",
+  "locator.press_sequentially": "effect",
   "locator.scroll_collect": "effect",
+  "locator.scroll_into_view_if_needed": "effect",
+  "locator.select_option": "effect",
+  "locator.select_text": "effect",
+  "locator.set_checked": "effect",
+  "locator.set_input_files": "effect",
+  "locator.tap": "effect",
+  "locator.uncheck": "effect",
   "locator.wait_for": "read",
   "locator.wait_for_count": "read",
   "locator.wait_for_function": "effect",
@@ -1012,6 +1080,36 @@ export class CollieOperations {
   }
 
   /**
+   * Blurs the element the locator matches once it is attached and unique (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorBlur(params: LocatorActionParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.blur");
+    return this.#caller.call("locator.blur", params, options);
+  }
+
+  /**
+   * Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorCheck(params: ForceLocatorParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.check");
+    return this.#caller.call("locator.check", params, options);
+  }
+
+  /**
+   * Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorClear(params: ForceLocatorParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.clear");
+    return this.#caller.call("locator.clear", params, options);
+  }
+
+  /**
    * Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
    *
    * @experimental
@@ -1019,6 +1117,26 @@ export class CollieOperations {
   locatorClick(params: ClickParams, options: CallOptions = {}): Promise<Acted> {
     warnExperimental("locator.click");
     return this.#caller.call("locator.click", params, options);
+  }
+
+  /**
+   * Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorDblclick(params: DblclickParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.dblclick");
+    return this.#caller.call("locator.dblclick", params, options);
+  }
+
+  /**
+   * Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorDragTo(params: DragToParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.drag_to");
+    return this.#caller.call("locator.drag_to", params, options);
   }
 
   /**
@@ -1042,6 +1160,46 @@ export class CollieOperations {
   }
 
   /**
+   * Focuses the element the locator matches once it is attached and unique (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorFocus(params: LocatorActionParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.focus");
+    return this.#caller.call("locator.focus", params, options);
+  }
+
+  /**
+   * Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorHover(params: ForceLocatorParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.hover");
+    return this.#caller.call("locator.hover", params, options);
+  }
+
+  /**
+   * Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorIsHidden(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorBool> {
+    warnExperimental("locator.is_hidden");
+    return this.#caller.call("locator.is_hidden", params, options);
+  }
+
+  /**
+   * Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorIsVisible(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorBool> {
+    warnExperimental("locator.is_visible");
+    return this.#caller.call("locator.is_visible", params, options);
+  }
+
+  /**
    * Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
    *
    * @experimental
@@ -1052,6 +1210,16 @@ export class CollieOperations {
   }
 
   /**
+   * Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorPressSequentially(params: PressSequentiallyParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.press_sequentially");
+    return this.#caller.call("locator.press_sequentially", params, options);
+  }
+
+  /**
    * Reads a virtualized or infinite list whole: at each step a page function, called with each element the locator matches and its one JSON argument, in the isolated world unless `world` says otherwise, answers the element's `{ key, value }` or `null` to skip it, and each new key's value is kept in first-seen order, a duplicate key keeping its first. Then the last match is scrolled into view, a gesture through the guard, and the step waits up to `step_wait` for an element with a new key. It ends `end_of_list` after `idle_steps` steps in a row without one, or `max_rows` once it kept that many rows, and answers the rows, how it ended and the rows the list declares through `aria-rowcount` or its items' `aria-setsize` (`unknown` for `-1`, `null` for none). Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded` whose `observed` gives the rows kept and the last key; a guard refusal stops it with the guard's code, and an exception thrown in the page raises `page_function_failed`. No other read scrolls.
    *
    * @experimental
@@ -1059,6 +1227,76 @@ export class CollieOperations {
   locatorScrollCollect(params: LocatorScrollCollectParams, options: CallOptions = {}): Promise<ScrollCollected> {
     warnExperimental("locator.scroll_collect");
     return this.#caller.call("locator.scroll_collect", params, options);
+  }
+
+  /**
+   * Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorScrollIntoViewIfNeeded(params: LocatorActionParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.scroll_into_view_if_needed");
+    return this.#caller.call("locator.scroll_into_view_if_needed", params, options);
+  }
+
+  /**
+   * Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorSelectOption(params: SelectOptionParams, options: CallOptions = {}): Promise<SelectedOptions> {
+    warnExperimental("locator.select_option");
+    return this.#caller.call("locator.select_option", params, options);
+  }
+
+  /**
+   * Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorSelectText(params: ForceLocatorParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.select_text");
+    return this.#caller.call("locator.select_text", params, options);
+  }
+
+  /**
+   * Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorSetChecked(params: SetCheckedParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.set_checked");
+    return this.#caller.call("locator.set_checked", params, options);
+  }
+
+  /**
+   * Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorSetInputFiles(params: SetInputFilesParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.set_input_files");
+    return this.#caller.call("locator.set_input_files", params, options);
+  }
+
+  /**
+   * Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorTap(params: ForceLocatorParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.tap");
+    return this.#caller.call("locator.tap", params, options);
+  }
+
+  /**
+   * Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+   *
+   * @experimental
+   */
+  locatorUncheck(params: ForceLocatorParams, options: CallOptions = {}): Promise<Acted> {
+    warnExperimental("locator.uncheck");
+    return this.#caller.call("locator.uncheck", params, options);
   }
 
   /**

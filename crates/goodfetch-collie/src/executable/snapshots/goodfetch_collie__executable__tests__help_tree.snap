@@ -1510,6 +1510,7 @@ Commands:
   reload                Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`
   go-back               Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`
   go-forward            Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`
+  content               Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers
   formats               Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it
   read                  Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields
   body                  Reads a page body by its handle, for a Client that cannot read the handle's file: sends the body in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, then answers its size
@@ -1597,6 +1598,21 @@ Options:
       --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
       --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help                Print help
+
+$ goodfetch-collie page content --help
+Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers
+
+Usage: goodfetch-collie page content [OPTIONS] <PAGE_ID>
+
+Arguments:
+  <PAGE_ID>  The page
+
+Options:
+      --json          Prints the result as JSON
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
 
 $ goodfetch-collie page formats --help
 Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it
@@ -1892,9 +1908,26 @@ Calls the catalog's `locator` operations
 Usage: goodfetch-collie locator [OPTIONS] <COMMAND>
 
 Commands:
-  click  Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085)
-  fill   Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`
-  press  Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085)
+  click                       Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085)
+  fill                        Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`
+  press                       Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085)
+  dblclick                    Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085)
+  tap                         Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085)
+  hover                       Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085)
+  check                       Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085)
+  uncheck                     Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085)
+  set-checked                 Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085)
+  drag-to                     Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085)
+  clear                       Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085)
+  press-sequentially          Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085)
+  select-option               Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085)
+  select-text                 Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085)
+  set-input-files             Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085)
+  focus                       Focuses the element the locator matches once it is attached and unique (ADR 0085)
+  blur                        Blurs the element the locator matches once it is attached and unique (ADR 0085)
+  scroll-into-view-if-needed  Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085)
+  is-visible                  Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085)
+  is-hidden                   Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085)
 
 Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
@@ -1906,12 +1939,16 @@ Clicks the element the locator matches once it is unique, visible, enabled, stab
 Usage: goodfetch-collie locator click [OPTIONS] --locator <LOCATOR>
 
 Options:
-      --locator <LOCATOR>  The locator
-      --json               Prints the result as JSON
-      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help               Print help
+      --button <BUTTON>            The mouse button; none for the left button
+      --click-count <CLICK_COUNT>  How many clicks, one after another; none for 1. At most 10
+      --delay <DELAY>              The milliseconds the button stays down at each click and between clicks; none for no wait
+      --force <true|false>         Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>          The locator
+      --json                       Prints the result as JSON
+      --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                       Print help
 
 $ goodfetch-collie locator fill --help
 Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`
@@ -1919,14 +1956,15 @@ Replaces the text of the field the locator matches, once it is unique, visible, 
 Usage: goodfetch-collie locator fill [OPTIONS] --locator <LOCATOR> --value <VALUE>
 
 Options:
-      --locator <LOCATOR>  The locator
-      --secret <SECRET>    A Secret placeholder name bound in `secrets.placeholders` (ADR 0092): resolved at the moment of use only when the target field's frame is on the placeholder's bound domains and no other code may read the browser
-      --value <VALUE>      The text the field holds afterwards, or a `%name%` Secret placeholder (ADR 0092); an empty text clears it (or accompanies `secret`)
-      --json               Prints the result as JSON
-      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-  -h, --help               Print help
+      --force <true|false>  Whether to skip visibility, enabled and editable checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --secret <SECRET>     A Secret placeholder name bound in `secrets.placeholders` (ADR 0092): resolved at the moment of use only when the target field's frame is on the placeholder's bound domains and no other code may read the browser
+      --value <VALUE>       The text the field holds afterwards, or a `%name%` Secret placeholder (ADR 0092); an empty text clears it (or accompanies `secret`)
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                Print help
 
 $ goodfetch-collie locator press --help
 Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085)
@@ -1934,7 +1972,251 @@ Focuses the element the locator matches, once it is unique, visible and enabled,
 Usage: goodfetch-collie locator press [OPTIONS] --key <KEY> --locator <LOCATOR>
 
 Options:
-      --key <KEY>          A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by Playwright's key names
+      --delay <DELAY>       The milliseconds the key stays down before release; none for no wait
+      --force <true|false>  Whether to skip visibility and enabled checks while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --key <KEY>           A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by Playwright's key names
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                Print help
+
+$ goodfetch-collie locator dblclick --help
+Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085)
+
+Usage: goodfetch-collie locator dblclick [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --button <BUTTON>     The mouse button; none for the left button
+      --delay <DELAY>       The milliseconds the button stays down at each click and between the two clicks; none for no wait
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                Print help
+
+$ goodfetch-collie locator tap --help
+Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085)
+
+Usage: goodfetch-collie locator tap [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator hover --help
+Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085)
+
+Usage: goodfetch-collie locator hover [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator check --help
+Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085)
+
+Usage: goodfetch-collie locator check [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator uncheck --help
+Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085)
+
+Usage: goodfetch-collie locator uncheck [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator set-checked --help
+Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085)
+
+Usage: goodfetch-collie locator set-checked [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --checked             Whether the control should end checked (`true`) or unchecked (`false`)
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator drag-to --help
+Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085)
+
+Usage: goodfetch-collie locator drag-to [OPTIONS] --locator <LOCATOR> --target <TARGET>
+
+Options:
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The source locator to drag
+      --target <TARGET>     The destination locator on the same page to drop onto
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator clear --help
+Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085)
+
+Usage: goodfetch-collie locator clear [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator press-sequentially --help
+Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085)
+
+Usage: goodfetch-collie locator press-sequentially [OPTIONS] --locator <LOCATOR> --text <TEXT>
+
+Options:
+      --delay <DELAY>       The milliseconds between each key going down and coming up; none for no wait
+      --force <true|false>  Whether to skip actionability checks while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --secret <SECRET>     A Secret placeholder name bound in `secrets.placeholders` (ADR 0092): resolved at the moment of use only when the target field's frame is on the placeholder's bound domains and no other code may read the browser
+      --text <TEXT>         The text typed one character at a time; empty when `secret` is given
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help                Print help
+
+$ goodfetch-collie locator select-option --help
+Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085)
+
+Usage: goodfetch-collie locator select-option [OPTIONS] --locator <LOCATOR> --values <VALUES>
+
+Options:
+      --force <true|false>  Whether to skip visibility and enabled checks while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --values <VALUES>     The options to select (by `value`, `label`, or `index`); an empty list clears the selection
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator select-text --help
+Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085)
+
+Usage: goodfetch-collie locator select-text [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --force <true|false>  Whether to skip actionability checks and interception replay while keeping uniqueness, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator set-input-files --help
+Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085)
+
+Usage: goodfetch-collie locator set-input-files [OPTIONS] --files <FILES> --locator <LOCATOR>
+
+Options:
+      --files <FILES>       The files to set on the `<input type="file">`; an empty list clears the selected files. Passing more than one file to an input without `multiple` fails at once with `target_unsupported`
+      --force <true|false>  Whether to skip the enabled check while keeping uniqueness and target-kind validation, marking the action unguarded in Provenance (ADRs 0023 and 0085); absent falls back to `action.force` [possible values: true, false]
+      --locator <LOCATOR>   The locator
+      --json                Prints the result as JSON
+      --attached            Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon              Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>        When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help                Print help
+
+$ goodfetch-collie locator focus --help
+Focuses the element the locator matches once it is attached and unique (ADR 0085)
+
+Usage: goodfetch-collie locator focus [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --locator <LOCATOR>  The locator
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-collie locator blur --help
+Blurs the element the locator matches once it is attached and unique (ADR 0085)
+
+Usage: goodfetch-collie locator blur [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --locator <LOCATOR>  The locator
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-collie locator scroll-into-view-if-needed --help
+Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085)
+
+Usage: goodfetch-collie locator scroll-into-view-if-needed [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --locator <LOCATOR>  The locator
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-collie locator is-visible --help
+Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085)
+
+Usage: goodfetch-collie locator is-visible [OPTIONS] --locator <LOCATOR>
+
+Options:
+      --locator <LOCATOR>  The locator
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-collie locator is-hidden --help
+Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085)
+
+Usage: goodfetch-collie locator is-hidden [OPTIONS] --locator <LOCATOR>
+
+Options:
       --locator <LOCATOR>  The locator
       --json               Prints the result as JSON
       --attached           Runs the call on an Attached engine in this process, even when a Daemon runs

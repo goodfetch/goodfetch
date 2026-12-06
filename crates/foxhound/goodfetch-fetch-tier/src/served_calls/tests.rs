@@ -23,7 +23,7 @@ use Service::{
 #[rstest::rstest]
 #[case::read(Row::Read, Some("page.formats"), [S, S, S, S, S])]
 #[case::read_content(Row::Read, Some("page.content"), [S, S, S, S, S])]
-#[case::question(Row::Question, None, [M, M, M, S, S])]
+#[case::question(Row::Question, Some("locator.is_visible"), [M, M, M, S, S])]
 #[case::state_wait(Row::StateWait, Some("locator.wait_for"), [W, W, W, S, S])]
 #[case::network_wait(Row::NetworkWait, Some("page.wait_for_response"), [E, R, E, S, S])]
 #[case::script(Row::Script, Some("page.evaluate"), [E, E, E, S, S])]

@@ -38,6 +38,12 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS;
+use goodfetch_protocol::page::actions::{
+    LOCATOR_BLUR, LOCATOR_CHECK, LOCATOR_CLEAR, LOCATOR_DBLCLICK, LOCATOR_DRAG_TO, LOCATOR_FOCUS,
+    LOCATOR_HOVER, LOCATOR_PRESS_SEQUENTIALLY, LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED,
+    LOCATOR_SELECT_OPTION, LOCATOR_SELECT_TEXT, LOCATOR_SET_CHECKED, LOCATOR_SET_INPUT_FILES,
+    LOCATOR_TAP, LOCATOR_UNCHECK,
+};
 use goodfetch_protocol::page::borrow::RUN_BORROW;
 use goodfetch_protocol::page::cdp_session::{
     CDP_SESSION_CLOSE, CDP_SESSION_ON, CDP_SESSION_SEND, PAGE_NEW_CDP_SESSION,
@@ -74,15 +80,18 @@ use goodfetch_protocol::page::waits::{
     PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
 };
 use goodfetch_protocol::page::{
-    LOCATOR_CLICK, LOCATOR_FILL, LOCATOR_PRESS, PAGE_BODY, PAGE_CONTENT, PAGE_FORMATS,
-    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, RUN_NEW_PAGE,
+    LOCATOR_CLICK, LOCATOR_FILL, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, LOCATOR_PRESS, PAGE_BODY,
+    PAGE_CONTENT, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD,
+    RUN_NEW_PAGE,
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 76] = [
+const ROWS: [(&Operation, Row); 93] = [
     (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
+    (&LOCATOR_IS_VISIBLE, Row::Question),
+    (&LOCATOR_IS_HIDDEN, Row::Question),
     (&LOCATOR_WAIT_FOR, Row::StateWait),
     (&LOCATOR_WAIT_FOR_COUNT, Row::StateWait),
     (&PAGE_WAIT_FOR_URL, Row::StateWait),
@@ -110,6 +119,21 @@ const ROWS: [(&Operation, Row); 76] = [
     (&LOCATOR_CLICK, Row::Gesture),
     (&LOCATOR_FILL, Row::Gesture),
     (&LOCATOR_PRESS, Row::Gesture),
+    (&LOCATOR_DBLCLICK, Row::Gesture),
+    (&LOCATOR_TAP, Row::Gesture),
+    (&LOCATOR_HOVER, Row::Gesture),
+    (&LOCATOR_CHECK, Row::Gesture),
+    (&LOCATOR_UNCHECK, Row::Gesture),
+    (&LOCATOR_SET_CHECKED, Row::Gesture),
+    (&LOCATOR_DRAG_TO, Row::Gesture),
+    (&LOCATOR_CLEAR, Row::Gesture),
+    (&LOCATOR_PRESS_SEQUENTIALLY, Row::Gesture),
+    (&LOCATOR_SELECT_OPTION, Row::Gesture),
+    (&LOCATOR_SELECT_TEXT, Row::Gesture),
+    (&LOCATOR_SET_INPUT_FILES, Row::Gesture),
+    (&LOCATOR_FOCUS, Row::Gesture),
+    (&LOCATOR_BLUR, Row::Gesture),
+    (&LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED, Row::Gesture),
     (&PAGE_ON_DIALOG, Row::Gesture),
     (&DIALOG_ACCEPT, Row::Gesture),
     (&DIALOG_DISMISS, Row::Gesture),
@@ -163,13 +187,6 @@ const ROWS: [(&Operation, Row); 76] = [
 
 /// A row of the table: calls a tier serves alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no call of the catalog's page entries is a question yet; its calls join with Collie's tickets (#1091)"
-    )
-)]
 pub(crate) enum Row {
     /// Reads of the document's markup: locators, `count`, `all`,
     /// `textContent`, `innerHTML`, `getAttribute`, `content()`, `formats`

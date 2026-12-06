@@ -876,11 +876,14 @@ export class Page extends Handle implements AsyncDisposable {
 
   /**
    * A locator (ADR 0085): what an action looks for on a page, resolved
-   * again at each use, never a handle on an element. Carries a root CSS
-   * selector (matching inside open shadow roots) and an optional ordered
-   * chain of composition steps resolved in one page read. Whether it reaches
-   * inside a closed shadow root depends on the browser (ADR 0121): a CSS
-   * selector reaches open roots only today.
+   * again at each use, never a handle on an element. Carries either a root CSS
+   * selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+   * `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+   * (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+   * `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+   * ordered chain of composition steps resolved in one page read. Whether it
+   * reaches inside a closed shadow root depends on the browser (ADR 0121): CSS
+   * and `getBy*` reach open roots only today.
    *
    * Built without a call (ADR 0099).
    */
@@ -915,13 +918,63 @@ export class Locator extends Handle {
   }
 
   /**
+   * Blurs the element the locator matches once it is attached and unique (ADR 0085).
+   *
+   * @experimental
+   */
+  async blur(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.blur");
+    return this.#host.call("locator.blur", { locator: this.#host.id }, { signal: options.signal });
+  }
+
+  /**
+   * Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+   *
+   * @experimental
+   */
+  async check(options: { readonly force?: types.ForceLocatorParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.check");
+    return this.#host.call("locator.check", defined({ locator: this.#host.id, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+   *
+   * @experimental
+   */
+  async clear(options: { readonly force?: types.ForceLocatorParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.clear");
+    return this.#host.call("locator.clear", defined({ locator: this.#host.id, force: options.force }), { signal: options.signal });
+  }
+
+  /**
    * Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
    *
    * @experimental
    */
-  async click(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async click(options: { readonly button?: types.ClickParams["button"] | undefined; readonly clickCount?: types.ClickParams["clickCount"] | undefined; readonly delay?: types.ClickParams["delay"] | undefined; readonly force?: types.ClickParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.click");
-    return this.#host.call("locator.click", { locator: this.#host.id }, { signal: options.signal });
+    return this.#host.call("locator.click", defined({ locator: this.#host.id, button: options.button, clickCount: options.clickCount, delay: options.delay, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
+  async dblclick(options: { readonly button?: types.DblclickParams["button"] | undefined; readonly delay?: types.DblclickParams["delay"] | undefined; readonly force?: types.DblclickParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.dblclick");
+    return this.#host.call("locator.dblclick", defined({ locator: this.#host.id, button: options.button, delay: options.delay, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+   *
+   * @experimental
+   */
+  async dragTo(target: types.DragToParams["target"], options: { readonly force?: types.DragToParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.drag_to");
+    return this.#host.call("locator.drag_to", defined({ locator: this.#host.id, target, force: options.force }), { signal: options.signal });
   }
 
   /**
@@ -939,9 +992,49 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async fill(value: types.FillParams["value"], options: { readonly secret?: types.FillParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async fill(value: types.FillParams["value"], options: { readonly force?: types.FillParams["force"] | undefined; readonly secret?: types.FillParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.fill");
-    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value, secret: options.secret }), { signal: options.signal });
+    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value, force: options.force, secret: options.secret }), { signal: options.signal });
+  }
+
+  /**
+   * Focuses the element the locator matches once it is attached and unique (ADR 0085).
+   *
+   * @experimental
+   */
+  async focus(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.focus");
+    return this.#host.call("locator.focus", { locator: this.#host.id }, { signal: options.signal });
+  }
+
+  /**
+   * Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
+  async hover(options: { readonly force?: types.ForceLocatorParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.hover");
+    return this.#host.call("locator.hover", defined({ locator: this.#host.id, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
+  async isHidden(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_hidden");
+    return (await this.#host.call("locator.is_hidden", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
+  async isVisible(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_visible");
+    return (await this.#host.call("locator.is_visible", { locator: this.#host.id }, { signal: options.signal })).value;
   }
 
   /**
@@ -949,9 +1042,19 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async press(key: types.PressParams["key"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async press(key: types.PressParams["key"], options: { readonly delay?: types.PressParams["delay"] | undefined; readonly force?: types.PressParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.press");
-    return this.#host.call("locator.press", { locator: this.#host.id, key }, { signal: options.signal });
+    return this.#host.call("locator.press", defined({ locator: this.#host.id, key, delay: options.delay, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+   *
+   * @experimental
+   */
+  async pressSequentially(text: types.PressSequentiallyParams["text"], options: { readonly delay?: types.PressSequentiallyParams["delay"] | undefined; readonly force?: types.PressSequentiallyParams["force"] | undefined; readonly secret?: types.PressSequentiallyParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.press_sequentially");
+    return this.#host.call("locator.press_sequentially", defined({ locator: this.#host.id, text, delay: options.delay, force: options.force, secret: options.secret }), { signal: options.signal });
   }
 
   /**
@@ -962,6 +1065,76 @@ export class Locator extends Handle {
   async scrollCollect(function_: types.LocatorScrollCollectParams["function"], options: { readonly arg?: types.LocatorScrollCollectParams["arg"] | undefined; readonly idleSteps?: types.LocatorScrollCollectParams["idleSteps"] | undefined; readonly maxRows?: types.LocatorScrollCollectParams["maxRows"] | undefined; readonly stepWait?: types.LocatorScrollCollectParams["stepWait"] | undefined; readonly timeout?: types.LocatorScrollCollectParams["timeout"] | undefined; readonly world?: types.LocatorScrollCollectParams["world"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.ScrollCollected> {
     warnExperimental("locator.scroll_collect");
     return this.#host.call("locator.scroll_collect", defined({ locator: this.#host.id, function: function_, arg: options.arg, idleSteps: options.idleSteps, maxRows: options.maxRows, stepWait: options.stepWait, timeout: timeoutOf(options.timeout, "timeout.wait"), world: options.world }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
+  }
+
+  /**
+   * Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+   *
+   * @experimental
+   */
+  async scrollIntoViewIfNeeded(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.scroll_into_view_if_needed");
+    return this.#host.call("locator.scroll_into_view_if_needed", { locator: this.#host.id }, { signal: options.signal });
+  }
+
+  /**
+   * Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+   *
+   * @experimental
+   */
+  async selectOption(values: types.SelectOptionParams["values"], options: { readonly force?: types.SelectOptionParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.SelectedOptions["values"]> {
+    warnExperimental("locator.select_option");
+    return (await this.#host.call("locator.select_option", defined({ locator: this.#host.id, values, force: options.force }), { signal: options.signal })).values;
+  }
+
+  /**
+   * Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+   *
+   * @experimental
+   */
+  async selectText(options: { readonly force?: types.ForceLocatorParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.select_text");
+    return this.#host.call("locator.select_text", defined({ locator: this.#host.id, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+   *
+   * @experimental
+   */
+  async setChecked(options: { readonly checked: types.SetCheckedParams["checked"]; readonly force?: types.SetCheckedParams["force"] | undefined; readonly signal?: AbortSignal | undefined }): Promise<types.Acted> {
+    warnExperimental("locator.set_checked");
+    return this.#host.call("locator.set_checked", defined({ locator: this.#host.id, checked: options.checked, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+   *
+   * @experimental
+   */
+  async setInputFiles(files: types.SetInputFilesParams["files"], options: { readonly force?: types.SetInputFilesParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.set_input_files");
+    return this.#host.call("locator.set_input_files", defined({ locator: this.#host.id, files, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
+  async tap(options: { readonly force?: types.ForceLocatorParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.tap");
+    return this.#host.call("locator.tap", defined({ locator: this.#host.id, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+   *
+   * @experimental
+   */
+  async uncheck(options: { readonly force?: types.ForceLocatorParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("locator.uncheck");
+    return this.#host.call("locator.uncheck", defined({ locator: this.#host.id, force: options.force }), { signal: options.signal });
   }
 
   /**

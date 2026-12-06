@@ -11,8 +11,8 @@
       "read_only": true
     },
     {
-      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
-      "name": "locator_click",
+      "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_blur",
       "operation_class": "effect",
       "parameters": {
         "properties": {
@@ -26,11 +26,133 @@
       "read_only": false
     },
     {
+      "description": "Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).",
+      "name": "locator_check",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).",
+      "name": "locator_clear",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
+      "name": "locator_click",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "click_count": {
+            "default": null,
+            "description": "How many clicks, one after another; none for 1. At most 10."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between clicks;\nnone for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_dblclick",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between the\ntwo clicks; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).",
+      "name": "locator_drag_to",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The source locator to drag."
+          },
+          "target": {
+            "description": "The destination locator on the same page to drop onto."
+          }
+        },
+        "required": ["locator", "target"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.",
       "name": "locator_fill",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility, enabled and editable checks while keeping\nuniqueness and target-kind validation, marking the action unguarded in\nProvenance (ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
           "locator": {
             "description": "The locator."
           },
@@ -49,11 +171,83 @@
       "read_only": false
     },
     {
+      "description": "Focuses the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_focus",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_hover",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_hidden",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_visible",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "name": "locator_press",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the key stays down before release; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness,\nmarking the action unguarded in Provenance (ADRs 0023 and 0085); absent\nfalls back to `action.force`."
+          },
           "key": {
             "description": "A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by\nPlaywright's key names.",
             "type": "string"
@@ -68,13 +262,188 @@
       "read_only": false
     },
     {
+      "description": "Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).",
+      "name": "locator_press_sequentially",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds between each key going down and coming up; none for\nno wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks while keeping uniqueness, marking\nthe action unguarded in Provenance (ADRs 0023 and 0085); absent falls\nback to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "secret": {
+            "default": null,
+            "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser."
+          },
+          "text": {
+            "description": "The text typed one character at a time; empty when `secret` is given.",
+            "type": "string"
+          }
+        },
+        "required": ["locator", "text"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).",
+      "name": "locator_scroll_into_view_if_needed",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).",
+      "name": "locator_select_option",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness\nand target-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "values": {
+            "description": "The options to select (by `value`, `label`, or `index`); an empty list\nclears the selection.",
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": ["locator", "values"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).",
+      "name": "locator_select_text",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).",
+      "name": "locator_set_checked",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "checked": {
+            "description": "Whether the control should end checked (`true`) or unchecked (`false`).",
+            "type": "boolean"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["checked", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the files on the `<input type=\"file\">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).",
+      "name": "locator_set_input_files",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "files": {
+            "description": "The files to set on the `<input type=\"file\">`; an empty list clears the\nselected files. Passing more than one file to an input without\n`multiple` fails at once with `target_unsupported`.",
+            "items": {},
+            "type": "array"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip the enabled check while keeping uniqueness and\ntarget-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["files", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_tap",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).",
+      "name": "locator_uncheck",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
       "name": "page_close",
       "operation_class": "idempotent_write",
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -93,7 +462,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -111,7 +481,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -126,7 +497,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -145,7 +517,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -164,7 +537,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -195,7 +569,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -210,7 +585,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -237,7 +613,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -256,7 +633,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -279,7 +657,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -306,7 +685,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -351,7 +731,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -396,7 +777,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -411,7 +793,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -460,7 +843,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -497,7 +881,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -512,7 +897,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -544,7 +930,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -559,7 +946,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -578,7 +966,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -615,7 +1004,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -634,7 +1024,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -670,7 +1061,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -685,7 +1077,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -769,7 +1162,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -788,7 +1182,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -807,7 +1202,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -835,7 +1231,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -856,8 +1253,8 @@
       "read_only": true
     },
     {
-      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
-      "name": "locator_click",
+      "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_blur",
       "operation_class": "effect",
       "parameters": {
         "properties": {
@@ -871,11 +1268,133 @@
       "read_only": false
     },
     {
+      "description": "Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).",
+      "name": "locator_check",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).",
+      "name": "locator_clear",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
+      "name": "locator_click",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "click_count": {
+            "default": null,
+            "description": "How many clicks, one after another; none for 1. At most 10."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between clicks;\nnone for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_dblclick",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between the\ntwo clicks; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).",
+      "name": "locator_drag_to",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The source locator to drag."
+          },
+          "target": {
+            "description": "The destination locator on the same page to drop onto."
+          }
+        },
+        "required": ["locator", "target"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.",
       "name": "locator_fill",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility, enabled and editable checks while keeping\nuniqueness and target-kind validation, marking the action unguarded in\nProvenance (ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
           "locator": {
             "description": "The locator."
           },
@@ -894,11 +1413,83 @@
       "read_only": false
     },
     {
+      "description": "Focuses the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_focus",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_hover",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_hidden",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_visible",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "name": "locator_press",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the key stays down before release; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness,\nmarking the action unguarded in Provenance (ADRs 0023 and 0085); absent\nfalls back to `action.force`."
+          },
           "key": {
             "description": "A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by\nPlaywright's key names.",
             "type": "string"
@@ -913,13 +1504,188 @@
       "read_only": false
     },
     {
+      "description": "Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).",
+      "name": "locator_press_sequentially",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds between each key going down and coming up; none for\nno wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks while keeping uniqueness, marking\nthe action unguarded in Provenance (ADRs 0023 and 0085); absent falls\nback to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "secret": {
+            "default": null,
+            "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser."
+          },
+          "text": {
+            "description": "The text typed one character at a time; empty when `secret` is given.",
+            "type": "string"
+          }
+        },
+        "required": ["locator", "text"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).",
+      "name": "locator_scroll_into_view_if_needed",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).",
+      "name": "locator_select_option",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness\nand target-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "values": {
+            "description": "The options to select (by `value`, `label`, or `index`); an empty list\nclears the selection.",
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": ["locator", "values"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).",
+      "name": "locator_select_text",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).",
+      "name": "locator_set_checked",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "checked": {
+            "description": "Whether the control should end checked (`true`) or unchecked (`false`).",
+            "type": "boolean"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["checked", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the files on the `<input type=\"file\">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).",
+      "name": "locator_set_input_files",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "files": {
+            "description": "The files to set on the `<input type=\"file\">`; an empty list clears the\nselected files. Passing more than one file to an input without\n`multiple` fails at once with `target_unsupported`.",
+            "items": {},
+            "type": "array"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip the enabled check while keeping uniqueness and\ntarget-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["files", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_tap",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).",
+      "name": "locator_uncheck",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
       "name": "page_close",
       "operation_class": "idempotent_write",
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -938,7 +1704,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -956,7 +1723,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -971,7 +1739,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -990,7 +1759,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1009,7 +1779,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1040,7 +1811,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -1055,7 +1827,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -1082,7 +1855,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -1101,7 +1875,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -1124,7 +1899,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -1151,7 +1927,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -1196,7 +1973,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -1241,7 +2019,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -1256,7 +2035,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -1305,7 +2085,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -1342,7 +2123,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -1357,7 +2139,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -1389,7 +2172,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -1404,7 +2188,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1423,7 +2208,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -1460,7 +2246,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1479,7 +2266,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -1515,7 +2303,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -1530,7 +2319,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -1614,7 +2404,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1633,7 +2424,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -1652,7 +2444,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -1680,7 +2473,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -1799,8 +2593,8 @@
       "read_only": true
     },
     {
-      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
-      "name": "locator_click",
+      "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_blur",
       "operation_class": "effect",
       "parameters": {
         "properties": {
@@ -1814,11 +2608,133 @@
       "read_only": false
     },
     {
+      "description": "Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).",
+      "name": "locator_check",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).",
+      "name": "locator_clear",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
+      "name": "locator_click",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "click_count": {
+            "default": null,
+            "description": "How many clicks, one after another; none for 1. At most 10."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between clicks;\nnone for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_dblclick",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between the\ntwo clicks; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).",
+      "name": "locator_drag_to",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The source locator to drag."
+          },
+          "target": {
+            "description": "The destination locator on the same page to drop onto."
+          }
+        },
+        "required": ["locator", "target"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.",
       "name": "locator_fill",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility, enabled and editable checks while keeping\nuniqueness and target-kind validation, marking the action unguarded in\nProvenance (ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
           "locator": {
             "description": "The locator."
           },
@@ -1837,11 +2753,83 @@
       "read_only": false
     },
     {
+      "description": "Focuses the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_focus",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_hover",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_hidden",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_visible",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "name": "locator_press",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the key stays down before release; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness,\nmarking the action unguarded in Provenance (ADRs 0023 and 0085); absent\nfalls back to `action.force`."
+          },
           "key": {
             "description": "A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by\nPlaywright's key names.",
             "type": "string"
@@ -1856,13 +2844,188 @@
       "read_only": false
     },
     {
+      "description": "Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).",
+      "name": "locator_press_sequentially",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds between each key going down and coming up; none for\nno wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks while keeping uniqueness, marking\nthe action unguarded in Provenance (ADRs 0023 and 0085); absent falls\nback to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "secret": {
+            "default": null,
+            "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser."
+          },
+          "text": {
+            "description": "The text typed one character at a time; empty when `secret` is given.",
+            "type": "string"
+          }
+        },
+        "required": ["locator", "text"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).",
+      "name": "locator_scroll_into_view_if_needed",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).",
+      "name": "locator_select_option",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness\nand target-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "values": {
+            "description": "The options to select (by `value`, `label`, or `index`); an empty list\nclears the selection.",
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": ["locator", "values"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).",
+      "name": "locator_select_text",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).",
+      "name": "locator_set_checked",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "checked": {
+            "description": "Whether the control should end checked (`true`) or unchecked (`false`).",
+            "type": "boolean"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["checked", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the files on the `<input type=\"file\">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).",
+      "name": "locator_set_input_files",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "files": {
+            "description": "The files to set on the `<input type=\"file\">`; an empty list clears the\nselected files. Passing more than one file to an input without\n`multiple` fails at once with `target_unsupported`.",
+            "items": {},
+            "type": "array"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip the enabled check while keeping uniqueness and\ntarget-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["files", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_tap",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).",
+      "name": "locator_uncheck",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
       "name": "page_close",
       "operation_class": "idempotent_write",
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -1881,7 +3044,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -1899,7 +3063,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -1914,7 +3079,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1933,7 +3099,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1952,7 +3119,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -1983,7 +3151,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -1998,7 +3167,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -2025,7 +3195,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -2044,7 +3215,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -2067,7 +3239,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -2094,7 +3267,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -2139,7 +3313,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -2184,7 +3359,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -2199,7 +3375,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -2248,7 +3425,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -2285,7 +3463,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -2300,7 +3479,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -2332,7 +3512,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -2347,7 +3528,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -2366,7 +3548,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -2407,7 +3590,8 @@
             "description": "The attempt that adds it, when a handler adds it through its\ncontext's `run`; absent, the program adds it from outside any\nattempt."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "seed": {
             "description": "The seed."
@@ -2433,14 +3617,16 @@
             "type": "string"
           },
           "format": {
-            "description": "The format."
+            "description": "The format.",
+            "type": "string"
           },
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -2484,7 +3670,8 @@
             "description": "Also the requests whose latest outcome is `blocked`."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -2499,7 +3686,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -2518,7 +3706,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -2566,7 +3755,8 @@
             "description": "Only outcomes of requests of these Labels; absent, every Label."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -2585,7 +3775,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -2608,7 +3799,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -2639,7 +3831,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -2658,7 +3851,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -2689,7 +3883,8 @@
             "description": "The project configuration the Client found, layer 3 (ADR 0083),\nread as `settings` is."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -2786,7 +3981,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -2805,7 +4001,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -2824,7 +4021,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -2852,7 +4050,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -2869,7 +4068,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -2904,7 +4104,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "sort": {
             "default": null,
@@ -2964,7 +4165,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "text": {
             "description": "The words a Record holds, each anywhere in its values, in any case\nand with or without diacritics.",
@@ -3020,14 +4222,16 @@
             "type": "string"
           },
           "format": {
-            "description": "The format."
+            "description": "The format.",
+            "type": "string"
           },
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -3155,7 +4359,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -3186,7 +4391,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -3205,7 +4411,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -3453,7 +4660,8 @@
             "type": "integer"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "url": {
             "default": null,
@@ -3615,7 +4823,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -3650,7 +4859,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "sort": {
             "default": null,
@@ -3710,7 +4920,8 @@
             "description": "The most Records the page carries, from 1 to 1000; absent, 100."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "text": {
             "description": "The words a Record holds, each anywhere in its values, in any case\nand with or without diacritics.",
@@ -3951,7 +5162,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["key", "run_id"],
@@ -3974,7 +5186,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["key", "run_id"],
@@ -3997,7 +5210,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["key", "run_id"],
@@ -4020,7 +5234,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           },
           "value": {
             "description": "The value: any JSON but a top-level null, which `value_invalid`\nrefuses; a nested null is kept."
@@ -4042,7 +5257,8 @@
             "description": "The crawl attempt whose handler's `ctx.run` sets the bytes: the\nwrite is staged with the attempt and commits with it, a kept file\nwritten only then, or is discarded with it (ADR 0093). Absent, the\nbytes are committed at once."
           },
           "content": {
-            "description": "The bytes, in Base64."
+            "description": "The bytes, in Base64.",
+            "type": "string"
           },
           "content_type": {
             "description": "Their content type, such as `image/png`.",
@@ -4053,7 +5269,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The Run whose store it is."
+            "description": "The Run whose store it is.",
+            "type": "string"
           }
         },
         "required": ["content", "content_type", "key", "run_id"],
@@ -4062,8 +5279,8 @@
       "read_only": false
     },
     {
-      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
-      "name": "locator_click",
+      "description": "Blurs the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_blur",
       "operation_class": "effect",
       "parameters": {
         "properties": {
@@ -4077,11 +5294,133 @@
       "read_only": false
     },
     {
+      "description": "Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).",
+      "name": "locator_check",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).",
+      "name": "locator_clear",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
+      "name": "locator_click",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "click_count": {
+            "default": null,
+            "description": "How many clicks, one after another; none for 1. At most 10."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between clicks;\nnone for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_dblclick",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "button": {
+            "default": null,
+            "description": "The mouse button; none for the left button."
+          },
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the button stays down at each click and between the\ntwo clicks; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).",
+      "name": "locator_drag_to",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The source locator to drag."
+          },
+          "target": {
+            "description": "The destination locator on the same page to drop onto."
+          }
+        },
+        "required": ["locator", "target"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.",
       "name": "locator_fill",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility, enabled and editable checks while keeping\nuniqueness and target-kind validation, marking the action unguarded in\nProvenance (ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
           "locator": {
             "description": "The locator."
           },
@@ -4100,11 +5439,83 @@
       "read_only": false
     },
     {
+      "description": "Focuses the element the locator matches once it is attached and unique (ADR 0085).",
+      "name": "locator_focus",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_hover",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_hidden",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
+      "description": "Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).",
+      "name": "locator_is_visible",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "name": "locator_press",
       "operation_class": "effect",
       "parameters": {
         "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds the key stays down before release; none for no wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness,\nmarking the action unguarded in Provenance (ADRs 0023 and 0085); absent\nfalls back to `action.force`."
+          },
           "key": {
             "description": "A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by\nPlaywright's key names.",
             "type": "string"
@@ -4114,6 +5525,180 @@
           }
         },
         "required": ["key", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).",
+      "name": "locator_press_sequentially",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "delay": {
+            "default": null,
+            "description": "The milliseconds between each key going down and coming up; none for\nno wait."
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks while keeping uniqueness, marking\nthe action unguarded in Provenance (ADRs 0023 and 0085); absent falls\nback to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "secret": {
+            "default": null,
+            "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser."
+          },
+          "text": {
+            "description": "The text typed one character at a time; empty when `secret` is given.",
+            "type": "string"
+          }
+        },
+        "required": ["locator", "text"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).",
+      "name": "locator_scroll_into_view_if_needed",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).",
+      "name": "locator_select_option",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip visibility and enabled checks while keeping uniqueness\nand target-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          },
+          "values": {
+            "description": "The options to select (by `value`, `label`, or `index`); an empty list\nclears the selection.",
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": ["locator", "values"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).",
+      "name": "locator_select_text",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).",
+      "name": "locator_set_checked",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "checked": {
+            "description": "Whether the control should end checked (`true`) or unchecked (`false`).",
+            "type": "boolean"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["checked", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Sets the files on the `<input type=\"file\">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).",
+      "name": "locator_set_input_files",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "files": {
+            "description": "The files to set on the `<input type=\"file\">`; an empty list clears the\nselected files. Passing more than one file to an input without\n`multiple` fails at once with `target_unsupported`.",
+            "items": {},
+            "type": "array"
+          },
+          "force": {
+            "default": null,
+            "description": "Whether to skip the enabled check while keeping uniqueness and\ntarget-kind validation, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["files", "locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
+      "name": "locator_tap",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).",
+      "name": "locator_uncheck",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "force": {
+            "default": null,
+            "description": "Whether to skip actionability checks and interception replay while\nkeeping uniqueness, marking the action unguarded in Provenance\n(ADRs 0023 and 0085); absent falls back to `action.force`."
+          },
+          "locator": {
+            "description": "The locator."
+          }
+        },
+        "required": ["locator"],
         "type": "object"
       },
       "read_only": false
@@ -4160,7 +5745,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "run_before_unload": {
             "default": null,
@@ -4179,7 +5765,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -4197,7 +5784,8 @@
             "description": "The formats."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["formats", "page_id"],
@@ -4212,7 +5800,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -4231,7 +5820,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -4250,7 +5840,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -4281,7 +5872,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -4296,7 +5888,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, inserted whole.",
@@ -4323,7 +5916,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -4342,7 +5936,8 @@
             "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "text": {
             "description": "The text, typed one character at a time.",
@@ -4365,7 +5960,8 @@
             "type": "string"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["key", "page_id"],
@@ -4392,7 +5988,8 @@
             "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -4437,7 +6034,8 @@
             "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -4482,7 +6080,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -4497,7 +6096,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "steps": {
             "default": null,
@@ -4546,7 +6146,8 @@
             "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["page_id"],
@@ -4583,7 +6184,8 @@
             "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup."
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["delta_x", "delta_y", "page_id"],
@@ -4598,7 +6200,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "reason": {
             "default": null,
@@ -4630,7 +6233,8 @@
             "type": "object"
           },
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           }
         },
         "required": ["fields", "page_id"],
@@ -4645,7 +6249,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -4664,7 +6269,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "x": {
             "anyOf": [
@@ -4846,7 +6452,8 @@
       "parameters": {
         "properties": {
           "page_id": {
-            "description": "The page."
+            "description": "The page.",
+            "type": "string"
           },
           "request_id": {
             "description": "The request's hop, by the engine's ID for it.",
@@ -4881,7 +6488,8 @@
             "description": "Set by an engine that forwards the abort to the owner the Run index\nnames (ADR 0031): an engine that does not own the Run then answers\n`run_not_owned` instead of taking its writer role."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -4900,7 +6508,8 @@
             "description": "The attempt that adds it, when a handler adds it through its\ncontext's `run`; absent, the program adds it from outside any\nattempt."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "seed": {
             "description": "The seed."
@@ -4922,7 +6531,8 @@
             "description": "Where to write the Checkpoint, a path on the engine's machine or an\nobject-storage URL (`s3://`, `gs://`, `az://`); by default where the\nengine keeps the Run's Checkpoints, its own folder. The catalog's\ncaller alone gives it, such as Goodfetch Cloud: an SDK's\n`checkpoint()` takes no path, which would break on a Daemon or\nGoodfetch Cloud (ADR 0102)."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -4945,14 +6555,16 @@
             "type": "string"
           },
           "format": {
-            "description": "The format."
+            "description": "The format.",
+            "type": "string"
           },
           "project": {
             "default": null,
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -4996,7 +6608,8 @@
             "description": "Also the requests whose latest outcome is `blocked`."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5011,7 +6624,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5122,7 +6736,8 @@
             "description": "Where to write the Checkpoint the Run is resumed from, a path on the\nengine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);\nby default where the engine keeps the Run's Checkpoints, its own folder."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5141,7 +6756,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -5169,7 +6785,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run."
+            "description": "The Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -5217,7 +6834,8 @@
             "description": "Only outcomes of requests of these Labels; absent, every Label."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5232,7 +6850,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5251,7 +6870,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5274,7 +6894,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -5305,7 +6926,8 @@
             "type": "string"
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "through": {
             "default": null,
@@ -5324,7 +6946,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5339,7 +6962,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5378,7 +7002,8 @@
             "description": "Whether a `checkpoint` behind the Run's run file on this machine, or\ngiven where that file cannot be read, replaces it all the same,\nrolling the Run back to the Checkpoint, as the Audit log records; by\ndefault such a Checkpoint is refused, with `checkpoint_behind` or the\nerror the file's read gave. Without `checkpoint` it changes nothing."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -5422,7 +7047,8 @@
             "description": "The project configuration the Client found, layer 3 (ADR 0083),\nread as `settings` is."
           },
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -5450,7 +7076,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The crawl's Run."
+            "description": "The crawl's Run.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5534,7 +7161,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5553,7 +7181,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -5622,7 +7251,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5641,7 +7271,8 @@
       "parameters": {
         "properties": {
           "id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5660,7 +7291,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -5725,7 +7357,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -5744,7 +7377,8 @@
             "description": "The crawl attempt whose handler opens the page: the page takes that\nattempt's navigation gate and Lease check. Absent, the page is the\nprogram's own, with neither (ADR 0087)."
           },
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -5772,7 +7406,8 @@
       "parameters": {
         "properties": {
           "session_id": {
-            "description": "The Session."
+            "description": "The Session.",
+            "type": "string"
           }
         },
         "required": ["session_id"],
@@ -5791,7 +7426,8 @@
             "type": "string"
           },
           "session_id": {
-            "description": "The Session whose login is saved."
+            "description": "The Session whose login is saved.",
+            "type": "string"
           }
         },
         "required": ["name", "session_id"],
@@ -5854,7 +7490,8 @@
             "description": "The project configuration the Client found, layer 3 (ADR 0083)."
           },
           "run_id": {
-            "description": "The Run whose Records or dead letters to deliver."
+            "description": "The Run whose Records or dead letters to deliver.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -6174,7 +7811,8 @@
             "description": "Set by an engine that forwards the abort to the owner the Run index\nnames (ADR 0031): an engine that does not own the Run then answers\n`run_not_owned` instead of taking its writer role."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6193,7 +7831,8 @@
             "description": "Where to write the Checkpoint, a path on the engine's machine or an\nobject-storage URL (`s3://`, `gs://`, `az://`); by default where the\nengine keeps the Run's Checkpoints, its own folder. The catalog's\ncaller alone gives it, such as Goodfetch Cloud: an SDK's\n`checkpoint()` takes no path, which would break on a Daemon or\nGoodfetch Cloud (ADR 0102)."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6208,7 +7847,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -6319,7 +7959,8 @@
             "description": "Where to write the Checkpoint the Run is resumed from, a path on the\nengine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);\nby default where the engine keeps the Run's Checkpoints, its own folder."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6334,7 +7975,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6353,7 +7995,8 @@
             "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the Run's progress\nat once."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6368,7 +8011,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6407,7 +8051,8 @@
             "description": "Whether a `checkpoint` behind the Run's run file on this machine, or\ngiven where that file cannot be read, replaces it all the same,\nrolling the Run back to the Checkpoint, as the Audit log records; by\ndefault such a Checkpoint is refused, with `checkpoint_behind` or the\nerror the file's read gave. Without `checkpoint` it changes nothing."
           },
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "settings": {
             "anyOf": [
@@ -6504,7 +8149,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -6523,7 +8169,8 @@
       "parameters": {
         "properties": {
           "run_id": {
-            "description": "The Run's ID."
+            "description": "The Run's ID.",
+            "type": "string"
           }
         },
         "required": ["run_id"],
@@ -6557,7 +8204,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -6576,7 +8224,8 @@
       "parameters": {
         "properties": {
           "id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,
@@ -6595,7 +8244,8 @@
       "parameters": {
         "properties": {
           "schedule_id": {
-            "description": "The Schedule's ID."
+            "description": "The Schedule's ID.",
+            "type": "string"
           },
           "timeout": {
             "default": null,

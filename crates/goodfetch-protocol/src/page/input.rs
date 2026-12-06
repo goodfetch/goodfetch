@@ -216,9 +216,9 @@ pub struct TouchscreenTapParams {
     pub y: f64,
 }
 
-/// An input operation: an Effect, a Gesture of its page, that answers
-/// [`Acted`] once its input was sent.
-const fn input(
+/// An action or input operation: an Effect, a Gesture of its page, that
+/// answers [`Acted`] once its input was sent.
+pub(super) const fn input(
     name: &'static str,
     description: &'static str,
     params: fn(&mut schemars::SchemaGenerator) -> schemars::Schema,

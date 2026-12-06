@@ -56,7 +56,7 @@ pub use scopes::{
     check_scope,
 };
 pub(crate) use values::by_entry;
-pub use values::{Values, check_session_source};
+pub use values::{Values, check_session_source, is_valid_html_attribute};
 
 use crate::tasks::TaskOwner;
 

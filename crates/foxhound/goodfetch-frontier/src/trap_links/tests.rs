@@ -328,3 +328,15 @@ fn a_link_a_person_reveals_to_a_marked_request_lets_the_browser_follow_it() {
 
     assert_eq!(suspected(&connection, "1").unwrap(), Some(Mark::Revealable));
 }
+
+#[test]
+fn read_params_carries_non_default_test_id_attribute_and_omits_default() {
+    let custom = super::read_params("", None, &[], Some("data-qa"));
+    assert_eq!(custom["test_id_attribute"], "data-qa");
+
+    let default = super::read_params("a", None, &[], Some("data-testid"));
+    assert!(default.get("test_id_attribute").is_none());
+
+    let omitted = super::read_params("a", None, &[], None);
+    assert!(omitted.get("test_id_attribute").is_none());
+}

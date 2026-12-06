@@ -350,9 +350,9 @@ fn a_target_still_ambiguous_at_the_deadline_raises_target_not_unique_listing_eve
                 .map(|found| (found.element.as_str(), found.locator.as_str()))
                 .collect::<Vec<_>>(),
             (
-                details.limit.key.as_str(),
-                &details.limit.value,
-                details.limit.layer.as_str()
+                details.limit.as_ref().expect("limit").key.as_str(),
+                &details.limit.as_ref().expect("limit").value,
+                details.limit.as_ref().expect("limit").layer.as_str(),
             ),
             details.elapsed >= 1_000,
             &verdict["outcome"],
@@ -1043,6 +1043,47 @@ fn locator_press_on_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode)
     fails_with_closed(&["locator", "press", "--key", "Enter"], mode);
 }
 
+/// All Playwright locator action and state-query CLI commands generated from
+/// the catalog reach the CLI and fail with `closed` on an unknown page.
+#[rstest]
+/// Covers: command:locator.blur
+#[case::blur(&["locator", "blur"])]
+/// Covers: command:locator.check
+#[case::check(&["locator", "check"])]
+/// Covers: command:locator.clear
+#[case::clear(&["locator", "clear"])]
+/// Covers: command:locator.dblclick
+#[case::dblclick(&["locator", "dblclick"])]
+/// Covers: command:locator.drag-to
+#[case::drag_to(&["locator", "drag-to", "--target", r##"{"page_id":"page-1","selector":"#dest"}"##])]
+/// Covers: command:locator.focus
+#[case::focus(&["locator", "focus"])]
+/// Covers: command:locator.hover
+#[case::hover(&["locator", "hover"])]
+/// Covers: command:locator.is-hidden
+#[case::is_hidden(&["locator", "is-hidden"])]
+/// Covers: command:locator.is-visible
+#[case::is_visible(&["locator", "is-visible"])]
+/// Covers: command:locator.press-sequentially
+#[case::press_sequentially(&["locator", "press-sequentially", "--text", "hi"])]
+/// Covers: command:locator.scroll-into-view-if-needed
+#[case::scroll_into_view_if_needed(&["locator", "scroll-into-view-if-needed"])]
+/// Covers: command:locator.select-option
+#[case::select_option(&["locator", "select-option", "--values", r#"{"value":"a"}"#])]
+/// Covers: command:locator.select-text
+#[case::select_text(&["locator", "select-text"])]
+/// Covers: command:locator.set-checked
+#[case::set_checked(&["locator", "set-checked", "--checked"])]
+/// Covers: command:locator.set-input-files
+#[case::set_input_files(&["locator", "set-input-files", "--files", r#"{"name":"a.txt","mime_type":"text/plain","content_base64":""}"#])]
+/// Covers: command:locator.tap
+#[case::tap(&["locator", "tap"])]
+/// Covers: command:locator.uncheck
+#[case::uncheck(&["locator", "uncheck"])]
+fn locator_commands_on_a_page_no_engine_holds_fail_with_closed(#[case] command: &[&str]) {
+    fails_with_closed(command, Mode::Attached);
+}
+
 /// Runs the locator command `command` in `mode` on a page no engine
 /// holds, and asserts that it fails with `closed`, naming its operation.
 fn fails_with_closed(command: &[&str], mode: Mode) {
@@ -1069,7 +1110,7 @@ fn fails_with_closed(command: &[&str], mode: Mode) {
         (
             Some(3),
             &json!("closed"),
-            &json!(format!("locator.{}", command[1]))
+            &json!(format!("locator.{}", command[1].replace('-', "_"))),
         )
     );
 }

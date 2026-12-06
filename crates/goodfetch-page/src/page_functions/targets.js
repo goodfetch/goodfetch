@@ -8,11 +8,11 @@
 // the page does not parse. Its answers have no prototype, so a page's
 // `Object.prototype` cannot answer for them.
 // eslint-disable-next-line no-unused-vars -- the engine's expression calls it
-function targets(selector, steps, one, resolveLocator) {
+function targets(selector, steps, one, resolveLocator, by, testIdAttribute) {
   return () => {
     let found;
     try {
-      found = resolveLocator(document, selector, steps);
+      found = resolveLocator(document, selector, steps, undefined, by, testIdAttribute);
     } catch (error) {
       return {
         __proto__: null,

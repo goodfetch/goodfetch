@@ -335,10 +335,6 @@ impl<T, P> Query<T, P> {
 
     /// The query whose answer is `map` of this one's: the one property of
     /// a result (issue 2517).
-    #[expect(
-        dead_code,
-        reason = "no query of the catalog answers a result of one property yet; `xtask codegen` writes its member through this one"
-    )]
     pub(crate) fn map<U>(self, map: impl FnOnce(T) -> U + Send + 'static) -> Query<U, P>
     where
         T: 'static,

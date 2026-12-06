@@ -160,6 +160,7 @@ fn isolated_prepared_calls_omit_walker_and_helpers_which_installer_bundles() {
         "(el) => el.textContent",
         None,
         (crate::locator::LocatorRef::plain(".item"), Matches::One),
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
         World::Isolated,
     )
     .expect("plain locator validates");
@@ -176,6 +177,7 @@ fn isolated_prepared_calls_omit_walker_and_helpers_which_installer_bundles() {
         "(row) => ({ key: row.id, value: null })",
         None,
         crate::locator::LocatorRef::plain("li"),
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
         World::Isolated,
     )
     .expect("plain locator validates");

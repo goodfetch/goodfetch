@@ -77,15 +77,15 @@ function meeting(): Meeting {
 // repeated run (`just repeat`) compares only its own pair: neither test's
 // next run starts before the other has joined their meeting.
 describe.concurrent("testEnv of two tests running at once", { tags: ["hermetic"] }, () => {
-  let current = meeting();
+  let current: Meeting | undefined;
 
   for (const name of ["first", "second"]) {
     test(`gives the ${name} test a folder and home of its own`, async ({ testEnv }) => {
-      const joined = current;
+      const joined = (current ??= meeting());
       joined.folders.push(testEnv.folder);
       joined.homes.push(testEnv.home);
       if (joined.folders.length === 2) {
-        current = meeting();
+        current = undefined;
         joined.release();
       }
       await joined.both;

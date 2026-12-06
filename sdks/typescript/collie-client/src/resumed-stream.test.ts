@@ -12,7 +12,7 @@ function opened(heard: unknown[]): { stream: Stream; options: ChannelOpenOptions
   const stream = resumable(
     (given) => {
       options = given;
-      return { result: new Promise(() => undefined), grant: () => undefined };
+      return { result: Promise.resolve(undefined), grant: () => undefined };
     },
     { notified: (method, params) => heard.push([method, params]) },
     {

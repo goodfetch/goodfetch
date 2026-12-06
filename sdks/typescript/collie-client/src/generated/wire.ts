@@ -61,6 +61,7 @@ export type CollieWireType =
   | "DaemonState"
   | "DaemonStopping"
   | "DatasetRecord"
+  | "DblclickParams"
   | "DeadlineExceededDetails"
   | "Dialog"
   | "DialogAcceptParams"
@@ -70,6 +71,7 @@ export type CollieWireType =
   | "DomainCookieExpiry"
   | "DownloadProgress"
   | "DownloadSaveAsParams"
+  | "DragToParams"
   | "EffectAttempt"
   | "EffectCloseParams"
   | "EffectClosed"
@@ -88,6 +90,7 @@ export type CollieWireType =
   | "FieldTransform"
   | "FileWriteFailedDetails"
   | "FillParams"
+  | "ForceLocatorParams"
   | "FormatsParams"
   | "FullNotification"
   | "GotoParams"
@@ -110,6 +113,7 @@ export type CollieWireType =
   | "IdentityList"
   | "IdentityStorageStateExported"
   | "IndexEntry"
+  | "InputFile"
   | "InstalledPluginApprovals"
   | "InstalledPluginInfo"
   | "JoinTokenMinted"
@@ -134,8 +138,11 @@ export type CollieWireType =
   | "LimitUsage"
   | "ListField"
   | "Locator"
+  | "LocatorActionParams"
+  | "LocatorBy"
   | "LocatorEvaluateAllParams"
   | "LocatorQuery"
+  | "LocatorQueryParams"
   | "LocatorScrollCollectParams"
   | "LocatorStep"
   | "LocatorWaitForFunctionParams"
@@ -224,6 +231,7 @@ export type CollieWireType =
   | "PluginUpdated"
   | "PolitenessStoreDegraded"
   | "PressParams"
+  | "PressSequentiallyParams"
   | "PreviewOccurrence"
   | "PrivateEndpoint"
   | "ProtocolVersionUnsupportedDetails"
@@ -301,6 +309,7 @@ export type CollieWireType =
   | "SecretsResolveParams"
   | "Seed"
   | "SeedBatch"
+  | "SelectOptionParams"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
   | "SessionLoginHandleParams"
@@ -311,6 +320,8 @@ export type CollieWireType =
   | "SessionReservedDetails"
   | "SessionRouteParams"
   | "SessionSource"
+  | "SetCheckedParams"
+  | "SetInputFilesParams"
   | "SetLogLevelParams"
   | "SettingsExplanation"
   | "SignatureBundle"
@@ -396,7 +407,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "CleanUpRulesReport": f(["published_at", "time"], ["switches", i(t("CleanUpRulesSwitch"))]),
     "CleanUpRulesSwitch": f("from_version", ["published_at", "time"], ["switched_at", "time"], "to_version"),
     "ClearCookiesParams": f("session_id"),
-    "ClickParams": f(["locator", t("Locator")]),
+    "ClickParams": f("click_count", ["locator", t("Locator")]),
     "Concurrency": f(["browser_page", t("KindConcurrency")], ["http", t("KindConcurrency")], ["model_call", t("KindConcurrency")]),
     "ConfigExplainParams": f("missing_project", "run_id", "session_id"),
     "ConformanceResult": f("engine_version"),
@@ -408,6 +419,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DaemonState": f("http_listener", "idle_timeout", "kept_alive", "live_runs", "live_view", "product_version"),
     "DaemonStopping": f("live_runs"),
     "DatasetRecord": f(["committed_at", "time"], ["provenance", t("RecordProvenance")], "request_id"),
+    "DblclickParams": f(["locator", t("Locator")]),
     "DeadlineExceededDetails": f(["ended_by", t("EnclosingCall")], "waited_for"),
     "Dialog": f("default_value"),
     "DialogAcceptParams": f("dialog_id", "prompt_text"),
@@ -417,6 +429,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DomainCookieExpiry": f(["earliest_expiry", "time"]),
     "DownloadProgress": f("received_bytes", "total_bytes"),
     "DownloadSaveAsParams": f("download_id"),
+    "DragToParams": f(["locator", t("Locator")], ["target", t("Locator")]),
     "EffectAttempt": f("crawl_request_id", "lease_epoch"),
     "EffectCloseParams": f("run_id"),
     "EffectClosed": f(["effect", t("UncertainEffect")], ["performed_at", "time"]),
@@ -435,6 +448,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "FieldTransform": f("time_zone"),
     "FileWriteFailedDetails": f("os_code"),
     "FillParams": f(["locator", t("Locator")]),
+    "ForceLocatorParams": f(["locator", t("Locator")]),
     "FormatsParams": f("page_id"),
     "FullNotification": f("event_id", "run_id", "schedule_id"),
     "GotoParams": f("page_id", "wait_until"),
@@ -457,6 +471,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "IdentityList": f(["identities", i(t("SavedIdentityInfo"))]),
     "IdentityStorageStateExported": f("cookie_count", "origin_count", "storage_state"),
     "IndexEntry": f(["conformance", i(t("ConformanceResult"))]),
+    "InputFile": f("content_base64", "mime_type"),
     "InstalledPluginApprovals": f(["approved", t("Approvals")]),
     "InstalledPluginInfo": f(["approvals", t("InstalledPluginApprovals")], "available_in_product", ["conformance", i(t("ConformanceResult"))], "network_level", "settings_schema", "unsupported_kinds"),
     "JoinTokenMinted": f("authority_key", ["expires_at", "time"]),
@@ -480,9 +495,12 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitRaiseRefusedDetails": f("usage_kind"),
     "LimitUsage": f(["limit", t("Limit")], "managed_major", ["period_started_at", "time"], ["resets_at", "time"]),
     "ListField": f(["list", t("ValueField")]),
-    "Locator": f("page_id", ["steps", i(t("LocatorStep"))]),
+    "Locator": f(["by", t("LocatorBy")], "page_id", ["steps", i(t("LocatorStep"))]),
+    "LocatorActionParams": f(["locator", t("Locator")]),
+    "LocatorBy": f("include_hidden", "test_id"),
     "LocatorEvaluateAllParams": f(["locator", t("Locator")]),
-    "LocatorQuery": f(["steps", i(t("LocatorStep"))]),
+    "LocatorQuery": f(["by", t("LocatorBy")], ["steps", i(t("LocatorStep"))]),
+    "LocatorQueryParams": f(["locator", t("Locator")]),
     "LocatorScrollCollectParams": f("idle_steps", ["locator", t("Locator")], "max_rows", "step_wait"),
     "LocatorStep": f(["has", t("LocatorQuery")], ["has_not", t("LocatorQuery")], "has_not_text", "has_text", ["locator", t("LocatorQuery")]),
     "LocatorWaitForFunctionParams": f(["locator", t("Locator")], "polling_interval"),
@@ -571,6 +589,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PluginUpdated": f(["diff", t("PermissionDiff")], "previous_digest", "previous_signer", "previous_version", "signer_changed"),
     "PolitenessStoreDegraded": f("admission_stopped", "degraded_max_ms", "run_id"),
     "PressParams": f(["locator", t("Locator")]),
+    "PressSequentiallyParams": f(["locator", t("Locator")]),
     "PreviewOccurrence": f(["at", "time"]),
     "PrivateEndpoint": f("token_file"),
     "ProtocolVersionUnsupportedDetails": f("client_protocol_version", "engine_protocol_version"),
@@ -648,6 +667,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SecretsResolveParams": f("run_id"),
     "Seed": t("RequestSeed"),
     "SeedBatch": f(["seeds", i(t("Seed"))]),
+    "SelectOptionParams": f(["locator", t("Locator")]),
     "SessionCookiesParams": f("session_id"),
     "SessionCookiesResult": f(["cookies", i(t("Cookie"))]),
     "SessionLoginHandleParams": f("page_id", "session_id"),
@@ -658,6 +678,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SessionReservedDetails": f("session_id"),
     "SessionRouteParams": f("session_id"),
     "SessionSource": f("chromium_profile"),
+    "SetCheckedParams": f(["locator", t("Locator")]),
+    "SetInputFilesParams": f(["files", i(t("InputFile"))], ["locator", t("Locator")]),
     "SetLogLevelParams": f("log_level"),
     "SettingsExplanation": f("policy_version", ["settings", i(t("ExplainedSetting"))]),
     "SignatureBundle": f("key_id"),
@@ -724,11 +746,29 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "key_value_store.keys": t("KeyValueStoreKeysParams"),
     "key_value_store.set": t("KeyValueStoreSetParams"),
     "key_value_store.set_bytes": t("KeyValueStoreSetBytesParams"),
+    "locator.blur": t("LocatorActionParams"),
+    "locator.check": t("ForceLocatorParams"),
+    "locator.clear": t("ForceLocatorParams"),
     "locator.click": t("ClickParams"),
+    "locator.count": t("LocatorQueryParams"),
+    "locator.dblclick": t("DblclickParams"),
+    "locator.drag_to": t("DragToParams"),
     "locator.evaluate_all": t("LocatorEvaluateAllParams"),
     "locator.fill": t("FillParams"),
+    "locator.focus": t("LocatorActionParams"),
+    "locator.hover": t("ForceLocatorParams"),
+    "locator.is_hidden": t("LocatorQueryParams"),
+    "locator.is_visible": t("LocatorQueryParams"),
     "locator.press": t("PressParams"),
+    "locator.press_sequentially": t("PressSequentiallyParams"),
     "locator.scroll_collect": t("LocatorScrollCollectParams"),
+    "locator.scroll_into_view_if_needed": t("LocatorActionParams"),
+    "locator.select_option": t("SelectOptionParams"),
+    "locator.select_text": t("ForceLocatorParams"),
+    "locator.set_checked": t("SetCheckedParams"),
+    "locator.set_input_files": t("SetInputFilesParams"),
+    "locator.tap": t("ForceLocatorParams"),
+    "locator.uncheck": t("ForceLocatorParams"),
     "locator.wait_for": t("LocatorWaitForParams"),
     "locator.wait_for_count": t("WaitForCountParams"),
     "locator.wait_for_function": t("LocatorWaitForFunctionParams"),

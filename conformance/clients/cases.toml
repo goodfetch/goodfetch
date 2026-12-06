@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "80"
+version = "81"
 
 [[capability]]
 name = "lifecycle"
@@ -404,6 +404,65 @@ covers = [
   "setting:browser.block_resources",
   "setting:browser.service_workers",
   "setting:network.throttle",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Semantic locators, combinators, instant queries and locator errors (ADRs
+# 0085, 0092 and 0121; spec #607, issue 1237):
+# - Proving ground (`locators-on-proving-ground-pages`): fills and reads the
+#   dependent-fields `quotes/1` form without a sleep and passes the oracle,
+#   checks immediate `target_not_unique` (with matches in the SDK's spelling)
+#   and instant `isVisible`/`isHidden`/`count`/`all` on `actionability/34`,
+#   checks `target_unsupported` (`action`, `accepts`, `found`) and
+#   `selector_invalid` (`text=`, `:has-text()` naming the locator method) on
+#   `actionability/35`, checks a waiting `click()` hitting `timeout.action`
+#   raises `target_not_unique` with `limit`, `elapsed > 0` and SDK-spelled
+#   matches on `actionability/9`, and checks `force` clicking through a cover
+#   marks Provenance `unguarded: true` on `actionability/8`. Attached through
+#   Collie's executable in TypeScript and Python (three ways), linked in Rust.
+# - Scripted engine (`locators-constructors-combinators-and-errors`): sends
+#   every semantic constructor, combinator (`filter`, `and`, `or`, `first`,
+#   `last`, `nth`), `fill(secret(...))`, instant `count`/`all`/`isVisible`,
+#   and surfaces typed `target_not_unique`, `target_unsupported` and
+#   `selector_invalid` errors. Played by the Scripted engine in TypeScript and
+#   Python (asyncio, Trio and sync), attached and as a Daemon, and as the
+#   Daemon Rust's client crate reaches.
+[[capability]]
+name = "locators"
+
+[[capability.case]]
+id = "locators-on-proving-ground-pages"
+covers = [
+  "story:11-78",
+  "story:11-79",
+  "story:11-80",
+  "operation:locator.select_option",
+  "operation:locator.fill",
+  "operation:locator.click",
+  "operation:locator.count",
+  "operation:locator.is_visible",
+  "operation:locator.is_hidden",
+  "error:target_not_unique",
+  "error:target_unsupported",
+  "error:selector_invalid",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = ["attached", "linked"]
+
+[[capability.case]]
+id = "locators-constructors-combinators-and-errors"
+covers = [
+  "story:11-78",
+  "story:11-79",
+  "story:11-80",
+  "operation:locator.fill",
+  "operation:locator.click",
+  "operation:locator.count",
+  "operation:locator.is_visible",
+  "error:target_not_unique",
+  "error:target_unsupported",
+  "error:selector_invalid",
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }

@@ -3299,6 +3299,43 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "(crate)"
+member = "SecretPlaceholder"
+entry = "none"
+reason = "A Secret placeholder name passed to text input actions (`fill`, `press_sequentially`), constructed with `secret(name)` and intentionally non-`Serialize` (ADR 0092)."
+words = ["secret", "placeholder"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "SecretPlaceholder"
+member = "name"
+entry = "none"
+reason = "The placeholder's name, bound in `secrets.placeholders` (ADR 0092)."
+words = ["name"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "secret"
+entry = "none"
+reason = "Builds a `SecretPlaceholder` for `name`, bound in `secrets.placeholders` (ADR 0092)."
+words = ["secret"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "TextInput"
+entry = "none"
+reason = "Text passed to a locator input action (`fill`, `press_sequentially`), either plain text or a `SecretPlaceholder`, intentionally non-`Serialize` (ADR 0092)."
+only = "Rust accepts plain strings or `SecretPlaceholder` through a dedicated non-`Serialize` wrapper; TypeScript and Python use a union type."
+words = ["text", "input"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
 member = "SecretRequest"
 entry = "none"
 reason = "One `secrets.resolve` request from the engine for a `caller:<name>` Secret reference (ADRs 0092 and 0104)."
@@ -4211,4 +4248,609 @@ entry = "none"
 reason = "Declares the Effect and blocks the calling thread until it settles (ADRs 0081, 0106)."
 only = "Rust's blocking builder terminal method (ADR 0081)."
 words = ["send"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "TextMatch"
+entry = "none"
+reason = "Text matched by a semantic locator constructor or filter: a string or regular expression (ADR 0085)."
+words = ["text", "match"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextMatch"
+member = "regex"
+entry = "none"
+reason = "Constructs a regular-expression `TextMatch` with no flags (ADR 0085)."
+only = "TypeScript and Python pass native `RegExp` / `re.Pattern` values directly to `TextMatch`."
+words = ["regex"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextMatch"
+member = "regex_with_flags"
+entry = "none"
+reason = "Constructs a regular-expression `TextMatch` with explicit flags (ADR 0085)."
+only = "TypeScript and Python pass native `RegExp` / `re.Pattern` values directly to `TextMatch`."
+words = ["regex", "with", "flags"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "RoleOptions"
+entry = "none"
+reason = "Options for `get_by_role(role, options)` (ADR 0085)."
+only = "TypeScript and Rust take an options value; Python uses keyword arguments (ADR 0081)."
+words = ["role", "options"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "name"
+entry = "none"
+reason = "Sets the accessible name matcher on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["name"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "exact"
+entry = "none"
+reason = "Sets exact accessible name matching on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["exact"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "checked"
+entry = "none"
+reason = "Sets the checked state filter on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["checked"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "disabled"
+entry = "none"
+reason = "Sets the disabled state filter on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["disabled"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "expanded"
+entry = "none"
+reason = "Sets the expanded state filter on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["expanded"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "include_hidden"
+entry = "none"
+reason = "Sets whether hidden elements are included on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["include", "hidden"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "level"
+entry = "none"
+reason = "Sets the heading level filter on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["level"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "pressed"
+entry = "none"
+reason = "Sets the pressed state filter on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["pressed"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "RoleOptions"
+member = "selected"
+entry = "none"
+reason = "Sets the selected state filter on `RoleOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["selected"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "TextOptions"
+entry = "none"
+reason = "Options for `get_by_text`, `get_by_label`, `get_by_placeholder`, `get_by_alt_text`, and `get_by_title` (ADR 0085)."
+only = "TypeScript and Rust take an options value; Python uses keyword arguments (ADR 0081)."
+words = ["text", "options"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "TextOptions"
+member = "exact"
+entry = "none"
+reason = "Sets exact text matching on `TextOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["exact"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "LocatorFilterOptions"
+entry = "none"
+reason = "Options for `Locator::filter(options)` (ADR 0085)."
+only = "TypeScript and Rust take an options value; Python uses keyword arguments (ADR 0081)."
+words = ["locator", "filter", "options"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "LocatorFilterOptions"
+member = "has_text"
+entry = "none"
+reason = "Sets the required text matcher on `LocatorFilterOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["has", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "LocatorFilterOptions"
+member = "has_not_text"
+entry = "none"
+reason = "Sets the excluded text matcher on `LocatorFilterOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["has", "not", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "LocatorFilterOptions"
+member = "has"
+entry = "none"
+reason = "Sets the required descendant locator on `LocatorFilterOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["has"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "LocatorFilterOptions"
+member = "has_not"
+entry = "none"
+reason = "Sets the excluded descendant locator on `LocatorFilterOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["has", "not"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "LocatorFilterOptions"
+member = "visible"
+entry = "none"
+reason = "Sets the visibility filter on `LocatorFilterOptions` (ADR 0085)."
+only = "Rust builder option; TypeScript uses an options object and Python keyword arguments."
+words = ["visible"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "get_by_role"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by WAI-ARIA role without I/O (ADR 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "get_by_text"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by normalized text without I/O (ADR 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "get_by_label"
+entry = "none"
+reason = "Builds a lazy semantic locator matching form controls by associated label without I/O (ADR 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by placeholder text without I/O (ADR 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by alt text without I/O (ADR 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "get_by_title"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by title attribute without I/O (ADR 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "get_by_test_id"
+entry = "none"
+reason = "Builds a lazy semantic locator matching elements by `locator.test_id_attribute` without I/O (ADR 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "get_by_role"
+entry = "none"
+reason = "Blocking twin of `Page::get_by_role` (ADRs 0081, 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "get_by_text"
+entry = "none"
+reason = "Blocking twin of `Page::get_by_text` (ADRs 0081, 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "get_by_label"
+entry = "none"
+reason = "Blocking twin of `Page::get_by_label` (ADRs 0081, 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Blocking twin of `Page::get_by_placeholder` (ADRs 0081, 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Blocking twin of `Page::get_by_alt_text` (ADRs 0081, 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "get_by_title"
+entry = "none"
+reason = "Blocking twin of `Page::get_by_title` (ADRs 0081, 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "get_by_test_id"
+entry = "none"
+reason = "Blocking twin of `Page::get_by_test_id` (ADRs 0081, 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "locator"
+entry = "none"
+reason = "Chains a nested CSS or XPath locator scoped under each match without I/O (ADR 0085)."
+words = ["locator"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "get_by_role"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by WAI-ARIA role without I/O (ADR 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "get_by_text"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by normalized text without I/O (ADR 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "get_by_label"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendant form controls by label without I/O (ADR 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by placeholder text without I/O (ADR 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by alt text without I/O (ADR 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "get_by_title"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by title attribute without I/O (ADR 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "get_by_test_id"
+entry = "none"
+reason = "Chains a nested semantic locator matching descendants by `locator.test_id_attribute` without I/O (ADR 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "filter"
+entry = "none"
+reason = "Appends a declarative filter step narrowing matches by text, descendant locator, or visibility without I/O (ADR 0085)."
+words = ["filter"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "and"
+entry = "none"
+reason = "Appends a declarative intersection step keeping only elements matching both locators without I/O (ADR 0085)."
+words = ["and"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "or"
+entry = "none"
+reason = "Appends a declarative union step matching elements from either locator in document order without I/O (ADR 0085)."
+words = ["or"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "first"
+entry = "none"
+reason = "Appends a step picking the first matched element without I/O (ADR 0085)."
+words = ["first"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "last"
+entry = "none"
+reason = "Appends a step picking the last matched element without I/O (ADR 0085)."
+words = ["last"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "nth"
+entry = "none"
+reason = "Appends a step picking the zero-based indexed match without I/O (ADR 0085)."
+words = ["nth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Locator"
+member = "all"
+entry = "none"
+reason = "Queries `count()` once without waiting or timeout and returns one `nth(i)` locator per match (ADR 0085)."
+words = ["all"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "locator"
+entry = "none"
+reason = "Blocking twin of `Locator::locator` (ADRs 0081, 0085)."
+words = ["locator"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "get_by_role"
+entry = "none"
+reason = "Blocking twin of `Locator::get_by_role` (ADRs 0081, 0085)."
+words = ["get", "by", "role"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "get_by_text"
+entry = "none"
+reason = "Blocking twin of `Locator::get_by_text` (ADRs 0081, 0085)."
+words = ["get", "by", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "get_by_label"
+entry = "none"
+reason = "Blocking twin of `Locator::get_by_label` (ADRs 0081, 0085)."
+words = ["get", "by", "label"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "get_by_placeholder"
+entry = "none"
+reason = "Blocking twin of `Locator::get_by_placeholder` (ADRs 0081, 0085)."
+words = ["get", "by", "placeholder"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "get_by_alt_text"
+entry = "none"
+reason = "Blocking twin of `Locator::get_by_alt_text` (ADRs 0081, 0085)."
+words = ["get", "by", "alt", "text"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "get_by_title"
+entry = "none"
+reason = "Blocking twin of `Locator::get_by_title` (ADRs 0081, 0085)."
+words = ["get", "by", "title"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "get_by_test_id"
+entry = "none"
+reason = "Blocking twin of `Locator::get_by_test_id` (ADRs 0081, 0085)."
+words = ["get", "by", "test", "id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "filter"
+entry = "none"
+reason = "Blocking twin of `Locator::filter` (ADRs 0081, 0085)."
+words = ["filter"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "and"
+entry = "none"
+reason = "Blocking twin of `Locator::and` (ADRs 0081, 0085)."
+words = ["and"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "or"
+entry = "none"
+reason = "Blocking twin of `Locator::or` (ADRs 0081, 0085)."
+words = ["or"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "first"
+entry = "none"
+reason = "Blocking twin of `Locator::first` (ADRs 0081, 0085)."
+words = ["first"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "last"
+entry = "none"
+reason = "Blocking twin of `Locator::last` (ADRs 0081, 0085)."
+words = ["last"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "nth"
+entry = "none"
+reason = "Blocking twin of `Locator::nth` (ADRs 0081, 0085)."
+words = ["nth"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Locator"
+member = "all"
+entry = "none"
+reason = "Blocking twin of `Locator::all` (ADRs 0081, 0085)."
+words = ["all"]
 form = "round_trip"

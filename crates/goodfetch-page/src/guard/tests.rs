@@ -246,7 +246,8 @@ fn click_request<'a>(
         operation: "locator.click",
         locator: crate::locator::LocatorRef::plain("#target"),
         handle: None,
-        action: Action::Click,
+        action: Action::Click(super::ClickOptions::default()),
+        force: false,
         window: Window {
             limit: SettingLimit {
                 key: "timeout.action".to_owned(),
@@ -268,6 +269,7 @@ fn click_request<'a>(
             lease: None,
         },
         human_input: None,
+        test_id_attribute: goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
     }
 }
 

@@ -719,6 +719,15 @@ const RAW_CALL_MODULE: &str = "../raw-call.ts";
 /// by the fields its call declares (ADR 0147).
 const FIELD_VALUES_MODULE: &str = "../field-values.ts";
 
+/// The hand-written module of Collie's client package that holds
+/// `SecretPlaceholder` (ADR 0092).
+const SECRETS_MODULE: &str = "../secrets.ts";
+
+/// The hand-written module of Collie's client package that holds the
+/// locator constructors and combinators (`PageLocators`, `LocatorMethods`;
+/// ADR 0085).
+const LOCATOR_MODULE: &str = "../locator.ts";
+
 /// The type parameter of a member typed by the fields its caller declares.
 const FIELDS: &str = "Fields";
 
@@ -800,6 +809,8 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
             typed.map(|typed| typed.param.as_str()),
             member.timeout_setting.as_deref(),
             settings_type,
+            &member.secret_params,
+            &member.handle_params,
             overload,
         )
     };
@@ -884,7 +895,12 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
 /// when a member's result is typed by the fields it declares (ADR 0147),
 /// and the `events` registry only when a handle listens, with the types of
 /// a value an event opens only when one does (ADR 0081).
-fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) -> Result<String> {
+fn handles_imports(
+    handles: &[Handle<'_>],
+    composed_locators: bool,
+    operation_types: &str,
+    events: &str,
+) -> Result<String> {
     let typed = handles.iter().any(|handle| {
         handle
             .members
@@ -949,8 +965,25 @@ fn handles_imports(handles: &[Handle<'_>], operation_types: &str, events: &str) 
     };
     let settings = settings::handles_import(handles)?;
     let response = response_import(handles);
+    let has_secrets = handles.iter().any(|handle| {
+        handle
+            .members
+            .iter()
+            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+            .any(|member| !member.secret_params.is_empty())
+    });
+    let secrets = if has_secrets {
+        format!("import {{ SecretPlaceholder }} from \"{SECRETS_MODULE}\";\n")
+    } else {
+        String::new()
+    };
+    let locators = if composed_locators {
+        format!("import {{ LocatorMethods, PageLocators }} from \"{LOCATOR_MODULE}\";\n")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 
@@ -1014,6 +1047,8 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
 /// The methods of `handle` that build a value without a call (ADR 0099).
 fn builder_members(handle: &Handle<'_>) -> String {
     let mut text = String::new();
+    let empty_secrets = std::collections::BTreeMap::new();
+    let empty_handles = std::collections::BTreeMap::new();
     for builder in &handle.builders {
         let built = pascal(&builder.builds);
         let (declared, value) = signature(
@@ -1024,6 +1059,8 @@ fn builder_members(handle: &Handle<'_>) -> String {
             None,
             None,
             None,
+            &empty_secrets,
+            &empty_handles,
             Overload::Every,
         );
         text.push('\n');
@@ -1052,7 +1089,8 @@ fn builder_members(handle: &Handle<'_>) -> String {
 fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     let operation_types = format!("{}OperationTypes", layer.product.name());
     let events = format!("{}Events", layer.product.name().to_lowercase());
-    let mut text = handles_imports(handles, &operation_types, &events)?;
+    let composed_locators = handles::has_composed_locators(layer, handles);
+    let mut text = handles_imports(handles, composed_locators, &operation_types, &events)?;
     for handle in handles {
         let class = pascal(handle.namespace);
         let host = format!(
@@ -1072,9 +1110,10 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
             text,
             "\nlet idIn{class}: (handle: {class}) => {id_type};\n\n/** @internal The ID `handle`'s calls carry, for a Product's package whose own calls name it (ADR 0093); never for programs. */\nexport function idOf{class}(handle: {class}): {id_type} {{\n  return idIn{class}(handle);\n}}\n"
         );
+        let base = handle_base(handle.namespace, composed_locators);
         let _ = write!(
             text,
-            "\n/** A `{}` a program holds: the members the catalog gives it (ADR 0099). */\nexport class {class} extends Handle{implements} {{\n  static {{\n    idIn{class} = (handle) => handle.#host.id;\n  }}\n\n  readonly #host: {host};\n",
+            "\n/** A `{}` a program holds: the members the catalog gives it (ADR 0099). */\nexport class {class} extends {base}{implements} {{\n  static {{\n    idIn{class} = (handle) => handle.#host.id;\n  }}\n\n  readonly #host: {host};\n",
             handle.namespace
         );
         let opened = handle.reads.as_ref().map(|reads| &reads.opened);
@@ -1130,6 +1169,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         }
         text.push_str(&on);
         text.push_str(&builder_members(handle));
+        text.push_str(locator_base_overrides(handle.namespace, composed_locators));
         if handle.closes() {
             text.push_str(
                 "\n  async [Symbol.asyncDispose](): Promise<void> {\n    await this.close();\n  }\n",
@@ -1138,6 +1178,32 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         text.push_str("}\n");
     }
     Ok(text)
+}
+
+fn handle_base(namespace: &str, composed_locators: bool) -> &'static str {
+    if !composed_locators {
+        return "Handle";
+    }
+    match namespace {
+        "page" => "PageLocators",
+        "locator" => "LocatorMethods",
+        _ => "Handle",
+    }
+}
+
+fn locator_base_overrides(namespace: &str, composed_locators: bool) -> &'static str {
+    if !composed_locators {
+        return "";
+    }
+    match namespace {
+        "page" => {
+            "\n  protected override pageId(): types.PageId {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n"
+        }
+        "locator" => {
+            "\n  protected override locatorId(): types.Locator {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n\n  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {\n    return this.count(options);\n  }\n"
+        }
+        _ => "",
+    }
 }
 
 #[cfg(test)]

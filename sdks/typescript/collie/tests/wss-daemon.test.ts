@@ -42,7 +42,7 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", { tags: ["hermetic"] }, ()
     testEnv,
     processes,
   }) => {
-    const { certFile, keyFile } = createSelfSignedCert(testEnv.folder);
+    const { certFile, keyFile } = await createSelfSignedCert(testEnv.folder);
     const daemonHome = join(testEnv.folder, "daemon-home");
     const majorDir = join(daemonHome, "0.0");
     mkdirSync(majorDir, { recursive: true });
@@ -157,7 +157,7 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", { tags: ["hermetic"] }, ()
     testEnv,
     processes,
   }) => {
-    const { certFile, keyFile } = createSelfSignedCert(testEnv.folder);
+    const { certFile, keyFile } = await createSelfSignedCert(testEnv.folder);
     const server = createServer({
       cert: readFileSync(certFile),
       key: readFileSync(keyFile),

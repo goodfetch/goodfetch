@@ -211,7 +211,7 @@ fn decode_chunked(mut input: &str) -> String {
 /// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
 #[test]
 fn foxhound_mcp_stdio_runs_crawl_records_outcomes_export_and_dataset_query() {
-    const CRAWL_TOOLS_WIRE_BYTES_CEILING: usize = 220_000;
+    const CRAWL_TOOLS_WIRE_BYTES_CEILING: usize = 190_000;
     let env = TestEnv::new();
     let pg = ProvingGround::start(&env, SEED).unwrap();
     write_config(&env, Some(&pg));

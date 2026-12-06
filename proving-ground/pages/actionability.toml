@@ -619,3 +619,32 @@ for (const el of document.querySelectorAll('#items li, #alt-btn')) {
 }
 document.body.dataset.ready = 'true';
 </script></body></html>'''
+
+# Playwright locator constructors, XPath, test-id attributes, and open shadow
+# roots (#3275): exercises getByRole, getByText, getByLabel, getByPlaceholder,
+# getByAltText, getByTitle, getByTestId, exact/case-insensitive matching, XPath,
+# and open shadow root piercing (CSS & getBy* pierce; XPath does not).
+
+[[tasks]]
+name = "locators"
+kind = "act"
+description = "Click the Save Draft button using semantic locators."
+effects = [{ event = "click", target = "save-btn", trusted = true }]
+[tasks.pages]
+"/" = '''<!doctype html><html lang="en"><body style="margin:24px;font:16px/28px sans-serif"><output id="done"></output><h1>Main Title</h1><h2>Sub Section</h2><button id="save-btn" data-testid="save-default" data-qa="save-qa" title="Save changes">Save Draft</button><button id="save-exact" aria-pressed="true">Save</button><button id="hidden-btn" style="display:none">Hidden Action</button><button id="disabled-btn" disabled>Locked Action</button><a id="docs-link" href="#docs">Read Documentation</a><label id="email-label" for="email-input">Email Address</label><input id="email-input" type="email" placeholder="you@example.com"><label>Display Name <input id="name-input" type="text" placeholder="Enter your name"></label><span id="code-lbl">Access Code</span><input id="code-input" aria-labelledby="code-lbl"><input id="search-input" aria-label="Filter items"><label><input id="agree-cb" type="checkbox" checked>I Agree</label><label id="delayed-cb-label" for="delayed-cb">Delayed Option</label><input id="delayed-cb" type="checkbox" disabled><label id="radio-label" for="radio-a">Choice A</label><input id="radio-a" type="radio" name="choice" value="a"><label id="color-label" for="color-select">Favorite Color</label><select id="color-select"><option value="red">Red</option><option value="blue">Blue</option></select><label id="upload-label" for="upload-file">Attach Report</label><input id="upload-file" type="file"><button id="tap-btn">Tap Target</button><output id="tap-log"></output><output id="focus-log"></output><img id="brand-img" alt="Goodfetch Mascot" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="16" height="16"><div id="text-wrap"><span id="text-hello">Hello   World</span><span id="text-hello-sub">Hello World Extra</span></div><div id="shadow-host"></div><div style="height:2000px"></div><button id="below-fold">Below Fold</button><script src="/effects.js"></script><script>
+const root = document.querySelector('#shadow-host').attachShadow({ mode: 'open' });
+root.innerHTML = '<button id="shadow-btn" data-testid="shadow-save" data-qa="shadow-qa" title="Shadow tooltip">Shadow Save</button><label for="shadow-input">Shadow Email</label><input id="shadow-input" placeholder="shadow@example.com"><img id="shadow-img" alt="Shadow Logo" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="16" height="16"><span id="shadow-text">Inside Open Shadow</span>';
+document.querySelector('#save-btn').addEventListener('click', async event => {
+  await post({ event: 'click', target: 'save-btn', trusted: event.isTrusted });
+  done();
+});
+const tapLog = document.querySelector('#tap-log');
+document.querySelector('#tap-btn').addEventListener('touchstart', () => { tapLog.textContent += 'touch:'; });
+document.querySelector('#tap-btn').addEventListener('click', () => { tapLog.textContent += 'click:'; });
+const focusLog = document.querySelector('#focus-log');
+const emailInput = document.querySelector('#email-input');
+emailInput.addEventListener('focus', () => { focusLog.textContent += 'focus:'; });
+emailInput.addEventListener('blur', () => { focusLog.textContent += 'blur:'; });
+setTimeout(() => { document.querySelector('#delayed-cb').disabled = false; }, 120);
+document.body.dataset.ready = 'true';
+</script></body></html>'''

@@ -2,7 +2,7 @@
 // the credits granted and sends `$/events` batches as the engine does: the
 // listener gets its events one at a time, in order, a credit goes back only
 // once it settled, and one that throws is removed, its call cancelled.
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 import type { Listener } from "./handle.ts";
 import type { Stream } from "./client-connection.ts";
 import { subscribe, type Listening } from "./listeners.ts";
@@ -32,6 +32,9 @@ function subscribed<Payload>(event: string, listener: Listener<Payload>) {
     ended: (error) => endings.push(error),
   };
   const subscription = subscribe(open, listening);
+  onTestFinished(() => {
+    subscription.close();
+  });
   return {
     subscription,
     granted,

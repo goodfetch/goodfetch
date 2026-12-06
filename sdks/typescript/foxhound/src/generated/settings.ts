@@ -19,6 +19,9 @@ const SPELLING: Spelling = {
   accounts: ["accounts", {
     enabled: "enabled",
   }],
+  action: ["action", {
+    force: "force",
+  }],
   admission: ["admission", {
     maxRequestsPerMinute: "max_requests_per_minute",
   }],
@@ -358,6 +361,9 @@ const SPELLING: Spelling = {
     hiding: "hiding",
     maxViewers: "max_viewers",
     tier: "tier",
+  }],
+  locator: ["locator", {
+    testIdAttribute: "test_id_attribute",
   }],
   log: ["log", {
     file: ["file", {

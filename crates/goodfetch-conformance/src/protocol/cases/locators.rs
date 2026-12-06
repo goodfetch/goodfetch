@@ -1,0 +1,726 @@
+//! Page API conformance cases for Playwright locator constructors, XPath,
+//! `locator.test_id_attribute` scoping, and open shadow roots (ADR 0085;
+//! spec #576, ticket #3275).
+
+mod actions;
+
+use std::time::{Duration, Instant};
+
+use goodfetch_protocol::journey::TaskId;
+use goodfetch_protocol::page::functions::LOCATOR_EVALUATE_ALL;
+use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_NEW_PAGE};
+use goodfetch_protocol::page::{
+    LOCATOR_CLICK, LOCATOR_COUNT, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, PAGE_GOTO, RUN_NEW_PAGE,
+    SELECTOR_INVALID, SelectorInvalidDetails, TARGET_NOT_UNIQUE, TargetNotUniqueDetails,
+};
+use goodfetch_protocol::result_document::OracleOutcome;
+use serde_json::{Value, json};
+
+use super::{Checks, Site, finish_run, new_page, poll, start_run};
+use crate::EngineTarget;
+use crate::protocol::connection::{Connection, Gone};
+use crate::proving_ground::Submission;
+
+const EFFECT_WAIT: Duration = Duration::from_secs(10);
+
+/// A case of `locators.*`, by its ID in `conformance/page/cases.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Case {
+    ConstructorsMatchLikePlaywright,
+    TestIdAttributeScopedToRunSessionAndPage,
+    OpenShadowRootsAndXpath,
+    SelectorRulesRejectPlaywrightEngines,
+    StrictQuestionsAndNarrowing,
+    WrongKindAndLabelFollowing,
+    ForceAndProvenance,
+    EveryActionThroughGuard,
+}
+
+impl Case {
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "locator-constructors-match-like-playwright" => Self::ConstructorsMatchLikePlaywright,
+            "test-id-attribute-is-scoped-to-run-session-and-page" => {
+                Self::TestIdAttributeScopedToRunSessionAndPage
+            }
+            "css-and-get-by-pierce-open-shadow-roots-while-xpath-does-not" => {
+                Self::OpenShadowRootsAndXpath
+            }
+            "playwright-selector-engines-and-extensions-fail-with-selector-invalid" => {
+                Self::SelectorRulesRejectPlaywrightEngines
+            }
+            "non-waiting-questions-raise-target-not-unique-at-once-and-narrowing-answers" => {
+                Self::StrictQuestionsAndNarrowing
+            }
+            "wrong-kind-targets-raise-target-unsupported-at-once-after-following-label" => {
+                Self::WrongKindAndLabelFollowing
+            }
+            "force-acts-through-cover-keeps-uniqueness-and-marks-provenance-unguarded" => {
+                Self::ForceAndProvenance
+            }
+            "every-locator-action-runs-through-the-guard-on-proving-ground-pages" => {
+                Self::EveryActionThroughGuard
+            }
+            _ => return None,
+        })
+    }
+
+    pub(super) fn run(
+        self,
+        connection: &mut Connection,
+        target: &EngineTarget,
+        site: &Site,
+        checks: &mut Checks,
+    ) -> Result<(), Gone> {
+        match self {
+            Self::ConstructorsMatchLikePlaywright => {
+                constructors_match_like_playwright(connection, site, checks)
+            }
+            Self::TestIdAttributeScopedToRunSessionAndPage => {
+                test_id_attribute_scoping(connection, site, checks)
+            }
+            Self::OpenShadowRootsAndXpath => open_shadow_roots_and_xpath(connection, site, checks),
+            Self::SelectorRulesRejectPlaywrightEngines => {
+                selector_rules_reject_playwright_engines(connection, site, checks)
+            }
+            Self::StrictQuestionsAndNarrowing => {
+                strict_questions_and_narrowing(connection, site, checks)
+            }
+            Self::WrongKindAndLabelFollowing => {
+                actions::wrong_kind_and_label_following(connection, site, checks)
+            }
+            Self::ForceAndProvenance => {
+                actions::force_and_provenance(connection, target, site, checks)
+            }
+            Self::EveryActionThroughGuard => {
+                actions::every_action_through_guard(connection, site, checks)
+            }
+        }
+    }
+}
+
+fn eval_ids(connection: &mut Connection, locator: &Value) -> Result<Vec<String>, Gone> {
+    let answer = connection.call(
+        LOCATOR_EVALUATE_ALL.name,
+        &json!({
+            "locator": locator,
+            "function": "(els) => els.map(el => el.id || el.textContent.trim())",
+            "world": "isolated",
+        }),
+    )?;
+    let list = answer["result"]["value"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Ok(list
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect())
+}
+
+fn goto_locators(
+    connection: &mut Connection,
+    page_id: &Value,
+    url: &str,
+    checks: &mut Checks,
+) -> Result<bool, Gone> {
+    let went = connection.call(PAGE_GOTO.name, &json!({ "page_id": page_id, "url": url }))?;
+    let ok = went["result"]["response"]["status"] == 200;
+    checks.check("`page.goto` loads the locators page", ok);
+    Ok(ok)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single conformance case covering all 7 Playwright locator constructors, XPath, and trusted click"
+)]
+fn constructors_match_like_playwright(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let (task, run_id) = ("actionability/35", "conformance-locators-constructors");
+    let Some(url) = site.start_url(task).map(str::to_owned) else {
+        checks.check(format!("the Proving ground serves `{task}`"), false);
+        return Ok(());
+    };
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "timeout": { "action": 10_000 } }),
+        checks,
+    )?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            let cases: &[(&str, Value, &[&str])] = &[
+                (
+                    "getByRole(button, name: 'save') is case-insensitive substring",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "save" } }),
+                    &["save-btn", "save-exact", "shadow-btn"],
+                ),
+                (
+                    "getByRole(button, name: 'Save', exact: true) matches whole case-sensitively",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "Save", "exact": true } }),
+                    &["save-exact"],
+                ),
+                (
+                    "getByRole(button, name: 'save', exact: true) rejects wrong case",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "save", "exact": true } }),
+                    &[],
+                ),
+                (
+                    "getByRole(button, pressed: true) matches aria-pressed=true",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "pressed": true } }),
+                    &["save-exact"],
+                ),
+                (
+                    "getByRole(button, disabled: true) matches disabled button",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "disabled": true } }),
+                    &["disabled-btn"],
+                ),
+                (
+                    "getByRole excludes hidden elements by default",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "Hidden Action" } }),
+                    &[],
+                ),
+                (
+                    "getByRole includeHidden: true finds hidden elements",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "Hidden Action", "include_hidden": true } }),
+                    &["hidden-btn"],
+                ),
+                (
+                    "getByRole(heading, level: 2) matches h2",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "heading", "level": 2 } }),
+                    &["Sub Section"],
+                ),
+                (
+                    "getByRole(checkbox, checked: true) matches checked checkbox",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "checkbox", "checked": true } }),
+                    &["agree-cb"],
+                ),
+                (
+                    "getByRole(link, name: 'documentation') matches link",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "link", "name": "documentation" } }),
+                    &["docs-link"],
+                ),
+                (
+                    "getByText normalizes whitespace and matches case-insensitively",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "text", "text": "hello world" } }),
+                    &["text-hello", "text-hello-sub"],
+                ),
+                (
+                    "getByText exact: true matches whole normalized text",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "text", "text": "Hello World", "exact": true } }),
+                    &["text-hello"],
+                ),
+                (
+                    "getByLabel matches <label for>",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "label", "text": "email address" } }),
+                    &["email-input"],
+                ),
+                (
+                    "getByLabel matches wrapping <label>",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "label", "text": "Display Name", "exact": true } }),
+                    &["name-input"],
+                ),
+                (
+                    "getByLabel matches aria-labelledby",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "label", "text": "Access Code" } }),
+                    &["code-input"],
+                ),
+                (
+                    "getByLabel matches aria-label",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "label", "text": "filter items" } }),
+                    &["search-input"],
+                ),
+                (
+                    "getByPlaceholder matches case-insensitive substring",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "placeholder", "text": "enter your" } }),
+                    &["name-input"],
+                ),
+                (
+                    "getByAltText matches alt attribute",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "alt_text", "text": "mascot" } }),
+                    &["brand-img"],
+                ),
+                (
+                    "getByTitle matches title attribute",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "title", "text": "save changes" } }),
+                    &["save-btn"],
+                ),
+                (
+                    "getByTestId matches exact data-testid",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-default" } }),
+                    &["save-btn"],
+                ),
+                (
+                    "getByTestId is case-sensitive",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "test_id", "test_id": "SAVE-DEFAULT" } }),
+                    &[],
+                ),
+                (
+                    "XPath // finds light DOM element",
+                    json!({ "page_id": page_id, "selector": "//button[@id='save-btn']" }),
+                    &["save-btn"],
+                ),
+                (
+                    "XPath xpath= prefix finds light DOM element",
+                    json!({ "page_id": page_id, "selector": "xpath=//a[@id='docs-link']" }),
+                    &["docs-link"],
+                ),
+                (
+                    "XPath .. resolves parent from chained locator",
+                    json!({ "page_id": page_id, "selector": "#text-hello", "steps": [{ "kind": "locator", "locator": { "selector": ".." } }] }),
+                    &["text-wrap"],
+                ),
+            ];
+            for (label, locator, expected) in cases {
+                let actual = eval_ids(connection, locator)?;
+                let want: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+                checks.check(format!("{label} (got {actual:?})"), actual == want);
+            }
+
+            let click_id = connection.request(
+                LOCATOR_CLICK.name,
+                &json!({
+                    "locator": {
+                        "page_id": page_id,
+                        "selector": "",
+                        "by": { "kind": "role", "role": "button", "name": "Save Draft", "exact": true }
+                    }
+                }),
+            )?;
+            let clicked = connection.browser_answer(click_id)?.message;
+            checks.check(
+                "clicking via getByRole lands cleanly",
+                clicked.get("result").is_some(),
+            );
+            let task_id = TaskId::try_from(task.to_owned()).expect("valid task id");
+            let verdict = poll::try_until(
+                EFFECT_WAIT,
+                Duration::from_millis(100),
+                || {
+                    site.proving_ground
+                        .judge::<Value>(&Submission {
+                            task: &task_id,
+                            status: "success",
+                            records: &[],
+                        })
+                        .map(|answer| answer.outcome)
+                },
+                |outcome| *outcome == OracleOutcome::Verified,
+            );
+            checks.check(
+                "the oracle verifies the trusted click on `#save-btn`",
+                verdict.ok() == Some(OracleOutcome::Verified),
+            );
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single conformance case checking Run -> Session -> Page scoping and cross-Run isolation"
+)]
+fn test_id_attribute_scoping(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let (task, run_a, run_b) = (
+        "actionability/35",
+        "conformance-testid-scope-a",
+        "conformance-testid-scope-b",
+    );
+    let Some(url) = site.start_url(task).map(str::to_owned) else {
+        checks.check(format!("the Proving ground serves `{task}`"), false);
+        return Ok(());
+    };
+    start_run(
+        connection,
+        site,
+        run_a,
+        &json!({ "locator": { "test_id_attribute": "data-qa" } }),
+        checks,
+    )?;
+    if let Some(run_page) = new_page(connection, run_a, checks)? {
+        let run_page_id = json!(run_page.page_id);
+        if goto_locators(connection, &run_page_id, &url, checks)? {
+            let qa = eval_ids(
+                connection,
+                &json!({ "page_id": run_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-qa" } }),
+            )?;
+            let def = eval_ids(
+                connection,
+                &json!({ "page_id": run_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-default" } }),
+            )?;
+            checks.check(
+                "Run-scoped locator.test_id_attribute=data-qa matches data-qa and not data-testid",
+                qa == vec!["save-btn"] && def.is_empty(),
+            );
+        }
+
+        // Session overrides Run back to data-testid.
+        let session_reply = connection.call(
+            RUN_NEW_SESSION.name,
+            &json!({
+                "run_id": run_a,
+                "settings": { "locator": { "test_id_attribute": "data-testid" } }
+            }),
+        )?;
+        let session_id = session_reply["result"]["session_id"].clone();
+        checks.check(
+            "`run.new_session` opens with overridden test_id_attribute",
+            session_id.is_string(),
+        );
+        if session_id.is_string() {
+            let s_page_reply =
+                connection.call(SESSION_NEW_PAGE.name, &json!({ "session_id": session_id }))?;
+            let s_page_id = s_page_reply["result"]["page_id"].clone();
+            if s_page_id.is_string() && goto_locators(connection, &s_page_id, &url, checks)? {
+                let def = eval_ids(
+                    connection,
+                    &json!({ "page_id": s_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-default" } }),
+                )?;
+                let qa = eval_ids(
+                    connection,
+                    &json!({ "page_id": s_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-qa" } }),
+                )?;
+                checks.check(
+                    "Session-scoped locator.test_id_attribute=data-testid overrides Run",
+                    def == vec!["save-btn"] && qa.is_empty(),
+                );
+
+                // Page overrides Session back to data-qa without affecting sibling page.
+                let p_page_reply = connection.call(
+                    SESSION_NEW_PAGE.name,
+                    &json!({
+                        "session_id": session_id,
+                        "settings": { "locator": { "test_id_attribute": "data-qa" } }
+                    }),
+                )?;
+                let p_page_id = p_page_reply["result"]["page_id"].clone();
+                if p_page_id.is_string() && goto_locators(connection, &p_page_id, &url, checks)? {
+                    let p_qa = eval_ids(
+                        connection,
+                        &json!({ "page_id": p_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-qa" } }),
+                    )?;
+                    let sibling_def = eval_ids(
+                        connection,
+                        &json!({ "page_id": s_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-default" } }),
+                    )?;
+                    checks.check(
+                        "Page-scoped locator.test_id_attribute=data-qa overrides only that page",
+                        p_qa == vec!["save-btn"] && sibling_def == vec!["save-btn"],
+                    );
+                }
+            }
+        }
+    }
+
+    // A second Run with default settings is completely unaffected (no global registry).
+    start_run(connection, site, run_b, &json!({}), checks)?;
+    let b_page_reply = connection.call(RUN_NEW_PAGE.name, &json!({ "run_id": run_b }))?;
+    let b_page_id = b_page_reply["result"]["page_id"].clone();
+    if b_page_id.is_string() && goto_locators(connection, &b_page_id, &url, checks)? {
+        let def = eval_ids(
+            connection,
+            &json!({ "page_id": b_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-default" } }),
+        )?;
+        let qa = eval_ids(
+            connection,
+            &json!({ "page_id": b_page_id, "selector": "", "by": { "kind": "test_id", "test_id": "save-qa" } }),
+        )?;
+        checks.check(
+            "a separate Run keeps default data-testid with no global bleed",
+            def == vec!["save-btn"] && qa.is_empty(),
+        );
+    }
+    finish_run(connection, run_b)?;
+    finish_run(connection, run_a)
+}
+
+fn open_shadow_roots_and_xpath(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let (task, run_id) = ("actionability/35", "conformance-locators-shadow");
+    let Some(url) = site.start_url(task).map(str::to_owned) else {
+        checks.check(format!("the Proving ground serves `{task}`"), false);
+        return Ok(());
+    };
+    start_run(connection, site, run_id, &json!({}), checks)?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            let cases: &[(&str, Value, &[&str])] = &[
+                (
+                    "CSS pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "#shadow-btn" }),
+                    &["shadow-btn"],
+                ),
+                (
+                    "getByRole pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "Shadow Save" } }),
+                    &["shadow-btn"],
+                ),
+                (
+                    "getByText pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "text", "text": "Inside Open Shadow" } }),
+                    &["shadow-text"],
+                ),
+                (
+                    "getByLabel pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "label", "text": "Shadow Email" } }),
+                    &["shadow-input"],
+                ),
+                (
+                    "getByPlaceholder pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "placeholder", "text": "shadow@example.com" } }),
+                    &["shadow-input"],
+                ),
+                (
+                    "getByAltText pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "alt_text", "text": "Shadow Logo" } }),
+                    &["shadow-img"],
+                ),
+                (
+                    "getByTitle pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "title", "text": "Shadow tooltip" } }),
+                    &["shadow-btn"],
+                ),
+                (
+                    "getByTestId pierces open shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "test_id", "test_id": "shadow-save" } }),
+                    &["shadow-btn"],
+                ),
+                (
+                    "XPath // does NOT pierce open shadow root",
+                    json!({ "page_id": page_id, "selector": "//button[@id='shadow-btn']" }),
+                    &[],
+                ),
+                (
+                    "XPath xpath= does NOT pierce open shadow root",
+                    json!({ "page_id": page_id, "selector": "xpath=//span[@id='shadow-text']" }),
+                    &[],
+                ),
+            ];
+            for (label, locator, expected) in cases {
+                let actual = eval_ids(connection, locator)?;
+                let want: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+                checks.check(format!("{label} (got {actual:?})"), actual == want);
+            }
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+fn selector_rules_reject_playwright_engines(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let (task, run_id) = ("actionability/35", "conformance-selector-invalid");
+    let Some(url) = site.start_url(task).map(str::to_owned) else {
+        checks.check(format!("the Proving ground serves `{task}`"), false);
+        return Ok(());
+    };
+    start_run(connection, site, run_id, &json!({}), checks)?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            let rejected: &[(&str, &str)] = &[
+                ("text=Save Draft", "getByText"),
+                ("button:has-text('Save')", "hasText"),
+                ("div >> button", ".locator("),
+                ("role=button[name='Save']", "getByRole"),
+                ("internal:role=button", "getByRole"),
+                ("button:visible", "visible: true"),
+                (":nth-match(button, 1)", "nth("),
+            ];
+            for &(selector, expected_fix) in rejected {
+                let click_reply = connection.call(
+                    LOCATOR_CLICK.name,
+                    &json!({ "locator": { "page_id": page_id, "selector": selector } }),
+                )?;
+                let data = &click_reply["error"]["data"];
+                let details = serde_json::from_value::<SelectorInvalidDetails>(data.clone()).ok();
+                checks.check(
+                    format!(
+                        "`locator.click` rejects `{selector}` with `{}` naming `{expected_fix}`",
+                        SELECTOR_INVALID.name
+                    ),
+                    data["code"] == SELECTOR_INVALID.name
+                        && details.as_ref().is_some_and(|d| {
+                            d.selector == selector && d.fix.contains(expected_fix)
+                        }),
+                );
+            }
+            // Standard CSS `:has()` and `:is()` remain accepted.
+            let accepted = eval_ids(
+                connection,
+                &json!({ "page_id": page_id, "selector": ":is(button#save-btn, a#docs-link)" }),
+            )?;
+            checks.check(
+                "standard CSS `:is()` is accepted",
+                accepted == vec!["save-btn", "docs-link"],
+            );
+            let has_accepted = eval_ids(
+                connection,
+                &json!({ "page_id": page_id, "selector": "div:has(> #text-hello)" }),
+            )?;
+            checks.check(
+                "standard CSS `:has()` is accepted",
+                has_accepted == vec!["text-wrap"],
+            );
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous conformance harness measures wall-clock latency to assert immediate refusal"
+)]
+fn strict_questions_and_narrowing(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let (task, run_id) = ("actionability/34", "conformance-strict-questions");
+    let Some(url) = site.start_url(task).map(str::to_owned) else {
+        checks.check(format!("the Proving ground serves `{task}`"), false);
+        return Ok(());
+    };
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "timeout": { "action": 10_000 } }),
+        checks,
+    )?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            for method in [LOCATOR_IS_VISIBLE.name, LOCATOR_IS_HIDDEN.name] {
+                let started = Instant::now();
+                let reply = connection.call(
+                    method,
+                    &json!({ "locator": { "page_id": page_id, "selector": "#items li" } }),
+                )?;
+                let elapsed = started.elapsed();
+                let data = &reply["error"]["data"];
+                let details = serde_json::from_value::<TargetNotUniqueDetails>(data.clone()).ok();
+                checks.check(
+                    format!(
+                        "`{method}` on ambiguous locator raises `{}` immediately",
+                        TARGET_NOT_UNIQUE.name
+                    ),
+                    data["code"] == TARGET_NOT_UNIQUE.name
+                        && elapsed < Duration::from_secs(3)
+                        && details.as_ref().is_some_and(|d| {
+                            d.matches.len() == 4 && d.elapsed == 0 && d.limit.is_none()
+                        }),
+                );
+            }
+
+            let narrowed: &[(&str, Value, bool, bool)] = &[
+                (
+                    "first() answers visible=true, hidden=false",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "first" }] }),
+                    true,
+                    false,
+                ),
+                (
+                    "last() (#hidden-second) answers visible=false, hidden=true",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "last" }] }),
+                    false,
+                    true,
+                ),
+                (
+                    "nth(1) (#second-a) answers visible=true, hidden=false",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "nth", "index": 1 }] }),
+                    true,
+                    false,
+                ),
+                (
+                    "nth(-1) (#hidden-second) answers visible=false, hidden=true",
+                    json!({ "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "nth", "index": -1 }] }),
+                    false,
+                    true,
+                ),
+                (
+                    "absent locator answers visible=false, hidden=true immediately",
+                    json!({ "page_id": page_id, "selector": "#does-not-exist" }),
+                    false,
+                    true,
+                ),
+            ];
+            for (label, locator, want_visible, want_hidden) in narrowed {
+                let vis =
+                    connection.call(LOCATOR_IS_VISIBLE.name, &json!({ "locator": locator }))?;
+                let hid =
+                    connection.call(LOCATOR_IS_HIDDEN.name, &json!({ "locator": locator }))?;
+                checks.check(
+                    format!("{label} (vis={vis}, hid={hid})"),
+                    vis["result"]["value"] == json!(want_visible)
+                        && hid["result"]["value"] == json!(want_hidden),
+                );
+            }
+
+            check_locator_count(connection, &page_id, checks)?;
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous conformance harness measures wall-clock latency to assert immediate answer"
+)]
+fn check_locator_count(
+    connection: &mut Connection,
+    page_id: &Value,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let started = Instant::now();
+    let ambiguous_count = connection.call(
+        LOCATOR_COUNT.name,
+        &json!({ "locator": { "page_id": page_id, "selector": "#items li" } }),
+    )?;
+    let count_elapsed = started.elapsed();
+    checks.check(
+        format!(
+            "`{}` on ambiguous locator answers 4 immediately without raising `{}` (got {ambiguous_count})",
+            LOCATOR_COUNT.name, TARGET_NOT_UNIQUE.name
+        ),
+        ambiguous_count["result"]["count"] == json!(4) && count_elapsed < Duration::from_secs(3),
+    );
+    let absent_count = connection.call(
+        LOCATOR_COUNT.name,
+        &json!({ "locator": { "page_id": page_id, "selector": "#does-not-exist" } }),
+    )?;
+    checks.check(
+        format!(
+            "`{}` on absent locator answers 0 immediately (got {absent_count})",
+            LOCATOR_COUNT.name
+        ),
+        absent_count["result"]["count"] == json!(0),
+    );
+    let narrowed_count = connection.call(
+        LOCATOR_COUNT.name,
+        &json!({ "locator": { "page_id": page_id, "selector": "#items li", "steps": [{ "kind": "first" }] } }),
+    )?;
+    checks.check(
+        format!(
+            "`{}` on narrowed first() locator answers 1 (got {narrowed_count})",
+            LOCATOR_COUNT.name
+        ),
+        narrowed_count["result"]["count"] == json!(1),
+    );
+    Ok(())
+}

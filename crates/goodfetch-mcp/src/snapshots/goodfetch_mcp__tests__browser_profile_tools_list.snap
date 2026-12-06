@@ -20,8 +20,72 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
       "readOnlyHint": false
     },
     "input_schema_type": "object",
+    "name": "locator_blur",
+    "operation": "locator.blur"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_check",
+    "operation": "locator.check"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_clear",
+    "operation": "locator.clear"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
     "name": "locator_click",
     "operation": "locator.click"
+  },
+  {
+    "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "locator_count",
+    "operation": "locator.count"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_dblclick",
+    "operation": "locator.dblclick"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_drag_to",
+    "operation": "locator.drag_to"
   },
   {
     "annotations": {
@@ -42,8 +106,136 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
       "readOnlyHint": false
     },
     "input_schema_type": "object",
+    "name": "locator_focus",
+    "operation": "locator.focus"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_hover",
+    "operation": "locator.hover"
+  },
+  {
+    "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "locator_is_hidden",
+    "operation": "locator.is_hidden"
+  },
+  {
+    "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "locator_is_visible",
+    "operation": "locator.is_visible"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
     "name": "locator_press",
     "operation": "locator.press"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_press_sequentially",
+    "operation": "locator.press_sequentially"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_scroll_into_view_if_needed",
+    "operation": "locator.scroll_into_view_if_needed"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_select_option",
+    "operation": "locator.select_option"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_select_text",
+    "operation": "locator.select_text"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_set_checked",
+    "operation": "locator.set_checked"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_set_input_files",
+    "operation": "locator.set_input_files"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_tap",
+    "operation": "locator.tap"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "input_schema_type": "object",
+    "name": "locator_uncheck",
+    "operation": "locator.uncheck"
   },
   {
     "annotations": {

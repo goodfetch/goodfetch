@@ -5,7 +5,7 @@
 // `hello` included, and on a step left unused.
 import { MessageChannel } from "node:worker_threads";
 import { playScript, test } from "@goodfetch/test-support";
-import { describe, expect, vi } from "vitest";
+import { describe, expect, onTestFinished, vi } from "vitest";
 import { startAndFinish } from "../tests/programs/tracer.ts";
 import { EngineExitedError, NotInProductError } from "@goodfetch/collie-client";
 import { pageOf } from "@goodfetch/collie-client/runtime";
@@ -295,6 +295,7 @@ function cappingEngine(
     index: number,
   ): Promise<{ readonly id: unknown; readonly method: unknown; readonly params: unknown }>;
   answer(id: unknown, result: unknown): void;
+  close(): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -308,11 +309,20 @@ function cappingEngine(
     }) => void;
   }[] = [];
   let replies: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let closed = false;
+  const closeReplies = (): void => {
+    if (closed) return;
+    closed = true;
+    replies?.close();
+  };
   const reply = (id: unknown, result: unknown): void =>
     replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
       replies = controller;
+    },
+    cancel() {
+      closed = true;
     },
   });
   const writable = new WritableStream<Uint8Array>({
@@ -347,6 +357,8 @@ function cappingEngine(
         }
       }
     },
+    close: closeReplies,
+    abort: closeReplies,
   });
   const callAt = (
     index: number,
@@ -357,7 +369,7 @@ function cappingEngine(
       waiting.push({ index, resolve });
     });
   };
-  return { transport: { readable, writable }, calls, callAt, answer: reply };
+  return { transport: { readable, writable }, calls, callAt, answer: reply, close: closeReplies };
 }
 
 /** Answers with `result` the call `engine` reads in place `index`, once it is sent. */
@@ -374,6 +386,7 @@ describe("a Connection whose engine caps its calls in flight", () => {
   test("starts 300 calls at once and gets every answer, at most the cap in flight, the rest sent in order", async () => {
     const engine = cappingEngine(256);
     const collie = await connectOver(engine.transport);
+    onTestFinished(() => collie.close());
     const calls = Array.from({ length: 300 }, () => collie.call("run.list", {}));
     await new Promise((resolve) => setImmediate(resolve));
     const sentAtOnce = engine.calls.length;
@@ -396,6 +409,7 @@ describe("a Connection whose engine caps its calls in flight", () => {
     async () => {
       const engine = cappingEngine(1);
       const collie = await connectOver(engine.transport);
+      onTestFinished(() => collie.close());
       const holding = collie.call("run.list", {});
 
       const error = await failure(collie.call("run.list", {}, { timeout: 5 }));
@@ -417,6 +431,10 @@ describe("a Connection whose engine caps its calls in flight", () => {
     async () => {
       const engine = cappingEngine(1);
       const collie = await connectOver(engine.transport);
+      onTestFinished(async () => {
+        engine.close();
+        await collie.close().catch(() => undefined);
+      });
       const starting = collie.start();
       await answerCall(engine, 0, {
         run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
@@ -448,6 +466,10 @@ describe("a Connection whose engine caps its calls in flight", () => {
       const navigation = { key: "timeout.navigation", value: 5, layer: "user_configuration" };
       const engine = cappingEngine(1, [navigation]);
       const collie = await connectOver(engine.transport);
+      onTestFinished(async () => {
+        engine.close();
+        await collie.close().catch(() => undefined);
+      });
       const starting = collie.start();
       await answerCall(engine, 0, {
         run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
@@ -477,6 +499,10 @@ describe("handler pages", () => {
   test("attaches the attempt pair to session.new_page opened from a handler page's session", async () => {
     const engine = cappingEngine(4, []);
     const collie = await connectOver(engine.transport);
+    onTestFinished(async () => {
+      engine.close();
+      await collie.close().catch(() => undefined);
+    });
     const starting = collie.start();
     await answerCall(engine, 0, {
       run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
@@ -532,6 +558,8 @@ function afterHello(
       greeted = true;
       return engine.write(bytes);
     },
+    close: () => engine.close(),
+    abort: (reason) => engine.abort(reason),
   });
   return { readable: played.transport.readable, writable };
 }
@@ -564,10 +592,14 @@ describe("a Connection whose settings set bounds of its own", () => {
         settings: { connection: { maxPendingCalls: 1 } },
       });
       let earlier = "waiting";
-      collie.start().then(
+      const first = collie.start().then(
         () => (earlier = "answered"),
         () => (earlier = "refused"),
       );
+      onTestFinished(async () => {
+        await collie.close();
+        await first;
+      });
 
       const error = await failure(collie.start());
       await new Promise((resolve) => setImmediate(resolve));
@@ -585,11 +617,17 @@ describe("a Connection whose settings set bounds of its own", () => {
     { tags: ["error:connection_overloaded", "setting:connection.max_queued_write_bytes"] },
     async () => {
       const played = playScript("connect/bound-queued-write-bytes-set.json");
-      const transport = afterHello(played, () => new Promise<void>(() => {}));
+      const { promise: pendingWrite, resolve: releaseWrite } = Promise.withResolvers<void>();
+      const transport = afterHello(played, () => pendingWrite);
       const collie = await connectOver(transport, {
         settings: { connection: { maxQueuedWriteBytes: 1 } },
       });
-      void collie.start();
+      const first = collie.start().catch(() => undefined);
+      onTestFinished(async () => {
+        releaseWrite();
+        await collie.close();
+        await first;
+      });
 
       const error = await failure(collie.start());
 
@@ -644,9 +682,14 @@ describe("connect() aborted before its hello is answered", () => {
   });
 
   test("fails with the signal's reason though its hello is never written", async () => {
+    const { promise: pendingWrite, resolve: releaseWrite } = Promise.withResolvers<void>();
+    onTestFinished(async () => {
+      releaseWrite();
+      await new Promise((resolve) => setImmediate(resolve));
+    });
     const transport = {
       readable: new ReadableStream<Uint8Array>(),
-      writable: new WritableStream<Uint8Array>({ write: () => new Promise<void>(() => {}) }),
+      writable: new WritableStream<Uint8Array>({ write: () => pendingWrite }),
     };
     const aborting = new AbortController();
     const reason = new Error("the program gave up");

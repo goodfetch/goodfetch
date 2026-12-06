@@ -13,7 +13,7 @@ from typing_extensions import deprecated
 from goodfetch_collie_client.caller import AsyncCaller, Caller, result_of
 from goodfetch_collie_client.markers import warn_deprecated, warn_deprecated_settings, warn_experimental
 
-from .models import Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
+from .models import Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorActionParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
 from .settings import DEPRECATED_SETTINGS
 
 
@@ -338,6 +338,30 @@ class AsyncCollieOperations:
         warn_experimental("key_value_store.set_bytes")
         return result_of(KeyValueStoreSet, await self._caller.call("key_value_store.set_bytes", params))
 
+    async def locator_blur(self, params: LocatorActionParams) -> Acted:
+        """Blurs the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.blur")
+        return result_of(Acted, await self._caller.call("locator.blur", params))
+
+    async def locator_check(self, params: ForceLocatorParams) -> Acted:
+        """Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.check")
+        return result_of(Acted, await self._caller.call("locator.check", params))
+
+    async def locator_clear(self, params: ForceLocatorParams) -> Acted:
+        """Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.clear")
+        return result_of(Acted, await self._caller.call("locator.clear", params))
+
     async def locator_click(self, params: ClickParams) -> Acted:
         """Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
@@ -345,6 +369,30 @@ class AsyncCollieOperations:
         """
         warn_experimental("locator.click")
         return result_of(Acted, await self._caller.call("locator.click", params))
+
+    async def locator_count(self, params: LocatorQueryParams) -> Counted:
+        """Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.count")
+        return result_of(Counted, await self._caller.call("locator.count", params))
+
+    async def locator_dblclick(self, params: DblclickParams) -> Acted:
+        """Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.dblclick")
+        return result_of(Acted, await self._caller.call("locator.dblclick", params))
+
+    async def locator_drag_to(self, params: DragToParams) -> Acted:
+        """Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.drag_to")
+        return result_of(Acted, await self._caller.call("locator.drag_to", params))
 
     async def locator_evaluate_all(self, params: LocatorEvaluateAllParams) -> Evaluated:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
@@ -362,6 +410,38 @@ class AsyncCollieOperations:
         warn_experimental("locator.fill")
         return result_of(Acted, await self._caller.call("locator.fill", params))
 
+    async def locator_focus(self, params: LocatorActionParams) -> Acted:
+        """Focuses the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.focus")
+        return result_of(Acted, await self._caller.call("locator.focus", params))
+
+    async def locator_hover(self, params: ForceLocatorParams) -> Acted:
+        """Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.hover")
+        return result_of(Acted, await self._caller.call("locator.hover", params))
+
+    async def locator_is_hidden(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(LocatorBool, await self._caller.call("locator.is_hidden", params))
+
+    async def locator_is_visible(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(LocatorBool, await self._caller.call("locator.is_visible", params))
+
     async def locator_press(self, params: PressParams) -> Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
@@ -370,6 +450,14 @@ class AsyncCollieOperations:
         warn_experimental("locator.press")
         return result_of(Acted, await self._caller.call("locator.press", params))
 
+    async def locator_press_sequentially(self, params: PressSequentiallyParams) -> Acted:
+        """Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.press_sequentially")
+        return result_of(Acted, await self._caller.call("locator.press_sequentially", params))
+
     async def locator_scroll_collect(self, params: LocatorScrollCollectParams) -> ScrollCollected:
         """Reads a virtualized or infinite list whole: at each step a page function, called with each element the locator matches and its one JSON argument, in the isolated world unless `world` says otherwise, answers the element's `{ key, value }` or `null` to skip it, and each new key's value is kept in first-seen order, a duplicate key keeping its first. Then the last match is scrolled into view, a gesture through the guard, and the step waits up to `step_wait` for an element with a new key. It ends `end_of_list` after `idle_steps` steps in a row without one, or `max_rows` once it kept that many rows, and answers the rows, how it ended and the rows the list declares through `aria-rowcount` or its items' `aria-setsize` (`unknown` for `-1`, `null` for none). Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded` whose `observed` gives the rows kept and the last key; a guard refusal stops it with the guard's code, and an exception thrown in the page raises `page_function_failed`. No other read scrolls.
 
@@ -377,6 +465,62 @@ class AsyncCollieOperations:
         """
         warn_experimental("locator.scroll_collect")
         return result_of(ScrollCollected, await self._caller.call("locator.scroll_collect", params))
+
+    async def locator_scroll_into_view_if_needed(self, params: LocatorActionParams) -> Acted:
+        """Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.scroll_into_view_if_needed")
+        return result_of(Acted, await self._caller.call("locator.scroll_into_view_if_needed", params))
+
+    async def locator_select_option(self, params: SelectOptionParams) -> SelectedOptions:
+        """Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_option")
+        return result_of(SelectedOptions, await self._caller.call("locator.select_option", params))
+
+    async def locator_select_text(self, params: ForceLocatorParams) -> Acted:
+        """Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_text")
+        return result_of(Acted, await self._caller.call("locator.select_text", params))
+
+    async def locator_set_checked(self, params: SetCheckedParams) -> Acted:
+        """Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_checked")
+        return result_of(Acted, await self._caller.call("locator.set_checked", params))
+
+    async def locator_set_input_files(self, params: SetInputFilesParams) -> Acted:
+        """Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_input_files")
+        return result_of(Acted, await self._caller.call("locator.set_input_files", params))
+
+    async def locator_tap(self, params: ForceLocatorParams) -> Acted:
+        """Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.tap")
+        return result_of(Acted, await self._caller.call("locator.tap", params))
+
+    async def locator_uncheck(self, params: ForceLocatorParams) -> Acted:
+        """Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.uncheck")
+        return result_of(Acted, await self._caller.call("locator.uncheck", params))
 
     async def locator_wait_for(self, params: LocatorWaitForParams) -> Reached:
         """Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
@@ -1462,6 +1606,30 @@ class CollieOperations:
         warn_experimental("key_value_store.set_bytes")
         return result_of(KeyValueStoreSet, self._caller.call("key_value_store.set_bytes", params))
 
+    def locator_blur(self, params: LocatorActionParams) -> Acted:
+        """Blurs the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.blur")
+        return result_of(Acted, self._caller.call("locator.blur", params))
+
+    def locator_check(self, params: ForceLocatorParams) -> Acted:
+        """Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.check")
+        return result_of(Acted, self._caller.call("locator.check", params))
+
+    def locator_clear(self, params: ForceLocatorParams) -> Acted:
+        """Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.clear")
+        return result_of(Acted, self._caller.call("locator.clear", params))
+
     def locator_click(self, params: ClickParams) -> Acted:
         """Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
@@ -1469,6 +1637,30 @@ class CollieOperations:
         """
         warn_experimental("locator.click")
         return result_of(Acted, self._caller.call("locator.click", params))
+
+    def locator_count(self, params: LocatorQueryParams) -> Counted:
+        """Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.count")
+        return result_of(Counted, self._caller.call("locator.count", params))
+
+    def locator_dblclick(self, params: DblclickParams) -> Acted:
+        """Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.dblclick")
+        return result_of(Acted, self._caller.call("locator.dblclick", params))
+
+    def locator_drag_to(self, params: DragToParams) -> Acted:
+        """Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.drag_to")
+        return result_of(Acted, self._caller.call("locator.drag_to", params))
 
     def locator_evaluate_all(self, params: LocatorEvaluateAllParams) -> Evaluated:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
@@ -1486,6 +1678,38 @@ class CollieOperations:
         warn_experimental("locator.fill")
         return result_of(Acted, self._caller.call("locator.fill", params))
 
+    def locator_focus(self, params: LocatorActionParams) -> Acted:
+        """Focuses the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.focus")
+        return result_of(Acted, self._caller.call("locator.focus", params))
+
+    def locator_hover(self, params: ForceLocatorParams) -> Acted:
+        """Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.hover")
+        return result_of(Acted, self._caller.call("locator.hover", params))
+
+    def locator_is_hidden(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(LocatorBool, self._caller.call("locator.is_hidden", params))
+
+    def locator_is_visible(self, params: LocatorQueryParams) -> LocatorBool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(LocatorBool, self._caller.call("locator.is_visible", params))
+
     def locator_press(self, params: PressParams) -> Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
@@ -1494,6 +1718,14 @@ class CollieOperations:
         warn_experimental("locator.press")
         return result_of(Acted, self._caller.call("locator.press", params))
 
+    def locator_press_sequentially(self, params: PressSequentiallyParams) -> Acted:
+        """Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.press_sequentially")
+        return result_of(Acted, self._caller.call("locator.press_sequentially", params))
+
     def locator_scroll_collect(self, params: LocatorScrollCollectParams) -> ScrollCollected:
         """Reads a virtualized or infinite list whole: at each step a page function, called with each element the locator matches and its one JSON argument, in the isolated world unless `world` says otherwise, answers the element's `{ key, value }` or `null` to skip it, and each new key's value is kept in first-seen order, a duplicate key keeping its first. Then the last match is scrolled into view, a gesture through the guard, and the step waits up to `step_wait` for an element with a new key. It ends `end_of_list` after `idle_steps` steps in a row without one, or `max_rows` once it kept that many rows, and answers the rows, how it ended and the rows the list declares through `aria-rowcount` or its items' `aria-setsize` (`unknown` for `-1`, `null` for none). Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded` whose `observed` gives the rows kept and the last key; a guard refusal stops it with the guard's code, and an exception thrown in the page raises `page_function_failed`. No other read scrolls.
 
@@ -1501,6 +1733,62 @@ class CollieOperations:
         """
         warn_experimental("locator.scroll_collect")
         return result_of(ScrollCollected, self._caller.call("locator.scroll_collect", params))
+
+    def locator_scroll_into_view_if_needed(self, params: LocatorActionParams) -> Acted:
+        """Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.scroll_into_view_if_needed")
+        return result_of(Acted, self._caller.call("locator.scroll_into_view_if_needed", params))
+
+    def locator_select_option(self, params: SelectOptionParams) -> SelectedOptions:
+        """Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_option")
+        return result_of(SelectedOptions, self._caller.call("locator.select_option", params))
+
+    def locator_select_text(self, params: ForceLocatorParams) -> Acted:
+        """Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_text")
+        return result_of(Acted, self._caller.call("locator.select_text", params))
+
+    def locator_set_checked(self, params: SetCheckedParams) -> Acted:
+        """Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_checked")
+        return result_of(Acted, self._caller.call("locator.set_checked", params))
+
+    def locator_set_input_files(self, params: SetInputFilesParams) -> Acted:
+        """Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_input_files")
+        return result_of(Acted, self._caller.call("locator.set_input_files", params))
+
+    def locator_tap(self, params: ForceLocatorParams) -> Acted:
+        """Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.tap")
+        return result_of(Acted, self._caller.call("locator.tap", params))
+
+    def locator_uncheck(self, params: ForceLocatorParams) -> Acted:
+        """Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.uncheck")
+        return result_of(Acted, self._caller.call("locator.uncheck", params))
 
     def locator_wait_for(self, params: LocatorWaitForParams) -> Reached:
         """Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
@@ -2301,11 +2589,29 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "key_value_store.keys",
     "key_value_store.set",
     "key_value_store.set_bytes",
+    "locator.blur",
+    "locator.check",
+    "locator.clear",
     "locator.click",
+    "locator.count",
+    "locator.dblclick",
+    "locator.drag_to",
     "locator.evaluate_all",
     "locator.fill",
+    "locator.focus",
+    "locator.hover",
+    "locator.is_hidden",
+    "locator.is_visible",
     "locator.press",
+    "locator.press_sequentially",
     "locator.scroll_collect",
+    "locator.scroll_into_view_if_needed",
+    "locator.select_option",
+    "locator.select_text",
+    "locator.set_checked",
+    "locator.set_input_files",
+    "locator.tap",
+    "locator.uncheck",
     "locator.wait_for",
     "locator.wait_for_count",
     "locator.wait_for_function",
@@ -2451,11 +2757,29 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "key_value_store.keys": "read",
     "key_value_store.set": "idempotent_write",
     "key_value_store.set_bytes": "idempotent_write",
+    "locator.blur": "effect",
+    "locator.check": "effect",
+    "locator.clear": "effect",
     "locator.click": "effect",
+    "locator.count": "read",
+    "locator.dblclick": "effect",
+    "locator.drag_to": "effect",
     "locator.evaluate_all": "effect",
     "locator.fill": "effect",
+    "locator.focus": "effect",
+    "locator.hover": "effect",
+    "locator.is_hidden": "read",
+    "locator.is_visible": "read",
     "locator.press": "effect",
+    "locator.press_sequentially": "effect",
     "locator.scroll_collect": "effect",
+    "locator.scroll_into_view_if_needed": "effect",
+    "locator.select_option": "effect",
+    "locator.select_text": "effect",
+    "locator.set_checked": "effect",
+    "locator.set_input_files": "effect",
+    "locator.tap": "effect",
+    "locator.uncheck": "effect",
     "locator.wait_for": "read",
     "locator.wait_for_count": "read",
     "locator.wait_for_function": "effect",

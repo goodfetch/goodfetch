@@ -53,6 +53,7 @@ from goodfetch_collie_client.effect import (
     EffectSourceUnknown,
 )
 from goodfetch_collie_client.engine_choice import EngineChoice, RemoteDaemon
+from goodfetch_collie_client.generated.closed_values import AriaRoleName
 from goodfetch_collie_client.generated.errors import (
     AddressFamilyUnavailableError,
     ArtifactDownloadFailedError,
@@ -240,6 +241,7 @@ from goodfetch_collie_client.generated.errors import (
     SecretProviderNotSharedError,
     SecretUnavailableError,
     SecretUnboundError,
+    SelectorInvalidError,
     SessionBoundToMachineError,
     SessionExportOpenFailedError,
     SessionNotSavableError,
@@ -252,6 +254,7 @@ from goodfetch_collie_client.generated.errors import (
     SitePreferencesRefusedError,
     SkillInstallRefusedError,
     TargetNotUniqueError,
+    TargetUnsupportedError,
     TooManyCallsError,
     TooManyRedirectsError,
     UnavailableError,
@@ -259,7 +262,14 @@ from goodfetch_collie_client.generated.errors import (
     ValueInvalidError,
     WebhookInvalidError,
 )
+from goodfetch_collie_client.generated.handles import (
+    AsyncLocator,
+    AsyncPage,
+    Locator,
+    Page,
+)
 from goodfetch_collie_client.generated.models import (
+    AriaRole,
     BrowserLaunchParams,
     BrowserLaunchResult,
     ChallengeSolveParams,
@@ -359,6 +369,7 @@ from goodfetch_collie_client.key_value_store import (
     StoredBytes,
 )
 from goodfetch_collie_client.limits import Limits, Money, Prices
+from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
 from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run import AsyncRun, Run
@@ -379,8 +390,10 @@ from goodfetch_collie_client.schedules import (
 from goodfetch_collie_client.schema import JSONSchema
 from goodfetch_collie_client.secrets import (
     AsyncSecretResolver,
+    SecretPlaceholder,
     SecretRequest,
     SecretResolver,
+    secret,
 )
 from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 from goodfetch_collie_client.webhook import verify_webhook
@@ -391,6 +404,8 @@ __all__ = [
     "AIWorkResult",
     "AddressFamilyUnavailableError",
     "AgentTarget",
+    "AriaRole",
+    "AriaRoleName",
     "ArtifactDownloadFailedError",
     "ArtifactUnavailableOfflineError",
     "AsyncBrowserHandler",
@@ -404,8 +419,10 @@ __all__ = [
     "AsyncIdentities",
     "AsyncKeyValueStore",
     "AsyncKeyValueStoreView",
+    "AsyncLocator",
     "AsyncModelHandler",
     "AsyncNotificationHandler",
+    "AsyncPage",
     "AsyncProxyHandler",
     "AsyncResponse",
     "AsyncRun",
@@ -549,6 +566,7 @@ __all__ = [
     "ListenerFailedError",
     "LiveViewViewerLimitError",
     "LocalAddressUnavailableError",
+    "Locator",
     "LoggedOutError",
     "ModelCompleteParams",
     "ModelCompleteResult",
@@ -572,6 +590,7 @@ __all__ = [
     "NotificationPayload",
     "NotificationSendParams",
     "NotificationSendResult",
+    "Page",
     "PageCheckFailedError",
     "PageCrashedError",
     "PageError",
@@ -692,6 +711,7 @@ __all__ = [
     "SecretHandler",
     "SecretHandlerFailedError",
     "SecretInputRefusedError",
+    "SecretPlaceholder",
     "SecretProviderNotSharedError",
     "SecretRequest",
     "SecretResolveParams",
@@ -699,6 +719,7 @@ __all__ = [
     "SecretResolver",
     "SecretUnavailableError",
     "SecretUnboundError",
+    "SelectorInvalidError",
     "Sequence",
     "SessionBoundToMachineError",
     "SessionExportOpenFailedError",
@@ -721,6 +742,8 @@ __all__ = [
     "StoredBytes",
     "Subscription",
     "TargetNotUniqueError",
+    "TargetUnsupportedError",
+    "TextMatch",
     "TooManyCallsError",
     "TooManyRedirectsError",
     "TraceSaved",
@@ -728,5 +751,6 @@ __all__ = [
     "UpgradeSourceUnsupportedError",
     "ValueInvalidError",
     "WebhookInvalidError",
+    "secret",
     "verify_webhook",
 ]

@@ -686,9 +686,13 @@ impl Serialize for RuleSelectors<'_> {
 #[derive(Serialize)]
 struct HiddenByArg<'a> {
     selector: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a goodfetch_protocol::page::LocatorBy>,
     #[serde(skip_serializing_if = "<[LocatorStep]>::is_empty")]
     steps: &'a [LocatorStep],
     rules: RuleSelectors<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_id_attribute: Option<&'a str>,
 }
 
 impl Hidden<'_> {
@@ -702,6 +706,7 @@ impl Hidden<'_> {
         &self,
         turn: &mut Turn,
         locator: LocatorRef<'_>,
+        test_id_attribute: &str,
         form: Form,
         operation: &str,
     ) -> Result<bool, Unanswered> {
@@ -718,13 +723,18 @@ impl Hidden<'_> {
         // `CSS.createStyleSheet` are invisible to `document.styleSheets`), and
         // they are streamed directly from the cached `Arc` slices with zero
         // copies (case C3-3).
+        let test_id_attribute = (test_id_attribute
+            != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
+            .then_some(test_id_attribute);
         let arg = HiddenByArg {
             selector: locator.selector,
+            by: locator.by,
             steps: locator.steps,
             rules: RuleSelectors {
                 live: &live,
                 runner: &runner,
             },
+            test_id_attribute,
         };
         let hiding: Vec<String> = turn
             .call_if_readable(&HIDDEN_BY_SCRIPT, &arg)
@@ -733,7 +743,7 @@ impl Hidden<'_> {
         if hiding.is_empty() {
             return Ok(false);
         }
-        let target = if locator.steps.is_empty() {
+        let target = if locator.by.is_none() && locator.steps.is_empty() {
             locator.selector.to_owned()
         } else {
             locator::render(form, locator, None)
@@ -965,7 +975,13 @@ mod tests {
                 let lifted = drive(
                     &mut played,
                     &mut sheet_writes,
-                    hidden.lift(&mut turn, target, Form::Rust, "locator.click"),
+                    hidden.lift(
+                        &mut turn,
+                        target,
+                        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                        Form::Rust,
+                        "locator.click",
+                    ),
                 )
                 .await;
                 assert!(matches!(lifted, Ok(true)));

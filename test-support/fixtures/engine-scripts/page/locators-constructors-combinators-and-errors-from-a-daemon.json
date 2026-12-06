@@ -1,0 +1,300 @@
+{
+  "description": "TypeScript Collie SDK (daemon): semantic locator constructors, combinators, `fill(secret(...))`, `count`/`all`/`isVisible`, and typed `target_not_unique`, `target_unsupported` and `selector_invalid` errors (`locators-constructors-combinators-and-errors`, issue 1237).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "token": "scripted-daemon-token",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    { "expect": { "method": "run.start", "params": {} } },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_page",
+        "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "page_id": "page-1",
+          "session_id": "session-1"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.click",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": {
+              "kind": "role",
+              "role": "button",
+              "name": { "pattern": "save", "flags": "i" },
+              "exact": true,
+              "disabled": false
+            },
+            "steps": [
+              {
+                "kind": "filter",
+                "has_text": "Save",
+                "has_not_text": { "pattern": "draft", "flags": "i" },
+                "has": { "by": { "kind": "test_id", "test_id": "icon" } },
+                "has_not": { "selector": ".spinner" },
+                "visible": true
+              },
+              {
+                "kind": "and",
+                "locator": { "by": { "kind": "title", "text": "Save changes" } }
+              },
+              {
+                "kind": "or",
+                "locator": { "by": { "kind": "text", "text": "Submit", "exact": true } }
+              },
+              { "kind": "first" },
+              { "kind": "last" },
+              { "kind": "nth", "index": 0 }
+            ]
+          }
+        }
+      }
+    },
+    { "reply": { "result": {} } },
+    {
+      "expect": {
+        "method": "locator.fill",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": { "kind": "label", "text": "Password", "exact": true }
+          },
+          "value": "",
+          "secret": "account_password"
+        }
+      }
+    },
+    { "reply": { "result": {} } },
+    {
+      "expect": {
+        "method": "locator.is_visible",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": { "kind": "placeholder", "text": "Search" },
+            "steps": [
+              {
+                "kind": "or",
+                "locator": { "by": { "kind": "alt_text", "text": "Logo" } }
+              }
+            ]
+          }
+        }
+      }
+    },
+    { "reply": { "result": { "value": true } } },
+    {
+      "expect": {
+        "method": "locator.count",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": { "kind": "test_id", "test_id": "item" }
+          }
+        }
+      }
+    },
+    { "reply": { "result": { "count": 2 } } },
+    {
+      "expect": {
+        "method": "locator.count",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": { "kind": "test_id", "test_id": "item" }
+          }
+        }
+      }
+    },
+    { "reply": { "result": { "count": 2 } } },
+    {
+      "expect": {
+        "method": "locator.click",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "",
+            "by": { "kind": "test_id", "test_id": "item" },
+            "steps": [{ "kind": "nth", "index": 1 }]
+          }
+        }
+      }
+    },
+    { "reply": { "result": {} } },
+    {
+      "expect": {
+        "method": "locator.is_visible",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "#items li"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "page.locator('#items li') matched 2 elements: <li id=\"first\">First</li> (page.locator('#items li').nth(0)), <li id=\"second\">Second</li> (page.locator('#items li').nth(1)). Make the locator match one element, or narrow it with `first()`, `last()`, or `nth()`.",
+          "data": {
+            "code": "target_not_unique",
+            "retryable": false,
+            "operation": "locator.is_visible",
+            "call_id": "call-7",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "target": "page.locator('#items li')",
+            "matches": [
+              {
+                "element": "<li id=\"first\">First</li>",
+                "locator": "page.locator('#items li').nth(0)"
+              },
+              {
+                "element": "<li id=\"second\">Second</li>",
+                "locator": "page.locator('#items li').nth(1)"
+              }
+            ],
+            "elapsed": 0,
+            "fix": "Narrow the locator to one element, such as with one of the locators `matches` names"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.fill",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "#text-wrap"
+          },
+          "value": "hello"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "`locator.fill` accepts <input>, <textarea>, or [contenteditable], found <div id=\"text-wrap\">Hello</div>",
+          "data": {
+            "code": "target_unsupported",
+            "retryable": false,
+            "operation": "locator.fill",
+            "call_id": "call-8",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "action": "locator.fill",
+            "accepts": "<input>, <textarea>, or [contenteditable]",
+            "found": "<div id=\"text-wrap\">Hello</div>",
+            "fix": "Target an element that `locator.fill` accepts"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.click",
+        "params": {
+          "locator": {
+            "page_id": "page-1",
+            "selector": "text=Save"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "selector `text=Save` is not accepted: Playwright selector engines (`text=`) are not accepted by `locator()`. Use `getByText` instead",
+          "data": {
+            "code": "selector_invalid",
+            "retryable": false,
+            "operation": "locator.click",
+            "call_id": "call-9",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "selector": "text=Save",
+            "reason": "Playwright selector engines (`text=`) are not accepted by `locator()`",
+            "fix": "Use `getByText` instead"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": { "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc" }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

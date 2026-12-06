@@ -4,8 +4,8 @@
 // the JSON-RPC error reply.
 import { describe, expect, test } from "vitest";
 import { replyOfError } from "./errors.ts";
-import { SecretUnavailableError } from "./generated/errors.ts";
-import { serveSecretResolver, type SecretRequest } from "./secrets.ts";
+import { PageValueInvalidError, SecretUnavailableError } from "./generated/errors.ts";
+import { SecretPlaceholder, secret, serveSecretResolver, type SecretRequest } from "./secrets.ts";
 
 const CANARY = "gf-canary-secret-value-9f8e7d6c";
 
@@ -112,5 +112,30 @@ describe("serveSecretResolver", () => {
     const reply = replyOfError(caught);
     expect(reply.data["failure"]).toBe("resolver_failed");
     expect(JSON.stringify(reply)).not.toContain(CANARY);
+  });
+});
+
+describe("secret()", () => {
+  test("constructs a SecretPlaceholder holding its name", () => {
+    const placeholder = secret("shop_password");
+    expect(placeholder).toBeInstanceOf(SecretPlaceholder);
+    expect(placeholder.name).toBe("shop_password");
+  });
+
+  test("refuses JSON serialization with PageValueInvalidError", () => {
+    for (const value of [secret("shop_password"), { pw: secret("shop_password") }]) {
+      let caught: unknown;
+      try {
+        JSON.stringify(value);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(PageValueInvalidError);
+      if (!(caught instanceof PageValueInvalidError)) {
+        throw new Error("expected PageValueInvalidError");
+      }
+      expect(caught.code).toBe("page_value_invalid");
+      expect(caught.typedDetails?.kind).toBe("object");
+    }
   });
 });

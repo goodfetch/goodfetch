@@ -67,9 +67,25 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
         | "page.cookies"
         | "page.storage"
         | "locator.input_value" => Some(PluginAction::PageScript),
-        "locator.click" | "locator.fill" | "locator.press" | "locator.submit" => {
-            Some(PluginAction::PageMutate)
-        }
+        "locator.click"
+        | "locator.fill"
+        | "locator.press"
+        | "locator.submit"
+        | "locator.dblclick"
+        | "locator.tap"
+        | "locator.hover"
+        | "locator.check"
+        | "locator.uncheck"
+        | "locator.set_checked"
+        | "locator.drag_to"
+        | "locator.clear"
+        | "locator.press_sequentially"
+        | "locator.select_option"
+        | "locator.select_text"
+        | "locator.set_input_files"
+        | "locator.focus"
+        | "locator.blur"
+        | "locator.scroll_into_view_if_needed" => Some(PluginAction::PageMutate),
         "page.goto" | "page.reload" | "page.go_back" | "page.go_forward" => {
             Some(PluginAction::PageNavigate)
         }
@@ -79,7 +95,10 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
         | "page.wait_for_load_state"
         | "page.wait_for_url"
         | "locator.wait_for"
-        | "locator.wait_for_count" => Some(PluginAction::PageRead),
+        | "locator.wait_for_count"
+        | "locator.is_visible"
+        | "locator.is_hidden"
+        | "locator.count" => Some(PluginAction::PageRead),
         _ => None,
     }
 }

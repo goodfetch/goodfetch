@@ -10,8 +10,8 @@ use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
-    Locator, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PATTERN_UNSUPPORTED,
-    PatternUnsupportedDetails,
+    Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PATTERN_UNSUPPORTED,
+    PatternUnsupportedDetails, SELECTOR_INVALID, SelectorInvalidDetails,
 };
 
 use crate::url_pattern;
@@ -26,22 +26,26 @@ const MAX_STEPS: usize = 256;
 /// `page_functions/targets.js`, `pages/discovery.rs`, and `trap_links/read.js`.
 pub(crate) const RESOLVE_JS: &str = include_str!("locator/resolve.js");
 
-/// Borrowed view of a locator's root selector and composed steps (no page ID),
-/// avoiding clones on the guard, wait, hiding, link, and page-function paths.
+/// Borrowed view of a locator's root (CSS/XPath selector or `getBy*`
+/// constructor) and composed steps (no page ID), avoiding clones on the guard,
+/// wait, hiding, link, and page-function paths.
 #[derive(Clone, Copy, Debug)]
 pub struct LocatorRef<'a> {
-    /// Root CSS selector.
+    /// Root CSS selector or XPath expression; empty when `by` is `Some`.
     pub selector: &'a str,
-    /// Ordered composition steps after `selector`.
+    /// Optional Playwright semantic constructor (`getBy*`).
+    pub by: Option<&'a LocatorBy>,
+    /// Ordered composition steps after the root.
     pub steps: &'a [LocatorStep],
 }
 
 impl<'a> LocatorRef<'a> {
-    /// Borrows `locator`'s root selector and steps.
+    /// Borrows `locator`'s root and steps.
     #[must_use]
     pub fn of(locator: &'a Locator) -> Self {
         Self {
             selector: &locator.selector,
+            by: locator.by.as_ref(),
             steps: &locator.steps,
         }
     }
@@ -51,6 +55,7 @@ impl<'a> LocatorRef<'a> {
     pub const fn plain(selector: &'a str) -> Self {
         Self {
             selector,
+            by: None,
             steps: &[],
         }
     }
@@ -59,6 +64,7 @@ impl<'a> LocatorRef<'a> {
     fn of_query(query: &'a LocatorQuery) -> Self {
         Self {
             selector: &query.selector,
+            by: query.by.as_ref(),
             steps: &query.steps,
         }
     }
@@ -72,23 +78,40 @@ pub fn wrap_call_function(script: &str) -> String {
     format!("function(arg) {{ return ({script})(arg, {RESOLVE_JS}); }}")
 }
 
-/// `invalid_params` for an unparsed CSS selector or invalid locator pattern.
+/// Whether `selector` uses one of ADR 0085's XPath prefixes (`//`, `..`, or
+/// `xpath=`) after trimming surrounding whitespace.
+#[must_use]
+pub fn is_xpath(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    trimmed.starts_with("//") || trimmed.starts_with("..") || trimmed.starts_with("xpath=")
+}
+
+/// `invalid_params` for an unparsed CSS selector, XPath expression, or invalid
+/// locator pattern.
 #[must_use]
 pub fn unparsed(selector: Option<&str>, message: &str) -> CallError {
     let detail = match selector {
+        Some(selector) if is_xpath(selector) => {
+            format!("`{selector}` is no XPath expression the page parses: {message}")
+        }
         Some(selector) => format!("`{selector}` is no CSS selector the page parses: {message}"),
         None => format!("invalid locator pattern: {message}"),
     };
     CallError::protocol(ProtocolFailure::InvalidParams, detail)
 }
 
-/// Validates structural bounds, regex syntax (ADR 0081), and regex flags of
-/// `locator` before sending it to a page.
+/// Validates selector syntax (ADR 0085), structural bounds, regex syntax
+/// (ADR 0081), and regex flags of `locator` before sending it to a page.
 ///
 /// # Errors
 ///
-/// `invalid_params` when nesting exceeds [`MAX_DEPTH`], total steps exceed
-/// [`MAX_STEPS`], or a regex carries unsupported or duplicate flags;
+/// `selector_invalid` when a root or nested selector is empty, has an empty
+/// `xpath=` body, uses a `>>` chain, a non-CSS/XPath Playwright selector engine
+/// (`text=`, `role=`, `internal:`, etc.), or a Playwright CSS pseudo-class
+/// extension (`:has-text()`, `:visible`, `:nth-match()`, etc.);
+/// `invalid_params` when both `selector` and `by` are set, nesting exceeds
+/// [`MAX_DEPTH`], total steps exceed [`MAX_STEPS`], or a regex carries
+/// unsupported or duplicate flags;
 /// `pattern_unsupported` when a regex uses syntax outside the `regex` crate's
 /// subset (such as look-around or back-references).
 pub fn validate(locator: LocatorRef<'_>) -> Result<(), CallError> {
@@ -106,6 +129,17 @@ fn validate_query(
             ProtocolFailure::InvalidParams,
             format!("locator nesting exceeds the maximum depth of {MAX_DEPTH}"),
         ));
+    }
+    if let Some(by) = locator.by {
+        if !locator.selector.is_empty() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "locator cannot carry both a `selector` and a `by` constructor",
+            ));
+        }
+        validate_by(by)?;
+    } else {
+        validate_selector(locator.selector)?;
     }
     for step in locator.steps {
         *total_steps += 1;
@@ -145,6 +179,288 @@ fn validate_query(
         }
     }
     Ok(())
+}
+
+fn selector_invalid(
+    selector: &str,
+    reason: impl Into<String>,
+    fix: impl Into<String>,
+) -> CallError {
+    let reason = reason.into();
+    let fix = fix.into();
+    CallError::new(
+        &SELECTOR_INVALID,
+        format!("selector `{selector}` is not accepted: {reason}. {fix}"),
+        &SelectorInvalidDetails {
+            selector: selector.to_owned(),
+            reason,
+            fix,
+        },
+    )
+}
+
+/// Validates a CSS or XPath selector string against ADR 0085's selector rules
+/// via a direct zero-allocation scan, rejecting Playwright's other selector
+/// engines (`text=`, `role=`, `internal:`, etc.), `>>` chains, and Playwright
+/// CSS extensions (`:has-text()`, `:visible`, `:nth-match()`, etc.) with
+/// `selector_invalid`.
+fn validate_selector(selector: &str) -> Result<(), CallError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(selector_invalid(
+            selector,
+            "the selector is empty",
+            "pass a CSS selector or an XPath expression (`//`, `..`, or `xpath=`) to `locator()`",
+        ));
+    }
+
+    // Check for `>>` chain combinator anywhere outside quotes and `[...]` brackets
+    // (Playwright lets `>>` chain any engines, even after XPath).
+    if has_playwright_chain(trimmed) {
+        return Err(selector_invalid(
+            selector,
+            "Playwright `>>` selector chains are not accepted",
+            "chain `.locator(...)`, `.filter(...)`, or `.nth()` calls instead of `>>`",
+        ));
+    }
+
+    // XPath forms accepted by ADR 0085: `//`, `..`, `xpath=`.
+    if trimmed.starts_with("//") || trimmed.starts_with("..") {
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("xpath=") {
+        if rest.trim().is_empty() {
+            return Err(selector_invalid(
+                selector,
+                "`xpath=` requires an XPath expression after the prefix",
+                "pass an XPath expression such as `xpath=//button` or `//button`",
+            ));
+        }
+        return Ok(());
+    }
+
+    // Playwright `internal:` engine (e.g., `internal:role=button`, `internal:text=...`).
+    if trimmed.starts_with("internal:") {
+        return Err(selector_invalid(
+            selector,
+            "Playwright's `internal:` selector engine is not accepted",
+            "use `getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByTestId`, or `filter()` instead",
+        ));
+    }
+
+    // Leading `<engine>=` prefix (Playwright's other selector engines).
+    if let Some(engine) = leading_engine_prefix(trimmed) {
+        let fix = match engine {
+            "text" => "use `getByText(...)` instead of `text=`",
+            "role" => "use `getByRole(...)` instead of `role=`",
+            "css" => "pass the CSS selector directly to `locator(...)` without the `css=` prefix",
+            "id" => "use a CSS ID selector (`#id` or `[id=\"...\"]`) with `locator(...)`",
+            "data-testid" | "data-test-id" | "data-test" => {
+                "use `getByTestId(...)` (configured by `locator.test_id_attribute`) instead"
+            }
+            "nth" => "use `.nth(...)` instead of `nth=`",
+            _ => {
+                "pass a standard CSS selector or XPath expression to `locator(...)`, or use a `getBy*` method"
+            }
+        };
+        return Err(selector_invalid(
+            selector,
+            format!("Playwright's `{engine}=` selector engine is not accepted"),
+            fix,
+        ));
+    }
+
+    // Playwright CSS pseudo-class extensions outside quotes and attribute brackets.
+    if let Some((ext, fix)) = find_playwright_css_extension(trimmed) {
+        return Err(selector_invalid(
+            selector,
+            format!("Playwright CSS extension `{ext}` is not standard CSS"),
+            fix,
+        ));
+    }
+
+    Ok(())
+}
+
+/// Returns the leading Playwright engine name when `selector` begins with
+/// `<ident>=` (ASCII letters, digits, `-`, `_`, starting with a letter or `_`).
+fn leading_engine_prefix(selector: &str) -> Option<&str> {
+    let bytes = selector.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'=' {
+            return Some(&selector[..index]);
+        }
+        if !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Walks each byte of `selector` outside quoted strings and `[...]` attribute
+/// selectors, returning the first `Some` produced by `visit`.
+fn scan_top_level<T>(selector: &str, mut visit: impl FnMut(usize, u8) -> Option<T>) -> Option<T> {
+    let bytes = selector.as_bytes();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth: usize = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' && index + 1 < bytes.len() {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if bracket_depth == 0 => {
+                if let Some(found) = visit(index, byte) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Returns true when `selector` contains Playwright's `>>` chain combinator
+/// outside quoted strings and `[...]` attribute selectors.
+fn has_playwright_chain(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    scan_top_level(selector, |index, byte| {
+        (byte == b'>' && index + 1 < bytes.len() && bytes[index + 1] == b'>').then_some(())
+    })
+    .is_some()
+}
+
+/// Scans for Playwright's non-standard CSS pseudo-class extensions outside
+/// quoted strings and `[...]` attribute selectors.
+fn find_playwright_css_extension(selector: &str) -> Option<(&'static str, &'static str)> {
+    const FUNCTIONAL: &[(&str, &str)] = &[
+        (
+            ":has-text(",
+            "use `.filter({ hasText: ... })` instead of `:has-text()`",
+        ),
+        (
+            ":text-is(",
+            "use `getByText(..., { exact: true })` instead of `:text-is()`",
+        ),
+        (
+            ":text-matches(",
+            "use `getByText(/.../)` or `.filter({ hasText: /.../ })` instead of `:text-matches()`",
+        ),
+        (
+            ":text(",
+            "use `getByText(...)` or `.filter({ hasText: ... })` instead of `:text()`",
+        ),
+        (":nth-match(", "use `.nth(...)` instead of `:nth-match()`"),
+        (
+            ":light(",
+            "pass a standard CSS selector to `locator(...)` instead of `:light()`",
+        ),
+        (
+            ":left-of(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:left-of()`",
+        ),
+        (
+            ":right-of(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:right-of()`",
+        ),
+        (
+            ":above(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:above()`",
+        ),
+        (
+            ":below(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:below()`",
+        ),
+        (
+            ":near(",
+            "use standard CSS selectors with `locator(...)` and `.filter(...)` instead of `:near()`",
+        ),
+    ];
+    let bytes = selector.as_bytes();
+    scan_top_level(selector, |index, byte| {
+        if byte != b':' {
+            return None;
+        }
+        let tail = &selector[index..];
+        for &(prefix, fix) in FUNCTIONAL {
+            if tail.len() >= prefix.len() && tail[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                return Some((prefix, fix));
+            }
+        }
+        if tail.len() >= ":visible".len()
+            && tail[..":visible".len()].eq_ignore_ascii_case(":visible")
+        {
+            let next = bytes.get(index + ":visible".len()).copied();
+            let continues_ident =
+                next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !continues_ident {
+                return Some((
+                    ":visible",
+                    "use `.filter({ visible: true })` instead of `:visible`",
+                ));
+            }
+        }
+        None
+    })
+}
+
+fn validate_by(by: &LocatorBy) -> Result<(), CallError> {
+    match by {
+        LocatorBy::Role {
+            name: Some(LocatorText::Regex(regex)),
+            ..
+        }
+        | LocatorBy::Text {
+            text: LocatorText::Regex(regex),
+            ..
+        }
+        | LocatorBy::Label {
+            text: LocatorText::Regex(regex),
+            ..
+        }
+        | LocatorBy::Placeholder {
+            text: LocatorText::Regex(regex),
+            ..
+        }
+        | LocatorBy::AltText {
+            text: LocatorText::Regex(regex),
+            ..
+        }
+        | LocatorBy::Title {
+            text: LocatorText::Regex(regex),
+            ..
+        }
+        | LocatorBy::TestId {
+            test_id: LocatorText::Regex(regex),
+        } => validate_regex(regex),
+        LocatorBy::Role { .. }
+        | LocatorBy::Text { .. }
+        | LocatorBy::Label { .. }
+        | LocatorBy::Placeholder { .. }
+        | LocatorBy::AltText { .. }
+        | LocatorBy::Title { .. }
+        | LocatorBy::TestId { .. } => Ok(()),
+    }
 }
 
 fn validate_regex(regex: &LocatorRegex) -> Result<(), CallError> {
@@ -201,11 +517,157 @@ pub fn render(form: Form, locator: LocatorRef<'_>, nth: Option<usize>) -> String
 }
 
 fn write_chain(out: &mut String, form: Form, locator: LocatorRef<'_>) {
-    out.push_str("page.locator(");
-    out.push_str(&quote(form, locator.selector));
-    out.push(')');
+    out.push_str("page");
+    write_root(out, form, locator.selector, locator.by);
     for step in locator.steps {
         write_step(out, form, step);
+    }
+}
+
+fn write_root(out: &mut String, form: Form, selector: &str, by: Option<&LocatorBy>) {
+    if let Some(by) = by {
+        write_by(out, form, by);
+    } else {
+        out.push_str(".locator(");
+        out.push_str(&quote(form, selector));
+        out.push(')');
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders all 7 LocatorBy constructor variants across every client language form"
+)]
+fn write_by(out: &mut String, form: Form, by: &LocatorBy) {
+    let ts = form == Form::Typescript;
+    let py = form == Form::Python;
+    let sep = if py { "=" } else { ": " };
+    let render_bool = |value: bool| match (py, value) {
+        (true, true) => "True",
+        (true, false) => "False",
+        (false, true) => "true",
+        (false, false) => "false",
+    };
+    let push_exact = |out: &mut String, method: &str, text: &LocatorText, exact: Option<bool>| {
+        let _ = write!(out, ".{method}({}", render_text(form, text));
+        if let Some(exact) = exact {
+            if py {
+                let _ = write!(out, ", exact={}", render_bool(exact));
+            } else {
+                let _ = write!(out, ", {{ exact: {} }}", render_bool(exact));
+            }
+        }
+        out.push(')');
+    };
+    match by {
+        LocatorBy::Role {
+            role,
+            name,
+            exact,
+            checked,
+            disabled,
+            expanded,
+            include_hidden,
+            level,
+            pressed,
+            selected,
+        } => {
+            let method = if ts { "getByRole" } else { "get_by_role" };
+            let _ = write!(out, ".{method}({}", quote(form, role.as_str()));
+            let mut opts: Vec<String> = Vec::new();
+            if let Some(name) = name {
+                opts.push(format!("name{sep}{}", render_text(form, name)));
+            }
+            if let Some(exact) = exact {
+                opts.push(format!("exact{sep}{}", render_bool(*exact)));
+            }
+            if let Some(checked) = checked {
+                opts.push(format!("checked{sep}{}", render_bool(*checked)));
+            }
+            if let Some(disabled) = disabled {
+                opts.push(format!("disabled{sep}{}", render_bool(*disabled)));
+            }
+            if let Some(expanded) = expanded {
+                opts.push(format!("expanded{sep}{}", render_bool(*expanded)));
+            }
+            if let Some(include_hidden) = include_hidden {
+                let key = if ts {
+                    "includeHidden"
+                } else {
+                    "include_hidden"
+                };
+                opts.push(format!("{key}{sep}{}", render_bool(*include_hidden)));
+            }
+            if let Some(level) = level {
+                opts.push(format!("level{sep}{level}"));
+            }
+            if let Some(pressed) = pressed {
+                opts.push(format!("pressed{sep}{}", render_bool(*pressed)));
+            }
+            if let Some(selected) = selected {
+                opts.push(format!("selected{sep}{}", render_bool(*selected)));
+            }
+            if !opts.is_empty() {
+                if py {
+                    let _ = write!(out, ", {}", opts.join(", "));
+                } else {
+                    let _ = write!(out, ", {{ {} }}", opts.join(", "));
+                }
+            }
+            out.push(')');
+        }
+        LocatorBy::Text { text, exact } => {
+            push_exact(
+                out,
+                if ts { "getByText" } else { "get_by_text" },
+                text,
+                *exact,
+            );
+        }
+        LocatorBy::Label { text, exact } => {
+            push_exact(
+                out,
+                if ts { "getByLabel" } else { "get_by_label" },
+                text,
+                *exact,
+            );
+        }
+        LocatorBy::Placeholder { text, exact } => {
+            push_exact(
+                out,
+                if ts {
+                    "getByPlaceholder"
+                } else {
+                    "get_by_placeholder"
+                },
+                text,
+                *exact,
+            );
+        }
+        LocatorBy::AltText { text, exact } => {
+            push_exact(
+                out,
+                if ts {
+                    "getByAltText"
+                } else {
+                    "get_by_alt_text"
+                },
+                text,
+                *exact,
+            );
+        }
+        LocatorBy::Title { text, exact } => {
+            push_exact(
+                out,
+                if ts { "getByTitle" } else { "get_by_title" },
+                text,
+                *exact,
+            );
+        }
+        LocatorBy::TestId { test_id } => {
+            let method = if ts { "getByTestId" } else { "get_by_test_id" };
+            let _ = write!(out, ".{method}({})", render_text(form, test_id));
+        }
     }
 }
 
@@ -258,13 +720,13 @@ fn write_step(out: &mut String, form: Form, step: &LocatorStep) {
             let _ = write!(out, ".nth({index})");
         }
         LocatorStep::Locator { locator } => {
-            out.push_str(".locator(");
             if locator.steps.is_empty() {
-                out.push_str(&quote(form, &locator.selector));
+                write_root(out, form, &locator.selector, locator.by.as_ref());
             } else {
+                out.push_str(".locator(");
                 write_chain(out, form, LocatorRef::of_query(locator));
+                out.push(')');
             }
-            out.push(')');
         }
     }
 }
@@ -412,7 +874,7 @@ fn single_quoted(text: &str) -> String {
 mod tests {
     use goodfetch_protocol::connection::Form;
     use goodfetch_protocol::page::{
-        Locator, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PageId,
+        AriaRole, Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PageId,
     };
     use rstest::rstest;
 
@@ -522,9 +984,81 @@ mod tests {
         let locator = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
+            by: None,
             steps,
         };
         assert_eq!(render(form, LocatorRef::of(&locator), nth), expected);
+    }
+
+    #[rstest]
+    #[case::ts_role_with_options(
+        Form::Typescript,
+        LocatorBy::Role {
+            role: AriaRole::Button,
+            name: Some(LocatorText::Text("Save".to_owned())),
+            exact: Some(true),
+            checked: None,
+            disabled: None,
+            expanded: None,
+            include_hidden: Some(true),
+            level: None,
+            pressed: None,
+            selected: None,
+        },
+        "page.getByRole('button', { name: 'Save', exact: true, includeHidden: true })"
+    )]
+    #[case::py_role_with_options(
+        Form::Python,
+        LocatorBy::Role {
+            role: AriaRole::Button,
+            name: Some(LocatorText::Text("Save".to_owned())),
+            exact: Some(true),
+            checked: None,
+            disabled: None,
+            expanded: None,
+            include_hidden: Some(true),
+            level: None,
+            pressed: None,
+            selected: None,
+        },
+        "page.get_by_role(\"button\", name=\"Save\", exact=True, include_hidden=True)"
+    )]
+    #[case::ts_test_id(
+        Form::Typescript,
+        LocatorBy::TestId {
+            test_id: LocatorText::Text("submit".to_owned()),
+        },
+        "page.getByTestId('submit')"
+    )]
+    #[case::py_text_exact(
+        Form::Python,
+        LocatorBy::Text {
+            text: LocatorText::Text("Hello".to_owned()),
+            exact: Some(true),
+        },
+        "page.get_by_text(\"Hello\", exact=True)"
+    )]
+    fn semantic_constructors_render_in_each_surface_form(
+        #[case] form: Form,
+        #[case] by: LocatorBy,
+        #[case] expected: &str,
+    ) {
+        let locator = Locator::by(PageId("p1".to_owned()), by);
+        assert_eq!(render(form, LocatorRef::of(&locator), None), expected);
+    }
+
+    #[test]
+    fn validate_rejects_both_selector_and_by() {
+        let locator = Locator {
+            page_id: PageId("p1".to_owned()),
+            selector: "#btn".to_owned(),
+            by: Some(LocatorBy::TestId {
+                test_id: LocatorText::Text("btn".to_owned()),
+            }),
+            steps: Vec::new(),
+        };
+        let error = validate(LocatorRef::of(&locator)).unwrap_err();
+        assert_eq!(error.code(), "invalid_params");
     }
 
     #[rstest]
@@ -535,10 +1069,14 @@ mod tests {
     #[case::indices_flag("d")]
     #[case::unicode_sets_flag("v")]
     #[case::conflicting_uv("uv")]
+    #[case::verbose_flag("x")]
+    #[case::ascii_flag("a")]
+    #[case::locale_flag("L")]
     fn validate_rejects_invalid_and_duplicate_regex_flags(#[case] flags: &str) {
         let locator = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
+            by: None,
             steps: vec![LocatorStep::Filter {
                 has_text: Some(LocatorText::Regex(LocatorRegex {
                     pattern: "abc".to_owned(),
@@ -562,6 +1100,7 @@ mod tests {
         let locator = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
+            by: None,
             steps: vec![LocatorStep::Filter {
                 has_text: Some(LocatorText::Regex(LocatorRegex {
                     pattern: pattern.to_owned(),
@@ -583,6 +1122,7 @@ mod tests {
         for _ in 0..40 {
             query = LocatorQuery {
                 selector: "div".to_owned(),
+                by: None,
                 steps: vec![LocatorStep::Locator {
                     locator: Box::new(query),
                 }],
@@ -591,6 +1131,7 @@ mod tests {
         let locator = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "div".to_owned(),
+            by: None,
             steps: query.steps,
         };
         let error = validate(LocatorRef::of(&locator)).unwrap_err();
@@ -602,6 +1143,7 @@ mod tests {
         let at_limit = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
+            by: None,
             steps: vec![LocatorStep::First; MAX_STEPS],
         };
         assert!(validate(LocatorRef::of(&at_limit)).is_ok());
@@ -609,9 +1151,70 @@ mod tests {
         let over_limit = Locator {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
+            by: None,
             steps: vec![LocatorStep::First; MAX_STEPS + 1],
         };
         let error = validate(LocatorRef::of(&over_limit)).unwrap_err();
         assert_eq!(error.code(), "invalid_params");
+    }
+
+    #[rstest]
+    #[case::text_engine("text=Save", "getByText")]
+    #[case::role_engine("role=button[name='Save']", "getByRole")]
+    #[case::internal_engine("internal:role=button", "getByRole")]
+    #[case::css_prefix("css=button.primary", "locator(")]
+    #[case::id_prefix("id=submit", "locator(")]
+    #[case::testid_prefix("data-testid=submit", "getByTestId")]
+    #[case::nth_prefix("nth=0", "nth(")]
+    #[case::chain_combinator("div >> button", ".locator(")]
+    #[case::chain_with_nth("li >> nth=1", ".locator(")]
+    #[case::has_text("button:has-text('Save')", "hasText")]
+    #[case::text_pseudo("button:text('Save')", "getByText")]
+    #[case::text_is_pseudo("button:text-is('Save')", "exact: true")]
+    #[case::visible_pseudo("button:visible", "visible: true")]
+    #[case::nth_match_pseudo(":nth-match(button, 1)", "nth(")]
+    #[case::light_pseudo("div:light(span)", "locator(")]
+    #[case::empty_selector("   ", "locator()")]
+    #[case::empty_xpath("xpath=", "xpath=")]
+    fn validate_rejects_playwright_selector_engines_chains_and_extensions(
+        #[case] selector: &str,
+        #[case] expected_fix_fragment: &str,
+    ) {
+        let error = validate(LocatorRef::plain(selector)).unwrap_err();
+        assert_eq!(error.code(), "selector_invalid", "selector={selector}");
+        let details = error.details().expect("selector_invalid carries details");
+        let fix = details["fix"].as_str().expect("fix string");
+        assert!(
+            fix.contains(expected_fix_fragment),
+            "expected fix for `{selector}` to mention `{expected_fix_fragment}`, got `{fix}`"
+        );
+    }
+
+    #[rstest]
+    #[case::standard_css("button.primary > span")]
+    #[case::standard_has("ul li:has(> .badge)")]
+    #[case::standard_is(":is(h1, h2).title")]
+    #[case::quoted_engine_in_attr("[data-expr=\"text=Save >> :has-text(x)\"]")]
+    #[case::quoted_single_in_attr("a[title='role=button >> :visible']")]
+    #[case::xpath_double_slash("//button[@id='save-btn']")]
+    #[case::xpath_leading_space("  //button[@id='save-btn']")]
+    #[case::xpath_parent("..")]
+    #[case::xpath_prefix("xpath=//div[text()='Save']")]
+    #[case::xpath_prefix_leading_space(" xpath=//div[text()='Save']")]
+    fn validate_accepts_standard_css_and_xpath(#[case] selector: &str) {
+        assert!(
+            validate(LocatorRef::plain(selector)).is_ok(),
+            "expected `{selector}` to be accepted"
+        );
+    }
+
+    #[test]
+    fn unparsed_names_xpath_or_css_accurately() {
+        let css = super::unparsed(Some("div["), "syntax error");
+        assert!(css.message().contains("no CSS selector"));
+        let xpath = super::unparsed(Some(" //div["), "invalid xpath");
+        assert!(xpath.message().contains("no XPath expression"));
+        let xpath_prefix = super::unparsed(Some("xpath=//div["), "invalid xpath");
+        assert!(xpath_prefix.message().contains("no XPath expression"));
     }
 }

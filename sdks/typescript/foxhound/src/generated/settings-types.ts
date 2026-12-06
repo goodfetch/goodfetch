@@ -8,6 +8,14 @@
  * that `undefined` is never a value.
  */
 export interface FoxhoundSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly admission?: {
     /**
      * How many requests a Run admits in a minute at most, spaced evenly (GCRA), whatever its concurrency; none by default. An Operator policy cap bounds it even when unset.
@@ -1110,6 +1118,14 @@ export interface FoxhoundSettings {
      */
     readonly hiding?: "auto" | "off" | "always";
   };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
+  };
   readonly network?: {
     /**
      * The most decoded bytes of one body the engine itself reads: a page `request`'s response, a kept response, an Operator-configured endpoint's reply, and a crawl's rendered document under `crawl.analysis.budget_scope: all_bodies`. Never a download, which the disk governor bounds. 64 MiB (67108864) by default; set for a connection or a Run. A longer body fails the call with `response_limit_exceeded`.
@@ -1984,6 +2000,14 @@ export interface FoxhoundSettings {
  * that `undefined` is never a value.
  */
 export interface CrawlSettings {
+  readonly action?: {
+    /**
+     * Whether locator actions skip actionability checks and interception replay while keeping uniqueness, marking each forced action unguarded in Provenance (ADRs 0023 and 0085). `false` by default; a call's own `force` overrides it for that call alone.
+     *
+     * `action.force`.
+     */
+    readonly force?: boolean;
+  };
   readonly admission?: {
     /**
      * How many requests a Run admits in a minute at most, spaced evenly (GCRA), whatever its concurrency; none by default. An Operator policy cap bounds it even when unset.
@@ -3065,6 +3089,14 @@ export interface CrawlSettings {
      * `live_view.hiding`.
      */
     readonly hiding?: "auto" | "off" | "always";
+  };
+  readonly locator?: {
+    /**
+     * The HTML attribute `getByTestId` matches elements against (`data-testid` by default). Set at any scope down to a page — connection, Run, Label, Session or page — so changing it affects only that scope and never another program or Session (ADRs 0028, 0083 and 0085).
+     *
+     * `locator.test_id_attribute`.
+     */
+    readonly testIdAttribute?: string;
   };
   readonly network?: {
     /**

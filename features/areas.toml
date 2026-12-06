@@ -1548,6 +1548,26 @@ prefix = "target_not_unique"
 [[area]]
 number = 5
 kind = "error"
+prefix = "target_unsupported"
+
+[[area]]
+number = 5
+kind = "setting"
+prefix = "action."
+
+[[area]]
+number = 5
+kind = "setting"
+prefix = "locator."
+
+[[area]]
+number = 5
+kind = "error"
+prefix = "selector_invalid"
+
+[[area]]
+number = 5
+kind = "error"
 prefix = "pattern_unsupported"
 
 # The Page check and its verdicts (#710, ADRs 0006 and 0092).

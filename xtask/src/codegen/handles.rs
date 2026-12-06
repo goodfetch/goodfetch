@@ -81,6 +81,8 @@
 mod holdings;
 mod reads;
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
@@ -232,6 +234,11 @@ const TYPED_BY: &str = "typed_by";
 /// `location`, a path on the engine's machine (ADR 0102).
 const CATALOG_ONLY: &str = "catalog_only";
 
+/// The schema keyword that marks a positional string parameter as also
+/// accepting a `SecretPlaceholder`, naming the optional `catalog_only` field
+/// carrying the placeholder name on the wire (ADR 0092).
+const SECRET_FIELD: &str = "secret_field";
+
 /// The schema keyword that names the Duration setting a call's own
 /// `timeout` sets for that call alone (ADR 0080).
 const SETTING: &str = "setting";
@@ -302,6 +309,13 @@ pub(super) struct Member<'a> {
     /// For an opener whose value holds another handle, how it gets that
     /// handle.
     pub(super) holding: Option<Holding>,
+    /// Positional string parameters marked `secret_field` -> the `catalog_only`
+    /// optional field carrying the placeholder name on the wire (ADR 0092).
+    pub(super) secret_params: BTreeMap<String, String>,
+    /// Positional parameters whose schema references a value handle's type
+    /// (`handle.id.value == true`, e.g. `Locator`), mapped to that handle's
+    /// namespace so SDKs take the handle class rather than the wire type.
+    pub(super) handle_params: BTreeMap<String, &'static str>,
 }
 
 /// The handle a handle holds (ADRs 0078, 0092): every answer that builds
@@ -835,6 +849,89 @@ fn timeout_setting(operation: &Operation, schema: &Value) -> Result<Option<Strin
     Ok(Some(setting.to_owned()))
 }
 
+/// Positional string parameters of `operation`'s `schema` marked
+/// [`SECRET_FIELD`], mapped to the `catalog_only` optional field carrying the
+/// placeholder name on the wire (ADR 0092).
+fn secret_params(
+    operation: &Operation,
+    schema: &Value,
+    parameters: &Parameters,
+) -> Result<BTreeMap<String, String>> {
+    let required = names(schema, "required");
+    let mut found = BTreeMap::new();
+    for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+        let Some(target) = property.get(SECRET_FIELD) else {
+            continue;
+        };
+        if !parameters.positional.contains(name) {
+            bail!(
+                "operation `{}`: `{name}` is marked `{SECRET_FIELD}`, which only a required positional string parameter may carry (ADR 0092)",
+                operation.name
+            );
+        }
+        if property["type"] != "string" {
+            bail!(
+                "operation `{}`: `{name}` is marked `{SECRET_FIELD}`, so its schema type must be `string` (ADR 0092)",
+                operation.name
+            );
+        }
+        let Some(secret_field) = target.as_str() else {
+            bail!(
+                "operation `{}`: `{name}`'s `{SECRET_FIELD}` must name the optional `catalog_only` string field (ADR 0092)",
+                operation.name
+            );
+        };
+        let Some(companion) = schema["properties"].get(secret_field) else {
+            bail!(
+                "operation `{}`: `{name}` names `{SECRET_FIELD} = {secret_field:?}`, which is no property of its params (ADR 0092)",
+                operation.name
+            );
+        };
+        if required.contains(&secret_field.to_owned()) || companion.get(CATALOG_ONLY).is_none() {
+            bail!(
+                "operation `{}`: `{secret_field}` referenced by `{SECRET_FIELD}` on `{name}` must be optional and marked `{CATALOG_ONLY}` (ADR 0092)",
+                operation.name
+            );
+        }
+        found.insert(name.clone(), secret_field.to_owned());
+    }
+    Ok(found)
+}
+
+/// Resolves positional parameters whose schema `$ref` names a value handle's
+/// wire type (`handle.id.value == true`, such as `Locator`) to that handle's
+/// namespace so SDK members take the handle class instead of the wire struct.
+fn resolve_handle_params(layer: &Layer, handles: &mut [Handle<'_>]) {
+    let value_handles: BTreeMap<String, &'static str> = handles
+        .iter()
+        .filter(|handle| handle.id.value)
+        .map(|handle| (handle.id.type_name.clone(), handle.namespace))
+        .collect();
+    if value_handles.is_empty() {
+        return;
+    }
+    for handle in handles {
+        let members = handle.members.iter_mut().chain(
+            handle
+                .sub_objects
+                .iter_mut()
+                .flat_map(|sub| &mut sub.members),
+        );
+        for member in members {
+            let Some(schema) = layer.definitions.get(&member.operation.params.0) else {
+                continue;
+            };
+            for param in &member.parameters.positional {
+                if let Some(type_name) = referenced(&schema["properties"][param])
+                    && let Some(&namespace) = value_handles.get(type_name)
+                {
+                    member.handle_params.insert(param.clone(), namespace);
+                }
+            }
+        }
+    }
+}
+
 /// The form `operation` takes as the member `name`, or `None` for a kind
 /// that has no form yet.
 fn form(operation: &Operation, name: &str, schema: &Value) -> Result<Option<Form>> {
@@ -1039,6 +1136,7 @@ pub(super) fn handles(layer: &Layer) -> Result<Vec<Handle<'_>>> {
         handles[parent].builders.push(builder);
     }
     holdings::holdings(layer, &mut handles)?;
+    resolve_handle_params(layer, &mut handles);
     Ok(handles)
 }
 
@@ -1102,35 +1200,8 @@ fn handle_of_namespace<'a>(
                 .push_read(opened, read);
             continue;
         }
-        let Some(form) = form(operation, name, schema)? else {
+        let Some(member) = build_member(layer, operation, name, sub_object, schema, &id)? else {
             continue;
-        };
-        let owner = format!("operation `{}`", operation.name);
-        let parameters = parameters(&owner, schema, &id.param)?;
-        let typed_by = typed_by(layer, operation, &form, &parameters)?;
-        let timeout_setting = timeout_setting(operation, schema)?;
-        // A handle's own `close` that takes nothing a caller must pass
-        // and cannot be cancelled is how its program closes it.
-        let closes = sub_object.is_none()
-            && name == "close"
-            && form == Form::RoundTrip
-            && !operation.cancellable
-            && parameters.positional.is_empty()
-            && parameters.named.is_empty();
-        let form = if closes { Form::Closes } else { form };
-        let unwrapped = unwrapped(layer, operation, &form, typed_by.as_ref())?;
-        let wrapped = wrapped_kind(layer, operation, &form, unwrapped.as_ref());
-        let member = Member {
-            operation,
-            name,
-            wrapped,
-            form,
-            deprecated_forms: deprecated_forms(layer, operation, schema, &parameters)?,
-            parameters,
-            typed_by,
-            timeout_setting,
-            unwrapped,
-            holding: None,
         };
         found
             .get_or_insert_with(|| Handle::of(namespace, id))
@@ -1142,6 +1213,51 @@ fn handle_of_namespace<'a>(
         handle.explains = explain_operation(layer, &handle.id.param);
     }
     Ok(found)
+}
+
+/// Builds a non-read, non-listener handle member for `operation`, or `None` when
+/// its shape is not a handle member form.
+fn build_member<'a>(
+    layer: &'a Layer,
+    operation: &'a Operation,
+    name: &'a str,
+    sub_object: Option<&'a str>,
+    schema: &'a Value,
+    id: &HandleId,
+) -> Result<Option<Member<'a>>> {
+    let Some(form) = form(operation, name, schema)? else {
+        return Ok(None);
+    };
+    let owner = format!("operation `{}`", operation.name);
+    let parameters = parameters(&owner, schema, &id.param)?;
+    let typed_by = typed_by(layer, operation, &form, &parameters)?;
+    let timeout_setting = timeout_setting(operation, schema)?;
+    // A handle's own `close` that takes nothing a caller must pass
+    // and cannot be cancelled is how its program closes it.
+    let closes = sub_object.is_none()
+        && name == "close"
+        && form == Form::RoundTrip
+        && !operation.cancellable
+        && parameters.positional.is_empty()
+        && parameters.named.is_empty();
+    let form = if closes { Form::Closes } else { form };
+    let unwrapped = unwrapped(layer, operation, &form, typed_by.as_ref())?;
+    let wrapped = wrapped_kind(layer, operation, &form, unwrapped.as_ref());
+    let secret_params = secret_params(operation, schema, &parameters)?;
+    Ok(Some(Member {
+        operation,
+        name,
+        wrapped,
+        form,
+        deprecated_forms: deprecated_forms(layer, operation, schema, &parameters)?,
+        parameters,
+        typed_by,
+        timeout_setting,
+        unwrapped,
+        holding: None,
+        secret_params,
+        handle_params: BTreeMap::new(),
+    }))
 }
 
 /// `config.explain` if the catalog includes it and its params schema accepts
@@ -1226,4 +1342,23 @@ fn builders(layer: &Layer, handles: &[Handle<'_>]) -> Result<Vec<(usize, Builder
         ));
     }
     Ok(builders)
+}
+
+/// Whether `layer` and `handles` carry the composed locator protocol types and
+/// `locator.count` required by the hand-written `PageLocators` and
+/// `LocatorMethods` mixins (ADR 0085). Minimal synthetic catalogs (such as
+/// `codegen-forms`) declare a plain `Locator` value handle without composed
+/// locators and keep `Handle` as the base class.
+pub(super) fn has_composed_locators(layer: &Layer, handles: &[Handle<'_>]) -> bool {
+    layer.definitions.contains_key("LocatorBy")
+        && layer.definitions.contains_key("LocatorStep")
+        && layer.definitions.contains_key("AriaRole")
+        && handles.iter().any(|handle| handle.namespace == "page")
+        && handles.iter().any(|handle| {
+            handle.namespace == "locator"
+                && handle
+                    .members
+                    .iter()
+                    .any(|member| member.operation.name == "locator.count")
+        })
 }

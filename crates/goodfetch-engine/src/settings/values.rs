@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::entries::others_part;
+use goodfetch_protocol::page::LOCATOR_TEST_ID_ATTRIBUTE;
 use goodfetch_protocol::plugin::hook::HOOKS;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
@@ -289,6 +290,11 @@ fn leaf(
     {
         check_http_credentials(&entries, Some(layer))?;
     }
+    if name == LOCATOR_TEST_ID_ATTRIBUTE.name
+        && let Some(attr) = value.as_str()
+    {
+        check_test_id_attribute(attr, Some(layer))?;
+    }
     let Some(part) = others_part(key.setting, value, engine) else {
         values.applied.insert(name, value.clone());
         return Ok(());
@@ -308,6 +314,32 @@ fn leaf(
     );
     values.applied.insert(name, part.kept);
     Ok(())
+}
+
+/// Whether `name` is a valid HTML attribute name for `locator.test_id_attribute`
+/// (ADRs 0083 and 0085): non-empty and free of whitespace, control characters,
+/// quotes, `/`, `=`, and `>`.
+#[must_use]
+pub fn is_valid_html_attribute(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '>' | '/' | '=')
+        })
+}
+
+/// Checks that `locator.test_id_attribute` names a valid HTML attribute
+/// (ADRs 0083 and 0085).
+fn check_test_id_attribute(name: &str, layer: Option<SettingsLayer>) -> Result<(), SettingsError> {
+    if is_valid_html_attribute(name) {
+        return Ok(());
+    }
+    Err(SettingsError::Invalid {
+        key: LOCATOR_TEST_ID_ATTRIBUTE.name.to_owned(),
+        layer,
+        reason: format!(
+            "`{name}` is not a valid HTML attribute name: give a non-empty name without whitespace, quotes, `/`, `=`, `>`, or control characters"
+        ),
+    })
 }
 
 /// Checks that each of `source`'s `domains` is a registrable domain (ADR

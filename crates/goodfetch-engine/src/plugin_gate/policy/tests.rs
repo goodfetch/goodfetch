@@ -300,6 +300,24 @@ proptest! {
 #[case::fill("locator.fill", Some(PluginAction::PageMutate))]
 #[case::press("locator.press", Some(PluginAction::PageMutate))]
 #[case::submit("locator.submit", Some(PluginAction::PageMutate))]
+#[case::dblclick("locator.dblclick", Some(PluginAction::PageMutate))]
+#[case::tap("locator.tap", Some(PluginAction::PageMutate))]
+#[case::hover("locator.hover", Some(PluginAction::PageMutate))]
+#[case::check("locator.check", Some(PluginAction::PageMutate))]
+#[case::uncheck("locator.uncheck", Some(PluginAction::PageMutate))]
+#[case::set_checked("locator.set_checked", Some(PluginAction::PageMutate))]
+#[case::drag_to("locator.drag_to", Some(PluginAction::PageMutate))]
+#[case::clear("locator.clear", Some(PluginAction::PageMutate))]
+#[case::press_sequentially("locator.press_sequentially", Some(PluginAction::PageMutate))]
+#[case::select_option("locator.select_option", Some(PluginAction::PageMutate))]
+#[case::select_text("locator.select_text", Some(PluginAction::PageMutate))]
+#[case::set_input_files("locator.set_input_files", Some(PluginAction::PageMutate))]
+#[case::focus("locator.focus", Some(PluginAction::PageMutate))]
+#[case::blur("locator.blur", Some(PluginAction::PageMutate))]
+#[case::scroll_into_view_if_needed(
+    "locator.scroll_into_view_if_needed",
+    Some(PluginAction::PageMutate)
+)]
 #[case::goto("page.goto", Some(PluginAction::PageNavigate))]
 #[case::reload("page.reload", Some(PluginAction::PageNavigate))]
 #[case::go_back("page.go_back", Some(PluginAction::PageNavigate))]
@@ -307,6 +325,9 @@ proptest! {
 #[case::read("page.read", Some(PluginAction::PageRead))]
 #[case::formats("page.formats", Some(PluginAction::PageRead))]
 #[case::body("page.body", Some(PluginAction::PageRead))]
+#[case::is_visible("locator.is_visible", Some(PluginAction::PageRead))]
+#[case::is_hidden("locator.is_hidden", Some(PluginAction::PageRead))]
+#[case::count("locator.count", Some(PluginAction::PageRead))]
 #[case::unknown("config.policy_read", None)]
 fn page_methods_classify_to_their_action_category(
     #[case] method: &str,

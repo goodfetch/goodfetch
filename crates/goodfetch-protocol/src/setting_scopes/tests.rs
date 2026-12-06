@@ -8,7 +8,7 @@ use crate::foxhound::fetch::{FETCH_TIER, FETCH_TIER_RACE, IDENTIFIED_CONTACT};
 use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_SIGNING_KEY, STEALTH_ITEMS};
 use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
-use crate::page::{BROWSER_HEADLESS, CONTENT_EXTRACTOR};
+use crate::page::{ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, LOCATOR_TEST_ID_ATTRIBUTE};
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
     CONSENT_GPC, FILTER_LISTS_ADS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_NAVIGATION,
@@ -22,6 +22,8 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 
 #[rstest]
 #[case::the_extractor_applies_to_one_page(&CONTENT_EXTRACTOR, &[Connection, Run, Label, Session, Page])]
+#[case::test_id_attribute_applies_down_to_one_page(&LOCATOR_TEST_ID_ATTRIBUTE, &[Connection, Run, Session, Page])]
+#[case::action_force_applies_down_to_one_page(&ACTION_FORCE, &[Connection, Run, Session, Page])]
 #[case::a_clean_up_choice_applies_to_a_session(&FILTER_LISTS_ADS, &[Connection, Run, Session])]
 #[case::gpc_applies_to_a_session(&CONSENT_GPC, &[Connection, Run, Session])]
 #[case::the_page_check_applies_to_a_session(&SESSION_PAGE_CHECK, &[Connection, Run, Label, Session])]

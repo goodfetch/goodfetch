@@ -17,6 +17,8 @@ from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
 from goodfetch_collie_client.raw_call import AsyncHandle, Handle
 from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run_copies import AsyncCheckpoint, AsyncRunTrace, Checkpoint, RunTrace
+from goodfetch_collie_client.secrets import SecretPlaceholder
+from goodfetch_collie_client.locator import AsyncLocatorMethods, AsyncPageLocators, LocatorMethods, PageLocators
 from goodfetch_collie_client.settings import settings_on_wire
 
 from . import models
@@ -518,7 +520,7 @@ class AsyncPageTouchscreen:
         return result_of(models.Acted, await self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
 
 
-class AsyncPage(AsyncHandle):
+class AsyncPage(AsyncPageLocators):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: AsyncHandleHost[models.PageId], session: AsyncSession) -> None:
@@ -861,15 +863,26 @@ class AsyncPage(AsyncHandle):
 
     def locator(self, selector: str) -> AsyncLocator:
         """A locator (ADR 0085): what an action looks for on a page, resolved
-        again at each use, never a handle on an element. Carries a root CSS
-        selector (matching inside open shadow roots) and an optional ordered
-        chain of composition steps resolved in one page read. Whether it reaches
-        inside a closed shadow root depends on the browser (ADR 0121): a CSS
-        selector reaches open roots only today.
+        again at each use, never a handle on an element. Carries either a root CSS
+        selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+        `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+        (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+        `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+        ordered chain of composition steps resolved in one page read. Whether it
+        reaches inside a closed shadow root depends on the browser (ADR 0121): on
+        Chromium CSS and `getBy*` also reach closed author shadow roots (never
+        user-agent roots, never through XPath), so a locator unique on Firefox or
+        WebKit can raise `target_not_unique` there.
 
         Built without a call (ADR 0099).
         """
         return AsyncLocator(self._host.child(models.Locator(page_id=self._host.id, selector=selector)))
+
+    def _page_id(self) -> models.PageId:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> AsyncLocator:
+        return AsyncLocator(self._host.child(value))
 
     async def __aenter__(self) -> Self:
         """Holds it for an `async with` block, which closes it."""
@@ -880,7 +893,7 @@ class AsyncPage(AsyncHandle):
         await self.close()
 
 
-class AsyncLocator(AsyncHandle):
+class AsyncLocator(AsyncLocatorMethods):
     """A `locator` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: AsyncHandleHost[models.Locator]) -> None:
@@ -888,13 +901,86 @@ class AsyncLocator(AsyncHandle):
         self._host = host
         super().__init__(host, "locator", "locator")
 
-    async def click(self) -> models.Acted:
+    async def blur(self) -> models.Acted:
+        """Blurs the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.blur")
+        return result_of(models.Acted, await self._host.call("locator.blur", models.LocatorActionParams(locator=self._host.id)))
+
+    async def check(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.check")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.check", params))
+
+    async def clear(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.clear")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.clear", params))
+
+    async def click(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.click")
-        return result_of(models.Acted, await self._host.call("locator.click", models.ClickParams(locator=self._host.id)))
+        params = models.ClickParams(locator=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.click", params))
+
+    async def count(self) -> int:
+        """Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.count")
+        return result_of(models.Counted, await self._host.call("locator.count", models.LocatorQueryParams(locator=self._host.id))).count
+
+    async def dblclick(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.dblclick")
+        params = models.DblclickParams(locator=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.dblclick", params))
+
+    async def drag_to(self, target: AsyncLocator, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.drag_to")
+        params = models.DragToParams(locator=self._host.id, target=target._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.drag_to", params))
 
     async def evaluate_all(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
@@ -909,24 +995,81 @@ class AsyncLocator(AsyncHandle):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("locator.evaluate_all", params)).value
 
-    async def fill(self, value: str, *, secret: str | None | NotGiven = not_given) -> models.Acted:
+    async def fill(self, value: str | SecretPlaceholder, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.fill")
-        params = models.FillParams(locator=self._host.id, value=value)
-        if not isinstance(secret, NotGiven):
-            params.secret = secret
+        params = models.FillParams(locator=self._host.id, value="" if isinstance(value, SecretPlaceholder) else value)
+        if isinstance(value, SecretPlaceholder):
+            params.secret = value.name
+        if not isinstance(force, NotGiven):
+            params.force = force
         return result_of(models.Acted, await self._host.call("locator.fill", params))
 
-    async def press(self, key: str) -> models.Acted:
+    async def focus(self) -> models.Acted:
+        """Focuses the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.focus")
+        return result_of(models.Acted, await self._host.call("locator.focus", models.LocatorActionParams(locator=self._host.id)))
+
+    async def hover(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.hover")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.hover", params))
+
+    async def is_hidden(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_hidden", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def is_visible(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_visible", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def press(self, key: str, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.press")
-        return result_of(models.Acted, await self._host.call("locator.press", models.PressParams(locator=self._host.id, key=key)))
+        params = models.PressParams(locator=self._host.id, key=key)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.press", params))
+
+    async def press_sequentially(self, text: str | SecretPlaceholder, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.press_sequentially")
+        params = models.PressSequentiallyParams(locator=self._host.id, text="" if isinstance(text, SecretPlaceholder) else text)
+        if isinstance(text, SecretPlaceholder):
+            params.secret = text.name
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.press_sequentially", params))
 
     async def scroll_collect(self, function: str, *, arg: Any | NotGiven = not_given, idle_steps: int | None | NotGiven = not_given, max_rows: int | None | NotGiven = not_given, step_wait: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> models.ScrollCollected:
         """Reads a virtualized or infinite list whole: at each step a page function, called with each element the locator matches and its one JSON argument, in the isolated world unless `world` says otherwise, answers the element's `{ key, value }` or `null` to skip it, and each new key's value is kept in first-seen order, a duplicate key keeping its first. Then the last match is scrolled into view, a gesture through the guard, and the step waits up to `step_wait` for an element with a new key. It ends `end_of_list` after `idle_steps` steps in a row without one, or `max_rows` once it kept that many rows, and answers the rows, how it ended and the rows the list declares through `aria-rowcount` or its items' `aria-setsize` (`unknown` for `-1`, `null` for none). Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded` whose `observed` gives the rows kept and the last key; a guard refusal stops it with the guard's code, and an exception thrown in the page raises `page_function_failed`. No other read scrolls.
@@ -950,6 +1093,80 @@ class AsyncLocator(AsyncHandle):
         if not isinstance(world, NotGiven):
             params.world = None if world is None else models.World(world)
         return result_of(models.ScrollCollected, await self._host.call("locator.scroll_collect", params, timeout_setting="timeout.wait"))
+
+    async def scroll_into_view_if_needed(self) -> models.Acted:
+        """Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.scroll_into_view_if_needed")
+        return result_of(models.Acted, await self._host.call("locator.scroll_into_view_if_needed", models.LocatorActionParams(locator=self._host.id)))
+
+    async def select_option(self, values: list[models.SelectOption], *, force: bool | None | NotGiven = not_given) -> list[str]:
+        """Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_option")
+        params = models.SelectOptionParams(locator=self._host.id, values=values)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.SelectedOptions, await self._host.call("locator.select_option", params)).values
+
+    async def select_text(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_text")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.select_text", params))
+
+    async def set_checked(self, *, checked: bool, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_checked")
+        params = models.SetCheckedParams(locator=self._host.id, checked=checked)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.set_checked", params))
+
+    async def set_input_files(self, files: list[models.InputFile], *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_input_files")
+        params = models.SetInputFilesParams(locator=self._host.id, files=files)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.set_input_files", params))
+
+    async def tap(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.tap")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.tap", params))
+
+    async def uncheck(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.uncheck")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, await self._host.call("locator.uncheck", params))
 
     async def wait_for(self, *, state: Literal["attached", "detached", "visible", "hidden"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
         """Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
@@ -997,6 +1214,15 @@ class AsyncLocator(AsyncHandle):
         if not isinstance(world, NotGiven):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("locator.wait_for_function", params, timeout_setting="timeout.wait")).value
+
+    def _locator_id(self) -> models.Locator:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> AsyncLocator:
+        return AsyncLocator(self._host.child(value))
+
+    async def _count_matches(self) -> int:
+        return await self.count()
 
 
 class AsyncSchedule(AsyncHandle):
@@ -1531,7 +1757,7 @@ class PageTouchscreen:
         return result_of(models.Acted, self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
 
 
-class Page(Handle):
+class Page(PageLocators):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: HandleHost[models.PageId], session: Session) -> None:
@@ -1874,15 +2100,26 @@ class Page(Handle):
 
     def locator(self, selector: str) -> Locator:
         """A locator (ADR 0085): what an action looks for on a page, resolved
-        again at each use, never a handle on an element. Carries a root CSS
-        selector (matching inside open shadow roots) and an optional ordered
-        chain of composition steps resolved in one page read. Whether it reaches
-        inside a closed shadow root depends on the browser (ADR 0121): a CSS
-        selector reaches open roots only today.
+        again at each use, never a handle on an element. Carries either a root CSS
+        selector (piercing open shadow roots), an XPath expression (`//`, `..` or
+        `xpath=`, never piercing shadow roots), or a semantic `by` constructor
+        (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`,
+        `getByTitle`, `getByTestId`, piercing open shadow roots), plus an optional
+        ordered chain of composition steps resolved in one page read. Whether it
+        reaches inside a closed shadow root depends on the browser (ADR 0121): on
+        Chromium CSS and `getBy*` also reach closed author shadow roots (never
+        user-agent roots, never through XPath), so a locator unique on Firefox or
+        WebKit can raise `target_not_unique` there.
 
         Built without a call (ADR 0099).
         """
         return Locator(self._host.child(models.Locator(page_id=self._host.id, selector=selector)))
+
+    def _page_id(self) -> models.PageId:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> Locator:
+        return Locator(self._host.child(value))
 
     def __enter__(self) -> Self:
         """Holds it for a `with` block, which closes it."""
@@ -1893,7 +2130,7 @@ class Page(Handle):
         self.close()
 
 
-class Locator(Handle):
+class Locator(LocatorMethods):
     """A `locator` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: HandleHost[models.Locator]) -> None:
@@ -1901,13 +2138,86 @@ class Locator(Handle):
         self._host = host
         super().__init__(host, "locator", "locator")
 
-    def click(self) -> models.Acted:
+    def blur(self) -> models.Acted:
+        """Blurs the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.blur")
+        return result_of(models.Acted, self._host.call("locator.blur", models.LocatorActionParams(locator=self._host.id)))
+
+    def check(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.check")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.check", params))
+
+    def clear(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.clear")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.clear", params))
+
+    def click(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.click")
-        return result_of(models.Acted, self._host.call("locator.click", models.ClickParams(locator=self._host.id)))
+        params = models.ClickParams(locator=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.click", params))
+
+    def count(self) -> int:
+        """Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.count")
+        return result_of(models.Counted, self._host.call("locator.count", models.LocatorQueryParams(locator=self._host.id))).count
+
+    def dblclick(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.dblclick")
+        params = models.DblclickParams(locator=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.dblclick", params))
+
+    def drag_to(self, target: Locator, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.drag_to")
+        params = models.DragToParams(locator=self._host.id, target=target._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.drag_to", params))
 
     def evaluate_all(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
@@ -1922,24 +2232,81 @@ class Locator(Handle):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("locator.evaluate_all", params)).value
 
-    def fill(self, value: str, *, secret: str | None | NotGiven = not_given) -> models.Acted:
+    def fill(self, value: str | SecretPlaceholder, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.fill")
-        params = models.FillParams(locator=self._host.id, value=value)
-        if not isinstance(secret, NotGiven):
-            params.secret = secret
+        params = models.FillParams(locator=self._host.id, value="" if isinstance(value, SecretPlaceholder) else value)
+        if isinstance(value, SecretPlaceholder):
+            params.secret = value.name
+        if not isinstance(force, NotGiven):
+            params.force = force
         return result_of(models.Acted, self._host.call("locator.fill", params))
 
-    def press(self, key: str) -> models.Acted:
+    def focus(self) -> models.Acted:
+        """Focuses the element the locator matches once it is attached and unique (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.focus")
+        return result_of(models.Acted, self._host.call("locator.focus", models.LocatorActionParams(locator=self._host.id)))
+
+    def hover(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.hover")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.hover", params))
+
+    def is_hidden(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_hidden")
+        return result_of(models.LocatorBool, self._host.call("locator.is_hidden", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def is_visible(self) -> bool:
+        """Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_visible")
+        return result_of(models.LocatorBool, self._host.call("locator.is_visible", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def press(self, key: str, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.press")
-        return result_of(models.Acted, self._host.call("locator.press", models.PressParams(locator=self._host.id, key=key)))
+        params = models.PressParams(locator=self._host.id, key=key)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.press", params))
+
+    def press_sequentially(self, text: str | SecretPlaceholder, *, delay: int | None | NotGiven = not_given, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.press_sequentially")
+        params = models.PressSequentiallyParams(locator=self._host.id, text="" if isinstance(text, SecretPlaceholder) else text)
+        if isinstance(text, SecretPlaceholder):
+            params.secret = text.name
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.press_sequentially", params))
 
     def scroll_collect(self, function: str, *, arg: Any | NotGiven = not_given, idle_steps: int | None | NotGiven = not_given, max_rows: int | None | NotGiven = not_given, step_wait: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> models.ScrollCollected:
         """Reads a virtualized or infinite list whole: at each step a page function, called with each element the locator matches and its one JSON argument, in the isolated world unless `world` says otherwise, answers the element's `{ key, value }` or `null` to skip it, and each new key's value is kept in first-seen order, a duplicate key keeping its first. Then the last match is scrolled into view, a gesture through the guard, and the step waits up to `step_wait` for an element with a new key. It ends `end_of_list` after `idle_steps` steps in a row without one, or `max_rows` once it kept that many rows, and answers the rows, how it ended and the rows the list declares through `aria-rowcount` or its items' `aria-setsize` (`unknown` for `-1`, `null` for none). Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded` whose `observed` gives the rows kept and the last key; a guard refusal stops it with the guard's code, and an exception thrown in the page raises `page_function_failed`. No other read scrolls.
@@ -1963,6 +2330,80 @@ class Locator(Handle):
         if not isinstance(world, NotGiven):
             params.world = None if world is None else models.World(world)
         return result_of(models.ScrollCollected, self._host.call("locator.scroll_collect", params, timeout_setting="timeout.wait"))
+
+    def scroll_into_view_if_needed(self) -> models.Acted:
+        """Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.scroll_into_view_if_needed")
+        return result_of(models.Acted, self._host.call("locator.scroll_into_view_if_needed", models.LocatorActionParams(locator=self._host.id)))
+
+    def select_option(self, values: list[models.SelectOption], *, force: bool | None | NotGiven = not_given) -> list[str]:
+        """Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_option")
+        params = models.SelectOptionParams(locator=self._host.id, values=values)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.SelectedOptions, self._host.call("locator.select_option", params)).values
+
+    def select_text(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.select_text")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.select_text", params))
+
+    def set_checked(self, *, checked: bool, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_checked")
+        params = models.SetCheckedParams(locator=self._host.id, checked=checked)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.set_checked", params))
+
+    def set_input_files(self, files: list[models.InputFile], *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.set_input_files")
+        params = models.SetInputFilesParams(locator=self._host.id, files=files)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.set_input_files", params))
+
+    def tap(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.tap")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.tap", params))
+
+    def uncheck(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
+        """Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.uncheck")
+        params = models.ForceLocatorParams(locator=self._host.id)
+        if not isinstance(force, NotGiven):
+            params.force = force
+        return result_of(models.Acted, self._host.call("locator.uncheck", params))
 
     def wait_for(self, *, state: Literal["attached", "detached", "visible", "hidden"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
         """Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
@@ -2010,6 +2451,15 @@ class Locator(Handle):
         if not isinstance(world, NotGiven):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("locator.wait_for_function", params, timeout_setting="timeout.wait")).value
+
+    def _locator_id(self) -> models.Locator:
+        return self._host.id
+
+    def _make_locator(self, value: models.Locator) -> Locator:
+        return Locator(self._host.child(value))
+
+    def _count_matches(self) -> int:
+        return self.count()
 
 
 class Schedule(Handle):

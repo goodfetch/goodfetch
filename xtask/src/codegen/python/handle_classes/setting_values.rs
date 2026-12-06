@@ -5,6 +5,8 @@
 //! settings module's classes, as `settings` does, and validates the value
 //! into the model.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use serde_json::{Map, Value};
 
@@ -66,7 +68,10 @@ pub(super) fn setting_value(
     let Some(definition) = layer.definitions.get(model) else {
         return Ok(None);
     };
-    let written_out = written_out(definition, &layer.definitions);
+    let mut seen = BTreeSet::from([model]);
+    let Some(written_out) = written_out(definition, &layer.definitions, &mut seen) else {
+        return Ok(None);
+    };
     let Some(setting) = layer
         .settings
         .iter()
@@ -83,36 +88,48 @@ pub(super) fn setting_value(
 
 /// `schema` with each reference to a definition replaced by that
 /// definition, the referencing schema's own keywords over it, as the
-/// catalog writes a setting's value.
-fn written_out(schema: &Value, definitions: &Map<String, Value>) -> Value {
+/// catalog writes a setting's value. Returns `None` on a recursive `$ref`
+/// cycle (such as `Locator` -> `LocatorStep` -> `LocatorQuery`), which no
+/// setting value has.
+fn written_out<'a>(
+    schema: &'a Value,
+    definitions: &'a Map<String, Value>,
+    seen: &mut BTreeSet<&'a str>,
+) -> Option<Value> {
     match schema {
         Value::Object(object) => {
             let referenced = object
                 .get("$ref")
                 .and_then(Value::as_str)
                 .and_then(|reference| reference.strip_prefix("#/$defs/"))
-                .and_then(|name| definitions.get(name));
+                .and_then(|name| definitions.get(name).map(|def| (name, def)));
             let mut written = match referenced {
-                Some(definition) => match written_out(definition, definitions) {
-                    Value::Object(definition) => definition,
-                    _ => Map::new(),
-                },
+                Some((name, definition)) => {
+                    if !seen.insert(name) {
+                        return None;
+                    }
+                    let expanded = written_out(definition, definitions, seen);
+                    seen.remove(name);
+                    match expanded? {
+                        Value::Object(definition) => definition,
+                        _ => Map::new(),
+                    }
+                }
                 None => Map::new(),
             };
             for (keyword, value) in object {
                 if keyword == "$ref" && referenced.is_some() {
                     continue;
                 }
-                written.insert(keyword.clone(), written_out(value, definitions));
+                written.insert(keyword.clone(), written_out(value, definitions, seen)?);
             }
-            Value::Object(written)
+            Some(Value::Object(written))
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| written_out(item, definitions))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| written_out(item, definitions, seen))
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        other => Some(other.clone()),
     }
 }

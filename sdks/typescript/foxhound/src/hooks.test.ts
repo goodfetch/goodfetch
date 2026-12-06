@@ -260,6 +260,62 @@ describe("Crawl Hooks in code", () => {
       const allReplied = new Promise<void>((resolve) => {
         resolveAll = resolve;
       });
+      const hookBase = {
+        run_id: "run-hooks",
+        crawl_request: {
+          id: "req-1",
+          url: "https://shop.test/book/1",
+          label: "book",
+          method: "GET",
+          payload: { shelf: 4 },
+          depth: 0,
+        },
+        attempt: 1,
+        lease_epoch: 1,
+        tier: "browser",
+      };
+      const hookCalls = [
+        { id: "h1", hook: "br", stage: "before_request" },
+        { id: "h2", hook: "bn", stage: "before_navigation", page_id: "p1" },
+        { id: "h3", hook: "an", stage: "after_navigation", page_id: "p1" },
+        {
+          id: "h4",
+          hook: "ar",
+          stage: "after_response",
+          page_id: "p1",
+          response: {
+            url: "https://shop.test/book/1",
+            status: 200,
+            status_text: "OK",
+            headers: {},
+            request_id: "r1",
+            from_service_worker: false,
+          },
+        },
+        { id: "h5", hook: "pr", stage: "page_ready", page_id: "p1" },
+        {
+          id: "h6",
+          hook: "brc",
+          stage: "before_record_commit",
+          record: { dataset: "titles", data: { title: "Dune" } },
+        },
+      ];
+      let nextHookIndex = 0;
+      const sendNextHook = (): void => {
+        const next = hookCalls[nextHookIndex];
+        if (next === undefined) {
+          resolveAll?.();
+          return;
+        }
+        nextHookIndex += 1;
+        const { id, ...extra } = next;
+        send({
+          jsonrpc: "2.0",
+          id,
+          method: "crawl_hook.handle",
+          params: { ...hookBase, ...extra },
+        });
+      };
       let buffer = "";
       const writable = new WritableStream<Uint8Array>({
         write(chunk) {
@@ -297,54 +353,10 @@ describe("Crawl Hooks in code", () => {
                   seeds: [],
                 },
               });
-              const base = {
-                run_id: "run-hooks",
-                crawl_request: {
-                  id: "req-1",
-                  url: "https://shop.test/book/1",
-                  label: "book",
-                  method: "GET",
-                  payload: { shelf: 4 },
-                  depth: 0,
-                },
-                attempt: 1,
-                lease_epoch: 1,
-                tier: "browser",
-              };
-              const calls = [
-                { id: "h1", hook: "br", stage: "before_request" },
-                { id: "h2", hook: "bn", stage: "before_navigation", page_id: "p1" },
-                { id: "h3", hook: "an", stage: "after_navigation", page_id: "p1" },
-                {
-                  id: "h4",
-                  hook: "ar",
-                  stage: "after_response",
-                  page_id: "p1",
-                  response: {
-                    url: "https://shop.test/book/1",
-                    status: 200,
-                    status_text: "OK",
-                    headers: {},
-                    request_id: "r1",
-                    from_service_worker: false,
-                  },
-                },
-                { id: "h5", hook: "pr", stage: "page_ready", page_id: "p1" },
-                {
-                  id: "h6",
-                  hook: "brc",
-                  stage: "before_record_commit",
-                  record: { dataset: "titles", data: { title: "Dune" } },
-                },
-              ];
-              for (const { id, ...extra } of calls) {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  method: "crawl_hook.handle",
-                  params: { ...base, ...extra },
-                });
-              }
+              // Dispatch each stage after the previous stage replies, matching
+              // the engine's sequential attempt lifecycle rather than relying
+              // on reader microtask timing across `#crawlRuns` registration.
+              sendNextHook();
             } else if (method === "run.abort") {
               send({
                 jsonrpc: "2.0",
@@ -354,7 +366,7 @@ describe("Crawl Hooks in code", () => {
               closeReadable?.();
             } else if (typeof msgId === "string" && msgId.startsWith("h")) {
               hookReplies.set(msgId, parsed["result"]);
-              if (hookReplies.size === 6) resolveAll?.();
+              sendNextHook();
             }
           }
         },

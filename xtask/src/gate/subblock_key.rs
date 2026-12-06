@@ -2359,6 +2359,12 @@ fn hash_journeys_owning_members(
     Ok(())
 }
 
+/// Returns `true` for either unowned-test sentinel (`affected::UNOWNED` =
+/// `":unowned"` or the legacy internal `"::unowned"`).
+pub(super) fn is_unowned_sentinel(member: &str) -> bool {
+    member == affected::UNOWNED || member == "::unowned"
+}
+
 fn hash_stress_subblock(
     ctx: &SubblockKeyContext<'_>,
     hasher: &mut Sha256,
@@ -2375,6 +2381,7 @@ fn hash_stress_subblock(
         hash_kv(hasher, "stress_test", &count.to_string(), test_id);
     }
 
+    let pkg = (!is_unowned_sentinel(member)).then_some(member);
     match runner {
         Runner::Nextest => {
             hash_rust_subblock(
@@ -2390,13 +2397,13 @@ fn hash_stress_subblock(
             )?;
         }
         Runner::Vitest => {
-            hash_vitest_subblock(ctx, hasher, Some(member), spec)?;
+            hash_vitest_subblock(ctx, hasher, pkg, spec)?;
         }
         Runner::Playwright => {
-            hash_playwright_subblock(ctx, hasher, Some(member), spec)?;
+            hash_playwright_subblock(ctx, hasher, pkg, spec)?;
         }
         Runner::Pytest => {
-            hash_pytest_subblock(ctx, hasher, Some(member), spec)?;
+            hash_pytest_subblock(ctx, hasher, pkg, spec)?;
         }
     }
     Ok(())
@@ -4839,6 +4846,52 @@ edition = "2021"
             k_unowned_1,
             compute_subblock_key(&ctx3, &smoke_unowned).unwrap(),
             "smoke:pytest with :unowned must invalidate when unowned journey file changes"
+        );
+    }
+
+    #[test]
+    fn stress_unowned_sentinel_hashes_unowned_test_trees() {
+        let (dir, workspace, _head, _tree, _idx) = make_fixture_repo();
+        let root = dir.path();
+        write(root, "tests/unowned_case.test.ts", "export const v = 1;\n");
+        let (h1, t1, idx1) = commit_all(root, "add unowned ts test");
+        let empty = BTreeSet::new();
+
+        let stress_unowned = SubblockSpec {
+            step: "stress".to_owned(),
+            kind: SubblockKind::Stress {
+                tier: StressTier::T2,
+                runner: Runner::Vitest,
+                member: crate::affected::UNOWNED.to_owned(),
+                selected_tests: vec![(3, "tests/unowned_case.test.ts > case".to_owned())],
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("ci".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: true,
+            mcp_conformance_t2: true,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+            docs_site_prebuilt: None,
+        };
+        assert_eq!(
+            stress_unowned.kind.subblock_id().unwrap().as_str(),
+            "stress:t2:vitest::unowned"
+        );
+
+        let ctx1 = make_ctx(root, &h1, &t1, &idx1, &workspace, None, &empty);
+        let k1 = compute_subblock_key(&ctx1, &stress_unowned).unwrap();
+
+        write(root, "tests/unowned_case.test.ts", "export const v = 2;\n");
+        let (h2, t2, idx2) = commit_all(root, "edit unowned ts test");
+        let ctx2 = make_ctx(root, &h2, &t2, &idx2, &workspace, None, &empty);
+        let k2 = compute_subblock_key(&ctx2, &stress_unowned).unwrap();
+        assert_ne!(
+            k1, k2,
+            "stress:t2:vitest::unowned must invalidate when an unowned test file changes"
         );
     }
 }

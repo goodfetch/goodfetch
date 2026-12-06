@@ -1009,7 +1009,7 @@ impl SubblockSession {
             let stage = tempfile::tempdir().context("creating stress sub-block stage dir")?;
             let ev_stage = stage.path().join("evidence");
             let summary_xml = render_stress_summary_xml(selected_tests);
-            let slug_member = strip_runner_prefix(member).replace('/', "_");
+            let slug_member = strip_runner_prefix(member).replace(['/', ':'], "_");
             stage_single_runner_evidence(
                 &ev_stage,
                 "stress",
@@ -1554,13 +1554,11 @@ impl SubblockSession {
             let stage = tempfile::tempdir().context("creating split non-rust journal stage dir")?;
             let tmp_xml = stage.path().join("attempt.xml");
             std::fs::write(&tmp_xml, &pkg_xml)?;
-            let pkg_exit = if cases.iter().any(|c| c.ending == Ending::Failed) {
-                if exit_status != 0 { exit_status } else { 1 }
-            } else if interrupted {
-                exit_status
-            } else {
-                0
-            };
+            let pkg_exit = non_rust_package_exit(
+                cases.iter().any(|c| c.ending == Ending::Failed),
+                exit_status,
+                interrupted,
+            );
             self.record_one_non_rust_package_journal(
                 step,
                 suite,
@@ -2406,11 +2404,7 @@ fn audit_entries_block_subblock(
     })
 }
 
-/// Returns `true` for either unowned-test sentinel (`affected::UNOWNED` =
-/// `":unowned"` or the legacy internal `"::unowned"`).
-pub(super) fn is_unowned_sentinel(member: &str) -> bool {
-    member == affected::UNOWNED || member == "::unowned"
-}
+pub(super) use super::subblock_key::is_unowned_sentinel;
 
 /// Returns `Some(bare_package)` only when `packages` names a single concrete
 /// package (never an unowned sentinel, whose full-runner XML must be split).
@@ -2667,11 +2661,37 @@ fn infer_member_from_test_id(
                 .next()
                 .unwrap_or(test_id)
                 .trim();
-            workspace.owner(path).map_or_else(
-                || "unowned".to_owned(),
-                |m| strip_runner_prefix(&m).to_owned(),
-            )
+            let Some(owner) = workspace.owner(path) else {
+                return affected::UNOWNED.to_owned();
+            };
+            if owner.starts_with("ts:") || owner.starts_with("pytest:") {
+                let prefix_hint = if runner == Runner::Pytest {
+                    "pytest:"
+                } else {
+                    "ts:"
+                };
+                format!("{prefix_hint}{}", strip_runner_prefix(&owner))
+            } else {
+                owner
+            }
         }
+    }
+}
+
+/// Maps a non-Rust multi-package runner exit code onto one split package's
+/// journal attempt exit status (`L-05` strict allowlist): only normal pass (`0`)
+/// or normal sibling test failure (`1`) yields `0` for an all-passing package;
+/// fatal/abnormal runner exits (e.g. pytest `2..=5`, panic `101`, timeout `124`,
+/// OOM `137`) stay non-zero so partial passing XML is never masked as `0`.
+fn non_rust_package_exit(pkg_failed: bool, exit_status: i32, interrupted: bool) -> i32 {
+    if pkg_failed {
+        if exit_status != 0 { exit_status } else { 1 }
+    } else if interrupted {
+        exit_status
+    } else if exit_status == 0 || exit_status == 1 {
+        0
+    } else {
+        exit_status
     }
 }
 
@@ -2727,10 +2747,8 @@ fn process_non_rust_split_event(
             None if element.local_name().as_ref() == b"testsuite" => {
                 let pkg = suite_package_owner(element, workspace);
                 if runner == Runner::Pytest && pkg.is_none() {
-                    let suite_name =
-                        element_attr(element, b"name").unwrap_or_else(|| "pytest".to_owned());
                     *active_suite = Some(ActiveNonRustSuite::PytestCases(PytestSuiteSplit::new(
-                        suite_name,
+                        element, before,
                     )));
                 } else {
                     let acc = by_pkg.entry(pkg.clone()).or_default();
@@ -2881,15 +2899,35 @@ struct PytestPkgAcc {
 
 struct PytestSuiteSplit {
     suite_name: String,
+    suite_start_byte: usize,
+    suite_end_byte: usize,
+    suite_tests: usize,
+    suite_failures: usize,
+    suite_errors: usize,
     suite_depth: usize,
     active_case: Option<ActivePytestCase>,
     by_pkg: BTreeMap<Option<String>, PytestPkgAcc>,
 }
 
 impl PytestSuiteSplit {
-    fn new(suite_name: String) -> Self {
+    fn new(element: &BytesStart<'_>, start_byte: usize) -> Self {
+        let suite_name = element_attr(element, b"name").unwrap_or_else(|| "pytest".to_owned());
+        let suite_tests = element_attr(element, b"tests")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let suite_failures = element_attr(element, b"failures")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let suite_errors = element_attr(element, b"errors")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
         Self {
             suite_name,
+            suite_start_byte: start_byte,
+            suite_end_byte: start_byte,
+            suite_tests,
+            suite_failures,
+            suite_errors,
             suite_depth: 1,
             active_case: None,
             by_pkg: BTreeMap::new(),
@@ -2968,7 +3006,11 @@ impl PytestSuiteSplit {
                 acc.case_ranges.push((done.start_byte, after));
             }
         }
-        self.suite_depth == 0
+        if self.suite_depth == 0 {
+            self.suite_end_byte = after;
+            return true;
+        }
+        false
     }
 
     fn flush_into(
@@ -2976,6 +3018,18 @@ impl PytestSuiteSplit {
         input_bytes: &[u8],
         out: &mut BTreeMap<Option<String>, NonRustSplitAcc>,
     ) -> Result<()> {
+        if self.by_pkg.is_empty() {
+            if self.suite_errors > 0 || self.suite_failures > 0 {
+                let dest = out.entry(None).or_default();
+                dest.tests += self.suite_tests;
+                dest.failures += self.suite_failures;
+                dest.errors += self.suite_errors;
+                dest.suites_xml
+                    .extend_from_slice(&input_bytes[self.suite_start_byte..self.suite_end_byte]);
+                dest.suites_xml.push(b'\n');
+            }
+            return Ok(());
+        }
         for (pkg, pkg_acc) in self.by_pkg {
             let dest = out.entry(pkg).or_default();
             dest.tests += pkg_acc.tests;
@@ -3023,11 +3077,36 @@ fn pytest_testcase_package_owner(
     element: &BytesStart<'_>,
     workspace: &WorkspaceMembers,
 ) -> Option<String> {
-    let classname = element_attr(element, b"classname")?;
-    let file_path = junit::pytest_module_file_path(&classname).replace('\\', "/");
-    workspace
-        .owner(&file_path)
-        .map(|owner| strip_runner_prefix(&owner).to_owned())
+    if let Some(classname) = element_attr(element, b"classname")
+        && !classname.trim().is_empty()
+    {
+        let file_path = junit::pytest_module_file_path(classname.trim()).replace('\\', "/");
+        if let Some(owner) = workspace.owner(&file_path) {
+            return Some(strip_runner_prefix(&owner).to_owned());
+        }
+    }
+    if let Some(file) = element_attr(element, b"file")
+        && !file.trim().is_empty()
+    {
+        let file_path = file.trim().replace('\\', "/");
+        if let Some(owner) = workspace.owner(&file_path) {
+            return Some(strip_runner_prefix(&owner).to_owned());
+        }
+    }
+    if let Some(name) = element_attr(element, b"name")
+        && !name.trim().is_empty()
+    {
+        let trimmed = name.trim();
+        let file_path = if trimmed.contains('/') || trimmed.contains('\\') {
+            trimmed.replace('\\', "/")
+        } else {
+            junit::pytest_module_file_path(trimmed).replace('\\', "/")
+        };
+        if let Some(owner) = workspace.owner(&file_path) {
+            return Some(strip_runner_prefix(&owner).to_owned());
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -3817,5 +3896,132 @@ reason = "different runner must not exclude nextest"
         assert!(!dupes.contains("crate-b"));
         assert_eq!(by_crate["crate-a"], "<first/>");
         assert_eq!(by_crate["crate-b"], "<only/>");
+    }
+
+    #[test]
+    fn parse_stress_selection_preserves_unowned_sentinel_and_dual_manifest_prefixes() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+        let selection = concat!(
+            "3\tvitest\tadapters/collie/langchain/tests/foo.test.ts > suite > test\n",
+            "3\tpytest\tadapters/collie/langchain/tests/test_bar.py::test_bar\n",
+            "2\tpytest\tsdks/python/collie/tests/test_ok.py::test_ok\n",
+            "2\tvitest\ttests/unowned_helper.test.ts > suite > test\n",
+            "2\tpytest\ttests/test_unowned.py::test_x\n",
+            "2\tplaywright\ttests/unowned.spec.ts > suite > test\n",
+        );
+        let grouped = parse_stress_selection_by_group(selection, &workspace);
+
+        assert!(
+            grouped.contains_key(&(Runner::Vitest, "ts:adapters/collie/langchain".to_owned())),
+            "vitest dual-manifest owner must preserve ts: prefix: {grouped:?}"
+        );
+        assert!(
+            grouped.contains_key(&(
+                Runner::Pytest,
+                "pytest:adapters/collie/langchain".to_owned()
+            )),
+            "pytest dual-manifest owner must preserve pytest: prefix: {grouped:?}"
+        );
+        assert!(
+            grouped.contains_key(&(Runner::Pytest, "sdks/python/collie".to_owned())),
+            "single-manifest owner must remain bare: {grouped:?}"
+        );
+        for runner in [Runner::Vitest, Runner::Pytest, Runner::Playwright] {
+            assert!(
+                grouped.contains_key(&(runner, crate::affected::UNOWNED.to_owned())),
+                "{runner:?} unowned stress tests must use affected::UNOWNED (`:unowned`): {grouped:?}"
+            );
+            assert!(
+                !grouped.contains_key(&(runner, "unowned".to_owned())),
+                "{runner:?} must never use bare `unowned`: {grouped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_non_rust_junit_routes_empty_classname_and_preserves_empty_error_testsuite() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+
+        // Collection errors emit `classname=""` with module path in `file` or `name`.
+        let collection_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="2" failures="0" skipped="0" tests="2" time="0.1">
+    <testcase classname="" file="sdks/python/collie/tests/test_broken.py" name="test_broken" time="0.0">
+      <error message="collection failure">ImportError</error>
+    </testcase>
+    <testcase classname="" name="adapters.collie.langchain.tests.test_collect" time="0.0">
+      <error message="collection failure">SyntaxError</error>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#;
+        let split =
+            split_non_rust_junit_by_package(Runner::Pytest, collection_xml, &workspace).unwrap();
+        assert!(
+            split.contains_key(&Some("sdks/python/collie".to_owned())),
+            "empty classname must fall back to file attribute: {:?}",
+            split.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            split.contains_key(&Some("adapters/collie/langchain".to_owned())),
+            "empty classname must fall back to name module path: {:?}",
+            split.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !split.contains_key(&None),
+            "owned collection errors must not fall through to unowned: {:?}",
+            split.keys().collect::<Vec<_>>()
+        );
+
+        // Non-self-closing `<testsuite>` with 0 `<testcase>` children and non-zero
+        // `errors` or `failures` must not be silently dropped.
+        let empty_err_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="1" failures="0" skipped="0" tests="0" time="0.0">
+    <system-err>fatal internal error</system-err>
+  </testsuite>
+</testsuites>
+"#;
+        let split_err =
+            split_non_rust_junit_by_package(Runner::Pytest, empty_err_xml, &workspace).unwrap();
+        let preserved = split_err
+            .get(&None)
+            .expect("empty error-bearing non-self-closing testsuite must be preserved under None");
+        assert!(
+            preserved.contains(r#"errors="1""#) && preserved.contains("fatal internal error"),
+            "preserved suite must keep errors=1 and inner diagnostics:\n{preserved}"
+        );
+
+        let empty_fail_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="0" failures="1" skipped="0" tests="0" time="0.0"></testsuite>
+</testsuites>
+"#;
+        let split_fail =
+            split_non_rust_junit_by_package(Runner::Pytest, empty_fail_xml, &workspace).unwrap();
+        let preserved_fail = split_fail.get(&None).expect(
+            "empty failure-bearing non-self-closing testsuite must be preserved under None",
+        );
+        assert!(
+            preserved_fail.contains(r#"failures="1""#),
+            "preserved suite must keep failures=1:\n{preserved_fail}"
+        );
+    }
+
+    #[test]
+    fn non_rust_package_exit_blocks_fatal_codes_from_zero() {
+        assert_eq!(non_rust_package_exit(false, 0, false), 0);
+        assert_eq!(non_rust_package_exit(false, 1, false), 0);
+        assert_eq!(non_rust_package_exit(true, 0, false), 1);
+        assert_eq!(non_rust_package_exit(true, 1, false), 1);
+        assert_eq!(non_rust_package_exit(true, 2, false), 2);
+        assert_eq!(non_rust_package_exit(false, 143, true), 143);
+        for blocked in [2, 3, 4, 5, 101, 124, 125, 126, 127, 137] {
+            assert_eq!(
+                non_rust_package_exit(false, blocked, false),
+                blocked,
+                "fatal non-Rust exit={blocked} must not be masked as 0"
+            );
+        }
     }
 }

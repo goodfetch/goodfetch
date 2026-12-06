@@ -661,11 +661,61 @@ impl Engine {
     /// # Cancel safety
     ///
     /// Dropping the future cancels nothing it started; run it to its end.
-    pub async fn run_daemon(
+    pub fn run_daemon(
+        &self,
+        listener: DaemonListener,
+        dependencies: Dependencies,
+        options: DaemonOptions,
+    ) -> impl std::future::Future<Output = DaemonEnd> + Send + use<'_> {
+        self.run_daemon_with_ready(listener, dependencies, options, None)
+    }
+
+    /// Runs as a Daemon on `dependencies`, invoking `on_ready` once
+    /// [`crate::group::resume`] has finished and before accepting Client
+    /// Connections. If `on_ready` returns `Err`, the Daemon stops its started
+    /// tasks and returns that error without serving.
+    ///
+    /// # Errors
+    ///
+    /// Any error returned by `on_ready`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels nothing it started; run it to its end.
+    pub async fn run_daemon_announcing<E: Send>(
+        &self,
+        listener: DaemonListener,
+        dependencies: Dependencies,
+        options: DaemonOptions,
+        on_ready: impl FnOnce() -> Result<(), E> + Send,
+    ) -> Result<DaemonEnd, E> {
+        let mut on_ready = Some(on_ready);
+        let mut announce_error = None;
+        let mut announce = || match on_ready
+            .take()
+            .expect("invariant: on_ready runs at most once")()
+        {
+            Ok(()) => true,
+            Err(error) => {
+                announce_error = Some(error);
+                false
+            }
+        };
+        let ended = self
+            .run_daemon_with_ready(listener, dependencies, options, Some(&mut announce))
+            .await;
+        match announce_error {
+            Some(error) => Err(error),
+            None => Ok(ended),
+        }
+    }
+
+    async fn run_daemon_with_ready(
         &self,
         listener: DaemonListener,
         dependencies: Dependencies,
         mut options: DaemonOptions,
+        on_ready: Option<&mut (dyn FnMut() -> bool + Send)>,
     ) -> DaemonEnd {
         let owner = TaskOwner::root(dependencies.blocking);
         let (runs, events, context) = self.start_runs(
@@ -678,20 +728,27 @@ impl Engine {
         // accepting calls, so its listener and lead-confirmation state are
         // ready at once.
         crate::group::resume(context.clone(), self.identity().clone()).await;
-        let ended = daemon::serve(
-            daemon::Serving {
-                dispatch: Arc::clone(&self.dispatch),
-                runs: runs.clone(),
-                events,
-                engine: context.clone(),
-                metrics: self.metrics.clone(),
-                setup: self.exposed_setup.clone(),
-            },
-            listener,
-            options,
-            &owner,
-        )
-        .await;
+        let ended = if let Some(on_ready) = on_ready
+            && !on_ready()
+        {
+            drop((listener, options, events));
+            DaemonEnd::Stopped
+        } else {
+            daemon::serve(
+                daemon::Serving {
+                    dispatch: Arc::clone(&self.dispatch),
+                    runs: runs.clone(),
+                    events,
+                    engine: context.clone(),
+                    metrics: self.metrics.clone(),
+                    setup: self.exposed_setup.clone(),
+                },
+                listener,
+                options,
+                &owner,
+            )
+            .await
+        };
         context.clear_runtime_handles();
         drop(context);
         if matches!(

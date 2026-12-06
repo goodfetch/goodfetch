@@ -82,6 +82,12 @@ const CALLGRIND_NAMES_ENV: &str = "GOODFETCH_CALLGRIND_NAMES";
 /// Minimum granted cores required before building `[head]`, `[base]`, and
 /// `[reference]` trees concurrently.
 const PARALLEL_BUILD_MIN_CORES: usize = 24;
+/// Estimated peak RAM per concurrent Cargo bench build tree (thin-LTO link +
+/// rustc RSS), used to cap concurrent waves without triggering OOM (#4441).
+const PARALLEL_BUILD_MEM_PER_TREE_GIB: u64 = 30;
+/// Host RAM headroom reserved outside concurrent `xtask perf build` waves (#4441),
+/// staying above `constrained-shuffled`'s `MemoryHigh=32G` plus OS/slab overhead.
+const PARALLEL_BUILD_MEM_HEADROOM_GIB: u64 = 40;
 /// Longest-running heap target granted inner `GUNGRAUN_PARALLEL` tokens.
 const FRONTIER_HEAP_TARGET: &str = "goodfetch-frontier/heap";
 /// Maximum inner parallelism reserved by [`FRONTIER_HEAP_TARGET`].
@@ -196,9 +202,15 @@ fn reference_tree(root: &Path) -> PathBuf {
     out(root).join("reference")
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PerfJobsBudget {
+    cores: usize,
+    explicit: bool,
+}
+
 /// Core/token budget for `xtask perf`: `GOODFETCH_PERF_JOBS` when set, else
 /// `available_parallelism()`.
-fn perf_jobs() -> Result<usize> {
+fn perf_jobs_budget() -> Result<PerfJobsBudget> {
     match std::env::var(PERF_JOBS_ENV) {
         Ok(raw) if !raw.trim().is_empty() => {
             let parsed: usize = raw.trim().parse().with_context(|| {
@@ -207,15 +219,25 @@ fn perf_jobs() -> Result<usize> {
             if parsed == 0 {
                 bail!("{PERF_JOBS_ENV} must be at least 1, got 0");
             }
-            Ok(parsed)
+            Ok(PerfJobsBudget {
+                cores: parsed,
+                explicit: true,
+            })
         }
-        Ok(_) | Err(std::env::VarError::NotPresent) => {
-            Ok(std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
-        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(PerfJobsBudget {
+            cores: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            explicit: false,
+        }),
         Err(std::env::VarError::NotUnicode(_)) => {
             bail!("{PERF_JOBS_ENV} is not valid UTF-8")
         }
     }
+}
+
+/// Core/token budget for `xtask perf`: `GOODFETCH_PERF_JOBS` when set, else
+/// `available_parallelism()`.
+fn perf_jobs() -> Result<usize> {
+    Ok(perf_jobs_budget()?.cores)
 }
 
 /// Whether `GOODFETCH_PERF_CACHE_SHADOW=1` shadow verification is enabled.
@@ -249,7 +271,8 @@ pub(crate) fn resolve_perf_base(root: &Path, base: &str, records: Option<&Path>)
 /// given), and the reference build when one is pinned and not cached locally,
 /// and builds their and the head's `targets`.
 pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> Result<()> {
-    let granted_cores = perf_jobs()?;
+    let budget = perf_jobs_budget()?;
+    let granted_cores = budget.cores;
     let shadow = cache_shadow_enabled()?;
     let commit = resolve_perf_base(root, options.base, options.records)?;
     let targets = options.targets;
@@ -280,6 +303,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
     let (base_cached_targets, base_build_targets) =
         partition_cached_base_targets(&cache_path, &commit, &base_targets, &fingerprint, shadow);
 
+    let mem_available_gib = read_mem_available_gib();
     let (reference, head_stdout) = if granted_cores >= PARALLEL_BUILD_MIN_CORES {
         build_trees_parallel(
             cargo,
@@ -291,7 +315,8 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             ref_commit.as_deref(),
             &cache_path,
             &fingerprint,
-            granted_cores,
+            budget,
+            mem_available_gib,
             shadow,
         )?
     } else {
@@ -305,6 +330,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             ref_commit.as_deref(),
             &cache_path,
             &fingerprint,
+            budget,
             shadow,
         )?
     };
@@ -376,9 +402,77 @@ fn partition_cached_base_targets(
     (cached, to_build)
 }
 
+fn read_mem_available_gib() -> Option<u64> {
+    crate::environment::read_mem_available_gib()
+}
+
+/// Maximum number of perf build trees (`[head]`, `[base]`, `[reference]`)
+/// allowed to compile concurrently given `active_trees`, `granted_cores`, and
+/// currently available host RAM (`mem_available_gib`).
+///
+/// Requires `>= 24` cores plus `40 GiB` headroom + `30 GiB` per concurrent
+/// tree (`>= 130 GiB` -> 3, `>= 100 GiB` -> 2, `< 100 GiB` or unknown -> 1).
+fn max_parallel_perf_trees(
+    active_trees: usize,
+    granted_cores: usize,
+    mem_available_gib: Option<u64>,
+) -> usize {
+    if active_trees <= 1 {
+        return active_trees;
+    }
+    if granted_cores < PARALLEL_BUILD_MIN_CORES {
+        return 1;
+    }
+    let Some(avail_gib) = mem_available_gib else {
+        return 1;
+    };
+    let budget_gib = avail_gib.saturating_sub(PARALLEL_BUILD_MEM_HEADROOM_GIB);
+    let mem_cap =
+        usize::try_from(budget_gib / PARALLEL_BUILD_MEM_PER_TREE_GIB).unwrap_or(usize::MAX);
+    mem_cap.clamp(1, active_trees)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum BuildTree {
+    Head,
+    Base,
+    Reference,
+}
+
+/// Resolves the `CARGO_BUILD_JOBS` override for sequential (`< 24` cores) perf
+/// tree builds.
+///
+/// - When `GOODFETCH_PERF_JOBS` is explicitly set (`explicit_perf_jobs`),
+///   enforces `Some(granted_cores.max(1))`.
+/// - When `GOODFETCH_PERF_JOBS` is unset and the caller explicitly set
+///   `CARGO_BUILD_JOBS`, preserves it (`None`) unless it exceeds
+///   `granted_cores` (e.g. an outer value larger than the current cgroup CPU
+///   grant), in which case it clamps to `Some(granted_cores.max(1))`.
+/// - When neither is set, returns `Some(granted_cores.max(1))`.
+fn serial_tree_cargo_build_jobs(
+    granted_cores: usize,
+    explicit_perf_jobs: bool,
+    caller_cargo_build_jobs: Option<&str>,
+) -> Option<usize> {
+    let cap = granted_cores.max(1);
+    if explicit_perf_jobs {
+        return Some(cap);
+    }
+    let Some(raw) = caller_cargo_build_jobs
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(cap);
+    };
+    match raw.parse::<usize>() {
+        Ok(jobs) if jobs > cap => Some(cap),
+        _ => None,
+    }
+}
+
 /// Builds `[head]`, then `[base]`, then `[reference]` sequentially (`< 24`
-/// cores) so each batched `cargo bench --no-run` gets all cores uncontended
-/// and a failing head or base aborts before starting later trees.
+/// cores) so each batched `cargo bench --no-run` gets all granted cores
+/// uncontended and a failing head or base aborts before starting later trees.
 #[expect(
     clippy::too_many_arguments,
     reason = "build orchestrator coordinates three trees and cache inputs without hidden state"
@@ -393,16 +487,23 @@ fn build_trees_serial(
     ref_commit: Option<&str>,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
+    budget: PerfJobsBudget,
     shadow: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
     let never_cancel = AtomicBool::new(false);
+    let caller_cargo_build_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
+    let per_tree_jobs = serial_tree_cargo_build_jobs(
+        budget.cores,
+        budget.explicit,
+        caller_cargo_build_jobs.as_deref(),
+    );
     let head_stdout = build_batches(
         "head",
         cargo,
         root,
         target_directory,
         head_targets,
-        None,
+        per_tree_jobs,
         &never_cancel,
         true,
     )?;
@@ -414,7 +515,7 @@ fn build_trees_serial(
             target_directory: &target_directory.join(BASE_TARGET),
         },
         base_build_targets,
-        None,
+        per_tree_jobs,
         &never_cancel,
     )?;
     let Some(ref_commit) = ref_commit else {
@@ -438,16 +539,17 @@ fn build_trees_serial(
                 target_directory: &target_directory.join(REFERENCE_TARGET),
             },
             &prepared.targets,
-            None,
+            per_tree_jobs,
             &never_cancel,
         )?;
     }
     Ok((Some(prepared), head_stdout))
 }
 
-/// Builds `[head]`, `[base]`, and uncached `[reference]` concurrently when
-/// granted `>= 24` cores, splitting `CARGO_BUILD_JOBS` statically across active
-/// trees and fail-fast killing sibling builds on first error.
+/// Builds active `[head]`, `[base]`, and uncached `[reference]` trees in
+/// memory-bounded concurrent waves when granted `>= 24` cores, splitting
+/// `CARGO_BUILD_JOBS` statically across each wave (always capped at
+/// `granted_cores`) and fail-fast killing sibling builds on first error.
 #[expect(
     clippy::too_many_arguments,
     reason = "build orchestrator coordinates three trees and cache inputs without hidden state"
@@ -462,7 +564,8 @@ fn build_trees_parallel(
     ref_commit: Option<&str>,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
-    granted_cores: usize,
+    budget: PerfJobsBudget,
+    mem_available_gib: Option<u64>,
     shadow: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
     let prepared_ref = ref_commit
@@ -484,70 +587,143 @@ fn build_trees_parallel(
     let build_ref = prepared_ref
         .as_ref()
         .is_some_and(|reference| !reference.cached && !reference.targets.is_empty());
-    let active_trees = usize::from(build_head) + usize::from(build_base) + usize::from(build_ref);
-    let per_tree_jobs = (active_trees > 1).then(|| (granted_cores / active_trees).max(1));
-    let cancel = AtomicBool::new(false);
+    let mut active = Vec::with_capacity(3);
+    if build_head {
+        active.push(BuildTree::Head);
+    }
+    if build_base {
+        active.push(BuildTree::Base);
+    }
+    if build_ref {
+        active.push(BuildTree::Reference);
+    }
+    if active.is_empty() {
+        return Ok((prepared_ref, Vec::new()));
+    }
+
+    let max_concurrent = max_parallel_perf_trees(active.len(), budget.cores, mem_available_gib);
+    if active.len() > 1 && max_concurrent < active.len() {
+        output::error(&format!(
+            "perf build: limiting concurrent build trees to {max_concurrent}/{} (mem_available_gib={mem_available_gib:?})",
+            active.len()
+        ));
+    }
+
     let base_target_dir = target_directory.join(BASE_TARGET);
     let ref_target_dir = target_directory.join(REFERENCE_TARGET);
     let ref_tree = reference_tree(root);
+    let ref_targets: &[String] = prepared_ref
+        .as_ref()
+        .map_or(&[], |reference| reference.targets.as_slice());
+    let mut head_stdout = Vec::new();
 
+    for wave in active.chunks(max_concurrent) {
+        if let Some(stdout) = run_build_wave(
+            wave,
+            cargo,
+            root,
+            base_tree,
+            target_directory,
+            &base_target_dir,
+            &ref_tree,
+            &ref_target_dir,
+            head_targets,
+            base_build_targets,
+            ref_targets,
+            budget,
+        )? {
+            head_stdout = stdout;
+        }
+    }
+
+    Ok((prepared_ref, head_stdout))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs one memory-bounded concurrent build wave across up to three trees"
+)]
+fn run_build_wave(
+    wave: &[BuildTree],
+    cargo: &OsStr,
+    root: &Path,
+    base_tree: &Path,
+    target_directory: &Path,
+    base_target_dir: &Path,
+    ref_tree: &Path,
+    ref_target_dir: &Path,
+    head_targets: &[String],
+    base_build_targets: &[String],
+    ref_targets: &[String],
+    budget: PerfJobsBudget,
+) -> Result<Option<Vec<u8>>> {
+    let per_tree_jobs = if wave.len() == 1 {
+        let caller_cargo_build_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
+        serial_tree_cargo_build_jobs(
+            budget.cores,
+            budget.explicit,
+            caller_cargo_build_jobs.as_deref(),
+        )
+    } else {
+        Some((budget.cores / wave.len()).max(1))
+    };
+    let cancel = AtomicBool::new(false);
     let (head_res, other_results) = std::thread::scope(|scope| {
         let cancel_ref = &cancel;
-        let head_handle = build_head.then(|| {
-            scope.spawn(move || {
-                child_cargo::record_cancel_on_err(
-                    cancel_ref,
-                    build_batches(
-                        "head",
-                        cargo,
-                        root,
-                        target_directory,
-                        head_targets,
-                        per_tree_jobs,
-                        cancel_ref,
-                        true,
-                    ),
-                )
-            })
-        });
-        let mut handles = Vec::with_capacity(active_trees);
-        if build_base {
-            let base_side = Side {
-                name: "base",
-                tree: base_tree,
-                target_directory: &base_target_dir,
-            };
-            handles.push(scope.spawn(move || {
-                child_cargo::record_cancel_on_err(
-                    cancel_ref,
-                    build_side(
-                        cargo,
-                        &base_side,
-                        base_build_targets,
-                        per_tree_jobs,
-                        cancel_ref,
-                    ),
-                )
-            }));
-        }
-        if let Some(reference) = prepared_ref.as_ref().filter(|_| build_ref) {
-            let ref_side = Side {
-                name: "reference",
-                tree: &ref_tree,
-                target_directory: &ref_target_dir,
-            };
-            handles.push(scope.spawn(move || {
-                child_cargo::record_cancel_on_err(
-                    cancel_ref,
-                    build_side(
-                        cargo,
-                        &ref_side,
-                        &reference.targets,
-                        per_tree_jobs,
-                        cancel_ref,
-                    ),
-                )
-            }));
+        let mut head_handle = None;
+        let mut handles = Vec::with_capacity(wave.len());
+        for &tree in wave {
+            match tree {
+                BuildTree::Head => {
+                    head_handle = Some(scope.spawn(move || {
+                        child_cargo::record_cancel_on_err(
+                            cancel_ref,
+                            build_batches(
+                                "head",
+                                cargo,
+                                root,
+                                target_directory,
+                                head_targets,
+                                per_tree_jobs,
+                                cancel_ref,
+                                true,
+                            ),
+                        )
+                    }));
+                }
+                BuildTree::Base => {
+                    let base_side = Side {
+                        name: "base",
+                        tree: base_tree,
+                        target_directory: base_target_dir,
+                    };
+                    handles.push(scope.spawn(move || {
+                        child_cargo::record_cancel_on_err(
+                            cancel_ref,
+                            build_side(
+                                cargo,
+                                &base_side,
+                                base_build_targets,
+                                per_tree_jobs,
+                                cancel_ref,
+                            ),
+                        )
+                    }));
+                }
+                BuildTree::Reference => {
+                    let ref_side = Side {
+                        name: "reference",
+                        tree: ref_tree,
+                        target_directory: ref_target_dir,
+                    };
+                    handles.push(scope.spawn(move || {
+                        child_cargo::record_cancel_on_err(
+                            cancel_ref,
+                            build_side(cargo, &ref_side, ref_targets, per_tree_jobs, cancel_ref),
+                        )
+                    }));
+                }
+            }
         }
         (
             head_handle.map(join_scoped),
@@ -555,9 +731,9 @@ fn build_trees_parallel(
         )
     });
     let (head_stdout, head_err) = match head_res {
-        Some(Ok(stdout)) => (stdout, None),
-        Some(Err(err)) => (Vec::new(), Some(err)),
-        None => (Vec::new(), None),
+        Some(Ok(stdout)) => (Some(stdout), None),
+        Some(Err(err)) => (None, Some(err)),
+        None => (None, None),
     };
     let mut results = Vec::with_capacity(other_results.len() + usize::from(head_err.is_some()));
     if let Some(err) = head_err {
@@ -565,7 +741,7 @@ fn build_trees_parallel(
     }
     results.extend(other_results);
     first_root_build_error(results)?;
-    Ok((prepared_ref, head_stdout))
+    Ok(head_stdout)
 }
 
 fn join_scoped<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
@@ -687,6 +863,9 @@ fn hash_head_executables_from_messages(
             continue;
         };
         if !selected.contains(resolved.as_str()) {
+            continue;
+        }
+        if !reference_cache::allows_head_executable_cache(&resolved) {
             continue;
         }
         let digest = reference_cache::sha256_file(executable)?;
@@ -1062,6 +1241,10 @@ struct PreparedRun {
     base_chunks: BTreeMap<String, String>,
     head_chunks: BTreeMap<String, String>,
     ref_chunks: BTreeMap<String, String>,
+    /// Head target chunks reused from `head_executables` on `!shadow` hits so
+    /// clean-commit `TreePosition::Head` persistence stays complete without
+    /// re-saving `head_executables` (#4483).
+    exe_reused_head: BTreeMap<String, String>,
     shadow_expected: Vec<(PoolSide, String, String)>,
     jobs: Vec<PoolJob>,
     cached_reference_entry: Option<Box<CacheEntry>>,
@@ -1102,6 +1285,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     let shadow = cache_shadow_enabled()?;
     let out = out(root);
     let (plan, cache_path, fingerprint) = load_run_plan(root, &out, options)?;
+    reference_cache::purge_excluded_head_executables(&cache_path)?;
     let tree = base_tree(root);
 
     validate_shadow_build_state(&plan, shadow)?;
@@ -1179,10 +1363,9 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &cache_path,
         &fingerprint,
         &plan,
-        &prepared.cache_hits,
+        &prepared,
         base_is_clean,
         ref_is_clean,
-        prepared.head_clean_commit.as_deref(),
         newly_measured_base,
         newly_measured_head,
         newly_measured_ref,
@@ -1278,6 +1461,7 @@ fn prepare_pool_run(
         base_chunks: BTreeMap::new(),
         head_chunks: BTreeMap::new(),
         ref_chunks: BTreeMap::new(),
+        exe_reused_head: BTreeMap::new(),
         shadow_expected: Vec::new(),
         jobs: Vec::new(),
         cached_reference_entry: None,
@@ -1412,10 +1596,14 @@ fn plan_head_jobs(
     prepared: &mut PreparedRun,
 ) {
     for (index, target) in plan.head_targets.iter().enumerate() {
-        let exe_hit = plan.head_executable_hashes.get(target).and_then(|sha| {
-            reference_cache::lookup_head_executable(cache_path, target, sha, fingerprint)
-                .map(|chunk| (sha.clone(), chunk))
-        });
+        let exe_hit = if reference_cache::allows_head_executable_cache(target) {
+            plan.head_executable_hashes.get(target).and_then(|sha| {
+                reference_cache::lookup_head_executable(cache_path, target, sha, fingerprint)
+                    .map(|chunk| (sha.clone(), chunk))
+            })
+        } else {
+            None
+        };
         let commit_hit = if exe_hit.is_none() {
             prepared.head_clean_commit.as_deref().and_then(|sha| {
                 reference_cache::lookup_commit_target(
@@ -1437,6 +1625,9 @@ fn plan_head_jobs(
                         .cache_hits
                         .head_executables
                         .push((target.clone(), sha));
+                    prepared
+                        .exe_reused_head
+                        .insert(target.clone(), chunk.clone());
                 }
                 Some(chunk)
             }
@@ -1707,17 +1898,16 @@ fn persist_cache_entries(
     cache_path: &Path,
     fingerprint: &HostFingerprint,
     plan: &Plan,
-    cache_hits: &CacheHits,
+    prepared: &PreparedRun,
     base_is_clean: bool,
     ref_is_clean: bool,
-    head_clean_commit: Option<&str>,
     newly_measured_base: BTreeMap<String, String>,
     newly_measured_head: BTreeMap<String, String>,
     newly_measured_ref: BTreeMap<String, String>,
     size_reference: Option<&Path>,
     protocol_reference: Option<&Path>,
 ) -> Result<()> {
-    reference_cache::touch_used(cache_path, fingerprint, cache_hits)?;
+    reference_cache::touch_used(cache_path, fingerprint, &prepared.cache_hits)?;
     if !newly_measured_base.is_empty() && base_is_clean {
         reference_cache::merge_and_save_commit_side(
             cache_path,
@@ -1756,19 +1946,28 @@ fn persist_cache_entries(
     if !newly_measured_head.is_empty() {
         let exe_entries: Vec<(String, String, String)> = newly_measured_head
             .iter()
+            .filter(|(target, _)| reference_cache::allows_head_executable_cache(target))
             .filter_map(|(target, chunk)| {
                 let sha = plan.head_executable_hashes.get(target)?;
                 Some((target.clone(), sha.clone(), chunk.clone()))
             })
             .collect();
         reference_cache::save_head_executables(cache_path, fingerprint, &exe_entries)?;
-        if let Some(head_sha) = head_clean_commit {
+    }
+    if let Some(head_sha) = prepared.head_clean_commit.as_deref() {
+        let mut head_commit_measured = newly_measured_head;
+        for (target, chunk) in &prepared.exe_reused_head {
+            head_commit_measured
+                .entry(target.clone())
+                .or_insert_with(|| chunk.clone());
+        }
+        if !head_commit_measured.is_empty() {
             reference_cache::merge_and_save_commit_side(
                 cache_path,
                 head_sha,
                 TreePosition::Head,
                 fingerprint,
-                newly_measured_head,
+                head_commit_measured,
                 BTreeSet::new(),
                 None,
                 None,

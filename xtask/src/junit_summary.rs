@@ -28,7 +28,7 @@ const FIRST_LINES: usize = 15;
 const LISTED_AT_MOST: usize = 100;
 
 /// The line test support prints when it creates a test's seed.
-const SEED_PREFIX: &str = "goodfetch-test-seed=";
+pub(crate) const SEED_PREFIX: &str = "goodfetch-test-seed=";
 
 /// `xtask junit-summary`'s arguments.
 #[derive(clap::Args)]
@@ -214,6 +214,70 @@ fn seeds(case: &TestCase) -> Vec<&str> {
     seeds
 }
 
+/// Collects all distinct `goodfetch-test-seed=<u64>` values from a JUnit test
+/// case's captured output, failure text, or failure message in first-seen order
+/// (`F-04`, `SPEC-6`).
+fn extract_test_seeds(case: &TestCase) -> Vec<u64> {
+    let mut distinct = Vec::new();
+    let mut push_unique = |seed: u64| {
+        if !distinct.contains(&seed) {
+            distinct.push(seed);
+        }
+    };
+    for line in seeds(case) {
+        if let Some(seed) = line
+            .strip_prefix(SEED_PREFIX)
+            .and_then(|raw| raw.parse::<u64>().ok())
+        {
+            push_unique(seed);
+        }
+    }
+    let failure_text = case
+        .first_failure
+        .as_ref()
+        .map_or("", |failure| failure.text.as_str());
+    let failure_message = case
+        .first_failure
+        .as_ref()
+        .and_then(|failure| failure.message.as_deref())
+        .unwrap_or("");
+    for text in [case.output.as_str(), failure_text, failure_message] {
+        collect_test_seeds_from_text(text, &mut push_unique);
+    }
+    distinct
+}
+
+/// Extracts the first `goodfetch-test-seed=<u64>` value from a JUnit test case's
+/// captured output, failure text, or failure message (`F-04`), emitting a
+/// warning via `output::error` when conflicting seed values appear (`SPEC-6`).
+pub(crate) fn extract_test_seed(case: &TestCase) -> Option<u64> {
+    let distinct = extract_test_seeds(case);
+    if distinct.len() > 1 {
+        let seeds_list: Vec<String> = distinct.iter().map(u64::to_string).collect();
+        output::error(&format!(
+            "warning: conflicting `{SEED_PREFIX}` values for `{}` ({}); using first ({})",
+            case.test,
+            seeds_list.join(", "),
+            distinct[0]
+        ));
+    }
+    distinct.first().copied()
+}
+
+fn collect_test_seeds_from_text(text: &str, push_unique: &mut impl FnMut(u64)) {
+    let mut rest = text;
+    while let Some(idx) = rest.find(SEED_PREFIX) {
+        let after = &rest[idx + SEED_PREFIX.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty()
+            && let Ok(seed) = digits.parse::<u64>()
+        {
+            push_unique(seed);
+        }
+        rest = after;
+    }
+}
+
 /// The failure's first lines: its message, unless its text's first line
 /// already says it, then its text, without the common indent.
 fn first_lines(case: &TestCase) -> Vec<String> {
@@ -263,4 +327,81 @@ fn fence(lines: &[String]) -> String {
         .max()
         .unwrap_or(0);
     "`".repeat((longest + 1).max(3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_test_seed, extract_test_seeds};
+    use crate::junit::{Ending, Failure, TestCase};
+
+    fn case_with(output: &str, msg: Option<&str>, text: &str) -> TestCase {
+        TestCase {
+            test: "pkg::it seeded".to_owned(),
+            suite: "pkg::it".to_owned(),
+            classname: String::new(),
+            ending: Ending::Failed,
+            failures: 1,
+            duration_seconds: 0.01,
+            first_failure: Some(Failure {
+                message: msg.map(str::to_owned),
+                text: text.to_owned(),
+            }),
+            output: output.to_owned(),
+            stdout: output.to_owned(),
+        }
+    }
+
+    #[test]
+    fn extract_test_seed_reads_from_output_failure_text_and_message() {
+        assert_eq!(
+            extract_test_seed(&case_with("goodfetch-test-seed=42424242\n", None, "")),
+            Some(42_424_242)
+        );
+        assert_eq!(
+            extract_test_seed(&case_with(
+                "",
+                None,
+                "panic at line 10 (goodfetch-test-seed=987654321)"
+            )),
+            Some(987_654_321)
+        );
+        assert_eq!(
+            extract_test_seed(&case_with("", Some("failed goodfetch-test-seed=777"), "")),
+            Some(777)
+        );
+        assert_eq!(
+            extract_test_seed(&case_with("goodfetch-test-seed=notanumber", None, "")),
+            None
+        );
+        assert_eq!(
+            extract_test_seed(&case_with("no seed here", None, "")),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_test_seeds_detects_conflicting_seeds_and_deduplicates_identical_values() {
+        let conflicting = case_with(
+            "goodfetch-test-seed=111\n",
+            Some("failed goodfetch-test-seed=222"),
+            "panic (goodfetch-test-seed=111)",
+        );
+        assert_eq!(extract_test_seeds(&conflicting), vec![111, 222]);
+        assert_eq!(extract_test_seed(&conflicting), Some(111));
+
+        let inline_conflict = case_with(
+            "",
+            None,
+            "first goodfetch-test-seed=111 then goodfetch-test-seed=222",
+        );
+        assert_eq!(extract_test_seeds(&inline_conflict), vec![111, 222]);
+        assert_eq!(extract_test_seed(&inline_conflict), Some(111));
+
+        let duplicate = case_with(
+            "goodfetch-test-seed=111\n",
+            Some("goodfetch-test-seed=111"),
+            "goodfetch-test-seed=111",
+        );
+        assert_eq!(extract_test_seeds(&duplicate), vec![111]);
+    }
 }

@@ -41,9 +41,10 @@ pub(super) fn judge(
     at_base: &BTreeMap<Runner, BTreeSet<TestId>>,
     at_head: &BTreeMap<Runner, BTreeSet<TestId>>,
 ) -> Result<Judged> {
+    let range = format!("{base}..HEAD");
     let mut deleted = Vec::new();
     for (runner, head) in at_head {
-        let Some(base) = at_base.get(runner) else {
+        let Some(base_tests) = at_base.get(runner) else {
             continue;
         };
         let listed: BTreeSet<Cow<'_, str>> = head
@@ -51,14 +52,15 @@ pub(super) fn judge(
             .map(|test| matched_name(*runner, test))
             .collect();
         deleted.extend(
-            base.iter()
+            base_tests
+                .iter()
                 .filter(|test| !listed.contains(&matched_name(*runner, test)))
                 .map(|test| {
                     Finding::new(
                         "deleted-test",
                         test.to_string(),
                         format!(
-                            "{} lists it at the base and not at the head; a `Quality-change` trailer naming this test ID records why, and names its replacement",
+                            "{} lists it at the base and not at the head (range `{range}`; inspect with `git log --stat {range}`); a `Quality-change` trailer naming this test ID records why, and names its replacement",
                             runner.name()
                         ),
                     )
@@ -71,7 +73,7 @@ pub(super) fn judge(
             refused: Vec::new(),
         });
     }
-    let (accepted, refused) = Trailers::read(root, &format!("{base}..HEAD"))?.judge(deleted);
+    let (accepted, refused) = Trailers::read(root, &range)?.judge(deleted);
     Ok(Judged { accepted, refused })
 }
 
@@ -100,4 +102,91 @@ fn described_case(segment: &str) -> Option<&str> {
     let (position, description) = segment.strip_prefix("case_")?.split_once('_')?;
     (!position.is_empty() && position.bytes().all(|byte| byte.is_ascii_digit()))
         .then_some(description)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::process::Command;
+
+    use super::judge;
+    use crate::runners::{Runner, TestId};
+
+    fn git(root: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("git invocation");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8 git output")
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn deleted_test_finding_names_commit_range_and_git_log_hint_while_keeping_adr_0064() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "one\n").expect("write base");
+        git(root, &["add", "a.txt"]);
+        git(root, &["commit", "-q", "-m", "chore: base"]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+
+        std::fs::write(root.join("a.txt"), "two\n").expect("write head");
+        git(root, &["add", "a.txt"]);
+        git(
+            root,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "refactor: remove test\n\nQuality-change: pkg tests::accepted_gone: replaced by tests::replacement",
+            ],
+        );
+
+        let at_base = BTreeMap::from([(
+            Runner::Nextest,
+            BTreeSet::from([
+                TestId::parse(Runner::Nextest, "pkg tests::refused_gone").expect("test id"),
+                TestId::parse(Runner::Nextest, "pkg tests::accepted_gone").expect("test id"),
+                TestId::parse(Runner::Nextest, "pkg tests::kept").expect("test id"),
+            ]),
+        )]);
+        let at_head = BTreeMap::from([(
+            Runner::Nextest,
+            BTreeSet::from([TestId::parse(Runner::Nextest, "pkg tests::kept").expect("test id")]),
+        )]);
+
+        let judged = judge(root, &base, &at_base, &at_head).expect("judge deleted tests");
+        assert_eq!(judged.accepted.len(), 1);
+        assert_eq!(judged.accepted[0].subject, "pkg tests::accepted_gone");
+        assert_eq!(judged.refused.len(), 1);
+        let refused = &judged.refused[0];
+        assert_eq!(refused.kind, "deleted-test");
+        assert_eq!(refused.subject, "pkg tests::refused_gone");
+        let expected_range = format!("{base}..HEAD");
+        assert!(
+            refused.message.contains(&expected_range),
+            "expected commit range `{expected_range}` in message: {}",
+            refused.message
+        );
+        assert!(
+            refused
+                .message
+                .contains(&format!("git log --stat {expected_range}")),
+            "expected actionable git log hint in message: {}",
+            refused.message
+        );
+    }
 }

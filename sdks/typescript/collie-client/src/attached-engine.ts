@@ -124,7 +124,9 @@ export class AttachedEngine {
    */
   async stop(timeout: number): Promise<EngineExit> {
     let timer: NodeJS.Timeout | undefined;
+    let resolveLate: ((value: "late") => void) | undefined;
     const late = new Promise<"late">((resolve) => {
+      resolveLate = resolve;
       timer = setTimeout(() => resolve("late"), timeout);
     });
     try {
@@ -136,6 +138,7 @@ export class AttachedEngine {
       return await this.exited;
     } finally {
       clearTimeout(timer);
+      resolveLate?.("late");
     }
   }
 

@@ -1424,3 +1424,98 @@ fn an_invalid_kept_by_the_daemon_call_answers_invalid_params_without_starting_th
         "invalid params must not start the Daemon"
     );
 }
+
+/// [`Engine::run_daemon_announcing`] must finish [`crate::group::resume`]
+/// (including renewing the *group redirect* row in `usage-ledger.sqlite`)
+/// before invoking `on_ready`, and must stop cleanly without serving when
+/// `on_ready` returns `Err`.
+#[test]
+fn run_daemon_announcing_completes_group_resume_before_on_ready() {
+    let env = TestEnv::new();
+    let engine = engine_with(Product::Collie, Some(crate::group::contribution()));
+
+    // First Daemon forms a group so the group store is persisted on disk.
+    let (first_end, formed) = daemon(&engine, &env, the_pick(), |dialer| async move {
+        let mut client = opened(&dialer, cli_hello()).await;
+        let formed = call(
+            &mut client,
+            1,
+            "group.init",
+            json!({ "name": "lead", "peer_address": "127.0.0.1:0" }),
+        )
+        .await;
+        assert!(formed.get("result").is_some(), "{formed}");
+        let stopped = call(&mut client, 2, "daemon.stop", json!({})).await;
+        assert!(stopped.get("result").is_some(), "{stopped}");
+        formed
+    });
+    assert!(
+        matches!(first_end, DaemonEnd::Stopped),
+        "expected DaemonEnd::Stopped, got {first_end:?} ({formed})"
+    );
+
+    // Remove the redirect row (as if a killed/stale member restarted) and
+    // verify `on_ready` observes the renewed row written by `group::resume`.
+    let ledger_path = env.home().join("usage-ledger.sqlite");
+    let ledger = crate::ledger::Ledger::at(ledger_path.clone(), None);
+    ledger.remove_group_redirect("lead").unwrap();
+    assert_eq!(
+        ledger.external_group_redirect().unwrap(),
+        None,
+        "redirect row must be absent before restart"
+    );
+
+    let engine_ref = &engine;
+    let (announced_end, observed_member) = on_daemon_runtime(
+        &env,
+        BlockingPolicy::Inline,
+        |dependencies, listener, dialer| async move {
+            let observed = Arc::new(crate::sync::Mutex::new(None));
+            let observed_in_ready = Arc::clone(&observed);
+            let ledger_in_ready = ledger_path.clone();
+            let (ended, ()) = tokio::join!(
+                engine_ref.run_daemon_announcing(listener, dependencies, the_pick(), move || {
+                    let row = crate::ledger::Ledger::at(ledger_in_ready, None)
+                        .external_group_redirect()
+                        .expect("ledger readable in on_ready");
+                    *observed_in_ready.lock() = row.map(|row| row.member_name);
+                    Ok::<(), &'static str>(())
+                }),
+                async move {
+                    let mut client = opened(&dialer, cli_hello()).await;
+                    let stopped = call(&mut client, 1, "daemon.stop", json!({})).await;
+                    assert!(stopped.get("result").is_some(), "{stopped}");
+                }
+            );
+            let member = observed.lock().take();
+            (ended, member)
+        },
+    );
+    assert!(
+        matches!(announced_end, Ok(DaemonEnd::Stopped)),
+        "expected Ok(DaemonEnd::Stopped), got {announced_end:?}"
+    );
+    assert_eq!(
+        observed_member.as_deref(),
+        Some("lead"),
+        "group::resume must write the renewed group redirect row before on_ready runs"
+    );
+
+    // When `on_ready` fails, `run_daemon_announcing` returns that error and
+    // stops without serving.
+    let failed = on_daemon_runtime(
+        &env,
+        BlockingPolicy::Inline,
+        |dependencies, listener, _dialer| async move {
+            engine_ref
+                .run_daemon_announcing(listener, dependencies, the_pick(), || {
+                    Err::<(), &'static str>("publish failed")
+                })
+                .await
+        },
+    );
+    assert!(
+        matches!(failed, Err("publish failed")),
+        "expected Err(\"publish failed\"), got {failed:?}"
+    );
+}

@@ -172,6 +172,18 @@ simulation:
     per_seed_threads=$((total_threads / sim_jobs))
     ((per_seed_threads >= 1)) || per_seed_threads=1
     nextest_bin="${GOODFETCH_REAL_CARGO_NEXTEST:-cargo-nextest}"
+    skip_nextest=()
+    if [[ -n "${GOODFETCH_TEST_QUARANTINE_FILE:-}" && -s "$GOODFETCH_TEST_QUARANTINE_FILE" ]]; then
+      exclusions=$(cat "$GOODFETCH_TEST_QUARANTINE_FILE")
+    else
+      exclusions=$({{ _xtask }} quarantine exclude)
+    fi
+    if [[ -n "$exclusions" ]]; then
+      skips=$(ci/nextest-skips.sh "$exclusions")
+      while IFS= read -r argument; do
+        [[ -z "$argument" ]] || skip_nextest+=("$argument")
+      done <<< "$skips"
+    fi
     echo "Running ${#seeds[@]} simulation seeds (${sim_jobs} concurrent, ${per_seed_threads} test threads/seed)"
     total=${#seeds[@]}
     sim_queue_dir="$sim_meta_dir/queue"
@@ -220,7 +232,8 @@ simulation:
                   --profile "simulation-seed-$seed" \
                   --binaries-metadata "$sim_bin_meta" \
                   --cargo-metadata "$sim_cargo_meta" \
-                  -E "$sim_filter"
+                  -E "$sim_filter" \
+                  ${skip_nextest[@]+"${skip_nextest[@]}"}
             ) >"$seed_log" 2>&1 || rc=$?
             printf '%s\n' "$rc" > "$sim_rc_dir/$slot.tmp.$$" && mv -f "$sim_rc_dir/$slot.tmp.$$" "$sim_rc_dir/$slot"
           fi

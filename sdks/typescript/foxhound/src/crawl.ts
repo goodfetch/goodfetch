@@ -918,6 +918,7 @@ let declaredIn: (crawl: Crawl, label: Label<object | undefined>) => string;
 let checkStartable: (crawl: Crawl, seeds: readonly Seed[]) => void;
 let labelNamed: (crawl: Crawl, name: string) => Label<object | undefined> | undefined;
 let datasetsIn: (crawl: Crawl) => ReadonlyMap<string, Dataset<object, unknown>>;
+let hasPayloadSchemasIn: (crawl: Crawl) => boolean;
 
 /**
  * A crawl's declaration (ADR 0093): its Labels, the handler of each, its
@@ -934,12 +935,14 @@ export class Crawl {
     checkStartable = (crawl, seeds) => crawl.#checkStartable(seeds);
     labelNamed = (crawl, name) => crawl.#labels.get(name)?.label;
     datasetsIn = (crawl) => crawl.#datasetHandles;
+    hasPayloadSchemasIn = (crawl) => crawl.#hasPayloadSchemas;
   }
 
   readonly #labels = new Map<string, Declared>();
   readonly #datasets = new Map<string, DeclaredDataset>();
   readonly #datasetHandles = new Map<string, Dataset<object, unknown>>();
   readonly #hooks: DeclaredHook[] = [];
+  #hasPayloadSchemas = false;
 
   /**
    * Declares the Label `name`, whose requests carry Payloads of the
@@ -959,6 +962,7 @@ export class Crawl {
       });
     }
     const label = new Label<object | undefined>(name, options.payload);
+    if (options.payload !== undefined) this.#hasPayloadSchemas = true;
     this.#labels.set(name, { label, settings: options.settings, handler: undefined });
     return label;
   }
@@ -1329,6 +1333,11 @@ export function checkCrawlStartable(crawl: Crawl, seeds: readonly Seed[]): void 
   checkStartable(crawl, seeds);
 }
 
+/** Whether any Label declared on `crawl` carries a Payload schema. */
+export function crawlHasPayloadSchemas(crawl: Crawl): boolean {
+  return hasPayloadSchemasIn(crawl);
+}
+
 /**
  * Fails with `payload_invalid`, before anything is sent, when a seed's
  * Payload is refused by its Label's schema's own parse; `seeds` name only
@@ -1336,10 +1345,13 @@ export function checkCrawlStartable(crawl: Crawl, seeds: readonly Seed[]): void 
  * seed carries no Payload.
  */
 export async function checkSeedPayloads(crawl: Crawl, seeds: readonly Seed[]): Promise<void> {
+  if (!hasPayloadSchemasIn(crawl)) return;
   for (const sent of seeds) {
     if (isSourceSeed(sent)) continue;
     const declared = labelNamed(crawl, sent.label);
-    if (declared !== undefined) await checkPayload(declared, sent.payload);
+    if (declared !== undefined && payloadSchemas.has(declared)) {
+      await checkPayload(declared, sent.payload);
+    }
   }
 }
 

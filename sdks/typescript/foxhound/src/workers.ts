@@ -199,9 +199,36 @@ export async function spawnWorkers(plan: WorkerPlan, target: WorkerTarget): Prom
   };
 }
 
-/** Sends `message` to `child` and resolves once `child` replies with `expected`. */
-function waitForSignal(
-  child: ChildProcess,
+/** @internal Minimal `ChildProcess` surface required by worker handshake and teardown. */
+export interface WorkerChild {
+  readonly pid?: number | undefined;
+  readonly connected: boolean;
+  readonly exitCode: number | null;
+  readonly signalCode: ChildProcess["signalCode"];
+  readonly stderr: {
+    on(event: "data", listener: (chunk: Buffer) => void): unknown;
+    off(event: "data", listener: (chunk: Buffer) => void): unknown;
+  } | null;
+  on(event: "message", listener: (raw: unknown) => void): unknown;
+  on(
+    event: "exit",
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  once(event: "exit", listener: () => void): unknown;
+  off(event: "message", listener: (raw: unknown) => void): unknown;
+  off(
+    event: "exit",
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): unknown;
+  off(event: "error", listener: (error: Error) => void): unknown;
+  send(message: ParentToWorkerMessage, callback?: (error: Error | null) => void): boolean;
+  kill(signal?: NodeJS.Signals): boolean;
+}
+
+/** @internal Sends `message` to `child` and resolves once `child` replies with `expected`. */
+export function waitForSignal(
+  child: WorkerChild,
   message: ParentToWorkerMessage,
   expected: "connected" | "ready",
 ): Promise<void> {
@@ -275,37 +302,51 @@ function waitForSignal(
     child.on("message", onMessage);
     child.on("exit", onExit);
     child.on("error", onError);
-    child.send(message, (error) => {
-      if (error !== null) finish(error);
-    });
+    try {
+      child.send(message, (error) => {
+        if (error !== null) finish(error);
+      });
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }
 
-/** Stops every worker process cleanly and waits until all exit. */
-async function stopChildren(children: readonly ChildProcess[]): Promise<void> {
+/** @internal Stops every worker process cleanly and waits until all exit. */
+export async function stopChildren(children: readonly WorkerChild[]): Promise<void> {
   const stopMessage: ParentToWorkerMessage = { type: "stop" };
   await Promise.all(
     children.map(async (child) => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      const exited = new Promise<void>((resolveExit) => {
-        child.once("exit", () => resolveExit());
-      });
-      if (child.connected) {
-        try {
-          child.send(stopMessage);
-        } catch {
-          // Worker already disconnected or exited.
+      if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+      child.on("error", onTeardownError);
+      try {
+        const exited = new Promise<void>((resolveExit) => {
+          child.once("exit", () => resolveExit());
+        });
+        if (child.connected) {
+          try {
+            child.send(stopMessage, () => {
+              // Async send errors during teardown (EPIPE, ERR_IPC_CHANNEL_CLOSED)
+              // mean the worker is already disconnecting or exiting.
+            });
+          } catch {
+            // Worker already disconnected or exited.
+          }
         }
-      }
-      const graceful = await waitOrTimeout(exited, WORKER_STOP_GRACE_MS);
-      if (graceful) return;
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM");
-      }
-      const terminated = await waitOrTimeout(exited, WORKER_KILL_GRACE_MS);
-      if (!terminated && child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-        await exited;
+        const graceful = await waitOrTimeout(exited, WORKER_STOP_GRACE_MS);
+        if (graceful) return;
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGTERM");
+        }
+        const terminated = await waitOrTimeout(exited, WORKER_KILL_GRACE_MS);
+        if (!terminated && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          if (child.pid !== undefined) {
+            await exited;
+          }
+        }
+      } finally {
+        child.off("error", onTeardownError);
       }
     }),
   );
@@ -364,6 +405,19 @@ function readExport(loaded: unknown, exportName: string): unknown {
 function isWorkerMessage(value: unknown): value is WorkerToParentMessage {
   if (typeof value !== "object" || value === null || !("type" in value)) return false;
   return value.type === "connected" || value.type === "ready" || value.type === "error";
+}
+
+function onTeardownError(error: Error): void {
+  if (!isIpcDisconnectError(error)) {
+    throw error;
+  }
+}
+
+function isIpcDisconnectError(error: Error): boolean {
+  if (!("code" in error) || typeof error.code !== "string") return false;
+  return (
+    error.code === "EPIPE" || error.code === "ERR_IPC_CHANNEL_CLOSED" || error.code === "ECONNRESET"
+  );
 }
 
 function stderrSuffix(chunks: readonly Buffer[]): string {

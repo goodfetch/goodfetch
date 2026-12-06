@@ -2307,3 +2307,44 @@ fn dataset_retention_wired_through_crawl_run_started_prunes_expired_records_and_
     );
     assert_eq!((remaining_contacts, remaining_archive), (0, 1));
 }
+
+#[test]
+fn map_handoff_state_error_maps_closed_state_to_run_not_found() {
+    let run_id = goodfetch_protocol::run::RunId::parse("crawl-p0").unwrap();
+    let mapped = super::map_handoff_state_error(
+        &run_id,
+        "install domain handoff",
+        &crate::run_state::StateError::Closed,
+    );
+    assert_eq!(mapped.code(), goodfetch_protocol::run::RUN_NOT_FOUND.name);
+}
+
+#[test]
+fn map_handoff_state_error_maps_closed_run_file_to_run_not_found() {
+    let run_id = goodfetch_protocol::run::RunId::parse("crawl-p0").unwrap();
+    let mapped = super::map_handoff_state_error(
+        &run_id,
+        "install domain handoff",
+        &crate::run_state::StateError::RunFile(goodfetch_engine::run_state::RunStateError::Closed),
+    );
+    assert_eq!(mapped.code(), goodfetch_protocol::run::RUN_NOT_FOUND.name);
+}
+
+#[test]
+fn map_handoff_state_error_maps_sqlite_error_to_internal_error() {
+    let run_id = goodfetch_protocol::run::RunId::parse("crawl-p0").unwrap();
+    let mapped = super::map_handoff_state_error(
+        &run_id,
+        "install domain handoff",
+        &crate::run_state::StateError::RunFile(
+            goodfetch_engine::run_state::RunStateError::Sqlite {
+                path: PathBuf::from("run.sqlite"),
+                message: "disk I/O error".to_owned(),
+            },
+        ),
+    );
+    assert_eq!(
+        mapped.code(),
+        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError.name()
+    );
+}

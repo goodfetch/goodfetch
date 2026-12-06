@@ -313,6 +313,10 @@ pub(crate) enum L1PromotionDecision {
     },
     /// One or more tests still have `Fail` as their latest outcome.
     BlockedNotGreen { failing_tests: Vec<String> },
+    /// One or more non-interrupted attempts exited non-zero without recording
+    /// individual `<testcase>` failures (e.g. suite-level error/failure with
+    /// zero `<testcase>` children or a fatal runner crash).
+    BlockedNonZeroAttempt { attempts: Vec<(u32, i32)> },
 }
 
 impl Journal {
@@ -395,6 +399,17 @@ pub(crate) fn l1_promotion_decision(journal: &Journal) -> L1PromotionDecision {
     if !transitions.is_empty() {
         return L1PromotionDecision::BlockedFailToPass { transitions };
     }
+    let failed_attempts: Vec<(u32, i32)> = journal
+        .attempts
+        .iter()
+        .filter(|attempt| !attempt.interrupted && attempt.exit_status != 0)
+        .map(|attempt| (attempt.attempt_n, attempt.exit_status))
+        .collect();
+    if !failed_attempts.is_empty() {
+        return L1PromotionDecision::BlockedNonZeroAttempt {
+            attempts: failed_attempts,
+        };
+    }
     L1PromotionDecision::Allowed
 }
 
@@ -416,6 +431,17 @@ pub(crate) fn check_l1_promotion_allowed(journal: &Journal) -> Result<()> {
                 "refusing Level 1 cache promotion: {} test(s) still failing [{}]",
                 failing_tests.len(),
                 failing_tests.join(", ")
+            )
+        }
+        L1PromotionDecision::BlockedNonZeroAttempt { attempts } => {
+            let summary: Vec<String> = attempts
+                .iter()
+                .map(|(attempt_n, code)| format!("attempt {attempt_n} exit={code}"))
+                .collect();
+            bail!(
+                "refusing Level 1 cache promotion: {} non-interrupted attempt(s) exited non-zero [{}]",
+                attempts.len(),
+                summary.join(", ")
             )
         }
     }

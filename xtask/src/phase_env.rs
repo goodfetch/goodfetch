@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::output;
 
 /// Recorded execution environment for a T3 phase (`phase-env.json`), used to
-/// replay failures under matching cgroup CPU/memory/quota limits and order seed.
+/// replay failures under matching cgroup CPU/memory/quota limits, order seed,
+/// and async-leak detection (`F-11`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PhaseEnv {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,6 +33,8 @@ pub(crate) struct PhaseEnv {
     pub(crate) cpu_quota: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) order_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detect_async_leaks: Option<bool>,
 }
 
 impl PhaseEnv {
@@ -85,6 +88,21 @@ impl PhaseEnv {
                 .cpu_quota
                 .as_deref()
                 .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    /// Applies non-cgroup phase environment flags recorded in `phase-env.json`
+    /// (`GOODFETCH_DETECT_ASYNC_LEAKS=1` when `Some(true)`, `=0` when
+    /// `Some(false)` so explicit `false` overrides an ambient `=1`).
+    pub(crate) fn apply_env_vars(&self, command: &mut Command) {
+        match self.detect_async_leaks {
+            Some(true) => {
+                command.env("GOODFETCH_DETECT_ASYNC_LEAKS", "1");
+            }
+            Some(false) => {
+                command.env("GOODFETCH_DETECT_ASYNC_LEAKS", "0");
+            }
+            None => {}
+        }
     }
 
     /// Builds the `-p <Prop=Value>` argument pairs for `systemd-run --user --scope`.
@@ -311,13 +329,14 @@ pub(crate) fn probe_systemd_scope_for_phase_env(phase_env: Option<&PhaseEnv>) ->
 /// `phase_env`'s `allowed_cpus`, `cpu_quota`, and `memory_high` when
 /// `use_systemd` is true and `phase_env` passes validation.
 pub(crate) fn wrap_command_for_phase_env(
-    command: Command,
+    mut command: Command,
     phase_env: Option<&PhaseEnv>,
     use_systemd: bool,
 ) -> Command {
     let Some(env) = phase_env else {
         return command;
     };
+    env.apply_env_vars(&mut command);
     if !use_systemd || !env.has_cgroup_limits() || env.validate().is_err() {
         return command;
     }
@@ -391,7 +410,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "order_seed": 42}"#,
+            r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "order_seed": 42, "detect_async_leaks": true}"#,
         )
         .unwrap();
         let loaded = PhaseEnv::load(&path).unwrap().unwrap();
@@ -399,6 +418,7 @@ mod tests {
         assert_eq!(loaded.memory_high.as_deref(), Some("32G"));
         assert_eq!(loaded.cpu_quota.as_deref(), Some("800%"));
         assert_eq!(loaded.order_seed, Some(42));
+        assert_eq!(loaded.detect_async_leaks, Some(true));
     }
 
     #[test]
@@ -410,9 +430,15 @@ mod tests {
             memory_high: Some("32G".to_owned()),
             cpu_quota: Some("800%".to_owned()),
             order_seed: Some(9),
+            detect_async_leaks: Some(true),
         };
         let wrapped = wrap_command_for_phase_env(inner, Some(&env), true);
         assert_eq!(wrapped.get_program(), "systemd-run");
+        assert!(
+            wrapped
+                .get_envs()
+                .any(|(k, v)| k == "GOODFETCH_DETECT_ASYNC_LEAKS" && v == Some("1".as_ref()))
+        );
         let args: Vec<&str> = wrapped
             .get_args()
             .map(|a| a.to_str().expect("utf-8 arg"))
@@ -448,8 +474,39 @@ mod tests {
             memory_high: None,
             cpu_quota: None,
             order_seed: None,
+            detect_async_leaks: Some(true),
         };
         let unwrapped = wrap_command_for_phase_env(inner_bad, Some(&bad), true);
         assert_eq!(unwrapped.get_program(), "cargo");
+        assert!(
+            unwrapped
+                .get_envs()
+                .any(|(k, v)| k == "GOODFETCH_DETECT_ASYNC_LEAKS" && v == Some("1".as_ref()))
+        );
+    }
+
+    #[test]
+    fn apply_env_vars_explicitly_sets_detect_async_leaks_zero_when_false() {
+        let mut cmd_false = Command::new("cargo");
+        let env_false = PhaseEnv {
+            detect_async_leaks: Some(false),
+            ..PhaseEnv::default()
+        };
+        env_false.apply_env_vars(&mut cmd_false);
+        assert!(
+            cmd_false
+                .get_envs()
+                .any(|(k, v)| k == "GOODFETCH_DETECT_ASYNC_LEAKS" && v == Some("0".as_ref())),
+            "detect_async_leaks=Some(false) must explicitly set GOODFETCH_DETECT_ASYNC_LEAKS=0"
+        );
+
+        let mut cmd_none = Command::new("cargo");
+        PhaseEnv::default().apply_env_vars(&mut cmd_none);
+        assert!(
+            !cmd_none
+                .get_envs()
+                .any(|(k, _)| k == "GOODFETCH_DETECT_ASYNC_LEAKS"),
+            "detect_async_leaks=None must leave GOODFETCH_DETECT_ASYNC_LEAKS untouched"
+        );
     }
 }

@@ -49,6 +49,7 @@
 # with a failed test step in any attempt leaves its commit red. Every job is
 # declared in ci/egress/endpoints.toml.
 name: release suite
+run-name: "release suite (${{ inputs.cells }}${{ inputs.dispatch_token != '' && format(' [{0}]', inputs.dispatch_token) || '' }})"
 
 on:
   workflow_dispatch:
@@ -59,6 +60,10 @@ on:
         default: all
       commit:
         description: "On main only: the commit of main to test, its head when empty"
+        type: string
+        default: ""
+      dispatch_token:
+        description: "Optional caller-generated correlation token to identify this dispatch unambiguously"
         type: string
         default: ""
 

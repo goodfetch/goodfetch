@@ -1991,6 +1991,20 @@ impl<R: PhaseRunner, P: ResourceProbe> T3ScheduledExecutor<R, P> {
             .get(name)
             .expect("invariant: DAG node name comes from T3SchedulePlan")
     }
+
+    fn clear_fold_wait_for_node(&self, name: &str) {
+        if name == "constrained-shuffled" {
+            self.fold_wait
+                .lock()
+                .expect("invariant: fold_wait lock not poisoned")
+                .clear_constrained();
+        } else if name == "fuzz-run" {
+            self.fold_wait
+                .lock()
+                .expect("invariant: fold_wait lock not poisoned")
+                .clear_fuzz_wait();
+        }
+    }
 }
 
 impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P> {
@@ -2157,17 +2171,7 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
 
     fn record(&self, node: &DagNode, result: &RawExecutionResult) -> Result<(), FatalGateError> {
         let spec = self.spec_for(&node.name);
-        if spec.name == "constrained-shuffled" {
-            self.fold_wait
-                .lock()
-                .expect("invariant: fold_wait lock not poisoned")
-                .clear_constrained();
-        } else if spec.name == "fuzz-run" {
-            self.fold_wait
-                .lock()
-                .expect("invariant: fold_wait lock not poisoned")
-                .clear_fuzz_wait();
-        }
+        self.clear_fold_wait_for_node(&spec.name);
         let grant = self
             .grants
             .lock()
@@ -2180,17 +2184,7 @@ impl<R: PhaseRunner, P: ResourceProbe> StepExecutor for T3ScheduledExecutor<R, P
 
     fn on_non_executed(&self, outcome: &StepOutcome) {
         let spec = self.spec_for(&outcome.step);
-        if spec.name == "constrained-shuffled" {
-            self.fold_wait
-                .lock()
-                .expect("invariant: fold_wait lock not poisoned")
-                .clear_constrained();
-        } else if spec.name == "fuzz-run" {
-            self.fold_wait
-                .lock()
-                .expect("invariant: fold_wait lock not poisoned")
-                .clear_fuzz_wait();
-        }
+        self.clear_fold_wait_for_node(&spec.name);
         let reason = outcome.reason.as_deref().unwrap_or("skipped");
         self.runner.on_skipped_phase(spec, reason);
     }

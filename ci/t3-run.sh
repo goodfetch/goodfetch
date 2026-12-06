@@ -1299,7 +1299,7 @@ realized_fuzz_target_seconds() {
     if ((share >= 1)); then
       printf '%s\n' "$share"
     else
-      printf '%s\n' "$total"
+      printf '0\n'
     fi
   fi
 }

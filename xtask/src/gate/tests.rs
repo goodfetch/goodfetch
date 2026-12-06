@@ -5747,7 +5747,7 @@ fn t3_realized_fuzz_target_seconds_matches_fuzz_nightly_deep_budget() {
         "20=10",
         "16c=1200",
         "16c_override=1200",
-        "share0=1",
+        "share0=0",
         "invalid=abc",
         "target=2400",
         "checkpoint=900",

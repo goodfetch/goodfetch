@@ -270,8 +270,8 @@ describe("workers IPC teardown", () => {
         };
         child.on("message", onMessage);
       });
-      const exited = new Promise<number | null>((resolveExit) => {
-        child.once("exit", (code) => resolveExit(code));
+      const closed = new Promise<number | null>((resolveClosed) => {
+        child.once("close", (code) => resolveClosed(code));
       });
 
       const init: ParentToWorkerMessage = {
@@ -298,7 +298,7 @@ describe("workers IPC teardown", () => {
 
       child.send({ type: "serve", runId: "run-early-reject" } satisfies ParentToWorkerMessage);
 
-      const exitCode = await exited;
+      const exitCode = await closed;
       const stderr = stderrChunks.join("");
       expect(stderr).not.toContain("ERR_UNHANDLED_REJECTION");
       expect(stderr).not.toContain("UnhandledPromiseRejection");

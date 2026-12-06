@@ -315,7 +315,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
             ref_commit.as_deref(),
             &cache_path,
             &fingerprint,
-            granted_cores,
+            budget,
             mem_available_gib,
             shadow,
         )?
@@ -564,7 +564,7 @@ fn build_trees_parallel(
     ref_commit: Option<&str>,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
-    granted_cores: usize,
+    budget: PerfJobsBudget,
     mem_available_gib: Option<u64>,
     shadow: bool,
 ) -> Result<(Option<Reference>, Vec<u8>)> {
@@ -601,7 +601,7 @@ fn build_trees_parallel(
         return Ok((prepared_ref, Vec::new()));
     }
 
-    let max_concurrent = max_parallel_perf_trees(active.len(), granted_cores, mem_available_gib);
+    let max_concurrent = max_parallel_perf_trees(active.len(), budget.cores, mem_available_gib);
     if active.len() > 1 && max_concurrent < active.len() {
         output::error(&format!(
             "perf build: limiting concurrent build trees to {max_concurrent}/{} (mem_available_gib={mem_available_gib:?})",
@@ -630,7 +630,7 @@ fn build_trees_parallel(
             head_targets,
             base_build_targets,
             ref_targets,
-            granted_cores,
+            budget,
         )? {
             head_stdout = stdout;
         }
@@ -655,9 +655,18 @@ fn run_build_wave(
     head_targets: &[String],
     base_build_targets: &[String],
     ref_targets: &[String],
-    granted_cores: usize,
+    budget: PerfJobsBudget,
 ) -> Result<Option<Vec<u8>>> {
-    let per_tree_jobs = Some((granted_cores / wave.len()).max(1));
+    let per_tree_jobs = if wave.len() == 1 {
+        let caller_cargo_build_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
+        serial_tree_cargo_build_jobs(
+            budget.cores,
+            budget.explicit,
+            caller_cargo_build_jobs.as_deref(),
+        )
+    } else {
+        Some((budget.cores / wave.len()).max(1))
+    };
     let cancel = AtomicBool::new(false);
     let (head_res, other_results) = std::thread::scope(|scope| {
         let cancel_ref = &cancel;

@@ -859,7 +859,9 @@ impl SubblockSession {
         for pkg_opt in target_pkgs {
             let xml = split.get(&pkg_opt).cloned().unwrap_or_else(empty_junit_xml);
             let cases = junit::test_case_outcomes(runner_name, &xml)?;
-            if cases.iter().any(|c| c.ending == Ending::Failed) {
+            if cases.iter().any(|c| c.ending == Ending::Failed)
+                || junit::has_suite_level_failure(&xml)?
+            {
                 continue;
             }
             let stage = tempfile::tempdir().context("creating split non-rust stage dir")?;
@@ -1521,7 +1523,15 @@ impl SubblockSession {
             return Ok(0);
         }
         if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
-            if junit::test_case_outcomes(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty()) {
+            let has_cases =
+                junit::test_case_outcomes(runner.name(), &xml_text).is_ok_and(|c| !c.is_empty());
+            let suite_failed = junit::has_suite_level_failure(&xml_text).unwrap_or(false);
+            if has_cases || suite_failed {
+                let pkg_exit = if suite_failed && exit_status == 0 {
+                    1
+                } else {
+                    exit_status
+                };
                 self.record_one_non_rust_package_journal(
                     step,
                     suite,
@@ -1530,7 +1540,7 @@ impl SubblockSession {
                     Some(pkg_name),
                     docs_site_prebuilt,
                     xml_path,
-                    exit_status,
+                    pkg_exit,
                     interrupted,
                     docs_counts_dir,
                     now,
@@ -1548,14 +1558,15 @@ impl SubblockSession {
             let Ok(cases) = junit::test_case_outcomes(runner.name(), &pkg_xml) else {
                 continue;
             };
-            if cases.is_empty() {
+            let suite_failed = junit::has_suite_level_failure(&pkg_xml).unwrap_or(false);
+            if cases.is_empty() && !suite_failed {
                 continue;
             }
             let stage = tempfile::tempdir().context("creating split non-rust journal stage dir")?;
             let tmp_xml = stage.path().join("attempt.xml");
             std::fs::write(&tmp_xml, &pkg_xml)?;
             let pkg_exit = non_rust_package_exit(
-                cases.iter().any(|c| c.ending == Ending::Failed),
+                suite_failed || cases.iter().any(|c| c.ending == Ending::Failed),
                 exit_status,
                 interrupted,
             );
@@ -1967,6 +1978,11 @@ impl SubblockSession {
             let Ok(cases) = junit::test_case_outcomes(runner.name(), &pkg_xml) else {
                 return Ok(None);
             };
+            if junit::has_suite_level_failure(&pkg_xml).unwrap_or(false)
+                && !cases.iter().any(|c| c.ending == Ending::Failed)
+            {
+                return Ok(None);
+            }
             let mut failed = Vec::new();
             let mut passed = BTreeSet::new();
             for case in cases {
@@ -3088,8 +3104,9 @@ fn pytest_testcase_package_owner(
     if let Some(file) = element_attr(element, b"file")
         && !file.trim().is_empty()
     {
-        let file_path = file.trim().replace('\\', "/");
-        if let Some(owner) = workspace.owner(&file_path) {
+        let normalized = file.trim().replace('\\', "/");
+        let file_path = normalized.trim_start_matches("./");
+        if let Some(owner) = workspace.owner(file_path) {
             return Some(strip_runner_prefix(&owner).to_owned());
         }
     }
@@ -3098,7 +3115,10 @@ fn pytest_testcase_package_owner(
     {
         let trimmed = name.trim();
         let file_path = if trimmed.contains('/') || trimmed.contains('\\') {
-            trimmed.replace('\\', "/")
+            trimmed
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned()
         } else {
             junit::pytest_module_file_path(trimmed).replace('\\', "/")
         };
@@ -3942,11 +3962,12 @@ reason = "different runner must not exclude nextest"
     fn split_non_rust_junit_routes_empty_classname_and_preserves_empty_error_testsuite() {
         let (_dir, workspace) = make_pytest_split_fixture_workspace();
 
-        // Collection errors emit `classname=""` with module path in `file` or `name`.
+        // Collection errors emit `classname=""` with module path in `file` or `name`
+        // (including leading `./` relative paths).
         let collection_xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <testsuites name="pytest tests">
   <testsuite name="pytest" errors="2" failures="0" skipped="0" tests="2" time="0.1">
-    <testcase classname="" file="sdks/python/collie/tests/test_broken.py" name="test_broken" time="0.0">
+    <testcase classname="" file="./sdks/python/collie/tests/test_broken.py" name="test_broken" time="0.0">
       <error message="collection failure">ImportError</error>
     </testcase>
     <testcase classname="" name="adapters.collie.langchain.tests.test_collect" time="0.0">
@@ -4023,5 +4044,127 @@ reason = "different runner must not exclude nextest"
                 "fatal non-Rust exit={blocked} must not be masked as 0"
             );
         }
+    }
+
+    fn make_pytest_subblock_session() -> (tempfile::TempDir, SubblockSession) {
+        let (dir, workspace) = make_pytest_split_fixture_workspace();
+        let root = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8(out.stdout)
+                .expect("utf8 git")
+                .trim()
+                .to_owned()
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+        let tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+        let records = dir.path().join("records");
+        let host = "3333333333333333333333333333333333333333333333333333333333333333".to_owned();
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let tree_index = GitTreeIndex::from_git(root, &tree).expect("tree index");
+        let precomputed = PrecomputedKeyData::build(root, &workspace, &tree_index, None)
+            .expect("precomputed key data");
+        let session = SubblockSession {
+            root: root.to_path_buf(),
+            cargo: OsString::from("cargo"),
+            records: records.clone(),
+            head,
+            tree,
+            host,
+            layer: Layer::Merge,
+            policy: SubblockCachePolicy::standard(Layer::Merge),
+            key,
+            store: SubblockStore::new(records.clone()),
+            journal_store: JournalStore::new(records),
+            listing_cache: None,
+            workspace,
+            tree_index,
+            tests_read_elsewhere: BTreeSet::new(),
+            rust_inputs: None,
+            precomputed,
+            order_seed: "seed-1".to_owned(),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: false,
+            mcp_conformance_t2: false,
+            docs_samples_expected_products: None,
+            ci: false,
+            variables_bytes: 65_536,
+        };
+        (dir, session)
+    }
+
+    #[test]
+    fn record_non_rust_journal_records_empty_failure_testsuite_and_blocks_l1_promotion() {
+        let (dir, session) = make_pytest_subblock_session();
+        let xml_path = dir.path().join("pytest.xml");
+        let empty_fail_xml = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            "\n<testsuites name=\"pytest tests\">\n",
+            r#"  <testsuite name="pytest" errors="0" failures="1" skipped="0" tests="0" time="0.0"></testsuite>"#,
+            "\n</testsuites>\n",
+        );
+        std::fs::write(&xml_path, empty_fail_xml).expect("write pytest.xml");
+        let docs_counts_dir = dir.path().join("docs-counts");
+        std::fs::create_dir_all(&docs_counts_dir).expect("create docs-counts");
+
+        let recorded = session
+            .record_non_rust_journal(
+                "t2-suite",
+                SubblockSuite::T2,
+                "ci",
+                Runner::Pytest,
+                None,
+                Some(false),
+                &xml_path,
+                1,
+                false,
+                &docs_counts_dir,
+                1_800_000_000,
+            )
+            .expect("record_non_rust_journal");
+        assert_eq!(
+            recorded, 1,
+            "empty failure-bearing <testsuite> must NOT be silently dropped by record_non_rust_journal"
+        );
+
+        let spec = session
+            .spec_for(
+                "t2-suite",
+                non_rust_kind(Runner::Pytest, None),
+                SubblockSuite::T2,
+                Some("ci"),
+            )
+            .with_docs_site_prebuilt(Some(false));
+        let computed = compute_subblock_key_detailed(&session.key_context(), &spec).expect("key");
+        let jkey = JournalKey::new(
+            &session.head,
+            &session.host,
+            "t2-suite",
+            computed.subblock_id,
+        )
+        .expect("jkey");
+        let journal = session
+            .journal_store
+            .read_strict(&session.key, &jkey)
+            .expect("journal recorded");
+        assert_eq!(journal.attempts.len(), 1);
+        assert_eq!(journal.attempts[0].exit_status, 1);
+        assert!(
+            !journal.allows_l1_promotion(),
+            "recorded empty failure-bearing <testsuite> attempt must block L1 promotion"
+        );
     }
 }

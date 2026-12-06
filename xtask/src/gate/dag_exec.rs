@@ -9437,7 +9437,7 @@ mod tests {
     }
 
     #[test]
-    fn non_rust_and_unplanned_env_emit_explicit_docs_site_prebuilt_zero_when_false() {
+    fn build_non_rust_extra_env_emits_explicit_docs_site_prebuilt_zero_when_false() {
         let dir = tempfile::tempdir().expect("tempdir");
         let step_evidence_dirs = Arc::new(Mutex::new(Vec::new()));
         let paths = ChunkedPaths {

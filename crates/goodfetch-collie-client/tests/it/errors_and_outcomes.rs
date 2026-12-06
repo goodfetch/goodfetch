@@ -12,6 +12,8 @@
 //! so its clean exit says the crate sent exactly what the script holds.
 //! This is Rust's `daemon` mode play.
 
+mod no_outcomes;
+
 use goodfetch_collie_client::logging::engine_log_level;
 use goodfetch_collie_client::transport::{Endpoint, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, Error, ErrorCode};

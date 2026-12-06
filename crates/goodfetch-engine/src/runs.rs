@@ -129,7 +129,9 @@ pub use self::reindex::{Reindexed, reindex};
 pub use self::report::{ExplainPart, RUN_WARNING_NOTIFICATION, ReportPart, ReportWarnings};
 pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
-pub use self::send_window::{ActiveEffects, ExternalDriverGuard, RunSendWindow};
+pub use self::send_window::{
+    ActiveEffects, ExternalDriverGuard, ObservedEffect, ObservedEffectState, RunSendWindow,
+};
 pub use self::writer::{Writer, test_writer};
 pub use crate::run_state::UnsupportedFolder;
 

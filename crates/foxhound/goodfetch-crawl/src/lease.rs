@@ -500,6 +500,12 @@ impl WorkItemLease {
 
     /// Gives it back as its attempt ends; it then lets nothing more leave.
     pub(crate) fn release(&self) {
+        self.release_with_reason("released");
+    }
+
+    /// Gives it back with the recorded `reason` surfaced in `attempt_ended`'s
+    /// details (`{ reason }`, ADR 0093).
+    pub(crate) fn release_with_reason(&self, reason: &'static str) {
         let now = self.0.leases.clock.now();
         let mut released = None;
         self.0.state.send_if_modified(|held| {
@@ -510,7 +516,7 @@ impl WorkItemLease {
             released = Some(held.lease);
             true
         });
-        self.discard();
+        self.discard_with_reason(reason);
         if let Some(lease) = released {
             self.trace("release", &lease, None);
         }
@@ -541,6 +547,12 @@ impl WorkItemLease {
             }
         }
         pushed
+    }
+
+    /// The crawl's declared Datasets and compiled schema validators, built
+    /// once as the crawl opened (ADR 0140, F4).
+    pub(crate) fn datasets(&self) -> &Datasets {
+        &self.0.leases.datasets
     }
 
     /// Sets aside what its attempt staged so far, its run that commits,
@@ -603,9 +615,12 @@ impl WorkItemLease {
     }
 
     /// Discards what its attempt staged and did not commit.
-    fn discard(&self) {
+    fn discard_with_reason(&self, reason: &'static str) {
         let epoch = self.0.state.borrow().lease.epoch();
-        self.0.leases.staging.discard(&self.0.request.id, epoch);
+        self.0
+            .leases
+            .staging
+            .discard_with_reason(&self.0.request.id, epoch, reason);
     }
 
     /// Waits until it ends: until its attempt releases it, or until the
@@ -766,7 +781,7 @@ impl LeaseCheck for WorkItemLease {
             .state
             .send_if_modified(|held| !std::mem::replace(&mut held.expired, true));
         if first {
-            self.discard();
+            self.discard_with_reason("lease_lost");
             self.trace("expire", &held.lease, None);
         }
         Err(LeaseEnded::Lost)
@@ -775,12 +790,24 @@ impl LeaseCheck for WorkItemLease {
     /// `attempt_ended`: the handler's page sent nothing more once its
     /// attempt's lease ended (ADRs 0003 and 0087).
     fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+        let epoch = self.0.state.borrow().lease.epoch();
+        let reason = match ended {
+            LeaseEnded::Lost => "lease_lost",
+            LeaseEnded::Released => self
+                .0
+                .leases
+                .staging
+                .ended_reason(&self.0.request.id, epoch),
+        };
         CallError::new(
             &ATTEMPT_ENDED,
             format!(
                 "the page's attempt ended with its lease ({ended}), so it sent nothing more (`{method}` withheld)"
             ),
-            &serde_json::json!({}),
+            &serde_json::json!({
+                "crawl_request_id": &self.0.request.id,
+                "reason": reason,
+            }),
         )
     }
 

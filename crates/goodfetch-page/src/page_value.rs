@@ -376,6 +376,12 @@ pub struct DiscoveredByClicking {
     pub refused: Vec<(u64, String, String)>,
 }
 
+/// Callback invoked inside [`BrowserPages::open_with_before_navigation`] after
+/// settings-named `before_navigation` Hooks and before the browser navigates
+/// (ADR 0104).
+pub type BeforeNavigate<'a> =
+    &'a (dyn Fn(PageId) -> Opening<'a, Result<(), CallError>> + Send + Sync);
+
 /// The browser pages a Product opens for its handlers itself (ADR 0093's
 /// browser tier), which [`HandlerPages::opened`] hands it once.
 pub trait BrowserPages: Send + Sync {
@@ -409,6 +415,21 @@ pub trait BrowserPages: Send + Sync {
         own: OwnFetch<'a>,
         context: &'a CallContext,
     ) -> Opening<'a, Result<(PageId, Navigated), CallError>>;
+
+    /// As [`BrowserPages::open`], invoking `before_navigate` with the newly
+    /// opened [`PageId`] after settings-named `before_navigation` Hooks and
+    /// before the browser navigates (ADR 0104).
+    fn open_with_before_navigation<'a, 'b: 'a>(
+        &'a self,
+        run_id: &'a RunId,
+        pooled: &'a PooledSession,
+        own: OwnFetch<'a>,
+        before_navigate: Option<BeforeNavigate<'b>>,
+        context: &'a CallContext,
+    ) -> Opening<'a, Result<(PageId, Navigated), CallError>> {
+        let _ = before_navigate;
+        self.open(run_id, pooled, own, context)
+    }
 
     /// Whether the Session `pooled` names in `run_id` has already opened its
     /// browser context (spec #600; ADR 0102).

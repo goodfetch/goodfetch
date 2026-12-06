@@ -6,9 +6,7 @@
 //! while they are forced onto a document tier, where every fragment would
 //! fetch the same document again, fails the start with
 //! `setting_not_applicable`, before the Run begins and ahead of the tier's
-//! own refusal. Responses kept where a tier could serve them are refused
-//! with `capability_unavailable` until the engine keeps them at its
-//! interception (area 5).
+//! own refusal.
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::settings::Resolved;
@@ -41,8 +39,8 @@ struct Served<'a> {
 /// # Errors
 ///
 /// `setting_not_applicable` naming `fetch.kept_responses.urls` or
-/// `crawl.keep_url_fragment`, then `capability_unavailable` naming
-/// `fetch.kept_responses.urls`.
+/// `crawl.keep_url_fragment`, or `pattern_unsupported` when a Run-level
+/// `fetch.kept_responses.urls` entry does not compile.
 pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), CallError> {
     let run_tier = FetchTiers::run_tier(settings);
     let set = |setting: &Setting, keeps: fn(&Value) -> bool| {

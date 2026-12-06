@@ -752,3 +752,42 @@ async fn failed_run_keeps_its_own_error_and_records_write_failure_as_warning() {
     );
     assert_eq!(report.warnings, []);
 }
+
+#[test]
+fn peek_reads_without_advancing_the_sequential_replay_cursor() {
+    let url = "https://example.test/page";
+    let mut file = exchange(
+        1,
+        url,
+        "2026-01-01T00:00:00Z",
+        &get(url),
+        &ok("response-zero"),
+    );
+    file.extend(exchange(
+        2,
+        url,
+        "2026-01-01T00:00:01Z",
+        &get(url),
+        &ok("response-one"),
+    ));
+    let replay = replay(file);
+    let req = request("GET", url, &[], "");
+
+    // Peeking repeatedly always returns response #0 without consuming it.
+    for _ in 0..2 {
+        match replay.peek(&req) {
+            Answer::Answered { served, .. } => assert_eq!(served.body.as_ref(), b"response-zero"),
+            other => panic!("expected Answered from peek, got {other:?}"),
+        }
+    }
+
+    // Subsequent `answer` calls still receive response #0 first, then response #1.
+    match replay.answer(&req) {
+        Answer::Answered { served, .. } => assert_eq!(served.body.as_ref(), b"response-zero"),
+        other => panic!("expected response #0 from first answer, got {other:?}"),
+    }
+    match replay.answer(&req) {
+        Answer::Answered { served, .. } => assert_eq!(served.body.as_ref(), b"response-one"),
+        other => panic!("expected response #1 from second answer, got {other:?}"),
+    }
+}

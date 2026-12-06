@@ -762,6 +762,7 @@ impl BrowserPages for ScriptedBrowser {
                 encoding: Some("UTF-8".to_owned()),
                 request_id: format!("scripted-request-{number}"),
                 from_service_worker: false,
+                redirect_chain: Vec::new(),
             };
             Ok((
                 page_id,
@@ -1076,6 +1077,19 @@ pub(crate) struct Options {
     /// [`TierMode::Auto`] leaves `fetch.tier` unset with an in-memory scripted
     /// browser so B1 measures the default tier-choice path, issue 2513).
     pub(crate) tier_mode: TierMode,
+    /// Whether the crawl declares a `before_request` Hook in code (ADR 0104,
+    /// ADR 0140 `F5.messages_no_hook` / `F5.calls` / `F5.builds`, issue 1481).
+    pub(crate) hook_mode: HookMode,
+}
+
+/// Whether the scenario crawl declares a Hook in code.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HookMode {
+    /// No Hooks declared.
+    #[default]
+    None,
+    /// One `before_request` Hook in code (`tag_request`).
+    BeforeRequest,
 }
 
 /// Whether the scenario crawl runs live or replays a Response recording.
@@ -1404,7 +1418,9 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         escalation,
         recording,
         tier_mode,
+        hook_mode,
     } = options;
+    let before_request_hook = hook_mode == HookMode::BeforeRequest;
     let escalating_403 = escalation == Escalation::FirstPage403;
     let recording_replay = recording == Recording::Replay;
     let auto_tier = tier_mode == TierMode::Auto;
@@ -1447,7 +1463,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         handler,
         frontier,
         (linked, origins),
-        auto_tier,
+        (auto_tier, before_request_hook),
         replay.warc_path.as_deref(),
     );
     let driven = |seed: u64| Driven {
@@ -1523,7 +1539,7 @@ fn crawl_start_with_replay(
     handler: Option<Handler>,
     frontier: Option<Frontier>,
     site: (usize, Origins),
-    auto_tier: bool,
+    (auto_tier, before_request_hook): (bool, bool),
     warc_path: Option<&Path>,
 ) -> Value {
     let mut started = crawl_start(settings, extraction, handler, frontier, site, auto_tier);
@@ -1532,6 +1548,12 @@ fn crawl_start_with_replay(
             "mode": "replay",
             "path": warc_path.to_string_lossy(),
         });
+    }
+    if before_request_hook {
+        started["params"]["hooks"] = json!([{
+            "name": "tag_request",
+            "stage": "before_request",
+        }]);
     }
     started
 }
@@ -1729,6 +1751,15 @@ async fn drive_client(
     let mut calls_out = 0;
     while let Some(line) = next_line(&mut lines).await {
         let message = decode(&line);
+        if message["method"] == "crawl_hook.handle" {
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {},
+            });
+            send(&mut writer, &encode(&reply)).await;
+            continue;
+        }
         if requests.read(&message, &mut writer).await {
             continue;
         }

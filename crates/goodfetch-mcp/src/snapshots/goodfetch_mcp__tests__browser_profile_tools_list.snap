@@ -254,6 +254,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
       "readOnlyHint": true
     },
     "input_schema_type": "object",
+    "name": "page_content",
+    "operation": "page.content"
+  },
+  {
+    "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
     "name": "page_formats",
     "operation": "page.formats"
   },

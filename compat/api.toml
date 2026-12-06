@@ -665,6 +665,10 @@ entry = "typescript @goodfetch/foxhound/generated CrawlRequestHandled"
 reason = "`crawl_request.handle` retires its answer `records` field in favour of `crawl_request.push` (ADR 0103 S2, issue 1626): handlers push Records via `crawl_request.push` before answering."
 
 [[announced]]
+entry = "typescript @goodfetch/foxhound Handler"
+reason = "`Handler` and `CrawlContext` are now parameterized by the Label's Payload type `P` (defaulting to `undefined`, ADR 0093, issue 1473)."
+
+[[announced]]
 entry = "typescript @goodfetch/collie Locator"
 reason = "`Locator` inherits hand-written locator chaining constructors and combinators from `LocatorMethods` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
 

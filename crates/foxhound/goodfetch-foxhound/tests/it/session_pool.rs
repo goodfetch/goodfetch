@@ -229,6 +229,7 @@ fn a_block_retires_its_session_and_one_that_escalates_opens_the_replacement_at_t
     let mut run_settings = settings(&json!({ "max_size": 1 }));
     if !block_classification {
         run_settings["fetch"] = json!({ "block_classification": false });
+        run_settings["crawl"] = json!({ "handle_statuses": [429] });
     }
 
     let (sessions, lifecycle) = crawl(

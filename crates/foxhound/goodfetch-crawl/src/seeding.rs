@@ -94,7 +94,10 @@ async fn add_seed(
     _context: CallContext,
     crawls: Crawls,
 ) -> Result<Enqueued, CallError> {
-    let Some(LiveCrawl { asking, .. }) = crawls.live(&params.run_id).await else {
+    let Some(LiveCrawl {
+        asking, staging, ..
+    }) = crawls.live(&params.run_id).await
+    else {
         return Err(not_live(&params.run_id));
     };
     let RunAddSeedParams {
@@ -111,13 +114,17 @@ async fn add_seed(
         return answer;
     }
     let attempt = attempt.expect("invariant: only an attempt ends");
+    let reason = staging.ended_reason(&attempt.crawl_request_id, attempt.lease_epoch);
     Err(CallError::new(
         &ATTEMPT_ENDED,
         format!(
-            "Attempt {} of crawl request `{}` of the crawl `{run_id}` already ended, so no seed was added.",
+            "Attempt {} of crawl request `{}` of the crawl `{run_id}` already ended ({reason}), so no seed was added.",
             attempt.lease_epoch, attempt.crawl_request_id
         ),
-        &(),
+        &serde_json::json!({
+            "crawl_request_id": &attempt.crawl_request_id,
+            "reason": reason,
+        }),
     ))
 }
 
@@ -126,7 +133,10 @@ async fn add_seeds(
     context: CallContext,
     crawls: Crawls,
 ) -> Result<RunSeedsAdded, CallError> {
-    let Some(LiveCrawl { asking, .. }) = crawls.live(&params.run_id).await else {
+    let Some(LiveCrawl {
+        asking, staging, ..
+    }) = crawls.live(&params.run_id).await
+    else {
         return Err(not_live(&params.run_id));
     };
     let input = context.input();
@@ -170,13 +180,17 @@ async fn add_seeds(
                     .attempt
                     .as_ref()
                     .expect("invariant: only an attempt ends");
+                let reason = staging.ended_reason(&attempt.crawl_request_id, attempt.lease_epoch);
                 return Err(CallError::new(
                     &ATTEMPT_ENDED,
                     format!(
-                        "Attempt {} of crawl request `{}` of the crawl `{}` already ended, so no seeds were added.",
+                        "Attempt {} of crawl request `{}` of the crawl `{}` already ended ({reason}), so no seeds were added.",
                         attempt.lease_epoch, attempt.crawl_request_id, params.run_id
                     ),
-                    &(),
+                    &serde_json::json!({
+                        "crawl_request_id": &attempt.crawl_request_id,
+                        "reason": reason,
+                    }),
                 ));
             };
             result?

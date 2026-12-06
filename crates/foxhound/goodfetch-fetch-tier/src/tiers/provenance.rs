@@ -475,6 +475,7 @@ pub(super) fn prepare_serve_hop(
 ) -> Result<(Hop, Following), Unfollowed> {
     let mut hop = first_hop(request)?;
     let mut following = tier.following().clone();
+    following.handled.clone_from(&hand_over.handle_statuses);
     apply_conditional_revisit(
         &mut hop,
         &mut following,
@@ -556,5 +557,6 @@ pub(in crate::tiers) fn page_response(
         encoding: None,
         request_id,
         from_service_worker: false,
+        redirect_chain: Vec::new(),
     }
 }

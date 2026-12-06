@@ -20,7 +20,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use goodfetch_protocol::catalog::HandlerRequest;
 use goodfetch_protocol::jsonrpc::{ErrorObject, RequestId, TraceContext};
@@ -151,6 +151,8 @@ pub struct Sent<R> {
     /// Where its reply comes, until it is read.
     replied: Option<oneshot::Receiver<Result<Received, ErrorObject>>>,
     requests: mpsc::Sender<Outgoing>,
+    /// Whether `cancel` was already called so `Drop` does not enqueue a duplicate.
+    cancelled: AtomicBool,
     /// Its `CLIENT` span, which ends once its answer is read or it is
     /// dropped (ADR 0132).
     span: tracing::Span,
@@ -253,6 +255,7 @@ impl Client {
             id,
             replied: Some(replied),
             requests: self.requests.clone(),
+            cancelled: AtomicBool::new(false),
             span,
             answer: PhantomData,
         })
@@ -351,6 +354,41 @@ impl<R: DeserializeOwned> Sent<R> {
     ///
     /// Dropping the future may leave the `$/cancel` unsent.
     pub async fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
         let _ = self.requests.send(Outgoing::Cancel(self.id.clone())).await;
+    }
+}
+
+impl<R> Drop for Sent<R> {
+    fn drop(&mut self) {
+        if self.replied.is_some() && !*self.cancelled.get_mut() {
+            let _ = self.requests.try_send(Outgoing::Cancel(self.id.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goodfetch_protocol::foxhound::hook::CRAWL_HOOK_HANDLE;
+
+    #[test]
+    fn sent_drop_enqueues_cancel_when_unanswered() {
+        goodfetch_test_support::runtime().block_on(async {
+            let (client, mut outgoing) = Client::new();
+            let sent = client
+                .send::<Value>(&CRAWL_HOOK_HANDLE, &serde_json::json!({}))
+                .await
+                .expect("send succeeds");
+            let Ok(Outgoing::Request { id: sent_id, .. }) = outgoing.try_recv() else {
+                panic!("expected Outgoing::Request first");
+            };
+            drop(sent);
+            match outgoing.try_recv() {
+                Ok(Outgoing::Cancel(cancel_id)) => assert_eq!(cancel_id, sent_id),
+                Ok(Outgoing::Request { .. }) => panic!("expected Outgoing::Cancel, got Request"),
+                Err(err) => panic!("expected Outgoing::Cancel on drop, got {err:?}"),
+            }
+        });
     }
 }

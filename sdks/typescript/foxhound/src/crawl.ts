@@ -5,30 +5,37 @@
 // its seeds; the engine then leases each work item to the handler of its
 // Label, which reads its page and enqueues requests and pushes Records
 // through its `CrawlContext`.
-import type {
-  CallOptions,
-  JSONObject,
-  JSONSchema,
-  KeyValueStore,
-  Locator,
-  Page,
-  Response,
-  SchemaInput,
-  SchemaOutput,
-  Sequence,
-  TypedSchema,
+import {
+  HookDuplicateError,
+  ValueInvalidError,
+  type CallOptions,
+  type JSONObject,
+  type JSONSchema,
+  type KeyValueStore,
+  type Locator,
+  type Page,
+  type Response,
+  type SchemaInput,
+  type SchemaOutput,
+  type Sequence,
+  type TypedSchema,
 } from "@goodfetch/collie-client";
-import type { UrlMatcher } from "@goodfetch/collie-client/generated";
+import type { SecretHeader, UrlMatcher } from "@goodfetch/collie-client/generated";
 import { nonJSON, parse, wireSchema, type SchemaIssue } from "@goodfetch/collie-client/runtime";
 import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
 import type {
-  CrawlRequest,
+  AttemptError,
+  BlockCause,
+  CrawlHookDeclaration,
+  CrawlHookStage,
+  CrawlRequest as WireCrawlRequest,
   CrawlRequestEnqueueLinksParams,
   CrawlStartParams,
   DatasetDeclaration,
   DatasetRecord as WireDatasetRecord,
   Enqueued,
   EnqueuedLinks,
+  FetchTier,
   HttpBody,
   InvalidRecord,
   LabelDeclaration,
@@ -42,6 +49,9 @@ import type {
 import {
   DatasetDuplicateError,
   DatasetKeyInvalidError,
+  DatasetUnknownError,
+  HookIneffectiveError,
+  HookUnknownError,
   LabelDuplicateError,
   LabelUnhandledError,
   LabelUnknownError,
@@ -479,13 +489,29 @@ export interface AttemptRun {
 }
 
 /**
- * What a handler's attempt at one work item holds (ADR 0093): the page the
- * engine lends it, and what it adds to the crawl, staged with the attempt.
- * Once the attempt ends, or its Run is closed, each call fails.
+ * The crawl request a handler's attempt or a Hook handles: one work item
+ * (ADRs 0093 and 0104). `payload` is typed by its Label (`undefined` for a
+ * Label without one, a union for a Hook scoped to several Labels, or
+ * `unknown` for an unscoped Hook).
  */
-export interface CrawlContext {
-  /** The crawl request this attempt handles, including its URL, label, method, body and headers. */
-  readonly request: CrawlRequest;
+export interface CrawlRequest<P = undefined> extends Omit<WireCrawlRequest, "payload" | "depth"> {
+  /** The request's Payload, typed by its Label or Hook scope. */
+  readonly payload: P;
+  /** Its depth in the crawl: `0` for a seed, `parent + 1` for an enqueued child request (ADR 0093). */
+  readonly depth: number;
+  /** Which attempt this is, from `1` (ADR 0093). */
+  readonly attempt: number;
+}
+
+/**
+ * What a handler's attempt at one work item holds (ADR 0093): the request,
+ * its page, its main document response, its fetch tier, and what it adds to
+ * the crawl, staged with the attempt. Once the attempt ends, or its Run is
+ * closed, each call fails.
+ */
+export interface CrawlContext<P = undefined> {
+  /** The crawl request this attempt handles, including its URL, label, typed payload, depth, attempt, method, body and headers. */
+  readonly request: CrawlRequest<P>;
   /**
    * The crawl's Run bound to this attempt (ADR 0093), not the program's own
    * Run value: its Key-value store's writes are staged with the attempt.
@@ -498,8 +524,27 @@ export interface CrawlContext {
    * `browser.block_resources`, which acts before each navigation (ADR 0117).
    *
    * The work item's page: a Collie `Page`, on every fetch tier (ADR 0093).
+   *
+   * When the Label's `crawl.content_types` accepts a non-document type (such
+   * as `application/pdf`), `page` holds no document: document calls (locators,
+   * `content()`, `evaluate`, screenshots, AI verbs) fail at once with
+   * `response_not_document` naming the type and pointing at `ctx.response`,
+   * never escalating, while `ctx.response.body()` holds the bytes and no
+   * download starts (ADR 0119). A handler's own `goto` or `reload` is not
+   * checked by `crawl.content_types`: navigating to a non-document response
+   * returns its `Response` with its body, starts no download, and leaves
+   * `page` holding no document until another navigation loads HTML or XHTML.
    */
   readonly page: Page;
+  /**
+   * The main document's final `Response`, after redirects, with its status,
+   * headers as received, redirect chain and body (ADRs 0093, 0118 and 0119).
+   */
+  readonly response: Response;
+  /**
+   * The fetch tier serving this attempt, as an open string (ADR 0093).
+   */
+  tier(): FetchTier;
   /**
    * Adds one request to a crawl from inside a handler's attempt, a handler
    * context's `enqueue`, and answers what the Frontier did with it: added,
@@ -638,6 +683,20 @@ export interface CrawlContext {
    * @experimental
    */
   keptResponses(url?: UrlMatcher, options?: CallOptions): Promise<readonly Response[]>;
+  /**
+   * Skips the request: it ends `skipped`, with the reason `handler` and
+   * `message`, and what the attempt pushed or enqueued is discarded (ADR 0093).
+   * Unwinds the handler by throwing `AttemptEndedError`; catching it changes
+   * nothing, and every later call on the context fails with `attempt_ended`.
+   */
+  skip(message: string): never;
+  /**
+   * Ends the attempt with `retry_requested`, retryable under `crawl.retry.max`,
+   * discarding what the attempt staged (ADR 0093). Unwinds the handler by
+   * throwing `RetryRequestedError`; catching it changes nothing, and every
+   * later call on the context fails with `attempt_ended`.
+   */
+  retry(message: string): never;
 }
 
 /**
@@ -646,38 +705,243 @@ export interface CrawlContext {
  * attempt; one that is not a Goodfetch error fails it with
  * `handler_failed`.
  */
-export type Handler = (context: CrawlContext) => unknown;
+export type Handler<P extends object | undefined = undefined> = (
+  context: CrawlContext<P>,
+) => unknown;
+
+/** The Payload type a Label handle carries. */
+export type LabelPayload<L> = L extends Label<infer P> ? P : never;
+
+/** The Record input type a Dataset handle carries. */
+export type DatasetRecordType<D> = D extends Dataset<infer I, unknown> ? I : never;
+
+/** What a request or page Hook's options take (ADR 0104). */
+export interface HookOptions<
+  L extends readonly Label<object | undefined>[] = readonly Label<object | undefined>[],
+> {
+  /**
+   * The Labels whose requests this Hook runs for; omitted for every Label.
+   * An empty list fails at once with `hook_ineffective`.
+   */
+  readonly labels?: L | undefined;
+  /**
+   * The Hook's name, for `hook_failed`, the Run trace and `runHook`.
+   * Naming Hooks explicitly is recommended; without it, a named function
+   * uses its own name and an anonymous arrow gets `stage#position`. A
+   * duplicate name fails at once with `hook_duplicate`.
+   */
+  readonly name?: string | undefined;
+}
+
+/** What a `beforeRecordCommit` Hook's options take (ADR 0104). */
+export interface RecordHookOptions<
+  D extends readonly Dataset<object, unknown>[] = readonly Dataset<object, unknown>[],
+  L extends readonly Label<object | undefined>[] = readonly Label<object | undefined>[],
+> {
+  /**
+   * The Datasets whose Records this Hook runs for; omitted for every Dataset.
+   * An empty list fails at once with `hook_ineffective`.
+   */
+  readonly datasets?: D | undefined;
+  /**
+   * The Labels whose requests' Records this Hook runs for; omitted for every
+   * Label. An empty list fails at once with `hook_ineffective`.
+   */
+  readonly labels?: L | undefined;
+  /**
+   * The Hook's name, for `hook_failed`, the Run trace and `runHook`.
+   * Naming Hooks explicitly is recommended; without it, a named function
+   * uses its own name and an anonymous arrow gets `stage#position`. A
+   * duplicate name fails at once with `hook_duplicate`.
+   */
+  readonly name?: string | undefined;
+}
+
+/**
+ * What a `beforeRequest` Hook returns to change the request (ADRs 0092 and
+ * 0104): optional rewritten `url`, `headers` (`null` removes a header; a
+ * `SecretHeader` carries a Secret placeholder), and `secretHeaders`.
+ */
+export interface RequestChange {
+  /** Rewritten URL, checked against the crawl's scope and the Run's domain policy. */
+  readonly url?: string | undefined;
+  /**
+   * Plain headers to add, replace, or remove (`null`), or Secret placeholder
+   * headers (`SecretHeader`). Forbidden headers (`Host`, `Cookie`,
+   * `Authorization`, `Proxy-*`, method overrides) fail the Hook with
+   * `header_forbidden` inside `hook_failed`.
+   */
+  readonly headers?: Readonly<Record<string, string | SecretHeader | null>> | undefined;
+  /** Secret placeholder headers bound by `secrets.placeholders.*` (ADR 0092). */
+  readonly secretHeaders?: Readonly<Record<string, SecretHeader>> | undefined;
+  /** Disallows returning an `afterResponse` body change from `beforeRequest`. */
+  readonly body?: never;
+}
+
+/**
+ * What an `afterResponse` Hook returns to replace the response body
+ * (ADR 0104).
+ */
+export interface ResponseChange {
+  /** Replacement response body (UTF-8 string or raw bytes). */
+  readonly body?: string | Uint8Array | undefined;
+  /** Disallows returning a `beforeRequest` URL change from `afterResponse`. */
+  readonly url?: never;
+  /** Disallows returning `beforeRequest` headers from `afterResponse`. */
+  readonly headers?: never;
+  /** Disallows returning `beforeRequest` secret headers from `afterResponse`. */
+  readonly secretHeaders?: never;
+}
+
+/**
+ * What a `beforeRequest` Hook receives for one fetch attempt (ADR 0104):
+ * the request (with its method, body, headers and typed Payload), the
+ * attempt-bound Run, the tier about to fetch, and any previous attempt's
+ * error (`null` on the first attempt).
+ */
+export interface BeforeRequestContext<P = unknown> {
+  /** The crawl request about to be fetched, carrying its URL, Label, method, body, headers, typed Payload, depth and attempt. */
+  readonly request: CrawlRequest<P>;
+  /** The crawl's Run bound to this attempt, whose Key-value store writes are staged with the attempt. */
+  readonly run: AttemptRun;
+  /** The fetch tier about to fetch this attempt, when known. */
+  tier(): FetchTier | undefined;
+  /** The error of the previous attempt, or `null` on the first attempt. */
+  readonly previousError: AttemptError | null;
+  /** Ends the request `skipped` with reason `hook` and `message` (never returns). */
+  skip(message: string): never;
+}
+
+/**
+ * What an `afterResponse` Hook receives once the final response arrived
+ * (ADR 0104): the request, the attempt-bound Run, the fetch tier, and the
+ * final `Response` after redirects.
+ */
+export interface AfterResponseContext<P = unknown> {
+  /** The crawl request for this attempt, with its typed Payload. */
+  readonly request: CrawlRequest<P>;
+  /** The crawl's Run bound to this attempt. */
+  readonly run: AttemptRun;
+  /** The fetch tier running this attempt, when known. */
+  tier(): FetchTier | undefined;
+  /** The final response after redirects. */
+  readonly response: Response;
+  /** Ends the attempt `blocked` with `cause` and optional `message` (never returns). */
+  block(cause: BlockCause, message?: string): never;
+  /** Ends the attempt with `retry_requested` and `message` (never returns). */
+  retry(message: string): never;
+}
+
+/**
+ * What a `beforeNavigation`, `afterNavigation` or `pageReady` Hook receives
+ * (ADR 0104): the request, the attempt-bound Run, the fetch tier, the stage
+ * running, and Collie's `Page`.
+ */
+export interface PageHookContext<P = unknown> {
+  /** The crawl request for this attempt, with its typed Payload. */
+  readonly request: CrawlRequest<P>;
+  /** The crawl's Run bound to this attempt. */
+  readonly run: AttemptRun;
+  /** The fetch tier running this attempt, when known. */
+  tier(): FetchTier | undefined;
+  /** The page Hook stage currently running. */
+  readonly stage: CrawlHookStage;
+  /** Collie's page for this attempt. */
+  readonly page: Page;
+}
+
+/**
+ * What a `beforeRecordCommit` Hook receives before a staged Record commits
+ * (ADR 0104): the request, the attempt-bound Run, the target Dataset name,
+ * and the typed Record.
+ */
+export interface BeforeRecordCommitContext<R = unknown, P = unknown> {
+  /** The crawl request whose attempt staged this Record. */
+  readonly request: CrawlRequest<P>;
+  /** The crawl's Run bound to this attempt. */
+  readonly run: AttemptRun;
+  /** The name of the Dataset the Record is about to commit into. */
+  readonly dataset: string;
+  /** The Record about to commit, typed by the Hook's Dataset scope. */
+  readonly record: R;
+  /** Drops this Record under `reason`: counted by reason in the report, never stored (never returns). */
+  drop(reason: string): never;
+  /** Rejects this Record under `reason` into the Dataset's rejection table (never returns). */
+  reject(reason: string): never;
+}
+
+/** A `beforeRequest` Hook callback (ADR 0104). */
+export type BeforeRequestHook<P = unknown> = (
+  context: BeforeRequestContext<P>,
+) => RequestChange | void | Promise<RequestChange | void>;
+
+/** An `afterResponse` Hook callback (ADR 0104). */
+export type AfterResponseHook<P = unknown> = (
+  context: AfterResponseContext<P>,
+) => ResponseChange | void | Promise<ResponseChange | void>;
+
+/** A `beforeNavigation`, `afterNavigation` or `pageReady` Hook callback (ADR 0104). */
+export type PageHook<P = unknown> = (context: PageHookContext<P>) => void | Promise<void>;
+
+/** A `beforeRecordCommit` Hook callback (ADR 0104). */
+export type BeforeRecordCommitHook<R = unknown, P = unknown> = (
+  context: BeforeRecordCommitContext<R, P>,
+) => R | void | Promise<R | void>;
 
 /** What the engine leases a work item of one Label to. */
 interface Declared {
   readonly label: Label<object | undefined>;
   readonly settings: LabelSettings | undefined;
-  handler: Handler | undefined;
+  handler: ((context: CrawlContext<object | undefined>) => unknown) | undefined;
 }
 
-let declarationOf: (crawl: Crawl) => Pick<CrawlStartParams, "labels" | "datasets">;
-let handlerIn: (crawl: Crawl, label: string) => Handler | undefined;
+/** One declared Dataset, kept with its handle so foreign Datasets fail at once. */
+interface DeclaredDataset {
+  readonly dataset: Dataset<object, unknown>;
+  readonly declaration: DatasetDeclaration;
+}
+
+/** One declared Hook in code: its wire declaration and its runtime callable. */
+export interface DeclaredHook {
+  readonly wire: CrawlHookDeclaration;
+  readonly fn: (context: unknown) => unknown;
+}
+
+let declarationOf: (crawl: Crawl) => Pick<CrawlStartParams, "labels" | "datasets" | "hooks">;
+let handlerIn: (
+  crawl: Crawl,
+  label: string,
+) => ((context: CrawlContext<object | undefined>) => unknown) | undefined;
+let hookIn: (crawl: Crawl, name: string) => DeclaredHook | undefined;
+let datasetNamed: (crawl: Crawl, name: string) => Dataset<object, unknown> | undefined;
 let declaredIn: (crawl: Crawl, label: Label<object | undefined>) => string;
 let checkStartable: (crawl: Crawl, seeds: readonly Seed[]) => void;
 let labelNamed: (crawl: Crawl, name: string) => Label<object | undefined> | undefined;
+let datasetsIn: (crawl: Crawl) => ReadonlyMap<string, Dataset<object, unknown>>;
 let hasPayloadSchemasIn: (crawl: Crawl) => boolean;
 
 /**
- * A crawl's declaration (ADR 0093): its Labels, the handler of each and
- * its Datasets. It holds no connection and does no I/O.
+ * A crawl's declaration (ADR 0093): its Labels, the handler of each, its
+ * Datasets and its Hooks in code (ADR 0104). It holds no connection and does
+ * no I/O.
  */
 export class Crawl {
   static {
     declarationOf = (crawl) => crawl.#declaration();
     handlerIn = (crawl, label) => crawl.#labels.get(label)?.handler;
+    hookIn = (crawl, name) => crawl.#hooks.find((hook) => hook.wire.name === name);
+    datasetNamed = (crawl, name) => crawl.#datasets.get(name)?.dataset;
     declaredIn = (crawl, label) => crawl.#declared(label).label.name;
     checkStartable = (crawl, seeds) => crawl.#checkStartable(seeds);
     labelNamed = (crawl, name) => crawl.#labels.get(name)?.label;
+    datasetsIn = (crawl) => crawl.#datasetHandles;
     hasPayloadSchemasIn = (crawl) => crawl.#hasPayloadSchemas;
   }
 
   readonly #labels = new Map<string, Declared>();
-  readonly #datasets = new Map<string, DatasetDeclaration>();
+  readonly #datasets = new Map<string, DeclaredDataset>();
+  readonly #datasetHandles = new Map<string, Dataset<object, unknown>>();
+  readonly #hooks: DeclaredHook[] = [];
   #hasPayloadSchemas = false;
 
   /**
@@ -709,7 +973,7 @@ export class Crawl {
    * fails with `label_unknown`, and a second handler for one Label with
    * `label_duplicate`.
    */
-  handle(label: Label<object | undefined>, handler: Handler): void {
+  handle<P extends object | undefined>(label: Label<P>, handler: Handler<P>): void {
     const declared = this.#declared(label);
     if (declared.handler !== undefined) {
       throw new LabelDuplicateError(`the Label ${label.name} already has a handler`, {
@@ -717,7 +981,8 @@ export class Crawl {
         details: { label: label.name },
       });
     }
-    declared.handler = handler;
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `handle` binds `handler` to `label`'s own `P`, and the runtime decodes each incoming request's Payload against that Label's schema.
+    declared.handler = handler as (context: CrawlContext<object | undefined>) => unknown;
   }
 
   /**
@@ -744,12 +1009,241 @@ export class Crawl {
     }
     const schema = options.schema === undefined ? undefined : wireSchema(options.schema);
     if (schema !== undefined) checkKey(name, schema, options.key ?? []);
+    const dataset = new Dataset<object, unknown>(name, options.schema);
     this.#datasets.set(name, {
-      name,
-      ...(schema === undefined ? {} : { schema }),
-      ...(options.key === undefined ? {} : { key: [...options.key] }),
+      dataset,
+      declaration: {
+        name,
+        ...(schema === undefined ? {} : { schema }),
+        ...(options.key === undefined ? {} : { key: [...options.key] }),
+      },
     });
-    return new Dataset(name, options.schema);
+    this.#datasetHandles.set(name, dataset);
+    return dataset;
+  }
+
+  /**
+   * Declares a `before_request` Hook in code (ADR 0104). Runs per stage in
+   * declaration order after settings-named Hooks, on every fetch attempt
+   * including retries. Naming Hooks explicitly via `options.name` is
+   * recommended for `runHook` and the Run trace.
+   *
+   * Every Hook in code is a round trip per Crawl request counted in
+   * `crawl.handler.concurrency` (16 by default), bounded by `timeout.hook`
+   * (10 s, settable per Label), and makes the Run non-detachable; a Script
+   * Hook in settings is the way down (ADR 0080). There is no `request_ended`
+   * Hook or failed-request handler in code: read endings from committed state
+   * with `run.outcomes({ kinds, labels, after: "now" })` and `failedRequests()`
+   * (ADRs 0102, 0104).
+   */
+  beforeRequest<const L extends readonly Label<object | undefined>[]>(
+    hook: BeforeRequestHook<NoInfer<LabelPayload<L[number]>>>,
+    options: { readonly labels: L; readonly name?: string | undefined },
+  ): void;
+  beforeRequest(
+    hook: BeforeRequestHook,
+    options?: { readonly labels?: undefined; readonly name?: string | undefined },
+  ): void;
+  beforeRequest(
+    hook: (context: BeforeRequestContext<never>) => unknown,
+    options?: HookOptions,
+  ): void {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `beforeRequest` binds `hook` to its Label scope's Payload type, decoded at dispatch.
+    this.#addHook("before_request", hook as (context: unknown) => unknown, options);
+  }
+
+  /**
+   * Declares an `after_response` Hook in code (ADR 0104). Runs on every final
+   * response after redirects, in declaration order after settings-named Hooks.
+   */
+  afterResponse<const L extends readonly Label<object | undefined>[]>(
+    hook: AfterResponseHook<NoInfer<LabelPayload<L[number]>>>,
+    options: { readonly labels: L; readonly name?: string | undefined },
+  ): void;
+  afterResponse(
+    hook: AfterResponseHook,
+    options?: { readonly labels?: undefined; readonly name?: string | undefined },
+  ): void;
+  afterResponse(
+    hook: (context: AfterResponseContext<never>) => unknown,
+    options?: HookOptions,
+  ): void {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `afterResponse` binds `hook` to its Label scope's Payload type, decoded at dispatch.
+    this.#addHook("after_response", hook as (context: unknown) => unknown, options);
+  }
+
+  /**
+   * Declares a `before_navigation` Hook in code (ADR 0104). Runs before a
+   * navigation on tiers that navigate (`browser`, `light_browser`), in
+   * declaration order after settings-named Hooks.
+   */
+  beforeNavigation<const L extends readonly Label<object | undefined>[]>(
+    hook: PageHook<NoInfer<LabelPayload<L[number]>>>,
+    options: { readonly labels: L; readonly name?: string | undefined },
+  ): void;
+  beforeNavigation(
+    hook: PageHook,
+    options?: { readonly labels?: undefined; readonly name?: string | undefined },
+  ): void;
+  beforeNavigation(
+    hook: (context: PageHookContext<never>) => unknown,
+    options?: HookOptions,
+  ): void {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `beforeNavigation` binds `hook` to its Label scope's Payload type, decoded at dispatch.
+    this.#addHook("before_navigation", hook as (context: unknown) => unknown, options);
+  }
+
+  /**
+   * Declares an `after_navigation` Hook in code (ADR 0104). Runs after a
+   * navigation on tiers that navigate (`browser`, `light_browser`), in
+   * declaration order after settings-named Hooks.
+   */
+  afterNavigation<const L extends readonly Label<object | undefined>[]>(
+    hook: PageHook<NoInfer<LabelPayload<L[number]>>>,
+    options: { readonly labels: L; readonly name?: string | undefined },
+  ): void;
+  afterNavigation(
+    hook: PageHook,
+    options?: { readonly labels?: undefined; readonly name?: string | undefined },
+  ): void;
+  afterNavigation(hook: (context: PageHookContext<never>) => unknown, options?: HookOptions): void {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `afterNavigation` binds `hook` to its Label scope's Payload type, decoded at dispatch.
+    this.#addHook("after_navigation", hook as (context: unknown) => unknown, options);
+  }
+
+  /**
+   * Declares a `page_ready` Hook in code (ADR 0104). Runs just before the
+   * handler on every fetch tier, in declaration order after settings-named
+   * Hooks.
+   */
+  pageReady<const L extends readonly Label<object | undefined>[]>(
+    hook: PageHook<NoInfer<LabelPayload<L[number]>>>,
+    options: { readonly labels: L; readonly name?: string | undefined },
+  ): void;
+  pageReady(
+    hook: PageHook,
+    options?: { readonly labels?: undefined; readonly name?: string | undefined },
+  ): void;
+  pageReady(hook: (context: PageHookContext<never>) => unknown, options?: HookOptions): void {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `pageReady` binds `hook` to its Label scope's Payload type, decoded at dispatch.
+    this.#addHook("page_ready", hook as (context: unknown) => unknown, options);
+  }
+
+  /**
+   * Declares a `before_record_commit` Hook in code (ADR 0104). Runs before
+   * each staged Record commits, scoped by `datasets` and/or `labels`, in
+   * declaration order after settings-named Hooks.
+   */
+  beforeRecordCommit<
+    const D extends readonly Dataset<object, unknown>[],
+    const L extends readonly Label<object | undefined>[],
+  >(
+    hook: BeforeRecordCommitHook<
+      NoInfer<DatasetRecordType<D[number]>>,
+      NoInfer<LabelPayload<L[number]>>
+    >,
+    options: { readonly datasets: D; readonly labels: L; readonly name?: string | undefined },
+  ): void;
+  beforeRecordCommit<const D extends readonly Dataset<object, unknown>[]>(
+    hook: BeforeRecordCommitHook<NoInfer<DatasetRecordType<D[number]>>>,
+    options: {
+      readonly datasets: D;
+      readonly labels?: undefined;
+      readonly name?: string | undefined;
+    },
+  ): void;
+  beforeRecordCommit<const L extends readonly Label<object | undefined>[]>(
+    hook: BeforeRecordCommitHook<unknown, NoInfer<LabelPayload<L[number]>>>,
+    options: {
+      readonly datasets?: undefined;
+      readonly labels: L;
+      readonly name?: string | undefined;
+    },
+  ): void;
+  beforeRecordCommit(
+    hook: BeforeRecordCommitHook,
+    options?: {
+      readonly datasets?: undefined;
+      readonly labels?: undefined;
+      readonly name?: string | undefined;
+    },
+  ): void;
+  beforeRecordCommit(
+    hook: (context: BeforeRecordCommitContext<never, never>) => unknown,
+    options?: RecordHookOptions,
+  ): void {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `beforeRecordCommit` binds `hook` to its Dataset and Label scopes, decoded at dispatch.
+    this.#addHook("before_record_commit", hook as (context: unknown) => unknown, options);
+  }
+
+  #addHook(
+    stage: CrawlHookStage,
+    fn: (context: unknown) => unknown,
+    options?: RecordHookOptions,
+  ): void {
+    const position = this.#hooks.filter((existing) => existing.wire.stage === stage).length + 1;
+    const explicit = options?.name;
+    const fnName = fn.name !== "" && fn.name !== "anonymous" ? fn.name : undefined;
+    const name =
+      explicit !== undefined && explicit !== ""
+        ? explicit
+        : (fnName ?? `${stage}#${String(position)}`);
+    if (this.#hooks.some((existing) => existing.wire.name === name)) {
+      throw new HookDuplicateError(
+        `the Crawl already declares a Hook named \`${name}\` (refused at stage \`${stage}\`)`,
+        {
+          fix: "Give each Hook its own `name` in its options.",
+          details: { hook: name, stage },
+        },
+      );
+    }
+    let labels: string[] | undefined;
+    if (options?.labels !== undefined) {
+      if (options.labels.length === 0) {
+        throw new HookIneffectiveError(
+          `the Hook \`${name}\` at stage \`${stage}\` has an empty \`labels\` list and can never run`,
+          {
+            fix: "Scope the Hook to at least one Label it can see, or omit `labels` to run for every Label.",
+            details: { hook: name, stage },
+          },
+        );
+      }
+      labels = options.labels.map((label) => this.#declared(label).label.name);
+    }
+    let datasets: string[] | undefined;
+    if (options?.datasets !== undefined) {
+      if (options.datasets.length === 0) {
+        throw new HookIneffectiveError(
+          `the Hook \`${name}\` at stage \`${stage}\` has an empty \`datasets\` list and can never run`,
+          {
+            fix: "Scope the Hook to at least one Dataset it can see, or omit `datasets` to run for every Dataset.",
+            details: { hook: name, stage },
+          },
+        );
+      }
+      datasets = options.datasets.map((dataset) => this.#declaredDataset(dataset).declaration.name);
+    }
+    this.#hooks.push({
+      wire: {
+        name,
+        stage,
+        ...(labels === undefined ? {} : { labels }),
+        ...(datasets === undefined ? {} : { datasets }),
+      },
+      fn,
+    });
+  }
+
+  /** The declaration of `dataset`, which must be the very Dataset this crawl's `crawl.dataset` returned. */
+  #declaredDataset(dataset: Dataset<object, unknown>): DeclaredDataset {
+    const declared = this.#datasets.get(dataset.name);
+    if (declared?.dataset !== dataset) {
+      throw new DatasetUnknownError(`the Crawl does not declare the Dataset ${dataset.name}`, {
+        fix: "Use a Dataset this crawl's `crawl.dataset` returned, or declare it on this crawl.",
+        details: { dataset: dataset.name, declared: [...this.#datasets.keys()] },
+      });
+    }
+    return declared;
   }
 
   /** The declaration of `label`, which must be the very Label this crawl's `crawl.label` returned. */
@@ -784,7 +1278,7 @@ export class Crawl {
     });
   }
 
-  #declaration(): Pick<CrawlStartParams, "labels" | "datasets"> {
+  #declaration(): Pick<CrawlStartParams, "labels" | "datasets" | "hooks"> {
     const labels: Record<string, LabelDeclaration> = {};
     for (const [name, { label, settings }] of this.#labels) {
       const wire = settingsOnWire(settings);
@@ -794,8 +1288,13 @@ export class Crawl {
         ...(wire === undefined ? {} : { settings: wire }),
       };
     }
-    const datasets = [...this.#datasets.values()];
-    return { labels, ...(datasets.length === 0 ? {} : { datasets }) };
+    const datasets = [...this.#datasets.values()].map(({ declaration }) => declaration);
+    const hooks = this.#hooks.map(({ wire }) => wire);
+    return {
+      labels,
+      ...(datasets.length === 0 ? {} : { datasets }),
+      ...(hooks.length === 0 ? {} : { hooks }),
+    };
   }
 }
 
@@ -818,8 +1317,10 @@ function checkKey(dataset: string, schema: WireObject, key: readonly string[]): 
   );
 }
 
-/** The Labels and Datasets `crawl.start` declares for `crawl`. */
-export function crawlDeclaration(crawl: Crawl): Pick<CrawlStartParams, "labels" | "datasets"> {
+/** The Labels, Datasets and Hooks `crawl.start` declares for `crawl`. */
+export function crawlDeclaration(
+  crawl: Crawl,
+): Pick<CrawlStartParams, "labels" | "datasets" | "hooks"> {
   return declarationOf(crawl);
 }
 
@@ -870,8 +1371,296 @@ export function declaredLabel(crawl: Crawl, label: Label<object | undefined>): s
 }
 
 /** The handler attached to the Label named `label` in `crawl`, if any. */
-export function handlerOf(crawl: Crawl, label: string): Handler | undefined {
+export function handlerOf(
+  crawl: Crawl,
+  label: string,
+): ((context: CrawlContext<object | undefined>) => unknown) | undefined {
   return handlerIn(crawl, label);
+}
+
+/** The declared Hook named `name` on `crawl`, if any. */
+export function hookOf(crawl: Crawl, name: string): DeclaredHook | undefined {
+  return hookIn(crawl, name);
+}
+
+/**
+ * Decodes a staged Record for a `before_record_commit` Hook using its
+ * Dataset's typed schema when declared, preserving undeclared top-level fields.
+ */
+export async function readHookRecord(
+  crawl: Crawl,
+  datasetName: string,
+  value: unknown,
+): Promise<unknown> {
+  const dataset = datasetNamed(crawl, datasetName);
+  if (dataset === undefined) return value;
+  const schema = recordSchemas.get(dataset);
+  if (schema === undefined) return value;
+  if (!isPlainObject(value)) return value;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- staged Record is a JSON object.
+  const parsed = await parse(schema, value as JSONObject);
+  if ("issues" in parsed) return value;
+  return isPlainObject(parsed.value)
+    ? { ...undeclaredFields(dataset, schema, value), ...parsed.value }
+    : parsed.value;
+}
+
+/**
+ * Validates that `label` belongs to `crawl` and has an attached handler, and
+ * returns the wire Label/Dataset maps and declared Dataset handles for
+ * `crawl.run_handler` (ADR 0105).
+ */
+export function runHandlerDeclaration(
+  crawl: Crawl,
+  label: Label<object | undefined>,
+): {
+  readonly labelName: string;
+  readonly labels: Readonly<Record<string, LabelDeclaration>>;
+  readonly datasets: Readonly<Record<string, DatasetDeclaration>>;
+  readonly datasetHandles: ReadonlyMap<string, Dataset<object, unknown>>;
+} {
+  const labelName = declaredIn(crawl, label);
+  if (handlerIn(crawl, labelName) === undefined) {
+    throw new LabelUnhandledError(`the Crawl attaches no handler to the Label ${labelName}`, {
+      fix: "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
+      details: { label: labelName },
+    });
+  }
+  const declared = declarationOf(crawl);
+  const datasets: Record<string, DatasetDeclaration> = {};
+  for (const dataset of declared.datasets ?? []) {
+    datasets[dataset.name] = dataset;
+  }
+  return {
+    labelName,
+    labels: declared.labels ?? {},
+    datasets,
+    datasetHandles: datasetsIn(crawl),
+  };
+}
+
+/**
+ * Validates that `hookName` belongs to `crawl`, resolves its target Label and
+ * optional Dataset, and returns wire declarations for `crawl.run_hook`
+ * (ADRs 0104 and 0105).
+ */
+export function runHookDeclaration(
+  crawl: Crawl,
+  hookName: string,
+  label: Label<object | undefined> | undefined,
+  dataset: Dataset<object, unknown> | undefined,
+): {
+  readonly label: Label<object | undefined>;
+  readonly labelName: string;
+  readonly datasetName: string | undefined;
+  readonly labels: Readonly<Record<string, LabelDeclaration>>;
+  readonly datasets: Readonly<Record<string, DatasetDeclaration>>;
+  readonly hooks: readonly CrawlHookDeclaration[];
+  readonly datasetHandles: ReadonlyMap<string, Dataset<object, unknown>>;
+} {
+  const declared = declarationOf(crawl);
+  const hooks = declared.hooks ?? [];
+  const target = hookIn(crawl, hookName);
+  if (target === undefined) {
+    const closest = closestHookName(
+      hookName,
+      hooks.map((item) => item.name),
+    );
+    const message =
+      closest === undefined
+        ? `the Crawl holds no Hook named \`${hookName}\` (the Crawl declares no Hooks)`
+        : `the Crawl holds no Hook named \`${hookName}\`; did you mean \`${closest}\`?`;
+    const fix =
+      closest === undefined
+        ? "Declare a Hook on the Crawl before calling `runHook`."
+        : `Pass \`${closest}\` or name the Hook explicitly with \`{ name: ... }\`.`;
+    throw new HookUnknownError(message, {
+      fix,
+      details: { hook: hookName, closest: closest ?? null },
+    });
+  }
+
+  const labelNames = Object.keys(declared.labels ?? {});
+  const scopedLabels = target.wire.labels ?? undefined;
+  let labelName: string;
+  let resolvedLabel: Label<object | undefined>;
+  if (label !== undefined) {
+    labelName = declaredIn(crawl, label);
+    if (scopedLabels !== undefined && !scopedLabels.includes(labelName)) {
+      throw new ValueInvalidError(
+        `Hook \`${hookName}\` is scoped to Labels ${JSON.stringify(scopedLabels)}, not \`${labelName}\`.`,
+        {
+          fix: "Pass a Label that this Hook is scoped to.",
+          details: { field: "label", hook: hookName, label: labelName },
+        },
+      );
+    }
+    resolvedLabel = label;
+  } else if (scopedLabels !== undefined && scopedLabels.length === 1) {
+    const only = scopedLabels[0];
+    const handle = only === undefined ? undefined : labelNamed(crawl, only);
+    if (only === undefined || handle === undefined) {
+      throw new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
+        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+        details: { field: "label", hook: hookName },
+      });
+    }
+    labelName = only;
+    resolvedLabel = handle;
+  } else if (labelNames.length === 1) {
+    const only = labelNames[0];
+    const handle = only === undefined ? undefined : labelNamed(crawl, only);
+    if (only === undefined || handle === undefined) {
+      throw new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
+        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+        details: { field: "label", hook: hookName },
+      });
+    }
+    labelName = only;
+    resolvedLabel = handle;
+  } else {
+    throw new ValueInvalidError(
+      `\`runHook\` for \`${hookName}\` requires \`label\` when multiple or no Labels match.`,
+      {
+        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+        details: { field: "label", hook: hookName },
+      },
+    );
+  }
+
+  const datasetHandles = datasetsIn(crawl);
+  const declaredDatasetNames = [...datasetHandles.keys()];
+  const scopedDatasets = target.wire.datasets ?? undefined;
+  let datasetName: string | undefined;
+  if (dataset !== undefined) {
+    if (datasetHandles.get(dataset.name) !== dataset) {
+      throw datasetUnknown(dataset, declaredDatasetNames);
+    }
+    if (scopedDatasets !== undefined && !scopedDatasets.includes(dataset.name)) {
+      throw new ValueInvalidError(
+        `Hook \`${hookName}\` is scoped to Datasets ${JSON.stringify(scopedDatasets)}, not \`${dataset.name}\`.`,
+        {
+          fix: "Pass a Dataset that this Hook is scoped to.",
+          details: { field: "dataset", hook: hookName, dataset: dataset.name },
+        },
+      );
+    }
+    datasetName = dataset.name;
+  } else if (target.wire.stage === "before_record_commit") {
+    if (scopedDatasets !== undefined && scopedDatasets.length === 1) {
+      datasetName = scopedDatasets[0];
+    } else if (declaredDatasetNames.length === 1) {
+      datasetName = declaredDatasetNames[0];
+    }
+  }
+
+  const datasets: Record<string, DatasetDeclaration> = {};
+  for (const ds of declared.datasets ?? []) {
+    datasets[ds.name] = ds;
+  }
+  return {
+    label: resolvedLabel,
+    labelName,
+    datasetName,
+    labels: declared.labels ?? {},
+    datasets,
+    hooks,
+    datasetHandles,
+  };
+}
+
+function closestHookName(asked: string, candidates: readonly string[]): string | undefined {
+  let best: { readonly edits: number; readonly name: string } | undefined;
+  for (const candidate of candidates) {
+    const edits = editDistance(asked, candidate);
+    if (
+      best === undefined ||
+      edits < best.edits ||
+      (edits === best.edits && candidate < best.name)
+    ) {
+      best = { edits, name: candidate };
+    }
+  }
+  return best?.name;
+}
+
+function editDistance(left: string, right: string): number {
+  const rightChars = Array.from(right);
+  let previous = Array.from({ length: rightChars.length + 1 }, (_, column) => column);
+  for (const [row, leftChar] of Array.from(left).entries()) {
+    const current = [row + 1];
+    for (const [column, rightChar] of rightChars.entries()) {
+      current.push(
+        Math.min(
+          (previous[column] ?? 0) + (leftChar === rightChar ? 0 : 1),
+          (current[column] ?? 0) + 1,
+          (previous[column + 1] ?? 0) + 1,
+        ),
+      );
+    }
+    previous = current;
+  }
+  return previous[rightChars.length] ?? 0;
+}
+
+/** Whether `label` declares a Payload schema. */
+export function hasPayloadSchema(label: Label<object | undefined>): boolean {
+  return payloadSchemas.has(label);
+}
+
+/**
+ * Parses a staged Record returned by `crawl.run_handler` through `dataset`'s
+ * typed schema, keeping undeclared top-level fields (ADR 0103 and 0105).
+ */
+export async function parseStagedRecord<I extends object, O>(
+  dataset: Dataset<I, O>,
+  raw: unknown,
+  index: number,
+): Promise<O> {
+  const schema = recordSchemas.get(dataset);
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a Dataset with no schema returns Records as pushed JSON.
+  if (schema === undefined) return raw as O;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- staged Records are JSON objects.
+  const parsed = await parse(schema, raw as JSONObject);
+  if ("issues" in parsed) throw recordUnreadable(dataset.name, index + 1, parsed.issues);
+  const value =
+    isPlainObject(parsed.value) && isPlainObject(raw)
+      ? { ...undeclaredFields(dataset, schema, raw), ...parsed.value }
+      : parsed.value;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- parsed by the Dataset's own schema into `O`.
+  return value as O;
+}
+
+/** Builds a `dataset_unknown` error when a Dataset does not belong to `crawl`. */
+export function datasetUnknown(
+  dataset: Dataset<object, unknown>,
+  declared: readonly string[],
+): DatasetUnknownError {
+  return new DatasetUnknownError(`the Crawl does not declare the Dataset ${dataset.name}`, {
+    fix: "Use a Dataset declared on the same Crawl passed to `runHandler`.",
+    details: { dataset: dataset.name, declared: [...declared] },
+  });
+}
+
+/**
+ * Decodes an incoming crawl request's Payload for `label` in `crawl`, using its
+ * Label's typed schema when declared; returns `undefined` for a Label without one.
+ */
+export async function readPayload(
+  crawl: Crawl,
+  label: string,
+  payload: WireObject | undefined,
+): Promise<object | undefined> {
+  if (payload === undefined) return undefined;
+  const declared = labelNamed(crawl, label);
+  if (declared === undefined) return undefined;
+  const schema = payloadSchemas.get(declared);
+  if (schema === undefined) return undefined;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- wire payload is a JSON object.
+  const parsed = await parse(schema, payload as JSONObject);
+  if ("issues" in parsed) throw payloadRefused(label, parsed.issues);
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a Label's Payload schema parses to an object.
+  return parsed.value as object;
 }
 
 /**

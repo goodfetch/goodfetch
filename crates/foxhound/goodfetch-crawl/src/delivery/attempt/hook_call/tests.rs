@@ -6,7 +6,7 @@ use goodfetch_protocol::run::RunId;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::{Calling, raised};
+use super::{Answer, Calling, classify_rewrite_hop, raised};
 use crate::delivery::failure::Why;
 
 /// What a call sends, borrowed from the attempt, is written as
@@ -23,6 +23,7 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
             url: "https://example.com/".to_owned(),
             label: "detail".to_owned(),
             payload: Some(json!({ "page": 2 })),
+            depth: 0,
             method: HttpMethod::get(),
             body: None,
             headers: std::collections::BTreeMap::new(),
@@ -34,6 +35,10 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
             data: RecordData::of(&json!({ "name": "Kettle" })).unwrap(),
         }),
         secret_headers: std::collections::BTreeMap::new(),
+        tier: None,
+        previous_error: None,
+        response: None,
+        page_id: None,
     };
     let at_request_stage = CrawlHookHandleParams {
         stage: CrawlHookStage::BeforeRequest,
@@ -50,6 +55,10 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
             lease_epoch: params.lease_epoch,
             record: params.record.as_ref(),
             secret_headers: &params.secret_headers,
+            tier: params.tier.as_ref(),
+            previous_error: params.previous_error.as_ref(),
+            response: params.response.as_ref(),
+            page_id: params.page_id.as_ref(),
         })
         .unwrap()
     };
@@ -71,38 +80,66 @@ fn details(value: Value) -> Map<String, Value> {
 }
 
 /// A Hook's failure becomes the attempt's `hook_failed`, naming the stage,
-/// the Hook and the Label: the program's own exception keeps what it says
-/// of itself and of the code it wraps, and is retried as the handler's
-/// failures are; any other code is wrapped and retried by its own flag.
+/// the Hook, the Label and the exception's type and message: the program's own
+/// exception keeps what it says of itself and of the code it wraps, and is
+/// retried as the handler's failures are; any wrapped code is retried by its
+/// own catalog retryable flag (falling back to the wire flag for an unknown
+/// code).
 #[rstest]
 #[case::own_exception(
     ("hook_failed", true),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "exception_stack": "at stamp" }),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "exception_stack": "at stamp", "wrapped_code": null }),
+    true,
+    "The `before_record_commit` Hook `stamp` failed with TypeError: no price",
     Why::Hook
 )]
 #[case::own_exception_as_a_handler_answers_it(
     ("handler_failed", true),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "wrapped_code": "kv_conflict" }),
     json!({ "exception_type": "TypeError", "exception_message": "no price", "exception_stack": "", "wrapped_code": null }),
+    true,
+    "The `before_record_commit` Hook `stamp` failed with TypeError: no price",
     Why::Hook
 )]
-#[case::wrapped_code_carried(
+#[case::wrapped_retryable_code_uses_its_catalog_flag(
     ("hook_failed", false),
     json!({ "exception_type": "GoodfetchError", "exception_message": "gone", "wrapped_code": "proxy_unavailable" }),
     json!({ "exception_type": "GoodfetchError", "exception_message": "gone", "exception_stack": "", "wrapped_code": "proxy_unavailable" }),
+    true,
+    "The `before_record_commit` Hook `stamp` failed with GoodfetchError: gone",
+    Why::Other
+)]
+#[case::wrapped_non_retryable_code_uses_its_catalog_flag(
+    ("hook_failed", true),
+    json!({ "exception_type": "SettingInvalidError", "exception_message": "bad", "wrapped_code": "setting_invalid" }),
+    json!({ "exception_type": "SettingInvalidError", "exception_message": "bad", "exception_stack": "", "wrapped_code": "setting_invalid" }),
+    false,
+    "The `before_record_commit` Hook `stamp` failed with SettingInvalidError: bad",
+    Why::Other
+)]
+#[case::wrapped_unknown_code_falls_back_to_wire_flag(
+    ("hook_failed", false),
+    json!({ "exception_type": "FutureError", "exception_message": "future", "wrapped_code": "future_code" }),
+    json!({ "exception_type": "FutureError", "exception_message": "future", "exception_stack": "", "wrapped_code": "future_code" }),
+    false,
+    "The `before_record_commit` Hook `stamp` failed with FutureError: future",
     Why::Other
 )]
 #[case::another_code_wrapped(
     ("kv_conflict", false),
     json!({}),
     json!({ "exception_type": "kv_conflict", "exception_message": "the write lost", "exception_stack": "", "wrapped_code": "kv_conflict" }),
+    false,
+    "The `before_record_commit` Hook `stamp` failed with kv_conflict: the write lost",
     Why::Other
 )]
 fn a_hooks_failure_is_the_attempts_hook_failed(
     #[case] (code, retryable): (&str, bool),
     #[case] given: Value,
     #[case] expected: Value,
+    #[case] expected_retryable: bool,
+    #[case] expected_message: &str,
     #[case] why: Why,
 ) {
     let failure = raised(
@@ -122,8 +159,82 @@ fn a_hooks_failure_is_the_attempts_hook_failed(
             failure.why() == &why,
             failure.code.as_str(),
             failure.retryable,
+            failure.message.as_str(),
             failure.details,
         ),
-        (true, "hook_failed", retryable, expected)
+        (
+            true,
+            "hook_failed",
+            expected_retryable,
+            expected_message,
+            expected
+        )
+    );
+}
+
+/// `before_request` URL rewrites fail closed whenever the Frontier rewrite
+/// check returns an error: run-state closure or fencing ends the lease, and
+/// storage/SQLite errors refuse under domain policy rather than allowing an
+/// unverified URL through.
+#[test]
+fn check_rewritten_url_fails_closed_on_run_state_errors() {
+    use goodfetch_engine::run_state::RunStateError;
+    use goodfetch_protocol::foxhound::outcomes::SkipReason;
+
+    let run_id = RunId::parse("run-1").unwrap();
+    let url = goodfetch_frontier::Url::parse("https://other.test/secret").unwrap();
+
+    assert!(matches!(
+        classify_rewrite_hop(Err(RunStateError::Closed), &url, &run_id, "rewrite"),
+        Err(Answer::LeaseEnded)
+    ));
+    assert!(matches!(
+        classify_rewrite_hop(
+            Err(RunStateError::Fenced { held: 1, found: 2 }),
+            &url,
+            &run_id,
+            "rewrite"
+        ),
+        Err(Answer::LeaseEnded)
+    ));
+    assert!(matches!(
+        classify_rewrite_hop(
+            Err(RunStateError::Storage {
+                path: std::path::PathBuf::from("run.db"),
+                message: "disk full".to_owned(),
+            }),
+            &url,
+            &run_id,
+            "rewrite"
+        ),
+        Err(Answer::Refused(SkipReason::DomainPolicy))
+    ));
+    assert_eq!(
+        classify_rewrite_hop(
+            Ok(goodfetch_frontier::Hop::Follow),
+            &url,
+            &run_id,
+            "rewrite"
+        )
+        .ok()
+        .as_deref(),
+        Some("https://other.test/secret")
+    );
+}
+
+#[test]
+fn count_hook_wire_message_distinguishes_matched_and_unmatched_stages() {
+    let work = goodfetch_counted_work::CountedWork::default();
+    super::count_hook_wire_message(&work, true);
+    assert_eq!(work.read(goodfetch_counted_work::Row::HookCalls), 1);
+    assert_eq!(
+        work.read(goodfetch_counted_work::Row::HookMessagesNoHook),
+        0
+    );
+    super::count_hook_wire_message(&work, false);
+    assert_eq!(work.read(goodfetch_counted_work::Row::HookCalls), 1);
+    assert_eq!(
+        work.read(goodfetch_counted_work::Row::HookMessagesNoHook),
+        1
     );
 }

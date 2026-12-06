@@ -109,6 +109,13 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::foxhound::progress::{
+    BACKOFF, CRAWL_DELAY, DOMAIN_CONCURRENCY, DOMAIN_DELAY, ROBOTS_TXT,
+};
+use goodfetch_protocol::foxhound::settings::{
+    POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY, POLITENESS_RETRY_AFTER_MAX,
+    SITE_PREFERENCES_RESPECT_ROBOTS_TXT,
+};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::PageAttempt;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -223,6 +230,9 @@ pub struct HandOver {
     /// document be, its Label's else the Run's (ADR 0119); none of the
     /// handler's own navigations is judged by them.
     pub content_types: ContentTypes,
+    /// The statuses `crawl.handle_statuses` hands to the handler as they are,
+    /// its Label's else the Run's (ADRs 0093 and 0118).
+    pub handle_statuses: std::collections::BTreeSet<u16>,
     /// The readers of the untouched page its crawl request's Label reads
     /// each document it is served with, built once per Run (ADR 0138).
     pub untouched: Arc<crate::untouched::UntouchedReaders>,
@@ -474,13 +484,15 @@ impl BrowserChain {
 
     /// Stages a refresh-stub hop from `from` to `to`, turning the next hop
     /// into a body-less `GET` (ADR 0118).
-    pub(crate) fn stage_refresh(&self, from: Url, to: Url) {
+    pub(crate) fn stage_refresh(&self, from: Url, to: Url, status: u16) {
         let mut state = self.0.lock();
         let redirected = Redirected {
             from,
             to,
             method: state.current_method.clone(),
             body: state.current_body.clone(),
+            status,
+            refresh: true,
         };
         state.pending = Some(PendingHop {
             redirected,
@@ -699,7 +711,9 @@ impl HandOver {
         if self.of_run.replaying() {
             return;
         }
-        let _waiting = self.lease.permit_wait(url);
+        let _waiting =
+            self.lease
+                .permit_wait_for(url, BACKOFF, Some(POLITENESS_RETRY_AFTER_MAX.name));
         let clock = self.run().identity.clock();
         if let Ok(wait) = until.duration_since(clock.wall()) {
             clock.sleep(wait).await;
@@ -790,7 +804,11 @@ impl HandOver {
             if let Ok(wait) = send_at.duration_since(run.clock().wall())
                 && !wait.is_zero()
             {
-                let _waiting = self.lease.permit_wait(url);
+                let _waiting = self.lease.permit_wait_for(
+                    url,
+                    DOMAIN_DELAY,
+                    Some(POLITENESS_DOMAIN_DELAY.name),
+                );
                 run.clock().sleep(wait).await;
             }
             let can_be_overtaken =
@@ -837,7 +855,11 @@ impl HandOver {
             };
             match attempt {
                 Ok(Some(until)) => {
-                    let _waiting = self.lease.permit_wait(url);
+                    let _waiting = self.lease.permit_wait_for(
+                        url,
+                        DOMAIN_DELAY,
+                        Some(POLITENESS_DOMAIN_DELAY.name),
+                    );
                     if let Ok(wait) = until.duration_since(run.clock().wall()) {
                         run.clock().sleep(wait).await;
                     }
@@ -1002,6 +1024,15 @@ impl LeaseCheck for Lease {
         self.0.lease.permit_wait(url)
     }
 
+    fn permit_wait_for(
+        &self,
+        url: &str,
+        reason: &'static str,
+        setting_key: Option<&'static str>,
+    ) -> PermitWait {
+        self.0.lease.permit_wait_for(url, reason, setting_key)
+    }
+
     fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
         self.0.lease.admission_wait(kind)
     }
@@ -1039,6 +1070,10 @@ impl LeaseCheck for EndedLease {
     }
 
     fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+        let reason = match ended {
+            LeaseEnded::Lost => "lease_lost",
+            LeaseEnded::Released => "released",
+        };
         CallError::new(
             &ATTEMPT_ENDED,
             format!(
@@ -1048,6 +1083,7 @@ impl LeaseCheck for EndedLease {
             &json!({
                 "crawl_request_id": self.crawl_request_id,
                 "lease_epoch": self.lease_epoch,
+                "reason": reason,
             }),
         )
     }
@@ -1199,7 +1235,7 @@ impl NavigationGate for Gate {
     fn judge_redirect<'a>(&'a self, response: &'a RedirectResponse<'a>) -> RedirectJudgment<'a> {
         Box::pin(async move {
             let following = &self.0.of_run.following;
-            if following.handled.contains(&response.status) {
+            if self.0.handle_statuses.contains(&response.status) {
                 return RedirectAction::Handle;
             }
             let Ok(url) = Url::parse(response.url) else {
@@ -1277,6 +1313,8 @@ impl NavigationGate for Gate {
                     to: next.url,
                     method: hop.method,
                     body: hop.body,
+                    status: response.status,
+                    refresh: false,
                 },
                 next.method,
                 next.body,
@@ -1410,7 +1448,7 @@ impl Gate {
         let permit = if own || replaying {
             Permit::unlimited()
         } else {
-            self.beside(&key).await
+            self.beside(url.as_str(), &key).await
         };
         let reading = if preferences.reads_robots_txt(Request::Navigation) {
             self.robots_txt(url, &key).await
@@ -1435,6 +1473,15 @@ impl Gate {
             if let Some(wait) =
                 start.and_then(|start| start.duration_since(run.clock().wall()).ok())
             {
+                let (reason, setting_key) = if crawl_delay > hand_over.domain_delay {
+                    (CRAWL_DELAY, Some(SITE_PREFERENCES_RESPECT_ROBOTS_TXT.name))
+                } else {
+                    (DOMAIN_DELAY, Some(POLITENESS_DOMAIN_DELAY.name))
+                };
+                let _waiting = self
+                    .0
+                    .lease
+                    .permit_wait_for(url.as_str(), reason, setting_key);
                 run.clock().sleep(wait).await;
             }
         }
@@ -1560,11 +1607,16 @@ impl Gate {
 
     /// A Permit of `key` beside the Run's own requests, once the domain
     /// has room, given back once released.
-    async fn beside(&self, key: &str) -> Permit {
+    async fn beside(&self, url: &str, key: &str) -> Permit {
         let run = &self.0.run().identity;
         let clock = run.clock();
         loop {
             let room = self.0.second_copies.take(key, clock.now()).await;
+            let (reason, setting_key) = match &room {
+                Room::Full => (DOMAIN_CONCURRENCY, Some(POLITENESS_DOMAIN_CONCURRENCY.name)),
+                Room::Until(_) => (DOMAIN_DELAY, Some(POLITENESS_DOMAIN_DELAY.name)),
+                Room::Taken(_) => (DOMAIN_CONCURRENCY, None),
+            };
             match room_taken(room, clock.now()) {
                 Ok(copy) => {
                     let (run, second_copies) = (run.clone(), self.0.second_copies.clone());
@@ -1572,7 +1624,10 @@ impl Gate {
                         run.spawn(async move { second_copies.give_back(copy).await });
                     });
                 }
-                Err(until) => clock.sleep_until(until).await,
+                Err(until) => {
+                    let _waiting = self.0.lease.permit_wait_for(url, reason, setting_key);
+                    clock.sleep_until(until).await;
+                }
             }
         }
     }
@@ -1584,6 +1639,11 @@ impl Gate {
     async fn robots_txt(&self, url: &Url, key: &str) -> Option<Reading> {
         let hand_over = &self.0.of_run;
         let run = &hand_over.run.identity;
+        let waiting = self.0.lease.permit_wait_for(
+            url.as_str(),
+            ROBOTS_TXT,
+            Some(SITE_PREFERENCES_RESPECT_ROBOTS_TXT.name),
+        );
         let reading = hand_over
             .site_preferences
             .read_robots_txt(
@@ -1593,6 +1653,7 @@ impl Gate {
                 |location| self.0.site_file(location),
             )
             .await?;
+        drop(waiting);
         if let (Some(at), Some(politeness)) = (reading.fetched(), &hand_over.politeness)
             && let Err(error) = goodfetch_frontier::started_again(politeness, key, at, None).await
         {

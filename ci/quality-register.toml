@@ -2604,11 +2604,11 @@ path = "F5"
 family = "B1"
 unit = "stages"
 metric = "messages and formatting per stage with no Hook on it"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
-today = { not_run_yet = "#1481" }
+today = { value = 0 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2618,11 +2618,11 @@ path = "F5"
 family = "B1"
 unit = "hook_calls"
 metric = "requests out and typed decodes per Hook called"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 1, text = "1 each" }
-today = { not_run_yet = "#1481" }
+today = { value = 1 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 
@@ -2632,11 +2632,11 @@ path = "F5"
 family = "B1"
 unit = "stages"
 metric = "chain builds and compilations per stage"
-tier = "telemetry"
+tier = "enforced"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
 contract = { max = 0, text = "0" }
-today = { not_run_yet = "#1481" }
+today = { value = 0 }
 tolerance = 0
 checked_by = "`just counts --fast`"
 

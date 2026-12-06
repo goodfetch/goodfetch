@@ -71,6 +71,7 @@ fn document(url: &str, status: u16, headers: &[(&str, &str)], forwarded: bool) -
             encoding: None,
             request_id: "1".to_owned(),
             from_service_worker: false,
+            redirect_chain: Vec::new(),
         },
         forwarded,
     }

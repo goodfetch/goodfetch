@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use goodfetch_protocol::page::events::{
     PageExchange, PageRequest, RESPONSE_BODY, ResponseBodyParams,
 };
-use goodfetch_protocol::page::{BodyHandle, PageId, PageResponse};
+use goodfetch_protocol::page::{BodyHandle, PageId, PageResponse, ResponseRedirect};
 use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use serde::de::DeserializeOwned;
 
@@ -94,6 +94,13 @@ impl Response {
     #[must_use]
     pub fn from_service_worker(&self) -> bool {
         self.response.from_service_worker
+    }
+
+    /// Redirect hops followed to reach this response, in order, each refresh
+    /// hop marked (`refresh: true`; ADR 0118).
+    #[must_use]
+    pub fn redirect_chain(&self) -> &[ResponseRedirect] {
+        &self.response.redirect_chain
     }
 
     /// Reads the body of the response a page's request got, once the

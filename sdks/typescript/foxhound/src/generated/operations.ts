@@ -3,11 +3,13 @@
 import type { CallOptions, Caller } from "@goodfetch/collie-client/generated";
 import { type EntryMarkers, warnExperimental } from "@goodfetch/collie-client/runtime";
 import type { PageResponse, RunParams } from "@goodfetch/collie-client/generated/types";
-import type { CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
+import type { CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestKeptResponseParams, CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, CrawlRequestLinks, CrawlRequestLinksParams, CrawlRequestOutcomes, CrawlRequestPushParams, CrawlRequestPushed, CrawlRunHandlerParams, CrawlRunHandlerResult, CrawlRunHookParams, CrawlRunHookResult, CrawlRunReport, CrawlStartParams, CrawlStarted, DatasetList, DatasetListParams, DatasetPage, DatasetPageParams, DatasetQueryParams, DatasetQueryResult, DatasetSearchPage, DatasetSearchParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, Export, ExportSaveAsParams, ExportSaved, ExportStreamParams, ExportStreamed, FailedRequests, RecordSearchParams, RecordSearchResult, RecordsRead, RejectedRecords, RetriedFailed, RunAddSeedParams, RunAddSeedsParams, RunExportParams, RunFailedRequestsParams, RunOutcomesParams, RunRecordsParams, RunRejectedRecordsParams, RunReportSoFar, RunRetryFailedParams, RunSeeds, RunSeedsAdded, RunSeedsParams, SampleCrawlParams, SampleCrawlResult, SinkDeliver, SinkDeliverParams, SinkList, SinkListParams, SinkProbe, SinkProbeParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 /** The params and result of each of Foxhound's operations. */
 export interface FoxhoundOperationTypes {
+  "crawl.run_handler": { params: CrawlRunHandlerParams; result: CrawlRunHandlerResult };
+  "crawl.run_hook": { params: CrawlRunHookParams; result: CrawlRunHookResult };
   "crawl.serve": { params: RunParams; result: CrawlRunReport };
   "crawl.start": { params: CrawlStartParams; result: CrawlStarted };
   "crawl_request.enqueue": { params: CrawlRequestEnqueueParams; result: Enqueued };
@@ -42,6 +44,8 @@ export interface FoxhoundOperationTypes {
 
 /** The registry of Foxhound's operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */
 export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, EntryMarkers>> = {
+  "crawl.run_handler": { experimental: true, deprecated: undefined },
+  "crawl.run_hook": { experimental: true, deprecated: undefined },
   "crawl.serve": { experimental: true, deprecated: undefined },
   "crawl.start": { experimental: true, deprecated: undefined },
   "crawl_request.enqueue": { experimental: true, deprecated: undefined },
@@ -76,6 +80,8 @@ export const foxhoundOperations: Readonly<Record<keyof FoxhoundOperationTypes, E
 
 /** The name of each of Foxhound's operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */
 export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationTypes, string>> = {
+  "crawl.run_handler": "crawl.runHandler",
+  "crawl.run_hook": "crawl.runHook",
   "crawl.serve": "crawl.serve",
   "crawl.start": "crawl.start",
   "crawl_request.enqueue": "crawlRequest.enqueue",
@@ -110,6 +116,8 @@ export const foxhoundOperationNames: Readonly<Record<keyof FoxhoundOperationType
 
 /** The class of each of Foxhound's operations (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079). */
 export const foxhoundOperationClasses: Readonly<Record<keyof FoxhoundOperationTypes, "read" | "idempotent_write" | "effect">> = {
+  "crawl.run_handler": "idempotent_write",
+  "crawl.run_hook": "idempotent_write",
   "crawl.serve": "idempotent_write",
   "crawl.start": "idempotent_write",
   "crawl_request.enqueue": "idempotent_write",
@@ -148,6 +156,28 @@ export class FoxhoundOperations {
 
   constructor(caller: Caller<FoxhoundOperationTypes>) {
     this.#caller = caller;
+  }
+
+  /**
+   * Runs one Label's handler as the crawl wired it on one saved document or Response recording, in a Run of its own with one attempt, no Frontier, no Hooks, no commit and no fetch (ADR 0105). Applies ADR 0093's status rules and Label tier rules, serves `crawl_request.handle` to the calling Connection, and returns how the attempt ended together with every Record, enqueue, seed, Key-value store write, Effect and Usage the attempt staged, kept even when it ended early.
+   *
+   * @experimental
+   */
+  crawlRunHandler(params: CrawlRunHandlerParams, options: CallOptions = {}): Promise<CrawlRunHandlerResult> {
+    warnExperimental("crawl.run_handler");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("crawl.run_handler", params, options);
+  }
+
+  /**
+   * Builds one Hook's stage context from its input (request fields, `tier`, `previous_error`, `response`, `recording`, and `dataset` with `record` for the Record stage), serves one `crawl_hook.handle` call to the calling Connection in an ephemeral Run, and returns how the Hook ended (`answered` with its change, `skipped`, `retry_requested`, `dropped`, `rejected`, `blocked`, or `failed`). An unknown Hook name fails with `hook_unknown` naming the closest (ADRs 0104 and 0105).
+   *
+   * @experimental
+   */
+  crawlRunHook(params: CrawlRunHookParams, options: CallOptions = {}): Promise<CrawlRunHookResult> {
+    warnExperimental("crawl.run_hook");
+    warnDeprecatedSettings(params.settings);
+    return this.#caller.call("crawl.run_hook", params, options);
   }
 
   /**

@@ -369,6 +369,41 @@ impl Datasets {
         }
     }
 
+    /// Re-checks a Record that a `before_record_commit` Hook changed against
+    /// its Dataset's schema and key rules (ADRs 0103, 0104 and 0140 F4),
+    /// moving `data` without copying: returns `Ok(data)` when it still holds,
+    /// or `Err(Rejection)` naming `hook` and each schema issue so the Record
+    /// enters the Dataset's rejection table without failing the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Rejection`] when `data` no longer fits `dataset`'s schema,
+    /// key fields, or JSON object / `#`-prefix rules.
+    pub fn check_hook_record(
+        &self,
+        dataset: &str,
+        data: RecordData,
+        hook: &str,
+        work: &CountedWork,
+    ) -> Result<RecordData, Rejection> {
+        let Ok(found) = self.declared(dataset) else {
+            return Ok(data);
+        };
+        let found_issues = issues(found.declaration, found.validator, &data, work);
+        if found_issues.is_empty() {
+            return Ok(data);
+        }
+        Err(Rejection {
+            why: Why {
+                reason: record_message(dataset, &found_issues),
+                issues: found_issues,
+                hook: Some(hook.to_owned()),
+            },
+            dataset: dataset.to_owned(),
+            data,
+        })
+    }
+
     /// The declaration of the Dataset `name`, with its schema's validator
     /// and hash.
     fn declared(&self, name: &str) -> Result<Found<'_>, CallError> {

@@ -1088,6 +1088,238 @@
       "const": true,
       "description": "The format, with its default options."
     },
+    "AttemptEffect": {
+      "description": "One declared Effect observed during a `crawl.run_handler` attempt\n(ADRs 0105 and 0106).",
+      "properties": {
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Effect key.",
+          "type": "string"
+        },
+        "output": {
+          "arrived_in": "0.1",
+          "description": "Its committed output, when `performed` or `journal`."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Its uncertainty reason, when `uncertain`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sent": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Whether the Effect's body sent anything.",
+          "type": "boolean"
+        },
+        "state": {
+          "arrived_in": "0.1",
+          "description": "How the declaration was answered (`performed`, `journal`, `reconciled`,\n`uncertain`, or `not_performed`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "state"
+      ],
+      "type": "object"
+    },
+    "AttemptEnd": {
+      "description": "How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105).",
+      "oneOf": [
+        {
+          "description": "The handler returned normally.",
+          "properties": {
+            "kind": {
+              "const": "returned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attempt ended skipped (by handler or site rule).",
+          "properties": {
+            "kind": {
+              "const": "skipped",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "The handler's own message, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "$ref": "#/$defs/SkipReason",
+              "arrived_in": "0.1",
+              "description": "Why it was skipped."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The handler requested a retry via `ctx.retry(...)`.",
+          "properties": {
+            "kind": {
+              "const": "retry_requested",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "The handler's own message, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A browser-only call escalated the attempt under `fetch.tier: auto`.",
+          "properties": {
+            "call": {
+              "arrived_in": "0.1",
+              "description": "The call name that triggered escalation (e.g. `screenshot`).",
+              "type": "string"
+            },
+            "kind": {
+              "const": "escalated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "call"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The document or handler ended blocked with a Block cause.",
+          "properties": {
+            "cause": {
+              "$ref": "#/$defs/BlockCause",
+              "arrived_in": "0.1",
+              "description": "Why the site refused it."
+            },
+            "kind": {
+              "const": "blocked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attempt failed with a typed error.",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/AttemptEndError",
+              "arrived_in": "0.1",
+              "description": "The failure details."
+            },
+            "kind": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "open": true
+    },
+    "AttemptEndError": {
+      "description": "The error carried by [`AttemptEnd::Failed`] (ADR 0105).",
+      "properties": {
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The Error code (`handler_failed`, `response_not_ok`,\n`response_unavailable`, `browser_required`, `record_invalid`, etc.).",
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The error's typed details map.",
+          "type": "object"
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "The human-readable error message.",
+          "type": "string"
+        },
+        "retryable": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Whether the error is retryable.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "AttemptEndedDetails": {
+      "description": "What `attempt_ended` details: why the attempt ended (ADR 0093).",
+      "properties": {
+        "call": {
+          "arrived_in": "0.1",
+          "description": "The call that escalated the attempt, when `reason` is `escalated`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The crawl request whose attempt ended, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the attempt ended (e.g. `returned`, `skipped`, `retry_requested`,\n`escalated`, `handler_timeout`, `handler_failed`, `lease_lost`,\n`run_closed`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tier": {
+          "arrived_in": "0.1",
+          "description": "The fetch tier the attempt ran on, when `reason` is `escalated`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "AttemptError": {
       "description": "The error an attempt failed with.",
       "properties": {
@@ -4284,6 +4516,119 @@
       ],
       "type": "object"
     },
+    "CrawlHookEnding": {
+      "description": "How a Hook ended the work with a non-returning call in place of returning\na change (ADRs 0103, 0104 and 0109).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A `before_request` Hook's `skip(message)`: ends the request `skipped`\nwith reason `hook`.",
+          "properties": {
+            "kind": {
+              "const": "skip",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook skipped the request.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An `after_response` Hook's `block(cause, message?)`: ends the attempt\n`blocked` with that Block cause.",
+          "properties": {
+            "cause": {
+              "$ref": "#/$defs/BlockCause",
+              "arrived_in": "0.1",
+              "description": "The Block cause the Hook diagnosed."
+            },
+            "kind": {
+              "const": "block",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "Optional diagnostic message.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An `after_response` Hook's `retry(message)`: ends the attempt with\n`retry_requested`.",
+          "properties": {
+            "kind": {
+              "const": "retry",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook asked to retry the attempt.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A `before_record_commit` Hook's `drop(reason)`: drops the Record,\ncounted by reason in the outcome and Run report, never stored.",
+          "properties": {
+            "kind": {
+              "const": "drop",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook dropped the Record.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A `before_record_commit` Hook's `reject(reason)`: writes the Record\ninto the Dataset's rejection table naming this Hook and `reason`.",
+          "properties": {
+            "kind": {
+              "const": "reject",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook rejected the Record.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "CrawlHookHandleParams": {
       "description": "What `crawl_hook.handle` gives the program: one call of one Hook, for\none attempt of a work item, under its lease.",
       "properties": {
@@ -4315,6 +4660,30 @@
           "minimum": 0,
           "type": "integer"
         },
+        "page_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "At `before_navigation`, `after_navigation` and `page_ready`, Collie's\npage ID for this attempt (ADR 0104)."
+        },
+        "previous_error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptError"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "At `before_request`, the error of the attempt before; absent on the\nfirst attempt (ADR 0104)."
+        },
         "record": {
           "anyOf": [
             {
@@ -4326,6 +4695,18 @@
           ],
           "arrived_in": "0.1",
           "description": "At `before_record_commit`, the Record about to commit and its\nDataset."
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PageResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "At `after_response`, the final response after redirects (ADR 0104)."
         },
         "run_id": {
           "$ref": "#/$defs/RunId",
@@ -4344,6 +4725,18 @@
           "$ref": "#/$defs/CrawlHookStage",
           "arrived_in": "0.1",
           "description": "The stage it runs at."
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FetchTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Fetch tier running this attempt (`before_request`, and the page\nstages when known; ADR 0104)."
         }
       },
       "required": [
@@ -4357,18 +4750,49 @@
       "type": "object"
     },
     "CrawlHookHandled": {
-      "description": "What a Hook answers once it returned: at `before_request`, optional plain\n`headers` and Secret-placeholder `secret_headers` to attach to the request\n(ADRs 0092 and 0104); at any other stage, empty.",
+      "description": "What a Hook answers once it returned or called an ending call (ADRs 0092,\n0103 and 0104): at `before_request`, optional `url`, plain `headers`\n(`null` removes a header), Secret-placeholder `secret_headers`, or `skip`;\nat `after_response`, optional replacement `body`, or `block`/`retry`; at\n`before_record_commit`, optional replacement `record`, or `drop`/`reject`;\nat page stages, empty.",
       "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Replacement response body returned by an `after_response` Hook, in\nBase64 (ADR 0104)."
+        },
+        "ending": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlHookEnding"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "How the Hook ended the work with a non-returning call (`skip`, `block`,\n`retry`, `drop`, `reject`) in place of returning a change (ADR 0104)."
+        },
         "headers": {
           "additionalProperties": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "arrived_in": "0.1",
-          "description": "Plain headers a `before_request` Hook adds to or sets on the request,\nmatched without regard to case; a header already claimed by an earlier\nHook's `secret_headers` is never overwritten (ADR 0104).",
+          "description": "Plain headers a `before_request` Hook adds, sets, or removes (`null`)\non the request, matched without regard to case; a header already\nclaimed by an earlier Hook's `secret_headers` is never overwritten or\nremoved (ADR 0104).",
           "type": [
             "object",
             "null"
           ]
+        },
+        "record": {
+          "arrived_in": "0.1",
+          "description": "Replacement Record returned by a `before_record_commit` Hook (ADRs 0103\nand 0104): re-checked against its Dataset's schema, and rejected into\nthe Dataset's rejection table if it no longer fits."
         },
         "secret_headers": {
           "additionalProperties": {
@@ -4378,6 +4802,14 @@
           "description": "Headers a `before_request` Hook sets whose values hold Secret\nplaceholders (ADRs 0092 and 0104): the engine resolves them after the\nlast `before_request` Hook, checks them against the request's URL at\nevery hop (failing with `secret_domain_not_allowed` on a hop outside\ntheir bound domains so no value reaches another domain), and passes\nonly the placeholder to later Hooks, which cannot read or overwrite an\nearlier Hook's secret header.",
           "type": [
             "object",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "A rewritten URL returned by a `before_request` Hook (ADR 0104): checked\nagainst the crawl's scope and the Run's domain policy; leaving them\nends the request `skipped` (`out_of_scope` or `domain_policy`).",
+          "type": [
+            "string",
             "null"
           ]
         }
@@ -4456,6 +4888,14 @@
           ],
           "arrived_in": "0.1",
           "description": "The body it is sent with, if any."
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "default": 0,
+          "description": "Its depth in the crawl: `0` for a seed, `parent + 1` for an enqueued\nchild request (ADR 0093).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "headers": {
           "additionalProperties": {
@@ -5342,6 +5782,437 @@
       ],
       "type": "object"
     },
+    "CrawlRunHandlerParams": {
+      "additionalProperties": false,
+      "description": "What `crawl.run_handler` takes (ADR 0105).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "attempt": {
+          "arrived_in": "0.1",
+          "description": "Which attempt number this is (1 by default).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "datasets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DatasetDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "The crawl's declared Datasets, by name.",
+          "type": "object"
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Request depth (0 by default).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "effects": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PriorEffectAnswer"
+          },
+          "arrived_in": "0.1",
+          "description": "Prior Effect answers by Effect key (ADR 0106).",
+          "type": "object"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The target Label whose handler runs.",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LabelDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "The crawl's declared Labels, by name.",
+          "type": "object"
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "The request Payload, required when the Label declares a payload schema\nand forbidden when it does not."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional Response recording replayed for any further requests the\nhandler makes, and for the document when `response` is absent."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64 bytes of `recording` read on the program's machine (or empty\nstring for an empty replay recording).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "arrived_in": "0.1",
+          "description": "Client-supplied correlation ID echoed in `crawl_request.id` on the\n`crawl_request.handle` request, so concurrent `crawl.run_handler` calls\non one Connection route strictly to their own handler (ADR 0105).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SavedResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Inline saved document response; when absent, the document is looked up\nin `recording`."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Optional Run settings layered beneath Label settings.",
+          "type": "object"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FetchTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The fetch tier to serve the document on (`http` by default, or the\nLabel's forced `fetch.tier`)."
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The request URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlRunHandlerResult": {
+      "description": "What `crawl.run_handler` answers (ADR 0105).",
+      "properties": {
+        "effects": {
+          "arrived_in": "0.1",
+          "description": "Every Effect declared during the attempt.",
+          "items": {
+            "$ref": "#/$defs/AttemptEffect"
+          },
+          "type": "array"
+        },
+        "ended": {
+          "$ref": "#/$defs/AttemptEnd",
+          "arrived_in": "0.1",
+          "description": "How the attempt ended."
+        },
+        "enqueued": {
+          "arrived_in": "0.1",
+          "description": "Every enqueue and `enqueueLinks` answer recorded during the attempt.",
+          "items": {
+            "$ref": "#/$defs/StagedEnqueue"
+          },
+          "type": "array"
+        },
+        "key_value_writes": {
+          "arrived_in": "0.1",
+          "description": "Every Key-value store write staged during the attempt.",
+          "items": {
+            "$ref": "#/$defs/StagedKeyValueWrite"
+          },
+          "type": "array"
+        },
+        "records": {
+          "additionalProperties": {
+            "items": true,
+            "type": "array"
+          },
+          "arrived_in": "0.1",
+          "description": "Every Record staged by `ctx.push`, grouped by Dataset name, kept even\nwhen the attempt ended early.",
+          "type": "object"
+        },
+        "seeds": {
+          "arrived_in": "0.1",
+          "description": "Every live seed (`addSeed` / `addSeeds`) answer recorded during the\nattempt.",
+          "items": {
+            "$ref": "#/$defs/StagedSeed"
+          },
+          "type": "array"
+        },
+        "tier": {
+          "$ref": "#/$defs/FetchTier",
+          "arrived_in": "0.1",
+          "description": "The fetch tier the attempt ran on."
+        },
+        "usage": {
+          "$ref": "#/$defs/RunUsage",
+          "arrived_in": "0.1",
+          "description": "Resource and model usage of the attempt's Run."
+        }
+      },
+      "required": [
+        "ended",
+        "tier",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "CrawlRunHookParams": {
+      "additionalProperties": false,
+      "description": "What `crawl.run_hook` takes (ADRs 0104 and 0105).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "attempt": {
+          "arrived_in": "0.1",
+          "description": "Which attempt number this is (1 by default).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Request body for `before_request`."
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "Target Dataset name for `before_record_commit`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "datasets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DatasetDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "The crawl's declared Datasets, by name.",
+          "type": "object"
+        },
+        "depth": {
+          "arrived_in": "0.1",
+          "description": "Request depth (0 by default).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Request headers for `before_request`.",
+          "type": "object"
+        },
+        "hook": {
+          "arrived_in": "0.1",
+          "description": "The name of the Hook to run.",
+          "type": "string"
+        },
+        "hooks": {
+          "arrived_in": "0.1",
+          "description": "The crawl's declared Hooks in code.",
+          "items": {
+            "$ref": "#/$defs/CrawlHookDeclaration"
+          },
+          "type": "array"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The target Label, one the Hook is scoped to.",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LabelDeclaration"
+          },
+          "arrived_in": "0.1",
+          "description": "The crawl's declared Labels, by name.",
+          "type": "object"
+        },
+        "method": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HttpMethod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "HTTP method for `before_request` (`GET` by default)."
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "The request Payload, required when the Label declares a payload schema\nand forbidden when it does not."
+        },
+        "previous_error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptError"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Error of the previous attempt for `before_request`; absent on a first\nattempt."
+        },
+        "record": {
+          "arrived_in": "0.1",
+          "description": "Staged Record data for `before_record_commit`."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional Response recording replayed for anything else the Hook reaches,\nand for the document when `response` is absent on `after_response` or a\npage stage."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "Base64 bytes of `recording` read on the program's machine (or empty\nstring for an empty replay recording).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "arrived_in": "0.1",
+          "description": "Client-supplied correlation ID echoed in `crawl_request.id` on the\n`crawl_hook.handle` request, so concurrent `crawl.run_hook` calls on\none Connection route strictly to their own Hook (ADR 0105).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SavedResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Inline saved document response for `after_response` and the page stages;\nwhen absent on those stages, looked up from `recording`."
+        },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "Secret placeholder headers already present before a `before_request`\nHook runs.",
+          "type": "object"
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Optional Run settings layered beneath Label settings.",
+          "type": "object"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FetchTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The fetch tier (`http` by default, or the Label's forced `fetch.tier`)."
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The request URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "hook",
+        "label",
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlRunHookResult": {
+      "description": "What `crawl.run_hook` answers (ADRs 0104 and 0105).",
+      "properties": {
+        "ended": {
+          "$ref": "#/$defs/HookEnd",
+          "arrived_in": "0.1",
+          "description": "How the Hook ended, carrying any returned change or failure details."
+        },
+        "stage": {
+          "$ref": "#/$defs/CrawlHookStage",
+          "arrived_in": "0.1",
+          "description": "The stage the Hook ran at."
+        },
+        "tier": {
+          "$ref": "#/$defs/FetchTier",
+          "arrived_in": "0.1",
+          "description": "The fetch tier the Hook ran on."
+        },
+        "usage": {
+          "$ref": "#/$defs/RunUsage",
+          "arrived_in": "0.1",
+          "description": "Resource and model usage of the ephemeral Run."
+        }
+      },
+      "required": [
+        "ended",
+        "stage",
+        "tier",
+        "usage"
+      ],
+      "type": "object"
+    },
     "CrawlRunProgress": {
       "additionalProperties": true,
       "description": "A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part\nno area supplied being absent.",
@@ -5992,6 +6863,14 @@
           ],
           "arrived_in": "0.1",
           "description": "The Response recording the crawl replays or records (ADR 0105)."
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "run_id": {
           "arrived_in": "0.1",
@@ -6814,9 +7693,19 @@
           "minimum": 0,
           "type": "integer"
         },
+        "dropped_by_reason": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "arrived_in": "0.1",
+          "description": "How many a Hook dropped, counted by reason (ADRs 0103 and 0104);\nabsent when none were dropped.",
+          "type": "object"
+        },
         "rejected": {
           "arrived_in": "0.1",
-          "description": "How many the Dataset's schema rejected.",
+          "description": "How many the Dataset's schema or a Hook rejected.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -10963,6 +11852,206 @@
       ],
       "type": "object"
     },
+    "HookEnd": {
+      "description": "How a `crawl.run_hook` call ended (ADRs 0079, 0104 and 0105).",
+      "oneOf": [
+        {
+          "description": "The Hook returned normally, with its stage-specific change (if any).",
+          "properties": {
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HttpBody"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Replacement response body returned by an `after_response` Hook, if\nany."
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "arrived_in": "0.1",
+              "description": "Plain header edits returned by a `before_request` Hook, if any.",
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "answered",
+              "type": "string"
+            },
+            "record": {
+              "arrived_in": "0.1",
+              "description": "Replacement Record returned by a `before_record_commit` Hook, if\nany."
+            },
+            "secret_headers": {
+              "additionalProperties": {
+                "$ref": "#/$defs/SecretHeader"
+              },
+              "arrived_in": "0.1",
+              "description": "Secret placeholder headers returned by a `before_request` Hook, if\nany.",
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Rewritten URL returned by a `before_request` Hook, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `before_request` Hook called `skip(message)` or rewrote the URL out\nof scope or domain policy.",
+          "properties": {
+            "kind": {
+              "const": "skipped",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "The Hook's own message, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "$ref": "#/$defs/SkipReason",
+              "arrived_in": "0.1",
+              "description": "Why it was skipped (`hook`, `out_of_scope`, or `domain_policy`)."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An `after_response` Hook called `retry(message)`.",
+          "properties": {
+            "kind": {
+              "const": "retry_requested",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "The Hook's own message, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `before_record_commit` Hook called `drop(reason)`.",
+          "properties": {
+            "kind": {
+              "const": "dropped",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the Hook dropped the Record.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `before_record_commit` Hook called `reject(reason)`, or returned a\nreplacement Record that failed its Dataset's schema.",
+          "properties": {
+            "kind": {
+              "const": "rejected",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why the Record was rejected.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An `after_response` Hook called `block(cause, message?)`.",
+          "properties": {
+            "cause": {
+              "$ref": "#/$defs/BlockCause",
+              "arrived_in": "0.1",
+              "description": "The Block cause the Hook diagnosed."
+            },
+            "kind": {
+              "const": "blocked",
+              "type": "string"
+            },
+            "message": {
+              "arrived_in": "0.1",
+              "description": "Optional diagnostic message.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The Hook failed (its own exception or a Goodfetch error wrapped in\n`hook_failed`, or `deadline_exceeded`).",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/AttemptEndError",
+              "arrived_in": "0.1",
+              "description": "The failure details."
+            },
+            "kind": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "open": true
+    },
     "HookFailedDetails": {
       "description": "What `hook_failed` details: the Hook, and the exception as\n`handler_failed`'s details name a handler's (ADR 0079's notes of\n2026-10-24 and 2026-10-27).",
       "properties": {
@@ -11635,6 +12724,18 @@
           "arrived_in": "0.1",
           "description": "Its URL.",
           "type": "string"
+        },
+        "waiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InFlightWait"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "While the request waits for a navigation gate's permit, why it waits\nand the setting behind it, as a [`WaitGroup`] carries them (ADRs 0093\nand 0102)."
         }
       },
       "required": [
@@ -11643,6 +12744,32 @@
         "phase",
         "attempt",
         "started_at"
+      ],
+      "type": "object"
+    },
+    "InFlightWait": {
+      "description": "Why an in-flight request is waiting for a permit (ADRs 0093 and 0102):\nthe reason and the setting behind it, as a [`WaitGroup`] carries them.",
+      "properties": {
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "The reason, such as [`DOMAIN_DELAY`], [`CRAWL_DELAY`],\n[`DOMAIN_CONCURRENCY`], [`BACKOFF`], [`ROBOTS_TXT`] or\n[`POLITENESS_FILE`]; a reason a newer engine sends is kept as it came.",
+          "type": "string"
+        },
+        "setting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The setting behind the wait, with its value and the layer that set\nit, as a [`WaitGroup`]'s `setting` names one; none when no setting\nsets it."
+        }
+      },
+      "required": [
+        "reason"
       ],
       "type": "object"
     },
@@ -16973,6 +18100,39 @@
       "description": "What `page.close` answers.",
       "type": "object"
     },
+    "PageContent": {
+      "description": "What `page.content` answers: the page's current HTML document, decoded as\nUTF-8 text (ADR 0085, ADR 0119).",
+      "properties": {
+        "content": {
+          "arrived_in": "0.1",
+          "description": "The document's HTML content.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "PageContentParams": {
+      "additionalProperties": false,
+      "description": "What `page.content` takes: the page whose HTML content it reads.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
+    },
     "PageCrashedDetails": {
       "description": "What `page_crashed` details.",
       "properties": {
@@ -17856,6 +19016,14 @@
           "arrived_in": "0.1",
           "description": "Its headers, their names lower-cased, as the browser received them.",
           "type": "object"
+        },
+        "redirect_chain": {
+          "arrived_in": "0.1",
+          "description": "Redirect hops followed to reach this response, in order, each refresh\nhop marked (`refresh: true`; ADR 0118). Empty when no redirect occurred.",
+          "items": {
+            "$ref": "#/$defs/ResponseRedirect"
+          },
+          "type": "array"
         },
         "request_id": {
           "arrived_in": "0.1",
@@ -21080,6 +22248,61 @@
       ],
       "type": "object"
     },
+    "PriorEffectAnswer": {
+      "description": "A prior Effect journal answer seeded before a `crawl.run_handler` attempt\nruns (ADRs 0105 and 0106).",
+      "oneOf": [
+        {
+          "description": "Previously committed output from the Effect journal.",
+          "properties": {
+            "kind": {
+              "const": "journal",
+              "type": "string"
+            },
+            "output": {
+              "arrived_in": "0.1",
+              "description": "The committed JSON output."
+            }
+          },
+          "required": [
+            "kind",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Previously reconciled by a person as having happened.",
+          "properties": {
+            "kind": {
+              "const": "reconciled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Previously left uncertain.",
+          "properties": {
+            "kind": {
+              "const": "uncertain",
+              "type": "string"
+            },
+            "reason": {
+              "arrived_in": "0.1",
+              "description": "Why it is uncertain (`failed_after_send`, `interrupted`, or\n`journal_incomplete`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "PrivateEndpoint": {
       "additionalProperties": false,
       "description": "An Attached engine's private endpoint (ADRs 0024 and 0031): where it\nlistens, a `0600` Unix socket on macOS and Linux or loopback TCP on\nWindows, and the `0600` file holding the token that each Connection's\n`hello` there carries, as a Daemon's does.",
@@ -23330,6 +24553,34 @@
           "type": "object"
         }
       ]
+    },
+    "ResponseRedirect": {
+      "description": "One redirect hop that led to a [`PageResponse`]: an HTTP 3xx redirect or a\n`Refresh` header / `<meta http-equiv=\"refresh\">` stub (ADR 0118).",
+      "properties": {
+        "refresh": {
+          "arrived_in": "0.1",
+          "description": "Whether this hop was a refresh stub (`Refresh` header or\n`<meta http-equiv=\"refresh\">`) rather than an HTTP 3xx redirect.",
+          "type": "boolean"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "Its HTTP status (such as `301`, `302`, or `200` for a refresh stub).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL that redirected.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "status"
+      ],
+      "type": "object"
     },
     "ResponseTruncatedDetails": {
       "description": "What `response_truncated` details.",
@@ -27006,6 +28257,54 @@
       "required": [
         "name"
       ],
+      "type": "object"
+    },
+    "SavedResponse": {
+      "additionalProperties": false,
+      "description": "A saved HTTP response handed directly to `crawl.run_handler` (ADR 0105),\nshaped like `route.fulfill`: no request leaves the engine.",
+      "properties": {
+        "body": {
+          "arrived_in": "0.1",
+          "description": "UTF-8 response body text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body_base64": {
+          "arrived_in": "0.1",
+          "description": "Base64-encoded raw response body bytes (used for binary or file reads).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "Convenience `Content-Type` header value when not already in `headers`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Response headers as name-value pairs.",
+          "type": "object"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "default": 200,
+          "description": "The HTTP status code; 200 when omitted.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "ScheduleCapExceededDetails": {
@@ -31030,6 +32329,265 @@
       ],
       "type": "object"
     },
+    "StagedEnqueue": {
+      "description": "One enqueue or `enqueueLinks` entry recorded during a `crawl.run_handler`\nattempt (ADR 0105).",
+      "oneOf": [
+        {
+          "description": "The Frontier admitted its link as a crawl request.",
+          "properties": {
+            "id": {
+              "arrived_in": "0.1",
+              "description": "The crawl request's ID within the Run.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "added",
+              "type": "string"
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL as parsed and resolved, the URL its handler receives.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The Frontier did not admit its link.",
+          "properties": {
+            "kind": {
+              "const": "not_added",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/NotAddedReason",
+              "arrived_in": "0.1",
+              "description": "Why."
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its `href`, as written.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The element has no `href`.",
+          "properties": {
+            "kind": {
+              "const": "no_link",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The program's Payload function skipped it, returning `null`.",
+          "properties": {
+            "kind": {
+              "const": "skipped_by_payload",
+              "type": "string"
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its `href`, as written.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Target Label name, when given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "HTTP method when specified (e.g. `POST`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "Target Payload JSON value, when given."
+        }
+      },
+      "type": "object"
+    },
+    "StagedKeyValueWrite": {
+      "description": "One Key-value store write staged during a `crawl.run_handler` attempt\n(ADR 0105).",
+      "oneOf": [
+        {
+          "description": "A JSON value write (`set`).",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The key.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "set",
+              "type": "string"
+            },
+            "value": {
+              "arrived_in": "0.1",
+              "description": "The JSON value written."
+            }
+          },
+          "required": [
+            "kind",
+            "key",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A raw byte write (`setBytes`).",
+          "properties": {
+            "content_base64": {
+              "arrived_in": "0.1",
+              "description": "Base64-encoded bytes.",
+              "type": "string"
+            },
+            "content_type": {
+              "arrived_in": "0.1",
+              "description": "Its content type.",
+              "type": "string"
+            },
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The key.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "set_bytes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key",
+            "content_type",
+            "content_base64"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A deletion (`delete`).",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The key.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StagedSeed": {
+      "description": "One live seed (`addSeed` / `addSeeds`) recorded during a `crawl.run_handler`\nattempt (ADR 0105).",
+      "oneOf": [
+        {
+          "description": "The Frontier admitted it as a crawl request.",
+          "properties": {
+            "id": {
+              "arrived_in": "0.1",
+              "description": "The crawl request's ID within the Run.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "added",
+              "type": "string"
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL as the WHATWG URL Standard parsed it, resolved against\nits base: the URL its handler receives.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The Frontier did not admit it.",
+          "properties": {
+            "kind": {
+              "const": "not_added",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/NotAddedReason",
+              "arrived_in": "0.1",
+              "description": "Why."
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL as it was given.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "url"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Target Label name, when given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "Target Payload JSON value, when given."
+        }
+      },
+      "type": "object"
+    },
     "StagingFullDetails": {
       "description": "What `staging_full` names: the setting that bounds an attempt's staged\nadmissions, and its value.",
       "properties": {
@@ -33835,6 +35393,9 @@
     {
       "arrived_in": "0.1",
       "description": "The call names an attempt that already ended: its handler returned, it failed or was skipped, its lease ended, or its Run stopped. Nothing it asked for was done, so a forgotten `await` never silently loses a link.",
+      "details": {
+        "$ref": "#/$defs/AttemptEndedDetails"
+      },
       "exit_code": null,
       "group": "program",
       "json_rpc_class": -32001,
@@ -35927,7 +37488,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The response is not one a handler is handed: a 3xx that is not one of Fetch's redirect statuses (301, 302, 303, 307, 308), or a redirect whose `Location` is missing, does not parse or names no HTTP(S) URL. The details name the response's `url` and `status`, and a `fix` naming `crawl.handle_statuses`, which hands a status to the handler. A sitemap seed's sitemap (ADR 0093) fails with it on any status but a 2xx, 408, 429 or 5xx, and on a file that is no sitemap the crawl reads: XML that breaks off, another root, a gzip stream that does not decode, or more than sitemaps.org's 50,000 URLs or 50 MB uncompressed; its `details` name the `url`, and the `status` when one answered. Not retried: the site answers the same again.",
+      "description": "The response is not one a handler is handed: a 4xx other than 408 (when not a Block cause), a 3xx that is not one of Fetch's redirect statuses (301, 302, 303, 307, 308), or a redirect whose `Location` is missing, does not parse or names no HTTP(S) URL. The details name the response's `url` and `status`, and a `fix` naming `crawl.handle_statuses`, which hands a status to the handler. A sitemap seed's sitemap (ADR 0093) fails with it on any status but a 2xx, 408, 429 or 5xx, and on a file that is no sitemap the crawl reads: XML that breaks off, another root, a gzip stream that does not decode, or more than sitemaps.org's 50,000 URLs or 50 MB uncompressed; its `details` name the `url`, and the `status` when one answered. Not retried: the site answers the same again.",
       "exit_code": null,
       "group": "page",
       "json_rpc_class": -32003,
@@ -38458,6 +40019,44 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
+      "description": "Runs one Label's handler as the crawl wired it on one saved document or Response recording, in a Run of its own with one attempt, no Frontier, no Hooks, no commit and no fetch (ADR 0105). Applies ADR 0093's status rules and Label tier rules, serves `crawl_request.handle` to the calling Connection, and returns how the attempt ended together with every Record, enqueue, seed, Key-value store write, Effect and Usage the attempt staged, kept even when it ended early.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.run_handler",
+      "params": {
+        "$ref": "#/$defs/CrawlRunHandlerParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/CrawlRunHandlerResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Builds one Hook's stage context from its input (request fields, `tier`, `previous_error`, `response`, `recording`, and `dataset` with `record` for the Record stage), serves one `crawl_hook.handle` call to the calling Connection in an ephemeral Run, and returns how the Hook ended (`answered` with its change, `skipped`, `retry_requested`, `dropped`, `rejected`, `blocked`, or `failed`). An unknown Hook name fails with `hook_unknown` naming the closest (ADRs 0104 and 0105).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "crawl.run_hook",
+      "params": {
+        "$ref": "#/$defs/CrawlRunHookParams"
+      },
+      "product": "foxhound",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/CrawlRunHookResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
       "description": "Offers this Connection's handler to a live crawl another Connection started, as each of `workers=N` handler processes does (ADR 0024): the engine leases the crawl's work items to it as `crawl_request.handle` requests too, as many at once as `crawl.handler.concurrency` allows on each Connection. Answers the crawl's Run report once the Run ends; cancelling the call stops new work items, while those already sent still expect their answers. A Run this engine does not run as a crawl fails with `run_not_found`.",
       "events": [],
       "kind": "round_trip",
@@ -40006,6 +41605,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/PageClosed"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "page.content",
+      "params": {
+        "$ref": "#/$defs/PageContentParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/PageContent"
       },
       "stability": "experimental"
     },
@@ -44838,7 +46456,8 @@
       ],
       "scopes": [
         "connection",
-        "run"
+        "run",
+        "label"
       ],
       "value": {
         "items": {

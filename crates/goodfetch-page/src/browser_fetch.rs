@@ -1057,6 +1057,7 @@ impl<'a> Load<'a> {
                 .map(|id| id.as_str().to_owned())
                 .unwrap_or_default(),
             from_service_worker: false,
+            redirect_chain: Vec::new(),
         }
     }
 
@@ -1235,6 +1236,7 @@ impl<'a> Load<'a> {
                 .map(|id| id.as_str().to_owned())
                 .unwrap_or_default(),
             from_service_worker: false,
+            redirect_chain: Vec::new(),
         }
     }
 

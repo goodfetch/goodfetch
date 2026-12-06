@@ -428,6 +428,12 @@ pub struct CrawlStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub recording: Option<crate::run::Recording>,
+    /// The Response recording's bytes in Base64, when the SDK read the file on
+    /// the program's machine for `mode: "replay"` (ADR 0105); empty string for
+    /// a test engine's empty replay recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recording_bytes: Option<String>,
     /// Whether the Run outlives the Connection that started it (ADR 0102),
     /// as a Recipe's run does: only a code-free crawl with no Hook, started
     /// on a Daemon, detaches, and any other such start fails with
@@ -621,7 +627,7 @@ pub const RETRY_REQUESTED: ErrorCodeDefinition = ErrorCodeDefinition {
 /// A response no handler is handed (ADRs 0093 and 0118).
 pub const RESPONSE_NOT_OK: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "response_not_ok",
-    description: "The response is not one a handler is handed: a 3xx that is not one of Fetch's redirect statuses (301, 302, 303, 307, 308), or a redirect whose `Location` is missing, does not parse or names no HTTP(S) URL. The details name the response's `url` and `status`, and a `fix` naming `crawl.handle_statuses`, which hands a status to the handler. A sitemap seed's sitemap (ADR 0093) fails with it on any status but a 2xx, 408, 429 or 5xx, and on a file that is no sitemap the crawl reads: XML that breaks off, another root, a gzip stream that does not decode, or more than sitemaps.org's 50,000 URLs or 50 MB uncompressed; its `details` name the `url`, and the `status` when one answered. Not retried: the site answers the same again.",
+    description: "The response is not one a handler is handed: a 4xx other than 408 (when not a Block cause), a 3xx that is not one of Fetch's redirect statuses (301, 302, 303, 307, 308), or a redirect whose `Location` is missing, does not parse or names no HTTP(S) URL. The details name the response's `url` and `status`, and a `fix` naming `crawl.handle_statuses`, which hands a status to the handler. A sitemap seed's sitemap (ADR 0093) fails with it on any status but a 2xx, 408, 429 or 5xx, and on a file that is no sitemap the crawl reads: XML that breaks off, another root, a gzip stream that does not decode, or more than sitemaps.org's 50,000 URLs or 50 MB uncompressed; its `details` name the `url`, and the `status` when one answered. Not retried: the site answers the same again.",
     group: ErrorGroup::Page,
     retryable: false,
     exit_code: None,
@@ -723,6 +729,29 @@ pub const ATTEMPT_ENDED: ErrorCodeDefinition = ErrorCodeDefinition {
     exit_code: None,
     arrived_in: ARRIVED_IN,
 };
+
+/// What `attempt_ended` details: why the attempt ended (ADR 0093).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttemptEndedDetails {
+    /// Why the attempt ended (e.g. `returned`, `skipped`, `retry_requested`,
+    /// `escalated`, `handler_timeout`, `handler_failed`, `lease_lost`,
+    /// `run_closed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: Option<String>,
+    /// The crawl request whose attempt ended, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub crawl_request_id: Option<String>,
+    /// The call that escalated the attempt, when `reason` is `escalated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub call: Option<String>,
+    /// The fetch tier the attempt ran on, when `reason` is `escalated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub tier: Option<String>,
+}
 
 /// A call that stages an output with an attempt while a declared Effect's
 /// body runs in it (ADR 0106).

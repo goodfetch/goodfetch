@@ -646,6 +646,7 @@ mod kept_response_surface {
                 "url": "https://shop.test/",
                 "label": "page",
                 "method": "GET",
+                "depth": 2,
             },
             "attempt": 1,
             "lease_epoch": 1,
@@ -656,6 +657,19 @@ mod kept_response_surface {
                 "revalidate": false,
             },
             "tier": "discovered_api",
+            "response": {
+                "url": "https://shop.test/final",
+                "status": 200,
+                "status_text": "OK",
+                "headers": { "content-type": "text/html; charset=utf-8" },
+                "encoding": "UTF-8",
+                "request_id": "doc-1",
+                "from_service_worker": false,
+                "redirect_chain": [
+                    { "url": "https://shop.test/", "status": 302, "refresh": false },
+                    { "url": "https://shop.test/bounce", "status": 200, "refresh": true }
+                ]
+            }
         }))
         .unwrap();
         let delivered = Delivered::new(
@@ -774,6 +788,29 @@ mod kept_response_surface {
         assert_eq!(sent[0].1["timeout"], json!(0));
         assert_eq!(sent[1].1["timeout"], Value::Null);
         assert_eq!(sent[2].0, "crawl_request.kept_responses");
+
+        peer.abort();
+        let _ = peer.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crawl_context_and_blocking_twin_expose_depth_tier_and_response() {
+        let (ctx, _recorded, peer) = connect_mock(None, false).await;
+        assert_eq!(ctx.depth(), 2);
+        assert_eq!(ctx.tier().as_str(), "discovered_api");
+        assert_eq!(ctx.response().url(), "https://shop.test/final");
+        assert_eq!(ctx.response().status(), 200);
+        assert_eq!(ctx.response().redirect_chain().len(), 2);
+        assert!(ctx.response().redirect_chain()[1].refresh);
+
+        let blocking_ctx = blocking::CrawlContext::new(ctx);
+        assert_eq!(blocking_ctx.depth(), 2);
+        assert_eq!(blocking_ctx.tier().as_str(), "discovered_api");
+        let blocking_resp = blocking_ctx.response();
+        assert_eq!(blocking_resp.url(), "https://shop.test/final");
+        assert_eq!(blocking_resp.status(), 200);
+        assert_eq!(blocking_resp.redirect_chain().len(), 2);
+        assert!(blocking_resp.redirect_chain()[1].refresh);
 
         peer.abort();
         let _ = peer.await;

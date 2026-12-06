@@ -642,6 +642,11 @@ pub struct CrawlRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub payload: Option<Value>,
+    /// Its depth in the crawl: `0` for a seed, `parent + 1` for an enqueued
+    /// child request (ADR 0093).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub depth: u32,
     /// The method it is sent with.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub method: HttpMethod,

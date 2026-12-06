@@ -93,9 +93,10 @@ use goodfetch_protocol::page::session_pages::{
 };
 use goodfetch_protocol::page::{
     ACTION_FORCE, Acted, DEFAULT_TEST_ID_ATTRIBUTE, FillParams, FormatsParams, FormatsRequest,
-    GotoParams, LOCATOR_FILL, Locator, LocatorBool, Navigated, NewPageParams, PAGE_FORMATS,
-    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened,
-    PageParams, PageResponse, RUN_NEW_PAGE, SessionId, WaitUntil,
+    GotoParams, LOCATOR_FILL, Locator, LocatorBool, Navigated, NewPageParams, PAGE_CONTENT,
+    PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageContent,
+    PageContentParams, PageFormats, PageId, PageOpened, PageParams, PageResponse, RUN_NEW_PAGE,
+    SessionId, WaitUntil,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{
@@ -127,9 +128,9 @@ use crate::page_functions::{self, Injection, Matches};
 use crate::page_navigation::{self, Destination};
 use crate::page_reads;
 use crate::page_value::{
-    BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking, EngineFetch,
-    EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageOpening, PageValue,
-    PooledSession, ProgramPages, ServedFormatsAhead,
+    BeforeNavigate, BrowserPages, BrowserSampleFacts, CosmeticSelectors, DiscoveredByClicking,
+    EngineFetch, EngineFetched, FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch,
+    PageOpening, PageValue, PooledSession, ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
@@ -246,6 +247,17 @@ pub(super) fn check_chromium_family(
                 fix: fix.to_owned(),
             },
         ));
+    }
+    Ok(())
+}
+
+/// Ensures the work item lease of `page`, if any, still holds before running
+/// `method` (ADRs 0003 and 0089).
+pub(super) fn check_lease(page: &OpenPage, method: &str) -> Result<(), CallError> {
+    if let Some(lease) = page.lease()
+        && let Err(ended) = lease.check()
+    {
+        return Err(page.life.withheld(lease.withheld(ended, method)));
     }
     Ok(())
 }
@@ -1199,10 +1211,17 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
         ))
 }
 
-/// Adds the handlers of the page's reads, `page.formats` and `page.read`.
+/// Adds the handlers of the page's reads, `page.content`, `page.formats` and `page.read`.
 fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (formatting, reading) = (pages.clone(), pages.clone());
+    let (content, formatting, reading) = (pages.clone(), pages.clone(), pages.clone());
     contribution
+        .with_handler(Handler::new(
+            &PAGE_CONTENT,
+            move |params: PageContentParams, context: CallContext| {
+                let pages = content.clone();
+                async move { pages.content(params, Some(&context)).await }
+            },
+        ))
         .with_handler(Handler::new(
             &PAGE_FORMATS,
             move |params: FormatsParams, context: CallContext| {
@@ -1346,12 +1365,44 @@ impl Drop for EnginePendingBody {
     }
 }
 
-impl BrowserPages for Opener {
-    fn open<'a>(
+/// Runs settings-named `before_navigation` Hooks (when `run_hooks` is true)
+/// followed by the optional code-Hook callback `before_navigate`, refreshing
+/// interception before navigation proceeds (ADR 0104).
+async fn run_before_navigation_hooks(
+    page_id: &PageId,
+    page: &OpenPage,
+    destination: Destination<'_>,
+    run_hooks: bool,
+    before_navigate: Option<BeforeNavigate<'_>>,
+) -> Result<(), CallError> {
+    if run_hooks {
+        let target = match destination {
+            Destination::Url(url) => Some(url),
+            Destination::Reload | Destination::Back | Destination::Forward => None,
+        };
+        hooks::dispatch(
+            page_id,
+            page,
+            goodfetch_protocol::plugin::HookStageName::BEFORE_NAVIGATION,
+            target,
+        )
+        .await?;
+        page.owner.interception().ensure_fetch_if_wanted().await?;
+    }
+    if let Some(before_navigate) = before_navigate {
+        before_navigate(page_id.clone()).await?;
+        page.owner.interception().ensure_fetch_if_wanted().await?;
+    }
+    Ok(())
+}
+
+impl Opener {
+    fn open_inner<'a, 'b: 'a>(
         &'a self,
         run_id: &'a RunId,
         pooled: &'a PooledSession,
         own: OwnFetch<'a>,
+        before_navigate: Option<BeforeNavigate<'b>>,
         context: &'a CallContext,
     ) -> Opening<'a, Result<(PageId, Navigated), CallError>> {
         Box::pin(async move {
@@ -1412,12 +1463,13 @@ impl BrowserPages for Opener {
             }
             let navigated = self
                 .pages
-                .navigate(
+                .navigate_with_before(
                     &page_id,
                     (Destination::Url(own.url), Navigating::OwnDocument),
                     WaitUntil::Load,
                     None,
                     Charge::Nothing,
+                    before_navigate,
                     context,
                 )
                 .await;
@@ -1434,6 +1486,29 @@ impl BrowserPages for Opener {
                 }
             }
         })
+    }
+}
+
+impl BrowserPages for Opener {
+    fn open<'a>(
+        &'a self,
+        run_id: &'a RunId,
+        pooled: &'a PooledSession,
+        own: OwnFetch<'a>,
+        context: &'a CallContext,
+    ) -> Opening<'a, Result<(PageId, Navigated), CallError>> {
+        self.open_inner(run_id, pooled, own, None, context)
+    }
+
+    fn open_with_before_navigation<'a, 'b: 'a>(
+        &'a self,
+        run_id: &'a RunId,
+        pooled: &'a PooledSession,
+        own: OwnFetch<'a>,
+        before_navigate: Option<BeforeNavigate<'b>>,
+        context: &'a CallContext,
+    ) -> Opening<'a, Result<(PageId, Navigated), CallError>> {
+        self.open_inner(run_id, pooled, own, before_navigate, context)
     }
 
     fn is_session_open<'a>(
@@ -1941,6 +2016,36 @@ impl Pages {
         charge: Charge,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
+        self.navigate_with_before(
+            page_id,
+            (destination, navigating),
+            wait_until,
+            timeout,
+            charge,
+            None,
+            context,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper adding optional before_navigation code-Hook callback to navigate"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "the param's three states as the protocol carries them (ADR 0080)"
+    )]
+    async fn navigate_with_before(
+        &self,
+        page_id: &PageId,
+        (destination, navigating): (Destination<'_>, Navigating),
+        wait_until: WaitUntil,
+        timeout: Option<Option<u64>>,
+        charge: Charge,
+        before_navigate: Option<BeforeNavigate<'_>>,
+        context: &CallContext,
+    ) -> Result<Navigated, CallError> {
         let span = tracing::Span::current();
         if let Destination::Url(url) = destination {
             span.record("url.origin", goodfetch_engine::log::origin(url));
@@ -1977,19 +2082,12 @@ impl Pages {
             return Err(error);
         }
         let run_hooks = hooks::has_any(page.run.identity.settings().map(RunSettings::resolved));
-        if run_hooks {
-            let target = match destination {
-                Destination::Url(url) => Some(url),
-                Destination::Reload | Destination::Back | Destination::Forward => None,
-            };
-            hooks::dispatch(
-                page_id,
-                &page,
-                goodfetch_protocol::plugin::HookStageName::BEFORE_NAVIGATION,
-                target,
-            )
-            .await?;
-            page.owner.interception().ensure_fetch_if_wanted().await?;
+        if let Err(error) =
+            run_before_navigation_hooks(page_id, &page, destination, run_hooks, before_navigate)
+                .await
+        {
+            settle_request(&page, request_reservation, true).await;
+            return Err(error);
         }
         let navigated = page
             .life
@@ -2981,6 +3079,38 @@ impl Pages {
     /// page's document, its shadow roots included, on a blocking thread of
     /// its Run's, the Clean-up rules of its Session applied before the main
     /// content (ADR 0047), on a document a fetch tier served those of its
+    /// Reads the page's current HTML document: on a document tier, returns the
+    /// already-decoded HTML directly with zero parses or CPU hand-offs; on a
+    /// browser tier, serializes the live DOM via [`page_reads::document`].
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_CONTENT.name, run_id = tracing::field::Empty))]
+    async fn content(
+        &self,
+        params: PageContentParams,
+        context: Option<&CallContext>,
+    ) -> Result<PageContent, CallError> {
+        if let Some(served) = self.product.document(&params.page_id) {
+            tracing::Span::current().record("run_id", served.run.identity.id().as_str());
+            return Ok(PageContent {
+                content: served.html.to_string(),
+            });
+        }
+        let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
+        let (page, _) = self.open(&params.page_id, deadline, context).await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        let cdp = CdpPage::of(&page.driver);
+        let for_model = context.is_some_and(|ctx| ctx.surface().acts_for_model());
+        let document = page
+            .life
+            .call(
+                PageEvent::read(for_model),
+                page_reads::document(&cdp, page.run.identity.settings()),
+            )
+            .await?;
+        Ok(PageContent {
+            content: Serialization::Dom.as_content(&document.html),
+        })
+    }
+
     /// Run, as in every tier; Provenance records each call with the rules'
     /// version and what they removed (G6).
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_FORMATS.name, run_id = tracing::field::Empty))]

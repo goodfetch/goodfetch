@@ -864,6 +864,7 @@ impl PageContext {
             encoding: None,
             request_id: String::new(),
             from_service_worker: false,
+            redirect_chain: Vec::new(),
         };
         let matched: Vec<&str> = self
             .state

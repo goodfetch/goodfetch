@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 91] = [
+pub const MODULES: [&Entries; 93] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -99,6 +99,8 @@ pub const MODULES: [&Entries; 91] = [
     &foxhound::outcomes::ENTRIES,
     &foxhound::rejections::ENTRIES,
     &foxhound::report::ENTRIES,
+    &foxhound::run_handler::ENTRIES,
+    &foxhound::run_hook::ENTRIES,
     &foxhound::session_pool::ENTRIES,
     &foxhound::settings::ENTRIES,
     &foxhound::sink::ENTRIES,
@@ -576,7 +578,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 178] = [
+    const COLLIE: [&str; 179] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -605,6 +607,7 @@ mod tests {
         "page.reload",
         "page.go_back",
         "page.go_forward",
+        "page.content",
         "page.formats",
         "page.read",
         "page.body",
@@ -792,6 +795,8 @@ mod tests {
                     "run.retry_failed",
                     "run.rejected_records",
                     "run.report_so_far",
+                    "crawl.run_handler",
+                    "crawl.run_hook",
                     "sink.probe",
                     "sink.list",
                     "sink.deliver",

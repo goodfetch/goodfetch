@@ -295,16 +295,24 @@ pub struct Redirected {
     pub method: http::Method,
     /// The body the hop at `from` was sent with, if any.
     pub body: Option<Bytes>,
+    /// The HTTP status of the hop at `from` (e.g. `301`, `302`, or `200` for
+    /// a refresh stub).
+    pub status: u16,
+    /// Whether this hop was a `Refresh` header or `<meta http-equiv="refresh">`
+    /// stub rather than an HTTP 3xx redirect.
+    pub refresh: bool,
 }
 
 impl Redirected {
     /// The redirect from `hop` to `next`.
-    fn between(hop: Hop, next: &Hop) -> Self {
+    fn between(hop: Hop, next: &Hop, status: u16, refresh: bool) -> Self {
         Self {
             from: hop.url,
             to: next.url.clone(),
             method: hop.method,
             body: hop.body,
+            status,
+            refresh,
         }
     }
 }
@@ -480,24 +488,25 @@ where
             } else {
                 gate.body_waiting(actual_len)
             };
-            let next = match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {
-                Step::Next(next) => {
-                    drop(waiting_guard);
-                    next
-                }
-                Step::End(read) => {
-                    if !redirects.is_empty() {
-                        gate.reached(&hop).await?;
+            let (next, refresh) =
+                match next_hop(&hop, &mut fetched, following, (owner, reading)).await? {
+                    Step::Next { hop: next, refresh } => {
+                        drop(waiting_guard);
+                        (next, refresh)
                     }
-                    let body_guard = waiting_guard.or_else(|| gate.body_fetched(actual_len));
-                    return Ok(Followed {
-                        fetched,
-                        read,
-                        redirects: std::mem::take(redirects),
-                        body_guard,
-                    });
-                }
-            };
+                    Step::End(read) => {
+                        if !redirects.is_empty() {
+                            gate.reached(&hop).await?;
+                        }
+                        let body_guard = waiting_guard.or_else(|| gate.body_fetched(actual_len));
+                        return Ok(Followed {
+                            fetched,
+                            read,
+                            redirects: std::mem::take(redirects),
+                            body_guard,
+                        });
+                    }
+                };
             if redirects.len() >= usize::try_from(following.max).unwrap_or(usize::MAX) {
                 let hops = redirects.iter().map(|hop| hop.to.to_string()).collect();
                 return Err(Stop::failed(too_many_redirects(
@@ -518,12 +527,12 @@ where
                 Ok(admitted) => permit = Some(admitted),
                 // The redirect still counts as evidence (ADR 0120).
                 Err(Stop::Skipped(skip)) if skip.reason == SkipReason::Duplicate => {
-                    redirects.push(Redirected::between(hop, &next));
+                    redirects.push(Redirected::between(hop, &next, fetched.status, refresh));
                     return Err(Stop::Skipped(skip));
                 }
                 Err(stop) => return Err(stop),
             }
-            redirects.push(Redirected::between(hop, &next));
+            redirects.push(Redirected::between(hop, &next, fetched.status, refresh));
             hop = next;
         }
     }
@@ -536,8 +545,8 @@ where
 
 /// Where a chain goes after a hop's answer.
 enum Step<T> {
-    /// To this hop.
-    Next(Hop),
+    /// To this hop, `refresh` marking a `Refresh` header or `<meta>` stub.
+    Next { hop: Hop, refresh: bool },
     /// Nowhere: the answer is its document, with what its markup's reader
     /// read of it, if it read it.
     End(Option<T>),
@@ -568,7 +577,12 @@ async fn next_hop<R: Reading>(
     }
     let location = fetched.headers.get("location");
     match redirects::next(hop, fetched.status, location) {
-        Next::Follow(next) => return Ok(Step::Next(next)),
+        Next::Follow(next) => {
+            return Ok(Step::Next {
+                hop: next,
+                refresh: false,
+            });
+        }
         Next::NotOk(reason) => return Err(Stop::failed(not_ok(fetched, &reason))),
         Next::Answer => {}
     }
@@ -624,7 +638,10 @@ async fn next_hop<R: Reading>(
         url: fetched.url.clone(),
         ..hop.clone()
     };
-    Ok(Step::Next(redirects::hop_to(&from, refresh.url, true)))
+    Ok(Step::Next {
+        hop: redirects::hop_to(&from, refresh.url, true),
+        refresh: true,
+    })
 }
 
 /// Whether a chain follows `refresh`, the directive of the document at
@@ -712,6 +729,10 @@ fn not_ok(fetched: &Fetched, reason: &str) -> CallError {
     not_ok_error(fetched.url.as_str(), fetched.status, reason)
 }
 
+/// The `fix` of a redirect whose `Retry-After` asks for a wait further away
+/// than `politeness.retry_after.max` (ADR 0118).
+const RETRY_AFTER_FIX: &str = "The site asked for no request to its domain before `retry_after`, further away than `politeness.retry_after.max`: re-admit the request with `run.retry_failed` once the site is back, or raise `politeness.retry_after.max` for the crawl to wait that long.";
+
 /// `response_unavailable` for a redirect at `url` with `status` whose
 /// `Retry-After` asks for `until`, further away than the crawl waits (ADR 0118).
 pub(crate) fn unavailable_error(url: &str, status: u16, until: SystemTime) -> CallError {
@@ -725,6 +746,7 @@ pub(crate) fn unavailable_error(url: &str, status: u16, until: SystemTime) -> Ca
             "url": url,
             "status": status,
             "retry_after": retry_after::detail(until),
+            "fix": RETRY_AFTER_FIX,
         }),
     )
 }

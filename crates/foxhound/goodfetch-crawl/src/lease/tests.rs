@@ -117,6 +117,7 @@ fn request_ref_maps_id_url_and_label_and_restage_preserves_it_for_begin_effect()
         url: "https://shop.test/items/42".to_owned(),
         label: "product".to_owned(),
         payload: None,
+        depth: 0,
         method: HttpMethod::get(),
         headers: std::collections::BTreeMap::new(),
         body: None,

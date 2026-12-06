@@ -192,6 +192,15 @@ impl Declared {
         self.settings.page_check(label)
     }
 
+    /// Resolves `label`'s `handle_statuses`, falling back to `run_handled`.
+    pub(crate) fn handle_statuses(
+        &self,
+        label: &str,
+        run_handled: &std::collections::BTreeSet<u16>,
+    ) -> std::collections::BTreeSet<u16> {
+        self.settings.handle_statuses(label, run_handled)
+    }
+
     /// Resolves `label`'s `page_check`, `extractor`, `encoding`,
     /// `content_types`, and `label_settings` for a fetch-tier hand-over.
     pub(crate) fn hand_over_settings(

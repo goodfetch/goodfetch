@@ -144,6 +144,7 @@ fn scenario() -> Vec<Value> {
                     "product": {},
                     "guarded": {},
                     "listed": {},
+                    "archived": {},
                 },
                 "datasets": [
                     {
@@ -425,6 +426,11 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
                  'sha256:0000000000000000000000000000000000000000000000000000000000000000', \
                  'sha256:0000000000000000000000000000000000000000000000000000000000000001', \
                  '2026-01-05T09:00:04Z')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO record_drop_counts (dataset, reason, count) \
+                 VALUES ('links', 'stale', 1)",
                 [],
             )?;
             Ok(())

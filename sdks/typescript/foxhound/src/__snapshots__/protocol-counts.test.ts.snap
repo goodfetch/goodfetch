@@ -1,0 +1,154 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`Foxhound TypeScript SDK counted protocol scenarios > addSeeds of 100 seeds > add-seeds-100 1`] = `
+{
+  "answers": 4,
+  "bytes": {
+    "received": 6726,
+    "sent": 5204,
+  },
+  "events": 5,
+  "replies": 0,
+  "requests": [
+    "hello",
+    "crawl.start",
+    "run.add_seeds",
+    "$/seeds",
+    "$/seeds",
+    "run.abort",
+  ],
+  "served": [],
+}
+`;
+
+exports[`Foxhound TypeScript SDK counted protocol scenarios > connect > connect 1`] = `
+{
+  "answers": 1,
+  "bytes": {
+    "received": 144,
+    "sent": 187,
+  },
+  "events": 0,
+  "replies": 0,
+  "requests": [
+    "hello",
+  ],
+  "served": [],
+}
+`;
+
+exports[`Foxhound TypeScript SDK counted protocol scenarios > export and saveAs > export-save-as 1`] = `
+{
+  "answers": 5,
+  "bytes": {
+    "received": 843,
+    "sent": 702,
+  },
+  "events": 0,
+  "replies": 0,
+  "requests": [
+    "hello",
+    "crawl.start",
+    "run.export",
+    "export.save_as",
+    "$/credit",
+    "run.abort",
+  ],
+  "served": [],
+}
+`;
+
+exports[`Foxhound TypeScript SDK counted protocol scenarios > request through a beforeRequest Hook > before-request-hook 1`] = `
+{
+  "answers": 3,
+  "bytes": {
+    "received": 1163,
+    "sent": 562,
+  },
+  "events": 0,
+  "replies": 2,
+  "requests": [
+    "hello",
+    "crawl.start",
+    "run.finish",
+  ],
+  "served": [
+    "crawl_hook.handle",
+    "crawl_request.handle",
+  ],
+}
+`;
+
+exports[`Foxhound TypeScript SDK counted protocol scenarios > retryFailed > retry-failed 1`] = `
+{
+  "answers": 4,
+  "bytes": {
+    "received": 522,
+    "sent": 492,
+  },
+  "events": 0,
+  "replies": 0,
+  "requests": [
+    "hello",
+    "crawl.start",
+    "run.retry_failed",
+    "run.abort",
+  ],
+  "served": [],
+}
+`;
+
+exports[`Foxhound TypeScript SDK counted protocol scenarios > startCrawl of golden scenario 05 and finish() with records() and outcomes() open > start-crawl-outcomes 1`] = `
+{
+  "answers": 9,
+  "bytes": {
+    "received": 2404,
+    "sent": 1634,
+  },
+  "events": 1,
+  "replies": 2,
+  "requests": [
+    "hello",
+    "crawl.start",
+    "page.read",
+    "crawl_request.enqueue",
+    "page.read",
+    "crawl_request.push",
+    "run.finish",
+    "run.records",
+    "$/credit",
+    "run.outcomes",
+  ],
+  "served": [
+    "crawl_request.handle",
+    "crawl_request.handle",
+  ],
+}
+`;
+
+exports[`Foxhound TypeScript SDK counted protocol scenarios > startCrawl of golden scenario 05 and finish() with records() read > start-crawl-records 1`] = `
+{
+  "answers": 8,
+  "bytes": {
+    "received": 1877,
+    "sent": 1557,
+  },
+  "events": 1,
+  "replies": 2,
+  "requests": [
+    "hello",
+    "crawl.start",
+    "page.read",
+    "crawl_request.enqueue",
+    "page.read",
+    "crawl_request.push",
+    "run.finish",
+    "run.records",
+    "$/credit",
+  ],
+  "served": [
+    "crawl_request.handle",
+    "crawl_request.handle",
+  ],
+}
+`;

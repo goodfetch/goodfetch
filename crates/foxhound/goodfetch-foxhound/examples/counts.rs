@@ -208,9 +208,9 @@ use goodfetch_test_support::CountingVfs;
 use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
-    AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
-    Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with, entries,
-    page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
+    AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, HookMode, Navigation, Options,
+    Origins, PAGES, Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with,
+    entries, page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -341,6 +341,11 @@ fn plant(name: &str, work: &CountedWork, vfs: &str) -> Plant {
             let _ = goodfetch_dataset::counted_validator(&work, &json!({}));
         });
     }
+    if name == "F5.messages_no_hook" {
+        return Arc::new(move |_: &str| {
+            goodfetch_crawl::count_hook_wire_message(&work, false);
+        });
+    }
     if PREPARES.iter().any(|(row, _)| *row == name) {
         return Arc::new(move |_: &str| {
             let connection = rusqlite::Connection::open_in_memory()
@@ -357,8 +362,8 @@ fn plant(name: &str, work: &CountedWork, vfs: &str) -> Plant {
 }
 
 /// The rows counted from the crawl's first page on, not from its start: the
-/// Politeness file opens as the crawl starts.
-const FROM_FIRST_PAGE: [Row; 7] = [
+/// Politeness file opens and the Hook chains build once as the crawl starts.
+const FROM_FIRST_PAGE: [Row; 8] = [
     Row::PageSelectorCompilations,
     Row::PageReadabilityRuns,
     Row::PageFileOpens,
@@ -366,6 +371,7 @@ const FROM_FIRST_PAGE: [Row; 7] = [
     Row::PagePluginSerializations,
     Row::PagePluginAnswerParses,
     Row::PolitenessOpens,
+    Row::HookBuilds,
 ];
 
 /// The field whose Value transform has the crawl build a locale's forms:
@@ -803,6 +809,37 @@ fn light_browser() -> Cell {
         removes_syncs: false,
         handler: true,
         limit: false,
+    }
+}
+
+/// B1's Hook cell (ADR 0104, ADR 0140 `F5.messages_no_hook`, `F5.calls`,
+/// `F5.builds`, issue 1481): declares one `before_request` Hook in code and no
+/// Hook on the other three HTTP stages (`after_response`, `page_ready`,
+/// `before_record_commit`), proving the chain builds once at Run start, each
+/// Hook call sends one request, and stages without a Hook send none.
+const HOOK_BEFORE_REQUEST_CELL: &str = "hook_before_request";
+
+/// Stages visited per HTTP page in B1: `before_request`, `after_response`,
+/// `page_ready`, and `before_record_commit`.
+const HTTP_STAGES_PER_PAGE: u64 = 4;
+
+fn hook_before_request() -> Cell {
+    Cell {
+        name: HOOK_BEFORE_REQUEST_CELL,
+        settings: json!({}),
+        frontier: None,
+        removes: &[],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
+}
+
+fn hook_units(cell_name: &str, pages: u64) -> (u64, u64) {
+    if cell_name == HOOK_BEFORE_REQUEST_CELL {
+        (pages * (HTTP_STAGES_PER_PAGE - 1), pages)
+    } else {
+        (pages * HTTP_STAGES_PER_PAGE, 0)
     }
 }
 
@@ -1263,18 +1300,7 @@ fn cells() -> Vec<Cell> {
         round_robin(),
         analysis_budget_off(),
         robots_txt_off(),
-        Cell {
-            name: OFF_CELL,
-            settings: json!({
-                "politeness": { "domain": { "delay": 0, "concurrency": null } },
-                "site_preferences": { "respect_robots_txt": false },
-            }),
-            frontier: None,
-            removes: OFF_REMOVES,
-            removes_syncs: false,
-            handler: false,
-            limit: false,
-        },
+        politeness_off(),
         kept_to_itself(),
         two_origins(),
     ];
@@ -1285,8 +1311,24 @@ fn cells() -> Vec<Cell> {
         recording_replay(),
         auto_tier(),
         light_browser(),
+        hook_before_request(),
     ]));
     cells
+}
+
+fn politeness_off() -> Cell {
+    Cell {
+        name: OFF_CELL,
+        settings: json!({
+            "politeness": { "domain": { "delay": 0, "concurrency": null } },
+            "site_preferences": { "respect_robots_txt": false },
+        }),
+        frontier: None,
+        removes: OFF_REMOVES,
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
 }
 
 /// What a cell's runs under Callgrind prepared and built.
@@ -1310,10 +1352,15 @@ struct AffineBaseline {
     pages: u64,
     attempts: u64,
     records: u64,
+    stages: u64,
+    hook_calls: u64,
     selector_compilations: u64,
     transactions: u64,
     syncs: u64,
     validations: u64,
+    hook_messages_no_hook: u64,
+    hook_calls_count: u64,
+    hook_builds: u64,
 }
 
 /// What one cell counted.
@@ -1426,6 +1473,7 @@ fn crawl(
         Value::Object(settings) => settings.clone(),
         other => panic!("a cell's settings are an object, not {other}"),
     };
+    let is_planted = planted.is_some() || bypassed.is_some();
     let planted = planted
         .map(|name| plant(name, &work, vfs.name()))
         .or_else(|| bypassed.map(|name| bypass(name, home.path(), &work, vfs.name())));
@@ -1497,9 +1545,14 @@ fn crawl(
             } else {
                 TierMode::ForcedHttp
             },
+            hook_mode: if cell.name == HOOK_BEFORE_REQUEST_CELL {
+                HookMode::BeforeRequest
+            } else {
+                HookMode::None
+            },
         },
     );
-    assert_cell_postconditions(cell, home.path(), &crawled);
+    assert_cell_postconditions(cell, home.path(), &crawled, &work, &started, is_planted);
     Crawl {
         crawled,
         work,
@@ -1513,7 +1566,14 @@ fn crawl(
     }
 }
 
-fn assert_cell_postconditions(cell: &Cell, home: &Path, crawled: &scenarios::Crawled) {
+fn assert_cell_postconditions(
+    cell: &Cell,
+    home: &Path,
+    crawled: &scenarios::Crawled,
+    work: &CountedWork,
+    started: &OnceLock<Vec<u64>>,
+    is_planted: bool,
+) {
     if cell.name == AUTO_TIER_CELL {
         let (sampled, compared, forced) = tier_choices_chosen(home);
         assert!(
@@ -1527,6 +1587,35 @@ fn assert_cell_postconditions(cell: &Cell, home: &Path, crawled: &scenarios::Cra
         assert_eq!(
             committed, expected,
             "key_value_writes must commit every attempt's staged Key-value write"
+        );
+    }
+    if !is_planted {
+        let builds_at_start = FROM_FIRST_PAGE
+            .iter()
+            .position(|row| *row == Row::HookBuilds)
+            .and_then(|at| started.get().map(|values| values[at]));
+        assert_eq!(
+            builds_at_start,
+            Some(1),
+            "cell {} must build its Hook chains once at Run start",
+            cell.name
+        );
+        assert_eq!(
+            work.read(Row::HookMessagesNoHook),
+            0,
+            "cell {} must send zero Hook messages for stages without a Hook",
+            cell.name
+        );
+        let expected_calls = if cell.name == HOOK_BEFORE_REQUEST_CELL {
+            u64::try_from(crawled.records.len()).expect("invariant: a dozen pages")
+        } else {
+            0
+        };
+        assert_eq!(
+            work.read(Row::HookCalls),
+            expected_calls,
+            "cell {} HookCalls must match its declared Hooks",
+            cell.name
         );
     }
 }
@@ -1721,13 +1810,11 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
         } else if cell.handler {
             handled_once(cell, &crawled, pages);
         } else {
-            extracted_once(
-                &crawled,
-                pages / passes(cell.name),
-                &started,
-                &work,
-                planted,
-            );
+            // `escalating_403` answers `/page-0` with a bare 403, which the
+            // status rules end `response_not_ok` without extracting a Record.
+            let expected_records =
+                pages / passes(cell.name) - usize::from(cell.name == ESCALATING_403_CELL);
+            extracted_once(&crawled, expected_records, &started, &work, planted);
         }
         let baseline = (!matches!(watched, Watched::Traced { .. })).then(|| baseline_of(cell));
         let planted_intercept = planted_intercept_row(planted);
@@ -2320,6 +2407,7 @@ fn main() {
         let batched = matches!(cell.level, DURABILITY_BATCH | DURABILITY_OFF);
         let full = cell.level == DURABILITY_FULL;
         let leases = cell.attempts + cell.sitemaps;
+        let (stages, hook_calls) = hook_units(cell.name, cell.pages);
         let units = json!({
             // A handler's navigation beside its page is a page too: the
             // document tier fetched and analysed it, though it keeps no
@@ -2327,6 +2415,8 @@ fn main() {
             "pages": cell.pages + cell.besides,
             "added_pages": cell.added_pages,
             "records": if cell.name == RECORDS_OFF_CELL { 0 } else { cell.pages },
+            "stages": stages,
+            "hook_calls": hook_calls,
             "links_batches": if cell.handler { 0 } else { cell.pages },
             "hops": cell.hops,
             // Each of the site's redirects leads straight to a page: a
@@ -2390,6 +2480,13 @@ fn baseline_of(cell: &Cell) -> AffineBaseline {
             shorter.started.get().map_or(0, |started| started[at])
         });
     let shorter_pages = u64::try_from(pages_of(cell, SHORTER)).expect("invariant: a dozen pages");
+    let (shorter_stages, shorter_hook_calls) = hook_units(cell.name, shorter_pages);
+    let shorter_hook_builds_before = FROM_FIRST_PAGE
+        .iter()
+        .position(|row| *row == Row::HookBuilds)
+        .map_or(0, |at| {
+            shorter.started.get().map_or(0, |started| started[at])
+        });
     AffineBaseline {
         pages: shorter_pages + shorter.crawled.besides,
         attempts: shorter.crawled.attempts,
@@ -2398,6 +2495,8 @@ fn baseline_of(cell: &Cell) -> AffineBaseline {
         } else {
             shorter_pages
         },
+        stages: shorter_stages,
+        hook_calls: shorter_hook_calls,
         selector_compilations: shorter
             .work
             .read(Row::PageSelectorCompilations)
@@ -2405,6 +2504,12 @@ fn baseline_of(cell: &Cell) -> AffineBaseline {
         transactions: shorter.work.read(Row::RunTransactions),
         syncs: shorter.syncs,
         validations: shorter.work.read(Row::RecordValidations),
+        hook_messages_no_hook: shorter.work.read(Row::HookMessagesNoHook),
+        hook_calls_count: shorter.work.read(Row::HookCalls),
+        hook_builds: shorter
+            .work
+            .read(Row::HookBuilds)
+            .saturating_sub(shorter_hook_builds_before),
     }
 }
 
@@ -2426,12 +2531,17 @@ fn baseline_json(baseline: Option<&AffineBaseline>) -> (Value, Value) {
                 "pages": base.pages,
                 "attempts": base.attempts,
                 "records": base.records,
+                "stages": base.stages,
+                "hook_calls": base.hook_calls,
             }),
             json!({
                 Row::PageSelectorCompilations.name(): base.selector_compilations,
                 Row::RunTransactions.name(): base.transactions,
                 SYNCS: base.syncs,
                 Row::RecordValidations.name(): base.validations,
+                Row::HookMessagesNoHook.name(): base.hook_messages_no_hook,
+                Row::HookCalls.name(): base.hook_calls_count,
+                Row::HookBuilds.name(): base.hook_builds,
             }),
         ),
         None => (json!({}), json!({})),

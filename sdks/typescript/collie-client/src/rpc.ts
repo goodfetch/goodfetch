@@ -396,7 +396,7 @@ function causeOf(end: TransportEnd): unknown {
 }
 
 /** Waits `delay` milliseconds: `false` once `signal` aborted first. */
-async function waited(delay: number, signal: AbortSignal): Promise<boolean> {
+function waited(delay: number, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     if (signal.aborted) {
       resolve(false);
@@ -411,17 +411,6 @@ async function waited(delay: number, signal: AbortSignal): Promise<boolean> {
       resolve(true);
     }, delay);
     signal.addEventListener("abort", stop, { once: true });
-  });
-}
-
-/** Settles with `signal`'s reason once it aborts. */
-async function abortedWith(signal: AbortSignal): Promise<unknown> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve(signal.reason);
-      return;
-    }
-    signal.addEventListener("abort", () => resolve(signal.reason), { once: true });
   });
 }
 
@@ -503,7 +492,7 @@ export class Channel {
   }
 
   /** Sends `method` and answers its result, or fails with its error. */
-  async call(method: string, params: unknown, options: ChannelCallOptions = {}): Promise<unknown> {
+  call(method: string, params: unknown, options: ChannelCallOptions = {}): Promise<unknown> {
     return this.open(method, params, options).result;
   }
 
@@ -546,9 +535,19 @@ export class Channel {
         deadline,
       });
     });
+    if (!this.#held && this.#inFlight.size < this.#cap) {
+      this.#dispatch(id, request);
+    } else {
+      const timed =
+        deadline?.own === true && isRecord(params) ? { method, params, deadline } : undefined;
+      this.#enqueue(id, method, { request, timer: undefined, notes: [], timed }, deadline);
+    }
+    if (signal === undefined) {
+      return { id, result: answer };
+    }
     const abort = (): void => {
       const waiting = this.#waiting.get(id);
-      if (waiting !== undefined && signal !== undefined) {
+      if (waiting !== undefined) {
         this.#waiting.delete(id);
         // A queued call leaves the queue unsent; a sent one is cancelled.
         if (this.#unqueue(id) === undefined) {
@@ -557,16 +556,8 @@ export class Channel {
         waiting.reject(signal.reason);
       }
     };
-    signal?.addEventListener("abort", abort, { once: true });
-    if (!this.#held && this.#inFlight.size < this.#cap) {
-      this.#dispatch(id, request);
-    } else {
-      const timed =
-        deadline?.own === true && isRecord(params) ? { method, params, deadline } : undefined;
-      this.#enqueue(id, method, { request, timer: undefined, notes: [], timed }, deadline);
-    }
-    const result = answer.finally(() => signal?.removeEventListener("abort", abort));
-    return { id, result };
+    signal.addEventListener("abort", abort, { once: true });
+    return { id, result: answer.finally(() => signal.removeEventListener("abort", abort)) };
   }
 
   /**
@@ -1008,6 +999,7 @@ export class Channel {
    */
   async #attempt(relinking: ChannelRelinking, left: number | null): Promise<Attempt> {
     const attempt = new AbortController();
+    const { signal } = attempt;
     const close = (): void => attempt.abort(relinking.signal.reason);
     relinking.signal.addEventListener("abort", close, { once: true });
     const timer =
@@ -1018,19 +1010,32 @@ export class Channel {
               attempt.abort(new Error(`${TIMEOUT_CONNECT} passed while reaching the engine again`)),
             Math.min(left, LONGEST_TIMER),
           );
+    let stopAbort: (() => void) | undefined;
     try {
       let transport: Transport;
       try {
-        transport = await relinking.reopen(attempt.signal);
+        transport = await relinking.reopen(signal);
       } catch (cause) {
         return { kind: "failed", cause };
       }
       const link = linkOf(transport);
       this.#link = link;
       const reading = this.#read(link);
+      const aborted = new Promise<Attempt>((resolve) => {
+        const onAbort = (): void => resolve({ kind: "failed", cause: signal.reason });
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        stopAbort = () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve({ kind: "failed", cause: undefined });
+        };
+      });
       const outcome = await Promise.race<Attempt>([
         relinking
-          .greet(async (method, params) => this.#ahead(method, params))
+          .greet((method, params) => this.#ahead(method, params))
           .then(
             () => ({ kind: "greeted", reading }),
             (error: unknown) => ({
@@ -1043,7 +1048,7 @@ export class Channel {
             ? { kind: "invalid", end }
             : { kind: "failed", cause: causeOf(end) },
         ),
-        abortedWith(attempt.signal).then((cause) => ({ kind: "failed", cause })),
+        aborted,
       ]);
       if (outcome.kind !== "greeted") {
         this.abandon();
@@ -1051,6 +1056,7 @@ export class Channel {
       }
       return outcome;
     } finally {
+      stopAbort?.();
       clearTimeout(timer);
       relinking.signal.removeEventListener("abort", close);
     }

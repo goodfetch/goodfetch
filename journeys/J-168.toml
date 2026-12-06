@@ -1,0 +1,66 @@
+#:schema ./journey.schema.json
+# Golden scenario 12, area 11's Foxhound spec (#610, ticket #1507).
+id = "J-168"
+title = "Run a crawl inside a web service"
+goal = """
+A developer runs a small web service whose `/books?category=<name>` endpoint \
+crawls that category of the Proving ground's `catalog` family when called and \
+answers with its books as JSON over one shared `Foxhound` connection. Two \
+simultaneous calls and a later call MUST return the right books without \
+interfering, a disconnecting caller MUST stop its crawl and leave no live Run \
+or browser process, library logs MUST go to the service's logger with empty \
+standard output, the same crawl MUST run from a plain script (and a Python \
+notebook cell), and a handler `skip` (`bySkipReason.handler`), a failed \
+request and a schema-failing Record (`record_invalid`) MUST map to typed HTTP \
+status codes (404, 502, 422) (ADRs 0063, 0078, 0079, 0081, 0093, 0103, 0112)."""
+area = 11
+product = "foxhound"
+status = "active"
+covers = [
+  "story:11-1119",
+  "story:11-1123",
+]
+
+[proving_ground]
+seed = 168
+tasks = [
+  { id = "catalog/1", digest = "085670b837623c79dd5cacf1a15256c489fa6569a63a102f3a5e9dc65ff1422f" },
+  { id = "catalog/2", digest = "ca3d01304161db93651d098f9d192082341f2a4bf45705e61d8502a5bcc8240b" },
+]
+
+[surfaces]
+sdk-rust = "M2"
+sdk-typescript = "M2"
+sdk-python = "M2"
+
+[[steps]]
+text = "Start a web service sharing one Foxhound connection and call `/books?category=listing` and `/books?category=featured` simultaneously, then call `/books?category=listing` again"
+
+[[steps]]
+text = "Call `/books?category=slow` on the browser tier, disconnect the caller mid-crawl, and inspect the stopped Run and lingering resources"
+
+[[steps]]
+text = "Call `/books?category=missing`, `/books?category=upstream-error` and `/books?category=bad-schema` to map handler skip, failed request and `record_invalid` to typed HTTP responses"
+
+[[steps]]
+text = "Run the same crawl outside the web service from a plain script (and in Python also from a Jupyter notebook cell) with a custom logger attached and inspect stdout and captured logs"
+
+[[expect]]
+text = "Two simultaneous calls and the later call return HTTP 200 with distinct Run IDs, isolated sessions and the right books"
+
+[[expect]]
+text = "The oracle verifies the listing category's books"
+task = "catalog/1"
+
+[[expect]]
+text = "The oracle verifies the featured category's books"
+task = "catalog/2"
+
+[[expect]]
+text = "The disconnected caller stops its crawl at a Checkpoint and leaves zero live Runs and zero browser processes"
+
+[[expect]]
+text = "A handler skip surfaces as `bySkipReason.handler` mapped to 404, a failed request surfaces as a typed error mapped to 502, and a Record failing its schema fails its request with `record_invalid` mapped to 422"
+
+[[expect]]
+text = "The same crawl runs from a plain script (and a Python notebook cell) with library logs delivered to the service logger and standard output empty"

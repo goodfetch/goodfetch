@@ -109,7 +109,7 @@ fn browser_service_options(env: &TestEnv, site: &ProvingGround) -> ConnectOption
     clippy::disallowed_methods,
     reason = "integration test resource census inspects OS processes via ps outside production code"
 )]
-fn browser_processes(env: &TestEnv) -> Vec<(u32, String)> {
+pub(crate) fn browser_processes(env: &TestEnv) -> Vec<(u32, String)> {
     let name = env.folder().file_name().unwrap().to_string_lossy();
     let marker = name.rsplit(' ').next().unwrap().to_owned();
     let listed = Command::new("ps")

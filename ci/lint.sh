@@ -187,7 +187,8 @@ case $profile in
       xtask-no-retry xtask-test-seams xtask-test-tiers xtask-received-requests \
       xtask-recordings xtask-mask-writers xtask-interrupted-locks \
       xtask-expect-invariant xtask-quarantine xtask-chromium-surfaces \
-      xtask-chromium-protocol xtask-probes xtask-seccomp xtask-containment; do
+      xtask-chromium-protocol xtask-probes xtask-seccomp xtask-containment \
+      xtask-container-rm; do
       step --after xtask "$xtask_step" 'true'
     done
     ;;

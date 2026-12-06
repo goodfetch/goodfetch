@@ -908,6 +908,14 @@ pub(crate) fn checks_for_profile_scoped(
             Scrubbed,
             &["containment"],
         ),
+        xtask(
+            "xtask-container-rm",
+            &[All],
+            &[],
+            ReadOnly,
+            Scrubbed,
+            &["container-rm"],
+        ),
     ];
 
     Ok(all_checks

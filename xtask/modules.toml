@@ -21,6 +21,7 @@ clients = ["check", "environment", "features", "journeys", "output", "products",
 codegen = ["check", "child_cargo", "compat", "deploy_templates", "docs_samples", "environment", "features", "license_allowlist", "product_version", "products", "register", "rust_source", "tree", "wording"]
 commit_messages = ["check", "git", "judged_commits"]
 compat = ["check", "child_cargo", "environment", "git", "journeys", "metadata", "output", "product_version", "products", "release_suite", "tree"]
+container_rm = ["check", "tree"]
 containment = ["check"]
 counts = ["check", "child_cargo", "environment", "metadata", "output", "perf", "products", "register"]
 dco = ["check", "git", "judged_commits"]

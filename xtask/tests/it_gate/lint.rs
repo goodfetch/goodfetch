@@ -46,6 +46,7 @@ fn list_mode_prints_declarative_checks_without_running_them() {
         stdout.contains("ci/clippy-excluded.sh  # clippy-excluded, after cargo-lock kennel-lock")
     );
     assert!(stdout.contains("xtask -- notices --competitors-dir goodfetch-bench/competitors  # xtask-notices, after competitors-install"));
+    assert!(stdout.contains("xtask -- container-rm  # xtask-container-rm"));
     assert!(!workspace.path().join("target").exists());
 }
 

@@ -23,6 +23,7 @@ mod clippy_excluded;
 mod commit_messages;
 #[cfg(unix)]
 mod compiler_cache;
+mod container_rm;
 mod containment;
 #[cfg(unix)]
 mod counts;

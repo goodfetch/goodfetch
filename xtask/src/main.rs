@@ -32,6 +32,7 @@ mod clients;
 mod codegen;
 mod commit_messages;
 mod compat;
+mod container_rm;
 mod containment;
 mod counts;
 mod dco;
@@ -235,6 +236,9 @@ enum Command {
     /// Fails unless every generated contract of Collie's is in Foxhound's,
     /// unchanged (ADR 0094).
     Containment,
+    /// Fails on any Rust container `rm` invocation that omits `--volumes` or
+    /// `-v`, preventing anonymous Podman volume leaks (spec #4542 / #4543).
+    ContainerRm,
     /// The Counted work of each row of the Quality register, on its
     /// benchmark, against its limit (ADR 0140).
     Counts(counts::Arguments),
@@ -880,6 +884,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::FloorGuard { base, head } => floor_guard::run(root, &base, &head),
         Command::Compat { command } => compat::run(command, environment),
         Command::Containment => Ok(check::report(&containment::check(root)?)),
+        Command::ContainerRm => Ok(check::report(&container_rm::check(root)?)),
         Command::Counts(arguments) => counts::run(&arguments, environment),
         Command::Dco {
             base,

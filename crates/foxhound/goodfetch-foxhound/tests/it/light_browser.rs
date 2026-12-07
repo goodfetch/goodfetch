@@ -447,6 +447,7 @@ fn a_post_crawl_request_on_a_label_learned_onto_the_light_browser_escalates_to_t
         &settings(
             &proving_ground,
             &json!({
+                "crawl": { "handle_statuses": [404] },
                 "fetch": { "tier": "auto", "light_browser": true, "http_from": "browser" },
                 "site_preferences": { "respect_robots_txt": false },
             }),

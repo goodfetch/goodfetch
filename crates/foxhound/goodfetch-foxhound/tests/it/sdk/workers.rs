@@ -131,7 +131,7 @@ async fn assert_concurrent_barrier_workers_three(env: &TestEnv, site: &ProvingGr
 
     let seeds = (1..=3).map(|idx| {
         Seed::new(
-            site.url("access.test", &format!("/corpus/article/1?barrier={idx}")),
+            site.url("access.test", &format!("/corpus/article?barrier={idx}")),
             &page,
             (),
         )
@@ -208,7 +208,7 @@ fn blocking_workers_runs_three_serving_loops_in_parallel() {
 
     let seeds = (1..=3).map(|idx| {
         Seed::new(
-            site.url("access.test", &format!("/corpus/article/1?sync={idx}")),
+            site.url("access.test", &format!("/corpus/article?sync={idx}")),
             &page,
             (),
         )

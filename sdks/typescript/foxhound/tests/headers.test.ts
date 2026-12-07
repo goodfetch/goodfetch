@@ -43,9 +43,9 @@ describe("Request headers on seeds and enqueue (Attached engine)", { tags: ["her
     },
     async ({ env, provingGround }) => {
       const host = "access.test";
-      const rootUrl = provingGroundUrl(provingGround, host, "/corpus/article/1");
-      const childUrl = provingGroundUrl(provingGround, host, "/corpus/article/2");
-      const blockedUrl = provingGroundUrl(provingGround, host, "/corpus/article/3");
+      const rootUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=1");
+      const childUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=2");
+      const blockedUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=3");
       const forbidden: readonly (readonly [string, string])[] = [
         ["Host", "other.test"],
         ["Cookie", "session=disallowed"],
@@ -117,9 +117,11 @@ describe("Request headers on seeds and enqueue (Attached engine)", { tags: ["her
             ?.headers.find(([k]) => k.toLowerCase() === lower)?.[1];
         };
 
-        expect(headerOf("/corpus/article/1", "x-ts-seed")).toBe("seed-val");
-        expect(headerOf("/corpus/article/2", "x-ts-enqueue")).toBe("enqueue-val");
-        expect(observations.requests.some((req) => req.target === "/corpus/article/3")).toBe(false);
+        expect(headerOf("/corpus/article?n=1", "x-ts-seed")).toBe("seed-val");
+        expect(headerOf("/corpus/article?n=2", "x-ts-enqueue")).toBe("enqueue-val");
+        expect(observations.requests.some((req) => req.target === "/corpus/article?n=3")).toBe(
+          false,
+        );
         expect(duplicateAnswer).toMatchObject({ kind: "not_added", reason: "duplicate" });
         expect(seenHeaders.get("root")).toEqual({ "X-TS-Seed": "seed-val" });
         expect(seenHeaders.get("child")).toEqual({ "X-TS-Enqueue": "enqueue-val" });

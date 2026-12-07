@@ -17,10 +17,11 @@
     reason = "xtask is a repository tool on no Shared path: ADR 0140 counts the regex compiles of product code, through CountedWork"
 )]
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -34,9 +35,14 @@ use crate::github::{self, List};
 pub(crate) enum Command {
     /// Checks one issue's acceptance criteria and task-list items: fails on
     /// each line that asks for `stress-ng`, busy loops or runs in a row.
+    /// With `--file`, checks a local Markdown draft offline without calling GitHub.
     Check {
-        /// The issue's number.
-        issue: u64,
+        /// The issue's number (mutually exclusive with `--file`).
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        issue: Option<u64>,
+        /// Check a local Markdown draft file offline without GitHub authentication.
+        #[arg(long, value_name = "PATH", conflicts_with = "issue")]
+        file: Option<PathBuf>,
         #[command(flatten)]
         github: github::Arguments,
     },
@@ -49,12 +55,32 @@ pub(crate) enum Command {
 
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     match command {
-        Command::Check { issue, github } => {
+        Command::Check {
+            issue: _,
+            file: Some(file),
+            github: _,
+        } => {
+            let resolved = environment.path(&file);
+            let body = std::fs::read_to_string(&resolved)
+                .with_context(|| format!("reading draft {}", resolved.display()))?;
+            let label = file.display().to_string();
+            Ok(check::report(&findings_for(&label, &body)))
+        }
+        Command::Check {
+            issue: Some(issue),
+            file: None,
+            github,
+        } => {
             let issue: Issue = github
                 .authenticated(environment.token())?
                 .get(&format!("/repos/{}/issues/{issue}", github.repository))?;
             Ok(check::report(&issue.check_findings()?))
         }
+        Command::Check {
+            issue: None,
+            file: None,
+            ..
+        } => bail!("either an issue number or `--file <path>` is required"),
         Command::Sweep { github } => {
             let issues: Vec<Issue> = github.authenticated(environment.token())?.get_all(
                 &format!("/repos/{}/issues?state=open", github.repository),
@@ -91,20 +117,27 @@ impl Issue {
     }
 
     fn findings(&self) -> Vec<Finding> {
-        asks(self.body.as_deref().unwrap_or_default())
-            .into_iter()
-            .map(|ask| {
-                Finding::new(
-                    "load-proof",
-                    format!("#{} line {}", self.number, ask.line),
-                    format!(
-                        "asks for \"{}\": a flaky or timing fix is proven by its cause named and removed, one normal run and the gate, never under artificial load (TESTING.md, A flaky test found after merge)",
-                        ask.words
-                    ),
-                )
-            })
-            .collect()
+        findings_for(
+            &format!("#{}", self.number),
+            self.body.as_deref().unwrap_or_default(),
+        )
     }
+}
+
+fn findings_for(subject_prefix: &str, body: &str) -> Vec<Finding> {
+    asks(body)
+        .into_iter()
+        .map(|ask| {
+            Finding::new(
+                "load-proof",
+                format!("{subject_prefix} line {}", ask.line),
+                format!(
+                    "asks for \"{}\": a flaky or timing fix is proven by its cause named and removed, one normal run and the gate, never under artificial load (TESTING.md, A flaky test found after merge)",
+                    ask.words
+                ),
+            )
+        })
+        .collect()
 }
 
 /// One line that asks for a proof under artificial load.

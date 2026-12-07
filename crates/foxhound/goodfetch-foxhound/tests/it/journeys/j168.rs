@@ -712,16 +712,15 @@ async fn live_runs_on(foxhound: &Foxhound) -> usize {
         .count()
 }
 
-/// Child host test for J-168 Step 4: runs J-168's `books` crawl outside the
-/// web service against the running Daemon with a capturing `goodfetch`
-/// `tracing` subscriber attached.
-#[test]
-#[ignore = "run as a child by journeys::j168::sdk_rust"]
+/// Child host body for J-168 Step 4 (invoked by
+/// `journeys::j168_host::plain_script_crawl_host`): runs J-168's `books` crawl
+/// outside the web service against the running Daemon with a capturing
+/// `goodfetch` `tracing` subscriber attached.
 #[expect(
     clippy::disallowed_methods,
     reason = "host test reads its parent-provided environment and writes its JSON result file"
 )]
-fn plain_script_crawl_host() {
+pub(super) fn run_plain_script_crawl_host() {
     let environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     let resolve: BTreeMap<String, String> =
         serde_json::from_str(&std::env::var(HOST_RESOLVE).unwrap()).unwrap();
@@ -916,12 +915,18 @@ fn sdk_rust() {
     let mut stopped_has_checkpoint = false;
     let mut stopped_is_abort = false;
     let mut live_after_disconnect = usize::MAX;
+    #[cfg(unix)]
     let mut browsers_after_disconnect: Vec<(u32, String)> = Vec::new();
+    #[cfg(not(unix))]
+    let browsers_after_disconnect: Vec<(u32, String)> = Vec::new();
 
     run.step(
         "Call `/books?category=slow` on the browser tier, disconnect the caller mid-crawl, and inspect the stopped Run and lingering resources",
         |run| {
+            #[cfg(unix)]
             let env = run.env();
+            #[cfg(not(unix))]
+            let _ = run;
             drive_with_server(Box::pin(async {
                 let mut raw = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 raw.write_all(b"GET /books?category=slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
@@ -994,7 +999,7 @@ fn sdk_rust() {
             let out_file = run.env().folder().join("rust-j168-plain-script.json");
             let host = run_host_test(
                 run.env(),
-                "journeys::j168::plain_script_crawl_host",
+                "journeys::j168_host::plain_script_crawl_host",
                 &[
                     (HOST_RESOLVE, resolve_json.as_ref()),
                     (HOST_FEATURED_URL, urls.featured.as_ref()),

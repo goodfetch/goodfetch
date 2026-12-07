@@ -77,12 +77,12 @@ async def test_seeds_keep_alive_staging_and_streaming_async(
     env: dict[str, str], proving_ground: ProvingGround
 ) -> None:
     """Covers seeds, resume, keep-alive, timeout, staging, add_seeds, payloads."""
-    root_url = proving_ground.url(HOST, "/corpus/article/1")
-    second_url = proving_ground.url(HOST, "/corpus/article/2")
-    discarded_single = proving_ground.url(HOST, "/corpus/article/10")
-    discarded_stream = proving_ground.url(HOST, "/corpus/article/11")
-    committed_single = proving_ground.url(HOST, "/corpus/article/12")
-    committed_stream = proving_ground.url(HOST, "/corpus/article/13")
+    root_url = proving_ground.url(HOST, "/corpus/article?n=1")
+    second_url = proving_ground.url(HOST, "/corpus/article?n=2")
+    discarded_single = proving_ground.url(HOST, "/corpus/article?n=10")
+    discarded_stream = proving_ground.url(HOST, "/corpus/article?n=11")
+    committed_single = proving_ground.url(HOST, "/corpus/article?n=12")
+    committed_stream = proving_ground.url(HOST, "/corpus/article?n=13")
 
     async with await AsyncFoxhound.connect(
         env=env, settings=_fast_site_settings(proving_ground)
@@ -289,9 +289,12 @@ async def test_seeds_keep_alive_staging_and_streaming_async(
         async def _on_raw(_ctx: AsyncCrawlContext[JSONObject]) -> None:
             return None
 
+        batch_host = "scale.test"
         async with await foxhound.start_crawl(
             batch_crawl,
-            seeds=[seed(root_url, shelf, Shelf(number=1))],
+            seeds=[
+                seed(proving_ground.url(batch_host, "/items/1"), shelf, Shelf(number=1))
+            ],
             settings={"crawl": {"keep_alive": True, "payload": {"max_size": 64}}},
         ) as batch_run:
             # Non-JSON value (`float("nan")`) -> `payload_invalid`.
@@ -324,7 +327,7 @@ async def test_seeds_keep_alive_staging_and_streaming_async(
             async def _gen_100() -> AsyncIterator[RequestSeed]:
                 for i in range(2, 102):
                     yield seed(
-                        proving_ground.url(HOST, f"/corpus/article/1?seed={i}"),
+                        proving_ground.url(batch_host, f"/items/{i}"),
                         shelf,
                         Shelf(number=i),
                     )
@@ -336,7 +339,7 @@ async def test_seeds_keep_alive_staging_and_streaming_async(
             for idx, ans in enumerate(answers):
                 assert isinstance(ans.root, Enqueued1)
                 assert ans.root.kind == "added"
-                assert ans.root.url.endswith(f"?seed={idx + 2}")
+                assert ans.root.url.endswith(f"/items/{idx + 2}")
 
             batch_report = await batch_run.finish()
             assert batch_report.lifecycle == "finished"
@@ -356,7 +359,7 @@ def test_seeds_and_add_seeds_sync(
     env: dict[str, str], proving_ground: ProvingGround
 ) -> None:
     """Sync `Foxhound` twin: `seeds()`, `add_seed()`, `add_seeds()`."""
-    root_url = proving_ground.url(HOST, "/corpus/article/1")
+    root_url = proving_ground.url(HOST, "/corpus/article?n=1")
     seen: list[str] = []
     crawl = Crawl()
     page = crawl.label("page")
@@ -375,13 +378,11 @@ def test_seeds_and_add_seeds_sync(
         ) as run:
             assert len(run.seeds()) == 1
             assert run.seeds()[0].root.kind == "added"
-            one = run.add_seed(
-                proving_ground.url(HOST, "/corpus/article/1?sync=1"), page
-            )
+            one = run.add_seed(proving_ground.url(HOST, "/corpus/article?sync=1"), page)
             assert one.root.kind == "added"
             streamed = list(
                 run.add_seeds(
-                    seed(proving_ground.url(HOST, f"/corpus/article/1?sync={i}"), page)
+                    seed(proving_ground.url(HOST, f"/corpus/article?sync={i}"), page)
                     for i in range(2, 6)
                 )
             )

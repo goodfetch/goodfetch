@@ -856,9 +856,9 @@ fn crawl_continues_on_sink_failure_by_default_and_stops_when_configured() {
     let urls = [
         index.clone(),
         format!("{index}/headings/levels"),
-        format!("{index}/lists/ordered"),
+        format!("{index}/lists/ordered-start"),
         format!("{index}/tables/simple"),
-        format!("{index}/code/fenced"),
+        format!("{index}/code/fenced-language"),
     ];
     let seeds: Vec<Value> = urls
         .iter()

@@ -70,9 +70,9 @@ async def test_progress_waits_concurrency_sitemaps_idle_and_coalescing_async(
         async with await foxhound.start_crawl(
             crawl,
             seeds=[
-                seed(proving_ground.url(ACCESS_HOST, "/corpus/article/1"), page),
-                seed(proving_ground.url(ACCESS_HOST, "/corpus/article/2"), page),
-                seed(proving_ground.url(ACCESS_HOST, "/corpus/article/3"), page),
+                seed(proving_ground.url(ACCESS_HOST, "/corpus/article?n=1"), page),
+                seed(proving_ground.url(ACCESS_HOST, "/corpus/article?n=2"), page),
+                seed(proving_ground.url(ACCESS_HOST, "/corpus/article?n=3"), page),
             ],
         ) as run:
             saw_wait = False
@@ -222,7 +222,7 @@ async def test_progress_waits_concurrency_sitemaps_idle_and_coalescing_async(
             burst_crawl,
             seeds=[
                 seed(
-                    proving_ground.url(ACCESS_HOST, f"/corpus/article/1?burst={i}"),
+                    proving_ground.url("scale.test", f"/items/{i}"),
                     burst_page,
                 )
                 for i in range(1, 31)

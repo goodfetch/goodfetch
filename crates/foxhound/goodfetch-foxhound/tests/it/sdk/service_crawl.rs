@@ -781,6 +781,32 @@ fn check_linked_close_stops_engine(site: &ProvingGround, product_url: &str) {
     );
 }
 
+/// Polls `daemon.status` until the Daemon observes `expected_clients`
+/// connected clients after an asynchronous client socket close.
+async fn wait_for_daemon_clients(observer: &Foxhound, expected_clients: u32) -> DaemonState {
+    let mut last_state = None;
+    let polled = tokio::time::timeout(DAEMON_DEADLINE, async {
+        loop {
+            let state: DaemonState = observer
+                .as_ref()
+                .call(DAEMON_STATUS.name, &DaemonParams {})
+                .await
+                .unwrap();
+            if state.clients == expected_clients {
+                return state;
+            }
+            last_state = Some(state);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    polled.unwrap_or_else(|_| {
+        panic!(
+            "daemon.status did not reach clients == {expected_clients} within {DAEMON_DEADLINE:?} (last: {last_state:?})"
+        )
+    })
+}
+
 /// Closing a `Foxhound` connected to a Daemon leaves the Daemon (same PID) and
 /// its Runs (both a detached crawl started by the closed client and another
 /// client's live Run) running; closing a Linked `Foxhound` stops its engine
@@ -828,11 +854,7 @@ fn closing_foxhound_leaves_daemon_and_runs_alive_but_stops_linked_engine() {
             drop(detached_run);
             service.close().await.unwrap();
 
-            let after_close_state: DaemonState = observer
-                .as_ref()
-                .call(DAEMON_STATUS.name, &DaemonParams {})
-                .await
-                .unwrap();
+            let after_close_state = wait_for_daemon_clients(&observer, 1).await;
             let detached_finished: CrawlRunReport = observer
                 .as_ref()
                 .call(

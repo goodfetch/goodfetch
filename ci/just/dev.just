@@ -387,6 +387,21 @@ existing-code-sweep *arguments:
     GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
       {{ _xtask }} existing-code sweep {{ arguments }}
 
+# Checks a local issue or spec draft Markdown file offline (zero GitHub API
+# calls or token required): load-proofs, 65,536-char body cap (warn >58,000),
+# unresolved placeholders, citation formatting, acceptance-criteria code
+# fences, wording.toml prose terms, and `Existing code` against local
+# `origin/main`. Pass `--spec` to enforce a spec-level `Existing code` list.
+check-issue-draft file *arguments:
+    {{ _xtask }} load-proofs check --file {{ quote(file) }}
+    {{ _xtask }} existing-code check --file {{ quote(file) }} {{ arguments }}
+
+# Explicit on-demand triage sweep combining `load-proofs-sweep` and
+# `existing-code-sweep`. Passes any extra flags (such as `--apply`) to
+# `existing-code-sweep`; offline `just quick` and merge gates never invoke it.
+triage-sweep *arguments: load-proofs-sweep
+    {{ just_executable() }} {{ _just_xtask }} existing-code-sweep {{ arguments }}
+
 # Runs the pinned MCP conformance suite against Collie's executable and the
 # test-only fixture server for `revision` (or every supported revision when
 # omitted), plus implemented extensions and StrictStdout stdio checks (ADR 0070,

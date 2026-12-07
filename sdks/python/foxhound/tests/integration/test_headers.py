@@ -84,9 +84,9 @@ async def test_seed_and_enqueue_headers_and_forbidden_rejection_async(
     proving_ground: ProvingGround,
 ) -> None:
     """Headers reach Proving ground, expose on request, and reject forbidden."""
-    root_url = proving_ground.url(HOST, "/corpus/article/1")
-    child_url = proving_ground.url(HOST, "/corpus/article/2")
-    blocked_url = proving_ground.url(HOST, "/corpus/article/3")
+    root_url = proving_ground.url(HOST, "/corpus/article?n=1")
+    child_url = proving_ground.url(HOST, "/corpus/article?n=2")
+    blocked_url = proving_ground.url(HOST, "/corpus/article?n=3")
 
     foxhound = await AsyncFoxhound.connect(
         env=env, settings=_fast_site_settings(proving_ground)
@@ -134,15 +134,15 @@ async def test_seed_and_enqueue_headers_and_forbidden_rejection_async(
 
         observations = await anyio.to_thread.run_sync(proving_ground.observations)
         assert (
-            _observed_header(observations, "/corpus/article/1", "x-py-seed")
+            _observed_header(observations, "/corpus/article?n=1", "x-py-seed")
             == "py-seed"
         )
         assert (
-            _observed_header(observations, "/corpus/article/2", "x-py-enqueue")
+            _observed_header(observations, "/corpus/article?n=2", "x-py-enqueue")
             == "py-enqueued"
         )
         requests = cast("list[dict[str, object]]", observations["requests"])
-        assert all(req.get("target") != "/corpus/article/3" for req in requests)
+        assert all(req.get("target") != "/corpus/article?n=3" for req in requests)
         assert duplicate_answer[0].root.kind == "not_added"
         assert duplicate_answer[0].root.reason == "duplicate"
         assert seen_headers["root"] == {"X-Py-Seed": "py-seed"}
@@ -162,8 +162,8 @@ def test_seed_and_enqueue_headers_sync(
     proving_ground: ProvingGround,
 ) -> None:
     """Sync Foxhound carries seed and enqueue headers to Proving ground."""
-    root_url = proving_ground.url(HOST, "/corpus/article/1")
-    child_url = proving_ground.url(HOST, "/corpus/article/2")
+    root_url = proving_ground.url(HOST, "/corpus/article?n=1")
+    child_url = proving_ground.url(HOST, "/corpus/article?n=2")
 
     foxhound = Foxhound.connect(env=env, settings=_fast_site_settings(proving_ground))
     try:
@@ -190,11 +190,11 @@ def test_seed_and_enqueue_headers_sync(
 
         observations = proving_ground.observations()
         assert (
-            _observed_header(observations, "/corpus/article/1", "x-py-sync-seed")
+            _observed_header(observations, "/corpus/article?n=1", "x-py-sync-seed")
             == "sync-seed"
         )
         assert (
-            _observed_header(observations, "/corpus/article/2", "x-py-sync-enqueue")
+            _observed_header(observations, "/corpus/article?n=2", "x-py-sync-enqueue")
             == "sync-enq"
         )
     finally:

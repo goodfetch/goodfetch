@@ -530,7 +530,7 @@ on_exit() {
     local sweep_t0 sweep_t1 sweep_rc=0 sweep_dur
     local on_merge_out="" on_merge_k="" on_merge_v="" seed_dir="" slots_remaining=""
     sweep_t0=$phase_cursor
-    run_gate_xtask sweep-target --read-since "$started" --leave competitors || {
+    run_gate_xtask sweep-target --read-since "$started" --leave competitors --leave miri --leave loom || {
       sweep_rc=$?
       echo "warning: the gate's target/ was not swept" >&2
     }

@@ -537,7 +537,7 @@ fn after_a_green_gate_the_target_is_swept_under_the_gates_lock() {
     );
     assert!(
         run.calls[sweep].ends_with(&format!(
-            "sweep-target --read-since {STARTED} --leave competitors in {}",
+            "sweep-target --read-since {STARTED} --leave competitors --leave miri --leave loom in {}",
             gate_worktree(&workspace).display()
         )),
         "{}",

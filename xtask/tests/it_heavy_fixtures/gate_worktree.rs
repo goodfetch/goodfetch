@@ -202,7 +202,7 @@ fn checkout_preserves_competitor_environments_while_cleaning_unrelated_untracked
 }
 
 #[test]
-fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_loom() {
+fn preserved_target_dirs_registry_includes_cross_and_formal_targets_and_excludes_counts() {
     let registry_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/preserved-target-dirs.txt");
     let content = std::fs::read_to_string(&registry_path)
@@ -224,6 +224,8 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         "musl-check",
         "windows-check",
         "aarch64-apple-darwin",
+        "miri",
+        "loom",
         "docs-samples",
     ] {
         assert!(
@@ -232,8 +234,7 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         );
     }
     for excluded in [
-        "miri",
-        "loom",
+        "counts",
         "junit",
         "tlc",
         "docs-samples-counts",
@@ -283,12 +284,13 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
         "target/musl-check/sentinel",
         "target/windows-check/sentinel",
         "target/aarch64-apple-darwin/sentinel",
+        "target/miri/sentinel",
+        "target/loom/sentinel",
         "target/docs-samples/manifest.json",
     ];
     let ephemeral = [
         "target/junit/report.xml",
-        "target/miri/sentinel",
-        "target/loom/sentinel",
+        "target/counts/sentinel",
         "target/tlc/state.txt",
         "target/skipped.txt",
         "target/docs-samples-counts/trycmd-collie.json",
@@ -525,8 +527,9 @@ fn interleaved_pr_target_pool_keeps_unchanged_crate_fresh_and_recompiles_changed
 
 /// External `GOODFETCH_GATE_TARGET_CACHE_DIR` symlink mode (`#4365`): keeps
 /// `$worktree/target -> $pool/active` intact across `git clean` and slot swaps,
-/// preserves `ci/preserved-target-dirs.txt` entries per slot, and wipes ephemeral
-/// outputs (`junit`, `miri`, `docs-samples-counts`, etc.) inside the activated slot.
+/// preserves `ci/preserved-target-dirs.txt` entries per slot (including stamped
+/// `miri` and `loom` target folders), and wipes ephemeral outputs (`junit`,
+/// `counts`, `docs-samples-counts`, etc.) inside the activated slot.
 #[test]
 fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ephemeral_dirs() {
     let workspace = repository();
@@ -584,8 +587,10 @@ fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ep
     for rel in [
         "target/debug/pr1-keep",
         "target/windows-check/win-keep",
+        "target/miri/miri-keep",
+        "target/loom/loom-keep",
         "target/junit/stale.xml",
-        "target/miri/stale",
+        "target/counts/stale",
         "target/docs-samples-counts/stale.json",
     ] {
         let p = wt.join(rel);
@@ -607,9 +612,11 @@ fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ep
     checkout_slot("pr-1");
     assert!(wt.join("target/debug/pr1-keep").is_file());
     assert!(wt.join("target/windows-check/win-keep").is_file());
+    assert!(wt.join("target/miri/miri-keep").is_file());
+    assert!(wt.join("target/loom/loom-keep").is_file());
     for ephemeral in [
         "target/junit/stale.xml",
-        "target/miri/stale",
+        "target/counts/stale",
         "target/docs-samples-counts/stale.json",
     ] {
         assert!(

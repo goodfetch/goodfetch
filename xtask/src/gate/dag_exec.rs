@@ -764,15 +764,7 @@ impl ProcessStepExecutor {
                 let _ = std::fs::remove_dir_all(target.join("t2-metadata"));
                 let _ = std::fs::remove_dir_all(target.join("docs-samples-counts"));
                 let _ = std::fs::remove_file(target.join("nextest/t2/junit.xml"));
-                for xml in sorted_xml_files(&target.join("junit")) {
-                    if matches!(
-                        xml.file_name().and_then(|name| name.to_str()),
-                        Some("playwright-docs-axe.xml" | "playwright-docs-links.xml")
-                    ) {
-                        continue;
-                    }
-                    let _ = std::fs::remove_file(xml);
-                }
+                clear_non_rust_junit_dir(&target.join("junit"));
                 let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
             }
             "docs-site-links" => {
@@ -4156,9 +4148,7 @@ impl ProcessStepExecutor {
         isolated_retry_budget: Arc<AtomicUsize>,
     ) -> Result<NonRustOutcome, FatalGateError> {
         let target = self.root.join("target");
-        for xml in sorted_xml_files(&target.join("junit")) {
-            let _ = std::fs::remove_file(xml);
-        }
+        clear_non_rust_junit_dir(&target.join("junit"));
         let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
 
         if scope.has_runners() && suite_name != "quick" && !tools_already_built {
@@ -6317,16 +6307,7 @@ impl ProcessStepExecutor {
             }
         }
         let mut pairs: Vec<String> = std::env::vars()
-            .filter(|(k, _)| {
-                !k.starts_with("GOODFETCH_GATE_RUNTIME_")
-                    && (k == "CI"
-                        || k.starts_with("GOODFETCH_")
-                        || k.starts_with("NEXTEST_")
-                        || k.starts_with("CARGO_")
-                        || k.starts_with("RUST")
-                        || k.starts_with("UV_")
-                        || k.starts_with("NODE_"))
-            })
+            .filter(|(k, _)| is_fallback_gate_variable(k))
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         pairs.sort();
@@ -8714,6 +8695,46 @@ fn interrupted_result(
     }
 }
 
+/// Whether a JUnit XML filename under `target/junit/` belongs to a concurrent
+/// sibling docs-site step (`docs-site-axe` / `docs-site-links`) and must not be
+/// deleted by `t2-suite` / `pre-merge` or `run_non_rust_dag` cleanup.
+fn is_preserved_sibling_junit(name: &str) -> bool {
+    matches!(
+        name,
+        "playwright-docs-axe.xml" | "playwright-docs-links.xml"
+    )
+}
+
+/// Clears stale non-Rust runner JUnit XML files under `junit_dir` while
+/// preserving sibling docs-site JUnit files (`playwright-docs-axe.xml` and
+/// `playwright-docs-links.xml`) that may be written concurrently.
+fn clear_non_rust_junit_dir(junit_dir: &Path) {
+    for xml in sorted_xml_files(junit_dir) {
+        if xml
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_preserved_sibling_junit)
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(xml);
+    }
+}
+
+/// Fallback environment-variable filter matching `ci/gate-variables.sh` when
+/// the script is absent or fails to execute.
+fn is_fallback_gate_variable(key: &str) -> bool {
+    !key.starts_with("GOODFETCH_GATE_RUNTIME_")
+        && (key == "CI"
+            || key.starts_with("GOODFETCH_")
+            || key.starts_with("NEXTEST_")
+            || key.starts_with("CARGO_")
+            || key.starts_with("RUST")
+            || key.starts_with("UV_")
+            || key.starts_with("NODE_")
+            || key == "PROPTEST_CASES")
+}
+
 fn sorted_xml_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -9562,5 +9583,116 @@ mod tests {
             env_true.contains(&("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "1".to_owned())),
             "build_non_rust_extra_env(..., true) must emit GOODFETCH_DOCS_SITE_PREBUILT=1: {env_true:?}"
         );
+    }
+
+    fn test_process_executor(root: PathBuf) -> ProcessStepExecutor {
+        ProcessStepExecutor {
+            records: root.join("records").display().to_string(),
+            root,
+            form: Form::T2,
+            run_mode: RunMode::Unplanned,
+            layer: "local".to_owned(),
+            planned_head: "deadbeef".to_owned(),
+            host_tag: None,
+            fail_fast: false,
+            observe_t2: false,
+            cache_env: crate::environment::GateCacheEnv::default(),
+            t2_chunk_size: 4,
+            budget_cores: 4,
+            budget_memory_gib: 16,
+            timing_file: None,
+            min_free_gb: 0,
+            xtask_bin: None,
+            active_groups: Arc::new(ActiveProcessGroups::new()),
+            output_lock: Arc::new(Mutex::new(())),
+            shared_pool: Arc::new(Mutex::new(TokenPool::new(4, 16))),
+            evidence_seq: Arc::new(AtomicUsize::new(0)),
+            dirty_worktree_halted: Arc::new(Mutex::new(None)),
+            t2_smoke_evidence: Arc::new(Mutex::new(None)),
+            docs_site_build_reused: true,
+            t2_flags: T2SelectionFlags::default(),
+            stress_tier: None,
+            head_oid: None,
+            subblock: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[test]
+    fn run_non_rust_dag_preserves_docs_playwright_junits_while_removing_stale_runner_xmls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let junit_dir = dir.path().join("target/junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        for name in [
+            "playwright-docs-axe.xml",
+            "playwright-docs-links.xml",
+            "vitest.xml",
+            "pytest.xml",
+        ] {
+            std::fs::write(junit_dir.join(name), "<testsuite/>").expect("write junit xml");
+        }
+        std::fs::write(dir.path().join("target/non-junit-failure.txt"), "stale")
+            .expect("write stale marker");
+
+        let exec = test_process_executor(dir.path().to_path_buf());
+        let step_evidence_dirs = Arc::new(Mutex::new(Vec::new()));
+        let paths = ChunkedPaths {
+            t2_junit_dir: dir.path(),
+            t2_refs_dir: dir.path(),
+            t2_metadata_dir: dir.path(),
+            docs_counts_dir: dir.path(),
+            docs_run_id: "run-1",
+            quarantine_file: dir.path(),
+            tools_manifest: dir.path(),
+            step_evidence_dirs: &step_evidence_dirs,
+        };
+        let empty_scope = NonRustScope::Members {
+            vitest: Vec::new(),
+            playwright: Vec::new(),
+            pytest: Vec::new(),
+        };
+
+        let outcome = exec
+            .run_non_rust_dag(
+                "t2-suite",
+                "t2",
+                &empty_scope,
+                &[],
+                true,
+                ResourceDemand {
+                    cpu_tokens: 1,
+                    memory_gib_tokens: 1,
+                    exclusive: None,
+                },
+                true,
+                true,
+                &paths,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .expect("run_non_rust_dag");
+        assert_eq!(outcome.status, 0);
+
+        assert!(junit_dir.join("playwright-docs-axe.xml").is_file());
+        assert!(junit_dir.join("playwright-docs-links.xml").is_file());
+        assert!(!junit_dir.join("vitest.xml").exists());
+        assert!(!junit_dir.join("pytest.xml").exists());
+        assert!(!dir.path().join("target/non-junit-failure.txt").exists());
+
+        // Re-seed stale runner XMLs and confirm `clear_evidence("t2-suite")`
+        // shares the same sibling-XML guard.
+        std::fs::write(junit_dir.join("vitest.xml"), "<testsuite/>").expect("write vitest.xml");
+        exec.clear_evidence("t2-suite");
+        assert!(junit_dir.join("playwright-docs-axe.xml").is_file());
+        assert!(junit_dir.join("playwright-docs-links.xml").is_file());
+        assert!(!junit_dir.join("vitest.xml").exists());
+    }
+
+    #[test]
+    fn fallback_gate_variable_filter_includes_proptest_cases() {
+        assert!(is_fallback_gate_variable("PROPTEST_CASES"));
+        assert!(is_fallback_gate_variable("CI"));
+        assert!(is_fallback_gate_variable("GOODFETCH_FOO"));
+        assert!(!is_fallback_gate_variable("GOODFETCH_GATE_RUNTIME_FOO"));
+        assert!(!is_fallback_gate_variable("HOME"));
     }
 }

@@ -23,6 +23,10 @@
 //! A pass reads a document whole ([`Streaming::read`]) or in the chunks
 //! of its text as they are decoded ([`Streaming::start`]), with the same
 //! answer however the chunks cut it (issue 2188).
+//!
+//! Size: one concern, the streaming HTML pass (`Streaming`, `Pass`, and its
+//! element-stack `State`) kept together so every `lol_html` handler and
+//! chunk-boundary guard shares one state machine without widening visibility.
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -158,6 +162,8 @@ impl Streaming {
             prefix: Prefix::Leading,
             bom: Bom::None,
             end_tags: EndTags::default(),
+            offset: 0,
+            prev_non_ws: 0,
         }
     }
 }
@@ -178,6 +184,10 @@ pub struct Pass {
     /// Trailing UTF-8 BOM prefix bytes carried from the previous chunk.
     bom: Bom,
     end_tags: EndTags,
+    /// Total bytes already written to `rewriter` before the current chunk.
+    offset: usize,
+    /// Last non-HTML-whitespace byte seen in chunks before the current chunk.
+    prev_non_ws: u8,
 }
 
 impl std::fmt::Debug for Pass {
@@ -212,7 +222,27 @@ impl Pass {
         self.end_tags.read(chunk, text);
         if rewriter.write(chunk).is_err() {
             self.rewriter = None;
+            return;
         }
+        let refused_rawtext = self.state.lock_if_live().is_none_or(|mut state| {
+            state
+                .rawtext_tag_ends
+                .drain(..)
+                .any(|tag_end| tag_ended_with_equals(chunk, self.offset, self.prev_non_ws, tag_end))
+        });
+        if refused_rawtext {
+            self.rewriter = None;
+            return;
+        }
+        if let Some(byte) = chunk
+            .iter()
+            .rev()
+            .copied()
+            .find(|&byte| !is_html_whitespace(byte))
+        {
+            self.prev_non_ws = byte;
+        }
+        self.offset += chunk.len();
     }
 
     /// What the document's text, written whole, reads: as [`Streaming::read`]
@@ -232,6 +262,9 @@ impl Pass {
             .expect("invariant: the handlers holding the state ended with the rewriter")
             .into_inner_if_live()?;
         ended.ok()?;
+        if !state.rawtext_tag_ends.is_empty() {
+            return None;
+        }
         state.finished(self.end_tags.count)
     }
 }
@@ -544,6 +577,10 @@ struct State {
     /// What looks like an end tag in text, comments and attribute values.
     accounted: usize,
     doctypes: usize,
+    /// Start-tag end offsets for non-data HTML text elements whose last
+    /// attribute had no explicit value, verified in `Pass::write` against
+    /// `lol_html` 3.0.2's `before_attribute_value_state` `=>` bug (issue 4514).
+    rawtext_tag_ends: Vec<usize>,
 }
 
 impl State {
@@ -562,7 +599,16 @@ impl State {
             end_tags: 0,
             accounted: 0,
             doctypes: 0,
+            rawtext_tag_ends: Vec::new(),
         }
+    }
+
+    /// Whether the stack's top is an HTML element whose HTML5 tokenizer state
+    /// is RCDATA, RAWTEXT, script data, or PLAINTEXT.
+    fn in_non_data_text_element(&self) -> bool {
+        self.stack
+            .last()
+            .is_some_and(|open| open.html && is_non_data_text_element(&open.held.name))
     }
 
     /// Takes in one text chunk, flushing the prior text node when its type
@@ -577,6 +623,9 @@ impl State {
     /// Takes in a comment's text, accounting for any end-tag-like spans
     /// inside it.
     fn comment(&mut self, text: &str) -> HandlerResult {
+        if self.in_non_data_text_element() {
+            return refused();
+        }
         self.flush()?;
         self.accounted += end_tags_in(text);
         self.drop_lf = false;
@@ -665,6 +714,9 @@ impl State {
         raw: Vec<(String, String)>,
         read: Read,
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        if self.in_non_data_text_element() {
+            return refused();
+        }
         self.flush()?;
         self.drop_lf = false;
         self.childless = None;
@@ -711,6 +763,9 @@ impl State {
             _ => return refused(),
         }
         self.drop_lf = html && matches!(name.as_str(), "pre" | "listing" | "textarea");
+        if html && let Some(tag_end) = read.rawtext_tag_end {
+            self.rawtext_tag_ends.push(tag_end);
+        }
         let held = Held { name, attributes };
         if pushed {
             self.stack.push(Open { held, html });
@@ -849,6 +904,9 @@ impl State {
     /// element `own` with. The tree keeps every element open after it, and
     /// reads white space after it as the text of the element on top.
     fn body_ended(&mut self, own: &str, name: &str) -> HandlerResult {
+        if self.in_non_data_text_element() {
+            return refused();
+        }
         let in_body = self
             .stack
             .get(1)
@@ -898,13 +956,22 @@ impl State {
 /// content.
 fn started(state: &Arc<Mutex<State>>, element: &mut Element<'_, '_>) -> HandlerResult {
     let name = element.tag_name();
+    let html = element.namespace_uri() == "http://www.w3.org/1999/xhtml";
+    let self_closing = element.is_self_closing();
+    let content = element.can_have_content();
+    let raw_attributes = element.attributes();
+    let rawtext_tag_end = (html
+        && !self_closing
+        && is_non_data_text_element(&name)
+        && raw_attributes.last().is_some_and(has_no_explicit_value))
+    .then(|| element.source_location().bytes().end);
     let read = Read {
-        html: element.namespace_uri() == "http://www.w3.org/1999/xhtml",
-        self_closing: element.is_self_closing(),
-        content: element.can_have_content(),
+        html,
+        self_closing,
+        content,
+        rawtext_tag_end,
     };
     let pushed = read.content;
-    let raw_attributes = element.attributes();
     let attributes = if raw_attributes.is_empty() {
         Vec::new()
     } else {
@@ -925,6 +992,22 @@ fn started(state: &Arc<Mutex<State>>, element: &mut Element<'_, '_>) -> HandlerR
     Ok(())
 }
 
+/// Whether `attribute` was parsed without an explicit attribute value (neither
+/// quoted nor unquoted), matching both boolean attributes (`<script async>`)
+/// and trailing-equals attributes (`<xmp f=>`) in `lol_html` 3.0.2.
+fn has_no_explicit_value(attribute: &lol_html::html_content::Attribute<'_>) -> bool {
+    if !attribute.value().is_empty() {
+        return false;
+    }
+    !matches!(
+        (
+            attribute.name_source_location(),
+            attribute.value_source_location(),
+        ),
+        (Some(name_loc), Some(val_loc)) if val_loc.bytes().start >= name_loc.bytes().end
+    )
+}
+
 /// How lol-html read a start tag.
 #[derive(Clone, Copy)]
 struct Read {
@@ -933,6 +1016,9 @@ struct Read {
     self_closing: bool,
     /// Whether the element has content: an end tag ends it.
     content: bool,
+    /// End byte offset of a non-data HTML text element start tag whose last
+    /// attribute has no explicit value.
+    rawtext_tag_end: Option<usize>,
 }
 
 /// How many times `text` holds `</` before an ASCII letter: an end tag's
@@ -986,8 +1072,9 @@ mod differential;
 mod tags;
 
 use tags::{
-    is_breakout, is_head_content, is_heading, is_integration_point, is_p_closer, is_refused,
-    is_scope, is_table_context, is_table_part,
+    is_breakout, is_head_content, is_heading, is_html_whitespace, is_integration_point,
+    is_non_data_text_element, is_p_closer, is_refused, is_scope, is_table_context, is_table_part,
+    tag_ended_with_equals,
 };
 
 pub use differential::fuzz_stream_differential;

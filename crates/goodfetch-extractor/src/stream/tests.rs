@@ -131,6 +131,19 @@ fn corpus() -> Vec<(String, bool)> {
         refused(page("", "<a href=\"\u{feff}/x\">x</a>")),
         refused(page("", "<!--\u{feff}note--><a href=/x>x</a>")),
         refused(page("", "<\u{feff}div><a href=/x>x</a>")),
+        // Non-data HTML text elements ending in `before_attribute_value_state`
+        // (`=>` / `= >`), where `lol_html` 3.0.2 jumps to `data_state` instead
+        // of the element's text state (#4514).
+        refused(page("", "<xmp f=>d")),
+        refused(page("", "<xmp f=></>d</xmp>")),
+        refused(page("<title a=>t</title>", "<a href=/x>x</a>")),
+        refused(page("", "<script defer= >var x = 1;</script>")),
+        // Boolean attributes, quoted empty attributes, arrow functions, and
+        // normal elements with `=>` still stream cleanly (#4514).
+        streams(page(
+            "<script src=\"/app.js\" defer>var f = () => 1;</script>",
+            "<textarea disabled>a => b</textarea><xmp flag><b>raw</b></xmp><div f=>ok</div>",
+        )),
         // A value a selector compares, undecoded in lol-html: see
         // `a_value_a_selector_compares_is_read_decoded`.
         streams(UNDECODED_CLASS.to_owned()),
@@ -461,6 +474,101 @@ fn bom_detector_handles_overlapping_raw_byte_prefixes(
     assert!(found, "expected BOM in chunks {chunks:02X?}");
 }
 
+/// Non-data HTML text elements (`title`, `textarea`, `style`, `script`,
+/// `iframe`, `xmp`, `noembed`, `noframes`) whose start tag ends in
+/// `before_attribute_value_state` (`attr=>` or `attr= >`) are refused across
+/// all chunk boundaries, including silent `</>` drops and duplicate attributes
+/// where only the last ends in `=` (#4514).
+#[rstest]
+#[case::xmp("xmp")]
+#[case::title("title")]
+#[case::textarea("textarea")]
+#[case::style("style")]
+#[case::script("script")]
+#[case::iframe("iframe")]
+#[case::noembed("noembed")]
+#[case::noframes("noframes")]
+fn a_pass_refuses_non_data_text_elements_ending_in_equals_across_chunk_splits(#[case] tag: &str) {
+    let variants = [
+        page("", &format!("<{tag} f=>d")),
+        page("", &format!("<{tag} f=></>d</{tag}>")),
+        page("", &format!("<{tag} f= \t\n><b>x</b></{tag}>")),
+        page("", &format!("<{tag} a=\"1\" a=>d</{tag}>")),
+    ];
+    for html in variants {
+        let eq_at = html.rfind('=').expect("variant contains trailing `=`");
+        let gt_at = html[eq_at..]
+            .find('>')
+            .map(|offset| eq_at + offset)
+            .expect("variant closes start tag with `>`");
+        assert!(CHUNKS.read(&html, &[]).is_none(), "whole: {html:?}");
+        for cuts in [
+            vec![eq_at],
+            vec![eq_at + 1],
+            vec![gt_at],
+            vec![eq_at + 1, gt_at],
+            vec![eq_at + 1, eq_at + 1, gt_at],
+        ] {
+            assert!(
+                CHUNKS.read(&html, &cuts).is_none(),
+                "cuts {cuts:?} on {html:?}"
+            );
+        }
+    }
+}
+
+/// Non-data HTML text elements with boolean attributes (with or without
+/// trailing whitespace) or quoted empty values continue to stream and match
+/// `html5ever` across chunk splits (#4514).
+#[rstest]
+#[case::xmp("xmp")]
+#[case::title("title")]
+#[case::textarea("textarea")]
+#[case::style("style")]
+#[case::script("script")]
+#[case::iframe("iframe")]
+#[case::noembed("noembed")]
+#[case::noframes("noframes")]
+fn a_pass_streams_non_data_text_elements_with_boolean_or_quoted_empty_attrs(#[case] tag: &str) {
+    let variants = [
+        page("", &format!("<{tag} flag>a => b</{tag}><a href=/ok>ok</a>")),
+        page(
+            "",
+            &format!("<{tag} flag ><b>raw</b></{tag}><a href=/ok>ok</a>"),
+        ),
+        page(
+            "",
+            &format!("<{tag} a=\"\"><b>raw</b></{tag}><a href=/ok>ok</a>"),
+        ),
+    ];
+    for html in variants {
+        let whole = CHUNKS
+            .read(&html, &[])
+            .unwrap_or_else(|| panic!("expected streaming acceptance for {html:?}"));
+        let gt_at = html
+            .find(&format!("<{tag}"))
+            .and_then(|start| html[start..].find('>').map(|offset| start + offset))
+            .expect("variant contains start tag closing `>`");
+        for cuts in [vec![gt_at - 1], vec![gt_at], vec![gt_at - 1, gt_at]] {
+            assert_eq!(
+                CHUNKS.read(&html, &cuts),
+                Some(whole.clone()),
+                "chunk cuts {cuts:?} diverged on {html:?}"
+            );
+        }
+        for (at, (&selector, streamed_matches)) in SELECTORS.iter().zip(&whole).enumerate() {
+            let mut expected = on_the_tree(&html, selector);
+            if at % 2 == 1 {
+                expected.truncate(1);
+            }
+            assert_eq!(
+                streamed_matches, &expected,
+                "selector `{selector}` diverged on {html:?}"
+            );
+        }
+    }
+}
+
 // Replay all committed seeds and past crashers for the streaming HTML
 // differential fuzz target (ADR 0067; spec #4191 / #4228).
 goodfetch_test_support::fuzz_replay!(crate::fuzz_stream_differential, "fuzz/stream_differential");
@@ -543,6 +651,8 @@ fn adversarial_fragment() -> impl Strategy<Value = &'static str> {
         "<svg><p>breakout</p></svg>",
         "<math><mi>x</mi></math>",
         "<xmp><a href=/p/xmp>raw</a></xmp>",
+        "<xmp f=>d",
+        "<script a=></>x</script>",
         "<iframe><a href=/p/if>raw</a></iframe>",
         "<plaintext><a href=/p/pt>plain",
         "<style>.a { content: '</div>'; }</style>",

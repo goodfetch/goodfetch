@@ -439,6 +439,7 @@ fn run_spill_tier(
         SharedBudget::new(budget_bytes),
         move || acknowledged.load(Ordering::SeqCst),
         &metrics,
+        Entropy::seeded(1),
     );
     invariants
         .fill_memory(&connection)

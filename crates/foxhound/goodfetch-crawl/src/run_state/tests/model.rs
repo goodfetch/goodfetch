@@ -1326,7 +1326,11 @@ impl Subject {
                     intake,
                     recorder: None,
                 },
-                (keys.clone(), Clock::paused(start_time)),
+                (
+                    keys.clone(),
+                    Clock::paused(start_time),
+                    Entropy::seeded(seed),
+                ),
                 &metrics,
             );
             if resumed {

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::heap;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_frontier::{
@@ -86,10 +87,16 @@ fn a_hundred_thousand_seed_sites_keep_the_run_states_heap_within_its_budget() {
     let commits = Arc::new(AtomicU64::new(0));
     let before = heap::live().unwrap();
     let acknowledged = Arc::clone(&commits);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "integration test uses deterministic Entropy::seeded from TestEnv (ADR 0059)"
+    )]
+    let entropy = Entropy::seeded(env.seed());
     invariants.hold_unwritten(
         SharedBudget::new(BUDGET),
         move || acknowledged.load(Ordering::Relaxed),
         &Metrics::none(),
+        entropy,
     );
     let mut connection = run_file(&env);
     invariants.fill_memory(&connection).unwrap();

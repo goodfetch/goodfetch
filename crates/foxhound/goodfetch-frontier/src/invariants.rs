@@ -17,6 +17,7 @@ use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
 use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
@@ -388,7 +389,8 @@ impl Invariants {
     /// Holds, from now on, the visits the Run's writer has not committed
     /// (#2168), against `committed`, how many commits it acknowledged, and
     /// keeps those it wrote within `budget`, less what the Run state's
-    /// pending work items hold (#2169), measured on `metrics`: a Run whose
+    /// pending work items hold (#2169), measured on `metrics`, keying its
+    /// in-memory hash tables from `entropy` (ADR 0059, #4481): a Run whose
     /// writer batches its writes holds them, so a redirect hop is judged on
     /// a reader. Once is enough; a second call changes nothing.
     pub fn hold_unwritten(
@@ -396,9 +398,16 @@ impl Invariants {
         budget: SharedBudget,
         committed: impl Fn() -> u64 + Send + Sync + 'static,
         metrics: &Metrics,
+        entropy: Entropy,
     ) -> &UnwrittenVisits {
         self.unwritten.get_or_init(|| {
-            UnwrittenVisits::owned(budget, committed, metrics, self.owner.state_owner())
+            UnwrittenVisits::owned(
+                budget,
+                committed,
+                metrics,
+                self.owner.state_owner(),
+                entropy,
+            )
         })
     }
 

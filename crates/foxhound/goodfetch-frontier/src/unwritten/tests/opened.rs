@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use goodfetch_counted_work::Row;
+use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use rusqlite::Connection;
 use url::Url;
@@ -69,6 +70,7 @@ fn opened(file: &RunFile, commits: &Arc<AtomicU64>, metrics: &Metrics, open: boo
         SharedBudget::new(1 << 20),
         move || commits.load(Ordering::SeqCst),
         metrics,
+        Entropy::seeded(1),
     );
     if open {
         invariants.fill_memory(&file.reader).unwrap();

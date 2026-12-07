@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod, NotAddedReason, PathBudget};
@@ -78,6 +79,7 @@ fn within(budget: u64, commits: &Arc<AtomicU64>) -> Invariants {
         SharedBudget::new(budget),
         move || commits.load(Ordering::SeqCst),
         &Metrics::none(),
+        Entropy::seeded(1),
     );
     invariants
 }
@@ -549,6 +551,7 @@ fn bounded(bounds: Bounds, commits: &Arc<AtomicU64>) -> Invariants {
         SharedBudget::new(1 << 20),
         move || commits.load(Ordering::SeqCst),
         &Metrics::none(),
+        Entropy::seeded(1),
     );
     invariants
 }
@@ -842,6 +845,7 @@ fn scoped(strategy: scope::Strategy, budget: u64, commits: &Arc<AtomicU64>) -> I
         SharedBudget::new(budget),
         move || commits.load(Ordering::SeqCst),
         &Metrics::none(),
+        Entropy::seeded(1),
     );
     invariants
 }
@@ -1045,6 +1049,99 @@ fn a_seed_the_file_never_holds_never_joins_memory() {
         ),
         (Some(false), Some(false))
     );
+}
+
+/// Collects the `SwissTable` bucket order of `count` learned identities written
+/// into an [`UnwrittenVisits`] instance seeded from `entropy`.
+fn learned_placement(entropy: Entropy, count: usize) -> Vec<String> {
+    let commits = Arc::new(AtomicU64::new(0));
+    let invariants = Invariants::new(Scope::default(), Bounds::default()).unwrap();
+    let unwritten = invariants.hold_unwritten(
+        SharedBudget::new(1 << 20),
+        move || commits.load(Ordering::SeqCst),
+        &Metrics::none(),
+        entropy,
+    );
+    {
+        let mut holding = unwritten.lock();
+        for index in 0..count {
+            let plain = format!("http://shop.test/item/{index}?utm=1");
+            let learned = format!("http://shop.test/item/{index}");
+            holding.written(&plain, Some((&learned, 1)), &index.to_string());
+        }
+    }
+    let holding = unwritten.lock();
+    holding
+        .held
+        .entries
+        .every_learned()
+        .map(|(_, identity, _)| identity.to_owned())
+        .collect()
+}
+
+/// Two [`UnwrittenVisits`] instances seeded with the same [`Entropy::seeded`]
+/// seed place identities in identical `SwissTable` buckets, while two instances
+/// seeded from OS entropy ([`Entropy::from_os`]) or different seeds choose
+/// distinct per-instance keys and bucket placements (#4481).
+#[test]
+fn unwritten_visits_hasher_is_deterministic_when_seeded_and_distinct_from_os() {
+    const COUNT: usize = 64;
+    let seeded_a = learned_placement(Entropy::seeded(1), COUNT);
+    let seeded_b = learned_placement(Entropy::seeded(1), COUNT);
+    let seeded_other = learned_placement(Entropy::seeded(2), COUNT);
+    let os_a = learned_placement(Entropy::from_os().unwrap(), COUNT);
+    let os_b = learned_placement(Entropy::from_os().unwrap(), COUNT);
+
+    assert_eq!(seeded_a.len(), COUNT);
+    assert_eq!(
+        seeded_a, seeded_b,
+        "identical Entropy::seeded(1) must produce identical SwissTable placement"
+    );
+    assert_ne!(
+        seeded_a, seeded_other,
+        "different Entropy seeds must produce distinct SwissTable placement"
+    );
+    assert_ne!(
+        os_a, os_b,
+        "independent Entropy::from_os() instances must randomize hash keys"
+    );
+}
+
+/// Under a tight budget that forces repeated evictions and `SwissTable`
+/// tombstones/rehashes, two [`UnwrittenVisits`] instances seeded with
+/// [`Entropy::seeded(1)`] report identical byte footprints after every batch
+/// (#4481).
+#[test]
+fn unwritten_visits_spill_and_evict_bytes_are_deterministic_when_seeded() {
+    fn trace_spill(seed: u64) -> Vec<u64> {
+        let commits = Arc::new(AtomicU64::new(0));
+        let invariants = Invariants::new(Scope::default(), Bounds::default()).unwrap();
+        let acknowledged = Arc::clone(&commits);
+        let unwritten = invariants.hold_unwritten(
+            SharedBudget::new(64 * 1024),
+            move || acknowledged.load(Ordering::SeqCst),
+            &Metrics::none(),
+            Entropy::seeded(seed),
+        );
+        let mut trace = Vec::new();
+        for batch in 0..20_u64 {
+            {
+                let mut holding = unwritten.lock();
+                for offset in 0..200_u64 {
+                    let item = batch * 200 + offset;
+                    let url = format!("https://shop.test/aisle-{}/item-{item}", item % 64);
+                    holding.written(&url, None, &item.to_string());
+                }
+            }
+            commits.fetch_add(1, Ordering::SeqCst);
+            trace.push(unwritten.bytes());
+        }
+        trace
+    }
+
+    let first = trace_spill(1);
+    let second = trace_spill(1);
+    assert_eq!(first, second);
 }
 
 mod learned;

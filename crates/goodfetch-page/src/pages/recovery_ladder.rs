@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 
 use super::{Pages, arrival, in_call};
 use crate::browser_fetch;
-use crate::cdp::driver::Arrived;
+use crate::cdp::driver::{Arrived, ArrivedDocument};
 use crate::page_navigation::{self, Destination};
 use crate::recovery;
 use crate::sessions::{EngineWork, OpenPage, PageEvent};
@@ -709,8 +709,15 @@ impl Pages {
                     request_id: format!("recovery-{}", page_id.0),
                     redirect_chain: Vec::new(),
                 };
+                let loader =
+                    page.owner
+                        .events()
+                        .document()
+                        .and_then(|(loader, doc_response, _)| {
+                            (doc_response.url == response.url).then_some(loader)
+                        });
                 return self
-                    .detect_and_judge_recovered(page, page_id, destination, response, false)
+                    .detect_and_judge_recovered(page, page_id, destination, response, loader, false)
                     .await;
             }
             destination
@@ -740,21 +747,28 @@ impl Pages {
                     RejudgeError::StepFailed(error.to_string())
                 }
             })?;
-        let response = match events {
+        let arrived = match events {
             Some(events) => arrival::arrived(page_id, arrived, events).await,
             None => match arrived {
-                Arrived::Document(response) => response.map(|response| *response),
+                Arrived::Document(doc) => doc.map(|doc| *doc),
                 Arrived::Download { .. } => None,
             },
         };
-        let Some(response) = response else {
+        let Some(ArrivedDocument { response, loader }) = arrived else {
             return Ok(Navigated { response: None });
         };
         if let Ok(page_events) = self.events(page_id) {
             page_events.judged(&response.request_id);
         }
-        self.detect_and_judge_recovered(page, page_id, reload_target, response, read_encoding)
-            .await
+        self.detect_and_judge_recovered(
+            page,
+            page_id,
+            reload_target,
+            response,
+            loader,
+            read_encoding,
+        )
+        .await
     }
 
     async fn detect_and_judge_recovered(
@@ -763,16 +777,27 @@ impl Pages {
         page_id: &PageId,
         destination: Destination<'_>,
         mut response: PageResponse,
+        loader: Option<String>,
         read_encoding: bool,
     ) -> Result<Navigated, RejudgeError> {
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let consent = if crate::interception::ConsentHandling::of(&page.run.identity)
+            == crate::interception::ConsentHandling::Off
+        {
+            recovery::ConsentCheck::Off
+        } else {
+            let (_, wait_limit) = page.action_timeout;
+            recovery::ConsentCheck::On {
+                loader: loader.as_deref(),
+                wait_limit,
+            }
+        };
         let mut detected = Box::pin(recovery::detect(
             &judging,
             &response,
             recovery::DetectionPlan {
                 markers: &[],
-                check_consent: crate::interception::ConsentHandling::of(&page.run.identity)
-                    != crate::interception::ConsentHandling::Off,
+                consent,
                 read_encoding,
             },
         ))
@@ -782,7 +807,10 @@ impl Pages {
             response.encoding = detected.take_encoding();
         }
         if detected.consent_detected() {
-            page.owner.consent_walls().detected();
+            match loader.as_deref() {
+                Some(loader) => page.owner.consent_walls().detected_for(loader),
+                None => page.owner.consent_walls().detected(),
+            }
         }
         match Box::pin(recovery::judge_with_read(&judging, &response, detected)).await {
             Ok(()) => Ok(Navigated {

@@ -54,18 +54,47 @@ impl Frames {
         self.parents.insert(child.clone(), parent.clone());
     }
 
-    /// `frame` of `session` holds a new document, the load `loader`, whose
-    /// guard world is `context`.
+    /// Records that `frame` of `session` committed `loader`, dropping any
+    /// prior document's guard world when `loader` differs from the current
+    /// one so late events and slower `begin` tasks cannot act on a stale load.
+    pub(super) fn navigated(&mut self, session: &TargetSession, frame: &str, loader: &str) {
+        let key = (session.clone(), frame.to_owned());
+        if self.loaders.get(&key).map(String::as_str) != Some(loader) {
+            self.contexts.remove(&key);
+            self.loaders.insert(key, loader.to_owned());
+        }
+    }
+
+    /// Associates guard world `context` with `frame` of `session` for `loader`
+    /// only when `loader` is still the frame's current committed load; returns
+    /// `false` when a newer navigation already replaced it.
     pub(super) fn document(
         &mut self,
         session: &TargetSession,
-        frame: FrameId,
+        frame: &str,
         context: ExecutionContextId,
-        loader: LoaderId,
-    ) {
-        self.contexts
-            .insert((session.clone(), frame.clone()), context);
-        self.loaders.insert((session.clone(), frame), loader);
+        loader: &str,
+    ) -> bool {
+        let key = (session.clone(), frame.to_owned());
+        if self.loaders.get(&key).map(String::as_str) != Some(loader) {
+            return false;
+        }
+        self.contexts.insert(key, context);
+        true
+    }
+
+    /// Whether `frame` of `session` still holds `loader` with guard world
+    /// `context`.
+    pub(super) fn is_current(
+        &self,
+        session: &TargetSession,
+        frame: &str,
+        context: ExecutionContextId,
+        loader: &str,
+    ) -> bool {
+        let key = (session.clone(), frame.to_owned());
+        self.contexts.get(&key) == Some(&context)
+            && self.loaders.get(&key).map(String::as_str) == Some(loader)
     }
 
     /// The browser's ID of the load of `frame`'s current document.

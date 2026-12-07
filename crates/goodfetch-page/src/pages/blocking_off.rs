@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 
 use super::arrival::{arrived, judging};
 use super::blocked::blocked;
-use super::{DetectedNavigation, Pages};
+use super::{ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
+use crate::cdp::driver::ArrivedDocument;
 use crate::interception::{self, Lists};
 use crate::page_navigation::{self, Destination, NavigationArrived};
 use crate::recovery;
@@ -51,8 +52,8 @@ pub(super) struct FirstLoad<'a> {
     /// Whether the Filter lists blocked a request of its navigation.
     pub(super) touched: bool,
     /// Whether the Consent prompt runner's first pass found a prompt on the
-    /// first load's document.
-    pub(super) consent_detected: bool,
+    /// first load's document, with its committed `loaderId` when known.
+    pub(super) consent_observed: ConsentObserved,
 }
 
 impl Pages {
@@ -68,7 +69,7 @@ impl Pages {
         page: &OpenPage,
         first: FirstLoad<'_>,
         events: &Events,
-    ) -> Result<(Navigated, bool), CallError> {
+    ) -> Result<(Navigated, ConsentObserved), CallError> {
         let FirstLoad {
             response,
             judged,
@@ -105,7 +106,7 @@ impl Pages {
             Navigated {
                 response: Some(first.response),
             },
-            first.consent_detected,
+            first.consent_observed,
         ))
     }
 
@@ -123,7 +124,7 @@ impl Pages {
         first: &FirstLoad<'_>,
         reason: Reason,
         events: &Events,
-    ) -> Result<(Navigated, bool), CallError> {
+    ) -> Result<(Navigated, ConsentObserved), CallError> {
         let again = match first.destination {
             Destination::Url(url) => Destination::Url(url),
             Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
@@ -161,8 +162,8 @@ impl Pages {
         };
         self.retried(page_id, page, &first.response.url, reason, passed)
             .await;
-        let Some((response, judged, block, consent_detected)) = loaded? else {
-            return Ok((Navigated { response: None }, false));
+        let Some((response, judged, block, consent_observed)) = loaded? else {
+            return Ok((Navigated { response: None }, ConsentObserved::None));
         };
         judged?;
         if let Some(block) = block {
@@ -176,7 +177,7 @@ impl Pages {
             Navigated {
                 response: Some(response),
             },
-            consent_detected,
+            consent_observed,
         ))
     }
 
@@ -191,25 +192,43 @@ impl Pages {
         again: Destination<'_>,
         navigated: NavigationArrived,
         events: &Events,
-    ) -> Result<Option<(PageResponse, Result<(), CallError>, Option<Block>, bool)>, CallError> {
+    ) -> Result<
+        Option<(
+            PageResponse,
+            Result<(), CallError>,
+            Option<Block>,
+            ConsentObserved,
+        )>,
+        CallError,
+    > {
         let NavigationArrived {
             arrived: landed,
             read_encoding,
         } = navigated;
-        let Some(mut response) = arrived(page_id, landed, events).await else {
+        let Some(ArrivedDocument {
+            mut response,
+            loader,
+        }) = arrived(page_id, landed, events).await
+        else {
             return Ok(None);
         };
         self.events(page_id)?.judged(&response.request_id);
         let judging_ctx = judging(page, page_id, again, self.blocks.as_ref());
         let DetectedNavigation {
             block,
-            consent_detected,
+            consent_observed,
             read,
         } = self
-            .detect_navigation(page, &judging_ctx, &mut response, read_encoding)
+            .detect_navigation(
+                page,
+                &judging_ctx,
+                &mut response,
+                loader.as_deref(),
+                read_encoding,
+            )
             .await?;
         let judged = recovery::judge_with_read(&judging_ctx, &response, read).await;
-        Ok(Some((response, judged, block, consent_detected)))
+        Ok(Some((response, judged, block, consent_observed)))
     }
 
     /// Records in Provenance that the page `page_id`'s document at `url`

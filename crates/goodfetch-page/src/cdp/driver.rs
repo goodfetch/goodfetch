@@ -88,7 +88,7 @@ pub(crate) use self::carry::{CookieOp, Origins};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
 pub(crate) use self::gestures::GestureWatch;
 use self::hidden_pages::HiddenPages;
-pub(crate) use self::navigation::{Arrived, browser_id, hop_id};
+pub(crate) use self::navigation::{Arrived, ArrivedDocument, browser_id, hop_id};
 use self::page_reader::PageReader;
 use self::permit_waits::PermitWaits;
 use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};

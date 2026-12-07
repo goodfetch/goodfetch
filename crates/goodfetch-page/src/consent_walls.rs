@@ -7,7 +7,7 @@
 //! the guard and its owner. A domain's approval and the waits are tested
 //! without a browser.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,13 +67,57 @@ enum FirstPass {
     Settled,
 }
 
+/// How many superseded main-frame loaders [`Page`] remembers so late events
+/// or `wait_started` calls for a document that already navigated away never
+/// stall or clobber a newer document.
+const PAST_LOADERS_LIMIT: usize = 64;
+
 /// What the page's runner left for its next call: its main document's
-/// wall, and where its first pass there stands.
+/// wall, its `loaderId`, whether `consent::begin` completed `START` for that
+/// document, and where its first pass there stands.
 #[derive(Default)]
 struct Page {
+    /// Whether the main-session Consent prompt runner listener is active on
+    /// this page. Preserved across [`Walls::new_document`] (spare-page
+    /// release), cleared by [`Walls::close`].
+    runner_active: bool,
+    /// Browser `loaderId` of the main-frame document this state describes.
+    loader: Option<String>,
+    /// Whether `consent::begin` has finished its `START` attempt for `loader`.
+    started: bool,
+    /// Superseded main-frame loaders, oldest first, capped at
+    /// [`PAST_LOADERS_LIMIT`].
+    past_loaders: VecDeque<String>,
     wall: Option<Wall>,
     ask_domain: Option<String>,
     pass: Option<FirstPass>,
+}
+
+impl Page {
+    fn remember_past(&mut self, previous: String) {
+        self.past_loaders.retain(|seen| seen != &previous);
+        if self.past_loaders.len() == PAST_LOADERS_LIMIT {
+            self.past_loaders.pop_front();
+        }
+        self.past_loaders.push_back(previous);
+    }
+
+    fn advance_to(&mut self, loader: &str, pass: Option<FirstPass>) {
+        if let Some(previous) = self.loader.replace(loader.to_owned()) {
+            self.remember_past(previous);
+        }
+        self.past_loaders.retain(|seen| seen != loader);
+        self.started = false;
+        self.wall = None;
+        self.ask_domain = None;
+        self.pass = pass;
+    }
+
+    fn is_start_settled(&self, loader: &str) -> bool {
+        !self.runner_active
+            || (self.loader.as_deref() == Some(loader) && self.started)
+            || self.past_loaders.iter().any(|seen| seen == loader)
+    }
 }
 
 /// The wall a page's runner left for its next call, and the first pass
@@ -84,22 +128,61 @@ pub(crate) struct Walls(Arc<Shared>);
 #[derive(Default)]
 struct Shared {
     page: Mutex<Page>,
-    /// Woken whenever a first pass ends or a document goes.
+    /// Woken whenever a first pass ends, `START` completes, a document goes,
+    /// or the runner detaches.
     changed: Notify,
 }
 
 impl Walls {
-    /// The page shows `wall`.
+    /// Marks that a live main-session Consent prompt runner listener is active
+    /// on this page, so [`Self::wait_started`] waits for `START` before a
+    /// navigation's composed detection read runs.
+    pub(crate) fn attach_runner(&self) {
+        self.lock().runner_active = true;
+    }
+
+    /// The page or its runner listener ended permanently: clears all pending
+    /// state, detaches the runner, and wakes every waiter.
+    pub(crate) fn close(&self) {
+        let mut page = self.lock();
+        page.runner_active = false;
+        if let Some(previous) = page.loader.take() {
+            page.remember_past(previous);
+        }
+        page.started = false;
+        page.wall = None;
+        page.ask_domain = None;
+        page.pass = None;
+        drop(page);
+        self.0.changed.notify_waiters();
+    }
+
+    /// The page shows `wall`, unless a newer main-frame loader already
+    /// replaced `wall.loader`.
     pub(crate) fn put(&self, wall: Wall) {
-        self.lock().wall = Some(wall);
+        let mut page = self.lock();
+        if page
+            .loader
+            .as_deref()
+            .is_none_or(|current| current == wall.loader)
+        {
+            page.wall = Some(wall);
+        }
     }
 
     /// The page shows `wall` under `consent.on_wall: ask` on `domain`: raises
-    /// a Human pause naming `domain` (ADR 0048; ticket #2380).
+    /// a Human pause naming `domain` (ADR 0048; ticket #2380), unless a newer
+    /// main-frame loader already replaced `wall.loader`.
     pub(crate) fn put_ask(&self, wall: Wall, domain: String) {
         let mut page = self.lock();
-        page.wall = Some(wall);
-        page.ask_domain = Some(domain);
+        if page
+            .loader
+            .as_deref()
+            .is_none_or(|current| current == wall.loader)
+        {
+            page.wall = Some(wall);
+            page.ask_domain = Some(domain);
+        }
     }
 
     /// Takes the domain and wall pending a `consent.on_wall: ask` Human pause,
@@ -118,22 +201,108 @@ impl Walls {
         self.lock().wall.take()
     }
 
-    /// The page's main frame holds a new document: the last one's wall and
-    /// first pass go.
+    /// Clears per-document wall and first-pass state (e.g. when releasing a
+    /// reused page into the spare pool) while keeping runner attachment so the
+    /// next request still orders its detection read after `START`.
     pub(crate) fn new_document(&self) {
-        *self.lock() = Page::default();
+        let mut page = self.lock();
+        page.loader = None;
+        page.past_loaders.clear();
+        page.started = false;
+        page.wall = None;
+        page.ask_domain = None;
+        page.pass = None;
+        drop(page);
         self.0.changed.notify_waiters();
     }
 
+    /// The page's main frame committed `loader`: clears the previous
+    /// document's wall and first pass when `loader` differs from the current
+    /// one, and leaves state intact when a late or duplicate event names the
+    /// same `loader` (#4553).
+    pub(crate) fn navigated(&self, loader: &str) {
+        let mut page = self.lock();
+        if page.loader.as_deref() == Some(loader) {
+            return;
+        }
+        page.advance_to(loader, None);
+        drop(page);
+        self.0.changed.notify_waiters();
+    }
+
+    /// Records that `consent::begin` finished its `START` attempt for `loader`
+    /// (whether it started, found no bundle, failed, or was cancelled), waking
+    /// any caller awaiting [`Self::wait_started`] for `loader`.
+    pub(crate) fn runner_started(&self, loader: &str) {
+        let mut page = self.lock();
+        if page.loader.as_deref() == Some(loader) {
+            page.started = true;
+            drop(page);
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    /// Waits, at most `limit` on `clock`, until `consent::begin` has completed
+    /// its `START` attempt for `loader`, `loader` was superseded by a newer
+    /// navigation, or no runner is active on this page (#4553).
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: it only waits.
+    pub(crate) async fn wait_started(&self, loader: &str, limit: Duration, clock: Clock) -> bool {
+        if self.lock().is_start_settled(loader) {
+            return true;
+        }
+        let end = clock.now() + limit;
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.lock().is_start_settled(loader) {
+                return true;
+            }
+            tokio::select! {
+                () = changed => {}
+                () = clock.sleep_until(end) => return self.lock().is_start_settled(loader),
+            }
+        }
+    }
+
     /// The runner's first pass on the page's main document found a prompt,
-    /// unless it ended already.
+    /// unless it ended already (used only when no committed loader ID is
+    /// known).
     pub(crate) fn detected(&self) {
         self.lock().pass.get_or_insert(FirstPass::Detected);
     }
 
-    /// The runner's first pass on the page's main document ended.
-    pub(crate) fn settled(&self) {
-        self.lock().pass = Some(FirstPass::Settled);
+    /// The runner's first pass on `loader` found a prompt, unless that loader
+    /// already settled or was superseded by a newer main-frame navigation. If
+    /// `loader` has not yet been reported via [`Self::navigated`], advances
+    /// current state to `loader` so a late [`Self::navigated`] for the same
+    /// document does not wipe `pass` (#4553).
+    pub(crate) fn detected_for(&self, loader: &str) {
+        let mut page = self.lock();
+        if page.loader.as_deref() == Some(loader) {
+            page.pass.get_or_insert(FirstPass::Detected);
+            return;
+        }
+        if page.past_loaders.iter().any(|seen| seen == loader) {
+            return;
+        }
+        page.advance_to(loader, Some(FirstPass::Detected));
+        drop(page);
+        self.0.changed.notify_waiters();
+    }
+
+    /// The runner's first pass on `loader` ended; ignored if `loader` is no
+    /// longer the main frame's current document.
+    pub(crate) fn settled_for(&self, loader: &str) {
+        let mut page = self.lock();
+        if page.loader.as_deref() != Some(loader) {
+            return;
+        }
+        page.pass = Some(FirstPass::Settled);
+        drop(page);
         self.0.changed.notify_waiters();
     }
 

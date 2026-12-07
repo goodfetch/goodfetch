@@ -3,23 +3,23 @@
 //! call's events; and the Page check's judgement of that document.
 
 use goodfetch_engine::events::Events;
-use goodfetch_protocol::page::{PAGE_DOWNLOAD, PageDownload, PageId, PageResponse};
+use goodfetch_protocol::page::{PAGE_DOWNLOAD, PageDownload, PageId};
 
-use crate::cdp::driver::Arrived;
+use crate::cdp::driver::{Arrived, ArrivedDocument};
 use crate::page_navigation::Destination;
 use crate::recovery::Judging;
 use crate::sessions::OpenPage;
 
-/// The document's response a navigation of the page `page_id` arrived at;
-/// none for a document without one, and for a download, which is published
-/// on `events`.
+/// The document a navigation of the page `page_id` arrived at (response and
+/// committed `loaderId`); none for a document without one, and for a download,
+/// which is published on `events`.
 pub(super) async fn arrived(
     page_id: &PageId,
     arrived: Arrived,
     events: &Events,
-) -> Option<PageResponse> {
+) -> Option<ArrivedDocument> {
     match arrived {
-        Arrived::Document(response) => response.map(|response| *response),
+        Arrived::Document(doc) => doc.map(|doc| *doc),
         Arrived::Download {
             url,
             suggested_filename,

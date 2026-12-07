@@ -1793,4 +1793,41 @@ tests in `` modules: skipped, empty pattern ignored\n";
             "unset override without sitemap.xml must not set prebuilt: {with_unset_missing:?}"
         );
     }
+
+    #[test]
+    fn pytest_empty_suite_receipt_parses_as_zero_tests_without_zero_tests_executed_violation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let receipt = format!("{}\n", listing::PYTEST_EMPTY_RECEIPT);
+        let listings_dir = root.join("listings");
+        std::fs::create_dir_all(&listings_dir).unwrap();
+        std::fs::write(listings_dir.join("pytest.txt"), &receipt).unwrap();
+
+        let args = Arguments {
+            step: "quick".to_owned(),
+            members: Vec::new(),
+            evidence_dirs: vec![root.join("ev")],
+            listings_dir: Some(listings_dir),
+            nextest_listing: None,
+            vitest_listing: None,
+            playwright_listing: None,
+            pytest_listing: None,
+            summary_file: None,
+        };
+        let mut env = Environment::of(&[]);
+        env.root = root.to_path_buf();
+        let bytes = load_listing_bytes(Runner::Pytest, &args, &env, &BTreeMap::new(), None)
+            .unwrap()
+            .expect("pytest.txt receipt must load");
+        let listed = parse_expected_listing(Runner::Pytest, root, &bytes).unwrap();
+        let names: Vec<&str> = listed.iter().map(|t| t.test.as_str()).collect();
+        assert!(
+            names.is_empty(),
+            "pytest empty-suite receipt must parse as zero expected tests: {names:?}"
+        );
+
+        let report = compare_inventory("quick", None, &BTreeMap::new(), &BTreeMap::new());
+        assert!(!report.has_violations(), "{report:?}");
+        assert_eq!(report.zero_tests_count, 0, "{report:?}");
+    }
 }

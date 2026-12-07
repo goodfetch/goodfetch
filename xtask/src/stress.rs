@@ -26,6 +26,10 @@
 //! - **listings**: saves the head's four listings for later changes' bases.
 //!
 //! A test's count is never lowered and nothing skips the run.
+//!
+//! Size: stress selection, base-listing validation/atomic persistence, and the
+//! `xtask stress` CLI form one cohesive command workflow (deleted-test Floor
+//! judging already lives in `stress/deleted.rs`).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
@@ -523,12 +527,16 @@ fn base_listings(
             Some(file) if file.is_file() => {
                 let output =
                     std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-                output::error(&format!(
-                    "{}: the base's listing is the one saved in {}",
-                    runner.name(),
-                    file.display()
-                ));
-                listings.insert(runner, ids(runner, root, &output)?);
+                if let Some(parsed) = parse_saved_listing(runner, root, &file, &output)? {
+                    output::error(&format!(
+                        "{}: the base's listing is the one saved in {}",
+                        runner.name(),
+                        file.display()
+                    ));
+                    listings.insert(runner, parsed);
+                } else {
+                    missing.push(runner);
+                }
             }
             _ => missing.push(runner),
         }
@@ -557,6 +565,11 @@ fn base_listings(
                                 let raw_output =
                                     runners.checkout_output(runner, checkout_path, target_dir)?;
                                 let ids = ids(runner, checkout_path, &raw_output)?;
+                                let raw_output = if runner == Runner::Pytest && ids.is_empty() {
+                                    pytest_empty_receipt_bytes()
+                                } else {
+                                    raw_output
+                                };
                                 Ok(ListedRunner {
                                     runner,
                                     raw_output,
@@ -587,6 +600,71 @@ fn base_listings(
     Ok(listings)
 }
 
+fn pytest_empty_receipt_bytes() -> Vec<u8> {
+    format!("{}\n", listing::PYTEST_EMPTY_RECEIPT).into_bytes()
+}
+
+/// Parses a saved base listing file, rejecting 0-byte or unreceipted empty
+/// `pytest.txt` files (`Ok(None)`) so `base_listings` falls back to listing
+/// the base from a checkout rather than silently hiding deleted Python tests
+/// (`R-6c`, `#4526`).
+fn parse_saved_listing(
+    runner: Runner,
+    root: &Path,
+    file: &Path,
+    output: &[u8],
+) -> Result<Option<BTreeSet<TestId>>> {
+    if runner == Runner::Pytest {
+        if output.is_empty() || output.iter().all(u8::is_ascii_whitespace) {
+            output::error(&format!(
+                "pytest: ignoring empty saved listing {}; listing base from a checkout",
+                file.display()
+            ));
+            return Ok(None);
+        }
+        let parsed = ids(runner, root, output)?;
+        if parsed.is_empty() && !listing::is_pytest_empty_receipt(output) {
+            output::error(&format!(
+                "pytest: ignoring saved listing {} with no tests and no empty-suite receipt; listing base from a checkout",
+                file.display()
+            ));
+            return Ok(None);
+        }
+        return Ok(Some(parsed));
+    }
+    Ok(Some(ids(runner, root, output)?))
+}
+
+/// Validates a runner's listing output before persistence and normalizes an
+/// empty `pytest` collection to [`listing::PYTEST_EMPTY_RECEIPT`] so saved
+/// `pytest.txt` is never 0-byte (`X-21`, `R-6c`, `#4526`).
+fn prepare_saved_listing(runner: Runner, root: &Path, output: Vec<u8>) -> Result<Vec<u8>> {
+    let listed = listing::parse(runner, root, &output)
+        .with_context(|| format!("validating {} listing before saving", runner.name()))?;
+    if runner == Runner::Pytest && listed.is_empty() {
+        return Ok(pytest_empty_receipt_bytes());
+    }
+    Ok(output)
+}
+
+/// Persists a single runner's validated listing atomically via a temporary
+/// file in `dir`, `sync_all`, and rename into place (`X-21`, `#4526`).
+fn write_saved_listing_atomic(dir: &Path, runner: Runner, payload: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let dest = dir.join(saved_file(runner));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("creating temporary listing in {}", dir.display()))?;
+    tmp.write_all(payload)
+        .with_context(|| format!("writing temporary listing {}", tmp.path().display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temporary listing {}", tmp.path().display()))?;
+    tmp.persist(&dest)
+        .map_err(|err| err.error)
+        .with_context(|| format!("persisting listing {}", dest.display()))?;
+    Ok(())
+}
+
 /// Best-effort atomic write-back of freshly listed base outputs into `--saved`
 /// so later runs for the same base commit skip the checkout and listing step.
 /// Failures warn via stderr and never fail a selection whose listings already
@@ -601,22 +679,15 @@ fn persist_saved_listings(dir: &Path, base: &str, listed: &[ListedRunner]) {
         return;
     }
     for item in listed {
-        let filename = saved_file(item.runner);
-        let dest = base_dir.join(filename);
-        let write_result = (|| -> Result<()> {
-            use std::io::Write as _;
-            let mut tmp = tempfile::NamedTempFile::new_in(&base_dir).with_context(|| {
-                format!("creating temporary base listing in {}", base_dir.display())
-            })?;
-            tmp.write_all(&item.raw_output).with_context(|| {
-                format!("writing temporary base listing {}", tmp.path().display())
-            })?;
-            tmp.persist(&dest)
-                .map_err(|err| err.error)
-                .with_context(|| format!("persisting base listing {}", dest.display()))?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
+        let dest = base_dir.join(saved_file(item.runner));
+        let payload: std::borrow::Cow<'_, [u8]> = if item.runner == Runner::Pytest
+            && item.raw_output.iter().all(u8::is_ascii_whitespace)
+        {
+            std::borrow::Cow::Owned(pytest_empty_receipt_bytes())
+        } else {
+            std::borrow::Cow::Borrowed(&item.raw_output)
+        };
+        if let Err(err) = write_saved_listing_atomic(&base_dir, item.runner, &payload) {
             output::error(&format!(
                 "stress: warning: could not cache {} base listing at {}: {err:#}",
                 item.runner.name(),
@@ -844,9 +915,13 @@ fn save(root: &Path, runners: &Runners<'_>, folder: &Path) -> Result<PathBuf> {
             .map(|h| h.join().expect("invariant: save listing worker panicked"))
             .collect()
     });
+    let mut validated = Vec::with_capacity(results.len());
     for (runner, output) in results {
-        let file = out.join(saved_file(runner));
-        std::fs::write(&file, output?).with_context(|| format!("writing {}", file.display()))?;
+        let payload = prepare_saved_listing(runner, root, output?)?;
+        validated.push((runner, payload));
+    }
+    for (runner, payload) in validated {
+        write_saved_listing_atomic(&out, runner, &payload)?;
     }
     Ok(out)
 }
@@ -1245,5 +1320,143 @@ reason = "Pre-existing baseline failure"
             "expected no leaked temp files after persist error in {}",
             partial_base.display()
         );
+    }
+
+    #[test]
+    fn parse_saved_listing_rejects_zero_byte_or_unreceipted_pytest_and_accepts_empty_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pytest.txt");
+
+        assert!(
+            parse_saved_listing(Runner::Pytest, dir.path(), &file, b"")
+                .unwrap()
+                .is_none(),
+            "0-byte pytest.txt must be rejected"
+        );
+        assert!(
+            parse_saved_listing(Runner::Pytest, dir.path(), &file, b"  \n\t\n")
+                .unwrap()
+                .is_none(),
+            "whitespace-only pytest.txt must be rejected"
+        );
+        assert!(
+            parse_saved_listing(
+                Runner::Pytest,
+                dir.path(),
+                &file,
+                b"tests/test_truncated.py"
+            )
+            .unwrap()
+            .is_none(),
+            "truncated pytest.txt without test IDs or empty receipt must be rejected"
+        );
+
+        let empty_receipt = format!("{}\n", listing::PYTEST_EMPTY_RECEIPT);
+        let parsed_empty =
+            parse_saved_listing(Runner::Pytest, dir.path(), &file, empty_receipt.as_bytes())
+                .unwrap()
+                .expect("positive empty-suite receipt must be accepted");
+        assert!(parsed_empty.is_empty());
+
+        let parsed_non_empty = parse_saved_listing(
+            Runner::Pytest,
+            dir.path(),
+            &file,
+            b"tests/test_smoke.py::test_ok\n",
+        )
+        .unwrap()
+        .expect("non-empty pytest listing must be accepted");
+        let parsed_names: Vec<&str> = parsed_non_empty.iter().map(TestId::as_str).collect();
+        assert_eq!(parsed_names, vec!["tests/test_smoke.py::test_ok"]);
+    }
+
+    #[test]
+    fn prepare_saved_listing_validates_runners_and_emits_pytest_empty_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Corrupt/truncated JSON fails validation before persistence.
+        assert!(prepare_saved_listing(Runner::Nextest, dir.path(), b"{".to_vec()).is_err());
+
+        // Empty pytest output (both 0-byte and exit-5 summary text) normalizes to positive receipt.
+        for raw in [b"".as_slice(), b"no tests collected in 0.01s\n".as_slice()] {
+            let prepared = prepare_saved_listing(Runner::Pytest, dir.path(), raw.to_vec()).unwrap();
+            let text = String::from_utf8(prepared).unwrap();
+            assert_eq!(text, "# goodfetch-pytest-listing-empty\n");
+            assert!(!text.contains("::"));
+        }
+
+        // Non-empty pytest output is preserved verbatim.
+        let non_empty = b"tests/test_smoke.py::test_ok\n".to_vec();
+        assert_eq!(
+            prepare_saved_listing(Runner::Pytest, dir.path(), non_empty.clone()).unwrap(),
+            non_empty
+        );
+    }
+
+    #[test]
+    fn write_saved_listing_atomic_leaves_no_zero_byte_or_truncated_file_on_write_error() {
+        // Persist error (destination blocked by a directory) leaves no leaked temp files.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir(blocked.path().join("pytest.txt")).unwrap();
+        assert!(
+            write_saved_listing_atomic(
+                blocked.path(),
+                Runner::Pytest,
+                b"tests/test_smoke.py::test_ok\n",
+            )
+            .is_err()
+        );
+        let blocked_entries: Vec<_> = std::fs::read_dir(blocked.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(blocked_entries.len(), 1, "{blocked_entries:?}");
+
+        // Write error on a read-only directory leaves neither a 0-byte target file nor truncates
+        // a pre-existing valid listing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let ro_empty = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(ro_empty.path(), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            let res = write_saved_listing_atomic(
+                ro_empty.path(),
+                Runner::Pytest,
+                b"tests/test_smoke.py::test_ok\n",
+            );
+            let _ =
+                std::fs::set_permissions(ro_empty.path(), std::fs::Permissions::from_mode(0o755));
+            if res.is_err() {
+                assert!(
+                    !ro_empty.path().join("pytest.txt").exists(),
+                    "failed atomic write must not leave a 0-byte target file behind"
+                );
+            }
+
+            let ro_existing = tempfile::tempdir().unwrap();
+            let existing = ro_existing.path().join("pytest.txt");
+            let original = b"tests/test_smoke.py::test_original\n";
+            std::fs::write(&existing, original).unwrap();
+            std::fs::set_permissions(ro_existing.path(), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            let res = write_saved_listing_atomic(
+                ro_existing.path(),
+                Runner::Pytest,
+                b"tests/test_smoke.py::test_new\n",
+            );
+            let _ = std::fs::set_permissions(
+                ro_existing.path(),
+                std::fs::Permissions::from_mode(0o755),
+            );
+            if res.is_err() {
+                assert_eq!(
+                    std::fs::read(&existing).unwrap(),
+                    original,
+                    "failed atomic write must never truncate an existing target file"
+                );
+            }
+        }
     }
 }

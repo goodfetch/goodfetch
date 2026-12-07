@@ -644,3 +644,61 @@ fn a_locked_target_leaves_its_profile_whole_without_blocking_unlocked_targets() 
         );
     }
 }
+
+/// A `>24h`-old competitor profile under `target/competitors/spider-system/release`
+/// is evicted by `--read-since` when `--leave competitors` is omitted, and
+/// preserved when `--leave competitors` is passed while sibling stale profiles
+/// are still swept (`R-3`, `#4526`).
+#[test]
+fn read_since_evicts_stale_competitor_profile_without_leave_and_preserves_it_with_leave_competitors()
+ {
+    let since = (SystemTime::now() - Duration::from_hours(6))
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+
+    // Negative control: omitting `--leave competitors` deletes the >24h-old competitor profile.
+    {
+        let workspace = Workspace::from_fixture("empty");
+        let spider = library(
+            &workspace,
+            "target/competitors/spider-system/release",
+            "spider",
+            DEAD,
+            72,
+        );
+        let outcome = sweep(&workspace, &["--read-since", &since]);
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        assert!(
+            spider.iter().all(|file| !exists(&workspace, file)),
+            "expected stale competitor profile to be evicted without --leave competitors"
+        );
+    }
+
+    // With `--leave competitors`: competitor release profile survives while sibling stale debug goes.
+    {
+        let workspace = Workspace::from_fixture("empty");
+        let spider = library(
+            &workspace,
+            "target/competitors/spider-system/release",
+            "spider",
+            DEAD,
+            72,
+        );
+        let debug = library(&workspace, "target/debug", "old", DEAD, 72);
+        let outcome = sweep(
+            &workspace,
+            &["--read-since", &since, "--leave", "competitors"],
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        assert!(
+            spider.iter().all(|file| exists(&workspace, file)),
+            "expected competitor profile to survive --leave competitors"
+        );
+        assert!(
+            debug.iter().all(|file| !exists(&workspace, file)),
+            "expected stale debug profile to still be swept"
+        );
+    }
+}

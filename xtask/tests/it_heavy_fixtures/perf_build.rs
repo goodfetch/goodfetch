@@ -1160,6 +1160,8 @@ echo "parallel built $side" >&2
             &base,
             "--bench-targets",
             "goodfetch-frontier/instructions",
+            "--mem-available-gib",
+            "128",
         ],
         &[
             ("CARGO", cargo.as_os_str()),
@@ -1220,6 +1222,8 @@ esac
             &base,
             "--bench-targets",
             "goodfetch-frontier/instructions",
+            "--mem-available-gib",
+            "128",
         ],
         &[
             ("CARGO", ff_cargo.as_os_str()),
@@ -1229,6 +1233,11 @@ esac
     let elapsed = started.elapsed();
     assert_eq!(failed.code, 2, "{}", failed.stderr);
     assert!(
+        !failed.stderr.contains("limiting concurrent build trees"),
+        "expected parallel wave under --mem-available-gib 128, got:\n{}",
+        failed.stderr
+    );
+    assert!(
         failed.stderr.contains("building the head's"),
         "expected root head failure error, got:\n{}",
         failed.stderr
@@ -1236,6 +1245,104 @@ esac
     assert!(
         elapsed < std::time::Duration::from_secs(10),
         "fail-fast sibling kill took too long ({elapsed:?}); base sleeper was not terminated"
+    );
+}
+
+/// On `>= 24` granted cores (`GOODFETCH_PERF_JOBS=24`), low available RAM
+/// (`--mem-available-gib 80`, below `40 GiB` headroom + `2 * 30 GiB`) falls
+/// back deterministically to serial 1/2 waves with full `CARGO_BUILD_JOBS=24`.
+#[cfg(unix)]
+#[test]
+fn parallel_tree_builds_fall_back_to_serial_under_low_memory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let base = workspace.commit_all();
+
+    let folder = workspace.path().join("stand-in-low-mem");
+    std::fs::create_dir_all(&folder).unwrap();
+    let active_lock = folder.join("active-lock");
+    let events_log = folder.join("events.log");
+    let jobs_log = folder.join("jobs.log");
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+case "$CARGO_TARGET_DIR" in
+  */perf-base) side=base ;;
+  *) side=head ;;
+esac
+if ! mkdir "{active_lock}" 2>/dev/null; then
+  echo "$side overlapped with another build tree under low memory" >&2
+  exit 1
+fi
+echo "$side:start" >> "{events_log}"
+echo "$side=$CARGO_BUILD_JOBS" >> "{jobs_log}"
+sleep 0.05
+echo "$side:end" >> "{events_log}"
+rmdir "{active_lock}"
+"#,
+        active_lock = active_lock.display(),
+        events_log = events_log.display(),
+        jobs_log = jobs_log.display(),
+    );
+    let cargo = folder.join("cargo-low-mem");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &base,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+            "--mem-available-gib",
+            "80",
+        ],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("24")),
+        ],
+    );
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains("limiting concurrent build trees to 1/2 (mem_available_gib=Some(80))"),
+        "expected deterministic serial fallback diagnostic, got:\n{}",
+        outcome.stderr
+    );
+    let events: Vec<String> = std::fs::read_to_string(&events_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "head:start".to_owned(),
+            "head:end".to_owned(),
+            "base:start".to_owned(),
+            "base:end".to_owned(),
+        ],
+        "head and base must run in strictly non-overlapping serial waves"
+    );
+    let jobs_recorded: std::collections::BTreeSet<String> = std::fs::read_to_string(&jobs_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        jobs_recorded,
+        std::collections::BTreeSet::from(["base=24".to_owned(), "head=24".to_owned()]),
+        "each serial 1-tree wave on 24 granted cores should receive CARGO_BUILD_JOBS=24"
     );
 }
 

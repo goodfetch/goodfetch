@@ -116,6 +116,9 @@ pub(crate) enum Command {
         /// Optional host fingerprint JSON override (for deterministic tests).
         #[arg(long, hide = true)]
         host_fingerprint: Option<String>,
+        /// Optional available host memory override in GiB (for deterministic tests).
+        #[arg(long, hide = true, value_name = "GIB")]
+        mem_available_gib: Option<u64>,
     },
     /// Under the deny: measures the base's bench targets at once, then the
     /// head's, as `build` planned, then compares them like `compare`, saving
@@ -266,6 +269,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             records,
             reference_cache,
             host_fingerprint,
+            mem_available_gib,
         } => {
             let targets = parse_bench_targets(&bench_targets);
             let fingerprint = host_fingerprint
@@ -280,6 +284,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                 records: records.as_deref(),
                 reference_cache: reference_cache.as_deref(),
                 fingerprint,
+                mem_available_gib,
             };
             measure::build(cargo, root, &options)?;
             Ok(ExitCode::SUCCESS)
@@ -599,7 +604,15 @@ fn parse_bench_targets(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bench_targets;
+    use clap::{CommandFactory as _, Parser as _};
+
+    use super::{Command, parse_bench_targets};
+
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: Command,
+    }
 
     #[test]
     fn parse_bench_targets_splits_whitespace_and_commas() {
@@ -622,5 +635,46 @@ mod tests {
             vec!["goodfetch-collie/startup", "goodfetch-dataset/heap"]
         );
         assert_eq!(parse_bench_targets("  ,  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn build_cli_parses_hidden_mem_available_gib_override_and_defaults_to_none() {
+        let with_override = TestCli::try_parse_from([
+            "perf",
+            "build",
+            "--base",
+            "HEAD",
+            "--mem-available-gib",
+            "128",
+        ])
+        .expect("parse perf build with --mem-available-gib");
+        match with_override.command {
+            Command::Build {
+                mem_available_gib, ..
+            } => assert_eq!(mem_available_gib, Some(128)),
+            _ => panic!("expected Command::Build"),
+        }
+
+        let without_override = TestCli::try_parse_from(["perf", "build", "--base", "HEAD"])
+            .expect("parse perf build without --mem-available-gib");
+        match without_override.command {
+            Command::Build {
+                mem_available_gib, ..
+            } => assert_eq!(mem_available_gib, None),
+            _ => panic!("expected Command::Build"),
+        }
+
+        let build_cmd = TestCli::command()
+            .find_subcommand("build")
+            .expect("build subcommand")
+            .clone();
+        let mem_arg = build_cmd
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("mem-available-gib"))
+            .expect("--mem-available-gib argument");
+        assert!(
+            mem_arg.is_hide_set(),
+            "--mem-available-gib must be hidden from --help"
+        );
     }
 }

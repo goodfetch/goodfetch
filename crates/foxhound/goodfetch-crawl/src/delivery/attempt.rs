@@ -2007,13 +2007,17 @@ impl On<'_> {
     /// `http` run differed runs once more on `browser_fetch`, and one whose
     /// replay differed from the transport replays once more from the
     /// browser ([`Self::replays`]).
-    /// Converts an `IpBlock` failure from a sample's initial HTTP run into an
-    /// unhandled `HttpRun` so the sample falls through to `browser_sample()`
-    /// and `aside()` without running the handler on the 403.
-    fn sample_ip_blocked_fallback(answer: Answer) -> Result<HttpRun, Answer> {
+    /// Converts an `IpBlock` or `response_not_ok` failure from a sample's
+    /// initial HTTP run into an unhandled `HttpRun` so the sample falls through
+    /// to `browser_sample()` and `aside()` without running the handler on the
+    /// rejected response. If the browser also receives a rejected status,
+    /// `browser_sample()` ends with that failure and no tier is learned.
+    fn sample_http_failure_fallback(answer: Answer) -> Result<HttpRun, Answer> {
         if matches!(
             &answer,
-            Answer::Failed(f) if f.block_cause() == Some(&BlockCause::IpBlock)
+            Answer::Failed(f)
+                if f.block_cause() == Some(&BlockCause::IpBlock)
+                    || f.code == RESPONSE_NOT_OK.name
         ) {
             Ok(HttpRun {
                 answer,
@@ -2047,7 +2051,7 @@ impl On<'_> {
                 Chosen::Sample(None),
             )
             .await
-            .or_else(Self::sample_ip_blocked_fallback)
+            .or_else(Self::sample_http_failure_fallback)
         {
             Ok(ran) => ran,
             Err(answer) => return (answer, None),
@@ -4254,5 +4258,37 @@ mod blocking_sample_tests {
             &none,
             false
         ));
+    }
+
+    #[test]
+    fn sample_fallback_continues_to_browser_on_ip_block_and_response_not_ok_only() {
+        let mut not_ok_details = Map::new();
+        not_ok_details.insert("status".to_owned(), json!(403));
+        let not_ok = Answer::failed(AttemptFailure::entered(
+            super::RESPONSE_NOT_OK.name.to_owned(),
+            false,
+            "http://rungs.localhost/identity/1 answered 403.".to_owned(),
+            not_ok_details,
+        ));
+        assert!(super::On::sample_http_failure_fallback(not_ok).is_ok());
+
+        let ip_block = wall_failure("ip_block");
+        assert!(super::On::sample_http_failure_fallback(ip_block).is_ok());
+
+        let mut unavailable_details = Map::new();
+        unavailable_details.insert("status".to_owned(), json!(503));
+        let unavailable = Answer::failed(AttemptFailure::entered(
+            goodfetch_protocol::foxhound::crawl::RESPONSE_UNAVAILABLE
+                .name
+                .to_owned(),
+            true,
+            "http://rungs.localhost/busy answered 503.".to_owned(),
+            unavailable_details,
+        ));
+        assert!(super::On::sample_http_failure_fallback(unavailable).is_err());
+
+        let rate_limited = wall_failure("rate_limit");
+        assert!(super::On::sample_http_failure_fallback(rate_limited).is_err());
+        assert!(super::On::sample_http_failure_fallback(Answer::LeaseEnded).is_err());
     }
 }

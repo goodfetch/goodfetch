@@ -465,10 +465,10 @@ pub(super) fn politeness_unchanged_and_robots_from_file(
     });
     let backoff_page_fetched = outcomes.iter().any(|outcome| {
         outcome["request"]["url"] == json!(fixture.fail_url)
-            && outcome["kind"] == json!("succeeded")
-    }) && pages
-        .get(&fixture.fail_url)
-        .is_some_and(|(status, _)| *status == Some(503));
+            && outcome["kind"] == json!("failed")
+            && outcome["error"]["code"] == json!("response_unavailable")
+            && outcome["error"]["details"]["status"] == json!(503)
+    });
     checks.check(
         "robots.txt comes from the recording (not shared Politeness) and the 503 response completes without backoff",
         blocked_skipped

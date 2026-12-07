@@ -50,8 +50,8 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
     },
     async ({ env, provingGround }) => {
       const host = "access.test";
-      const rootUrl = provingGroundUrl(provingGround, host, "/corpus/article/1");
-      const secondUrl = provingGroundUrl(provingGround, host, "/corpus/article/2");
+      const rootUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=1");
+      const secondUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=2");
 
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({
@@ -202,11 +202,11 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
     },
     async ({ env, provingGround }) => {
       const host = "access.test";
-      const rootUrl = provingGroundUrl(provingGround, host, "/corpus/article/1");
-      const discardedSingle = provingGroundUrl(provingGround, host, "/corpus/article/10");
-      const discardedStream = provingGroundUrl(provingGround, host, "/corpus/article/11");
-      const committedSingle = provingGroundUrl(provingGround, host, "/corpus/article/12");
-      const committedStream = provingGroundUrl(provingGround, host, "/corpus/article/13");
+      const rootUrl = provingGroundUrl(provingGround, host, "/corpus/article?n=1");
+      const discardedSingle = provingGroundUrl(provingGround, host, "/corpus/article?n=10");
+      const discardedStream = provingGroundUrl(provingGround, host, "/corpus/article?n=11");
+      const committedSingle = provingGroundUrl(provingGround, host, "/corpus/article?n=12");
+      const committedStream = provingGroundUrl(provingGround, host, "/corpus/article?n=13");
 
       // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({
@@ -276,8 +276,11 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
         });
         batchCrawl.handle(raw, async () => undefined);
 
+        const batchHost = "scale.test";
         const batchRun = await foxhound.startCrawl(batchCrawl, {
-          seeds: [seed(rootUrl, shelf, { number: 1 })],
+          seeds: [
+            seed(provingGroundUrl(provingGround, batchHost, "/items/1"), shelf, { number: 1 }),
+          ],
           settings: { crawl: { keepAlive: true, payload: { maxSize: 64 } } },
         });
 
@@ -324,11 +327,9 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
         // 100 seeds from an AsyncIterable yielded in exact order.
         async function* generate100() {
           for (let i = 2; i <= 101; i += 1) {
-            yield seed(
-              provingGroundUrl(provingGround, host, `/corpus/article/1?seed=${String(i)}`),
-              shelf,
-              { number: i },
-            );
+            yield seed(provingGroundUrl(provingGround, batchHost, `/items/${String(i)}`), shelf, {
+              number: i,
+            });
           }
         }
         const answers: Enqueued[] = [];
@@ -338,7 +339,7 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
         expect(answers).toHaveLength(100);
         expect(answers.map((answer) => (answer.kind === "added" ? answer.url : ""))).toEqual(
           Array.from({ length: 100 }, (_unused, idx) =>
-            provingGroundUrl(provingGround, host, `/corpus/article/1?seed=${String(idx + 2)}`),
+            provingGroundUrl(provingGround, batchHost, `/items/${String(idx + 2)}`),
           ),
         );
 

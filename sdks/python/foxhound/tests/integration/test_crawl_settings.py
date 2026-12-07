@@ -142,6 +142,7 @@ async def test_url_caps_none_clears_and_explain_settings_matches_report_async(
         seeds=[seed(seed_url, root)],
         settings={
             "crawl": {
+                "handle_statuses": [404],
                 "max_url_length": None,
                 "max_path_segments": None,
                 "max_segment_repeats": None,

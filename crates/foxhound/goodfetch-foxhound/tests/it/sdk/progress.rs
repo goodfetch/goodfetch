@@ -66,9 +66,9 @@ async fn verify_default_politeness_and_concurrency(env: &TestEnv, site: &Proving
         .start_crawl(
             &crawl,
             [
-                Seed::new(site.url(ACCESS_HOST, "/corpus/article/1"), &page, ()),
-                Seed::new(site.url(ACCESS_HOST, "/corpus/article/2"), &page, ()),
-                Seed::new(site.url(ACCESS_HOST, "/corpus/article/3"), &page, ()),
+                Seed::new(site.url(ACCESS_HOST, "/corpus/article?n=1"), &page, ()),
+                Seed::new(site.url(ACCESS_HOST, "/corpus/article?n=2"), &page, ()),
+                Seed::new(site.url(ACCESS_HOST, "/corpus/article?n=3"), &page, ()),
             ],
         )
         .await
@@ -358,7 +358,7 @@ async fn verify_idle_and_coalescing(env: &TestEnv, site: &ProvingGround) {
     let seeds_30: Vec<Seed> = (1..=30_u32)
         .map(|i| {
             Seed::new(
-                site.url(ACCESS_HOST, &format!("/corpus/article/1?burst={i}")),
+                site.url("scale.test", &format!("/items/{i}")),
                 &burst_page,
                 (),
             )

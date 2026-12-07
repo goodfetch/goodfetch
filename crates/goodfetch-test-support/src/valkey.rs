@@ -1,27 +1,38 @@
-//! A Valkey server (or 3-node Cluster) for a test of the Politeness store
-//! (ADRs 0053 and 0059): on Linux, the image `ci/valkey/image.toml` pins,
-//! run through Docker or Podman with no network for single-node tests
-//! (Unix socket in the test's folder) and loopback host ports for Cluster
-//! tests; on macOS, `valkey-server` from Homebrew on a Unix socket.
-//! `ci/valkey/fetch.sh` (`just fetch`) pulls the image before ADR 0043's
-//! deny; a missing image or engine fails the test with the command that
-//! fixes it, never skips it. The container or process is removed when the
-//! value drops.
+//! A Valkey server (or 3-node Cluster / Sentinel) for tests of the Politeness
+//! store (ADRs 0053 and 0059): on Linux, the image `ci/valkey/image.toml` pins,
+//! run through Docker or Podman with no network for single-node Unix-socket
+//! tests and loopback host ports for restartable TCP, Cluster, and Sentinel
+//! tests; on macOS, `valkey-server` from Homebrew. `ci/valkey/fetch.sh`
+//! (`just fetch`) pulls the image before ADR 0043's deny; a missing image or
+//! engine fails the test with the command that fixes it, never skips it. The
+//! container or process is removed when the value drops.
 #![expect(
     clippy::disallowed_methods,
-    reason = "test support runs the container engine or local valkey-server and polls for the socket on the real clock, outside any async worker and any simulated clock (ADR 0062)"
+    reason = "test support runs the container engine or local valkey-server and polls listeners on the real clock, outside any async worker and any simulated clock (ADR 0062)"
 )]
 #![expect(
     clippy::disallowed_types,
     reason = "test support reserves free loopback ports and probes Valkey's TCP listener outside any async worker or Simulation (ADR 0062)"
 )]
 
-use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+mod resp;
+
+use self::resp::{ProbeOutcome, probe_ping};
+#[cfg(target_os = "linux")]
+use self::resp::{probe_cluster_info, probe_sentinel_master};
+#[cfg(target_os = "linux")]
+use crate::container::{
+    ContainerStartFailure, ContainerState, MAX_CONTAINER_BIND_ATTEMPTS, container_engine,
+    container_logs, container_state, detached_run_args, force_remove_container,
+    is_bind_conflict_text, retry_on_bind_conflict,
+};
 use crate::env::TestEnv;
 
 /// The pin file of the image (Linux).
@@ -31,29 +42,263 @@ const IMAGE_FILE: &str = include_str!(concat!(
     "/../../ci/valkey/image.toml"
 ));
 
-/// How long the server may take to listen.
+/// How long the server may take to listen or finish cluster/sentinel setup.
 const START_DEADLINE: Duration = Duration::from_secs(20);
 
-/// How often the socket or cluster readiness is polled.
-const POLL: Duration = Duration::from_millis(20);
+/// How often standalone Unix/TCP readiness is polled.
+const LISTEN_POLL: Duration = Duration::from_millis(50);
 
-/// Verifies that a Valkey server is accepting RESP commands on `addr` by
-/// sending `PING` and expecting `+PONG`.
-fn tcp_ping(addr: SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
-        return false;
-    };
-    let timeout = Some(Duration::from_millis(100));
-    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
-        return false;
+/// How often Cluster and Sentinel readiness is probed over loopback TCP.
+#[cfg(target_os = "linux")]
+const READY_POLL: Duration = Duration::from_millis(125);
+
+/// Outcome of polling until ready, early container exit, or deadline expiry.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WaitOutcome {
+    Ready,
+    Exited {
+        exit_code: Option<i32>,
+        logs: String,
+    },
+    TimedOut {
+        last_probe: String,
+        logs: String,
+    },
+}
+
+/// Polls `probe` until ready, checking `check_state` after each failed probe so
+/// an early container exit fails immediately instead of waiting for `deadline`.
+#[cfg(target_os = "linux")]
+fn wait_for_readiness(
+    deadline: Duration,
+    poll: Duration,
+    mut probe: impl FnMut() -> ProbeOutcome,
+    mut check_state: impl FnMut() -> ContainerState,
+    mut fetch_logs: impl FnMut() -> String,
+) -> WaitOutcome {
+    let started = Instant::now();
+    loop {
+        let last_probe = match probe() {
+            ProbeOutcome::Ready => return WaitOutcome::Ready,
+            ProbeOutcome::NotReady(detail) => detail,
+        };
+        if let ContainerState::Exited { exit_code } = check_state() {
+            return WaitOutcome::Exited {
+                exit_code,
+                logs: fetch_logs(),
+            };
+        }
+        if started.elapsed() >= deadline {
+            return WaitOutcome::TimedOut {
+                last_probe,
+                logs: fetch_logs(),
+            };
+        }
+        std::thread::sleep(poll);
     }
-    if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_err() {
-        return false;
+}
+
+/// Maps a non-ready [`WaitOutcome`] into either a retryable bind conflict or a
+/// fatal start failure.
+#[cfg(target_os = "linux")]
+fn classify_wait_outcome(label: &str, outcome: WaitOutcome) -> Result<(), ContainerStartFailure> {
+    match outcome {
+        WaitOutcome::Ready => Ok(()),
+        WaitOutcome::Exited { exit_code, logs } => {
+            let detail = format!("{label} container exited early (code {exit_code:?}): {logs}");
+            if is_bind_conflict_text(&logs) {
+                Err(ContainerStartFailure::BindConflict { detail })
+            } else {
+                Err(ContainerStartFailure::Fatal { detail })
+            }
+        }
+        WaitOutcome::TimedOut { last_probe, logs } => Err(ContainerStartFailure::Fatal {
+            detail: format!(
+                "{label} did not become ready within {START_DEADLINE:?} (last probe: {last_probe}): {logs}"
+            ),
+        }),
     }
-    let mut buf = [0_u8; 7];
-    stream
-        .read(&mut buf)
-        .is_ok_and(|n| n >= 5 && &buf[..5] == b"+PONG")
+}
+
+#[cfg(target_os = "linux")]
+fn valkey_unix_run_args(folder: &Path, image: &str) -> Vec<String> {
+    let mut args: Vec<String> = detached_run_args(false)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    args.extend([
+        "--network".to_owned(),
+        "none".to_owned(),
+        "--user".to_owned(),
+        "0:0".to_owned(),
+        "--entrypoint".to_owned(),
+        "valkey-server".to_owned(),
+        "--volume".to_owned(),
+        format!("{}:/run/valkey", folder.display()),
+        image.to_owned(),
+        "--port".to_owned(),
+        "0".to_owned(),
+        "--unixsocket".to_owned(),
+        "/run/valkey/valkey.sock".to_owned(),
+        "--unixsocketperm".to_owned(),
+        "777".to_owned(),
+        "--save".to_owned(),
+        String::new(),
+        "--appendonly".to_owned(),
+        "no".to_owned(),
+    ]);
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn valkey_tcp_run_args(port: u16, image: &str) -> Vec<String> {
+    let mut args: Vec<String> = detached_run_args(false)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    args.extend([
+        "--network".to_owned(),
+        "host".to_owned(),
+        "--entrypoint".to_owned(),
+        "valkey-server".to_owned(),
+        image.to_owned(),
+        "--bind".to_owned(),
+        "127.0.0.1".to_owned(),
+        "--port".to_owned(),
+        port.to_string(),
+        "--save".to_owned(),
+        String::new(),
+        "--appendonly".to_owned(),
+        "no".to_owned(),
+    ]);
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn valkey_cluster_script(ports: [u16; 3]) -> String {
+    let [p0, p1, p2] = ports;
+    format!(
+        concat!(
+            "set -e; ",
+            "trap 'exit 0' TERM INT; ",
+            "for p in {p0} {p1} {p2}; do ",
+            "  mkdir -p /tmp/node-$p; ",
+            "  valkey-server --dir /tmp/node-$p --bind 127.0.0.1 --port $p ",
+            "    --cluster-enabled yes --cluster-config-file nodes.conf ",
+            "    --cluster-node-timeout 2000 ",
+            "    --cluster-announce-ip 127.0.0.1 --cluster-announce-port $p ",
+            "    --cluster-announce-bus-port $((p + 10000)) ",
+            "    --save '' --appendonly no & ",
+            "  eval \"pid_$p=\\$!\"; ",
+            "done; ",
+            "for p in {p0} {p1} {p2}; do ",
+            "  eval \"pid=\\$pid_$p\"; ",
+            "  i=0; ready=0; ",
+            "  while [ \"$i\" -lt 100 ]; do ",
+            "    if valkey-cli -h 127.0.0.1 -p $p ping >/dev/null 2>&1; then ",
+            "      ready=1; break; ",
+            "    fi; ",
+            "    if ! kill -0 \"$pid\" 2>/dev/null || grep -q ') Z ' \"/proc/$pid/stat\" 2>/dev/null; then ",
+            "      echo \"valkey-server on port $p exited early\" >&2; ",
+            "      exit 1; ",
+            "    fi; ",
+            "    i=$((i + 1)); ",
+            "    sleep 0.05; ",
+            "  done; ",
+            "  if [ \"$ready\" -ne 1 ]; then ",
+            "    echo \"valkey-server on port $p did not answer PING after 100 attempts\" >&2; ",
+            "    exit 1; ",
+            "  fi; ",
+            "done; ",
+            "valkey-cli --cluster create 127.0.0.1:{p0} 127.0.0.1:{p1} 127.0.0.1:{p2} ",
+            "  --cluster-replicas 0 --cluster-yes; ",
+            "while :; do sleep 3600 & wait $!; done"
+        ),
+        p0 = p0,
+        p1 = p1,
+        p2 = p2,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn valkey_cluster_run_args(ports: [u16; 3], image: &str) -> Vec<String> {
+    let mut args: Vec<String> = detached_run_args(false)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    args.extend([
+        "--network".to_owned(),
+        "host".to_owned(),
+        "--entrypoint".to_owned(),
+        "sh".to_owned(),
+        image.to_owned(),
+        "-c".to_owned(),
+        valkey_cluster_script(ports),
+    ]);
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn valkey_sentinel_script(primary_port: u16, sentinel_port: u16, service: &str) -> String {
+    format!(
+        concat!(
+            "set -e; ",
+            "valkey-server --bind 127.0.0.1 --port {primary_port} ",
+            "  --save '' --appendonly no & ",
+            "primary_pid=$!; ",
+            "i=0; ready=0; ",
+            "while [ \"$i\" -lt 100 ]; do ",
+            "  if valkey-cli -h 127.0.0.1 -p {primary_port} ping >/dev/null 2>&1; then ",
+            "    ready=1; break; ",
+            "  fi; ",
+            "  if ! kill -0 \"$primary_pid\" 2>/dev/null || grep -q ') Z ' \"/proc/$primary_pid/stat\" 2>/dev/null; then ",
+            "    echo \"valkey-server primary on port {primary_port} exited early\" >&2; ",
+            "    exit 1; ",
+            "  fi; ",
+            "  i=$((i + 1)); ",
+            "  sleep 0.05; ",
+            "done; ",
+            "if [ \"$ready\" -ne 1 ]; then ",
+            "  echo \"valkey-server primary on port {primary_port} did not answer PING\" >&2; ",
+            "  exit 1; ",
+            "fi; ",
+            "cat > /tmp/sentinel.conf <<'EOF'\n",
+            "bind 127.0.0.1\n",
+            "port {sentinel_port}\n",
+            "sentinel monitor {service} 127.0.0.1 {primary_port} 1\n",
+            "sentinel down-after-milliseconds {service} 5000\n",
+            "sentinel failover-timeout {service} 10000\n",
+            "EOF\n",
+            "exec valkey-sentinel /tmp/sentinel.conf"
+        ),
+        primary_port = primary_port,
+        sentinel_port = sentinel_port,
+        service = service,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn valkey_sentinel_run_args(
+    primary_port: u16,
+    sentinel_port: u16,
+    service: &str,
+    image: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = detached_run_args(false)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    args.extend([
+        "--network".to_owned(),
+        "host".to_owned(),
+        "--entrypoint".to_owned(),
+        "sh".to_owned(),
+        image.to_owned(),
+        "-c".to_owned(),
+        valkey_sentinel_script(primary_port, sentinel_port, service),
+    ]);
+    args
 }
 
 /// How a [`Valkey`] test instance is reached.
@@ -88,7 +333,7 @@ impl Valkey {
 
         #[cfg(target_os = "linux")]
         let valkey = {
-            let engine = engine();
+            let engine = container_engine();
             let image = image();
             // The server runs as the container's root, so that it may create its
             // socket in a folder the test's user owns, under rootless Podman
@@ -99,20 +344,8 @@ impl Valkey {
                 .permissions();
             std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o777);
             std::fs::set_permissions(&folder, permissions).expect("the socket's folder opens");
-            let output = run(Command::new(engine)
-                .args(["run", "--detach", "--network", "none", "--user", "0:0"])
-                .args(["--entrypoint", "valkey-server", "--volume"])
-                .arg(format!("{}:/run/valkey", folder.display()))
-                .arg(&image)
-                .args(["--port", "0", "--unixsocket", "/run/valkey/valkey.sock"])
-                .args([
-                    "--unixsocketperm",
-                    "777",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                ]));
+            let args = valkey_unix_run_args(&folder, &image);
+            let output = run(Command::new(engine).args(&args));
             assert!(
                 output.status.success(),
                 "{engine} cannot start {image}: {}; `ci/valkey/fetch.sh` pulls it",
@@ -149,59 +382,56 @@ impl Valkey {
     /// is missing, or the server does not listen within its deadline.
     #[must_use]
     pub fn start_tcp(_env: &TestEnv) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("a free loopback TCP port is available for Valkey");
-        let addr = listener.local_addr().expect("bound listener has addr");
-        drop(listener);
-        let port = addr.port().to_string();
-
         #[cfg(target_os = "linux")]
-        let valkey = {
-            let engine = engine();
+        {
+            let engine = container_engine();
             let image = image();
-            let output = run(Command::new(engine)
-                .args([
-                    "run",
-                    "--detach",
-                    "--network",
-                    "host",
-                    "--entrypoint",
-                    "valkey-server",
-                ])
-                .arg(&image)
-                .args([
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &port,
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                ]));
-            assert!(
-                output.status.success(),
-                "{engine} cannot start TCP {image}: {}; `ci/valkey/fetch.sh` pulls it",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            Self {
-                engine,
-                container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-                endpoint: ValkeyEndpoint::Tcp(addr),
-            }
-        };
+            retry_on_bind_conflict(MAX_CONTAINER_BIND_ATTEMPTS, |_attempt| {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .expect("a free loopback TCP port is available for Valkey");
+                let addr = listener.local_addr().expect("bound listener has addr");
+                drop(listener);
+
+                let args = valkey_tcp_run_args(addr.port(), &image);
+                let output = run(Command::new(engine).args(&args));
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let detail = format!(
+                        "{engine} cannot start TCP {image}: {stderr}; `ci/valkey/fetch.sh` pulls it"
+                    );
+                    return Err(if is_bind_conflict_text(&stderr) {
+                        ContainerStartFailure::BindConflict { detail }
+                    } else {
+                        ContainerStartFailure::Fatal { detail }
+                    });
+                }
+                let valkey = Self {
+                    engine,
+                    container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+                    endpoint: ValkeyEndpoint::Tcp(addr),
+                };
+                let outcome = valkey.wait_listening_outcome();
+                classify_wait_outcome("Valkey TCP", outcome)?;
+                Ok(valkey)
+            })
+            .unwrap_or_else(|failure| panic!("{}", failure.detail()))
+        }
 
         #[cfg(target_os = "macos")]
-        let valkey = {
+        {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .expect("a free loopback TCP port is available for Valkey");
+            let addr = listener.local_addr().expect("bound listener has addr");
+            drop(listener);
+            let port = addr.port().to_string();
             let child = spawn_macos_tcp(&port);
-            Self {
+            let valkey = Self {
                 child: Some(child),
                 endpoint: ValkeyEndpoint::Tcp(addr),
-            }
-        };
-
-        valkey.wait_listening();
-        valkey
+            };
+            valkey.wait_listening();
+            valkey
+        }
     }
 
     /// The URL the `redis` client connects to.
@@ -330,31 +560,62 @@ impl Valkey {
         String::from_utf8_lossy(&output.stdout).replace('\r', "")
     }
 
-    fn wait_listening(&self) {
-        let started = Instant::now();
-        loop {
-            let ready = match &self.endpoint {
-                ValkeyEndpoint::Unix(socket) => socket.exists(),
-                ValkeyEndpoint::Tcp(addr) => tcp_ping(*addr),
-            };
-            if ready {
-                return;
+    fn probe_endpoint(&self) -> ProbeOutcome {
+        match &self.endpoint {
+            ValkeyEndpoint::Unix(socket) => {
+                if socket.exists() {
+                    ProbeOutcome::Ready
+                } else {
+                    ProbeOutcome::NotReady(format!(
+                        "unix socket {} not created yet",
+                        socket.display()
+                    ))
+                }
             }
-            assert!(
-                started.elapsed() < START_DEADLINE,
-                "Valkey did not listen within {START_DEADLINE:?}: {}",
-                self.logs()
-            );
-            std::thread::sleep(POLL);
+            ValkeyEndpoint::Tcp(addr) => probe_ping(*addr),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_listening_outcome(&self) -> WaitOutcome {
+        wait_for_readiness(
+            START_DEADLINE,
+            LISTEN_POLL,
+            || self.probe_endpoint(),
+            || container_state(self.engine, &self.container),
+            || self.logs(),
+        )
+    }
+
+    fn wait_listening(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(failure) = classify_wait_outcome("Valkey", self.wait_listening_outcome()) {
+                panic!("{}", failure.detail());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let started = Instant::now();
+            loop {
+                let last_probe = match self.probe_endpoint() {
+                    ProbeOutcome::Ready => return,
+                    ProbeOutcome::NotReady(detail) => detail,
+                };
+                assert!(
+                    started.elapsed() < START_DEADLINE,
+                    "Valkey did not listen within {START_DEADLINE:?} (last probe: {last_probe}): {}",
+                    self.logs()
+                );
+                std::thread::sleep(LISTEN_POLL);
+            }
         }
     }
 
     fn logs(&self) -> String {
         #[cfg(target_os = "linux")]
         {
-            let output = run(Command::new(self.engine).args(["logs", &self.container]));
-            String::from_utf8_lossy(&output.stdout).into_owned()
-                + &String::from_utf8_lossy(&output.stderr)
+            container_logs(self.engine, &self.container)
         }
         #[cfg(target_os = "macos")]
         {
@@ -401,9 +662,7 @@ impl Drop for Valkey {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            let _removed = Command::new(self.engine)
-                .args(["rm", "--force", "--volumes", &self.container])
-                .output();
+            force_remove_container(self.engine, &self.container);
         }
         #[cfg(target_os = "macos")]
         {
@@ -436,60 +695,33 @@ impl ValkeyCluster {
     /// does not reach `cluster_state:ok` within its deadline.
     #[must_use]
     pub fn start(_env: &TestEnv) -> Self {
-        let engine = engine();
+        let engine = container_engine();
         let image = image();
-        let ports = pick_cluster_ports();
-        let [p0, p1, p2] = ports;
-        let script = format!(
-            concat!(
-                "set -e; ",
-                "for p in {p0} {p1} {p2}; do ",
-                "  mkdir -p /tmp/node-$p; ",
-                "  valkey-server --dir /tmp/node-$p --bind 127.0.0.1 --port $p ",
-                "    --cluster-enabled yes --cluster-config-file nodes.conf ",
-                "    --cluster-node-timeout 2000 ",
-                "    --cluster-announce-ip 127.0.0.1 --cluster-announce-port $p ",
-                "    --cluster-announce-bus-port $((p + 10000)) ",
-                "    --save '' --appendonly no --daemonize yes; ",
-                "done; ",
-                "for p in {p0} {p1} {p2}; do ",
-                "  i=0; ready=0; ",
-                "  while [ \"$i\" -lt 100 ]; do ",
-                "    if valkey-cli -h 127.0.0.1 -p $p ping >/dev/null 2>&1; then ",
-                "      ready=1; break; ",
-                "    fi; ",
-                "    i=$((i + 1)); ",
-                "    sleep 0.05; ",
-                "  done; ",
-                "  if [ \"$ready\" -ne 1 ]; then ",
-                "    echo \"valkey-server on port $p did not answer PING after 100 attempts\" >&2; ",
-                "    exit 1; ",
-                "  fi; ",
-                "done; ",
-                "valkey-cli --cluster create 127.0.0.1:{p0} 127.0.0.1:{p1} 127.0.0.1:{p2} ",
-                "  --cluster-replicas 0 --cluster-yes; ",
-                "exec tail -f /dev/null"
-            ),
-            p0 = p0,
-            p1 = p1,
-            p2 = p2,
-        );
-        let output = run(Command::new(engine)
-            .args(["run", "--detach", "--network", "host", "--entrypoint", "sh"])
-            .arg(&image)
-            .args(["-c", &script]));
-        assert!(
-            output.status.success(),
-            "{engine} cannot start Cluster {image}: {}; `ci/valkey/fetch.sh` pulls it",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        let cluster = Self {
-            engine,
-            container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-            ports,
-        };
-        cluster.wait_ready();
-        cluster
+        retry_on_bind_conflict(MAX_CONTAINER_BIND_ATTEMPTS, |_attempt| {
+            let ports = pick_cluster_ports();
+            let args = valkey_cluster_run_args(ports, &image);
+            let output = run(Command::new(engine).args(&args));
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let detail = format!(
+                    "{engine} cannot start Cluster {image}: {stderr}; `ci/valkey/fetch.sh` pulls it"
+                );
+                return Err(if is_bind_conflict_text(&stderr) {
+                    ContainerStartFailure::BindConflict { detail }
+                } else {
+                    ContainerStartFailure::Fatal { detail }
+                });
+            }
+            let cluster = Self {
+                engine,
+                container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+                ports,
+            };
+            let outcome = cluster.wait_ready_outcome();
+            classify_wait_outcome("Valkey Cluster", outcome)?;
+            Ok(cluster)
+        })
+        .unwrap_or_else(|failure| panic!("{}", failure.detail()))
     }
 
     /// The `redis://127.0.0.1:<port>` seed URLs of all three primaries.
@@ -501,43 +733,22 @@ impl ValkeyCluster {
             .collect()
     }
 
-    fn wait_ready(&self) {
-        let started = Instant::now();
-        let port = self.ports[0].to_string();
-        while started.elapsed() < START_DEADLINE {
-            let output = run(Command::new(self.engine).args([
-                "exec",
-                &self.container,
-                "valkey-cli",
-                "-h",
-                "127.0.0.1",
-                "-p",
-                &port,
-                "CLUSTER",
-                "INFO",
-            ]));
-            if output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("cluster_state:ok")
-            {
-                return;
-            }
-            std::thread::sleep(POLL);
-        }
-        let logs = run(Command::new(self.engine).args(["logs", &self.container]));
-        panic!(
-            "Valkey Cluster did not reach cluster_state:ok within {START_DEADLINE:?}: {}{}",
-            String::from_utf8_lossy(&logs.stdout),
-            String::from_utf8_lossy(&logs.stderr)
-        );
+    fn wait_ready_outcome(&self) -> WaitOutcome {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.ports[0]));
+        wait_for_readiness(
+            START_DEADLINE,
+            READY_POLL,
+            || probe_cluster_info(addr),
+            || container_state(self.engine, &self.container),
+            || container_logs(self.engine, &self.container),
+        )
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for ValkeyCluster {
     fn drop(&mut self) {
-        let _removed = Command::new(self.engine)
-            .args(["rm", "--force", "--volumes", &self.container])
-            .output();
+        force_remove_container(self.engine, &self.container);
     }
 }
 
@@ -564,67 +775,49 @@ impl ValkeySentinel {
     /// deadline.
     #[must_use]
     pub fn start(_env: &TestEnv, service: &str) -> Self {
-        let engine = engine();
+        let engine = container_engine();
         let image = image();
-        let primary_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("a free loopback TCP port for Valkey primary");
-        let sentinel_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("a free loopback TCP port for Valkey sentinel");
-        let primary_port = primary_listener
-            .local_addr()
-            .expect("bound primary listener has addr")
-            .port();
-        let sentinel_port = sentinel_listener
-            .local_addr()
-            .expect("bound sentinel listener has addr")
-            .port();
-        drop(primary_listener);
-        drop(sentinel_listener);
+        retry_on_bind_conflict(MAX_CONTAINER_BIND_ATTEMPTS, |_attempt| {
+            let primary_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .expect("a free loopback TCP port for Valkey primary");
+            let sentinel_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .expect("a free loopback TCP port for Valkey sentinel");
+            let primary_port = primary_listener
+                .local_addr()
+                .expect("bound primary listener has addr")
+                .port();
+            let sentinel_port = sentinel_listener
+                .local_addr()
+                .expect("bound sentinel listener has addr")
+                .port();
+            drop(primary_listener);
+            drop(sentinel_listener);
 
-        let script = format!(
-            concat!(
-                "set -e; ",
-                "valkey-server --bind 127.0.0.1 --port {primary_port} ",
-                "  --save '' --appendonly no --daemonize yes; ",
-                "cat > /tmp/sentinel.conf <<'EOF'\n",
-                "bind 127.0.0.1\n",
-                "port {sentinel_port}\n",
-                "sentinel monitor {service} 127.0.0.1 {primary_port} 1\n",
-                "sentinel down-after-milliseconds {service} 5000\n",
-                "sentinel failover-timeout {service} 10000\n",
-                "EOF\n",
-                "exec valkey-sentinel /tmp/sentinel.conf"
-            ),
-            primary_port = primary_port,
-            sentinel_port = sentinel_port,
-            service = service,
-        );
-        let output = run(Command::new(engine)
-            .args([
-                "run",
-                "--detach",
-                "--rm",
-                "--network",
-                "host",
-                "--entrypoint",
-                "sh",
-            ])
-            .arg(&image)
-            .args(["-c", &script]));
-        assert!(
-            output.status.success(),
-            "{engine} cannot start Sentinel {image}: {}; `ci/valkey/fetch.sh` pulls it",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        let sentinel = Self {
-            engine,
-            container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-            primary_port,
-            sentinel_port,
-            service: service.to_owned(),
-        };
-        sentinel.wait_ready();
-        sentinel
+            let args = valkey_sentinel_run_args(primary_port, sentinel_port, service, &image);
+            let output = run(Command::new(engine).args(&args));
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let detail = format!(
+                    "{engine} cannot start Sentinel {image}: {stderr}; `ci/valkey/fetch.sh` pulls it"
+                );
+                return Err(if is_bind_conflict_text(&stderr) {
+                    ContainerStartFailure::BindConflict { detail }
+                } else {
+                    ContainerStartFailure::Fatal { detail }
+                });
+            }
+            let sentinel = Self {
+                engine,
+                container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+                primary_port,
+                sentinel_port,
+                service: service.to_owned(),
+            };
+            let outcome = sentinel.wait_ready_outcome();
+            classify_wait_outcome("Valkey Sentinel", outcome)?;
+            Ok(sentinel)
+        })
+        .unwrap_or_else(|failure| panic!("{}", failure.detail()))
     }
 
     /// The `redis://127.0.0.1:<port>` URL of the Sentinel node.
@@ -645,48 +838,22 @@ impl ValkeySentinel {
         self.primary_port
     }
 
-    fn wait_ready(&self) {
-        let started = Instant::now();
-        let port = self.sentinel_port.to_string();
-        let expected_primary = self.primary_port.to_string();
-        while started.elapsed() < START_DEADLINE {
-            let output = run(Command::new(self.engine).args([
-                "exec",
-                &self.container,
-                "valkey-cli",
-                "-h",
-                "127.0.0.1",
-                "-p",
-                &port,
-                "SENTINEL",
-                "get-master-addr-by-name",
-                &self.service,
-            ]));
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if output.status.success()
-                && stdout.contains("127.0.0.1")
-                && stdout.contains(&expected_primary)
-            {
-                return;
-            }
-            std::thread::sleep(POLL);
-        }
-        let logs = run(Command::new(self.engine).args(["logs", &self.container]));
-        panic!(
-            "Valkey Sentinel did not answer for `{}` within {START_DEADLINE:?}: {}{}",
-            self.service,
-            String::from_utf8_lossy(&logs.stdout),
-            String::from_utf8_lossy(&logs.stderr)
-        );
+    fn wait_ready_outcome(&self) -> WaitOutcome {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.sentinel_port));
+        wait_for_readiness(
+            START_DEADLINE,
+            READY_POLL,
+            || probe_sentinel_master(addr, &self.service, self.primary_port),
+            || container_state(self.engine, &self.container),
+            || container_logs(self.engine, &self.container),
+        )
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for ValkeySentinel {
     fn drop(&mut self) {
-        let _removed = Command::new(self.engine)
-            .args(["rm", "--force", "--volumes", &self.container])
-            .output();
+        force_remove_container(self.engine, &self.container);
     }
 }
 
@@ -712,7 +879,6 @@ const CLUSTER_BUS_OFFSET: u16 = 10_000;
 fn pick_cluster_ports() -> [u16; 3] {
     use std::collections::hash_map::RandomState;
     use std::hash::BuildHasher;
-    use std::net::{Ipv4Addr, TcpListener};
 
     let seed = RandomState::new().hash_one((std::process::id(), Instant::now()));
     let start_offset = u16::try_from(seed % u64::from(CLUSTER_PORT_SPAN))
@@ -745,21 +911,6 @@ fn pick_cluster_ports() -> [u16; 3] {
     [chosen[0], chosen[1], chosen[2]]
 }
 
-/// The container engine that answers on this host, Docker or Podman, as
-/// `ci/container.sh` picks it.
-#[cfg(target_os = "linux")]
-fn engine() -> &'static str {
-    ["docker", "podman"]
-        .into_iter()
-        .find(|engine| {
-            Command::new(engine)
-                .arg("info")
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
-        .expect("Docker or Podman answers, to run Valkey")
-}
-
 /// `repository@digest` from the pin file.
 #[cfg(target_os = "linux")]
 fn image() -> String {
@@ -777,9 +928,12 @@ fn run(command: &mut Command) -> Output {
     command.output().expect("the container engine starts")
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use std::collections::HashSet;
+
+    use crate::container::{CONTAINER_STOP_TIMEOUT_SECS, TEST_CONTAINER_LABEL};
 
     use super::*;
 
@@ -813,5 +967,114 @@ mod tests {
             );
         }
         assert_eq!(all_ports.len(), 6);
+    }
+
+    #[test]
+    fn wait_for_readiness_fails_fast_on_early_exit_and_captures_timeout_probe() {
+        let started = Instant::now();
+        let exited = wait_for_readiness(
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            || ProbeOutcome::NotReady("connect refused".to_owned()),
+            || ContainerState::Exited { exit_code: Some(1) },
+            || "bind: Address already in use".to_owned(),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "early exit must not wait for the readiness deadline"
+        );
+        assert_eq!(
+            exited,
+            WaitOutcome::Exited {
+                exit_code: Some(1),
+                logs: "bind: Address already in use".to_owned(),
+            }
+        );
+
+        let timed_out = wait_for_readiness(
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+            || ProbeOutcome::NotReady("cluster_state:fail".to_owned()),
+            || ContainerState::Running,
+            || "still forming cluster".to_owned(),
+        );
+        assert_eq!(
+            timed_out,
+            WaitOutcome::TimedOut {
+                last_probe: "cluster_state:fail".to_owned(),
+                logs: "still forming cluster".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn bind_conflict_exit_retries_while_non_bind_exit_fails_immediately() {
+        let mut attempts = 0;
+        let recovered = retry_on_bind_conflict(MAX_CONTAINER_BIND_ATTEMPTS, |attempt| {
+            attempts = attempt;
+            let outcome = if attempt < 2 {
+                WaitOutcome::Exited {
+                    exit_code: Some(1),
+                    logs: "Could not create server TCP listening socket 127.0.0.1:41234: bind: Address already in use".to_owned(),
+                }
+            } else {
+                WaitOutcome::Ready
+            };
+            classify_wait_outcome("Valkey TCP", outcome)?;
+            Ok(attempt)
+        });
+        assert_eq!(recovered, Ok(2));
+        assert_eq!(attempts, 2);
+
+        let mut fatal_attempts = 0;
+        let fatal = retry_on_bind_conflict(MAX_CONTAINER_BIND_ATTEMPTS, |attempt| {
+            fatal_attempts = attempt;
+            let outcome = WaitOutcome::Exited {
+                exit_code: Some(1),
+                logs: "Fatal error: unrecognized configuration directive".to_owned(),
+            };
+            classify_wait_outcome("Valkey TCP", outcome)
+        });
+        assert_eq!(fatal_attempts, 1);
+        assert!(matches!(fatal, Err(ContainerStartFailure::Fatal { .. })));
+    }
+
+    #[test]
+    fn valkey_run_arg_builders_attach_test_label_stop_timeout_and_cluster_sigterm_trap() {
+        let image = "docker.io/valkey/valkey@sha256:deadbeef";
+        let cases = [
+            valkey_unix_run_args(Path::new("/tmp/valkey-sock"), image),
+            valkey_tcp_run_args(17_001, image),
+            valkey_cluster_run_args([17_001, 17_002, 17_003], image),
+            valkey_sentinel_run_args(17_001, 17_002, "mymaster", image),
+        ];
+        for args in cases {
+            let label_pos = args
+                .iter()
+                .position(|arg| arg == "--label")
+                .expect("--label flag present");
+            assert_eq!(
+                args.get(label_pos + 1).map(String::as_str),
+                Some(TEST_CONTAINER_LABEL)
+            );
+            let timeout_pos = args
+                .iter()
+                .position(|arg| arg == "--stop-timeout")
+                .expect("--stop-timeout flag present");
+            assert_eq!(
+                args.get(timeout_pos + 1).map(String::as_str),
+                Some(CONTAINER_STOP_TIMEOUT_SECS)
+            );
+        }
+
+        let script = valkey_cluster_script([17_001, 17_002, 17_003]);
+        assert!(
+            script.contains("trap 'exit 0' TERM INT"),
+            "cluster script must trap TERM so PID 1 exits cleanly"
+        );
+        assert!(
+            !script.contains("tail -f /dev/null"),
+            "cluster script must not exec tail -f /dev/null as PID 1"
+        );
     }
 }

@@ -24,6 +24,11 @@ use std::net::TcpListener;
 use std::process::Command;
 
 use goodfetch_test_support::unicode_record;
+#[cfg(target_os = "linux")]
+use goodfetch_test_support::{
+    ContainerStartFailure, MAX_CONTAINER_BIND_ATTEMPTS, container_engine, detached_run_args,
+    force_remove_container, is_bind_conflict_text, published_port, retry_on_bind_conflict,
+};
 use serde_json::Value;
 
 /// Builds a URL with RFC 3986 percent-encoded `user` and `pass` credentials
@@ -77,26 +82,23 @@ pub(crate) struct ContainerGuard {
 
 #[cfg(target_os = "linux")]
 impl ContainerGuard {
-    /// Starts a pinned container from `image_toml` with `run_args` and
-    /// optional trailing `cmd_args`, returning the RAII guard immediately.
-    pub(crate) fn spawn(image_toml: &str, run_args: &[&str], cmd_args: &[&str]) -> Self {
-        let engine = ["docker", "podman"]
-            .into_iter()
-            .find(|c| {
-                Command::new(c)
-                    .arg("info")
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-            })
-            .expect("no container engine (docker/podman) answers");
+    /// Resolves `repository@digest` from a pinned `image.toml` text.
+    fn pinned_image(image_toml: &str) -> String {
         let pin: toml::Table = toml::from_str(image_toml).expect("valid image.toml");
-        let image = format!(
+        format!(
             "{}@{}",
             pin["repository"].as_str().unwrap(),
             pin["digest"].as_str().unwrap()
-        );
+        )
+    }
+
+    /// Starts a pinned container from `image_toml` with `run_args` and
+    /// optional trailing `cmd_args`, returning the RAII guard immediately.
+    pub(crate) fn spawn(image_toml: &str, run_args: &[&str], cmd_args: &[&str]) -> Self {
+        let engine = container_engine();
+        let image = Self::pinned_image(image_toml);
         let mut cmd = Command::new(engine);
-        cmd.args(["run", "--detach", "--rm"]);
+        cmd.args(detached_run_args(true));
         cmd.args(run_args);
         cmd.arg(&image);
         cmd.args(cmd_args);
@@ -110,35 +112,48 @@ impl ContainerGuard {
         Self { engine, id }
     }
 
+    /// Starts a pinned container whose arguments depend on a pre-allocated host
+    /// port (such as passive FTP or `fake-gcs-server -external-url`), retrying
+    /// up to [`MAX_CONTAINER_BIND_ATTEMPTS`] times when host port binding hits
+    /// a TOCTOU conflict.
+    pub(crate) fn spawn_with_bind_retry<T>(
+        image_toml: &str,
+        mut prepare: impl FnMut() -> (T, Vec<String>, Vec<String>),
+    ) -> (Self, T) {
+        let engine = container_engine();
+        let image = Self::pinned_image(image_toml);
+        retry_on_bind_conflict(MAX_CONTAINER_BIND_ATTEMPTS, |_attempt| {
+            let (state, run_args, cmd_args) = prepare();
+            let mut cmd = Command::new(engine);
+            cmd.args(detached_run_args(true));
+            cmd.args(&run_args);
+            cmd.arg(&image);
+            cmd.args(&cmd_args);
+            let out = cmd.output().unwrap();
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let detail = format!("{engine} failed to start {image}: {stderr}");
+                return Err(if is_bind_conflict_text(&stderr) {
+                    ContainerStartFailure::BindConflict { detail }
+                } else {
+                    ContainerStartFailure::Fatal { detail }
+                });
+            }
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((Self { engine, id }, state))
+        })
+        .unwrap_or_else(|failure| panic!("{}", failure.detail()))
+    }
+
     /// Queries the published host port for `container_port` (e.g. `"22/tcp"`).
     pub(crate) fn published_port(&self, container_port: &str) -> u16 {
-        let port_out = Command::new(self.engine)
-            .args(["port", &self.id, container_port])
-            .output()
-            .unwrap();
-        assert!(
-            port_out.status.success(),
-            "cannot read published port {container_port}: {}",
-            String::from_utf8_lossy(&port_out.stderr).trim()
-        );
-        String::from_utf8_lossy(&port_out.stdout)
-            .lines()
-            .next()
-            .unwrap()
-            .rsplit(':')
-            .next()
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
+        published_port(self.engine, &self.id, container_port)
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
-        let _ = Command::new(self.engine)
-            .args(["rm", "-f", "--volumes", &self.id])
-            .output();
+        force_remove_container(self.engine, &self.id);
     }
 }

@@ -15,8 +15,8 @@ use super::{
     cargo_command, cargo_startup_binary_builds, has_valid_worktree,
     hash_head_executables_from_messages, is_clean_tree_at, make_bench_job, max_parallel_perf_trees,
     measure_at_once_with_workers, move_tree, persist_cache_entries, plan_head_jobs, reference_tree,
-    remove_reference_tree, run_pool, serial_tree_cargo_build_jobs, size_limit, target_priority,
-    target_tokens, verify_shadow_diff,
+    remove_reference_tree, resolve_mem_available_gib_with, run_pool, serial_tree_cargo_build_jobs,
+    size_limit, target_priority, target_tokens, verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -909,12 +909,32 @@ fn max_parallel_perf_trees_respects_cores_and_mem_thresholds() {
     assert_eq!(max_parallel_perf_trees(3, 23, Some(140)), 1);
     assert_eq!(max_parallel_perf_trees(3, 24, None), 1);
     // 40 GiB headroom + 30 GiB/tree: < 100 -> 1, 100..=129 (incl. 114 GiB on CCX53) -> 2, >= 130 -> 3.
+    assert_eq!(max_parallel_perf_trees(2, 24, Some(80)), 1);
     assert_eq!(max_parallel_perf_trees(3, 24, Some(99)), 1);
     assert_eq!(max_parallel_perf_trees(3, 24, Some(100)), 2);
     assert_eq!(max_parallel_perf_trees(3, 24, Some(114)), 2);
+    assert_eq!(max_parallel_perf_trees(2, 24, Some(128)), 2);
     assert_eq!(max_parallel_perf_trees(3, 24, Some(129)), 2);
     assert_eq!(max_parallel_perf_trees(3, 24, Some(130)), 3);
     assert_eq!(max_parallel_perf_trees(2, 24, Some(140)), 2);
+}
+
+#[test]
+fn resolve_mem_available_gib_prefers_override_and_falls_back_to_live_probe() {
+    assert_eq!(
+        resolve_mem_available_gib_with(Some(128), || {
+            panic!("live host memory probe must not run when override is set")
+        }),
+        Some(128)
+    );
+    assert_eq!(
+        resolve_mem_available_gib_with(Some(0), || {
+            panic!("live host memory probe must not run when override is zero")
+        }),
+        Some(0)
+    );
+    assert_eq!(resolve_mem_available_gib_with(None, || Some(99)), Some(99));
+    assert_eq!(resolve_mem_available_gib_with(None, || None), None);
 }
 
 #[test]

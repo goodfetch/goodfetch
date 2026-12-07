@@ -84,9 +84,9 @@ pub(crate) const DEFAULT_VETO_MAX_WAIT_SECS: u64 = 600;
 pub(crate) const DEFAULT_FUZZ_DEEP_TOTAL_SECS: u64 = 3600;
 /// Default base `GOODFETCH_FUZZ_TARGET_SECONDS` for `quick` mode.
 pub(crate) const DEFAULT_FUZZ_QUICK_TARGET_SECS: u64 = 600;
-/// Default tracked fuzz target count used to predict single-round
-/// oversubscription in `ci/fuzz-nightly.sh` (`33` targets in this workspace).
-pub(crate) const DEFAULT_FUZZ_TARGET_COUNT: usize = 33;
+/// Fallback fuzz target count used only outside a tracked git workspace or in
+/// synthetic unit fixtures when no `cargo-fuzz = true` manifests are found.
+pub(crate) const FALLBACK_FUZZ_TARGET_COUNT: usize = 33;
 /// Minimum available host memory (GiB) required before `lanes-fold` opts into
 /// up-to-1.5x single-round `fuzz-run` oversubscription (`23.01 GiB` peak RSS
 /// across 33 targets + `constrained-shuffled` + headroom).
@@ -471,6 +471,7 @@ pub(crate) struct PlanInput {
     pub(crate) lane_m_memory_high: MemoryHighLimit,
     pub(crate) caller_fuzz_target_seconds: Option<u64>,
     pub(crate) caller_fuzz_seconds: Option<u64>,
+    pub(crate) fuzz_target_count: usize,
     pub(crate) global_timeout_override_s: Option<u64>,
     pub(crate) per_phase_timeout_overrides_s: BTreeMap<String, u64>,
     pub(crate) slice: String,
@@ -494,6 +495,7 @@ pub(crate) struct T3SchedulePlan {
     pub(crate) lane_m_memory_high: MemoryHighLimit,
     pub(crate) caller_fuzz_target_seconds: Option<u64>,
     pub(crate) caller_fuzz_seconds: Option<u64>,
+    pub(crate) fuzz_target_count: usize,
     pub(crate) slice: String,
     pub(crate) nodes: Vec<T3NodeSpec>,
     pub(crate) dag_nodes: Vec<DagNode>,
@@ -838,9 +840,66 @@ pub(crate) fn parse_hundredths(raw: &str) -> Option<u32> {
 
 pub(crate) use crate::environment::parse_mem_available_gib;
 
+/// Counts tracked `[[bin]]` targets across `fuzz/Cargo.toml` and
+/// `*/fuzz/Cargo.toml` manifests that declare `cargo-fuzz = true`, matching
+/// `ci/fuzz-nightly.sh#discover_fuzz_targets` and `ci/t3-run.sh`.
+pub(crate) fn try_discover_fuzz_target_count(root: &std::path::Path) -> Option<usize> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--", "fuzz/Cargo.toml", "*/fuzz/Cargo.toml"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let mut count = 0usize;
+    for rel in stdout.lines().filter(|l| !l.is_empty()) {
+        let Ok(contents) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        if !contents
+            .lines()
+            .any(|line| line.starts_with("cargo-fuzz = true"))
+        {
+            continue;
+        }
+        let mut in_bin = false;
+        for line in contents.lines() {
+            if line.starts_with("[[bin]]") {
+                in_bin = true;
+                continue;
+            }
+            if line.starts_with('[') {
+                in_bin = false;
+                continue;
+            }
+            if in_bin
+                && let Some(rest) = line.strip_prefix("name")
+                && let Some(rest) = rest.trim_start().strip_prefix('=')
+                && let Some(rest) = rest.trim_start().strip_prefix('"')
+                && let Some((name, _)) = rest.split_once('"')
+                && !name.is_empty()
+            {
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then_some(count)
+}
+
+/// Discovers the workspace's tracked `cargo-fuzz = true` binary target count,
+/// falling back to [`FALLBACK_FUZZ_TARGET_COUNT`] only outside a workspace or
+/// when zero targets are tracked.
+pub(crate) fn discover_fuzz_target_count(root: &std::path::Path) -> usize {
+    try_discover_fuzz_target_count(root).unwrap_or(FALLBACK_FUZZ_TARGET_COUNT)
+}
+
 pub(crate) fn base_fuzz_target_seconds(
     fuzz_mode: FuzzScope,
     total_cpus: usize,
+    fuzz_target_count: usize,
     caller_target_seconds: Option<u64>,
     caller_fuzz_seconds: Option<u64>,
 ) -> Option<u64> {
@@ -852,7 +911,7 @@ pub(crate) fn base_fuzz_target_seconds(
                 return Some(target_secs);
             }
             let total = caller_fuzz_seconds.unwrap_or(DEFAULT_FUZZ_DEEP_TOTAL_SECS);
-            let rounds = DEFAULT_FUZZ_TARGET_COUNT.div_ceil(total_cpus.max(1)).max(1);
+            let rounds = fuzz_target_count.max(1).div_ceil(total_cpus.max(1)).max(1);
             let share = total / u64::try_from(rounds).unwrap_or(1);
             (share >= 1).then_some(share)
         }
@@ -927,7 +986,7 @@ fn phase_meta(name: &'static str) -> PhaseMeta {
         "constrained-shuffled" => {
             meta_spec(name, &[T::TargetDebug, T::JunitShared], 8, 2, 4200, 30)
         }
-        "junit-scan" => meta_spec(name, &[T::ExclusiveHost], 2, 0, 300, 30),
+        "junit-scan" => meta_spec(name, &[T::ExclusiveHost], 2, 0, 900, 30),
         other => unreachable!("unknown T3 phase metadata: {other}"),
     }
 }
@@ -1114,6 +1173,7 @@ pub(crate) fn build_t3_plan(input: &PlanInput) -> Result<T3SchedulePlan> {
         lane_m_memory_high: input.lane_m_memory_high,
         caller_fuzz_target_seconds: input.caller_fuzz_target_seconds,
         caller_fuzz_seconds: input.caller_fuzz_seconds,
+        fuzz_target_count: input.fuzz_target_count,
         slice: input.slice.clone(),
         nodes,
         dag_nodes,
@@ -1259,10 +1319,11 @@ fn append_tail_nodes(
             .clone()
             .expect("invariant: fold_active sets fold_fuzz");
         let allow_single_round = input.mem_available_gib >= MIN_FUZZ_SINGLE_ROUND_MEM_GIB
-            && fuzz_runs_shared_single_round(fold_fuzz.len(), DEFAULT_FUZZ_TARGET_COUNT, true);
+            && fuzz_runs_shared_single_round(fold_fuzz.len(), input.fuzz_target_count, true);
         let scaled_secs = base_fuzz_target_seconds(
             input.fuzz_mode,
             total_cpus,
+            input.fuzz_target_count,
             input.caller_fuzz_target_seconds,
             input.caller_fuzz_seconds,
         )
@@ -1271,7 +1332,7 @@ fn append_tail_nodes(
                 base,
                 total_cpus,
                 fold_fuzz.len(),
-                DEFAULT_FUZZ_TARGET_COUNT,
+                input.fuzz_target_count,
                 allow_single_round,
             )
         });
@@ -1664,6 +1725,7 @@ pub(crate) fn render_plan(plan: &T3SchedulePlan) -> String {
     );
     let _ = writeln!(out, "fold_active={}", plan.fold_active);
     let _ = writeln!(out, "fuzz_mode={}", plan.fuzz_mode.as_str());
+    let _ = writeln!(out, "fuzz_target_count={}", plan.fuzz_target_count);
     let _ = writeln!(out, "perf_mode={}", plan.perf_mode.as_str());
     let _ = writeln!(out, "granted_cpus={}", plan.universe);
     let _ = writeln!(out, "granted_cores={}", plan.universe.len());
@@ -2296,6 +2358,7 @@ fn populate_fuzz_phase_env(
     if let Some(base_secs) = base_fuzz_target_seconds(
         plan.fuzz_mode,
         plan.universe.len(),
+        plan.fuzz_target_count,
         plan.caller_fuzz_target_seconds,
         plan.caller_fuzz_seconds,
     ) {

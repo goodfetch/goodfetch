@@ -148,8 +148,11 @@ fn stand_ins(workspace: &Workspace, head: &str) -> PathBuf {
                      ;;\n\
                    *\" perf pull-request \"*) if [ -f \"{acceptance_unread}\" ]; then exit 1; fi ;;\n\
                    *\" stress listings \"*)\n\
-                     if [ -f \"{listing_fails}\" ]; then exit 1; fi\n\
                      while [ $# -gt 0 ]; do if [ \"$1\" = --out ]; then out=$2; fi; shift; done\n\
+                     if [ -f \"{listing_fails}\" ]; then\n\
+                       mkdir -p \"$out/{head}\" && : >\"$out/{head}/partial\"\n\
+                       exit 1\n\
+                     fi\n\
                      mkdir -p \"$out/{head}\" && : >\"$out/{head}/listed\"\n\
                      ;;\n\
                  esac\n",
@@ -534,7 +537,7 @@ fn after_a_green_gate_the_target_is_swept_under_the_gates_lock() {
     );
     assert!(
         run.calls[sweep].ends_with(&format!(
-            "sweep-target --read-since {STARTED} in {}",
+            "sweep-target --read-since {STARTED} --leave competitors --leave miri --leave loom in {}",
             gate_worktree(&workspace).display()
         )),
         "{}",
@@ -1364,9 +1367,10 @@ fn a_listing_that_fails_after_the_merge_leaves_none_and_only_warns() {
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join("listing-fails"), "").unwrap();
 
-    let (run, _) = full_gate_merging_as(&workspace, &stand_in, &head);
+    let (run, merged) = full_gate_merging_as(&workspace, &stand_in, &head);
 
-    assert!(!listings(&workspace).exists());
+    assert!(!listings(&workspace).join(&merged).exists());
+    assert!(!listings(&workspace).join(&head).exists());
     assert!(
         run.stdout
             .contains("the next stress run lists its base from a checkout"),
@@ -1375,13 +1379,20 @@ fn a_listing_that_fails_after_the_merge_leaves_none_and_only_warns() {
     );
 }
 
-/// No test reads a quick gate's change, so the listing of its base is the
-/// merge's too. A gate that holds none says so and files nothing.
+/// No test reads a quick gate's change, so the listing of its base is copied
+/// to the merge (preserving the base commit's listings without hard links).
+/// A gate that holds none says so and files nothing.
 #[rstest]
 #[case::with_its_bases(true)]
 #[case::without_them(false)]
 fn a_quick_gate_hands_its_bases_listings_to_the_merge(#[case] saved: bool) {
+    use std::os::unix::fs::MetadataExt as _;
+
     let (workspace, head) = pull_request();
+    let base_tip = workspace
+        .git(&["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_owned();
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join("merges-as"), &head).unwrap();
     if saved {
@@ -1395,17 +1406,25 @@ fn a_quick_gate_hands_its_bases_listings_to_the_merge(#[case] saved: bool) {
     );
 
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    let merged = workspace.git(&["rev-parse", "refs/heads/main"]);
-    assert_eq!(
-        listings(&workspace)
-            .join(merged.trim())
-            .join("listed")
-            .is_file(),
-        saved,
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
+    let merged = workspace
+        .git(&["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_owned();
+    let merged_file = listings(&workspace).join(&merged).join("listed");
+    assert_eq!(merged_file.is_file(), saved, "{}{}", run.stdout, run.stderr);
+    if saved {
+        let base_file = listings(&workspace).join(&base_tip).join("listed");
+        assert!(
+            base_file.is_file(),
+            "quick/docs merge must preserve base_tip listings at {}",
+            base_file.display()
+        );
+        assert_ne!(
+            std::fs::metadata(&merged_file).unwrap().ino(),
+            std::fs::metadata(&base_file).unwrap().ino(),
+            "quick/docs merge must use plain copy (distinct inodes), never hard links"
+        );
+    }
     assert_eq!(
         run.stdout
             .contains("the next stress run lists its base from a checkout"),
@@ -1413,6 +1432,219 @@ fn a_quick_gate_hands_its_bases_listings_to_the_merge(#[case] saved: bool) {
         "{}",
         run.stdout
     );
+}
+
+/// Custom `CARGO_TARGET_DIR` is honored for post-merge stress-listings
+/// maintenance, `quick` with `affected == full` removes only `$merged`, and
+/// `quick`/`docs` copies preserve `$base_tip` without hard links and prune
+/// older commit folders (`R-6b`, `X-26`, `#4526`).
+#[test]
+fn stress_listings_honors_cargo_target_dir_and_copies_atomically_with_pruning() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let older_sha = "1111111111111111111111111111111111111111";
+
+    // (a) `quick` with `affected == full` removes only `$merged`, preserving `$base_tip` & `$older_sha`
+    // under a custom `CARGO_TARGET_DIR`.
+    {
+        let (workspace, head) = pull_request();
+        let base_tip = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        let stand_in = stand_ins(&workspace, &head);
+        let custom_target = workspace.path().join("custom-target-a");
+        let custom_listings = custom_target.join("stress-listings");
+        std::fs::create_dir_all(custom_listings.join(older_sha)).unwrap();
+        std::fs::write(custom_listings.join(older_sha).join("listed"), b"older").unwrap();
+        std::fs::create_dir_all(custom_listings.join(&base_tip)).unwrap();
+        std::fs::write(custom_listings.join(&base_tip).join("listed"), b"base").unwrap();
+        std::fs::write(stand_in.join("gate"), "full").unwrap();
+        std::fs::write(stand_in.join("merges-as"), &head).unwrap();
+
+        let target_str = custom_target.to_str().unwrap();
+        let run = merge_with(
+            &workspace,
+            &stand_in,
+            &["--quick"],
+            &[
+                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+                ("CARGO_TARGET_DIR", target_str),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+        let merged = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        assert!(!custom_listings.join(&merged).exists());
+        assert!(custom_listings.join(&base_tip).join("listed").is_file());
+        assert!(custom_listings.join(older_sha).join("listed").is_file());
+        assert!(!listings(&workspace).exists());
+    }
+
+    // (b) `quick` merge under custom `CARGO_TARGET_DIR` copies `$base_tip` -> `$merged`
+    // atomically without hard links, preserves `$base_tip`, leaves no `.stage-*` dir,
+    // and prunes excess older directories to 5 extras.
+    {
+        let (workspace, head) = pull_request();
+        let base_tip = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        let stand_in = stand_ins(&workspace, &head);
+        let custom_target = workspace.path().join("custom-target-b");
+        let custom_listings = custom_target.join("stress-listings");
+        std::fs::create_dir_all(custom_listings.join(&base_tip)).unwrap();
+        std::fs::write(custom_listings.join(&base_tip).join("listed"), b"base").unwrap();
+        for idx in 0..7u8 {
+            let sha = format!("{idx:040x}");
+            let dir = custom_listings.join(&sha);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("listed"), b"old").unwrap();
+        }
+        std::fs::write(stand_in.join("merges-as"), &head).unwrap();
+
+        let target_str = custom_target.to_str().unwrap();
+        let run = merge(
+            &workspace,
+            &stand_in,
+            &[
+                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+                ("CARGO_TARGET_DIR", target_str),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+        let merged = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        let merged_file = custom_listings.join(&merged).join("listed");
+        let base_file = custom_listings.join(&base_tip).join("listed");
+        assert!(merged_file.is_file(), "{}{}", run.stdout, run.stderr);
+        assert!(base_file.is_file(), "base_tip listings must be preserved");
+        assert_ne!(
+            std::fs::metadata(&merged_file).unwrap().ino(),
+            std::fs::metadata(&base_file).unwrap().ino(),
+            "copy must not use hard links"
+        );
+        let entries: Vec<String> = std::fs::read_dir(&custom_listings)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".stage-")),
+            "no staging directory may remain: {entries:?}"
+        );
+        // Kept: `$merged` + `$base_tip` + 5 newest extras = 7 directories.
+        assert_eq!(
+            entries.len(),
+            7,
+            "prune_stress_listings must retain merged + base_tip + 5 extras: {entries:?}"
+        );
+    }
+}
+
+/// Both `quick` copy failure and `t2`/full listing generation failure scope
+/// cleanup to `$merged` / `$head`, preserving `$base_tip` and older commit
+/// listings under custom `CARGO_TARGET_DIR` (`R-6b`, `X-26`, `#4526`).
+#[test]
+fn stress_listings_failure_branches_preserve_base_and_older_commits_under_cargo_target_dir() {
+    let older_sha = "1111111111111111111111111111111111111111";
+
+    // (a) `quick` copy failure (unreadable file inside `$base_tip`) leaves `$base_tip` and
+    // `$older_sha` intact, removes `$merged`, and leaks no `.stage-*` directory.
+    {
+        let (workspace, head) = pull_request();
+        let base_tip = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        let stand_in = stand_ins(&workspace, &head);
+        let custom_target = workspace.path().join("custom-target-c");
+        let custom_listings = custom_target.join("stress-listings");
+        std::fs::create_dir_all(custom_listings.join(older_sha)).unwrap();
+        std::fs::write(custom_listings.join(older_sha).join("listed"), b"older").unwrap();
+        std::fs::create_dir_all(custom_listings.join(&base_tip)).unwrap();
+        std::fs::write(custom_listings.join(&base_tip).join("listed"), b"base").unwrap();
+        let blocked = custom_listings.join(&base_tip).join("unreadable");
+        std::fs::write(&blocked, b"secret").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(stand_in.join("merges-as"), &head).unwrap();
+
+        let target_str = custom_target.to_str().unwrap();
+        let run = merge(
+            &workspace,
+            &stand_in,
+            &[
+                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+                ("CARGO_TARGET_DIR", target_str),
+            ],
+        );
+        // Restore mode before assertions so TempDir cleanup always succeeds.
+        let _ = std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644));
+        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+        let merged = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        assert!(!custom_listings.join(&merged).exists());
+        assert!(custom_listings.join(&base_tip).join("listed").is_file());
+        assert!(custom_listings.join(older_sha).join("listed").is_file());
+        let entries: Vec<String> = std::fs::read_dir(&custom_listings)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.starts_with(".stage-")),
+            "failed copy must clean up staging directory: {entries:?}"
+        );
+        assert!(
+            run.stdout
+                .contains("the next stress run lists its base from a checkout"),
+            "{}",
+            run.stdout
+        );
+    }
+
+    // (b) `t2`/full listing generation failure removes partial `$head` and `$merged` while
+    // preserving `$base_tip` and `$older_sha` under custom `CARGO_TARGET_DIR`.
+    {
+        let (workspace, head) = pull_request();
+        let base_tip = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        let stand_in = stand_ins(&workspace, &head);
+        let custom_target = workspace.path().join("custom-target-d");
+        let custom_listings = custom_target.join("stress-listings");
+        std::fs::create_dir_all(custom_listings.join(older_sha)).unwrap();
+        std::fs::write(custom_listings.join(older_sha).join("listed"), b"older").unwrap();
+        std::fs::create_dir_all(custom_listings.join(&base_tip)).unwrap();
+        std::fs::write(custom_listings.join(&base_tip).join("listed"), b"base").unwrap();
+        std::fs::write(stand_in.join("gate"), "full").unwrap();
+        std::fs::write(stand_in.join("merges-as"), &head).unwrap();
+        std::fs::write(stand_in.join("listing-fails"), "").unwrap();
+
+        let target_str = custom_target.to_str().unwrap();
+        let run = merge(
+            &workspace,
+            &stand_in,
+            &[
+                ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+                ("CARGO_TARGET_DIR", target_str),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+        let merged = workspace
+            .git(&["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_owned();
+        assert!(!custom_listings.join(&merged).exists());
+        assert!(!custom_listings.join(&head).exists());
+        assert!(custom_listings.join(&base_tip).join("listed").is_file());
+        assert!(custom_listings.join(older_sha).join("listed").is_file());
+    }
 }
 
 /// Starts `merge_command`, its output in the file it answers with.
@@ -3603,9 +3835,24 @@ fn quick_override_forces_quick_gate_on_full_affected_records_mode_verifies_and_d
         "{}",
         run.stdout
     );
+    let merged_sha = workspace
+        .git(&["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_owned();
+    let base_tip = workspace
+        .git(&["rev-parse", &format!("{merged_sha}^1")])
+        .trim()
+        .to_owned();
     assert!(
-        !listings(&workspace).exists(),
-        "stale stress-listings must be dropped when --quick merges an affected=full change"
+        !listings(&workspace).join(&merged_sha).exists(),
+        "merged commit must not get stress-listings when --quick merges an affected=full change"
+    );
+    assert!(
+        listings(&workspace)
+            .join(&base_tip)
+            .join("listed")
+            .is_file(),
+        "base_tip stress-listings must remain preserved when --quick merges an affected=full change"
     );
     assert!(
         run.stdout.contains(

@@ -59,6 +59,15 @@ miri:
     [[ "$miri_jobs" =~ ^[1-9][0-9]*$ ]] || miri_jobs=4
     miri_threads="${GOODFETCH_GATE_RUNTIME_GRANT_MIRI_THREADS:-4}"
     [[ "$miri_threads" =~ ^[1-9][0-9]*$ ]] || miri_threads=4
+    # Guard preserved `target/miri` with an external-input stamp (`X-30`, `#4530`).
+    # shellcheck source=ci/target-stamp.sh
+    source ci/target-stamp.sh
+    miri_target_dir="${CARGO_TARGET_DIR:-$PWD/target}/miri"
+    miri_rustc_vv=$(rustc "+$toolchain" -vV 2>/dev/null | tr '\n' '|' || true)
+    miri_ver=$(cargo "+$toolchain" miri -V 2>/dev/null | tr '\n' '|' || true)
+    miri_stamp=$(printf 'toolchain=%s\nrustc=%s\nmiri=%s\nrustflags=%s\nencoded_rustflags=%s\nmiriflags=%s' \
+      "$toolchain" "$miri_rustc_vv" "$miri_ver" "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" "${MIRIFLAGS:-}")
+    target_stamp_ensure "$miri_target_dir" "$miri_stamp"
     # Each module runs once; a `for` loop with no `break` retries nothing
     # (xtask no-retry).
     set -f
@@ -82,12 +91,21 @@ loom:
     [[ "$loom_jobs" =~ ^[1-9][0-9]*$ ]] || loom_jobs=4
     loom_threads="${GOODFETCH_GATE_RUNTIME_GRANT_LOOM_THREADS:-4}"
     [[ "$loom_threads" =~ ^[1-9][0-9]*$ ]] || loom_threads=4
+    # Guard preserved `target/loom` with an external-input stamp (`X-30`, `#4530`).
+    # shellcheck source=ci/target-stamp.sh
+    source ci/target-stamp.sh
+    loom_target_dir="${CARGO_TARGET_DIR:-$PWD/target}/loom"
+    loom_rustc_vv=$(rustc -vV 2>/dev/null | tr '\n' '|' || true)
+    loom_rustflags="${RUSTFLAGS:-} --cfg goodfetch_loom"
+    loom_stamp=$(printf 'rustc=%s\nrustflags=%s\nencoded_rustflags=%s\npreemptions=%s' \
+      "$loom_rustc_vv" "$loom_rustflags" "${CARGO_ENCODED_RUSTFLAGS:-}" "$preemptions")
+    target_stamp_ensure "$loom_target_dir" "$loom_stamp"
     # Each module runs once; a `for` loop with no `break` retries nothing
     # (xtask no-retry).
     set -f
     IFS=$'\n'
     for module in $modules; do
-      RUSTFLAGS="${RUSTFLAGS:-} --cfg goodfetch_loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/loom" \
+      RUSTFLAGS="$loom_rustflags" CARGO_TARGET_DIR="$loom_target_dir" \
         LOOM_MAX_PREEMPTIONS="$preemptions" \
         cargo test --locked --jobs "$loom_jobs" --package "${module%%$'\t'*}" --lib -- "${module#*$'\t'}" --test-threads="$loom_threads"
     done

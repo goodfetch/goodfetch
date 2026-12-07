@@ -1450,6 +1450,8 @@ fn t3_run_sh_closes_fd8_lock_before_spawning_scheduler() {
             "off",
             "--allow-non-main",
             "--no-resume",
+            "--stress-base",
+            "HEAD",
             "--records",
         ])
         .arg(&fx.records)
@@ -1656,6 +1658,211 @@ fn constrained_t3_exports_docs_axe_separate_to_avoid_duplicating_ts_python_axe_s
         env_txt.contains("GOODFETCH_DOCS_AXE_SEPARATE=1"),
         "expected constrained.sh --t3 to export GOODFETCH_DOCS_AXE_SEPARATE=1, got:\n{env_txt}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn constrained_t3_unenforced_fallback_fails_closed_or_marks_partial_without_claiming_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = repo_root().join("ci/test-health/constrained.sh");
+
+    // 1. Both systemctl and systemd-run fail in Linux quiet-window T3 without --allow-partial:
+    //    must fail closed (non-zero, `just` NOT invoked), warn on stderr, and NOT record
+    //    enforced `cpu_quota` or `memory_high` in `phase-env.json`.
+    let fail_bin = dir.path().join("bin-fail");
+    std::fs::create_dir_all(&fail_bin).unwrap();
+    let just_ran_fail = dir.path().join("just-ran-fail");
+    let phase_env_fail = dir.path().join("phase-env-fail.json");
+    write_executable(
+        &fail_bin.join("just"),
+        &format!(
+            "#!/usr/bin/env bash\ntouch \"{}\"\nexit 0\n",
+            just_ran_fail.display()
+        ),
+    );
+    write_executable(&fail_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 1\n");
+    write_executable(
+        &fail_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\nexit 1\n",
+    );
+
+    let run_fail_case = |args: &[&str], seed: &str, env_path: &Path| {
+        let mut cmd = Command::new("bash");
+        strip_gate_runtime_env(&mut cmd);
+        cmd.arg(&script)
+            .args(args)
+            .env("PATH", path_with_stand_in(&fail_bin))
+            .env("GOODFETCH_ORDER_SEED", seed)
+            .env("GOODFETCH_T3_MODE", "quiet-window")
+            .env("GOODFETCH_PHASE_ENV_PATH", env_path)
+            .env(
+                "GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT",
+                "goodfetch-t3-123-0-constrained-shuffled.scope",
+            )
+            .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS", "0-7")
+            .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS", "32")
+            .output()
+            .unwrap()
+    };
+
+    let fail_out = run_fail_case(&["--t3", "--require-cgroup"], "42", &phase_env_fail);
+    assert!(
+        !fail_out.status.success(),
+        "unenforced constrained.sh in Linux quiet-window T3 must fail closed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    assert!(
+        !just_ran_fail.exists(),
+        "fail-closed constrained.sh must not invoke `just`"
+    );
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("warning:") && fail_stderr.contains("--allow-partial"),
+        "expected warning and fail-closed guidance on stderr:\n{fail_stderr}"
+    );
+    let fail_env: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&phase_env_fail).unwrap()).unwrap();
+    assert_eq!(fail_env["cgroup_enforcement"], "unenforced", "{fail_env}");
+    assert!(fail_env.get("cpu_quota").is_none(), "{fail_env}");
+    assert!(fail_env.get("memory_high").is_none(), "{fail_env}");
+    assert!(fail_env.get("allowed_cpus").is_none(), "{fail_env}");
+    assert_eq!(fail_env["order_seed"], 42, "{fail_env}");
+    assert_eq!(fail_env["detect_async_leaks"], true, "{fail_env}");
+
+    // 2. With --allow-partial and --partial-scope-file: warns, records partial-scope reason,
+    //    writes `unenforced` without cpu_quota/memory_high, and runs bare `just`.
+    let partial_reasons = dir.path().join("partial-scope.reasons");
+    let phase_env_partial = dir.path().join("phase-env-partial.json");
+    let partial_out = run_fail_case(
+        &[
+            "--t3",
+            "--require-cgroup",
+            "--allow-partial",
+            "--partial-scope-file",
+            partial_reasons.to_str().unwrap(),
+        ],
+        "43",
+        &phase_env_partial,
+    );
+    assert!(
+        partial_out.status.success(),
+        "--allow-partial bare fallback should succeed:\nstderr:\n{}",
+        String::from_utf8_lossy(&partial_out.stderr)
+    );
+    assert!(
+        just_ran_fail.exists(),
+        "--allow-partial fallback should invoke `just`"
+    );
+    let reasons_txt = std::fs::read_to_string(&partial_reasons).unwrap();
+    assert!(
+        reasons_txt.contains("constrained-shuffled") && reasons_txt.contains("cgroup"),
+        "expected partial-scope reason, got:\n{reasons_txt}"
+    );
+    let partial_env: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&phase_env_partial).unwrap()).unwrap();
+    assert_eq!(
+        partial_env["cgroup_enforcement"], "unenforced",
+        "{partial_env}"
+    );
+    assert!(partial_env.get("cpu_quota").is_none(), "{partial_env}");
+    assert!(partial_env.get("memory_high").is_none(), "{partial_env}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn constrained_t3_enforced_happy_paths_record_effective_limits_and_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = repo_root().join("ci/test-health/constrained.sh");
+
+    // 1. `systemctl set-property` succeeds -> records `systemctl-set-property` + applied limits.
+    let systemctl_bin = dir.path().join("bin-systemctl");
+    std::fs::create_dir_all(&systemctl_bin).unwrap();
+    let phase_env_systemctl = dir.path().join("phase-env-systemctl.json");
+    write_executable(&systemctl_bin.join("just"), "#!/usr/bin/env bash\nexit 0\n");
+    write_executable(
+        &systemctl_bin.join("systemctl"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    write_executable(
+        &systemctl_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\nexit 1\n",
+    );
+
+    let mut systemctl_cmd = Command::new("bash");
+    strip_gate_runtime_env(&mut systemctl_cmd);
+    let systemctl_out = systemctl_cmd
+        .arg(&script)
+        .args(["--t3", "--require-cgroup"])
+        .env("PATH", path_with_stand_in(&systemctl_bin))
+        .env("GOODFETCH_ORDER_SEED", "44")
+        .env("GOODFETCH_T3_MODE", "quiet-window")
+        .env("GOODFETCH_PHASE_ENV_PATH", &phase_env_systemctl)
+        .env(
+            "GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT",
+            "goodfetch-t3-123-0-constrained-shuffled.scope",
+        )
+        .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS", "0-7")
+        .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS", "32")
+        .output()
+        .unwrap();
+    assert!(
+        systemctl_out.status.success(),
+        "systemctl enforced happy path should succeed:\nstderr:\n{}",
+        String::from_utf8_lossy(&systemctl_out.stderr)
+    );
+    let systemctl_env: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&phase_env_systemctl).unwrap()).unwrap();
+    assert_eq!(
+        systemctl_env["cgroup_enforcement"], "systemctl-set-property",
+        "{systemctl_env}"
+    );
+    assert_eq!(systemctl_env["allowed_cpus"], "0-7", "{systemctl_env}");
+    assert_eq!(systemctl_env["cpu_quota"], "800%", "{systemctl_env}");
+    assert!(
+        systemctl_env["memory_high"].as_str().is_some(),
+        "{systemctl_env}"
+    );
+
+    // 2. `systemd-run --user --scope` succeeds -> records `systemd-run-scope` + applied limits.
+    let scope_bin = dir.path().join("bin-systemd-run");
+    std::fs::create_dir_all(&scope_bin).unwrap();
+    let phase_env_scope = dir.path().join("phase-env-systemd-run.json");
+    let scope_log = dir.path().join("sd.log");
+    let just_log = dir.path().join("just.log");
+    write_constrained_stand_ins(&scope_bin, &scope_log, &just_log);
+    write_executable(
+        &scope_bin.join("systemctl"),
+        "#!/usr/bin/env bash\nexit 1\n",
+    );
+
+    let mut scope_cmd = Command::new("bash");
+    strip_gate_runtime_env(&mut scope_cmd);
+    let scope_out = scope_cmd
+        .arg(&script)
+        .args(["--t3", "--require-cgroup"])
+        .env("PATH", path_with_stand_in(&scope_bin))
+        .env("GOODFETCH_ORDER_SEED", "45")
+        .env("GOODFETCH_T3_MODE", "quiet-window")
+        .env("GOODFETCH_PHASE_ENV_PATH", &phase_env_scope)
+        .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS", "0-7")
+        .env("GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS", "32")
+        .output()
+        .unwrap();
+    assert!(
+        scope_out.status.success(),
+        "systemd-run enforced happy path should succeed:\nstderr:\n{}",
+        String::from_utf8_lossy(&scope_out.stderr)
+    );
+    let scope_env: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&phase_env_scope).unwrap()).unwrap();
+    assert_eq!(
+        scope_env["cgroup_enforcement"], "systemd-run-scope",
+        "{scope_env}"
+    );
+    assert_eq!(scope_env["allowed_cpus"], "0-7", "{scope_env}");
+    assert_eq!(scope_env["cpu_quota"], "800%", "{scope_env}");
+    assert!(scope_env["memory_high"].as_str().is_some(), "{scope_env}");
 }
 
 #[cfg(target_os = "linux")]

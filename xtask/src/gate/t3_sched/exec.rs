@@ -35,11 +35,11 @@ use super::{
     Lane, MemoryHighLimit, PERF_TAIL_ACTIVE_MARKER, PERF_TAIL_CORES, PerfScope, PhaseExecOutput,
     PhaseRunner, PlanInput, ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleArguments,
     ScheduleMode, T3NodeSpec, T3SchedulePlan, T3ScheduledExecutor, build_t3_plan,
-    check_print_plan_or_records, collect_per_phase_timeout_overrides, ensure_valid_commit_label,
-    estimate_phase_duration_from_timings, execute_t3_plan, exit_code_from_status,
-    format_realized_order, parse_mem_available_gib, parse_optional_pos_u64_env,
-    parse_optional_u64_env, read_lane_m_override, read_memory_high_env, read_veto_policy,
-    render_plan,
+    check_print_plan_or_records, collect_per_phase_timeout_overrides, discover_fuzz_target_count,
+    ensure_valid_commit_label, estimate_phase_duration_from_timings, execute_t3_plan,
+    exit_code_from_status, format_realized_order, parse_mem_available_gib,
+    parse_optional_pos_u64_env, parse_optional_u64_env, read_lane_m_override, read_memory_high_env,
+    read_veto_policy, render_plan,
 };
 use crate::child_cargo;
 use crate::environment::Environment;
@@ -959,13 +959,7 @@ impl SystemdPhaseRunner {
                 junit_dir,
                 extra_env,
             } => {
-                let ck_env = match extra_env {
-                    Some(extra) if !extra.is_empty() && !self.gate_vars.is_empty() => {
-                        format!("{}\n{extra}\n", self.gate_vars)
-                    }
-                    Some(extra) if !extra.is_empty() => format!("{extra}\n"),
-                    _ => self.gate_vars.clone(),
-                };
+                let ck_env = merge_checkpoint_env(&self.gate_vars, extra_env.as_deref());
                 cmd.args([
                     "gate",
                     "phase-checkpoint",
@@ -996,7 +990,41 @@ impl SystemdPhaseRunner {
         }
         cmd
     }
+}
 
+/// Merges `extra_env` over `gate_vars`, stripping any key in `gate_vars` that
+/// `extra_env` overrides so explicit default values (such as `PROPTEST_CASES=256`
+/// vs unset) produce byte-identical checkpoint environment strings matching
+/// `ci/t3-run.sh#checkpoint_env` (`X-03`).
+fn merge_checkpoint_env(gate_vars: &str, extra_env: Option<&str>) -> String {
+    let Some(extra) = extra_env.filter(|e| !e.is_empty()) else {
+        return gate_vars.to_owned();
+    };
+    if gate_vars.is_empty() {
+        return format!("{extra}\n");
+    }
+    let extra_keys: std::collections::BTreeSet<&str> = extra
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_once('=').map_or(line, |(k, _)| k))
+        .collect();
+    let filtered: Vec<&str> = gate_vars
+        .lines()
+        .filter(|line| {
+            !line.is_empty() && {
+                let key = line.split_once('=').map_or(*line, |(k, _)| k);
+                !extra_keys.contains(key)
+            }
+        })
+        .collect();
+    if filtered.is_empty() {
+        format!("{extra}\n")
+    } else {
+        format!("{}\n{extra}\n", filtered.join("\n"))
+    }
+}
+
+impl SystemdPhaseRunner {
     fn append_timing_line(&self, rec: &TimingRecord<'_>) {
         let cgroup = serde_json::from_str::<serde_json::Value>(&rec.meta.cgroup_json)
             .unwrap_or(serde_json::Value::Null);
@@ -1082,13 +1110,27 @@ impl SystemdPhaseRunner {
         ));
         output::line(&format!("Timings JSONL: {}", self.timings_file.display()));
     }
+    fn recorded_phase_exits(&self) -> BTreeMap<String, i32> {
+        let rows = self
+            .summary_rows
+            .lock()
+            .expect("invariant: summary_rows lock not poisoned");
+        let mut exits = BTreeMap::new();
+        for row in rows.iter() {
+            if !row.skipped && row.phase != "junit-scan" {
+                exits.insert(row.phase.clone(), row.exit_code);
+            }
+        }
+        exits
+    }
+
     fn snapshot_and_record_phase_env(
         &self,
         request: &StepExecutionRequest,
         spec: &T3NodeSpec,
         grant: &ResolvedNodeGrant,
-    ) {
-        snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir);
+    ) -> Result<()> {
+        snapshot_phase_junit_files(&spec.name, &self.root, &self.target_root, &self.junit_dir)?;
         let order_seed = request
             .node
             .env_overrides
@@ -1115,9 +1157,11 @@ impl SystemdPhaseRunner {
             &self.junit_dir.join(&spec.name),
             &grant.cpus.format_spec(),
             &grant.memory_high.systemd_value(),
+            self.uses_systemd_scope(),
             order_seed,
             detect_async_leaks,
         );
+        Ok(())
     }
 
     fn log_phase_start(
@@ -1145,6 +1189,49 @@ impl SystemdPhaseRunner {
             grant.timeout_s,
             log_file.display()
         ));
+    }
+
+    fn finalize_phase_artifacts(
+        &self,
+        request: &StepExecutionRequest,
+        spec: &T3NodeSpec,
+        grant: &ResolvedNodeGrant,
+        meta_file: &Path,
+        raw_exit_status: &mut i32,
+    ) -> PhaseMetaFile {
+        if spec.name == "heavy-stress" {
+            let _ = std::fs::remove_dir_all(self.target_root.join("stress-base"));
+        }
+        if spec.name != "junit-scan"
+            && let Err(err) = self.snapshot_and_record_phase_env(request, spec, grant)
+        {
+            output::error(&format!(
+                "error: failed to snapshot JUnit files for T3 phase {}: {err:#}",
+                spec.name
+            ));
+            if *raw_exit_status == 0 {
+                *raw_exit_status = 1;
+            }
+        }
+        let meta = read_phase_meta_file(meta_file);
+        let _ = std::fs::remove_file(meta_file);
+        if spec.name != "junit-scan"
+            && !meta.skipped
+            && let Err(err) = crate::junit::manifest::write_phase_exit(
+                &self.junit_dir.join(&spec.name),
+                &spec.name,
+                *raw_exit_status,
+            )
+        {
+            output::error(&format!(
+                "error: failed to write phase exit receipt for T3 phase {}: {err:#}",
+                spec.name
+            ));
+            if *raw_exit_status == 0 {
+                *raw_exit_status = 1;
+            }
+        }
+        meta
     }
 
     fn spawn_phase_process(
@@ -1196,7 +1283,7 @@ impl PhaseRunner for SystemdPhaseRunner {
 
         let (mut cmd, unit_name) =
             self.build_command(request, spec, grant, &defer_file, &meta_file);
-        let raw_exit_status = self.spawn_phase_process(
+        let mut raw_exit_status = self.spawn_phase_process(
             &mut cmd,
             spec,
             grant,
@@ -1206,17 +1293,11 @@ impl PhaseRunner for SystemdPhaseRunner {
         )?;
 
         let interrupted = self.active.is_terminating() || self.stop_signal().is_some();
-        if spec.name == "heavy-stress" {
-            let _ = std::fs::remove_dir_all(self.target_root.join("stress-base"));
-        }
-        if spec.name != "junit-scan" {
-            self.snapshot_and_record_phase_env(request, spec, grant);
-        }
+        let meta =
+            self.finalize_phase_artifacts(request, spec, grant, &meta_file, &mut raw_exit_status);
         let elapsed_secs = started.elapsed().as_secs();
         let end_utc = utc_now_iso();
-        let meta = read_phase_meta_file(&meta_file);
         let lane_psi = meta.lane_psi_avg10;
-        let _ = std::fs::remove_file(&meta_file);
 
         output::line(&format!(
             "=== T3 phase {}: ended after {elapsed_secs}s with exit status {raw_exit_status} ===",
@@ -1611,77 +1692,96 @@ pub(super) fn probe_systemd_cpuset_delegation(
 
 /// Snapshots transient runner JUnit XML files produced by `phase` into
 /// `<t3_junit_dir>/<phase>/` and deletes the transient originals (exact parity
-/// with `snapshot_phase_junit` in `ci/t3-run.sh`).
+/// with `snapshot_phase_junit` in `ci/t3-run.sh`), failing closed on directory
+/// creation, directory read, or file move errors (`X-07`).
 pub(super) fn snapshot_phase_junit_files(
     phase: &str,
     root: &Path,
     target_root: &Path,
     t3_junit_dir: &Path,
-) {
+) -> Result<()> {
     let dest = t3_junit_dir.join(phase);
     match phase {
         "nextest-t3" | "daemon-soak" => {
-            move_nextest_profile_junit(root, target_root, "t3", &dest);
+            move_nextest_profile_junit(root, target_root, "t3", &dest)?;
         }
         "docker-sinks" => {
-            move_nextest_profile_junit(root, target_root, "container", &dest);
+            move_nextest_profile_junit(root, target_root, "container", &dest)?;
         }
         "lazyfs-smoke" => {
-            move_nextest_profile_junit(root, target_root, "ci", &dest);
+            move_nextest_profile_junit(root, target_root, "ci", &dest)?;
         }
         "ts-python" => {
-            move_dir_junits(&root.join("target/junit"), &dest);
+            move_dir_junits(&root.join("target/junit"), &dest)?;
         }
         "visual-docs" => {
-            move_dir_junits(&root.join("target/visual-image/junit"), &dest);
-            move_dir_junits(&root.join("target/junit"), &dest);
+            move_dir_junits(&root.join("target/visual-image/junit"), &dest)?;
+            move_dir_junits(&root.join("target/junit"), &dest)?;
         }
         "swarm-dst-proptest" => {
             for profile in ["t3", "quick", "default", "ci"] {
-                move_nextest_profile_junit(root, target_root, profile, &dest);
+                move_nextest_profile_junit(root, target_root, profile, &dest)?;
             }
             for base in [target_root.join("nextest"), root.join("target/nextest")] {
-                let Ok(entries) = std::fs::read_dir(&base) else {
+                if !base.exists() {
                     continue;
-                };
-                let mut profiles: Vec<String> = entries
-                    .filter_map(Result::ok)
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|name| name.starts_with("simulation-seed-"))
-                    .collect();
+                }
+                let entries = std::fs::read_dir(&base).with_context(|| {
+                    format!("reading nextest JUnit directory {}", base.display())
+                })?;
+                let mut profiles = Vec::new();
+                for entry in entries {
+                    let entry = entry.with_context(|| {
+                        format!("iterating nextest JUnit directory {}", base.display())
+                    })?;
+                    if let Ok(name) = entry.file_name().into_string()
+                        && name.starts_with("simulation-seed-")
+                    {
+                        profiles.push(name);
+                    }
+                }
                 profiles.sort();
                 for profile in profiles {
-                    move_nextest_profile_junit(root, target_root, &profile, &dest);
+                    move_nextest_profile_junit(root, target_root, &profile, &dest)?;
                 }
             }
-            move_dir_junits(&root.join("target/junit"), &dest);
+            move_dir_junits(&root.join("target/junit"), &dest)?;
         }
         "heavy-stress" => {
-            move_nextest_profile_junit(root, target_root, "ci", &dest);
-            move_dir_junits(&root.join("target/junit"), &dest);
+            move_nextest_profile_junit(root, target_root, "ci", &dest)?;
+            move_dir_junits(&root.join("target/junit"), &dest)?;
         }
         "constrained-shuffled" => {
             for base in [target_root.join("nextest"), root.join("target/nextest")] {
-                let Ok(entries) = std::fs::read_dir(&base) else {
+                if !base.exists() {
                     continue;
-                };
-                let mut profiles: Vec<String> = entries
-                    .filter_map(Result::ok)
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .collect();
+                }
+                let entries = std::fs::read_dir(&base).with_context(|| {
+                    format!("reading nextest JUnit directory {}", base.display())
+                })?;
+                let mut profiles = Vec::new();
+                for entry in entries {
+                    let entry = entry.with_context(|| {
+                        format!("iterating nextest JUnit directory {}", base.display())
+                    })?;
+                    if let Ok(name) = entry.file_name().into_string() {
+                        profiles.push(name);
+                    }
+                }
                 profiles.sort();
                 for profile in profiles {
-                    move_nextest_profile_junit(root, target_root, &profile, &dest);
+                    move_nextest_profile_junit(root, target_root, &profile, &dest)?;
                 }
             }
-            move_dir_junits(&root.join("target/junit"), &dest);
+            move_dir_junits(&root.join("target/junit"), &dest)?;
         }
         "counts-deep" | "perf" => {
-            move_dir_junits(&target_root.join("junit").join(phase), &dest);
-            move_dir_junits(&root.join("target/junit").join(phase), &dest);
+            move_dir_junits(&target_root.join("junit").join(phase), &dest)?;
+            move_dir_junits(&root.join("target/junit").join(phase), &dest)?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn parse_bool_flag(raw: &str) -> Option<bool> {
@@ -1693,45 +1793,75 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
 }
 
 /// Persists `<t3_junit_dir>/<phase>/phase-env.json` with the phase's
-/// authoritative cgroup CPU/memory limits, optional `order_seed`, and
-/// `detect_async_leaks` (`F-11`), preserving any `order_seed`,
-/// `detect_async_leaks`, or inner enforced `cpu_quota` / `memory_high` already
-/// recorded by the phase (for example `constrained-shuffled`).
+/// effective enforced cgroup CPU/memory limits, enforcement status, optional
+/// `order_seed`, and `detect_async_leaks` (`F-11`, `X-16`), preserving inner
+/// enforced limits only when the phase explicitly confirmed enforcement
+/// (`systemctl-set-property` or `systemd-run-scope`) and never mistaking
+/// intended or unenforced limits for enforced limits.
 pub(super) fn write_phase_env_json(
     phase_junit_dir: &Path,
     allowed_cpus: &str,
     memory_high: &str,
+    scope_enforced: bool,
     order_seed: Option<u64>,
     detect_async_leaks: Option<bool>,
 ) {
+    use crate::phase_env::{CgroupEnforcement, PhaseEnv};
+
     let env_path = phase_junit_dir.join("phase-env.json");
     let existing = std::fs::read_to_string(&env_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<crate::phase_env::PhaseEnv>(&raw).ok());
-    let grant_cpus = (!allowed_cpus.trim().is_empty()).then(|| allowed_cpus.to_owned());
-    let grant_mem = (!memory_high.trim().is_empty()).then(|| memory_high.to_owned());
-    let has_inner_quota = existing
-        .as_ref()
-        .and_then(|env| env.cpu_quota.as_deref())
-        .is_some_and(|v| !v.trim().is_empty());
-    let payload = if has_inner_quota {
-        let prev = existing.unwrap_or_default();
-        crate::phase_env::PhaseEnv {
-            allowed_cpus: prev.allowed_cpus.or(grant_cpus),
-            memory_high: prev.memory_high.or(grant_mem),
-            cpu_quota: prev.cpu_quota,
-            order_seed: order_seed.or(prev.order_seed),
-            detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
+        .and_then(|raw| serde_json::from_str::<PhaseEnv>(&raw).ok())
+        .map(|mut env| {
+            env.normalize();
+            env
+        });
+    let grant_cpus =
+        (scope_enforced && !allowed_cpus.trim().is_empty()).then(|| allowed_cpus.trim().to_owned());
+    let grant_mem =
+        (scope_enforced && !memory_high.trim().is_empty()).then(|| memory_high.trim().to_owned());
+    let payload = match existing.as_ref().and_then(|env| env.cgroup_enforcement) {
+        Some(
+            enforcement @ (CgroupEnforcement::SystemctlSetProperty
+            | CgroupEnforcement::SystemdRunScope),
+        ) => {
+            let prev = existing.unwrap_or_default();
+            PhaseEnv {
+                allowed_cpus: prev.allowed_cpus.or(grant_cpus),
+                memory_high: prev.memory_high.or(grant_mem),
+                cpu_quota: prev.cpu_quota,
+                cgroup_enforcement: Some(enforcement),
+                order_seed: order_seed.or(prev.order_seed),
+                detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
+            }
         }
-    } else {
-        let prev_order = existing.as_ref().and_then(|env| env.order_seed);
-        let prev_leaks = existing.as_ref().and_then(|env| env.detect_async_leaks);
-        crate::phase_env::PhaseEnv {
-            allowed_cpus: grant_cpus,
-            memory_high: grant_mem,
-            cpu_quota: None,
-            order_seed: order_seed.or(prev_order),
-            detect_async_leaks: prev_leaks.or(detect_async_leaks),
+        Some(CgroupEnforcement::Unenforced) => {
+            let prev = existing.unwrap_or_default();
+            PhaseEnv {
+                allowed_cpus: None,
+                memory_high: None,
+                cpu_quota: None,
+                cgroup_enforcement: Some(CgroupEnforcement::Unenforced),
+                order_seed: order_seed.or(prev.order_seed),
+                detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
+            }
+        }
+        None => {
+            let prev_order = existing.as_ref().and_then(|env| env.order_seed);
+            let prev_leaks = existing.as_ref().and_then(|env| env.detect_async_leaks);
+            let enforcement = if scope_enforced && (grant_cpus.is_some() || grant_mem.is_some()) {
+                Some(CgroupEnforcement::SystemdRunScope)
+            } else {
+                Some(CgroupEnforcement::Unenforced)
+            };
+            PhaseEnv {
+                allowed_cpus: grant_cpus,
+                memory_high: grant_mem,
+                cpu_quota: None,
+                cgroup_enforcement: enforcement,
+                order_seed: order_seed.or(prev_order),
+                detect_async_leaks: prev_leaks.or(detect_async_leaks),
+            }
         }
     };
     if std::fs::create_dir_all(phase_junit_dir).is_ok()
@@ -1759,7 +1889,12 @@ fn move_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn move_nextest_profile_junit(root: &Path, target_root: &Path, profile: &str, dest: &Path) {
+fn move_nextest_profile_junit(
+    root: &Path,
+    target_root: &Path,
+    profile: &str,
+    dest: &Path,
+) -> Result<()> {
     let candidates = [
         target_root.join("nextest").join(profile).join("junit.xml"),
         root.join("target/nextest").join(profile).join("junit.xml"),
@@ -1768,44 +1903,66 @@ fn move_nextest_profile_junit(root: &Path, target_root: &Path, profile: &str, de
         if !report.is_file() {
             continue;
         }
-        if std::fs::create_dir_all(dest).is_ok() {
-            let _ = move_file_atomic(&report, &dest.join(format!("nextest-{profile}.xml")));
-        }
+        std::fs::create_dir_all(dest)
+            .with_context(|| format!("creating T3 phase JUnit directory {}", dest.display()))?;
+        let target_path = dest.join(format!("nextest-{profile}.xml"));
+        move_file_atomic(&report, &target_path).with_context(|| {
+            format!(
+                "moving JUnit report {} to {}",
+                report.display(),
+                target_path.display()
+            )
+        })?;
     }
+    Ok(())
 }
 
-fn move_dir_junits(src_dir: &Path, dest: &Path) {
+fn move_dir_junits(src_dir: &Path, dest: &Path) -> Result<()> {
     if !src_dir.is_dir() {
-        return;
+        return Ok(());
     }
     let mut files = Vec::new();
-    collect_xml_files(src_dir, &mut files);
+    collect_xml_files(src_dir, &mut files)?;
     files.sort();
     for report in files {
-        let Ok(rel) = report.strip_prefix(src_dir) else {
-            continue;
-        };
+        let rel = report.strip_prefix(src_dir).with_context(|| {
+            format!(
+                "computing relative JUnit path for {} under {}",
+                report.display(),
+                src_dir.display()
+            )
+        })?;
         let target = dest.join(rel);
-        if let Some(parent) = target.parent()
-            && std::fs::create_dir_all(parent).is_ok()
-        {
-            let _ = move_file_atomic(&report, &target);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("creating T3 phase JUnit directory {}", parent.display())
+            })?;
         }
+        move_file_atomic(&report, &target).with_context(|| {
+            format!(
+                "moving JUnit report {} to {}",
+                report.display(),
+                target.display()
+            )
+        })?;
     }
+    Ok(())
 }
 
-fn collect_xml_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
+fn collect_xml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("reading JUnit source directory {}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("iterating JUnit source directory {}", dir.display()))?;
         let path = entry.path();
         if path.is_dir() {
-            collect_xml_files(&path, out);
+            collect_xml_files(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "xml") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 fn read_phase_meta_file(path: &Path) -> PhaseMetaFile {
@@ -1921,7 +2078,7 @@ fn utc_now_iso() -> String {
     Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
+fn resolve_plan_input(args: &ScheduleArguments, root: &Path) -> Result<PlanInput> {
     let requested_schedule = if args.serial {
         ScheduleMode::Serial
     } else {
@@ -1965,6 +2122,7 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
         lane_m_memory_high: mem_high_lane_m,
         caller_fuzz_target_seconds,
         caller_fuzz_seconds,
+        fuzz_target_count: discover_fuzz_target_count(root),
         global_timeout_override_s,
         per_phase_timeout_overrides_s,
         slice: args.slice.clone(),
@@ -1977,7 +2135,7 @@ pub(super) fn run_schedule_cli(
     started: Instant,
 ) -> Result<ExitCode> {
     check_print_plan_or_records(args)?;
-    let input = resolve_plan_input(args)?;
+    let input = resolve_plan_input(args, &environment.root)?;
     let plan = build_t3_plan(&input)?;
     if args.print_plan {
         output::line(render_plan(&plan).trim_end_matches('\n'));
@@ -2040,12 +2198,20 @@ pub(super) fn run_schedule_cli(
         "Realized schedule order: {}",
         format_realized_order(&realized)
     ));
-    let verdict = if let Some(sig) = summary.interrupted_signal {
+    let mut verdict = if let Some(sig) = summary.interrupted_signal {
         128 + sig
     } else {
         summary.first_red_status.unwrap_or(0)
     };
-    write_t3_junit_manifest_best_effort(&executor.runner.junit_dir, verdict);
+    let phase_exits = executor.runner.recorded_phase_exits();
+    if let Err(err) = write_t3_junit_manifest(&executor.runner.junit_dir, verdict, &phase_exits) {
+        output::error(&format!(
+            "error: failed to write canonical T3 JUnit manifest: {err:#}"
+        ));
+        if verdict == 0 {
+            verdict = 1;
+        }
+    }
     executor.runner.print_summary_table(verdict);
     if !summary.red.is_empty() {
         let failed: Vec<String> = summary
@@ -2098,12 +2264,17 @@ fn build_scheduled_executor(
     ))
 }
 
-fn write_t3_junit_manifest_best_effort(junit_dir: &Path, verdict: i32) {
-    if let Err(err) = crate::junit::manifest::write_canonical_t3_manifest(junit_dir, verdict) {
-        output::error(&format!(
-            "warning: failed to write canonical T3 JUnit manifest: {err:#}"
-        ));
-    }
+fn write_t3_junit_manifest(
+    junit_dir: &Path,
+    verdict: i32,
+    phase_exits: &BTreeMap<String, i32>,
+) -> Result<()> {
+    crate::junit::manifest::write_canonical_t3_manifest_with_phases(
+        junit_dir,
+        verdict,
+        phase_exits,
+    )?;
+    Ok(())
 }
 
 fn build_systemd_runner(

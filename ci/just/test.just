@@ -8,7 +8,9 @@ docs-site-build:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}pnpm --filter @goodfetch/website run build
-    {{ _xtask }} docs-samples extract
+    if [[ "${GOODFETCH_DOCS_SAMPLES_EXTRACTED:-}" != "1" || ! -f target/docs-samples/manifest.json ]]; then
+      {{ _xtask }} docs-samples extract
+    fi
     {{ _xtask }} docs-samples check --language-check target/docs-site/language-check.json
 
 # Runs the offline internal link and `#fragment` check (`lychee`) over the

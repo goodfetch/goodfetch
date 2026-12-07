@@ -1736,7 +1736,7 @@ fn open_connections(
     let declared = declared_charges(&connection).map_err(|error| sqlite_error(path, &error))?;
     // Opened beside the writer's, before any write: once the writer closed,
     // an open would meet its last close.
-    let checkpointing = open_wal_checkpointer(path, options.vfs.as_deref(), options.durability)
+    let checkpointing = open_wal_checkpointer(path, options.vfs.as_deref())
         .map_err(|error| sqlite_error(path, &error))?;
     Ok((connection, deferring, declared, checkpointing))
 }

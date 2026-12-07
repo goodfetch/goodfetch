@@ -237,7 +237,7 @@ const ALWAYS: [&str; 14] = [
 
 #[test]
 fn a_variable_only_the_launcher_reads_is_not_one_of_the_steps() {
-    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_EVIDENCE_CHUNK=chunk-1\nGOODFETCH_EVIDENCE_DIR=target/gate-evidence/001-t2\nGOODFETCH_EVIDENCE_STEP=t2-suite\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CGROUP_DIR=/sys/fs/cgroup/gate\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_NO_RESUME=1\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMINGS=/tmp/goodfetch-gate-timings.jsonl\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
+    let launched = "CARGO_INCREMENTAL=0\nGOODFETCH_DOCS_SAMPLES_EXTRACTED=1\nGOODFETCH_EVIDENCE_CHUNK=chunk-1\nGOODFETCH_EVIDENCE_DIR=target/gate-evidence/001-t2\nGOODFETCH_EVIDENCE_STEP=t2-suite\nGOODFETCH_GATE_CGROUP=auto\nGOODFETCH_GATE_CGROUP_DIR=/sys/fs/cgroup/gate\nGOODFETCH_GATE_CORES=12\nGOODFETCH_GATE_CPUS=0-11\nGOODFETCH_GATE_FAIL_FAST=1\nGOODFETCH_GATE_FULL=1\nGOODFETCH_GATE_IN_CGROUP=1\nGOODFETCH_GATE_KEY=/keys/gate.key\nGOODFETCH_GATE_MEMORY_HIGH_GB=45\nGOODFETCH_GATE_MIN_FREE_GB=65\nGOODFETCH_GATE_NO_RESUME=1\nGOODFETCH_GATE_RECORDS=/records\nGOODFETCH_GATE_LAYER=backstop\nGOODFETCH_GATE_T2_CHUNK_SIZE=1\nGOODFETCH_GATE_TIMINGS=/tmp/goodfetch-gate-timings.jsonl\nGOODFETCH_GATE_TIMING_FILE=/tmp/timings.tsv\nGOODFETCH_LAZYFS=/lazyfs\nGOODFETCH_PERF_PULL_REQUEST=/merge-gate/target/perf-pull-request.json\nGOODFETCH_PYTEST_WORKERS=4\nGOODFETCH_QUICK_BASE=origin/spec\nGOODFETCH_QUIET_SHARE_LOCK=/locks/bench.lock\nGOODFETCH_QUIET_SHARE_LOCK_HELD=1\nGOODFETCH_RESULTS_DIR=/vol/results\nGOODFETCH_STEPS_DIR=/steps\nGOODFETCH_STEP=lint\nGOODFETCH_T3_CORES=16\nGOODFETCH_T3_MEMORY_HIGH_GB=64\nGOODFETCH_T3_MODE=disjoint-cores\nGOODFETCH_T3_STATE=/vol/t3-state.json";
 
     assert_eq!(
         step_variables(launched, Path::new("/merge-gate")),
@@ -518,6 +518,41 @@ fn quiet_share_lock_check_fails_closed_when_held_and_passes_after_release() {
     drop(file);
     let _ = std::fs::remove_file(&holder_path);
     check_quiet_share_lock(&lock_path).expect("passes once released");
+}
+
+#[cfg(unix)]
+#[test]
+fn quiet_share_lock_check_retries_transient_shared_lock_without_holder() {
+    use std::io::BufRead as _;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+    std::fs::write(&lock_path, "").expect("create lock");
+
+    let mut holder = Command::new("perl")
+        .args([
+            "-MFcntl=:flock",
+            "-MTime::HiRes=usleep",
+            "-e",
+            "open(my $fh, '+<', $ARGV[0]) or die $!; flock($fh, LOCK_SH) or die $!; $| = 1; print \"LOCKED\\n\"; usleep(300_000);",
+        ])
+        .arg(&lock_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn LOCK_SH holder");
+
+    let mut line = String::new();
+    std::io::BufReader::new(holder.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("read LOCKED");
+    assert_eq!(line.trim(), "LOCKED");
+
+    check_quiet_share_lock(&lock_path)
+        .expect("transient LOCK_SH without .holder must succeed after backoff");
+
+    let status = holder.wait().expect("reap holder");
+    assert!(status.success());
 }
 
 /// The Pre-merge suite's selection of a member holds every Quick test of
@@ -4528,7 +4563,12 @@ fn t3_run_cli_validates_fuzz_and_perf_flags() {
         strip_ambient_t3_env(&mut cmd);
         let out = cmd
             .args(args)
-            .args(["--records", records.to_str().unwrap()])
+            .args([
+                "--stress-base",
+                "HEAD~1",
+                "--records",
+                records.to_str().unwrap(),
+            ])
             .current_dir(repo_root)
             .env("GOODFETCH_GATE_MIN_FREE_GB", "0")
             .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
@@ -4599,6 +4639,49 @@ fn t3_debt_shell_fallback_rejects_empty_and_invalid_fuzz_mode() {
 }
 
 #[cfg(unix)]
+fn init_temp_git_repo_commits(repo: &Path, count: usize) -> Vec<String> {
+    use std::process::Command;
+
+    std::fs::create_dir_all(repo).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test User"]);
+    (1..=count)
+        .map(|idx| {
+            std::fs::write(repo.join("f.txt"), format!("v{idx}\n")).unwrap();
+            git(&["add", "f.txt"]);
+            git(&["commit", "--quiet", "--no-verify", "-m", &format!("c{idx}")]);
+            git(&["rev-parse", "HEAD"])
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn checkout_detached(repo: &Path, sha: &str) {
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["checkout", "--quiet", "--detach", sha])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn t3_debt_shell_fallback_matches_rust_fuzz_debt_semantics() {
     use std::path::Path;
@@ -4609,20 +4692,21 @@ fn t3_debt_shell_fallback_matches_rust_fuzz_debt_semantics() {
         .expect("workspace root");
     let script = repo_root.join("ci/t3-debt.sh");
     let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
     let records = dir.path().join("records");
     let state_path = records.join("t3-state.json");
-
+    let [sha1, sha2, sha3, sha4]: [String; 4] =
+        init_temp_git_repo_commits(&repo, 4).try_into().unwrap();
     let run = |args: &[&str]| {
         Command::new(&script)
             .args(args)
             .args(["--records", records.to_str().unwrap()])
-            .current_dir(repo_root)
+            .current_dir(&repo)
             .env("GOODFETCH_T3_SHELL_ONLY", "1")
             .output()
             .unwrap()
     };
 
-    // Two merges advance both T3 and fuzz debt counters.
     assert!(run(&["record-merge"]).status.success());
     let second_stdout = String::from_utf8_lossy(&run(&["record-merge"]).stdout).into_owned();
     assert!(
@@ -4631,61 +4715,60 @@ fn t3_debt_shell_fallback_matches_rust_fuzz_debt_semantics() {
         "unexpected record-merge output: {second_stdout}"
     );
 
-    // `quiet-window` with `--fuzz-mode off` resets T3 merge debt while preserving fuzz debt.
-    let sha1 = "1111111111111111111111111111111111111111";
-    let sha2 = "2222222222222222222222222222222222222222";
+    checkout_detached(&repo, &sha1);
     assert!(
         run(&[
             "record-green",
-            sha1,
+            &sha1,
             "--mode",
             "quiet-window",
             "--fuzz-mode",
-            "off",
+            "off"
         ])
         .status
         .success()
     );
     let state = super::t3::load_state(&state_path).unwrap();
-    assert_eq!(state.last_green_commit.as_deref(), Some(sha1));
+    assert_eq!(state.last_green_commit.as_deref(), Some(sha1.as_str()));
     assert_eq!(state.merges_since_last_green, 0);
     assert_eq!(state.merges_since_last_green_fuzz, 2);
     assert_eq!(state.last_green_fuzz_commit, None);
     assert_eq!(state.last_green_fuzz_tier, None);
 
-    // `disjoint-cores` with `--fuzz-mode=replay` preserves both quiet-window
-    // T3 debt (`last_green_commit` and `merges_since_last_green`) and fuzz debt.
     assert!(run(&["record-merge"]).status.success());
+    checkout_detached(&repo, &sha2);
     assert!(
         run(&[
             "record-green",
-            sha2,
+            &sha2,
             "--mode",
             "disjoint-cores",
-            "--fuzz-mode=replay",
+            "--fuzz-mode=replay"
         ])
         .status
         .success()
     );
     let state = super::t3::load_state(&state_path).unwrap();
-    assert_eq!(state.last_green_commit.as_deref(), Some(sha1));
+    assert_eq!(state.last_green_commit.as_deref(), Some(sha1.as_str()));
     assert_eq!(state.merges_since_last_green, 1);
     assert_eq!(state.merges_since_last_green_fuzz, 3);
     assert_eq!(state.last_green_fuzz_commit, None);
     assert_eq!(state.last_green_fuzz_tier, None);
 
-    // `quick` and `deep` reset fuzz debt and record their respective tiers.
-    let sha3 = "3333333333333333333333333333333333333333";
-    let sha4 = "4444444444444444444444444444444444444444";
     for (sha, fuzz_args, expected_tier) in [
         (
-            sha3,
+            sha3.as_str(),
             &["--fuzz-mode", "quick"][..],
             super::t3::FuzzTier::Quick,
         ),
-        (sha4, &["--fuzz-mode=deep"][..], super::t3::FuzzTier::Deep),
+        (
+            sha4.as_str(),
+            &["--fuzz-mode=deep"][..],
+            super::t3::FuzzTier::Deep,
+        ),
     ] {
         assert!(run(&["record-merge"]).status.success());
+        checkout_detached(&repo, sha);
         let mut args = vec!["record-green", sha, "--mode", "quiet-window"];
         args.extend_from_slice(fuzz_args);
         assert!(run(&args).status.success());
@@ -4845,6 +4928,7 @@ fn setup_reversed_parent_repo(work: &Path) -> (String, String, String) {
     };
 
     git(&["init", "--quiet", "-b", "main"]);
+    std::fs::write(work.join(".git/info/exclude"), "/ci\n/target\n").unwrap();
     git(&["config", "user.email", "test@example.com"]);
     git(&["config", "user.name", "Test User"]);
     std::fs::write(work.join("a.txt"), "base\n").unwrap();
@@ -4944,7 +5028,7 @@ fn t3_run_refuses_reversed_parent_head_and_allow_non_main_never_records_green() 
     // 2. Canonical origin/main first-parent commits succeed.
     for canonical in [&canonical_merge, &main_base] {
         checkout(canonical);
-        let ok = run_t3(&["--dry-run"]);
+        let ok = run_t3(&["--dry-run", "--stress-base", &main_base]);
         assert!(
             ok.status.success(),
             "canonical first-parent {canonical} must pass:\n{}",
@@ -4979,6 +5063,8 @@ fn t3_run_refuses_reversed_parent_head_and_allow_non_main_never_records_green() 
             "lanes",
             "--allow-non-main",
             "--no-resume",
+            "--stress-base",
+            &main_base,
             "--records",
             records.to_str().unwrap(),
         ])
@@ -5081,12 +5167,20 @@ fn t3_preflight_uses_portable_budget_for_both_modes() {
     let run_dry = |mode: &str, extra_args: &[&str]| {
         let mut cmd = Command::new(&script);
         strip_ambient_t3_env(&mut cmd);
-        cmd.args(["--mode", mode, "--dry-run", "--allow-non-main", "--records"])
-            .arg(&records)
-            .args(extra_args)
-            .current_dir(repo_root)
-            .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
-            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path);
+        cmd.args([
+            "--mode",
+            mode,
+            "--dry-run",
+            "--allow-non-main",
+            "--stress-base",
+            "HEAD~1",
+            "--records",
+        ])
+        .arg(&records)
+        .args(extra_args)
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path);
         let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -5318,6 +5412,8 @@ fn t3_preflight_honors_explicit_overrides() {
         "disjoint-cores",
         "--dry-run",
         "--allow-non-main",
+        "--stress-base",
+        "HEAD~1",
         "--records",
     ])
     .arg(dir.path().join("records"))
@@ -5387,15 +5483,34 @@ impl T3N06Fixture {
         extra_args: &[&str],
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
+        self.run_t3_with_options(no_resume, true, true, extra_args, extra_env)
+    }
+
+    fn run_t3_with_options(
+        &self,
+        no_resume: bool,
+        clear_state: bool,
+        default_stress_base: bool,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
         let _ = std::fs::remove_file(&self.xtask_log);
         let _ = std::fs::remove_file(&self.just_log);
-        let _ = std::fs::remove_file(self.records.join("t3-state.json"));
+        if clear_state {
+            let _ = std::fs::remove_file(self.records.join("t3-state.json"));
+        }
         let mut cmd = std::process::Command::new("bash");
         strip_ambient_t3_env(&mut cmd);
         cmd.current_dir(&self.work)
             .args(["ci/t3-run.sh", "--mode", "quiet-window", "--serial"]);
         if no_resume {
             cmd.arg("--no-resume");
+        }
+        let has_stress_or_phase = extra_args
+            .iter()
+            .any(|arg| *arg == "--run-phase" || arg.starts_with("--stress-base"));
+        if default_stress_base && !has_stress_or_phase {
+            cmd.args(["--stress-base", &self.base_sha]);
         }
         cmd.arg("--records")
             .arg(&self.records)
@@ -5458,6 +5573,7 @@ fn init_t3_n06_repo(repo_root: &Path, work: &Path) -> String {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     git(&["init", "--quiet", "-b", "main"]);
+    std::fs::write(work.join(".git/info/exclude"), "/ci\n/target\n").unwrap();
     git(&["config", "user.email", "test@example.com"]);
     git(&["config", "user.name", "Test User"]);
     git(&[
@@ -5528,6 +5644,41 @@ case "${{1:-}}" in
           phase-record) printf 'recorded=true\n' ;;
           record-green) printf 'recorded-green\n' ;;
           record-fuzz-green) printf 'recorded-fuzz-green\n' ;;
+          last-green)
+            rec_dir=""
+            shift 3
+            while [[ $# -gt 0 ]]; do if [[ $1 == --records ]]; then rec_dir=$2; shift 2; else shift; fi; done
+            if [[ -n $rec_dir && -f "$rec_dir/t3-state.json" ]]; then perl -MJSON::PP -0777 -e 'open my $f, "<", shift or exit 1; local $/; my $d = JSON::PP::decode_json(<$f>); print $d->{{last_green_commit}} if defined $d->{{last_green_commit}};' "$rec_dir/t3-state.json"; fi
+            ;;
+          write-junit-manifest)
+            if [[ ${{TEST_FAIL_MANIFEST:-0}} == 1 ]]; then
+              echo "simulated manifest write failure" >&2
+              exit 9
+            fi
+            ;;
+          schedule)
+            if [[ -n ${{TEST_SCHEDULE_ACTION:-}} ]]; then
+              junit_arg=""
+              shift 3
+              while [[ $# -gt 0 ]]; do
+                case "$1" in
+                  --junit-dir) junit_arg=$2; shift 2 ;;
+                  *) shift ;;
+                esac
+              done
+              mkdir -p "$junit_arg"
+              if [[ $TEST_SCHEDULE_ACTION == write-manifest-fail ]]; then
+                mkdir -p "$junit_arg/nextest-t3"
+                printf '<testsuites tests="1"/>\n' >"$junit_arg/nextest-t3/nextest-t3.xml"
+                printf '{{"sentinel":"scheduler-owned"}}\n' >"$junit_arg/manifest.json"
+                exit 100
+              elif [[ $TEST_SCHEDULE_ACTION == fuzz-receipt-only-fail ]]; then
+                mkdir -p "$junit_arg/fuzz-run"
+                printf '{{"schema_version":1,"commit":"deadbeef","mode":"deep","stage":"run","status":"fail","targets_expected":1,"targets_with_receipt":1,"failures":[]}}\n' >"$junit_arg/fuzz-run/fuzz-receipt.json"
+                exit 1
+              fi
+            fi
+            ;;
         esac
         ;;
     esac
@@ -5604,7 +5755,7 @@ esac
     std::fs::write(&fake_fuse, "").unwrap();
     let fake_tools = dir.join("fake-tools");
     std::fs::create_dir_all(&fake_tools).unwrap();
-    for tool in ["valgrind", "gungraun-runner", "fusermount3"] {
+    for tool in ["valgrind", "gungraun-runner", "strace", "fusermount3"] {
         let p = fake_tools.join(tool);
         std::fs::write(&p, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5987,6 +6138,679 @@ fn t3_n06_gungraun_skipped_checkpoints_and_manifest_order() {
     );
     let full_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
     assert_metrology_outputs_and_checkpoints(&fx, &full_log, true, "positive control");
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_junit_scan_fails_closed_on_zero_xml_or_manifest_error_and_footer_preserves_scheduler_manifest()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+    let junit_dir = fx.work.join("target/t3-junit");
+
+    // 1) Non-skipped JUnit-producing phase recorded (`phase-exit.json`) with
+    //    zero discovered XML files -> `junit-scan` must exit non-zero (`X-07`).
+    let nextest_dir = junit_dir.join("nextest-t3");
+    std::fs::create_dir_all(&nextest_dir).unwrap();
+    std::fs::write(
+        nextest_dir.join("phase-exit.json"),
+        "{\"phase\":\"nextest-t3\",\"exit_status\":0}\n",
+    )
+    .unwrap();
+    let zero_xml = fx.run_t3_mode(
+        false,
+        &["--run-phase", "junit-scan"],
+        &[(
+            "GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR",
+            junit_dir.to_str().unwrap(),
+        )],
+    );
+    assert!(
+        !zero_xml.status.success(),
+        "junit-scan must fail closed on 0 XML files after a non-skipped JUnit-producing phase:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&zero_xml.stdout),
+        String::from_utf8_lossy(&zero_xml.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&zero_xml.stderr).contains("zero JUnit XML files"),
+        "expected explicit zero-XML error on stderr:\n{}",
+        String::from_utf8_lossy(&zero_xml.stderr)
+    );
+
+    // 2) When XML exists and `write-junit-manifest` fails, `junit-scan` must
+    //    propagate the non-zero exit status instead of downgrading to a warning (`X-07`).
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        "<testsuites tests=\"1\"/>\n",
+    )
+    .unwrap();
+    let bad_manifest = fx.run_t3_mode(
+        false,
+        &["--run-phase", "junit-scan"],
+        &[
+            (
+                "GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR",
+                junit_dir.to_str().unwrap(),
+            ),
+            ("TEST_FAIL_MANIFEST", "1"),
+        ],
+    );
+    assert!(
+        !bad_manifest.status.success(),
+        "junit-scan must fail closed when write-junit-manifest fails:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&bad_manifest.stdout),
+        String::from_utf8_lossy(&bad_manifest.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_manifest.stderr).contains("failed to write canonical"),
+        "expected canonical manifest error on stderr:\n{}",
+        String::from_utf8_lossy(&bad_manifest.stderr)
+    );
+
+    // 3) Scheduled mode failure footer must NOT clobber `t3 schedule`'s manifest (`X-07`).
+    std::fs::write(&fx.xtask_log, "").unwrap();
+    let sched_fail = fx.run_t3_mode(
+        false,
+        &["--schedule", "lanes-fold", "--fuzz=off"],
+        &[("TEST_SCHEDULE_ACTION", "write-manifest-fail")],
+    );
+    assert_eq!(sched_fail.status.code(), Some(100));
+    let manifest_raw = std::fs::read_to_string(junit_dir.join("manifest.json")).unwrap();
+    assert!(
+        manifest_raw.contains("scheduler-owned"),
+        "failure footer must not overwrite scheduler's manifest.json: {manifest_raw}"
+    );
+    let xlog_sched = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        !xlog_sched.contains("xtask gate t3 write-junit-manifest "),
+        "failure footer must not invoke write-junit-manifest when scheduler already wrote manifest.json:\n{xlog_sched}"
+    );
+
+    // 4) Failure footer triggers `triage-from-junit` when ONLY `fuzz-receipt.json`
+    //    exists under `target/t3-junit/` with zero `*.xml` files (`X-40`).
+    let _ = std::fs::remove_dir_all(&junit_dir);
+    std::fs::write(&fx.xtask_log, "").unwrap();
+    let fuzz_fail = fx.run_t3_mode(
+        false,
+        &["--schedule", "lanes-fold", "--fuzz=deep"],
+        &[
+            ("TEST_SCHEDULE_ACTION", "fuzz-receipt-only-fail"),
+            ("GOODFETCH_T3_AUTO_TRIAGE", "1"),
+        ],
+    );
+    assert_eq!(fuzz_fail.status.code(), Some(1));
+    let xlog_fuzz = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        xlog_fuzz.contains("xtask triage-from-junit "),
+        "failure footer must invoke triage-from-junit on fuzz-receipt.json even with zero XML files:\n{xlog_fuzz}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_debt_shell_fallback_refuses_dirty_tree_outside_rnd_and_mismatched_head() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let script = repo_root.join("ci/t3-debt.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let records = dir.path().join("records");
+    let state_path = records.join("t3-state.json");
+    let [c1, c2]: [String; 2] = init_temp_git_repo_commits(&repo, 2).try_into().unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(&script)
+            .args(args)
+            .args(["--records", records.to_str().unwrap()])
+            .current_dir(&repo)
+            .env("GOODFETCH_T3_SHELL_ONLY", "1")
+            .output()
+            .unwrap()
+    };
+
+    // Mismatched HEAD is refused on both record-green and record-fuzz-green.
+    let mismatch_g = run(&["record-green", &c1, "--mode", "quiet-window"]);
+    assert!(!mismatch_g.status.success());
+    let mismatch_f = run(&["record-fuzz-green", &c1, "--fuzz-mode", "deep"]);
+    assert!(!mismatch_f.status.success());
+    assert!(!state_path.exists());
+
+    // Dirty strictly under `rnd/` is allowed.
+    std::fs::create_dir_all(repo.join("rnd")).unwrap();
+    std::fs::write(repo.join("rnd/notes.md"), "ok\n").unwrap();
+    let rnd_ok = run(&["record-green", &c2, "--mode", "quiet-window"]);
+    assert!(
+        rnd_ok.status.success(),
+        "dirty rnd/ must remain allowed: {}",
+        String::from_utf8_lossy(&rnd_ok.stderr)
+    );
+    let baseline_state = std::fs::read_to_string(&state_path).unwrap();
+
+    // Control #8 (`X-05`): dirty outside `rnd/` refuses both commands without mutating state.
+    std::fs::write(repo.join("outside.txt"), "dirty\n").unwrap();
+    let dirty_g = run(&[
+        "record-green",
+        &c2,
+        "--mode",
+        "quiet-window",
+        "--fuzz-mode",
+        "deep",
+    ]);
+    assert!(!dirty_g.status.success());
+    let dirty_f = run(&["record-fuzz-green", &c2, "--fuzz-mode", "deep"]);
+    assert!(!dirty_f.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap(),
+        baseline_state
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_x05_dirty_worktree_outside_rnd_fails_fast_while_rnd_remains_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+
+    // Dirty strictly under `rnd/` is allowed on canonical T3.
+    std::fs::create_dir_all(fx.work.join("rnd")).unwrap();
+    std::fs::write(fx.work.join("rnd/scratch.txt"), "ok\n").unwrap();
+    let rnd_ok = fx.run_t3(&["--dry-run"], &[]);
+    assert!(
+        rnd_ok.status.success(),
+        "dirty rnd/ must remain allowed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&rnd_ok.stdout),
+        String::from_utf8_lossy(&rnd_ok.stderr)
+    );
+
+    // Control #8 (`X-05`): dirty file outside `rnd/` fails fast (exit 2) without `--allow-non-main`.
+    std::fs::write(fx.work.join("untracked.txt"), "dirty\n").unwrap();
+    let dirty_fail = fx.run_t3(&["--dry-run"], &[]);
+    assert_eq!(
+        dirty_fail.status.code(),
+        Some(2),
+        "dirty worktree outside rnd/ must fail fast with exit 2:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&dirty_fail.stdout),
+        String::from_utf8_lossy(&dirty_fail.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dirty_fail.stderr).contains("uncommitted changes outside rnd/"),
+        "expected dirty worktree diagnostic:\n{}",
+        String::from_utf8_lossy(&dirty_fail.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_x06_null_last_green_requires_stress_base_and_narrower_base_marks_partial_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+
+    // Add a third commit so we have c1 (`base_sha`) -> c2 (`mid_sha`) -> c3 (`head_sha`).
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&fx.work)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let mid_sha = git(&["rev-parse", "HEAD"]);
+    git(&[
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--no-verify",
+        "-m",
+        "c3",
+    ]);
+    let head_sha = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/remotes/origin/main", &head_sha]);
+
+    // 1. Null `last_green_commit` without `--stress-base` fails closed (exit 2).
+    let missing_base = fx.run_t3_with_options(true, true, false, &["--dry-run"], &[]);
+    assert_eq!(
+        missing_base.status.code(),
+        Some(2),
+        "null last_green without --stress-base must fail closed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&missing_base.stdout),
+        String::from_utf8_lossy(&missing_base.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_base.stderr).contains("--stress-base"),
+        "expected --stress-base guidance:\n{}",
+        String::from_utf8_lossy(&missing_base.stderr)
+    );
+
+    // 2. Non-null `last_green_commit` (`c1`) with narrower `--stress-base` (`c2`)
+    //    marks partial scope and refuses `record-green`.
+    let state_path = fx.records.join("t3-state.json");
+    super::t3::record_green(
+        &state_path,
+        &fx.base_sha,
+        super::t3_common::T3Mode::QuietWindow,
+        None,
+        "2026-12-06T00:00:00Z",
+        10,
+    )
+    .unwrap();
+    let narrower = fx.run_t3_with_options(true, false, false, &["--stress-base", &mid_sha], &[]);
+    assert!(
+        narrower.status.success(),
+        "narrower --stress-base run failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&narrower.stdout),
+        String::from_utf8_lossy(&narrower.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&narrower.stdout);
+    assert!(
+        stdout.contains("REFUSING t3-debt record-green"),
+        "narrower --stress-base must refuse record-green:\n{stdout}"
+    );
+    let xlog = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        !xlog.contains("record-green"),
+        "narrower --stress-base must NEVER invoke record-green:\n{xlog}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_x03_swarm_dst_proptest_checkpoint_keys_realized_proptest_cases() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let mut cmd = std::process::Command::new("bash");
+    strip_ambient_t3_env(&mut cmd);
+    let out = cmd
+        .current_dir(repo_root)
+        .env_remove("PROPTEST_CASES")
+        .args([
+            "-c",
+            r#"
+            set -euo pipefail
+            fuzz_mode="deep"
+            perf_mode="full"
+            commit="0000000000000000000000000000000000000000"
+            last_green=""
+            eval "$(awk '/^checkpoint_name_for_phase\(\)/,/^checkpoint_check\(\)/' ci/t3-run.sh | sed '$d')"
+            gate_vars="CARGO_INCREMENTAL=0"
+            unset_env=$(checkpoint_env swarm-dst-proptest)
+            gate_vars=$(printf 'CARGO_INCREMENTAL=0\nPROPTEST_CASES=256')
+            explicit_256_env=$(PROPTEST_CASES=256 checkpoint_env swarm-dst-proptest)
+            gate_vars=$(printf 'CARGO_INCREMENTAL=0\nPROPTEST_CASES=1')
+            reduced_1_env=$(PROPTEST_CASES=1 checkpoint_env swarm-dst-proptest)
+            printf 'UNSET_EQ_256=%s\n' "$([[ $unset_env == "$explicit_256_env" ]] && echo true || echo false)"
+            printf 'UNSET_EQ_1=%s\n' "$([[ $unset_env == "$reduced_1_env" ]] && echo true || echo false)"
+            printf 'COUNT_256=%s\n' "$(printf '%s\n' "$explicit_256_env" | grep -c '^PROPTEST_CASES=')"
+            printf 'UNSET:\n%s\nREDUCED:\n%s\n' "$unset_env" "$reduced_1_env"
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "proptest checkpoint_env probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("UNSET_EQ_256=true"), "{stdout}");
+    assert!(stdout.contains("UNSET_EQ_1=false"), "{stdout}");
+    assert!(stdout.contains("COUNT_256=1"), "{stdout}");
+    assert!(stdout.contains("PROPTEST_CASES=256"), "{stdout}");
+    assert!(stdout.contains("PROPTEST_CASES=1"), "{stdout}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn t3_x09_missing_strace_fails_closed_in_linux_quiet_window_and_skips_with_allow_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+    let path_no_strace =
+        path_without_tool(&fx.path_with_tools, "strace", &dir.path().join("no-strace"));
+
+    // Control #7 (`X-09`): missing `strace` fails closed in Linux quiet-window without `--allow-partial`.
+    let fail_out = fx.run_t3(&[], &[("PATH", &path_no_strace)]);
+    assert!(
+        !fail_out.status.success(),
+        "missing strace in Linux quiet-window must fail closed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        stderr.contains("strace") && stderr.contains("counts-deep"),
+        "expected strace fail-closed diagnostic:\n{stderr}"
+    );
+    let fail_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(!fail_log.contains("record-green"));
+
+    // With `--allow-partial`, skips counts-deep cleanly and blocks `record-green`.
+    let partial_out = fx.run_t3(&["--allow-partial"], &[("PATH", &path_no_strace)]);
+    assert!(
+        partial_out.status.success(),
+        "--allow-partial with missing strace must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&partial_out.stdout),
+        String::from_utf8_lossy(&partial_out.stderr)
+    );
+    let partial_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(!partial_log.contains("record-green"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn t3_x16_unenforced_cgroup_fails_closed_and_blocks_record_green_with_allow_partial() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let constrained_dst = fx.work.join("ci/test-health/constrained.sh");
+    std::fs::remove_file(&constrained_dst).unwrap();
+    std::os::unix::fs::symlink(
+        repo_root.join("ci/test-health/constrained.sh"),
+        &constrained_dst,
+    )
+    .unwrap();
+
+    // Put failing systemctl/systemd-run and a stub just ahead of fx.path_with_tools.
+    let fail_cg = dir.path().join("fail-cg-bin");
+    std::fs::create_dir_all(&fail_cg).unwrap();
+    for tool in ["systemctl", "systemd-run"] {
+        let p = fail_cg.join(tool);
+        std::fs::write(&p, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let stub_just = fail_cg.join("just");
+    std::fs::write(&stub_just, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&stub_just, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_fail_cg = format!("{}:{}", fail_cg.display(), fx.path_with_tools);
+
+    // Without --allow-partial in Linux quiet-window T3: fails closed.
+    let fail_out = fx.run_t3(&[], &[("PATH", &path_fail_cg)]);
+    assert!(
+        !fail_out.status.success(),
+        "unenforced constrained.sh in Linux quiet-window must fail closed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_env: crate::phase_env::PhaseEnv = serde_json::from_str(
+        &std::fs::read_to_string(
+            fx.work
+                .join("target/t3-junit/constrained-shuffled/phase-env.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fail_env.cgroup_enforcement,
+        Some(crate::phase_env::CgroupEnforcement::Unenforced)
+    );
+    assert_eq!(fail_env.cpu_quota, None);
+    assert_eq!(fail_env.memory_high, None);
+    assert_eq!(fail_env.allowed_cpus, None);
+    let fail_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(!fail_log.contains("record-green"));
+
+    // With --allow-partial: runs bare, records partial-scope reason, and refuses record-green.
+    let partial_out = fx.run_t3(&["--allow-partial"], &[("PATH", &path_fail_cg)]);
+    assert!(
+        partial_out.status.success(),
+        "--allow-partial with unenforced cgroup must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&partial_out.stdout),
+        String::from_utf8_lossy(&partial_out.stderr)
+    );
+    let partial_stdout = String::from_utf8_lossy(&partial_out.stdout);
+    assert!(
+        partial_stdout.contains("REFUSING t3-debt record-green"),
+        "expected REFUSING t3-debt record-green:\n{partial_stdout}"
+    );
+    assert!(
+        partial_stdout.contains("constrained-shuffled ran without cgroup enforcement"),
+        "expected partial-scope reason in output:\n{partial_stdout}"
+    );
+    let reasons = std::fs::read_to_string(
+        fx.work
+            .join("target/t3-nextest-metadata/partial-scope.reasons"),
+    )
+    .unwrap();
+    assert!(
+        reasons.contains("constrained-shuffled ran without cgroup enforcement"),
+        "expected partial-scope.reasons entry:\n{reasons}"
+    );
+    let partial_env: crate::phase_env::PhaseEnv = serde_json::from_str(
+        &std::fs::read_to_string(
+            fx.work
+                .join("target/t3-junit/constrained-shuffled/phase-env.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        partial_env.cgroup_enforcement,
+        Some(crate::phase_env::CgroupEnforcement::Unenforced)
+    );
+    assert_eq!(partial_env.cpu_quota, None);
+    assert_eq!(partial_env.memory_high, None);
+    let partial_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(!partial_log.contains("record-green"));
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_e4_top_level_scrubs_leaked_runtime_vars_while_run_phase_honors_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+
+    // Top-level invocation with leaked internal runtime vars must scrub and log every one,
+    // so leaked `GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE=HEAD~1` cannot bypass X-06.
+    let top_level = fx.run_t3_with_options(
+        true,
+        true,
+        false,
+        &["--dry-run"],
+        &[
+            ("GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL", "1"),
+            ("GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE", "HEAD~1"),
+            ("GOODFETCH_GATE_RUNTIME_T3_TIMEOUT_S", "1"),
+            ("GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS", "1"),
+            ("GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS", "0-1"),
+        ],
+    );
+    assert_eq!(
+        top_level.status.code(),
+        Some(2),
+        "leaked STRESS_BASE must be scrubbed so X-06 still fails closed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&top_level.stdout),
+        String::from_utf8_lossy(&top_level.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&top_level.stderr);
+    for var in [
+        "GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL",
+        "GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE",
+        "GOODFETCH_GATE_RUNTIME_T3_TIMEOUT_S",
+        "GOODFETCH_GATE_RUNTIME_T3_FUZZ_CHECKPOINT_SECONDS",
+        "GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS",
+    ] {
+        assert!(
+            stderr.contains(var),
+            "expected scrubbed variable `{var}` in warning:\n{stderr}"
+        );
+    }
+
+    // Scheduler-spawned `--run-phase` invocation continues honoring runtime vars without scrubbing.
+    let junit_dir = fx.work.join("target/t3-junit/nextest-t3");
+    std::fs::create_dir_all(&junit_dir).unwrap();
+    std::fs::write(
+        junit_dir.join("nextest-t3.xml"),
+        "<testsuites tests=\"1\"/>\n",
+    )
+    .unwrap();
+    let child = fx.run_t3_with_options(
+        false,
+        true,
+        false,
+        &["--run-phase", "junit-scan"],
+        &[
+            ("GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL", "1"),
+            ("GOODFETCH_GATE_RUNTIME_T3_TIMEOUT_S", "45"),
+            (
+                "GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR",
+                fx.work.join("target/t3-junit").to_str().unwrap(),
+            ),
+        ],
+    );
+    assert!(
+        child.status.success(),
+        "--run-phase child failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&child.stderr).contains("scrubbed leaked ambient T3 runtime"),
+        "--run-phase must not scrub scheduler runtime vars:\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_x28_junit_scan_timeout_budget_is_900s_and_honors_override() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let mut cmd = std::process::Command::new("bash");
+    strip_ambient_t3_env(&mut cmd);
+    let out = cmd
+        .current_dir(repo_root)
+        .args([
+            "-c",
+            r#"
+            set -euo pipefail
+            eval "$(awk '/^phase_timeout_seconds\(\)/,/^}/' ci/t3-run.sh)"
+            printf 'junit-scan=%s\n' "$(phase_timeout_seconds junit-scan)"
+            printf 'journeys=%s\n' "$(phase_timeout_seconds journeys)"
+            printf 'conformance=%s\n' "$(phase_timeout_seconds conformance)"
+            printf 'override=%s\n' "$(GOODFETCH_T3_TIMEOUT_JUNIT_SCAN_S=1200 phase_timeout_seconds junit-scan)"
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "phase_timeout_seconds probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for expected in [
+        "junit-scan=900",
+        "journeys=300",
+        "conformance=300",
+        "override=1200",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "expected `{expected}` in:\n{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_run_sh_snapshot_phase_junit_and_phase_exit_json_fail_closed_under_or_capture() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = std::process::Command::new("bash");
+    strip_ambient_t3_env(&mut cmd);
+    let out = cmd
+        .current_dir(repo_root)
+        .env("TEST_WORK", dir.path())
+        .args([
+            "-c",
+            r#"
+            set -euo pipefail
+            eval "$(awk '/^move_nextest_profile_junit\(\)/,/^# Emits a minimal JUnit/' ci/t3-run.sh | sed '$d')"
+
+            root="$TEST_WORK/root"
+            xtask_target_root="$TEST_WORK/xtask-target"
+            t3_junit_dir="$TEST_WORK/t3-junit"
+            mkdir -p "$root/target/junit" "$xtask_target_root/nextest/t3" "$t3_junit_dir"
+
+            # 1) mkdir -p fails inside move_nextest_profile_junit under `|| snap_rc=$?`
+            printf '<testsuites/>' >"$xtask_target_root/nextest/t3/junit.xml"
+            : >"$t3_junit_dir/nextest-t3"
+            snap_rc=0
+            snapshot_phase_junit "nextest-t3" 2>/dev/null || snap_rc=$?
+            printf 'case1_rc=%d case1_src=%s\n' "$snap_rc" "$([[ -f $xtask_target_root/nextest/t3/junit.xml ]] && echo kept || echo deleted)"
+            rm -f "$t3_junit_dir/nextest-t3"
+
+            # 2) cp fails inside move_nextest_profile_junit (target path blocks file copy even as root) under `|| snap_rc=$?`
+            mkdir -p "$t3_junit_dir/nextest-t3/nextest-t3.xml/junit.xml"
+            snap_rc=0
+            snapshot_phase_junit "nextest-t3" 2>/dev/null || snap_rc=$?
+            printf 'case2_rc=%d case2_src=%s\n' "$snap_rc" "$([[ -f $xtask_target_root/nextest/t3/junit.xml ]] && echo kept || echo deleted)"
+            rm -rf "$t3_junit_dir/nextest-t3"
+
+            # 3) cp fails inside move_dir_junits under `|| snap_rc=$?`
+            printf '<testsuites/>' >"$root/target/junit/vitest.xml"
+            mkdir -p "$t3_junit_dir/ts-python/vitest.xml/vitest.xml"
+            snap_rc=0
+            snapshot_phase_junit "ts-python" 2>/dev/null || snap_rc=$?
+            printf 'case3_rc=%d case3_src=%s\n' "$snap_rc" "$([[ -f $root/target/junit/vitest.xml ]] && echo kept || echo deleted)"
+            rm -rf "$t3_junit_dir/ts-python"
+
+            # 4) cp fails inside constrained-shuffled inline loop under `|| snap_rc=$?`
+            mkdir -p "$t3_junit_dir/constrained-shuffled/nextest-t3.xml/junit.xml"
+            snap_rc=0
+            snapshot_phase_junit "constrained-shuffled" 2>/dev/null || snap_rc=$?
+            printf 'case4_rc=%d case4_src=%s\n' "$snap_rc" "$([[ -f $xtask_target_root/nextest/t3/junit.xml ]] && echo kept || echo deleted)"
+            rm -rf "$t3_junit_dir/constrained-shuffled"
+
+            # 5) write_phase_exit_json fails on partial printf write under `|| exit_rec_rc=$?`
+            exit_rec_rc=0
+            write_phase_exit_json "nextest-t3" "not-a-number" 2>/dev/null || exit_rec_rc=$?
+            tmp_left=$(find "$t3_junit_dir/nextest-t3" -name 'phase-exit.json.tmp.*' 2>/dev/null | wc -l | tr -d ' ')
+            printf 'case5_rc=%d case5_dest=%s case5_tmps=%s\n' \
+              "$exit_rec_rc" \
+              "$([[ -e $t3_junit_dir/nextest-t3/phase-exit.json ]] && echo present || echo absent)" \
+              "$tmp_left"
+
+            # 6) write_phase_exit_json fails when mkdir -p fails under `|| exit_rec_rc=$?`
+            rm -rf "$t3_junit_dir/nextest-t3"
+            : >"$t3_junit_dir/nextest-t3"
+            exit_rec_rc=0
+            write_phase_exit_json "nextest-t3" 0 2>/dev/null || exit_rec_rc=$?
+            printf 'case6_rc=%d\n' "$exit_rec_rc"
+            "#,
+        ])
+        .output()
+        .expect("run bash probe");
+    assert!(
+        out.status.success(),
+        "bash probe exited unexpectedly: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "case1_rc=1 case1_src=kept",
+            "case2_rc=1 case2_src=kept",
+            "case3_rc=1 case3_src=kept",
+            "case4_rc=1 case4_src=kept",
+            "case5_rc=1 case5_dest=absent case5_tmps=0",
+            "case6_rc=1",
+        ],
+        "snapshot_phase_junit / write_phase_exit_json must fail closed without deleting XMLs or moving truncated receipts:\n{stdout}"
+    );
 }
 
 #[cfg(unix)]
@@ -6454,13 +7278,14 @@ fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars
     }
     allowed_cmd
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("NEXTEST_TEST_THREADS", "12");
+        .env("NEXTEST_TEST_THREADS", "12")
+        .env("NEXTEST_NO_PAGER", "1");
     let allowed = allowed_cmd.output().expect("run narrowing guard");
     assert!(allowed.status.success());
     assert_eq!(
         String::from_utf8_lossy(&allowed.stdout).trim(),
         "",
-        "reserved grant variables must be permitted by narrowing guard"
+        "reserved grant and display-only nextest variables must be permitted by narrowing guard"
     );
 
     // 2. Disallowed narrowing variables remain refused.
@@ -6474,6 +7299,7 @@ fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars
         "PW_TEST_HTML_REPORT_OPEN",
         "INSTA_UPDATE",
         "NEXTEST_PROFILE",
+        "NEXTEST_FILTER",
     ] {
         let out = Command::new("bash")
             .args(["-c", &script])

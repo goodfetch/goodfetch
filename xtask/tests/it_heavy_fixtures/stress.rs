@@ -1529,3 +1529,72 @@ fn t2_stress_selects_only_lightweight_pr_diff_tests_and_defers_heavy_to_t3() {
         "heavy quarantine exit must be 20x in T3: {t3:?}"
     );
 }
+
+/// A 0-byte saved `pytest.txt` (from an interrupted or corrupted save) must be
+/// rejected by `stress select` and fall back to listing the base from a
+/// checkout, so deleted Python tests cannot slip past the Floor (`R-6c`, `#4526`).
+#[test]
+fn zero_byte_saved_pytest_listing_is_rejected_and_falls_back_to_checkout() {
+    let (workspace, base) = base();
+    let saved = workspace.xtask(&["stress", "listings", "--out", "saved"]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    // Corrupt the saved pytest listing to 0 bytes.
+    workspace.write(&format!("saved/{base}/pytest.txt"), b"");
+    // Delete a Python test at HEAD without recording a `Quality-change:` trailer.
+    workspace.edit(
+        "tests/test_steady.py",
+        "def test_unchanged() -> None:\n    \"\"\"Passes.\"\"\"\n\n\n",
+        "",
+    );
+    workspace.commit_all();
+
+    let outcome = workspace.xtask(&[
+        "stress", "select", "--base", &base, "--saved", "saved", "--tier", "all",
+    ]);
+
+    assert_ne!(
+        outcome.code, 0,
+        "0-byte saved pytest.txt must not let a deleted Python test pass:\nstdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome
+            .stderr
+            .contains("tests/test_steady.py::test_unchanged"),
+        "expected deleted-test finding for tests/test_steady.py::test_unchanged:\n{}",
+        outcome.stderr
+    );
+}
+
+/// When pytest legitimately collects zero tests, `stress listings` writes the
+/// positive `# goodfetch-pytest-listing-empty` receipt (strictly containing no
+/// `::`), and `stress select` accepts it as zero base tests without falling
+/// back to a checkout (`R-6c`, `#4526`).
+#[test]
+fn empty_pytest_suite_writes_non_empty_receipt_and_reuses_it_without_checkout() {
+    let workspace = Workspace::from_fixture("stress");
+    workspace.remove_folder("tests");
+    workspace.install_runners();
+    let base = workspace.commit_all();
+
+    let saved = workspace.xtask(&["stress", "listings", "--out", "saved"]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    let receipt = workspace.read_text(&format!("saved/{base}/pytest.txt"));
+    assert_eq!(receipt, "# goodfetch-pytest-listing-empty\n");
+    assert!(
+        !receipt.contains("::"),
+        "empty pytest receipt must never contain `::`: {receipt:?}"
+    );
+
+    let outcome = workspace.xtask(&[
+        "stress", "select", "--base", &base, "--saved", "saved", "--tier", "all",
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains("pytest: the base's listing is the one saved in"),
+        "expected saved empty pytest receipt to be reused without checkout:\n{}",
+        outcome.stderr
+    );
+}

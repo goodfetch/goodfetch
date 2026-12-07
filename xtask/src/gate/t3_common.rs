@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 
 use super::host;
 use crate::environment::Environment;
@@ -58,6 +58,32 @@ pub(super) fn resolve_clean_head_and_tree(
     }
     let tree = git::line(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
     Ok(Some((live_head, tree)))
+}
+
+/// Enforces clean worktree (ignoring `rnd/`, matching [`resolve_clean_head_and_tree`])
+/// and confirms `HEAD` matches `commit` before authoritative `t3-state.json`
+/// writes (`X-05`).
+pub(super) fn ensure_clean_worktree_at_commit(
+    root: &Path,
+    commit: &str,
+    action: &str,
+) -> Result<()> {
+    let Some((live_head, _tree)) = resolve_clean_head_and_tree(root, None)? else {
+        bail!(
+            "refusing {action} for commit {commit}: worktree has uncommitted changes outside `rnd/`"
+        );
+    };
+    let resolved_commit = git::line(
+        root,
+        &["rev-parse", "--verify", &format!("{commit}^{{commit}}")],
+    )
+    .with_context(|| format!("resolving commit `{commit}` for {action}"))?;
+    let resolved_commit = resolved_commit.trim();
+    ensure!(
+        resolved_commit == live_head,
+        "refusing {action} for commit {commit}: worktree HEAD is {live_head}"
+    );
+    Ok(())
 }
 
 /// Computes the host fingerprint from `explicit_host` or the live host

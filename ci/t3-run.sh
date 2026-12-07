@@ -2299,10 +2299,20 @@ run_constrained_shuffled() {
     ((seed > 0)) || seed=1
   fi
   phase_order_seed="$seed"
+  local constrained_args=(--t3)
+  if [[ $mode == quiet-window && $(uname -s) == Linux ]]; then
+    constrained_args+=(--require-cgroup)
+  fi
+  if $allow_partial; then
+    constrained_args+=(--allow-partial)
+  fi
+  if [[ -n ${t3_meta_dir:-} ]]; then
+    constrained_args+=(--partial-scope-file "$t3_meta_dir/partial-scope.reasons")
+  fi
   t3_run_cmd "$(phase_timeout_seconds "constrained-shuffled")" env \
     "GOODFETCH_ORDER_SEED=$seed" \
     "GOODFETCH_PHASE_ENV_PATH=$t3_junit_dir/constrained-shuffled/phase-env.json" \
-    "$here/test-health/constrained.sh" --t3
+    "$here/test-health/constrained.sh" "${constrained_args[@]}"
 }
 
 run_junit_scan() {

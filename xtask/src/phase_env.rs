@@ -20,9 +20,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::output;
 
+/// Recorded cgroup enforcement outcome for a T3 phase (`X-16`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum CgroupEnforcement {
+    /// Limits applied in place via `systemctl --user set-property --runtime`.
+    SystemctlSetProperty,
+    /// Limits applied by launching the phase in a `systemd-run --user --scope`.
+    SystemdRunScope,
+    /// Cgroup enforcement failed or was unavailable; phase ran unconstrained.
+    Unenforced,
+}
+
 /// Recorded execution environment for a T3 phase (`phase-env.json`), used to
 /// replay failures under matching cgroup CPU/memory/quota limits, order seed,
-/// and async-leak detection (`F-11`).
+/// and async-leak detection (`F-11`, `X-16`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PhaseEnv {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,6 +43,8 @@ pub(crate) struct PhaseEnv {
     pub(crate) memory_high: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cpu_quota: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cgroup_enforcement: Option<CgroupEnforcement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) order_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,8 +76,18 @@ impl PhaseEnv {
 
     /// Validates `allowed_cpus`, `memory_high`, and `cpu_quota` against strict
     /// Linux cpuset / systemd property token grammars before passing them to
-    /// `systemd-run -p ...`.
+    /// `systemd-run -p ...`, and rejects `unenforced` records that claim
+    /// enforced cgroup limits (`X-16`).
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.cgroup_enforcement == Some(CgroupEnforcement::Unenforced)
+            && (self.allowed_cpus.is_some()
+                || self.memory_high.is_some()
+                || self.cpu_quota.is_some())
+        {
+            bail!(
+                "phase env marked `unenforced` must not record allowed_cpus, memory_high, or cpu_quota"
+            );
+        }
         if let Some(cpus) = self.allowed_cpus.as_deref() {
             validate_allowed_cpus(cpus)?;
         }
@@ -77,6 +101,9 @@ impl PhaseEnv {
     }
 
     pub(crate) fn has_cgroup_limits(&self) -> bool {
+        if self.cgroup_enforcement == Some(CgroupEnforcement::Unenforced) {
+            return false;
+        }
         self.allowed_cpus
             .as_deref()
             .is_some_and(|v| !v.trim().is_empty())
@@ -371,8 +398,8 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        PhaseEnv, validate_allowed_cpus, validate_cpu_quota, validate_memory_high,
-        wrap_command_for_phase_env,
+        CgroupEnforcement, PhaseEnv, validate_allowed_cpus, validate_cpu_quota,
+        validate_memory_high, wrap_command_for_phase_env,
     };
 
     #[test]
@@ -429,6 +456,7 @@ mod tests {
             allowed_cpus: Some("0-7".to_owned()),
             memory_high: Some("32G".to_owned()),
             cpu_quota: Some("800%".to_owned()),
+            cgroup_enforcement: Some(CgroupEnforcement::SystemdRunScope),
             order_seed: Some(9),
             detect_async_leaks: Some(true),
         };
@@ -473,6 +501,7 @@ mod tests {
             allowed_cpus: Some("7-0".to_owned()),
             memory_high: None,
             cpu_quota: None,
+            cgroup_enforcement: None,
             order_seed: None,
             detect_async_leaks: Some(true),
         };
@@ -508,5 +537,66 @@ mod tests {
                 .any(|(k, _)| k == "GOODFETCH_DETECT_ASYNC_LEAKS"),
             "detect_async_leaks=None must leave GOODFETCH_DETECT_ASYNC_LEAKS untouched"
         );
+    }
+
+    #[test]
+    fn phase_env_enforces_cgroup_enforcement_status_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phase-env.json");
+
+        std::fs::write(
+            &path,
+            r#"{"cgroup_enforcement": "unenforced", "order_seed": 42, "detect_async_leaks": true}"#,
+        )
+        .unwrap();
+        let unenforced = PhaseEnv::load(&path).unwrap().unwrap();
+        assert_eq!(
+            unenforced.cgroup_enforcement,
+            Some(CgroupEnforcement::Unenforced)
+        );
+        assert!(!unenforced.has_cgroup_limits());
+
+        // Contradictory record claiming `unenforced` alongside limits must fail validation.
+        std::fs::write(
+            &path,
+            r#"{"cgroup_enforcement": "unenforced", "cpu_quota": "800%", "memory_high": "32G"}"#,
+        )
+        .unwrap();
+        assert!(PhaseEnv::load(&path).is_err());
+
+        // Even an in-memory Unenforced PhaseEnv never wraps a replay command in systemd-run.
+        let mut inner = Command::new("cargo");
+        inner.arg("test");
+        let contradictory = PhaseEnv {
+            allowed_cpus: Some("0-7".to_owned()),
+            memory_high: Some("32G".to_owned()),
+            cpu_quota: Some("800%".to_owned()),
+            cgroup_enforcement: Some(CgroupEnforcement::Unenforced),
+            order_seed: Some(7),
+            detect_async_leaks: Some(true),
+        };
+        assert!(!contradictory.has_cgroup_limits());
+        let unwrapped = wrap_command_for_phase_env(inner, Some(&contradictory), true);
+        assert_eq!(unwrapped.get_program(), "cargo");
+
+        // Enforced variants parse and preserve cgroup limits.
+        for (raw, expected) in [
+            (
+                "systemctl-set-property",
+                CgroupEnforcement::SystemctlSetProperty,
+            ),
+            ("systemd-run-scope", CgroupEnforcement::SystemdRunScope),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "cgroup_enforcement": "{raw}"}}"#
+                ),
+            )
+            .unwrap();
+            let loaded = PhaseEnv::load(&path).unwrap().unwrap();
+            assert_eq!(loaded.cgroup_enforcement, Some(expected));
+            assert!(loaded.has_cgroup_limits());
+        }
     }
 }

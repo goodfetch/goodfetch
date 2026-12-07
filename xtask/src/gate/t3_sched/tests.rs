@@ -1119,33 +1119,111 @@ fn swarm_dst_proptest_snapshot_sweeps_simulation_seed_junits_and_writes_phase_en
     let phase_dir = junit_dir.join("constrained-shuffled");
     std::fs::create_dir_all(&phase_dir).unwrap();
     std::fs::write(phase_dir.join("phase-env.json"), r#"{"order_seed": 999}"#).unwrap();
-    write_phase_env_json(&phase_dir, "0-7", "24G", None, Some(true));
+    write_phase_env_json(&phase_dir, "0-7", "24G", true, None, Some(true));
     let parsed: crate::phase_env::PhaseEnv =
         serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
             .unwrap();
     assert_eq!(parsed.allowed_cpus.as_deref(), Some("0-7"));
     assert_eq!(parsed.memory_high.as_deref(), Some("24G"));
     assert_eq!(parsed.cpu_quota, None);
+    assert_eq!(
+        parsed.cgroup_enforcement,
+        Some(crate::phase_env::CgroupEnforcement::SystemdRunScope)
+    );
     assert_eq!(parsed.order_seed, Some(999));
     assert_eq!(parsed.detect_async_leaks, Some(true));
 
-    // When `constrained-shuffled` records its own inner `cpu_quota` + `memory_high` +
-    // `detect_async_leaks`, `write_phase_env_json` preserves those stricter limits instead
-    // of overwriting with lane defaults.
+    // When `constrained-shuffled` records confirmed inner `systemctl-set-property`
+    // enforcement, `write_phase_env_json` preserves those limits instead of overwriting
+    // with lane defaults.
     std::fs::write(
         phase_dir.join("phase-env.json"),
-        r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "order_seed": 777, "detect_async_leaks": true}"#,
+        r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "cgroup_enforcement": "systemctl-set-property", "order_seed": 777, "detect_async_leaks": true}"#,
     )
     .unwrap();
-    write_phase_env_json(&phase_dir, "0-23", "100G", None, None);
+    write_phase_env_json(&phase_dir, "0-23", "100G", true, None, None);
     let constrained: crate::phase_env::PhaseEnv =
         serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
             .unwrap();
     assert_eq!(constrained.allowed_cpus.as_deref(), Some("0-7"));
     assert_eq!(constrained.memory_high.as_deref(), Some("32G"));
     assert_eq!(constrained.cpu_quota.as_deref(), Some("800%"));
+    assert_eq!(
+        constrained.cgroup_enforcement,
+        Some(crate::phase_env::CgroupEnforcement::SystemctlSetProperty)
+    );
     assert_eq!(constrained.order_seed, Some(777));
     assert_eq!(constrained.detect_async_leaks, Some(true));
+}
+
+#[test]
+fn write_phase_env_json_honors_cgroup_enforcement_and_never_trusts_unenforced_limits() {
+    use super::exec::write_phase_env_json;
+    use crate::phase_env::{CgroupEnforcement, PhaseEnv};
+
+    let dir = tempfile::tempdir().unwrap();
+    let phase_dir = dir.path().join("constrained-shuffled");
+    std::fs::create_dir_all(&phase_dir).unwrap();
+
+    // Confirmed `systemd-run-scope` inner limits are preserved cleanly.
+    std::fs::write(
+        phase_dir.join("phase-env.json"),
+        r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "cgroup_enforcement": "systemd-run-scope", "order_seed": 777, "detect_async_leaks": true}"#,
+    )
+    .unwrap();
+    write_phase_env_json(&phase_dir, "0-23", "100G", true, None, None);
+    let enforced: PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(enforced.allowed_cpus.as_deref(), Some("0-7"));
+    assert_eq!(enforced.memory_high.as_deref(), Some("32G"));
+    assert_eq!(enforced.cpu_quota.as_deref(), Some("800%"));
+    assert_eq!(
+        enforced.cgroup_enforcement,
+        Some(CgroupEnforcement::SystemdRunScope)
+    );
+
+    // X-16: When `constrained-shuffled` reports `unenforced`, `write_phase_env_json`
+    // must NOT record `cpu_quota`, `memory_high`, or `allowed_cpus`.
+    std::fs::write(
+        phase_dir.join("phase-env.json"),
+        r#"{"cgroup_enforcement": "unenforced", "order_seed": 888, "detect_async_leaks": true}"#,
+    )
+    .unwrap();
+    write_phase_env_json(&phase_dir, "0-7", "24G", true, None, None);
+    let unenforced: PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(unenforced.allowed_cpus, None);
+    assert_eq!(unenforced.memory_high, None);
+    assert_eq!(unenforced.cpu_quota, None);
+    assert_eq!(
+        unenforced.cgroup_enforcement,
+        Some(CgroupEnforcement::Unenforced)
+    );
+    assert_eq!(unenforced.order_seed, Some(888));
+    assert_eq!(unenforced.detect_async_leaks, Some(true));
+
+    // X-16: Intended `cpu_quota` without an enforced `cgroup_enforcement` status is never
+    // trusted as an enforced limit, and `scope_enforced = false` records `unenforced`.
+    std::fs::write(
+        phase_dir.join("phase-env.json"),
+        r#"{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "order_seed": 555, "detect_async_leaks": true}"#,
+    )
+    .unwrap();
+    write_phase_env_json(&phase_dir, "0-23", "100G", false, None, None);
+    let unverified: PhaseEnv =
+        serde_json::from_str(&std::fs::read_to_string(phase_dir.join("phase-env.json")).unwrap())
+            .unwrap();
+    assert_eq!(unverified.allowed_cpus, None);
+    assert_eq!(unverified.memory_high, None);
+    assert_eq!(unverified.cpu_quota, None);
+    assert_eq!(
+        unverified.cgroup_enforcement,
+        Some(CgroupEnforcement::Unenforced)
+    );
+    assert_eq!(unverified.order_seed, Some(555));
+    assert_eq!(unverified.detect_async_leaks, Some(true));
 }
 
 #[test]

@@ -1157,6 +1157,7 @@ impl SystemdPhaseRunner {
             &self.junit_dir.join(&spec.name),
             &grant.cpus.format_spec(),
             &grant.memory_high.systemd_value(),
+            self.uses_systemd_scope(),
             order_seed,
             detect_async_leaks,
         );
@@ -1792,45 +1793,75 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
 }
 
 /// Persists `<t3_junit_dir>/<phase>/phase-env.json` with the phase's
-/// authoritative cgroup CPU/memory limits, optional `order_seed`, and
-/// `detect_async_leaks` (`F-11`), preserving any `order_seed`,
-/// `detect_async_leaks`, or inner enforced `cpu_quota` / `memory_high` already
-/// recorded by the phase (for example `constrained-shuffled`).
+/// effective enforced cgroup CPU/memory limits, enforcement status, optional
+/// `order_seed`, and `detect_async_leaks` (`F-11`, `X-16`), preserving inner
+/// enforced limits only when the phase explicitly confirmed enforcement
+/// (`systemctl-set-property` or `systemd-run-scope`) and never mistaking
+/// intended or unenforced limits for enforced limits.
 pub(super) fn write_phase_env_json(
     phase_junit_dir: &Path,
     allowed_cpus: &str,
     memory_high: &str,
+    scope_enforced: bool,
     order_seed: Option<u64>,
     detect_async_leaks: Option<bool>,
 ) {
+    use crate::phase_env::{CgroupEnforcement, PhaseEnv};
+
     let env_path = phase_junit_dir.join("phase-env.json");
     let existing = std::fs::read_to_string(&env_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<crate::phase_env::PhaseEnv>(&raw).ok());
-    let grant_cpus = (!allowed_cpus.trim().is_empty()).then(|| allowed_cpus.to_owned());
-    let grant_mem = (!memory_high.trim().is_empty()).then(|| memory_high.to_owned());
-    let has_inner_quota = existing
-        .as_ref()
-        .and_then(|env| env.cpu_quota.as_deref())
-        .is_some_and(|v| !v.trim().is_empty());
-    let payload = if has_inner_quota {
-        let prev = existing.unwrap_or_default();
-        crate::phase_env::PhaseEnv {
-            allowed_cpus: prev.allowed_cpus.or(grant_cpus),
-            memory_high: prev.memory_high.or(grant_mem),
-            cpu_quota: prev.cpu_quota,
-            order_seed: order_seed.or(prev.order_seed),
-            detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
+        .and_then(|raw| serde_json::from_str::<PhaseEnv>(&raw).ok())
+        .map(|mut env| {
+            env.normalize();
+            env
+        });
+    let grant_cpus =
+        (scope_enforced && !allowed_cpus.trim().is_empty()).then(|| allowed_cpus.trim().to_owned());
+    let grant_mem =
+        (scope_enforced && !memory_high.trim().is_empty()).then(|| memory_high.trim().to_owned());
+    let payload = match existing.as_ref().and_then(|env| env.cgroup_enforcement) {
+        Some(
+            enforcement @ (CgroupEnforcement::SystemctlSetProperty
+            | CgroupEnforcement::SystemdRunScope),
+        ) => {
+            let prev = existing.unwrap_or_default();
+            PhaseEnv {
+                allowed_cpus: prev.allowed_cpus.or(grant_cpus),
+                memory_high: prev.memory_high.or(grant_mem),
+                cpu_quota: prev.cpu_quota,
+                cgroup_enforcement: Some(enforcement),
+                order_seed: order_seed.or(prev.order_seed),
+                detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
+            }
         }
-    } else {
-        let prev_order = existing.as_ref().and_then(|env| env.order_seed);
-        let prev_leaks = existing.as_ref().and_then(|env| env.detect_async_leaks);
-        crate::phase_env::PhaseEnv {
-            allowed_cpus: grant_cpus,
-            memory_high: grant_mem,
-            cpu_quota: None,
-            order_seed: order_seed.or(prev_order),
-            detect_async_leaks: prev_leaks.or(detect_async_leaks),
+        Some(CgroupEnforcement::Unenforced) => {
+            let prev = existing.unwrap_or_default();
+            PhaseEnv {
+                allowed_cpus: None,
+                memory_high: None,
+                cpu_quota: None,
+                cgroup_enforcement: Some(CgroupEnforcement::Unenforced),
+                order_seed: order_seed.or(prev.order_seed),
+                detect_async_leaks: prev.detect_async_leaks.or(detect_async_leaks),
+            }
+        }
+        None => {
+            let prev_order = existing.as_ref().and_then(|env| env.order_seed);
+            let prev_leaks = existing.as_ref().and_then(|env| env.detect_async_leaks);
+            let enforcement = if scope_enforced && (grant_cpus.is_some() || grant_mem.is_some()) {
+                Some(CgroupEnforcement::SystemdRunScope)
+            } else {
+                Some(CgroupEnforcement::Unenforced)
+            };
+            PhaseEnv {
+                allowed_cpus: grant_cpus,
+                memory_high: grant_mem,
+                cpu_quota: None,
+                cgroup_enforcement: enforcement,
+                order_seed: order_seed.or(prev_order),
+                detect_async_leaks: prev_leaks.or(detect_async_leaks),
+            }
         }
     };
     if std::fs::create_dir_all(phase_junit_dir).is_ok()

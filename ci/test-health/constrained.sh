@@ -4,19 +4,28 @@
 #   under `sudo systemd-run --scope` at half host CPU and memory with the
 #   caller's `GOODFETCH_ORDER_SEED`, OS services (`DBUS_SESSION_BUS_ADDRESS`,
 #   `XDG_RUNTIME_DIR`), and `GOODFETCH_DETECT_ASYNC_LEAKS=1`.
-# - `--t3 [--dry-run] [--slice <slice>] [--allowed-cpus <spec>] [--host-cpus <n>] [--cpus <n>]`
+# - `--t3 [--dry-run] [--slice <slice>] [--allowed-cpus <spec>] [--host-cpus <n>] [--cpus <n>] [--require-cgroup] [--allow-partial] [--partial-scope-file <path>]`
 #   mode (local T3 safety net on CCX53): draws a fresh random 53-bit
 #   `GOODFETCH_ORDER_SEED` (unless set), enables Vitest `detectAsyncLeaks`
 #   (`GOODFETCH_DETECT_ASYNC_LEAKS=1`), and runs under a reduced rootless Linux
-#   `cgroup v2` budget (`systemd-run --user --scope --slice=<slice>` with
-#   `CPUQuota`, `MemoryHigh`, and lane-pinned `AllowedCPUs` when set, falling
-#   back to reduced explicit thread/job caps when no user systemd bus is
-#   present — zero `sudo` required).
+#   `cgroup v2` budget (`systemctl --user set-property` on the active T3 scope
+#   or `systemd-run --user --scope --slice=<slice>` with `CPUQuota`,
+#   `MemoryHigh`, and lane-pinned `AllowedCPUs` when set). Writes
+#   `GOODFETCH_PHASE_ENV_PATH` only after determining effective cgroup
+#   enforcement (`systemctl-set-property`, `systemd-run-scope`, or
+#   `unenforced`). In Linux `quiet-window` T3 (or `--require-cgroup`), bare
+#   fallback warns and fails closed unless `--allow-partial` is set (in which
+#   case a partial-scope reason is recorded to block `record-green`).
 #   Keeps to bash 3.2, which stock macOS runs.
 set -euo pipefail
 
 t3_mode=false
 dry_run=false
+require_cgroup=false
+cli_require_cgroup=false
+allow_partial=false
+cli_allow_partial=false
+partial_scope_file="${GOODFETCH_GATE_RUNTIME_T3_PARTIAL_SCOPE_FILE:-}"
 slice="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_SLICE:-goodfetch-gate.slice}"
 allowed_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_ALLOWED_CPUS:-${GOODFETCH_GATE_RUNTIME_LAUNCHER_ALLOWED_CPUS:-}}"
 host_cpus="${GOODFETCH_GATE_RUNTIME_CONSTRAINED_HOST_CPUS:-${GOODFETCH_GATE_RUNTIME_LAUNCHER_TOTAL_CPUS:-}}"
@@ -30,6 +39,24 @@ while [[ $# -gt 0 ]]; do
       ;;
     --dry-run)
       dry_run=true
+      shift
+      ;;
+    --require-cgroup)
+      require_cgroup=true
+      cli_require_cgroup=true
+      shift
+      ;;
+    --allow-partial)
+      allow_partial=true
+      cli_allow_partial=true
+      shift
+      ;;
+    --partial-scope-file)
+      partial_scope_file=${2:?error: --partial-scope-file requires a path}
+      shift 2
+      ;;
+    --partial-scope-file=*)
+      partial_scope_file=${1#--partial-scope-file=}
       shift
       ;;
     --slice)
@@ -82,6 +109,51 @@ fi
 if [[ -z $slice ]]; then
   slice="goodfetch-gate.slice"
 fi
+if ! $cli_allow_partial; then
+  case "${GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL:-}" in
+    "" | 0 | false | FALSE | no | NO) ;;
+    *) allow_partial=true ;;
+  esac
+fi
+if ! $cli_require_cgroup && $t3_mode && [[ $(uname -s) == Linux && ${GOODFETCH_T3_MODE:-} == quiet-window ]]; then
+  require_cgroup=true
+fi
+
+write_t3_phase_env() {
+  local enforcement=$1 eff_cpus=$2 eff_mem=$3 eff_quota=$4 eff_seed=$5 eff_leaks=$6
+  [[ -n ${GOODFETCH_PHASE_ENV_PATH:-} ]] || return 0
+  local env_dir env_tmp
+  env_dir=$(dirname "$GOODFETCH_PHASE_ENV_PATH")
+  mkdir -p "$env_dir"
+  env_tmp="${GOODFETCH_PHASE_ENV_PATH}.tmp.$$"
+  perl -e '
+    use strict;
+    use warnings;
+    my ($enforcement, $cpus, $mem, $quota, $seed, $detect_leaks) = @ARGV;
+    sub json_str {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/"/\\"/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\t/\\t/g;
+      return qq{"$s"};
+    }
+    my @parts;
+    push @parts, "  \"allowed_cpus\": " . json_str($cpus) if defined $cpus && $cpus ne "";
+    push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
+    push @parts, "  \"cpu_quota\": " . json_str($quota) if defined $quota && $quota ne "";
+    push @parts, "  \"cgroup_enforcement\": " . json_str($enforcement) if defined $enforcement && $enforcement ne "";
+    push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
+    if (defined $detect_leaks && $detect_leaks eq "1") {
+      push @parts, "  \"detect_async_leaks\": true";
+    } elsif (defined $detect_leaks && $detect_leaks eq "0") {
+      push @parts, "  \"detect_async_leaks\": false";
+    }
+    print "{\n" . join(",\n", @parts) . "\n}\n";
+  ' "$enforcement" "$eff_cpus" "$eff_mem" "$eff_quota" "$eff_seed" "$eff_leaks" >"$env_tmp"
+  mv -f "$env_tmp" "$GOODFETCH_PHASE_ENV_PATH"
+}
 
 cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 if [[ -r /proc/meminfo ]]; then
@@ -151,35 +223,6 @@ if $t3_mode; then
     exit 0
   fi
 
-  if [[ -n ${GOODFETCH_PHASE_ENV_PATH:-} ]]; then
-    mkdir -p "$(dirname "$GOODFETCH_PHASE_ENV_PATH")"
-    perl -e '
-      use strict;
-      use warnings;
-      my ($cpus, $mem, $quota, $seed, $detect_leaks) = @ARGV;
-      sub json_str {
-        my ($s) = @_;
-        $s =~ s/\\/\\\\/g;
-        $s =~ s/"/\\"/g;
-        $s =~ s/\n/\\n/g;
-        $s =~ s/\r/\\r/g;
-        $s =~ s/\t/\\t/g;
-        return qq{"$s"};
-      }
-      my @parts;
-      push @parts, "  \"allowed_cpus\": " . json_str($cpus) if defined $cpus && $cpus ne "";
-      push @parts, "  \"memory_high\": " . json_str($mem) if defined $mem && $mem ne "";
-      push @parts, "  \"cpu_quota\": " . json_str($quota) if defined $quota && $quota ne "";
-      push @parts, "  \"order_seed\": $seed" if defined $seed && $seed =~ /^[0-9]+$/;
-      if (defined $detect_leaks && $detect_leaks eq "1") {
-        push @parts, "  \"detect_async_leaks\": true";
-      } elsif (defined $detect_leaks && $detect_leaks eq "0") {
-        push @parts, "  \"detect_async_leaks\": false";
-      }
-      print "{\n" . join(",\n", @parts) . "\n}\n";
-    ' "$allowed_cpus" "${reduced_mem_gb}G" "${cpu_quota}%" "$seed" "${GOODFETCH_DETECT_ASYNC_LEAKS:-}" >"$GOODFETCH_PHASE_ENV_PATH"
-  fi
-
   just_args=(test pre-merge)
   if [[ -n ${GOODFETCH_XTASK_BIN:-} ]]; then
     just_args=(xtask_bin="$GOODFETCH_XTASK_BIN" "${just_args[@]}")
@@ -206,6 +249,7 @@ if $t3_mode; then
       set_props+=("AllowedCPUs=$allowed_cpus")
     fi
     if systemctl --user set-property --runtime "$GOODFETCH_GATE_RUNTIME_T3_SCOPE_UNIT" "${set_props[@]}" 2>/dev/null; then
+      write_t3_phase_env "systemctl-set-property" "$allowed_cpus" "${reduced_mem_gb}G" "${cpu_quota}%" "$seed" "${GOODFETCH_DETECT_ASYNC_LEAKS:-}"
       exec just "${just_args[@]}"
     fi
   fi
@@ -214,11 +258,22 @@ if $t3_mode; then
     systemd-run --user --scope --quiet \
       "${systemd_props[@]}" \
       -- true 2>/dev/null; then
+    write_t3_phase_env "systemd-run-scope" "$allowed_cpus" "${reduced_mem_gb}G" "${cpu_quota}%" "$seed" "${GOODFETCH_DETECT_ASYNC_LEAKS:-}"
     exec systemd-run --user --scope --quiet --same-dir \
       "${systemd_props[@]}" \
       -- just "${just_args[@]}"
   fi
 
+  write_t3_phase_env "unenforced" "" "" "" "$seed" "${GOODFETCH_DETECT_ASYNC_LEAKS:-}"
+  echo "warning: constrained cgroup enforcement unavailable (systemctl set-property and systemd-run --user --scope failed); requested CPUQuota=${cpu_quota}% MemoryHigh=${reduced_mem_gb}G${allowed_note} NOT enforced" >&2
+  if $require_cgroup && ! $allow_partial; then
+    echo "error: constrained cgroup enforcement is required in Linux quiet-window T3 mode (pass --allow-partial to run unconstrained; partial runs never update t3-state.json)" >&2
+    exit 1
+  fi
+  if [[ -n $partial_scope_file ]]; then
+    mkdir -p "$(dirname "$partial_scope_file")"
+    printf '%s\n' "constrained-shuffled ran without cgroup enforcement (CPUQuota=${cpu_quota}%, MemoryHigh=${reduced_mem_gb}G unenforced)" >>"$partial_scope_file"
+  fi
   exec just "${just_args[@]}"
 fi
 

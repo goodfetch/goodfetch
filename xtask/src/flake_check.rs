@@ -879,6 +879,7 @@ mod tests {
             allowed_cpus: Some("0-7".to_owned()),
             memory_high: Some("24G".to_owned()),
             cpu_quota: None,
+            cgroup_enforcement: None,
             order_seed: Some(42),
             detect_async_leaks: None,
         };
@@ -926,6 +927,7 @@ mod tests {
             allowed_cpus: Some("0-7".to_owned()),
             memory_high: None,
             cpu_quota: None,
+            cgroup_enforcement: None,
             order_seed: Some(7),
             detect_async_leaks: None,
         };
@@ -938,6 +940,7 @@ mod tests {
             allowed_cpus: None,
             memory_high: None,
             cpu_quota: None,
+            cgroup_enforcement: None,
             order_seed: Some(7),
             detect_async_leaks: None,
         };

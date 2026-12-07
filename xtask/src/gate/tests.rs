@@ -6465,6 +6465,107 @@ fn t3_x09_missing_strace_fails_closed_in_linux_quiet_window_and_skips_with_allow
     assert!(!partial_log.contains("record-green"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn t3_x16_unenforced_cgroup_fails_closed_and_blocks_record_green_with_allow_partial() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let constrained_dst = fx.work.join("ci/test-health/constrained.sh");
+    std::fs::remove_file(&constrained_dst).unwrap();
+    std::os::unix::fs::symlink(
+        repo_root.join("ci/test-health/constrained.sh"),
+        &constrained_dst,
+    )
+    .unwrap();
+
+    // Put failing systemctl/systemd-run and a stub just ahead of fx.path_with_tools.
+    let fail_cg = dir.path().join("fail-cg-bin");
+    std::fs::create_dir_all(&fail_cg).unwrap();
+    for tool in ["systemctl", "systemd-run"] {
+        let p = fail_cg.join(tool);
+        std::fs::write(&p, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let stub_just = fail_cg.join("just");
+    std::fs::write(&stub_just, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&stub_just, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_fail_cg = format!("{}:{}", fail_cg.display(), fx.path_with_tools);
+
+    // Without --allow-partial in Linux quiet-window T3: fails closed.
+    let fail_out = fx.run_t3(&[], &[("PATH", &path_fail_cg)]);
+    assert!(
+        !fail_out.status.success(),
+        "unenforced constrained.sh in Linux quiet-window must fail closed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_env: crate::phase_env::PhaseEnv = serde_json::from_str(
+        &std::fs::read_to_string(
+            fx.work
+                .join("target/t3-junit/constrained-shuffled/phase-env.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fail_env.cgroup_enforcement,
+        Some(crate::phase_env::CgroupEnforcement::Unenforced)
+    );
+    assert_eq!(fail_env.cpu_quota, None);
+    assert_eq!(fail_env.memory_high, None);
+    assert_eq!(fail_env.allowed_cpus, None);
+    let fail_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(!fail_log.contains("record-green"));
+
+    // With --allow-partial: runs bare, records partial-scope reason, and refuses record-green.
+    let partial_out = fx.run_t3(&["--allow-partial"], &[("PATH", &path_fail_cg)]);
+    assert!(
+        partial_out.status.success(),
+        "--allow-partial with unenforced cgroup must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&partial_out.stdout),
+        String::from_utf8_lossy(&partial_out.stderr)
+    );
+    let partial_stdout = String::from_utf8_lossy(&partial_out.stdout);
+    assert!(
+        partial_stdout.contains("REFUSING t3-debt record-green"),
+        "expected REFUSING t3-debt record-green:\n{partial_stdout}"
+    );
+    assert!(
+        partial_stdout.contains("constrained-shuffled ran without cgroup enforcement"),
+        "expected partial-scope reason in output:\n{partial_stdout}"
+    );
+    let reasons = std::fs::read_to_string(
+        fx.work
+            .join("target/t3-nextest-metadata/partial-scope.reasons"),
+    )
+    .unwrap();
+    assert!(
+        reasons.contains("constrained-shuffled ran without cgroup enforcement"),
+        "expected partial-scope.reasons entry:\n{reasons}"
+    );
+    let partial_env: crate::phase_env::PhaseEnv = serde_json::from_str(
+        &std::fs::read_to_string(
+            fx.work
+                .join("target/t3-junit/constrained-shuffled/phase-env.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        partial_env.cgroup_enforcement,
+        Some(crate::phase_env::CgroupEnforcement::Unenforced)
+    );
+    assert_eq!(partial_env.cpu_quota, None);
+    assert_eq!(partial_env.memory_high, None);
+    let partial_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(!partial_log.contains("record-green"));
+}
+
 #[cfg(unix)]
 #[test]
 fn t3_e4_top_level_scrubs_leaked_runtime_vars_while_run_phase_honors_them() {

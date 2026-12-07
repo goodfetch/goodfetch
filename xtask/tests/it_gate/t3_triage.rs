@@ -760,6 +760,194 @@ fn t3_verify_conformance_checks_phases_1_2_junits_and_case_logs() {
     assert_ne!(red.code, 0, "failed case-log check must fail verification");
 }
 
+#[test]
+fn t3_verify_conformance_rejects_skipped_rust_conformance_tests_and_all_skipped_buckets() {
+    let ws = Workspace::from_fixture("empty");
+    seed_conformance_verify_fixture(&ws);
+
+    let verify_args = [
+        "gate",
+        "t3",
+        "verify-conformance",
+        "--listings",
+        "target/t3-listings",
+        "--junit",
+        "target/t3-junit/nextest-t3",
+        "--junit",
+        "target/t3-junit/ts-python",
+        "--case-logs",
+        "target/case-logs",
+        "--require-case-logs",
+    ];
+
+    // Control #6a (X-08): a Rust conformance bucket containing only Skipped tests
+    // must emit `skipped-conformance-test` AND fail bucket satisfaction (`missing-conformance-suite`).
+    std::fs::write(
+        ws.path().join("target/t3-junit/nextest-t3/nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"5\" failures=\"0\">\n",
+            "  <testsuite name=\"goodfetch-conformance::it\"><testcase name=\"gate::skipped_only\" time=\"0.01\"><skipped/></testcase></testsuite>\n",
+            "  <testsuite name=\"goodfetch-mcp\"><testcase name=\"revisions::ok\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie::it\"><testcase name=\"client_conformance::hello\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-foxhound::it\"><testcase name=\"client_conformance::crawl\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie-client::it\"><testcase name=\"start::connects\" time=\"0.01\"/></testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let all_skipped = ws.xtask(&verify_args);
+    assert_ne!(
+        all_skipped.code, 0,
+        "all-skipped Rust conformance bucket must fail:\nstdout:\n{}\nstderr:\n{}",
+        all_skipped.stdout, all_skipped.stderr
+    );
+    let combined = format!("{}\n{}", all_skipped.stdout, all_skipped.stderr);
+    assert!(
+        combined.contains("skipped-conformance-test")
+            && combined.contains("goodfetch-conformance::it gate::skipped_only"),
+        "expected skipped-conformance-test finding:\n{combined}"
+    );
+    assert!(
+        combined.contains("missing-conformance-suite")
+            && combined.contains("goodfetch-conformance::it"),
+        "expected missing-conformance-suite finding when zero tests passed:\n{combined}"
+    );
+    assert!(
+        all_skipped.stdout.contains("verified_conformance_tests=8"),
+        "skipped test must not count toward verified_conformance_tests:\n{}",
+        all_skipped.stdout
+    );
+
+    // Even when a bucket also has a passing test, any skipped Rust conformance test
+    // still produces a `skipped-conformance-test` finding and fails verification.
+    std::fs::write(
+        ws.path().join("target/t3-junit/nextest-t3/nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"6\" failures=\"0\">\n",
+            "  <testsuite name=\"goodfetch-conformance::it\">\n",
+            "    <testcase name=\"gate::passes\" time=\"0.01\"/>\n",
+            "    <testcase name=\"gate::skipped_sibling\" time=\"0.01\"><skipped/></testcase>\n",
+            "  </testsuite>\n",
+            "  <testsuite name=\"goodfetch-mcp\"><testcase name=\"revisions::ok\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie::it\"><testcase name=\"client_conformance::hello\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-foxhound::it\"><testcase name=\"client_conformance::crawl\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie-client::it\"><testcase name=\"start::connects\" time=\"0.01\"/></testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let partial_skipped = ws.xtask(&verify_args);
+    assert_ne!(
+        partial_skipped.code, 0,
+        "skipped Rust conformance test alongside a passing test must fail:\nstdout:\n{}\nstderr:\n{}",
+        partial_skipped.stdout, partial_skipped.stderr
+    );
+    let partial_combined = format!("{}\n{}", partial_skipped.stdout, partial_skipped.stderr);
+    assert!(
+        partial_combined.contains("skipped-conformance-test")
+            && partial_combined.contains("goodfetch-conformance::it gate::skipped_sibling"),
+        "expected skipped-conformance-test finding:\n{partial_combined}"
+    );
+    assert!(
+        !partial_combined.contains("missing-conformance-suite"),
+        "bucket with a passing test should not emit missing-conformance-suite:\n{partial_combined}"
+    );
+}
+
+#[test]
+fn t3_verify_conformance_requires_exact_vitest_id_and_preserves_quarantine_lookup() {
+    let ws = Workspace::from_fixture("empty");
+    seed_conformance_verify_fixture(&ws);
+
+    let verify_args = [
+        "gate",
+        "t3",
+        "verify-conformance",
+        "--listings",
+        "target/t3-listings",
+        "--junit",
+        "target/t3-junit/nextest-t3",
+        "--junit",
+        "target/t3-junit/ts-python",
+        "--case-logs",
+        "target/case-logs",
+        "--require-case-logs",
+    ];
+
+    // Control #6b (X-08): missing required Vitest conformance test fails with
+    // `missing-conformance-test` even when a passing test with the identical
+    // bare title exists in another Vitest file, and empty classnames never match.
+    std::fs::write(
+        ws.path().join("target/t3-junit/ts-python/vitest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"2\" failures=\"0\">\n",
+            "  <testsuite name=\"sdks/typescript/other/tests/unrelated.test.ts\">\n",
+            "    <testcase classname=\"sdks/typescript/other/tests/unrelated.test.ts\" name=\"MCP conformance &gt; checks protocol\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "  <testsuite name=\"sdks/typescript/collie/tests/start.test.ts\">\n",
+            "    <testcase classname=\"\" name=\"Client SDK &gt; starts engine\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let red = ws.xtask(&verify_args);
+    assert_ne!(
+        red.code, 0,
+        "bare-name collision and empty classname must fail verify-conformance:\nstdout:\n{}\nstderr:\n{}",
+        red.stdout, red.stderr
+    );
+    let combined = format!("{}\n{}", red.stdout, red.stderr);
+    assert!(
+        combined.contains("missing-conformance-test")
+            && combined.contains(
+                "conformance/mcp/tests/conformance.test.ts > MCP conformance > checks protocol"
+            ),
+        "expected missing-conformance-test for bare-name collision:\n{combined}"
+    );
+    assert!(
+        combined
+            .contains("sdks/typescript/collie/tests/start.test.ts > Client SDK > starts engine"),
+        "expected missing-conformance-test for empty classname:\n{combined}"
+    );
+
+    // Existing quarantine.toml compatibility: bare Vitest title in quarantine.toml
+    // still exempts the quarantined conformance test while non-quarantined normalized
+    // paths (e.g. leading `./` or Windows backslashes) match cleanly.
+    std::fs::write(
+        ws.path().join("quarantine.toml"),
+        concat!(
+            "[[test]]\n",
+            "runner = \"vitest\"\n",
+            "id = \"MCP conformance > checks protocol\"\n",
+            "issue = 9999\n",
+            "date = 2026-12-07\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("target/t3-junit/ts-python/vitest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"1\" failures=\"0\">\n",
+            "  <testsuite name=\"sdks/typescript/collie/tests/start.test.ts\">\n",
+            "    <testcase classname=\"./sdks\\typescript\\collie\\tests\\start.test.ts\" name=\"Client SDK &gt; starts engine\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let ok = ws.xtask(&verify_args);
+    assert_eq!(
+        ok.code, 0,
+        "quarantined bare Vitest title and normalized classname should pass:\nstdout:\n{}\nstderr:\n{}",
+        ok.stdout, ok.stderr
+    );
+}
+
 fn synthetic_multi_binary_xtask_workspace() -> (Workspace, String, String, String) {
     let ws = Workspace::from_fixture("empty");
     ws.write(

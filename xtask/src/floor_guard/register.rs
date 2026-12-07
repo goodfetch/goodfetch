@@ -25,20 +25,28 @@ pub(crate) struct TestingSections {
 }
 
 /// The paths the Floor's bullet on the gate's own files names, each a file or,
-/// ending in `/`, a folder.
+/// ending in `/`, a folder. Parses every backticked span after the
+/// list-introducing colon so both nested paths and root-level files (without a
+/// `/`) are enforced, while prose backticks before the colon are ignored.
 fn gate_files(floor: &[&str]) -> Vec<String> {
-    floor
+    let Some(list) = floor
         .iter()
         .find(|line| line.starts_with(GATE_FILES_BULLET))
-        .map(|line| {
-            line.split('`')
-                .skip(1)
-                .step_by(2)
-                .filter(|span| span.contains('/'))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+        .and_then(|line| line.rsplit_once(':'))
+        .map(|(_, list)| list)
+    else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut parts = list.split('`');
+    let _ = parts.next();
+    while let (Some(span), Some(_)) = (parts.next(), parts.next()) {
+        let trimmed = span.trim();
+        if !trimmed.is_empty() {
+            files.push(trimmed.to_owned());
+        }
+    }
+    files
 }
 
 /// Reads the `### Floor`, `### Recorded changes`, and `### Rules` sections of
@@ -169,5 +177,48 @@ fn exceptions(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_TESTING: &str = "\
+# Testing
+
+## Quality register
+
+### Floor
+
+- **No edit to the gate's own files** (its benchmarks, the harnesses `xtask counts` runs, and `Quality-change: <file>: <reason>`) without a `Quality-change` trailer. The guard reads them from this line, at the merge base: `ci/t3-run.sh`, `xtask/src/gate/`, `.config/nextest.toml`, `playwright.config.ts`, `vitest.config.ts`.
+
+### Recorded changes
+
+- **A change the Floor would flag carries a commit trailer.**
+
+### Rules
+
+- **Tightening is silent; loosening is loud.**
+";
+
+    #[rstest::rstest]
+    #[case::nested_script("ci/t3-run.sh", true)]
+    #[case::nested_directory_member("xtask/src/gate/dag.rs", true)]
+    #[case::dotfile_nested_config(".config/nextest.toml", true)]
+    #[case::root_playwright_config("playwright.config.ts", true)]
+    #[case::root_vitest_config("vitest.config.ts", true)]
+    #[case::prose_command_before_colon("xtask counts", false)]
+    #[case::prose_trailer_name_before_colon("Quality-change", false)]
+    #[case::prose_trailer_syntax_before_colon("Quality-change: <file>: <reason>", false)]
+    #[case::unlisted_root_file("README.md", false)]
+    fn gate_files_extracts_nested_and_root_paths_after_colon_and_ignores_prose(
+        #[case] path: &str,
+        #[case] expected: bool,
+    ) {
+        let sections = read_testing_sections(SAMPLE_TESTING)
+            .unwrap()
+            .expect("sample has Quality register");
+        assert_eq!(sections.is_gate_file(path), expected, "path={path}");
     }
 }

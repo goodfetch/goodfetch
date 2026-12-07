@@ -294,7 +294,7 @@ gate_derive_runner_grants() {
 gate_find_narrowing_variables() {
   compgen -e |
     grep -E '^(GOODFETCH_TEST_SELECTION|GOODFETCH_TEST_ENGINE|GOODFETCH_ORDER_SEED|GOODFETCH_T2_SMOKE_EVIDENCE|GOODFETCH_INVENTORY_LISTING_DIR|GOODFETCH_VITEST_T2_TAGS_FILTER|GOODFETCH_T2_SKIP_PLAYWRIGHT|GOODFETCH_T2_SKIP_PYTEST_ATTACHED|GOODFETCH_T2_SKIP_MCP_CONFORMANCE|GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS|GOODFETCH_DOCS_SITE_PREBUILT|GOODFETCH_DOCS_AXE_SEPARATE|GOODFETCH_DOCS_LINKS_SEPARATE|GOODFETCH_DOCS_AXE_SEED|GOODFETCH_DOCS_AXE_PAGES_FILE|GOODFETCH_DOCS_SAMPLES_FILTER|PYTEST_ADDOPTS|PYTEST_PLUGINS|PYTEST_DISABLE_PLUGIN_AUTOLOAD|INSTA_.*|VITEST_.*|NEXTEST_.*|PWTEST_.*|PW_TEST_.*)$' |
-    grep -Ev '^(GOODFETCH_GATE_RUNTIME_GRANT_[A-Z0-9_]+|NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|COLOR))$' || true
+    grep -Ev '^(GOODFETCH_GATE_RUNTIME_GRANT_[A-Z0-9_]+|NEXTEST_(DOUBLE_SPAWN|TEST_THREADS|STATUS_LEVEL|FINAL_STATUS_LEVEL|FAILURE_OUTPUT|SUCCESS_OUTPUT|HIDE_PROGRESS_BAR|SHOW_PROGRESS|MAX_PROGRESS_BAR_WIDTH|NO_INPUT_HANDLER|NO_PAGER|COLOR))$' || true
 }
 
 # Executes `"$@"` with every launcher-internal `GOODFETCH_GATE_RUNTIME_LAUNCHER_*`
@@ -766,8 +766,10 @@ quiet_share_holder_file=""
 
 # Acquires the OS-enforced non-blocking exclusive `quiet share` host lock
 # (`goodfetch-bench-host.lock`, matching `goodfetch-bench::HostLockManager`) on
-# FD 8, failing closed with holder metadata if another benchmark or gate holds
-# it. No-op when the parent launcher already holds it
+# FD 8, retrying with bounded backoff up to 5 s (20 x 250 ms) when `.holder`
+# is absent (transient `LOCK_SH` housekeeping; #4527 X-42) and failing closed
+# immediately with holder metadata when another benchmark or gate holds it.
+# No-op when the parent launcher already holds it
 # (`GOODFETCH_QUIET_SHARE_LOCK_HELD=1`).
 gate_acquire_quiet_share_lock() {
   local owner_label=$1 fallback_dir=${2:-target} lock_path holder_path holder
@@ -778,10 +780,24 @@ gate_acquire_quiet_share_lock() {
   holder_path="${lock_path}.holder"
   mkdir -p "$(dirname "$lock_path")"
   exec 8>>"$lock_path"
-  if ! perl -MFcntl=:flock -e '
+  if ! perl -MFcntl=:flock -MTime::HiRes=usleep -e '
+    my ($holder_path) = @ARGV;
     open(my $fh, ">>&=", 8) or die "error: quiet-share lock fd: $!\n";
-    exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1);
-  '; then
+    my $has_holder = sub {
+      return 0 unless defined($holder_path) && -f $holder_path;
+      open(my $h, "<", $holder_path) or return 0;
+      local $/;
+      my $text = <$h>;
+      close($h);
+      return defined($text) && $text =~ /\S/;
+    };
+    for my $attempt (0 .. 20) {
+      exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+      exit 1 if $has_holder->() || $attempt == 20;
+      usleep(250_000);
+    }
+    exit 1;
+  ' -- "$holder_path"; then
     exec 8>&-
     holder=$(cat "$holder_path" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
     [[ -n $holder ]] || holder="unknown holder"

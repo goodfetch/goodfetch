@@ -520,6 +520,41 @@ fn quiet_share_lock_check_fails_closed_when_held_and_passes_after_release() {
     check_quiet_share_lock(&lock_path).expect("passes once released");
 }
 
+#[cfg(unix)]
+#[test]
+fn quiet_share_lock_check_retries_transient_shared_lock_without_holder() {
+    use std::io::BufRead as _;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+    std::fs::write(&lock_path, "").expect("create lock");
+
+    let mut holder = Command::new("perl")
+        .args([
+            "-MFcntl=:flock",
+            "-MTime::HiRes=usleep",
+            "-e",
+            "open(my $fh, '+<', $ARGV[0]) or die $!; flock($fh, LOCK_SH) or die $!; $| = 1; print \"LOCKED\\n\"; usleep(300_000);",
+        ])
+        .arg(&lock_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn LOCK_SH holder");
+
+    let mut line = String::new();
+    std::io::BufReader::new(holder.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("read LOCKED");
+    assert_eq!(line.trim(), "LOCKED");
+
+    check_quiet_share_lock(&lock_path)
+        .expect("transient LOCK_SH without .holder must succeed after backoff");
+
+    let status = holder.wait().expect("reap holder");
+    assert!(status.success());
+}
+
 /// The Pre-merge suite's selection of a member holds every Quick test of
 /// it (ADR 0135's amendment of 2026-11-22), so no plan runs, reruns or
 /// reuses the Quick suite, nor carries or earns a unit of it: not a first
@@ -6454,13 +6489,14 @@ fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars
     }
     allowed_cmd
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("NEXTEST_TEST_THREADS", "12");
+        .env("NEXTEST_TEST_THREADS", "12")
+        .env("NEXTEST_NO_PAGER", "1");
     let allowed = allowed_cmd.output().expect("run narrowing guard");
     assert!(allowed.status.success());
     assert_eq!(
         String::from_utf8_lossy(&allowed.stdout).trim(),
         "",
-        "reserved grant variables must be permitted by narrowing guard"
+        "reserved grant and display-only nextest variables must be permitted by narrowing guard"
     );
 
     // 2. Disallowed narrowing variables remain refused.
@@ -6474,6 +6510,7 @@ fn pre_merge_narrowing_guard_accepts_reserved_grants_and_refuses_disallowed_vars
         "PW_TEST_HTML_REPORT_OPEN",
         "INSTA_UPDATE",
         "NEXTEST_PROFILE",
+        "NEXTEST_FILTER",
     ] {
         let out = Command::new("bash")
             .args(["-c", &script])

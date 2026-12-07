@@ -125,7 +125,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     ),
     script_open_catch: pattern(r"\bcatch\s*(\([^)]*\))?\s*\{\s*$"),
     script_skip: pattern(
-        r"\b(test|it|describe|bench)(\.\w+)*\.(skip|todo|fixme)\b|\bx(it|test|describe)\(",
+        r"\b(test|it|describe|bench)(\.\w+)*\.(skip|todo|fixme|only)\b|\b[xf](it|test|describe)\(",
     ),
     script_test: pattern(r#"^\s*(test|it)(\.\w+)*\(\s*["'`]([^"'`]+)"#),
     // A call the formatter wrapped, its name on the next line (a test given
@@ -255,7 +255,7 @@ fn script_move(path: &str, lines: &[Line], index: usize) -> Option<Move> {
     patterns
         .script_skip
         .is_match(text)
-        .then_some((SKIP, "a skipped test"))
+        .then_some((SKIP, "a skipped or focused test"))
 }
 
 fn python_move(path: &str, lines: &[Line], index: usize) -> Option<Move> {

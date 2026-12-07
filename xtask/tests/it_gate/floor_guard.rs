@@ -216,6 +216,18 @@ fn assert_clean(outcome: &Outcome) {
 #[case::typescript_skip("a.test.ts", "test.skip(\"a\", () => {});\n", "skipped-test")]
 #[case::typescript_conditional_skip("a.test.ts", "test.skip(a, \"why\");\n", "skipped-test")]
 #[case::typescript_xit("a.test.ts", "xit(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_test_only("a.test.ts", "test.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_describe_only("a.test.ts", "describe.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_it_only("a.spec.ts", "it.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_bench_only("a.bench.ts", "bench.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_chained_only(
+    "a.test.ts",
+    "test.concurrent.only(\"a\", () => {});\n",
+    "skipped-test"
+)]
+#[case::typescript_fit("a.test.ts", "fit(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_ftest("a.test.ts", "ftest(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_fdescribe("a.test.ts", "fdescribe(\"a\", () => {});\n", "skipped-test")]
 #[case::python_skip("test_a.py", "@pytest.mark.skip(reason=\"later\")\n", "skipped-test")]
 fn a_lowered_line_is_flagged_and_a_trailer_accepts_it(
     #[case] path: &str,
@@ -266,6 +278,8 @@ fn a_lowered_line_is_flagged_and_a_trailer_accepts_it(
 #[case::python_type_ignore_code("tests/a.py", "a = 1  # type: ignore[assignment]\n")]
 #[case::pyright_rule("a.py", "a = 1  # pyright: ignore[reportPrivateUsage]\n")]
 #[case::catch_with_a_body("a.ts", "try { a(); } catch (error) { log(error); }\n")]
+#[case::typescript_only_in_title("a.test.ts", "test(\"only\", () => {});\n")]
+#[case::typescript_word_ending_in_fit("a.ts", "benefit(\"a\");\n")]
 #[case::prose("a.md", "Never `#[allow(x)]`, `@ts-ignore` or `todo!()`.\n")]
 #[case::vendored("vendor/w/a.rs", "#[allow(dead_code)]\nfn a() {\n    todo!()\n}\n")]
 #[case::generated("sdks/x/generated/a.ts", "// @ts-nocheck\n")]

@@ -1,12 +1,17 @@
 //! The fingerprint of the host a gate run ran on (ADR 0135): a recorded
 //! result counts only for a run on the same host, with the same tools and in
 //! the same environment.
+//!
+//! Size: one self-contained host-identity concern (quiet-share lock probing
+//! and backoff, host/tool/dpkg probes, tracked environment filtering, and
+//! deterministic host-fingerprint hashing and diffing).
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use sha2::{Digest as _, Sha256};
@@ -24,10 +29,30 @@ pub(super) use super::budget::{
 /// Shared exclusive host lock filename coordinated with `goodfetch-bench` (#4152).
 pub(super) const DEFAULT_QUIET_SHARE_LOCK_FILE: &str = "goodfetch-bench-host.lock";
 
-/// Checks non-blockingly that the shared `quiet share` host lock (`#4152`) is
-/// not currently held by a benchmark or competing gate, failing closed with
-/// companion `.holder` metadata when contended.
+/// Maximum number of 250 ms retries (5 s total) when the shared `quiet share`
+/// host lock is contended with no `.holder` file (transient `LOCK_SH`
+/// housekeeping sweep; `#4527` `X-42`).
+const QUIET_SHARE_BACKOFF_RETRIES: usize = 20;
+const QUIET_SHARE_BACKOFF_STEP: Duration = Duration::from_millis(250);
+
+/// Checks that the shared `quiet share` host lock (`#4152`) is not currently
+/// held by a benchmark or competing gate, retrying with bounded backoff up to
+/// 5 s (`20 × 250 ms`) when `.holder` is absent (transient `LOCK_SH`
+/// housekeeping; `#4527` `X-42`) and failing closed immediately with companion
+/// `.holder` metadata when an active holder record is present.
 pub(super) fn check_quiet_share_lock(lock_path: &Path) -> Result<()> {
+    check_quiet_share_lock_with_backoff(
+        lock_path,
+        QUIET_SHARE_BACKOFF_RETRIES,
+        QUIET_SHARE_BACKOFF_STEP,
+    )
+}
+
+fn check_quiet_share_lock_with_backoff(
+    lock_path: &Path,
+    max_retries: usize,
+    step: Duration,
+) -> Result<()> {
     if !lock_path.exists() {
         return Ok(());
     }
@@ -36,38 +61,56 @@ pub(super) fn check_quiet_share_lock(lock_path: &Path) -> Result<()> {
         .write(true)
         .open(lock_path)
         .with_context(|| format!("opening quiet-share host lock `{}`", lock_path.display()))?;
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            Ok(())
+    for attempt in 0..=max_retries {
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                return Ok(());
+            }
+            Err(TryLockError::WouldBlock) => {
+                if let Some(holder) = read_quiet_share_holder_metadata(lock_path) {
+                    bail!(
+                        "the shared quiet-share host lock (`{}`) is held ({holder})",
+                        lock_path.display()
+                    );
+                }
+                if attempt == max_retries {
+                    bail!(
+                        "the shared quiet-share host lock (`{}`) is held (unknown holder)",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(step);
+            }
+            Err(TryLockError::Error(source)) => {
+                return Err(source).with_context(|| {
+                    format!("probing quiet-share lock `{}`", lock_path.display())
+                });
+            }
         }
-        Err(TryLockError::WouldBlock) => {
-            let holder = read_quiet_share_holder(lock_path);
-            bail!(
-                "the shared quiet-share host lock (`{}`) is held ({holder})",
-                lock_path.display()
-            );
-        }
-        Err(TryLockError::Error(source)) => Err(source)
-            .with_context(|| format!("probing quiet-share lock `{}`", lock_path.display())),
     }
+    unreachable!("loop exits on Ok, Err, or attempt == max_retries")
 }
 
-fn read_quiet_share_holder(lock_path: &Path) -> String {
+fn read_quiet_share_holder_metadata(lock_path: &Path) -> Option<String> {
     let mut raw = OsString::from(lock_path.as_os_str());
     raw.push(".holder");
     let holder_path = PathBuf::from(raw);
     let Ok(mut file) = File::open(&holder_path) else {
-        return "unknown holder".to_owned();
+        return None;
     };
     let mut text = String::new();
     if file.read_to_string(&mut text).is_ok() {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_owned();
+            return Some(trimmed.to_owned());
         }
     }
-    "unknown holder".to_owned()
+    None
+}
+
+fn read_quiet_share_holder(lock_path: &Path) -> String {
+    read_quiet_share_holder_metadata(lock_path).unwrap_or_else(|| "unknown holder".to_owned())
 }
 
 /// Shared `quiet share` host lock status reported by `xtask gate host-check --explain`.
@@ -286,12 +329,13 @@ pub(super) fn render_host_explain(
     probe_names.insert(1, "dpkg-query -W (declared packages)".to_owned());
     let _ = writeln!(
         out,
-        "Host fingerprint inputs (secret values excluded):\n  hashed_probes={}\n  hashed_cargo_tools=nextest, {}\n  excluded_launcher_variables={}\n  excluded_step_runner_variables={}\n  excluded_concurrency_variables={}\n",
+        "Host fingerprint inputs (secret values excluded):\n  hashed_probes={}\n  hashed_cargo_tools=nextest, {}\n  excluded_launcher_variables={}\n  excluded_step_runner_variables={}\n  excluded_concurrency_variables={}\n  excluded_display_variables={}\n",
         probe_names.join(", "),
         CARGO_TOOLS.join(", "),
         LAUNCHER_VARIABLES.join(", "),
         STEP_RUNNER_VARIABLES.join(", "),
-        CONCURRENCY_VARIABLES.join(", ")
+        CONCURRENCY_VARIABLES.join(", "),
+        DISPLAY_VARIABLES.join(", ")
     );
     let _ = write!(out, "Shared quiet-share host lock:\n  status={lock_desc}");
     out
@@ -426,14 +470,19 @@ pub(super) fn strip_launcher_internal_vars(command: &mut Process) {
 /// not bust incremental gate-record reuse.
 pub(super) const CONCURRENCY_VARIABLES: [&str; 2] = ["NEXTEST_TEST_THREADS", "CARGO_BUILD_JOBS"];
 
+/// Display-only runner knobs that never affect test selection or results
+/// (`#4527` `X-44`): excluded from `host_fingerprint` so setting them in
+/// worktree shells does not invalidate gate-record reuse.
+pub(super) const DISPLAY_VARIABLES: [&str; 1] = ["NEXTEST_NO_PAGER"];
+
 /// The `NAME=value` lines of `variables` a step can read: the run's without
 /// the launcher's own, the keep-going steps', the dynamically sized
-/// concurrency variables, and the reserved runtime prefix, so a gate started
-/// under another disk floor or core budget still reuses the results of one
-/// started without it, and a run inside a step fingerprints the host as one
-/// outside it does (#2090's F5, #4201, #4329). A value that is a path inside
-/// `worktree`, the absolute path [`worktree`] gives, is read relative to it
-/// ([`relative_to_worktree`]).
+/// concurrency variables, the display-only runner knobs, and the reserved
+/// runtime prefix, so a gate started under another disk floor or core budget
+/// still reuses the results of one started without it, and a run inside a step
+/// fingerprints the host as one outside it does (#2090's F5, #4201, #4329,
+/// #4527). A value that is a path inside `worktree`, the absolute path
+/// [`worktree`] gives, is read relative to it ([`relative_to_worktree`]).
 pub(super) fn step_variables(variables: &str, worktree: &Path) -> String {
     variables
         .lines()
@@ -444,6 +493,7 @@ pub(super) fn step_variables(variables: &str, worktree: &Path) -> String {
                 && !LAUNCHER_VARIABLES.contains(&name)
                 && !STEP_RUNNER_VARIABLES.contains(&name)
                 && !CONCURRENCY_VARIABLES.contains(&name)
+                && !DISPLAY_VARIABLES.contains(&name)
         })
         .map(|line| relative_to_worktree(line, worktree))
         .collect::<Vec<_>>()
@@ -1018,6 +1068,7 @@ mod tests {
             "GOODFETCH_WINDOWS_SCCACHE=1\n",
             "GOODFETCH_WINDOWS_SCCACHE_DIR=/custom/sccache-win\n",
             "GOODFETCH_WINDOWS_SCCACHE_SIZE=15G\n",
+            "NEXTEST_NO_PAGER=1\n",
             "RUSTC_WRAPPER=/worktree/ci/compiler-cache/sccache",
         );
 
@@ -1036,7 +1087,8 @@ mod tests {
         let run_script = |extra: &[(&str, &str)]| -> String {
             let mut cmd = Process::new("bash");
             cmd.arg(repo_root.join("ci/gate-variables.sh"))
-                .current_dir(repo_root);
+                .current_dir(repo_root)
+                .env_remove("NEXTEST_NO_PAGER");
             for &(k, v) in extra {
                 cmd.env(k, v);
             }
@@ -1053,6 +1105,7 @@ mod tests {
             ("GOODFETCH_WINDOWS_SCCACHE", "1"),
             ("GOODFETCH_WINDOWS_SCCACHE_DIR", "/tmp/win-sccache"),
             ("GOODFETCH_WINDOWS_SCCACHE_SIZE", "15G"),
+            ("NEXTEST_NO_PAGER", "1"),
         ]);
         assert_eq!(baseline, with_excluded);
     }
@@ -1208,5 +1261,46 @@ mod tests {
                 "disproved non-dependency `{dropped}` must remain excluded: {filtered}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_quiet_share_lock_with_backoff_fails_closed_after_bound_when_lock_sh_persists() {
+        use std::io::BufRead as _;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = dir.path().join("goodfetch-bench-host.lock");
+        std::fs::write(&lock_path, "").expect("create lock");
+
+        let mut holder = Process::new("perl")
+            .args([
+                "-MFcntl=:flock",
+                "-MTime::HiRes=usleep",
+                "-e",
+                "open(my $fh, '+<', $ARGV[0]) or die $!; flock($fh, LOCK_SH) or die $!; $| = 1; print \"LOCKED\\n\"; usleep(10_000_000);",
+            ])
+            .arg(&lock_path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn persistent LOCK_SH holder");
+
+        let mut ready = String::new();
+        std::io::BufReader::new(holder.stdout.take().expect("stdout"))
+            .read_line(&mut ready)
+            .expect("read LOCKED");
+        assert_eq!(ready.trim(), "LOCKED");
+
+        let err = check_quiet_share_lock_with_backoff(&lock_path, 3, Duration::from_millis(25))
+            .expect_err("persistent LOCK_SH without .holder must fail closed after backoff");
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unknown holder"),
+            "expected unknown holder in `{msg}`"
+        );
+        assert_eq!(QUIET_SHARE_BACKOFF_RETRIES, 20);
+        assert_eq!(QUIET_SHARE_BACKOFF_STEP, Duration::from_millis(250));
     }
 }

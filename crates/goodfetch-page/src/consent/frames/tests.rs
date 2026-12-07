@@ -66,12 +66,12 @@ fn navigated_rejects_stale_document_registration_from_prior_loader() {
     let main_session = session("page");
     let main_frame = "main".to_owned();
 
-    frames.navigated(&main_session, &main_frame, "loader-1");
+    assert!(frames.navigated(&main_session, &main_frame, "loader-1"));
     assert!(frames.document(&main_session, &main_frame, 10, "loader-1"));
     assert_eq!(frames.context(&main_session, &main_frame), Some(10));
 
     // A newer document commits before a slower `begin("loader-1")` finishes.
-    frames.navigated(&main_session, &main_frame, "loader-2");
+    assert!(frames.navigated(&main_session, &main_frame, "loader-2"));
     assert_eq!(frames.context(&main_session, &main_frame), None);
     assert!(frames.document(&main_session, &main_frame, 20, "loader-2"));
     assert!(!frames.document(&main_session, &main_frame, 11, "loader-1"));
@@ -83,7 +83,8 @@ fn navigated_rejects_stale_document_registration_from_prior_loader() {
     assert!(frames.is_current(&main_session, &main_frame, 20, "loader-2"));
     assert!(!frames.is_current(&main_session, &main_frame, 20, "loader-1"));
 
-    // A duplicate `navigated` for the current loader keeps its context.
-    frames.navigated(&main_session, &main_frame, "loader-2");
+    // A duplicate `navigated` for the current loader keeps its context and
+    // reports `false` so `consent::react` does not spawn a second `begin`.
+    assert!(!frames.navigated(&main_session, &main_frame, "loader-2"));
     assert_eq!(frames.context(&main_session, &main_frame), Some(20));
 }

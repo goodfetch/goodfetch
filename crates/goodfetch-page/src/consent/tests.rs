@@ -24,7 +24,7 @@ use crate::cdp::driver::replay::{self, FRAME, Played};
 use crate::consent_walls::{ConsentAcceptedState, Wall, Walls};
 use crate::dialogs::Dialogs;
 use crate::gesture_order::GestureOrder;
-use crate::hiding::Sheets;
+use crate::hiding::{Part, Sheets};
 use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::tests::started as started_events;
@@ -99,6 +99,7 @@ struct Harness {
     driver: PageDriver,
     owner: PageOwner,
     walls: Walls,
+    sheets: Arc<Sheets>,
     played: Played,
     engine: Served,
     connection: Served,
@@ -177,6 +178,7 @@ impl Harness {
             driver,
             owner,
             walls,
+            sheets,
             played,
             engine,
             connection,
@@ -533,6 +535,236 @@ fn superseded_begin_cannot_overwrite_newer_loader_or_drop_its_wall_over_cdp() {
         h.walls.detected_for("loader-2");
         h.await_verdict_after_wall(31, "loader-2").await;
         assert_eq!(h.detection_reads(), 1);
+        h.finish().await;
+    });
+}
+
+/// A duplicate `Page.frameNavigated` for the current loader does not spawn a
+/// second `begin` task, send a second `START`, or double-count
+/// `C4.detection_reads`.
+#[test]
+fn duplicate_frame_navigated_for_same_loader_does_not_spawn_second_begin() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.played
+            .send(&[frame_navigated("loader-1", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create, 40).await;
+        assert_eq!(h.detection_reads(), 1);
+
+        // Send a duplicate `Page.frameNavigated` naming the same loader.
+        h.played
+            .send(&[frame_navigated("loader-1", WALL_URL)])
+            .await;
+        h.assert_no_command().await;
+        assert_eq!(h.detection_reads(), 1);
+
+        h.finish().await;
+    });
+}
+
+/// `StartedGuard` unblocks `wait_started` immediately when `consent::begin`
+/// fails with a CDP error (e.g. `Page.createIsolatedWorld` fails), so
+/// `recovery::detect` never stalls for `action_timeout`.
+#[test]
+fn started_guard_unblocks_wait_started_when_begin_fails_with_cdp_error() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        let walls = h.walls.clone();
+        let wait_fut = walls.wait_started(
+            "loader-err",
+            Duration::from_secs(30),
+            h.live.run.identity.clock(),
+        );
+        tokio::pin!(wait_fut);
+
+        h.played
+            .send(&[frame_navigated("loader-err", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+
+        h.played
+            .send(&[json!({
+                "id": create["id"],
+                "sessionId": replay::SESSION,
+                "error": { "code": -32000, "message": "No frame for given id found" },
+            })])
+            .await;
+
+        let ready = tokio::select! {
+            biased;
+            ready = &mut wait_fut => ready,
+            () = &mut h.engine => panic!("engine ended unexpectedly"),
+            () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+        };
+        assert!(ready, "CDP error in begin must still settle wait_started");
+        h.finish().await;
+    });
+}
+
+/// `RunnerGuard` unblocks `wait_started` immediately when the page's Run owner
+/// cancels `consent::listen` and in-flight `begin` tasks.
+#[test]
+fn runner_guard_unblocks_wait_started_when_run_cancels() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        let clock = h.live.run.identity.clock();
+        let walls = h.walls.clone();
+        let wait_fut = walls.wait_started("loader-cancel", Duration::from_secs(30), clock);
+        tokio::pin!(wait_fut);
+
+        h.played
+            .send(&[frame_navigated("loader-cancel", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+
+        let Harness {
+            live,
+            driver,
+            owner,
+            played,
+            mut engine,
+            connection,
+            session_tasks,
+            ..
+        } = h;
+        // Dropping `live` releases the Run and cancels its owner token while
+        // `begin` is awaiting `Page.createIsolatedWorld`. `owner` stays alive
+        // until after `wait_fut` wakes so the wakeup must come from the
+        // cancelled consent tasks (and `PageEvents` still holds a task on the
+        // Run's owner, so `engine` only finishes after `owner` stops below).
+        drop(live);
+        let ready = tokio::select! {
+            biased;
+            ready = &mut wait_fut => ready,
+            () = &mut engine => panic!("engine ended before wait_started woke"),
+        };
+        assert!(ready, "cancelling consent listener must wake wait_started");
+
+        drop(owner);
+        session_tasks.stop().await;
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// `RunnerGuard` unblocks `wait_started` immediately when the CDP connection
+/// closes before `Page.frameNavigated` ever arrives.
+#[test]
+fn runner_guard_unblocks_wait_started_when_cdp_connection_ends() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let h = Harness::start(&env).await;
+        let clock = h.live.run.identity.clock();
+        let walls = h.walls.clone();
+        let wait_fut = walls.wait_started("loader-gone", Duration::from_secs(30), clock);
+        tokio::pin!(wait_fut);
+
+        let Harness {
+            live,
+            driver,
+            owner,
+            played,
+            mut engine,
+            connection,
+            session_tasks,
+            ..
+        } = h;
+        // Closing the scripted browser side drops the CDP event stream once
+        // `connection` drives the reader to EOF.
+        drop(played);
+        let (ready, ()) = tokio::join!(
+            async {
+                tokio::select! {
+                    biased;
+                    ready = &mut wait_fut => ready,
+                    () = &mut engine => panic!("engine ended before wait_started woke"),
+                }
+            },
+            connection,
+        );
+        assert!(
+            ready,
+            "CDP disconnect must drop RunnerGuard and wake wait_started"
+        );
+
+        drop(owner);
+        session_tasks.stop().await;
+        drop((live, driver));
+        engine.await;
+    });
+}
+
+/// A stale `Sheets::release` naming a superseded loader does not prematurely
+/// release live hiding rules for the current loader, whereas settling the
+/// current loader writes the held sheet.
+#[test]
+fn sheets_release_ignores_stale_loader_and_releases_current_loader_over_cdp() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        h.played
+            .send(&[frame_navigated("loader-1", "https://consent.test/wall")])
+            .await;
+        let create_1 = h.next_command().await;
+        assert_eq!(create_1["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_1, 51).await;
+
+        h.played
+            .send(&[frame_navigated("loader-2", WALL_URL)])
+            .await;
+        let create_2 = h.next_command().await;
+        assert_eq!(create_2["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_2, 52).await;
+
+        h.sheets
+            .set_in_page(
+                &FRAME.to_owned(),
+                Part::Hiding,
+                ".ad { display: none; }".to_owned(),
+                None,
+            )
+            .await
+            .expect("held hiding rule queues cleanly");
+
+        // Neither a direct stale `Sheets::release("loader-1")` nor a stale
+        // `settled` binding from context 51 may release `loader-2`'s sheet.
+        h.sheets
+            .release_in_page(&FRAME.to_owned(), Some("loader-1"))
+            .await
+            .expect("stale release is a no-op");
+        h.played
+            .send(&[binding_called(51, &json!({ "kind": "settled" }))])
+            .await;
+        h.assert_no_command().await;
+
+        // Settling `loader-2`'s own context releases its held hiding sheet.
+        h.played
+            .send(&[binding_called(52, &json!({ "kind": "settled" }))])
+            .await;
+        let create_sheet = h.next_command().await;
+        assert_eq!(create_sheet["method"], "CSS.createStyleSheet");
+        h.played
+            .send(&[replay::answer(
+                &create_sheet,
+                json!({ "styleSheetId": "sheet-2" }),
+            )])
+            .await;
+        let set_sheet = h.next_command().await;
+        assert_eq!(set_sheet["method"], "CSS.setStyleSheetText");
+        assert_eq!(set_sheet["params"]["text"], ".ad { display: none; }");
+        h.played
+            .send(&[replay::answer(&set_sheet, json!({}))])
+            .await;
+
         h.finish().await;
     });
 }

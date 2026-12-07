@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 
 use super::{Pages, arrival, in_call};
 use crate::browser_fetch;
-use crate::cdp::driver::{Arrived, ArrivedDocument};
+use crate::cdp::driver::{Arrived, ArrivedDocument, PageDriver};
 use crate::page_navigation::{self, Destination};
 use crate::recovery;
 use crate::sessions::{EngineWork, OpenPage, PageEvent};
@@ -692,38 +692,15 @@ impl Pages {
         // If `login` already navigated the page off the login URL to the
         // target destination, judge that page directly; otherwise re-navigate
         // to the original destination.
-        let reload_target = if allow_current_page {
-            let current = crate::page_reads::document_url(&crate::cdp::CdpPage::of(&page.driver))
-                .await
-                .unwrap_or_default();
-            if let Destination::Url(target) = destination
-                && current == target
-            {
-                let response = PageResponse {
-                    url: current,
-                    status: 200,
-                    status_text: "OK".to_owned(),
-                    headers: BTreeMap::new(),
-                    encoding: None,
-                    from_service_worker: false,
-                    request_id: format!("recovery-{}", page_id.0),
-                    redirect_chain: Vec::new(),
-                };
-                let loader =
-                    page.owner
-                        .events()
-                        .document()
-                        .and_then(|(loader, doc_response, _)| {
-                            (doc_response.url == response.url).then_some(loader)
-                        });
-                return self
-                    .detect_and_judge_recovered(page, page_id, destination, response, loader, false)
-                    .await;
-            }
-            destination
-        } else {
-            destination
-        };
+        if allow_current_page
+            && let Some((response, loader)) =
+                current_page_for_rejudge(&page.driver, page_id, destination).await
+        {
+            return self
+                .detect_and_judge_recovered(page, page_id, destination, response, loader, false)
+                .await;
+        }
+        let reload_target = destination;
         let page_navigation::NavigationArrived {
             arrived,
             read_encoding,
@@ -840,3 +817,38 @@ async fn record_recovery_success(
     }
     trace::counted_provenance(&page.run, Row::NavigationProvenanceEntries, entry).await;
 }
+
+/// Reads the live main-frame URL (including any `#fragment`) and `loaderId`
+/// directly from Chromium in one `Page.getFrameTree` round trip so the
+/// `allow_current_page` recovery branch never trusts a stale `PageEvents`
+/// document loader after a same-URL reload or misses a `#fragment` match.
+async fn current_page_for_rejudge(
+    driver: &PageDriver,
+    page_id: &PageId,
+    destination: Destination<'_>,
+) -> Option<(PageResponse, Option<String>)> {
+    let Destination::Url(target) = destination else {
+        return None;
+    };
+    let Ok(current) = crate::page_reads::current_document(&crate::cdp::CdpPage::of(driver)).await
+    else {
+        return None;
+    };
+    if current.url != target {
+        return None;
+    }
+    let response = PageResponse {
+        url: current.url,
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: BTreeMap::new(),
+        encoding: None,
+        from_service_worker: false,
+        request_id: format!("recovery-{}", page_id.0),
+        redirect_chain: Vec::new(),
+    };
+    Some((response, current.loader))
+}
+
+#[cfg(test)]
+mod tests;

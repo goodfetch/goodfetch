@@ -102,6 +102,28 @@ impl Page {
         self.past_loaders.push_back(previous);
     }
 
+    fn is_past(&self, loader: &str) -> bool {
+        self.past_loaders.iter().any(|seen| seen == loader)
+    }
+
+    fn accepts_wall(&self, loader: &str) -> bool {
+        !self.is_past(loader)
+            && self
+                .loader
+                .as_deref()
+                .is_none_or(|current| current == loader)
+    }
+
+    fn clear_document(&mut self) {
+        if let Some(previous) = self.loader.take() {
+            self.remember_past(previous);
+        }
+        self.started = false;
+        self.wall = None;
+        self.ask_domain = None;
+        self.pass = None;
+    }
+
     fn advance_to(&mut self, loader: &str, pass: Option<FirstPass>) {
         if let Some(previous) = self.loader.replace(loader.to_owned()) {
             self.remember_past(previous);
@@ -116,7 +138,7 @@ impl Page {
     fn is_start_settled(&self, loader: &str) -> bool {
         !self.runner_active
             || (self.loader.as_deref() == Some(loader) && self.started)
-            || self.past_loaders.iter().any(|seen| seen == loader)
+            || self.is_past(loader)
     }
 }
 
@@ -142,44 +164,32 @@ impl Walls {
     }
 
     /// The page or its runner listener ended permanently: clears all pending
-    /// state, detaches the runner, and wakes every waiter.
+    /// state, detaches the runner, and wakes every waiter. Uses
+    /// `lock_on_drop` so teardown or `Drop` guards unwinding past an
+    /// interrupted lock never double-panic (ADR 0148).
     pub(crate) fn close(&self) {
-        let mut page = self.lock();
-        page.runner_active = false;
-        if let Some(previous) = page.loader.take() {
-            page.remember_past(previous);
+        if let Some(mut page) = self.0.page.lock_on_drop() {
+            page.runner_active = false;
+            page.clear_document();
         }
-        page.started = false;
-        page.wall = None;
-        page.ask_domain = None;
-        page.pass = None;
-        drop(page);
         self.0.changed.notify_waiters();
     }
 
-    /// The page shows `wall`, unless a newer main-frame loader already
-    /// replaced `wall.loader`.
+    /// The page shows `wall`, unless `wall.loader` was already superseded or
+    /// released.
     pub(crate) fn put(&self, wall: Wall) {
         let mut page = self.lock();
-        if page
-            .loader
-            .as_deref()
-            .is_none_or(|current| current == wall.loader)
-        {
+        if page.accepts_wall(&wall.loader) {
             page.wall = Some(wall);
         }
     }
 
     /// The page shows `wall` under `consent.on_wall: ask` on `domain`: raises
-    /// a Human pause naming `domain` (ADR 0048; ticket #2380), unless a newer
-    /// main-frame loader already replaced `wall.loader`.
+    /// a Human pause naming `domain` (ADR 0048; ticket #2380), unless
+    /// `wall.loader` was already superseded or released.
     pub(crate) fn put_ask(&self, wall: Wall, domain: String) {
         let mut page = self.lock();
-        if page
-            .loader
-            .as_deref()
-            .is_none_or(|current| current == wall.loader)
-        {
+        if page.accepts_wall(&wall.loader) {
             page.wall = Some(wall);
             page.ask_domain = Some(domain);
         }
@@ -203,15 +213,13 @@ impl Walls {
 
     /// Clears per-document wall and first-pass state (e.g. when releasing a
     /// reused page into the spare pool) while keeping runner attachment so the
-    /// next request still orders its detection read after `START`.
+    /// next request still orders its detection read after `START`. Moves any
+    /// active loader into `past_loaders` so in-flight `wait_started` calls
+    /// unblock immediately and late events for the released document are
+    /// rejected.
     pub(crate) fn new_document(&self) {
         let mut page = self.lock();
-        page.loader = None;
-        page.past_loaders.clear();
-        page.started = false;
-        page.wall = None;
-        page.ask_domain = None;
-        page.pass = None;
+        page.clear_document();
         drop(page);
         self.0.changed.notify_waiters();
     }
@@ -232,12 +240,22 @@ impl Walls {
 
     /// Records that `consent::begin` finished its `START` attempt for `loader`
     /// (whether it started, found no bundle, failed, or was cancelled), waking
-    /// any caller awaiting [`Self::wait_started`] for `loader`.
+    /// any caller awaiting [`Self::wait_started`] for `loader`. Uses
+    /// `lock_on_drop` so `StartedGuard::drop` unwinding past an interrupted
+    /// lock never double-panics (ADR 0148) and still wakes waiters.
     pub(crate) fn runner_started(&self, loader: &str) {
-        let mut page = self.lock();
-        if page.loader.as_deref() == Some(loader) {
-            page.started = true;
-            drop(page);
+        let should_notify = match self.0.page.lock_on_drop() {
+            Some(mut page) => {
+                if page.loader.as_deref() == Some(loader) {
+                    page.started = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if should_notify {
             self.0.changed.notify_waiters();
         }
     }
@@ -286,7 +304,7 @@ impl Walls {
             page.pass.get_or_insert(FirstPass::Detected);
             return;
         }
-        if page.past_loaders.iter().any(|seen| seen == loader) {
+        if page.is_past(loader) {
             return;
         }
         page.advance_to(loader, Some(FirstPass::Detected));

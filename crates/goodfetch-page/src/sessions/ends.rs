@@ -57,6 +57,7 @@ impl Sessions {
                     self.page_owner(&life.page_id())
                 };
                 if let Some(owner) = owner {
+                    owner.consent_walls().close();
                     owner
                         .events()
                         .publish_end(PageEventName::Crash, &PAGE_CRASH);

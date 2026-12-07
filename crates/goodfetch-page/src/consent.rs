@@ -358,11 +358,15 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             shared
                 .sheets
                 .navigated(session, &navigated.frame, &navigated.loader);
-            shared
-                .frames
-                .lock()
-                .await
-                .navigated(session, &navigated.frame, &navigated.loader);
+            let is_new_load =
+                shared
+                    .frames
+                    .lock()
+                    .await
+                    .navigated(session, &navigated.frame, &navigated.loader);
+            if !is_new_load {
+                return;
+            }
             // A new document in the page's main frame leaves the last one's
             // wall behind, guarded by loader ID so a late `Navigated` for the
             // same document cannot wipe a detected first pass (#4553).

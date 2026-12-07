@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::cdp::{CdpPage, KeyPress, NotTaken, SerializedDocument, TargetSession};
+use crate::cdp::{CdpPage, CurrentDocument, KeyPress, NotTaken, SerializedDocument, TargetSession};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
@@ -479,6 +479,17 @@ pub(crate) async fn document(
 /// The browser's failure as reading the document's code.
 pub(crate) async fn document_url(cdp: &CdpPage) -> Result<String, CallError> {
     cdp.document_url(&Call::Document).await
+}
+
+/// The URL (including any `#fragment`) and `loaderId` of the document the main
+/// frame of the page `cdp` drives currently holds, read in one
+/// `Page.getFrameTree` round trip.
+///
+/// # Errors
+///
+/// The browser's failure as reading the document's code.
+pub(crate) async fn current_document(cdp: &CdpPage) -> Result<CurrentDocument, CallError> {
+    cdp.current_document(&Call::Document).await
 }
 
 /// A Gesture's turn on its Page, granted by the Page's owner: its commands,

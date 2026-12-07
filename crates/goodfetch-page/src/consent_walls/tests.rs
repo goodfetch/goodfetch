@@ -167,34 +167,74 @@ fn stale_loader_updates_are_ignored_after_navigation() {
     assert_eq!(walls.take(), None);
 }
 
-/// `wait_started` returns immediately when no runner is attached, blocks until
-/// `runner_started` finishes for the named loader when attached (even if
-/// `navigated` has not arrived yet), wakes when superseded or closed, ignores
-/// a stale loader's `runner_started`, keeps runner attachment across spare-page
-/// `new_document` release, and respects its deadline (#4553, race 1).
+/// `put_ask` accepts walls for the active loader and ignores walls naming a
+/// superseded loader.
 #[test]
-fn wait_started_orders_reads_after_runner_start_without_stalling() {
-    goodfetch_test_support::runtime().block_on(async {
+fn put_ask_rejects_superseded_loader_and_accepts_current_loader() {
+    let walls = Walls::default();
+    walls.navigated("loader-1");
+    walls.navigated("loader-2");
+
+    walls.put_ask(
+        Wall {
+            loader: "loader-1".to_owned(),
+            rule: "consent-wall-covers",
+        },
+        "stale.test".to_owned(),
+    );
+    assert_eq!(walls.take_ask(), None);
+    assert_eq!(walls.take(), None);
+
+    walls.put_ask(
+        Wall {
+            loader: "loader-2".to_owned(),
+            rule: "consent-wall-covers",
+        },
+        "live.test".to_owned(),
+    );
+    assert_eq!(
+        walls.take_ask(),
+        Some((
+            "live.test".to_owned(),
+            Some(Wall {
+                loader: "loader-2".to_owned(),
+                rule: "consent-wall-covers",
+            })
+        ))
+    );
+}
+
+/// `wait_started` returns immediately when no runner is attached.
+#[test]
+fn wait_started_returns_immediately_without_an_active_runner() {
+    let ready = goodfetch_test_support::runtime().block_on(async {
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let walls = Walls::default();
+        walls
+            .wait_started("loader-0", Duration::from_secs(30), clock)
+            .await
+    });
 
-        // No runner attached: immediate return.
-        assert!(
-            walls
-                .wait_started("loader-0", Duration::from_secs(30), clock)
-                .await
-        );
+    assert!(ready);
+}
 
+/// When a runner is attached, `wait_started` blocks across both delayed
+/// `navigated` and delayed `runner_started` until `START` finishes for the
+/// named loader.
+#[test]
+fn wait_started_blocks_until_runner_started_for_the_same_loader() {
+    let (ready, elapsed) = goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
         walls.attach_runner();
 
-        // Waits across both delayed `navigated` and delayed `runner_started`.
-        let t0 = clock.now();
-        let ((ready, elapsed), ()) = tokio::join!(
+        let started = clock.now();
+        let (seen, ()) = tokio::join!(
             async {
                 let ready = walls
                     .wait_started("loader-1", Duration::from_secs(30), clock)
                     .await;
-                (ready, clock.now() - t0)
+                (ready, clock.now() - started)
             },
             async {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -203,57 +243,241 @@ fn wait_started_orders_reads_after_runner_start_without_stalling() {
                 walls.runner_started("loader-1");
             }
         );
-        assert!(ready);
-        assert_eq!(elapsed, Duration::from_secs(3));
+        seen
+    });
 
-        // Superseded by `loader-2`: waiter for `loader-1b` wakes, and stale
-        // `runner_started("loader-1b")` must not mark `loader-2` as started.
-        walls.navigated("loader-1b");
-        let t1 = clock.now();
-        let ((superseded, elapsed_sup), ()) = tokio::join!(
-            async {
-                let ready = walls
-                    .wait_started("loader-1b", Duration::from_secs(30), clock)
-                    .await;
-                (ready, clock.now() - t1)
-            },
-            async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                walls.navigated("loader-2");
-                walls.runner_started("loader-1b");
-            }
-        );
-        assert!(superseded);
-        assert_eq!(elapsed_sup, Duration::from_secs(1));
+    assert!(ready);
+    assert_eq!(elapsed, Duration::from_secs(3));
+}
 
-        // `loader-2` is still not started until its own `runner_started` fires.
-        let t2 = clock.now();
-        let (timed_out, elapsed_timeout) = (
-            walls
+/// When a newer loader supersedes the waited-for loader, `wait_started` wakes
+/// immediately, and a late `runner_started` for the superseded loader does not
+/// mark the newer loader as started.
+#[test]
+fn wait_started_wakes_when_superseded_and_ignores_stale_runner_started() {
+    let (superseded, elapsed_sup, newer_timed_out, elapsed_timeout) =
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let walls = Walls::default();
+            walls.attach_runner();
+            walls.navigated("loader-1");
+
+            let t0 = clock.now();
+            let ((superseded, elapsed_sup), ()) = tokio::join!(
+                async {
+                    let ready = walls
+                        .wait_started("loader-1", Duration::from_secs(30), clock)
+                        .await;
+                    (ready, clock.now() - t0)
+                },
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    walls.navigated("loader-2");
+                    walls.runner_started("loader-1");
+                }
+            );
+
+            let t1 = clock.now();
+            let newer_ready = walls
                 .wait_started("loader-2", Duration::from_secs(2), clock)
-                .await,
-            clock.now() - t2,
-        );
-        assert!(!timed_out);
-        assert_eq!(elapsed_timeout, Duration::from_secs(2));
+                .await;
+            (superseded, elapsed_sup, !newer_ready, clock.now() - t1)
+        });
 
-        // Spare-page release (`new_document`) clears document state while
-        // keeping the live runner attached so the next request still waits.
+    assert!(superseded);
+    assert_eq!(elapsed_sup, Duration::from_secs(1));
+    assert!(newer_timed_out);
+    assert_eq!(elapsed_timeout, Duration::from_secs(2));
+}
+
+/// Spare-page release (`new_document`) clears document state while keeping the
+/// live runner attached so the next request still waits for its fresh loader
+/// until `close()` detaches the runner.
+#[test]
+fn wait_started_keeps_runner_attached_after_spare_release_until_close() {
+    let (closed_wake, elapsed_close) = goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.attach_runner();
+        walls.navigated("loader-1");
         walls.new_document();
-        let t3 = clock.now();
-        let ((closed_wake, elapsed_close), ()) = tokio::join!(
+
+        let started = clock.now();
+        let (seen, ()) = tokio::join!(
             async {
                 let ready = walls
-                    .wait_started("loader-3", Duration::from_secs(30), clock)
+                    .wait_started("loader-2", Duration::from_secs(30), clock)
                     .await;
-                (ready, clock.now() - t3)
+                (ready, clock.now() - started)
             },
             async {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 walls.close();
             }
         );
-        assert!(closed_wake);
-        assert_eq!(elapsed_close, Duration::from_secs(1));
+        seen
     });
+
+    assert!(closed_wake);
+    assert_eq!(elapsed_close, Duration::from_secs(1));
+}
+
+/// Dropping a guard that calls `Walls::close` while unwinding past an
+/// interrupted `Walls` mutex must not abort the process (ADR 0148) and must
+/// still notify waiters parked on `changed`.
+#[test]
+fn close_on_drop_does_not_abort_past_interrupted_lock_and_wakes_waiter() {
+    struct CloseGuard(Walls);
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let walls = Walls::default();
+        let notified = walls.0.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let guard_walls = walls.clone();
+        let poison_walls = walls.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = CloseGuard(guard_walls);
+            let mut page = poison_walls.0.page.lock();
+            page.runner_active = true;
+            panic!("interrupted while CloseGuard is in scope");
+        }));
+        assert!(caught.is_err());
+
+        let woken = tokio::time::timeout(Duration::from_millis(50), notified).await;
+        assert!(
+            woken.is_ok(),
+            "Walls::close on unwind must still notify waiters even when lock_on_drop returns None"
+        );
+    });
+}
+
+/// Dropping a guard that calls `Walls::runner_started` while unwinding past an
+/// interrupted `Walls` mutex must not abort the process (ADR 0148) and must
+/// still notify waiters parked on `changed`.
+#[test]
+fn runner_started_on_drop_does_not_abort_past_interrupted_lock_and_wakes_waiter() {
+    struct StartedDropGuard(Walls, &'static str);
+    impl Drop for StartedDropGuard {
+        fn drop(&mut self) {
+            self.0.runner_started(self.1);
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let walls = Walls::default();
+        let notified = walls.0.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let guard_walls = walls.clone();
+        let poison_walls = walls.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = StartedDropGuard(guard_walls, "loader-1");
+            let mut page = poison_walls.0.page.lock();
+            page.loader = Some("loader-1".to_owned());
+            panic!("interrupted while StartedDropGuard is in scope");
+        }));
+        assert!(caught.is_err());
+
+        let woken = tokio::time::timeout(Duration::from_millis(50), notified).await;
+        assert!(
+            woken.is_ok(),
+            "Walls::runner_started on unwind must still notify waiters even when lock_on_drop returns None"
+        );
+    });
+}
+
+/// Releasing a page into the spare pool (`new_document`) moves the active
+/// loader into `past_loaders` so an in-flight `wait_started` for that loader
+/// unblocks immediately instead of stalling for the full deadline.
+#[test]
+fn new_document_unblocks_in_flight_wait_started_immediately() {
+    let (ready, elapsed) = goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.attach_runner();
+        walls.navigated("loader-1");
+
+        let started = clock.now();
+        let (seen, ()) = tokio::join!(
+            async {
+                let ready = walls
+                    .wait_started("loader-1", Duration::from_secs(30), clock)
+                    .await;
+                (ready, clock.now() - started)
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                walls.new_document();
+            }
+        );
+        seen
+    });
+
+    assert!(ready);
+    assert_eq!(elapsed, Duration::from_secs(1));
+}
+
+/// After `new_document` releases the current document, late `detected_for`,
+/// `put`, and `put_ask` calls naming that prior loader are all rejected while
+/// fresh documents still work.
+#[test]
+fn stale_loader_updates_are_rejected_after_new_document() {
+    let walls = Walls::default();
+    walls.navigated("loader-1");
+    walls.new_document();
+
+    walls.detected_for("loader-1");
+    assert!(!walls.pending());
+
+    walls.put(Wall {
+        loader: "loader-1".to_owned(),
+        rule: "consent-wall-covers",
+    });
+    assert_eq!(walls.take(), None);
+
+    walls.put_ask(
+        Wall {
+            loader: "loader-1".to_owned(),
+            rule: "consent-wall-covers",
+        },
+        "example.test".to_owned(),
+    );
+    assert_eq!(walls.take_ask(), None);
+    assert_eq!(walls.take(), None);
+}
+
+/// After `close` ends a page permanently, late `detected_for`, `put`, and
+/// `put_ask` calls naming its prior loader are all rejected.
+#[test]
+fn stale_loader_updates_are_rejected_after_close() {
+    let walls = Walls::default();
+    walls.navigated("loader-1");
+    walls.close();
+
+    walls.detected_for("loader-1");
+    assert!(!walls.pending());
+
+    walls.put(Wall {
+        loader: "loader-1".to_owned(),
+        rule: "consent-wall-covers",
+    });
+    assert_eq!(walls.take(), None);
+
+    walls.put_ask(
+        Wall {
+            loader: "loader-1".to_owned(),
+            rule: "consent-wall-covers",
+        },
+        "example.test".to_owned(),
+    );
+    assert_eq!(walls.take_ask(), None);
+    assert_eq!(walls.take(), None);
 }

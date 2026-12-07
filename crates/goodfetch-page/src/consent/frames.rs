@@ -57,11 +57,16 @@ impl Frames {
     /// Records that `frame` of `session` committed `loader`, dropping any
     /// prior document's guard world when `loader` differs from the current
     /// one so late events and slower `begin` tasks cannot act on a stale load.
-    pub(super) fn navigated(&mut self, session: &TargetSession, frame: &str, loader: &str) {
+    /// Returns `true` when `loader` is a new load for this frame and `false`
+    /// when it duplicates the frame's current loader.
+    pub(super) fn navigated(&mut self, session: &TargetSession, frame: &str, loader: &str) -> bool {
         let key = (session.clone(), frame.to_owned());
-        if self.loaders.get(&key).map(String::as_str) != Some(loader) {
+        if self.loaders.get(&key).map(String::as_str) == Some(loader) {
+            false
+        } else {
             self.contexts.remove(&key);
             self.loaders.insert(key, loader.to_owned());
+            true
         }
     }
 

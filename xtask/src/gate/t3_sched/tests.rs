@@ -1951,6 +1951,7 @@ fn discover_fuzz_target_count_tracks_workspace_manifests_and_adjusts_plan() {
     assert_eq!(large_fuzz.fuzz_target_seconds, Some(1800));
 }
 
+#[cfg(unix)]
 #[test]
 fn discovered_fuzz_target_count_matches_fuzz_nightly_dry_run() {
     use std::os::unix::fs::PermissionsExt as _;

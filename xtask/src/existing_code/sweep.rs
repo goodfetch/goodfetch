@@ -1,7 +1,8 @@
 //! The sweep that sets aside a `ready-for-agent` issue whose `Existing code`
 //! list no longer holds on `main` (ADR 0144; docs/agents/triage-labels.md):
 //! one comment with what moved, `needs-triage` applied and `ready-for-agent`
-//! removed. It runs with the merge gate's backstop.
+//! removed. Run explicitly on demand via `just existing-code-sweep` or
+//! `just triage-sweep`; offline quick checks and merge gates never invoke it.
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;

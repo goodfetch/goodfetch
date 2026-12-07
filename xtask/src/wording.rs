@@ -737,7 +737,7 @@ fn tokens(text: &str) -> Vec<Token> {
 
 /// Advances Markdown fenced-code state for `line` and returns `true` when
 /// `line` is inside or delimits a fenced code block.
-fn step_fence(fence: &mut Option<(char, usize)>, line: &str) -> bool {
+pub(crate) fn step_fence(fence: &mut Option<(char, usize)>, line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len() - trimmed.len();
     let opener = trimmed
@@ -752,7 +752,7 @@ fn step_fence(fence: &mut Option<(char, usize)>, line: &str) -> bool {
             }
             true
         }
-        None if run >= 3 => {
+        None if run >= 3 && (opener != Some('`') || !trimmed[run..].contains('`')) => {
             *fence = opener.map(|character| (character, run));
             true
         }
@@ -776,20 +776,15 @@ fn markdown_prose(text: &str) -> String {
     blank_urls(&blank_links(&blank_code_spans(&joined)))
 }
 
-/// Blanks the contents of each code span (a run of backticks closed by a run
-/// of the same length), keeping line breaks.
-fn blank_code_spans(text: &str) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    let mut output = characters.clone();
-    let run_at = |index: usize| {
-        characters[index..]
-            .iter()
-            .take_while(|&&c| c == '`')
-            .count()
-    };
+/// Returns the `(content_start, content_end)` byte offsets of each `CommonMark`
+/// inline code span (a run of backticks closed by a run of the same length).
+fn code_span_byte_ranges(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let run_at = |index: usize| bytes[index..].iter().take_while(|&&b| b == b'`').count();
+    let mut ranges = Vec::new();
     let mut index = 0;
-    while index < characters.len() {
-        if characters[index] != '`' {
+    while index < bytes.len() {
+        if bytes[index] != b'`' {
             index += 1;
             continue;
         }
@@ -797,8 +792,8 @@ fn blank_code_spans(text: &str) -> String {
         let content = index + length;
         let mut search = content;
         let mut close = None;
-        while search < characters.len() {
-            if characters[search] == '`' {
+        while search < bytes.len() {
+            if bytes[search] == b'`' {
                 let run = run_at(search);
                 if run == length {
                     close = Some(search);
@@ -813,14 +808,39 @@ fn blank_code_spans(text: &str) -> String {
             index = content;
             continue;
         };
-        for character in &mut output[content..close] {
-            if *character != '\n' {
-                *character = ' ';
-            }
-        }
+        ranges.push((content, close));
         index = close + length;
     }
-    output.into_iter().collect()
+    ranges
+}
+
+/// Extracts the non-empty contents of each `CommonMark` inline code span in `text`.
+pub(crate) fn code_spans(text: &str) -> Vec<&str> {
+    code_span_byte_ranges(text)
+        .into_iter()
+        .map(|(start, end)| &text[start..end])
+        .filter(|span| !span.is_empty())
+        .collect()
+}
+
+/// Blanks the contents of each code span (a run of backticks closed by a run
+/// of the same length), keeping line breaks.
+pub(crate) fn blank_code_spans(text: &str) -> String {
+    let ranges = code_span_byte_ranges(text);
+    if ranges.is_empty() {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        output.push_str(&text[cursor..start]);
+        for character in text[start..end].chars() {
+            output.push(if character == '\n' { '\n' } else { ' ' });
+        }
+        cursor = end;
+    }
+    output.push_str(&text[cursor..]);
+    output
 }
 
 /// Blanks each link destination, `[text](destination)`, and each autolink,

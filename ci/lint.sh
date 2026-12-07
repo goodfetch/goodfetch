@@ -129,6 +129,7 @@ run_documents_fallback() {
   step --after xtask xtask-features 'true'
   step --after xtask xtask-wording 'true'
   step --after xtask xtask-nextest-parity 'true'
+  step --after xtask xtask-agents-drift 'true'
   step --after xtask xtask-journeys 'true'
   step --after xtask xtask-docs-samples 'true'
   step repository-files 'ci/repository-files.sh'
@@ -147,6 +148,9 @@ run_drift_fallback() {
   step --after xtask xtask-compat 'true'
   step --after xtask xtask-api-check 'true'
   step --after xtask xtask-sdk-api 'true'
+  if [[ $profile != all ]]; then
+    step --after xtask xtask-agents-drift 'true'
+  fi
 }
 
 case $profile in
@@ -187,7 +191,8 @@ case $profile in
       xtask-no-retry xtask-test-seams xtask-test-tiers xtask-received-requests \
       xtask-recordings xtask-mask-writers xtask-interrupted-locks \
       xtask-expect-invariant xtask-quarantine xtask-chromium-surfaces \
-      xtask-chromium-protocol xtask-probes xtask-seccomp xtask-containment; do
+      xtask-chromium-protocol xtask-probes xtask-seccomp xtask-containment \
+      xtask-container-rm; do
       step --after xtask "$xtask_step" 'true'
     done
     ;;

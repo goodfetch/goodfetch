@@ -138,7 +138,7 @@ impl ContainerGuard {
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
         let _ = Command::new(self.engine)
-            .args(["rm", "-f", &self.id])
+            .args(["rm", "-f", "--volumes", &self.id])
             .output();
     }
 }

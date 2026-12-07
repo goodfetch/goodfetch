@@ -14,6 +14,7 @@ mod common;
 
 mod advisories;
 mod affected;
+mod agents_drift;
 mod all_green;
 mod allure;
 mod budgets;
@@ -23,6 +24,7 @@ mod clippy_excluded;
 mod commit_messages;
 #[cfg(unix)]
 mod compiler_cache;
+mod container_rm;
 mod containment;
 #[cfg(unix)]
 mod counts;

@@ -230,7 +230,7 @@ fn a_dry_run_lists_what_would_go_and_removes_nothing() {
 }
 
 /// A build running beside the sweep holds Cargo's lock of its profile, which
-/// the sweep then leaves whole.
+/// the sweep then leaves whole and reports with the holding process on Linux.
 #[test]
 fn a_profile_a_cargo_process_has_locked_is_left_whole() {
     let workspace = Workspace::from_fixture("empty");
@@ -246,10 +246,21 @@ fn a_profile_a_cargo_process_has_locked_is_left_whole() {
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(dead.iter().all(|file| exists(&workspace, file)));
+    #[cfg(target_os = "linux")]
+    {
+        let expected_pid = format!("left whole, pid {} (", std::process::id());
+        assert!(
+            outcome.stdout.contains(&expected_pid)
+                && outcome.stdout.contains(") holds its .cargo-lock"),
+            "{}",
+            outcome.stdout
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
     assert!(
         outcome
             .stdout
-            .contains("left whole, a Cargo process holds its .cargo-lock"),
+            .contains("left whole, another process holds its .cargo-lock"),
         "{}",
         outcome.stdout
     );
@@ -438,7 +449,8 @@ fn a_unit_re_armed_then_unread_goes_and_one_read_since_stays() {
     assert!(busy.iter().all(|file| exists(&workspace, file)));
 }
 
-/// Under the line, a profile a Cargo process holds is left whole too.
+/// Under the line, a profile another process holds is left whole too, and
+/// reports the actual holding PID/comm on Linux.
 #[test]
 fn under_the_free_space_line_a_profile_a_cargo_process_has_locked_is_left_whole() {
     let workspace = Workspace::from_fixture("empty");
@@ -454,10 +466,21 @@ fn under_the_free_space_line_a_profile_a_cargo_process_has_locked_is_left_whole(
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(dead.iter().all(|file| exists(&workspace, file)));
+    #[cfg(target_os = "linux")]
+    {
+        let expected_pid = format!("left whole, pid {} (", std::process::id());
+        assert!(
+            outcome.stdout.contains(&expected_pid)
+                && outcome.stdout.contains(") holds its .cargo-lock"),
+            "{}",
+            outcome.stdout
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
     assert!(
         outcome
             .stdout
-            .contains("left whole, a Cargo process holds its .cargo-lock"),
+            .contains("left whole, another process holds its .cargo-lock"),
         "{}",
         outcome.stdout
     );
@@ -573,5 +596,51 @@ fn multi_target_free_space_sweep_cleans_active_and_parked_slots_while_protecting
         .chain(&parked2_stress_base)
     {
         assert!(exists(&workspace, kept), "expected kept {kept} preserved");
+    }
+}
+
+/// Holding a lock on one target directory leaves that profile whole without
+/// blocking sweeping of unlocked sibling target directories (spec #4542 / #4544).
+#[test]
+fn a_locked_target_leaves_its_profile_whole_without_blocking_unlocked_targets() {
+    let workspace = Workspace::from_fixture("empty");
+    let locked_old = library(&workspace, "target-a/debug", "locked_old", DEAD, 30);
+    let unlocked_old = library(&workspace, "target-b/debug", "unlocked_old", DEAD, 30);
+    workspace.write("target-a/debug/.cargo-lock", b"");
+    let lock = File::options()
+        .write(true)
+        .open(workspace.path().join("target-a/debug/.cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+
+    let outcome = workspace.xtask(&[
+        "sweep-target",
+        "--target",
+        "target-a",
+        "--target",
+        "target-b",
+        "--free-gb",
+        ALWAYS_UNDER,
+        "--keep-hours",
+        "3",
+    ]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        locked_old.iter().all(|file| exists(&workspace, file)),
+        "locked target-a must stay whole"
+    );
+    assert!(
+        unlocked_old.iter().all(|file| !exists(&workspace, file)),
+        "unlocked target-b must still be swept"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let expected_pid = format!("left whole, pid {} (", std::process::id());
+        assert!(
+            outcome.stdout.contains(&expected_pid),
+            "expected Linux holder PID in stdout: {}",
+            outcome.stdout
+        );
     }
 }

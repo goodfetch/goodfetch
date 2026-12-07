@@ -408,13 +408,14 @@ fn forced_http_tier_refuses_discovery_clicks_with_browser_required() {
 /// On the browser tier, `crawl_request.links`, `crawl_request.enqueue_links`,
 /// and `crawl_request.enqueue_links_by_clicking_elements` all honor composed
 /// `locator.steps` instead of silently falling back to the root selector, and
-/// reject malformed nested selectors with `invalid_params` (#2329).
+/// reject Playwright `>>` chains with `selector_invalid` (ADR 0085) and
+/// unparsable nested CSS selectors with `invalid_params` (#2329).
 ///
 /// Covers: operation:crawl_request.links, operation:crawl_request.enqueue_links, operation:crawl_request.enqueue_links_by_clicking_elements
 fn call_composed_link_ops(
     inside: &mut Inside<'_>,
     handle: &Value,
-) -> (Value, Value, Value, Value, Value) {
+) -> (Value, Value, Value, [Value; 4]) {
     let call_with = |inside: &mut Inside<'_>, method: &str, locator: Value, label: Option<&str>| {
         let mut params = json!({
             "run_id": handle["run_id"],
@@ -437,11 +438,15 @@ fn call_composed_link_ops(
         "selector": "button",
         "steps": [{ "kind": "filter", "has_text": "KeepButton" }],
     });
-    let invalid_nested = json!({
-        "page_id": handle["page_id"],
-        "selector": "a",
-        "steps": [{ "kind": "filter", "has": { "selector": "div >> span" } }],
-    });
+    let nested_locator = |selector: &str| {
+        json!({
+            "page_id": handle["page_id"],
+            "selector": "a",
+            "steps": [{ "kind": "filter", "has": { "selector": selector } }],
+        })
+    };
+    let chain_nested = nested_locator("div >> span");
+    let unparsed_nested = nested_locator("div[");
     (
         call_with(inside, "crawl_request.links", link_locator.clone(), None)["result"]["links"]
             .clone(),
@@ -459,16 +464,28 @@ fn call_composed_link_ops(
             Some("found"),
         )["result"]["links"]
             .clone(),
-        call_with(inside, "crawl_request.links", invalid_nested.clone(), None)["error"]["data"]
-            ["code"]
-            .clone(),
-        call_with(
-            inside,
-            "crawl_request.enqueue_links_by_clicking_elements",
-            invalid_nested,
-            Some("found"),
-        )["error"]["data"]["code"]
-            .clone(),
+        [
+            call_with(inside, "crawl_request.links", chain_nested.clone(), None)["error"]["data"]
+                ["code"]
+                .clone(),
+            call_with(
+                inside,
+                "crawl_request.enqueue_links_by_clicking_elements",
+                chain_nested,
+                Some("found"),
+            )["error"]["data"]["code"]
+                .clone(),
+            call_with(inside, "crawl_request.links", unparsed_nested.clone(), None)["error"]
+                ["data"]["code"]
+                .clone(),
+            call_with(
+                inside,
+                "crawl_request.enqueue_links_by_clicking_elements",
+                unparsed_nested,
+                Some("found"),
+            )["error"]["data"]["code"]
+                .clone(),
+        ],
     )
 }
 
@@ -525,7 +542,7 @@ fn browser_links_enqueue_links_and_discovery_clicks_honor_composed_locator_steps
         },
     );
     assert!(attached.finished());
-    let (read_links, enqueued_links, clicked_links, invalid_links_code, invalid_click_code) =
+    let (read_links, enqueued_links, clicked_links, error_codes) =
         answers.expect("home handler ran");
 
     let read_hrefs: Vec<&str> = read_links
@@ -540,16 +557,19 @@ fn browser_links_enqueue_links_and_discovery_clicks_honor_composed_locator_steps
             read_hrefs,
             added_urls(&enqueued_links),
             added_urls(&clicked_links),
-            invalid_links_code,
-            invalid_click_code,
+            error_codes,
         ),
         (
             &json!("finished"),
             vec!["/kept-link"],
             vec![format!("{}/kept-link", site.origin).as_str()],
             vec![format!("{}/kept-click", site.origin).as_str()],
-            json!("invalid_params"),
-            json!("invalid_params"),
+            [
+                json!("selector_invalid"),
+                json!("selector_invalid"),
+                json!("invalid_params"),
+                json!("invalid_params"),
+            ],
         )
     );
 }

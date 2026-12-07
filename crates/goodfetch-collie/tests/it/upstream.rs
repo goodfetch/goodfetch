@@ -148,7 +148,12 @@ fn behind_tls_terminated_upstream_the_daemon_still_requires_its_token_host_and_o
         &mut handshake(address, &own, &own_origin, &[]).unwrap(),
         None,
     );
+    // WebSocket handshake refusals send HTTP 403 before recording to the Audit
+    // log asynchronously, so wait for each refusal entry before firing the next
+    // handshake so concurrent Daemon connection tasks cannot reorder entries.
+    let _ = refusals(&env, 1);
     let foreign_host = handshake(address, PUBLIC, &own_origin, &[]).err();
+    let _ = refusals(&env, 2);
     let foreign_origin = handshake(address, &own, &format!("https://{PUBLIC}"), &[]).err();
     let signed = hello(
         &mut handshake(address, &own, &own_origin, &[]).unwrap(),

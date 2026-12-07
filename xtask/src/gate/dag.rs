@@ -151,6 +151,28 @@ impl TokenPool {
             && self.used_memory_gib.saturating_add(mem) <= self.total_memory_gib
     }
 
+    pub(crate) fn can_acquire_with_reservation(
+        &self,
+        demand: ResourceDemand,
+        extras: &[ExclusiveToken],
+        reserve_cpu: usize,
+        reserve_mem: u64,
+    ) -> bool {
+        if !self.can_acquire_with_extras(demand, extras) {
+            return false;
+        }
+        let (cpu, mem) = self.effective(demand);
+        self.used_cpu
+            .saturating_add(cpu)
+            .saturating_add(reserve_cpu)
+            <= self.total_cpu
+            && self
+                .used_memory_gib
+                .saturating_add(mem)
+                .saturating_add(reserve_mem)
+                <= self.total_memory_gib
+    }
+
     #[cfg(test)]
     pub(crate) fn acquire(&mut self, demand: ResourceDemand) {
         self.acquire_with_extras(demand, &[]);
@@ -170,6 +192,7 @@ impl TokenPool {
         self.active_count = self.active_count.saturating_add(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn try_acquire_with_extras(
         &mut self,
         demand: ResourceDemand,
@@ -317,6 +340,30 @@ pub(crate) struct DagNode {
     pub(crate) demand: ResourceDemand,
 }
 
+fn is_heavy_step_name(name: &str) -> bool {
+    matches!(
+        Step::from_name(name),
+        Some(
+            Step::CrossCompile
+                | Step::Quick
+                | Step::PreMerge
+                | Step::T2Suite
+                | Step::Stress
+                | Step::SmokeJourneys
+                | Step::Kennel
+                | Step::Msrv
+                | Step::FeatureCombinations
+        )
+    )
+}
+
+fn is_heavy_critical_step(node: &DagNode, total_cpu: usize) -> bool {
+    node.kind == Kind::Step
+        && node.demand.exclusive == Some(ExclusiveToken::SharedCargoTarget)
+        && (is_heavy_step_name(&node.name)
+            || (total_cpu >= 4 && node.demand.cpu_tokens >= total_cpu / 2))
+}
+
 /// Computes the resource-token demand for a listed step against the gate's
 /// portable CPU and memory budget.
 pub(crate) fn step_demand(
@@ -368,20 +415,17 @@ pub(crate) fn step_demand(
                     exclusive: None,
                 };
             }
-            let heavy = matches!(
+            if matches!(
                 Step::from_name(name),
-                Some(
-                    Step::CrossCompile
-                        | Step::Quick
-                        | Step::PreMerge
-                        | Step::T2Suite
-                        | Step::Stress
-                        | Step::SmokeJourneys
-                        | Step::Kennel
-                        | Step::Msrv
-                        | Step::FeatureCombinations
-                )
-            );
+                Some(Step::Audit | Step::DocsSiteBuild | Step::DocsSiteLinks)
+            ) {
+                return ResourceDemand {
+                    cpu_tokens: (total_cpu / 4).clamp(1, 4).min(total_cpu),
+                    memory_gib_tokens: (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
+                    exclusive: None,
+                };
+            }
+            let heavy = is_heavy_step_name(name);
             let cpu = if heavy {
                 (total_cpu / 2).max(1)
             } else {
@@ -402,9 +446,13 @@ pub(crate) fn step_demand(
 }
 
 /// Builds the declarative gate step DAG from parsed `xtask gate steps` entries:
-/// - Host steps (`Kind::Step` / `Kind::Command`) serialize within each stage
+/// - Cargo-invoking host steps (`Kind::Step`) serialize within each stage
 ///   and hold [`ExclusiveToken::SharedCargoTarget`], preventing `kennel` or
 ///   `stress` from racing with shared-target suites.
+/// - Non-Cargo host steps (`audit`, `docs-site-build`, `docs-site-links`,
+///   `docs-site-axe`) drop [`ExclusiveToken::SharedCargoTarget`] and overlap
+///   their stage via explicit data dependencies (`docs-site-build` ->
+///   consumers) without ever overlapping Cargo steps (`R-7`, `#4529`).
 /// - `Kind::Beside` steps overlap concurrently within [`TokenPool`] CPU/RAM caps.
 /// - `Kind::After` steps (`windows`) depend on every non-`After` step and hold
 ///   [`ExclusiveToken::ExclusiveHost`] so they run strictly alone at the end.
@@ -418,6 +466,12 @@ pub(crate) fn build_dag(
         .filter(|entry| entry.kind != Kind::After)
         .map(|entry| entry.name.clone())
         .collect();
+    let has_docs_site_build = entries
+        .iter()
+        .any(|other| other.name == Step::DocsSiteBuild.name());
+    let has_lint_documents = entries
+        .iter()
+        .any(|other| other.name == Step::LintDocuments.name());
 
     let mut nodes = Vec::with_capacity(entries.len());
     let mut last_host_by_stage: BTreeMap<Stage, String> = BTreeMap::new();
@@ -426,21 +480,40 @@ pub(crate) fn build_dag(
     for entry in entries {
         let mut depends_on = Vec::new();
         match entry.kind {
-            Kind::Step => {
-                if entry.name == Step::DocsSiteAxe.name() {
-                    if entries
-                        .iter()
-                        .any(|other| other.name == Step::DocsSiteBuild.name())
-                    {
+            Kind::Step => match Step::from_name(&entry.name) {
+                Some(Step::Audit) => {
+                    // Non-Cargo advisory audit overlaps Stage::PreFilter without
+                    // holding SharedCargoTarget while preserving stage fail-fast.
+                }
+                Some(Step::DocsSiteBuild) => {
+                    // In Form::Docs, ci/pre-merge.sh skips pre-stage docs-samples
+                    // extraction; wait for lint-documents so the two steps never
+                    // race on target/docs-samples/.
+                    if has_lint_documents {
+                        depends_on.push(Step::LintDocuments.name().to_owned());
+                    }
+                }
+                Some(Step::DocsSiteLinks | Step::DocsSiteAxe) => {
+                    if has_docs_site_build {
                         depends_on.push(Step::DocsSiteBuild.name().to_owned());
                     }
-                } else {
+                }
+                other => {
                     if let Some(prev) = last_host_by_stage.get(&entry.stage) {
                         depends_on.push(prev.clone());
                     }
+                    if has_docs_site_build
+                        && matches!(
+                            other,
+                            Some(Step::DocsSamplesChanged | Step::T2Suite | Step::PreMerge)
+                        )
+                        && !depends_on.iter().any(|d| d == Step::DocsSiteBuild.name())
+                    {
+                        depends_on.push(Step::DocsSiteBuild.name().to_owned());
+                    }
                     last_host_by_stage.insert(entry.stage, entry.name.clone());
                 }
-            }
+            },
             Kind::Beside => {}
             Kind::After => {
                 depends_on.extend(non_after_names.iter().cloned());
@@ -1474,35 +1547,19 @@ impl<'a> SchedulerState<'a> {
         }
     }
 
-    fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<(bool, bool), FatalGateError> {
-        let mut admitted_any = false;
-        let mut deferred_any = false;
-        let mut candidates: Vec<usize> = (0..self.nodes.len())
-            .filter(|&i| self.states[i] == NodeState::Pending && self.nodes[i].stage == stage)
-            .collect();
-        candidates.sort_by_key(|&i| Self::admission_priority(&self.nodes[i]));
-        for i in candidates {
-            let deps_done = self.nodes[i].depends_on.iter().all(|dep| {
-                self.name_to_idx
-                    .get(dep.as_str())
-                    .is_none_or(|&dep_idx| self.states[dep_idx] == NodeState::Done)
-            });
-            if !deps_done {
-                continue;
-            }
-            if let Some(reason) = self.nodes[i].pre_skipped_reason.clone() {
-                self.record_non_executed(
-                    i,
-                    StepAction::Skipped,
-                    StepVerdict::Skipped,
-                    FailureClass::None,
-                    false,
-                    Some(reason),
-                );
-                admitted_any = true;
-                continue;
-            }
-            if let Some(failed_dep) = self.nodes[i].skip_if_failed.iter().find(|dep| {
+    fn deps_done(&self, idx: usize) -> bool {
+        self.nodes[idx].depends_on.iter().all(|dep| {
+            self.name_to_idx
+                .get(dep.as_str())
+                .is_none_or(|&dep_idx| self.states[dep_idx] == NodeState::Done)
+        })
+    }
+
+    fn failed_skip_dep(&self, idx: usize) -> Option<&str> {
+        self.nodes[idx]
+            .skip_if_failed
+            .iter()
+            .find(|dep| {
                 self.name_to_idx.get(dep.as_str()).is_some_and(|&dep_idx| {
                     self.outcomes[dep_idx].as_ref().is_some_and(|outcome| {
                         matches!(
@@ -1514,54 +1571,184 @@ impl<'a> SchedulerState<'a> {
                         )
                     })
                 })
-            }) {
-                let reason = format!("skipped because {failed_dep} did not pass");
-                self.record_non_executed(
-                    i,
-                    StepAction::Skipped,
-                    StepVerdict::Skipped,
-                    FailureClass::None,
-                    false,
-                    Some(reason),
-                );
-                admitted_any = true;
-                continue;
-            }
-            if let Some(only) = &self.config.only
-                && self.nodes[i].name != *only
+            })
+            .map(String::as_str)
+    }
+
+    fn node_expected_to_run(&self, idx: usize) -> bool {
+        let node = &self.nodes[idx];
+        if node.pre_skipped_reason.is_some() {
+            return false;
+        }
+        if self
+            .config
+            .only
+            .as_deref()
+            .is_some_and(|only| node.name != only)
+        {
+            return false;
+        }
+        if self.breaker_tripped.is_some() && node.stage == Stage::T2Integration {
+            return false;
+        }
+        if self.failed_skip_dep(idx).is_some() {
+            return false;
+        }
+        if let Some(plan) = self.config.plan.as_ref() {
+            let key = format!("{}.action", node.name);
+            if let Some(action) = plan.optional(&key)
+                && !matches!(action, "run" | "part")
             {
-                self.record_non_executed(
-                    i,
-                    StepAction::OnlyFiltered,
-                    StepVerdict::Skipped,
-                    FailureClass::None,
-                    false,
-                    Some(format!("this job runs {only} alone")),
-                );
-                admitted_any = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Computes additional CPU and memory headroom to reserve for pending heavy
+    /// `Kind::Step` critical-path nodes (`t2-suite`, `pre-merge`, `stress`,
+    /// `smoke-journeys`, etc.) in `stage` against concurrent `Kind::Beside`
+    /// admissions, subtracting compute already held by a running
+    /// `SharedCargoTarget` predecessor (`X-29`, `#4529`).
+    fn pending_heavy_step_reservation(&self, stage: Stage, pool: &TokenPool) -> (usize, u64) {
+        let mut max_heavy_cpu = 0usize;
+        let mut max_heavy_mem = 0u64;
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if self.states[idx] != NodeState::Pending || node.stage != stage {
                 continue;
             }
-            if let Some(reason) = self.breaker_tripped.clone()
-                && self.nodes[i].stage == Stage::T2Integration
+            if !is_heavy_critical_step(node, pool.total_cpu) || !self.node_expected_to_run(idx) {
+                continue;
+            }
+            let (cpu, mem) = pool.effective(node.demand);
+            max_heavy_cpu = max_heavy_cpu.max(cpu);
+            max_heavy_mem = max_heavy_mem.max(mem);
+        }
+        if max_heavy_cpu == 0 && max_heavy_mem == 0 {
+            return (0, 0);
+        }
+        let mut held_shared_cpu = 0usize;
+        let mut held_shared_mem = 0u64;
+        for (idx, held_slot) in self.held_demands.iter().enumerate() {
+            if self.states[idx] != NodeState::Running {
+                continue;
+            }
+            if let Some((held, extras)) = held_slot
+                && (held.exclusive == Some(ExclusiveToken::SharedCargoTarget)
+                    || extras.contains(&ExclusiveToken::SharedCargoTarget))
             {
-                self.record_non_executed(
-                    i,
-                    StepAction::Skipped,
-                    StepVerdict::Skipped,
-                    FailureClass::CircuitBreakerHalted,
-                    true,
-                    Some(reason),
-                );
-                admitted_any = true;
-                continue;
+                held_shared_cpu = held_shared_cpu.saturating_add(held.cpu_tokens);
+                held_shared_mem = held_shared_mem.saturating_add(held.memory_gib_tokens);
             }
+        }
+        (
+            max_heavy_cpu.saturating_sub(held_shared_cpu),
+            max_heavy_mem.saturating_sub(held_shared_mem),
+        )
+    }
+
+    fn resolve_non_executing_candidate(&mut self, i: usize) -> Result<bool, FatalGateError> {
+        if let Some(reason) = self.nodes[i].pre_skipped_reason.clone() {
+            self.record_non_executed(
+                i,
+                StepAction::Skipped,
+                StepVerdict::Skipped,
+                FailureClass::None,
+                false,
+                Some(reason),
+            );
+            return Ok(true);
+        }
+        if let Some(failed_dep) = self.failed_skip_dep(i).map(str::to_owned) {
+            let reason = format!("skipped because {failed_dep} did not pass");
+            self.record_non_executed(
+                i,
+                StepAction::Skipped,
+                StepVerdict::Skipped,
+                FailureClass::None,
+                false,
+                Some(reason),
+            );
+            return Ok(true);
+        }
+        if let Some(only) = &self.config.only
+            && self.nodes[i].name != *only
+        {
+            self.record_non_executed(
+                i,
+                StepAction::OnlyFiltered,
+                StepVerdict::Skipped,
+                FailureClass::None,
+                false,
+                Some(format!("this job runs {only} alone")),
+            );
+            return Ok(true);
+        }
+        if let Some(reason) = self.breaker_tripped.clone()
+            && self.nodes[i].stage == Stage::T2Integration
+        {
+            self.record_non_executed(
+                i,
+                StepAction::Skipped,
+                StepVerdict::Skipped,
+                FailureClass::CircuitBreakerHalted,
+                true,
+                Some(reason),
+            );
+            return Ok(true);
+        }
+        let (action, _members, why) =
+            resolve_plan_for_node(&self.nodes[i], self.config.plan.as_ref())?;
+        Ok(self.handle_non_running_plan_action(i, action, why))
+    }
+
+    fn admit_ready_in_stage(&mut self, stage: Stage) -> Result<(bool, bool), FatalGateError> {
+        let mut admitted_any = false;
+        let mut deferred_any = false;
+
+        // First drain ready non-executing nodes (`Reuse`/`Skipped`/`NotReached`/etc.)
+        // to a fixed point so unblocked critical-path steps become ready immediately
+        // and stale reservations release before admitting runnable `Beside` nodes.
+        loop {
+            let mut resolved_any = false;
+            let mut candidates: Vec<usize> = (0..self.nodes.len())
+                .filter(|&i| {
+                    self.states[i] == NodeState::Pending
+                        && self.nodes[i].stage == stage
+                        && self.deps_done(i)
+                })
+                .collect();
+            candidates.sort_by_key(|&i| Self::admission_priority(&self.nodes[i]));
+            for i in candidates {
+                if self.states[i] != NodeState::Pending || !self.deps_done(i) {
+                    continue;
+                }
+                if self.resolve_non_executing_candidate(i)? {
+                    admitted_any = true;
+                    resolved_any = true;
+                }
+            }
+            if !resolved_any {
+                break;
+            }
+        }
+
+        let mut candidates: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| {
+                self.states[i] == NodeState::Pending
+                    && self.nodes[i].stage == stage
+                    && self.deps_done(i)
+            })
+            .collect();
+        candidates.sort_by_key(|&i| Self::admission_priority(&self.nodes[i]));
+        for i in candidates {
             let (action, members, why) =
                 resolve_plan_for_node(&self.nodes[i], self.config.plan.as_ref())?;
             if self.handle_non_running_plan_action(i, action, why) {
                 admitted_any = true;
                 continue;
             }
-            if !self.try_admit_node(i, action, members, &mut deferred_any) {
+            if !self.try_admit_node(i, action, members, admitted_any, &mut deferred_any) {
                 continue;
             }
             admitted_any = true;
@@ -1569,19 +1756,48 @@ impl<'a> SchedulerState<'a> {
         Ok((admitted_any, deferred_any))
     }
 
+    fn effective_reservation(
+        &self,
+        idx: usize,
+        pool: &TokenPool,
+        admitted_any: bool,
+        deferred_any: bool,
+    ) -> (usize, u64) {
+        if self.nodes[idx].kind == Kind::Beside
+            && !(self.running_count == 0
+                && !pool.has_used_compute()
+                && !admitted_any
+                && !deferred_any)
+        {
+            self.pending_heavy_step_reservation(self.nodes[idx].stage, pool)
+        } else {
+            (0, 0)
+        }
+    }
+
     fn try_admit_node(
         &mut self,
         idx: usize,
         action: StepAction,
         members: Vec<String>,
+        admitted_any: bool,
         deferred_any: &mut bool,
     ) -> bool {
         let extras = self.executor.extra_exclusives(&self.nodes[idx]);
-        let can_acquire = self
-            .pool
-            .lock()
-            .expect("invariant: token pool lock not poisoned")
-            .can_acquire_with_extras(self.nodes[idx].demand, &extras);
+        let can_acquire = {
+            let pool = self
+                .pool
+                .lock()
+                .expect("invariant: token pool lock not poisoned");
+            let (reserve_cpu, reserve_mem) =
+                self.effective_reservation(idx, &pool, admitted_any, *deferred_any);
+            pool.can_acquire_with_reservation(
+                self.nodes[idx].demand,
+                &extras,
+                reserve_cpu,
+                reserve_mem,
+            )
+        };
         if !can_acquire {
             return false;
         }
@@ -1598,9 +1814,17 @@ impl<'a> SchedulerState<'a> {
                 .pool
                 .lock()
                 .expect("invariant: token pool lock not poisoned");
-            if !pool.try_acquire_with_extras(self.nodes[idx].demand, &extras) {
+            let (reserve_cpu, reserve_mem) =
+                self.effective_reservation(idx, &pool, admitted_any, *deferred_any);
+            if !pool.can_acquire_with_reservation(
+                self.nodes[idx].demand,
+                &extras,
+                reserve_cpu,
+                reserve_mem,
+            ) {
                 return false;
             }
+            pool.acquire_with_extras(self.nodes[idx].demand, &extras);
             let (cpu, mem) = pool.effective(self.nodes[idx].demand);
             ResourceDemand {
                 cpu_tokens: cpu,
@@ -3537,6 +3761,673 @@ smoke-journeys.action=run\n";
                 "conformance/mcp/tests/a.test.ts".to_owned(),
                 "xtask".to_owned()
             ]
+        );
+    }
+
+    struct ReservationCheckExecutor {
+        active_beside_cpu: AtomicUsize,
+        peak_beside_cpu_before_t2: AtomicUsize,
+        active_beside_mem: AtomicUsize,
+        peak_beside_mem_before_t2: AtomicUsize,
+        t2_started: AtomicBool,
+        beside_admitted_before_t2: AtomicUsize,
+        t2_started_while_beside_held: AtomicBool,
+        release_beside: Mutex<Vec<mpsc::Sender<()>>>,
+        pred_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        beside_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl StepExecutor for ReservationCheckExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            match request.node.name.as_str() {
+                "docs-samples-changed" => {
+                    if let Some(rx) = self.pred_release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_millis(500));
+                    }
+                    // Give the scheduler one turn to admit any eligible Beside nodes
+                    // before releasing the predecessor.
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                "t2-suite" => {
+                    self.t2_started.store(true, Ordering::SeqCst);
+                    if self.active_beside_cpu.load(Ordering::SeqCst) > 0 {
+                        self.t2_started_while_beside_held
+                            .store(true, Ordering::SeqCst);
+                    }
+                    for tx in self.release_beside.lock().unwrap().drain(..) {
+                        let _ = tx.send(());
+                    }
+                }
+                _ => {
+                    let cpu = self
+                        .active_beside_cpu
+                        .fetch_add(request.node.demand.cpu_tokens, Ordering::SeqCst)
+                        + request.node.demand.cpu_tokens;
+                    let mem = self.active_beside_mem.fetch_add(
+                        usize::try_from(request.node.demand.memory_gib_tokens).unwrap(),
+                        Ordering::SeqCst,
+                    ) + usize::try_from(request.node.demand.memory_gib_tokens).unwrap();
+                    if !self.t2_started.load(Ordering::SeqCst) {
+                        self.peak_beside_cpu_before_t2
+                            .fetch_max(cpu, Ordering::SeqCst);
+                        self.peak_beside_mem_before_t2
+                            .fetch_max(mem, Ordering::SeqCst);
+                        self.beside_admitted_before_t2
+                            .fetch_add(1, Ordering::SeqCst);
+                        if let Some(tx) = self.beside_entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    // Hold Beside open until `t2-suite` starts: if Beside drained
+                    // past `t2-suite`'s reservation, `t2-suite` would starve until
+                    // this timeout fired.
+                    let (tx, rx) = mpsc::channel();
+                    self.release_beside.lock().unwrap().push(tx);
+                    if !self.t2_started.load(Ordering::SeqCst) {
+                        let _ = rx.recv_timeout(Duration::from_secs(2));
+                    }
+                    self.active_beside_cpu
+                        .fetch_sub(request.node.demand.cpu_tokens, Ordering::SeqCst);
+                    self.active_beside_mem.fetch_sub(
+                        usize::try_from(request.node.demand.memory_gib_tokens).unwrap(),
+                        Ordering::SeqCst,
+                    );
+                }
+            }
+            Ok(ok_raw_result())
+        }
+    }
+
+    #[test]
+    fn beside_admissions_reserve_capacity_for_pending_heavy_t2_suite() {
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "docs-samples-changed".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["docs-samples-changed".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        // On 16 CPU / 32 GiB: docs-samples-changed=(4,8), t2-suite=(8,16),
+        // tlc=(8,4), miri=(4,8), loom=(4,8).
+        // While docs-samples-changed runs, t2-suite reserves 8 CPU / 16 GiB total
+        // (4 extra CPU / 8 extra GiB beyond docs-samples-changed), so Beside steps
+        // may occupy at most 8 CPU / 16 GiB, guaranteeing t2-suite admits
+        // immediately when docs-samples-changed finishes.
+        let nodes = build_dag(&entries, 16, 32);
+        let (tx, rx) = mpsc::channel();
+        let exec_impl = Arc::new(ReservationCheckExecutor {
+            active_beside_cpu: AtomicUsize::new(0),
+            peak_beside_cpu_before_t2: AtomicUsize::new(0),
+            active_beside_mem: AtomicUsize::new(0),
+            peak_beside_mem_before_t2: AtomicUsize::new(0),
+            t2_started: AtomicBool::new(false),
+            beside_admitted_before_t2: AtomicUsize::new(0),
+            t2_started_while_beside_held: AtomicBool::new(false),
+            release_beside: Mutex::new(Vec::new()),
+            pred_release_rx: Mutex::new(Some(rx)),
+            beside_entered_tx: Mutex::new(Some(tx)),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 16,
+            total_memory_gib: 32,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        assert!(
+            exec_impl.beside_admitted_before_t2.load(Ordering::SeqCst) >= 1,
+            "at least one Beside step must run in the unreserved half while docs-samples-changed runs"
+        );
+        assert!(
+            exec_impl.peak_beside_cpu_before_t2.load(Ordering::SeqCst) <= 8,
+            "Beside admissions must not exceed 8 unreserved CPU while t2-suite (8 CPU) is pending; observed {}",
+            exec_impl.peak_beside_cpu_before_t2.load(Ordering::SeqCst)
+        );
+        assert!(
+            exec_impl.peak_beside_mem_before_t2.load(Ordering::SeqCst) <= 16,
+            "Beside admissions must not exceed 16 GiB unreserved RAM while t2-suite (16 GiB) is pending; observed {}",
+            exec_impl.peak_beside_mem_before_t2.load(Ordering::SeqCst)
+        );
+        assert!(
+            exec_impl
+                .t2_started_while_beside_held
+                .load(Ordering::SeqCst),
+            "t2-suite must admit immediately into its reserved headroom while Beside steps are still running"
+        );
+    }
+
+    #[test]
+    fn heavy_step_reservation_is_deadlock_free_on_four_core_host() {
+        // 1. Standard 4-core / 8 GiB T2 subset completes cleanly without starving t2-suite.
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "docs-samples-changed".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["docs-samples-changed".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 4, 8);
+        let exec_impl = Arc::new(FakeExecutor::new(5));
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 4,
+            total_memory_gib: 8,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("4-core dag must not deadlock");
+        assert_eq!(summary.red, []);
+        assert_eq!(summary.outcomes.len(), 5);
+
+        // 2. Idle-pool escape hatch: even if a pending heavy step depends on a
+        // Beside node whose demand exceeds the unreserved half on a 4-core host,
+        // the scheduler admits the Beside node rather than deadlocking.
+        let custom_nodes = vec![
+            DagNode {
+                name: "wide-beside".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+                depends_on: Vec::new(),
+                skip_if_failed: Vec::new(),
+                pre_skipped_reason: None,
+                env_overrides: Vec::new(),
+                junit_path: None,
+                demand: ResourceDemand {
+                    cpu_tokens: 3,
+                    memory_gib_tokens: 6,
+                    exclusive: None,
+                },
+            },
+            DagNode {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+                depends_on: vec!["wide-beside".to_owned()],
+                skip_if_failed: Vec::new(),
+                pre_skipped_reason: None,
+                env_overrides: Vec::new(),
+                junit_path: None,
+                demand: ResourceDemand {
+                    cpu_tokens: 2,
+                    memory_gib_tokens: 4,
+                    exclusive: Some(ExclusiveToken::SharedCargoTarget),
+                },
+            },
+        ];
+        let exec_custom = Arc::new(FakeExecutor::new(5));
+        let exec2: Arc<dyn StepExecutor> = Arc::clone(&exec_custom) as Arc<dyn StepExecutor>;
+        let summary2 = schedule_dag(&custom_nodes, &cfg, &exec2)
+            .expect("custom 4-core dag with wide Beside must not deadlock");
+        assert_eq!(summary2.red, []);
+        assert_eq!(summary2.outcomes.len(), 2);
+    }
+
+    struct ThreeBesideBarrierExecutor {
+        barrier: Arc<std::sync::Barrier>,
+        all_three_concurrent: AtomicBool,
+        active: AtomicUsize,
+    }
+
+    impl StepExecutor for ThreeBesideBarrierExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            if matches!(request.node.name.as_str(), "tlc" | "miri" | "loom") {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                if now == 3 {
+                    self.all_three_concurrent.store(true, Ordering::SeqCst);
+                }
+                self.barrier.wait();
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(ok_raw_result())
+        }
+    }
+
+    #[test]
+    fn heavy_step_reservation_releases_when_t2_suite_is_reused_or_skipped() {
+        let entries = vec![
+            ListedStep {
+                name: "tlc".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["_tlc".to_owned()],
+            },
+            ListedStep {
+                name: "miri".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["miri".to_owned()],
+            },
+            ListedStep {
+                name: "loom".to_owned(),
+                kind: Kind::Beside,
+                stage: Stage::T2Integration,
+                just: vec!["loom".to_owned()],
+            },
+            ListedStep {
+                name: "docs-samples-changed".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["docs-samples-changed".to_owned()],
+            },
+            ListedStep {
+                name: "t2-suite".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::T2Integration,
+                just: vec!["_suite".to_owned(), "t2".to_owned()],
+            },
+        ];
+
+        // Case A: t2-suite planned as `reuse` (and docs-samples-changed as `reuse`) ->
+        // tlc (8) + miri (4) + loom (4) = 16 CPU all run concurrently on 16 cores.
+        let nodes_reuse = build_dag(&entries, 16, 32);
+        let plan = KeyValues::parse(
+            "tlc.action=run\n\
+             miri.action=run\n\
+             loom.action=run\n\
+             docs-samples-changed.action=reuse\n\
+             docs-samples-changed.why=earlier\n\
+             t2-suite.action=reuse\n\
+             t2-suite.why=earlier\n",
+        );
+        let exec_reuse = Arc::new(ThreeBesideBarrierExecutor {
+            barrier: Arc::new(std::sync::Barrier::new(3)),
+            all_three_concurrent: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_reuse) as Arc<dyn StepExecutor>;
+        let cfg_reuse = SchedulerConfig {
+            total_cpu: 16,
+            total_memory_gib: 32,
+            fail_fast: true,
+            only: None,
+            plan: Some(plan),
+            plan_header: PlanHeader::default(),
+        };
+        let summary_reuse = schedule_dag(&nodes_reuse, &cfg_reuse, &exec).expect("reuse dag runs");
+        assert_eq!(summary_reuse.red, []);
+        assert!(
+            exec_reuse.all_three_concurrent.load(Ordering::SeqCst),
+            "all three Beside steps must use full 16-core capacity when t2-suite is planned Reuse"
+        );
+
+        // Case B: t2-suite pre-skipped -> reservation releases even while
+        // docs-samples-changed is still pending/not-reused (or skipped too).
+        let mut nodes_skip = build_dag(&entries, 16, 32);
+        for node in &mut nodes_skip {
+            if matches!(node.name.as_str(), "docs-samples-changed" | "t2-suite") {
+                node.pre_skipped_reason = Some("pre-skipped in test".to_owned());
+            }
+        }
+        let exec_skip = Arc::new(ThreeBesideBarrierExecutor {
+            barrier: Arc::new(std::sync::Barrier::new(3)),
+            all_three_concurrent: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        });
+        let exec2: Arc<dyn StepExecutor> = Arc::clone(&exec_skip) as Arc<dyn StepExecutor>;
+        let cfg_skip = SchedulerConfig {
+            total_cpu: 16,
+            total_memory_gib: 32,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary_skip = schedule_dag(&nodes_skip, &cfg_skip, &exec2).expect("skip dag runs");
+        assert_eq!(summary_skip.red, []);
+        assert!(
+            exec_skip.all_three_concurrent.load(Ordering::SeqCst),
+            "all three Beside steps must use full 16-core capacity when t2-suite is Skipped"
+        );
+    }
+
+    const R7_CARGO_STEPS: [&str; 19] = [
+        "cross-compile",
+        "lint",
+        "lint-documents",
+        "counts-fast",
+        "quick",
+        "journeys-tasks",
+        "codegen-tests",
+        "docs-samples-changed",
+        "t2-suite",
+        "pre-merge",
+        "stress",
+        "smoke-journeys",
+        "kennel",
+        "msrv",
+        "feature-combinations",
+        "fuzz-check",
+        "proofs",
+        "features-tests",
+        "deslop-please",
+    ];
+
+    fn assert_r7_topology_for_form(form: crate::gate::steps::Form) {
+        let rendered = crate::gate::steps::render(form);
+        let entries = parse_listing(&rendered).expect("parse rendered form");
+        let nodes = build_dag(&entries, 24, 64);
+
+        for non_cargo in [
+            "audit",
+            "docs-site-build",
+            "docs-site-links",
+            "docs-site-axe",
+        ] {
+            if let Some(node) = nodes.iter().find(|n| n.name == non_cargo) {
+                assert!(
+                    node.demand.exclusive.is_none(),
+                    "{form:?}: non-Cargo step {non_cargo} must not hold SharedCargoTarget"
+                );
+            }
+        }
+        if let Some(audit) = nodes.iter().find(|n| n.name == "audit") {
+            assert_eq!(
+                audit.stage,
+                Stage::PreFilter,
+                "{form:?}: audit stays in PreFilter"
+            );
+            assert!(
+                audit.depends_on.is_empty(),
+                "{form:?}: audit must overlap other PreFilter steps: {:?}",
+                audit.depends_on
+            );
+        }
+        let build = nodes
+            .iter()
+            .find(|n| n.name == "docs-site-build")
+            .unwrap_or_else(|| panic!("{form:?} missing docs-site-build"));
+        let links = nodes
+            .iter()
+            .find(|n| n.name == "docs-site-links")
+            .unwrap_or_else(|| panic!("{form:?} missing docs-site-links"));
+        assert_eq!(build.stage, Stage::QuickAndLint);
+        assert_eq!(links.stage, Stage::QuickAndLint);
+        if form == crate::gate::steps::Form::Docs {
+            assert_eq!(build.depends_on, vec!["lint-documents".to_owned()]);
+        } else {
+            assert_eq!(
+                build.depends_on,
+                Vec::<String>::new(),
+                "{form:?}: docs-site-build must start immediately at QuickAndLint entry"
+            );
+        }
+        assert_eq!(links.depends_on, vec!["docs-site-build".to_owned()]);
+
+        for consumer in [
+            "docs-site-links",
+            "docs-site-axe",
+            "docs-samples-changed",
+            "t2-suite",
+            "pre-merge",
+        ] {
+            if let Some(node) = nodes.iter().find(|n| n.name == consumer) {
+                assert!(
+                    node.depends_on.iter().any(|dep| dep == "docs-site-build"),
+                    "{form:?}: {consumer} must explicitly depend on docs-site-build: {:?}",
+                    node.depends_on
+                );
+            }
+        }
+        for cargo_step in R7_CARGO_STEPS {
+            if let Some(node) = nodes.iter().find(|n| n.name == cargo_step) {
+                assert_eq!(
+                    node.demand.exclusive,
+                    Some(ExclusiveToken::SharedCargoTarget),
+                    "{form:?}: Cargo step {cargo_step} must hold SharedCargoTarget"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r7_non_cargo_steps_drop_shared_target_while_every_cargo_step_stays_serialized() {
+        for form in [
+            crate::gate::steps::Form::T2,
+            crate::gate::steps::Form::Quick,
+            crate::gate::steps::Form::All,
+            crate::gate::steps::Form::Docs,
+        ] {
+            assert_r7_topology_for_form(form);
+        }
+    }
+
+    struct PairOverlapAndCargoGuardExecutor {
+        pair: (&'static str, &'static str),
+        barrier: Arc<std::sync::Barrier>,
+        pair_overlapped: AtomicBool,
+        pair_active: AtomicUsize,
+        active_shared: AtomicUsize,
+        peak_shared: AtomicUsize,
+        fail_step: Option<&'static str>,
+        started: Mutex<Vec<String>>,
+        completed: Mutex<Vec<String>>,
+    }
+
+    impl StepExecutor for PairOverlapAndCargoGuardExecutor {
+        fn execute(
+            &self,
+            request: &StepExecutionRequest,
+        ) -> Result<RawExecutionResult, FatalGateError> {
+            let name = request.node.name.as_str();
+            self.started.lock().unwrap().push(name.to_owned());
+            if request.node.demand.exclusive == Some(ExclusiveToken::SharedCargoTarget) {
+                let now = self.active_shared.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_shared.fetch_max(now, Ordering::SeqCst);
+            }
+            if name == self.pair.0 || name == self.pair.1 {
+                let now = self.pair_active.fetch_add(1, Ordering::SeqCst) + 1;
+                if now == 2 {
+                    self.pair_overlapped.store(true, Ordering::SeqCst);
+                }
+                self.barrier.wait();
+                self.pair_active.fetch_sub(1, Ordering::SeqCst);
+            }
+            if request.node.demand.exclusive == Some(ExclusiveToken::SharedCargoTarget) {
+                self.active_shared.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.completed.lock().unwrap().push(name.to_owned());
+            let mut res = ok_raw_result();
+            if self.fail_step == Some(name) {
+                res.raw_exit_status = 1;
+                res.effective_status = 1;
+                res.record_status = RecordStatus::Fail;
+                res.failure_class = FailureClass::StepFailed;
+            }
+            Ok(res)
+        }
+    }
+
+    #[test]
+    fn docs_site_build_overlaps_cross_compile_without_cargo_overlap_and_precedes_consumers() {
+        let rendered = crate::gate::steps::render(crate::gate::steps::Form::T2);
+        let entries: Vec<ListedStep> = parse_listing(&rendered)
+            .expect("parse T2 listing")
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.name.as_str(),
+                    "cross-compile"
+                        | "lint"
+                        | "counts-fast"
+                        | "docs-site-build"
+                        | "docs-site-links"
+                        | "docs-samples-changed"
+                        | "t2-suite"
+                )
+            })
+            .collect();
+        let nodes = build_dag(&entries, 24, 64);
+        let exec_impl = Arc::new(PairOverlapAndCargoGuardExecutor {
+            pair: ("cross-compile", "docs-site-build"),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+            pair_overlapped: AtomicBool::new(false),
+            pair_active: AtomicUsize::new(0),
+            active_shared: AtomicUsize::new(0),
+            peak_shared: AtomicUsize::new(0),
+            fail_step: None,
+            started: Mutex::new(Vec::new()),
+            completed: Mutex::new(Vec::new()),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 24,
+            total_memory_gib: 64,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        assert_eq!(summary.red, []);
+        assert!(
+            exec_impl.pair_overlapped.load(Ordering::SeqCst),
+            "docs-site-build must overlap cross-compile in QuickAndLint"
+        );
+        assert_eq!(
+            exec_impl.peak_shared.load(Ordering::SeqCst),
+            1,
+            "Cargo steps must never overlap on SharedCargoTarget"
+        );
+        let completed = exec_impl.completed.lock().unwrap();
+        let build_pos = completed
+            .iter()
+            .position(|s| s == "docs-site-build")
+            .expect("docs-site-build completed");
+        for consumer in ["docs-site-links", "docs-samples-changed", "t2-suite"] {
+            let pos = completed
+                .iter()
+                .position(|s| s == consumer)
+                .unwrap_or_else(|| panic!("{consumer} completed"));
+            assert!(
+                build_pos < pos,
+                "docs-site-build must complete before {consumer}: {completed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_overlaps_pre_filter_and_preserves_stage_fail_fast() {
+        let entries = vec![
+            ListedStep {
+                name: "dco".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::PreFilter,
+                just: vec!["dco".to_owned()],
+            },
+            ListedStep {
+                name: "audit".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::PreFilter,
+                just: vec!["audit".to_owned()],
+            },
+            ListedStep {
+                name: "notices".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::PreFilter,
+                just: vec!["notices".to_owned()],
+            },
+            ListedStep {
+                name: "cross-compile".to_owned(),
+                kind: Kind::Step,
+                stage: Stage::QuickAndLint,
+                just: vec!["cross-compile".to_owned()],
+            },
+        ];
+        let nodes = build_dag(&entries, 16, 32);
+        let exec_impl = Arc::new(PairOverlapAndCargoGuardExecutor {
+            pair: ("dco", "audit"),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+            pair_overlapped: AtomicBool::new(false),
+            pair_active: AtomicUsize::new(0),
+            active_shared: AtomicUsize::new(0),
+            peak_shared: AtomicUsize::new(0),
+            fail_step: Some("audit"),
+            started: Mutex::new(Vec::new()),
+            completed: Mutex::new(Vec::new()),
+        });
+        let exec: Arc<dyn StepExecutor> = Arc::clone(&exec_impl) as Arc<dyn StepExecutor>;
+        let cfg = SchedulerConfig {
+            total_cpu: 16,
+            total_memory_gib: 32,
+            fail_fast: true,
+            only: None,
+            plan: None,
+            plan_header: PlanHeader::default(),
+        };
+        let summary = schedule_dag(&nodes, &cfg, &exec).expect("dag completes");
+        assert!(
+            exec_impl.pair_overlapped.load(Ordering::SeqCst),
+            "audit must overlap dco in Stage::PreFilter"
+        );
+        assert_eq!(summary.red, vec![("audit".to_owned(), 1)]);
+        let started = exec_impl.started.lock().unwrap();
+        assert!(
+            !started.iter().any(|s| s == "cross-compile"),
+            "red audit in PreFilter must halt before QuickAndLint: {started:?}"
         );
     }
 }

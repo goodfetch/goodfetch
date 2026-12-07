@@ -1899,3 +1899,92 @@ fn assert_rustdoc_resume_args_wire(workspace: &Workspace, stand_in: &Path, rustd
         "expected rustdoc resume args forwarded after --: {doc_calls}"
     );
 }
+
+/// `just docs-site-build` skips redundant `docs-samples extract` ONLY when
+/// both `GOODFETCH_DOCS_SAMPLES_EXTRACTED=1` is set AND
+/// `target/docs-samples/manifest.json` exists (`R-7`, `#4529`). Standalone
+/// local invocations and `gate=docs` (without the marker) or runs with a
+/// missing manifest still run `docs-samples extract` before `docs-samples check`.
+#[test]
+fn docs_site_build_skips_extract_only_when_marker_and_manifest_are_present() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+
+    for (case_name, marker, seed_manifest, expect_extract) in [
+        ("standalone_no_manifest", None, false, true),
+        ("standalone_warm_manifest", None, true, true),
+        ("marker_without_manifest", Some("1"), false, true),
+        ("marker_with_manifest", Some("1"), true, false),
+    ] {
+        let workspace = create_fixture_workspace(&repository);
+        let stand_in = workspace.path().join("stand-in");
+        std::fs::create_dir_all(&stand_in).unwrap();
+
+        let pnpm_log = stand_in.join("pnpm-calls.log");
+        write_executable(
+            &stand_in.join("pnpm"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+                pnpm_log.display()
+            ),
+        );
+
+        let xtask_log = stand_in.join("xtask-calls.log");
+        let stub_xtask = stand_in.join("stub-xtask");
+        write_executable(
+            &stub_xtask,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >>\"{}\"\nexit 0\n",
+                xtask_log.display()
+            ),
+        );
+
+        if seed_manifest {
+            let manifest = workspace.path().join("target/docs-samples/manifest.json");
+            std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            std::fs::write(&manifest, "{\"samples\":[]}\n").unwrap();
+        }
+
+        let mut cmd = workspace.just(&stand_in);
+        cmd.arg(format!("xtask_bin={}", stub_xtask.display()))
+            .arg("docs-site-build")
+            .env_remove("GOODFETCH_DOCS_SAMPLES_EXTRACTED");
+        if let Some(val) = marker {
+            cmd.env("GOODFETCH_DOCS_SAMPLES_EXTRACTED", val);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{case_name}: just docs-site-build failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let pnpm_calls = std::fs::read_to_string(&pnpm_log).unwrap_or_default();
+        assert!(
+            pnpm_calls.contains("--filter @goodfetch/website run build"),
+            "{case_name}: website build must always run: {pnpm_calls}"
+        );
+
+        let xtask_calls: Vec<String> = std::fs::read_to_string(&xtask_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let ran_extract = xtask_calls.iter().any(|c| c == "docs-samples extract");
+        assert_eq!(
+            ran_extract, expect_extract,
+            "{case_name}: unexpected docs-samples extract behavior; calls: {xtask_calls:?}"
+        );
+        assert!(
+            xtask_calls
+                .iter()
+                .any(|c| c
+                    == "docs-samples check --language-check target/docs-site/language-check.json"),
+            "{case_name}: docs-samples check must always run; calls: {xtask_calls:?}"
+        );
+    }
+}

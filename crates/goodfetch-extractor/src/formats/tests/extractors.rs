@@ -494,7 +494,8 @@ fn clean_conditionally_and_clean_styles_preserve_readability_semantics() {
 /// Covers: story:6-11
 #[test]
 fn inline_short_text_empty_paragraphs_and_phrasing_tables_preserve_semantics() {
-    let html = r#"<!doctype html>
+    let html = concat!(
+        r#"<!doctype html>
 <html>
 <head><title>Article Title</title></head>
 <body>
@@ -505,15 +506,17 @@ fn inline_short_text_empty_paragraphs_and_phrasing_tables_preserve_semantics() {
   <div id="unicode-ad"><p>PUBLICITÉ</p><p></p></div>
   <div id="unicode-loading"><div><span>ЗАГР</span><span>УЗКА…</span></div></div>
   <div id="long-word"><p>Supercalifragilisticexpialidocious</p><p></p></div>
-  <p id="empty-ws">   
-	 </p>
+  <p id="empty-ws">"#,
+        "   \n\t ",
+        r#"</p>
   <p id="img-only"><img src="https://example.com/photo.jpg" alt="photo"></p>
   <p id="nested-video"><span><iframe src="https://www.youtube.com/embed/vid999"></iframe></span></p>
   <table><tr><td>Ordinary prose context long enough to keep link density below twenty percent beside <a href="/a"><em>a</em> <b>b</b></a> words.</td></tr></table>
-  <table><tr><td>Ordinary prose context long enough to keep link density below twenty percent beside <a href="/b"><div><p>block</p></div></a> words.</td></tr></table>
+  <table><tr><td>Ordinary prose context long enough to keep link density below twenty percent beside <a href="/b"><em>lead</em> <div><p>block</p></div></a> words.</td></tr></table>
 </article>
 </body>
-</html>"#;
+</html>"#,
+    );
 
     let read = formats(
         &Document {
@@ -557,7 +560,7 @@ fn inline_short_text_empty_paragraphs_and_phrasing_tables_preserve_semantics() {
         "single-cell table with multi-child phrasing link becomes <p>: {main_html:?}"
     );
     assert!(
-        main_html.contains("<div>Ordinary prose context long enough to keep link density below twenty percent beside <a href=\"https://kites.test/b\"><p>block</p></a> words.</div>"),
-        "single-cell table with block inside link becomes <div>: {main_html:?}"
+        main_html.contains("<div>Ordinary prose context long enough to keep link density below twenty percent beside <a href=\"https://kites.test/b\"><em>lead</em> <p>block</p></a> words.</div>"),
+        "single-cell table with block after phrasing child inside link becomes <div>: {main_html:?}"
     );
 }

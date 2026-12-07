@@ -1784,6 +1784,14 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
             "-m",
             "base",
         ],
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "head",
+        ],
     ] {
         let status = Command::new("git")
             .current_dir(&root)
@@ -1792,6 +1800,7 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
     }
+    std::fs::write(root.join(".git/info/exclude"), "/ci\n/target\n").unwrap();
 
     T3HarnessFixture {
         _dir: dir,
@@ -1829,6 +1838,8 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
             "--allow-non-main",
             "--allow-partial",
             "--no-resume",
+            "--stress-base",
+            "HEAD~1",
             "--records",
         ])
         .arg(&fx.records)
@@ -2220,8 +2231,8 @@ exec "$@"
     assert!(
         timeout_calls
             .lines()
-            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("results scan")),
-        "expected junit-scan phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
+            .any(|line| line.contains("--kill-after=30s 900s") && line.contains("results scan")),
+        "expected junit-scan phase to be wrapped in t3_run_cmd with 900s budget (N-10 / X-28):\n{timeout_calls}"
     );
 }
 
@@ -2681,4 +2692,230 @@ fn t3_ts_python_docs_samples_check_failure_blocks_l1_promotion() {
         recorded_build_fail.contains("--phase ts-python --exit-status 1 "),
         "docs-site-build failure should record status 1 without ds_rc override:\n{recorded_build_fail}"
     );
+}
+
+#[cfg(unix)]
+struct FormalStampFixture {
+    tmp: tempfile::TempDir,
+    target_dir: PathBuf,
+    counts_file: PathBuf,
+    just_bin: PathBuf,
+    test_path: std::ffi::OsString,
+}
+
+#[cfg(unix)]
+impl FormalStampFixture {
+    fn new() -> Self {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("ci")).unwrap();
+        std::fs::copy(
+            repo_root.join("ci/target-stamp.sh"),
+            root.join("ci/target-stamp.sh"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ci/miri.toml"),
+            "toolchain = \"nightly-2026-10-05\"\n[[module]]\ncrate = \"fake-crate\"\nfilter = \"heap::\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ci/loom.toml"),
+            "preemptions = 2\n[[module]]\ncrate = \"fake-crate\"\nfilter = \"loom_tests\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("justfile"),
+            format!(
+                "test_profile := \"ci\"\n_just_xtask := \"\"\n_xtask := \"true\"\nimport '{}'\n",
+                repo_root.join("ci/just/formal.just").display()
+            ),
+        )
+        .unwrap();
+
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_uv = bin.join("uv");
+        std::fs::write(
+            &fake_uv,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+shift
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --frozen|--quiet) shift ;;
+    python) shift; exec python3 "$@" ;;
+    *) shift ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        make_executable(&fake_uv);
+
+        let fake_rustc = bin.join("rustc");
+        std::fs::write(
+            &fake_rustc,
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'rustc %s\\n' \"${FAKE_RUSTC_VER:-1.90.0}\"\n",
+        )
+        .unwrap();
+        make_executable(&fake_rustc);
+
+        let fake_cargo = bin.join("cargo");
+        std::fs::write(
+            &fake_cargo,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${2:-}" == miri && "${3:-}" == -V ]]; then
+  printf 'miri %s\n' "${FAKE_MIRI_VER:-0.1.0}"
+  exit 0
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        make_executable(&fake_cargo);
+
+        let target_dir = root.join("custom-target");
+        let counts_file = target_dir.join("counts/ephemeral.txt");
+        std::fs::create_dir_all(counts_file.parent().unwrap()).unwrap();
+        std::fs::write(&counts_file, "keep-untouched-by-formal").unwrap();
+
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let unshimmed_path: Vec<PathBuf> = std::env::split_paths(&base_path)
+            .filter(|dir| dir.file_name().and_then(|n| n.to_str()) != Some("shims"))
+            .collect();
+        let just_bin = unshimmed_path
+            .iter()
+            .map(|dir| dir.join("just"))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("just"));
+        let test_path = std::env::join_paths(std::iter::once(bin).chain(unshimmed_path)).unwrap();
+
+        Self {
+            tmp,
+            target_dir,
+            counts_file,
+            just_bin,
+            test_path,
+        }
+    }
+
+    fn run(&self, recipe: &str, extra: &[(&str, &str)]) -> std::process::Output {
+        let mut cmd = Command::new(&self.just_bin);
+        cmd.current_dir(self.tmp.path())
+            .arg(recipe)
+            .env("PATH", &self.test_path)
+            .env("CARGO_TARGET_DIR", &self.target_dir)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("MIRIFLAGS")
+            .env_remove("FAKE_RUSTC_VER")
+            .env_remove("FAKE_MIRI_VER");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn formal_miri_target_stamp_preserves_warm_and_invalidates_on_input_change() {
+    let fx = FormalStampFixture::new();
+    let miri_dir = fx.target_dir.join("miri");
+    let miri_stamp = miri_dir.join(".goodfetch-input-stamp");
+    let miri_warm = miri_dir.join("warm.o");
+
+    let out = fx.run("miri", &[]);
+    assert!(
+        out.status.success(),
+        "just miri failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(miri_stamp.is_file());
+    std::fs::write(&miri_warm, "warm-miri-artifact").unwrap();
+
+    assert!(fx.run("miri", &[]).status.success());
+    assert!(
+        miri_warm.is_file(),
+        "unchanged miri inputs must preserve warm artifacts"
+    );
+
+    let out_flags = fx.run("miri", &[("RUSTFLAGS", "-C debuginfo=1")]);
+    assert!(out_flags.status.success());
+    assert!(
+        !miri_warm.exists(),
+        "changing RUSTFLAGS must invalidate and wipe target/miri"
+    );
+    assert!(miri_stamp.is_file());
+    assert!(String::from_utf8_lossy(&out_flags.stderr).contains("target-stamp: invalidated"));
+
+    std::fs::write(&miri_warm, "warm-miri-artifact-2").unwrap();
+    let out_ver = fx.run(
+        "miri",
+        &[("RUSTFLAGS", "-C debuginfo=1"), ("FAKE_MIRI_VER", "0.2.0")],
+    );
+    assert!(out_ver.status.success());
+    assert!(
+        !miri_warm.exists(),
+        "changing miri version must invalidate and wipe target/miri"
+    );
+    assert!(miri_stamp.is_file());
+    assert!(fx.counts_file.is_file());
+    assert!(!fx.target_dir.join("counts/.goodfetch-input-stamp").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn formal_loom_target_stamp_preserves_warm_and_invalidates_on_input_change() {
+    let fx = FormalStampFixture::new();
+    let loom_dir = fx.target_dir.join("loom");
+    let loom_stamp = loom_dir.join(".goodfetch-input-stamp");
+    let loom_warm = loom_dir.join("warm.o");
+
+    let out = fx.run("loom", &[]);
+    assert!(
+        out.status.success(),
+        "just loom failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(loom_stamp.is_file());
+    std::fs::write(&loom_warm, "warm-loom-artifact").unwrap();
+
+    assert!(fx.run("loom", &[]).status.success());
+    assert!(
+        loom_warm.is_file(),
+        "unchanged loom inputs must preserve warm artifacts"
+    );
+
+    std::fs::write(
+        fx.tmp.path().join("ci/loom.toml"),
+        "preemptions = 3\n[[module]]\ncrate = \"fake-crate\"\nfilter = \"loom_tests\"\n",
+    )
+    .unwrap();
+    let out_preemptions = fx.run("loom", &[]);
+    assert!(out_preemptions.status.success());
+    assert!(
+        !loom_warm.exists(),
+        "changing loom preemptions must invalidate and wipe target/loom"
+    );
+    assert!(loom_stamp.is_file());
+    assert!(String::from_utf8_lossy(&out_preemptions.stderr).contains("target-stamp: invalidated"));
+
+    std::fs::write(&loom_warm, "warm-loom-artifact-2").unwrap();
+    let out_flags = fx.run("loom", &[("RUSTFLAGS", "-C opt-level=1")]);
+    assert!(out_flags.status.success());
+    assert!(
+        !loom_warm.exists(),
+        "changing RUSTFLAGS must invalidate and wipe target/loom"
+    );
+    assert!(loom_stamp.is_file());
+    assert!(fx.counts_file.is_file());
+    assert!(!fx.target_dir.join("counts/.goodfetch-input-stamp").exists());
 }

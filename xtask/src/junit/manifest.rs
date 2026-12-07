@@ -30,6 +30,18 @@ pub(crate) const RAW_ATTEMPTS_DIR: &str = "raw-attempts";
 /// Subdirectory inside a T3 phase JUnit folder holding per-crate passing
 /// duplicates of top-level merged XMLs (`SPEC-1`).
 pub(crate) const MERGED_DIR: &str = "merged";
+/// Per-phase exit status receipt written under `<t3_junit_dir>/<phase>/` so
+/// canonical `manifest.json` derives per-runner exits from each owning phase
+/// instead of stamping the aggregate T3 verdict onto every runner (`X-07`).
+pub(crate) const PHASE_EXIT_FILE: &str = "phase-exit.json";
+
+/// One executed T3 phase's authoritative exit status (`X-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PhaseEvidence {
+    pub(crate) phase: String,
+    pub(crate) exit_status: i32,
+}
 
 /// One test runner's outcome and produced JUnit XML paths within a single
 /// step/chunk invocation (`E1`, #4320; also read by `E5` and `E6`).
@@ -55,6 +67,8 @@ pub(crate) struct EvidenceManifest {
     pub(crate) exit_status: i32,
     #[serde(default)]
     pub(crate) runners: Vec<RunnerEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) phases: Vec<PhaseEvidence>,
     #[serde(default)]
     pub(crate) non_test_failures: Vec<String>,
 }
@@ -131,6 +145,13 @@ pub(crate) fn read_manifest(dir: &Path) -> Result<EvidenceManifest> {
                 junit_path
             );
         }
+    }
+    for phase in &manifest.phases {
+        ensure!(
+            !phase.phase.trim().is_empty(),
+            "evidence manifest {} has empty phase name",
+            manifest_path.display()
+        );
     }
     Ok(manifest)
 }
@@ -254,20 +275,147 @@ fn collect_canonical_xml_files(
     Ok(())
 }
 
+/// Atomically records `<phase_junit_dir>/phase-exit.json` for a non-skipped T3
+/// phase (`X-07`).
+pub(crate) fn write_phase_exit(
+    phase_junit_dir: &Path,
+    phase: &str,
+    exit_status: i32,
+) -> Result<()> {
+    ensure!(
+        !phase.trim().is_empty(),
+        "phase exit receipt requires a non-empty phase name"
+    );
+    std::fs::create_dir_all(phase_junit_dir).with_context(|| {
+        format!(
+            "creating T3 phase JUnit directory {}",
+            phase_junit_dir.display()
+        )
+    })?;
+    let receipt = PhaseEvidence {
+        phase: phase.to_owned(),
+        exit_status,
+    };
+    let json = serde_json::to_string_pretty(&receipt)
+        .with_context(|| format!("serializing phase exit receipt for `{phase}`"))?;
+    let dest = phase_junit_dir.join(PHASE_EXIT_FILE);
+    let mut tmp = tempfile::NamedTempFile::new_in(phase_junit_dir).with_context(|| {
+        format!(
+            "creating temporary phase exit receipt in {}",
+            phase_junit_dir.display()
+        )
+    })?;
+    tmp.write_all(format!("{json}\n").as_bytes())
+        .with_context(|| {
+            format!(
+                "writing temporary phase exit receipt {}",
+                tmp.path().display()
+            )
+        })?;
+    tmp.as_file().sync_all().with_context(|| {
+        format!(
+            "syncing temporary phase exit receipt {}",
+            tmp.path().display()
+        )
+    })?;
+    tmp.persist(&dest)
+        .with_context(|| format!("persisting phase exit receipt to {}", dest.display()))?;
+    Ok(())
+}
+
+/// Loads every `<t3_junit_dir>/<phase>/phase-exit.json` receipt present on
+/// disk, failing closed if an existing receipt is unreadable or malformed.
+pub(crate) fn read_phase_exits_in(t3_junit_dir: &Path) -> Result<BTreeMap<String, i32>> {
+    let mut exits = BTreeMap::new();
+    if !t3_junit_dir.is_dir() {
+        return Ok(exits);
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(t3_junit_dir)
+        .with_context(|| format!("reading T3 JUnit directory {}", t3_junit_dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("iterating T3 JUnit directory {}", t3_junit_dir.display()))?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if !entry.is_dir() {
+            continue;
+        }
+        let receipt_path = entry.join(PHASE_EXIT_FILE);
+        if !receipt_path.exists() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&receipt_path)
+            .with_context(|| format!("reading phase exit receipt {}", receipt_path.display()))?;
+        let receipt: PhaseEvidence = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing phase exit receipt {}", receipt_path.display()))?;
+        ensure!(
+            !receipt.phase.trim().is_empty(),
+            "phase exit receipt {} has empty phase name",
+            receipt_path.display()
+        );
+        exits.insert(receipt.phase, receipt.exit_status);
+    }
+    Ok(exits)
+}
+
+/// Combines per-phase exit statuses contributing to one runner in canonical
+/// `manifest.json`: returns `0` iff all contributing phases exited `0`, else
+/// prioritizes abnormal/fatal exits over normal test failures (`100` for
+/// `nextest`, `1` for other runners; `X-07`).
+pub(crate) fn combine_phase_runner_exit(runner: &str, exits: &[i32]) -> i32 {
+    let normal_fail = if runner == "nextest" { 100 } else { 1 };
+    let mut combined = 0;
+    for &code in exits {
+        if code == 0 {
+            continue;
+        }
+        if combined == 0 || (combined == normal_fail && code != normal_fail) {
+            combined = code;
+        }
+    }
+    combined
+}
+
 /// Emits a canonical `manifest.json` in `t3_junit_dir` (for example
 /// `target/t3-junit/manifest.json`) listing every canonical merged JUnit XML
-/// while excluding `raw-attempts/` and `merged/` archive directories (`F-06`).
+/// while excluding `raw-attempts/` and `merged/` archive directories (`F-06`,
+/// `X-07`).
+#[cfg(test)]
 pub(crate) fn write_canonical_t3_manifest(
     t3_junit_dir: &Path,
     exit_status: i32,
 ) -> Result<EvidenceManifest> {
+    write_canonical_t3_manifest_with_phases(t3_junit_dir, exit_status, &BTreeMap::new())
+}
+
+/// Emits a canonical `manifest.json` in `t3_junit_dir` with explicit per-phase
+/// exit statuses merged over any on-disk `<phase>/phase-exit.json` receipts
+/// (`X-07`). Each runner's `exit_status` is derived solely from its owning
+/// phase(s) when recorded, falling back to `exit_status` only when no owning
+/// phase exit is recorded.
+pub(crate) fn write_canonical_t3_manifest_with_phases(
+    t3_junit_dir: &Path,
+    exit_status: i32,
+    explicit_phase_exits: &BTreeMap<String, i32>,
+) -> Result<EvidenceManifest> {
     std::fs::create_dir_all(t3_junit_dir)
         .with_context(|| format!("creating T3 JUnit directory {}", t3_junit_dir.display()))?;
+    let mut merged_phase_exits = read_phase_exits_in(t3_junit_dir)?;
+    for (phase, &code) in explicit_phase_exits {
+        ensure!(
+            !phase.trim().is_empty(),
+            "explicit phase exit entry has empty phase name"
+        );
+        merged_phase_exits.insert(phase.clone(), code);
+    }
+
     let mut canonical_files = Vec::new();
     collect_canonical_xml_files(t3_junit_dir, t3_junit_dir, &mut canonical_files)?;
     canonical_files.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    let mut by_runner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_runner: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
     for (rel, full) in canonical_files {
         let file_name = full
             .file_name()
@@ -276,19 +424,52 @@ pub(crate) fn write_canonical_t3_manifest(
         let runner_name = super::infer_runner_strict(Path::new(&rel))
             .unwrap_or_else(|| super::runner(file_name))
             .to_owned();
-        by_runner.entry(runner_name).or_default().push(rel);
+        let owning_phase = {
+            let mut comps = Path::new(&rel).components();
+            let first = comps.next();
+            let has_second = comps.next().is_some();
+            if has_second {
+                first.and_then(|c| match c {
+                    Component::Normal(s) => s.to_str().map(str::to_owned),
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        };
+        let entry = by_runner.entry(runner_name).or_default();
+        entry.0.push(rel);
+        if let Some(phase) = owning_phase {
+            entry.1.insert(phase);
+        }
     }
 
     let runners = by_runner
         .into_iter()
-        .map(|(runner, mut junit_paths)| {
+        .map(|(runner, (mut junit_paths, owning_phases))| {
             junit_paths.sort();
             junit_paths.dedup();
+            let phase_codes: Vec<i32> = owning_phases
+                .iter()
+                .filter_map(|phase| merged_phase_exits.get(phase).copied())
+                .collect();
+            let runner_exit = if phase_codes.is_empty() {
+                exit_status
+            } else {
+                combine_phase_runner_exit(&runner, &phase_codes)
+            };
             RunnerEvidence {
                 runner,
-                exit_status,
+                exit_status: runner_exit,
                 junit_paths,
             }
+        })
+        .collect();
+    let phases: Vec<PhaseEvidence> = merged_phase_exits
+        .into_iter()
+        .map(|(phase, code)| PhaseEvidence {
+            phase,
+            exit_status: code,
         })
         .collect();
     let manifest = EvidenceManifest {
@@ -298,6 +479,7 @@ pub(crate) fn write_canonical_t3_manifest(
         chunk: None,
         exit_status,
         runners,
+        phases,
         non_test_failures: Vec::new(),
     };
     let manifest_path = t3_junit_dir.join(MANIFEST_FILE);
@@ -473,5 +655,101 @@ mod tests {
         assert!(!is_non_canonical_t3_path(Path::new(
             "nextest-t3/reused/crate/nextest.xml"
         )));
+    }
+
+    #[test]
+    fn write_canonical_t3_manifest_derives_per_runner_exits_from_owning_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let counts_dir = root.join("counts-deep");
+        let nextest_dir = root.join("nextest-t3");
+        let stress_dir = root.join("heavy-stress");
+        std::fs::create_dir_all(&counts_dir).unwrap();
+        std::fs::create_dir_all(&nextest_dir).unwrap();
+        std::fs::create_dir_all(&stress_dir).unwrap();
+        std::fs::write(
+            counts_dir.join("metrology-counts-deep.xml"),
+            "<testsuites/>",
+        )
+        .unwrap();
+        std::fs::write(nextest_dir.join("nextest-t3.xml"), "<testsuites/>").unwrap();
+        std::fs::write(stress_dir.join("nextest-ci.xml"), "<testsuites/>").unwrap();
+
+        // Simulate per-phase receipts on disk: metrology green (0), nextest-t3 red (100).
+        write_phase_exit(&counts_dir, "counts-deep", 0).unwrap();
+        write_phase_exit(&nextest_dir, "nextest-t3", 100).unwrap();
+        write_phase_exit(&stress_dir, "heavy-stress", 0).unwrap();
+
+        let written = write_canonical_t3_manifest(root, 100).unwrap();
+        let loaded = validate_dir(root).unwrap();
+        assert_eq!(written, loaded);
+        assert_eq!(loaded.schema_version, 1);
+        assert_eq!(loaded.exit_status, 100);
+
+        let metrology = loaded
+            .runners
+            .iter()
+            .find(|r| r.runner == "metrology")
+            .expect("metrology runner present");
+        assert_eq!(
+            metrology.exit_status, 0,
+            "passing metrology phase must keep exit_status=0 even when overall T3 verdict=100"
+        );
+        let nextest = loaded
+            .runners
+            .iter()
+            .find(|r| r.runner == "nextest")
+            .expect("nextest runner present");
+        assert_eq!(nextest.exit_status, 100);
+        assert_eq!(
+            loaded.phases,
+            vec![
+                PhaseEvidence {
+                    phase: "counts-deep".to_owned(),
+                    exit_status: 0,
+                },
+                PhaseEvidence {
+                    phase: "heavy-stress".to_owned(),
+                    exit_status: 0,
+                },
+                PhaseEvidence {
+                    phase: "nextest-t3".to_owned(),
+                    exit_status: 100,
+                },
+            ]
+        );
+
+        // Abnormal exit (124 timeout) on a contributing phase overrides normal
+        // test failure (100) for that runner.
+        let explicit = BTreeMap::from([("heavy-stress".to_owned(), 124)]);
+        let combined = write_canonical_t3_manifest_with_phases(root, 100, &explicit).unwrap();
+        let nextest_combined = combined
+            .runners
+            .iter()
+            .find(|r| r.runner == "nextest")
+            .expect("nextest runner present");
+        assert_eq!(nextest_combined.exit_status, 124);
+    }
+
+    #[test]
+    fn rejects_corrupt_phase_exit_receipt_and_preserves_v1_omitted_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("vitest.xml"), "<testsuites/>").unwrap();
+        // Shell-emitted v1 manifest without `phases` validates cleanly.
+        let v1_json = r#"{"schema_version":1,"invocation_id":"shell-v1","step":"quick","exit_status":0,"runners":[{"runner":"vitest","exit_status":0,"junit_paths":["vitest.xml"]}],"non_test_failures":[]}"#;
+        std::fs::write(root.join(MANIFEST_FILE), v1_json).unwrap();
+        let parsed = validate_dir(root).unwrap();
+        assert_eq!(parsed.phases, Vec::new());
+
+        // Corrupt phase-exit.json fails closed instead of being silently ignored.
+        let bad_phase = root.join("nextest-t3");
+        std::fs::create_dir_all(&bad_phase).unwrap();
+        std::fs::write(bad_phase.join(PHASE_EXIT_FILE), "{not valid json").unwrap();
+        let err = write_canonical_t3_manifest(root, 1).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("phase-exit.json"),
+            "expected corrupt phase-exit.json error, got: {err:#}"
+        );
     }
 }

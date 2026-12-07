@@ -216,6 +216,18 @@ fn assert_clean(outcome: &Outcome) {
 #[case::typescript_skip("a.test.ts", "test.skip(\"a\", () => {});\n", "skipped-test")]
 #[case::typescript_conditional_skip("a.test.ts", "test.skip(a, \"why\");\n", "skipped-test")]
 #[case::typescript_xit("a.test.ts", "xit(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_test_only("a.test.ts", "test.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_describe_only("a.test.ts", "describe.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_it_only("a.spec.ts", "it.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_bench_only("a.bench.ts", "bench.only(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_chained_only(
+    "a.test.ts",
+    "test.concurrent.only(\"a\", () => {});\n",
+    "skipped-test"
+)]
+#[case::typescript_fit("a.test.ts", "fit(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_ftest("a.test.ts", "ftest(\"a\", () => {});\n", "skipped-test")]
+#[case::typescript_fdescribe("a.test.ts", "fdescribe(\"a\", () => {});\n", "skipped-test")]
 #[case::python_skip("test_a.py", "@pytest.mark.skip(reason=\"later\")\n", "skipped-test")]
 fn a_lowered_line_is_flagged_and_a_trailer_accepts_it(
     #[case] path: &str,
@@ -266,6 +278,8 @@ fn a_lowered_line_is_flagged_and_a_trailer_accepts_it(
 #[case::python_type_ignore_code("tests/a.py", "a = 1  # type: ignore[assignment]\n")]
 #[case::pyright_rule("a.py", "a = 1  # pyright: ignore[reportPrivateUsage]\n")]
 #[case::catch_with_a_body("a.ts", "try { a(); } catch (error) { log(error); }\n")]
+#[case::typescript_only_in_title("a.test.ts", "test(\"only\", () => {});\n")]
+#[case::typescript_word_ending_in_fit("a.ts", "benefit(\"a\");\n")]
 #[case::prose("a.md", "Never `#[allow(x)]`, `@ts-ignore` or `todo!()`.\n")]
 #[case::vendored("vendor/w/a.rs", "#[allow(dead_code)]\nfn a() {\n    todo!()\n}\n")]
 #[case::generated("sdks/x/generated/a.ts", "// @ts-nocheck\n")]
@@ -1063,5 +1077,245 @@ reason = "missing real issue"
     assert_eq!(
         outcome.findings(),
         vec![finding("known-failures-invalid", KNOWN_FAILURES)]
+    );
+}
+
+const QUARANTINE: &str = "quarantine.toml";
+
+const ONE_QUARANTINE_ENTRY: &str = r#"
+[[test]]
+runner = "nextest"
+id = "goodfetch-engine::it dispatch::slow_path"
+issue = 4201
+date = 2026-12-01
+"#;
+
+const TWO_QUARANTINE_ENTRIES: &str = r#"
+[[test]]
+runner = "nextest"
+id = "goodfetch-engine::it dispatch::slow_path"
+issue = 4201
+date = 2026-12-01
+
+[[test]]
+runner = "vitest"
+id = "client > reconnects after drop"
+issue = 4202
+date = 2026-12-02
+"#;
+
+const EDITED_QUARANTINE_ENTRY: &str = r#"
+[[test]]
+runner = "nextest"
+id = "goodfetch-engine::it dispatch::slow_path"
+issue = 4299
+date = 2026-12-05
+"#;
+
+fn workspace_with_real_floor_bullet(files: &[(&str, &str)]) -> (Workspace, String) {
+    let testing = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../TESTING.md"),
+    )
+    .unwrap();
+    let bullet = "- **No edit to the gate's own files**";
+    let workspaces = testing
+        .lines()
+        .find(|line| line.starts_with(bullet))
+        .unwrap();
+    let fixtures = REGISTER
+        .lines()
+        .find(|line| line.starts_with(bullet))
+        .unwrap();
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(TESTING, REGISTER.replace(fixtures, workspaces).as_bytes());
+    workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
+    for (path, contents) in files {
+        workspace.write(path, contents.as_bytes());
+    }
+    let base = workspace.commit_all();
+    (workspace, base)
+}
+
+/// Control #9 (#4531): the workspace's Floor bullet guards newly listed nested
+/// harness scripts/modules, refreshed integration-test paths, and root-level
+/// runner configuration files (with no `/` in their path), rejecting edits
+/// without a `Quality-change` trailer and accepting matching trailers.
+#[rstest]
+#[case::nested_t3_run_script("ci/t3-run.sh")]
+#[case::nested_merge_pr_script("ci/merge-pr.sh")]
+#[case::nested_just_recipe("ci/just/test.just")]
+#[case::nested_gate_module("xtask/src/gate/dag.rs")]
+#[case::nested_stress_module("xtask/src/stress.rs")]
+#[case::nested_quarantine_module("xtask/src/quarantine.rs")]
+#[case::nested_perf_module("xtask/src/perf/measure.rs")]
+#[case::nested_nextest_config(".config/nextest.toml")]
+#[case::refreshed_floor_guard_it("xtask/tests/it_gate/floor_guard.rs")]
+#[case::refreshed_register_it("xtask/tests/it_gate/register.rs")]
+#[case::refreshed_counts_it("xtask/tests/it_gate/counts.rs")]
+#[case::root_playwright_config("playwright.config.ts")]
+#[case::root_vitest_config("vitest.config.ts")]
+fn control_9_guards_expanded_nested_and_root_gate_files(#[case] path: &str) {
+    let run = |message: &str| {
+        let (workspace, base) = workspace_with_real_floor_bullet(&[(path, "original\n")]);
+        workspace.write(path, b"edited\n");
+        guard(&workspace, &base, message)
+    };
+
+    let rejected = run("fix: edit gate file without trailer");
+    assert_eq!(
+        rejected.findings(),
+        vec![finding("gate-file-edited", path)],
+        "{}",
+        rejected.stdout
+    );
+    assert_eq!(rejected.code, 1);
+
+    let accepted = run(&format!(
+        "fix: edit gate file with trailer\n\nQuality-change: {path}: owner-approved harness change"
+    ));
+    assert_clean(&accepted);
+    assert_eq!(accepted.notes(), vec![finding("quality-change", path)]);
+}
+
+/// Prose backticks before the list-introducing colon on the Floor gate-files
+/// bullet are never parsed as gate files.
+#[rstest]
+#[case::prose_command("xtask counts")]
+#[case::prose_trailer("Quality-change")]
+fn prose_backticks_before_colon_are_not_parsed_as_gate_files(#[case] path: &str) {
+    let (workspace, base) = workspace_with_real_floor_bullet(&[(path, "original\n")]);
+    workspace.write(path, b"edited\n");
+
+    assert_clean(&guard(&workspace, &base, "chore: edit non-gate file"));
+}
+
+/// Quarantine monotonic-ratchet Floor rule (#4531): adding or editing an entry
+/// in `quarantine.toml` without a `Quality-change: quarantine.toml: ...`
+/// trailer is rejected, and a matching trailer accepts it.
+#[rstest]
+#[case::addition(ONE_QUARANTINE_ENTRY, TWO_QUARANTINE_ENTRIES, "quarantine-entry-added")]
+#[case::edit(
+    ONE_QUARANTINE_ENTRY,
+    EDITED_QUARANTINE_ENTRY,
+    "quarantine-entry-modified"
+)]
+fn quarantine_addition_or_edit_requires_quality_change_trailer(
+    #[case] before: &str,
+    #[case] after: &str,
+    #[case] expected_kind: &str,
+) {
+    let (workspace, base) = workspace_with_real_floor_bullet(&[(QUARANTINE, before)]);
+    workspace.write(QUARANTINE, after.as_bytes());
+    let rejected = guard(&workspace, &base, "test: change quarantine entry");
+    assert_eq!(rejected.code, 1, "{}", rejected.stdout);
+    assert_eq!(
+        rejected.findings(),
+        vec![finding(expected_kind, QUARANTINE)]
+    );
+
+    let (workspace, base) = workspace_with_real_floor_bullet(&[(QUARANTINE, before)]);
+    workspace.write(QUARANTINE, after.as_bytes());
+    let accepted = guard(
+        &workspace,
+        &base,
+        "test: change quarantine entry\n\nQuality-change: quarantine.toml: quarantine tracked flaky test",
+    );
+    assert_clean(&accepted);
+    assert_eq!(
+        accepted.notes(),
+        vec![finding("quality-change", QUARANTINE)]
+    );
+}
+
+/// Removing a fixed flaky test from `quarantine.toml` tightens the ratchet and
+/// passes freely without any trailer, even under the workspace's real Floor
+/// gate-files bullet.
+#[test]
+fn removing_quarantine_entry_passes_floor_guard_without_trailer() {
+    let (workspace, base) =
+        workspace_with_real_floor_bullet(&[(QUARANTINE, TWO_QUARANTINE_ENTRIES)]);
+    workspace.write(QUARANTINE, ONE_QUARANTINE_ENTRY.as_bytes());
+
+    assert_clean(&guard(&workspace, &base, "fix: deflake quarantined test"));
+}
+
+/// Malformed, unlinked, or duplicate entries in `quarantine.toml` fail
+/// `floor-guard` unconditionally, even when a `Quality-change` trailer is
+/// present.
+#[rstest]
+#[case::unlinked_issue_string(
+    r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::broken"
+issue = "TBD"
+date = 2026-12-01
+"#
+)]
+#[case::zero_issue(
+    r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::broken"
+issue = 0
+date = 2026-12-01
+"#
+)]
+#[case::missing_issue(
+    r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::broken"
+date = 2026-12-01
+"#
+)]
+#[case::date_with_time(
+    r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::broken"
+issue = 4201
+date = 2026-12-01T12:00:00Z
+"#
+)]
+#[case::unknown_field(
+    r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::broken"
+issue = 4201
+date = 2026-12-01
+reason = "unknown field"
+"#
+)]
+#[case::duplicate_runner_and_id(
+    r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::dup"
+issue = 4201
+date = 2026-12-01
+
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::dup"
+issue = 4202
+date = 2026-12-02
+"#
+)]
+fn malformed_quarantine_entry_fails_even_with_trailer(#[case] bad: &str) {
+    let (workspace, base) = workspace_with_real_floor_bullet(&[(QUARANTINE, "")]);
+    workspace.write(QUARANTINE, bad.as_bytes());
+
+    let outcome = guard(
+        &workspace,
+        &base,
+        "chore(ci): bad quarantine\n\nQuality-change: quarantine.toml: attempting bypass",
+    );
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stdout);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("quarantine-invalid", QUARANTINE)]
     );
 }

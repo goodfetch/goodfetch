@@ -32,6 +32,7 @@ use crate::runners::{self, Runner, TestId, listing};
 pub(crate) const LIST: &str = "quarantine.toml";
 
 /// One quarantined test.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) runner: Runner,
     pub(crate) test: TestId,
@@ -87,7 +88,93 @@ pub(crate) fn read(root: &Path) -> Result<Vec<Entry>> {
 /// The entries of a list's text, such as a commit's `quarantine.toml`.
 pub(crate) fn parse(text: &str) -> Result<Vec<Entry>> {
     let file: ListFile = toml::from_str(text).context("parsing the quarantine list")?;
-    file.tests.into_iter().map(Entry::try_from).collect()
+    let mut entries = Vec::with_capacity(file.tests.len());
+    let mut seen = BTreeSet::new();
+    for raw in file.tests {
+        let entry = Entry::try_from(raw)?;
+        if !seen.insert((entry.runner, entry.test.clone())) {
+            bail!(
+                "duplicate quarantine entry for runner `{}` and id `{}`",
+                entry.runner.name(),
+                entry.test
+            );
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// Result of comparing `quarantine.toml` at merge base vs head under the
+/// monotonic ratchet Floor rule (ADR 0064).
+pub(crate) struct RatchetFindings {
+    /// Schema, duplicate, or unlinked-issue errors: always fail `floor-guard`
+    /// regardless of `Quality-change` trailers.
+    pub(crate) invalid: Vec<Finding>,
+    /// Added or modified entries: fail `floor-guard` unless accepted by an
+    /// explicit `Quality-change: quarantine.toml: <reason>` trailer.
+    pub(crate) added: Vec<Finding>,
+}
+
+/// Compares `base` and `head` versions of `quarantine.toml` under the
+/// monotonic ratchet Floor rule: removals are allowed freely, malformed or
+/// unlinked entries fail unconditionally, and additions or edits require a
+/// `Quality-change: quarantine.toml: <reason>` trailer.
+pub(crate) fn check_diff(base: Option<&str>, head: Option<&str>) -> RatchetFindings {
+    let Some(head_text) = head else {
+        return RatchetFindings {
+            invalid: Vec::new(),
+            added: Vec::new(),
+        };
+    };
+    let head_entries = match parse(head_text) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return RatchetFindings {
+                invalid: vec![Finding::new(
+                    "quarantine-invalid",
+                    LIST,
+                    format!("{error:#}"),
+                )],
+                added: Vec::new(),
+            };
+        }
+    };
+    let base_map: BTreeMap<(Runner, TestId), Entry> = base
+        .and_then(|text| parse(text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| ((entry.runner, entry.test.clone()), entry))
+        .collect();
+
+    let mut added = Vec::new();
+    for entry in head_entries {
+        let key = (entry.runner, entry.test.clone());
+        match base_map.get(&key) {
+            Some(previous) if previous == &entry => {}
+            Some(_) => added.push(Finding::new(
+                "quarantine-entry-modified",
+                LIST,
+                format!(
+                    "modified quarantine entry `{}` ({}); changing an entry requires a `Quality-change: {LIST}: <reason>` trailer",
+                    entry.test,
+                    entry.runner.name()
+                ),
+            )),
+            None => added.push(Finding::new(
+                "quarantine-entry-added",
+                LIST,
+                format!(
+                    "added quarantine entry `{}` ({}); additions require a `Quality-change: {LIST}: <reason>` trailer",
+                    entry.test,
+                    entry.runner.name()
+                ),
+            )),
+        }
+    }
+    RatchetFindings {
+        invalid: Vec::new(),
+        added,
+    }
 }
 
 /// Where the check reads issues and lists tests.
@@ -537,5 +624,112 @@ mod tests {
         assert_eq!(pw_tier.runs(), 20);
         assert_eq!(pw_tier.window(), "t3");
         assert!(pw_tier.is_heavy());
+    }
+
+    const ONE_ENTRY: &str = r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::one"
+issue = 4201
+date = 2026-12-01
+"#;
+
+    const TWO_ENTRIES: &str = r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::one"
+issue = 4201
+date = 2026-12-01
+
+[[test]]
+runner = "pytest"
+id = "tests/test_a.py::test_two"
+issue = 4202
+date = 2026-12-02
+"#;
+
+    const MODIFIED_ENTRY: &str = r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::one"
+issue = 4299
+date = 2026-12-05
+"#;
+
+    #[rstest::rstest]
+    #[case::removal(Some(TWO_ENTRIES), Some(ONE_ENTRY), None)]
+    #[case::unchanged(Some(ONE_ENTRY), Some(ONE_ENTRY), None)]
+    #[case::addition(Some(ONE_ENTRY), Some(TWO_ENTRIES), Some("quarantine-entry-added"))]
+    #[case::modification(
+        Some(ONE_ENTRY),
+        Some(MODIFIED_ENTRY),
+        Some("quarantine-entry-modified")
+    )]
+    fn check_diff_enforces_monotonic_ratchet(
+        #[case] base: Option<&str>,
+        #[case] head: Option<&str>,
+        #[case] expected_kind: Option<&str>,
+    ) {
+        let result = check_diff(base, head);
+        assert!(result.invalid.is_empty());
+        match expected_kind {
+            None => assert!(result.added.is_empty()),
+            Some(kind) => {
+                assert_eq!(result.added.len(), 1);
+                assert_eq!(result.added[0].kind, kind);
+                assert_eq!(result.added[0].subject, LIST);
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::duplicate_entry(
+        r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::dup"
+issue = 4201
+date = 2026-12-01
+
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::dup"
+issue = 4202
+date = 2026-12-02
+"#
+    )]
+    #[case::zero_issue(
+        r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::bad"
+issue = 0
+date = 2026-12-01
+"#
+    )]
+    #[case::string_issue(
+        r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::bad"
+issue = "TBD"
+date = 2026-12-01
+"#
+    )]
+    #[case::date_with_time(
+        r#"
+[[test]]
+runner = "nextest"
+id = "crate::bin tests::bad"
+issue = 4201
+date = 2026-12-01T10:00:00Z
+"#
+    )]
+    fn check_diff_rejects_malformed_or_duplicate_entries_as_invalid(#[case] bad: &str) {
+        let result = check_diff(Some(""), Some(bad));
+        assert!(result.added.is_empty());
+        assert_eq!(result.invalid.len(), 1);
+        assert_eq!(result.invalid[0].kind, "quarantine-invalid");
+        assert_eq!(result.invalid[0].subject, LIST);
     }
 }

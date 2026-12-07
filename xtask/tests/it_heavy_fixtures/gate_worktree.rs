@@ -202,7 +202,7 @@ fn checkout_preserves_competitor_environments_while_cleaning_unrelated_untracked
 }
 
 #[test]
-fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_loom() {
+fn preserved_target_dirs_registry_includes_cross_and_formal_targets_and_excludes_counts() {
     let registry_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/preserved-target-dirs.txt");
     let content = std::fs::read_to_string(&registry_path)
@@ -218,9 +218,14 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         "release",
         "ci-test",
         "msrv",
+        "perf-reference-cache.json",
+        "perf-reference-cache.json.lock",
+        "competitors",
         "musl-check",
         "windows-check",
         "aarch64-apple-darwin",
+        "miri",
+        "loom",
         "docs-samples",
     ] {
         assert!(
@@ -229,8 +234,7 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         );
     }
     for excluded in [
-        "miri",
-        "loom",
+        "counts",
         "junit",
         "tlc",
         "docs-samples-counts",
@@ -243,36 +247,18 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
     }
 }
 
+fn file_inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).unwrap().ino()
+}
+
 #[test]
 fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs() {
     let workspace = repository();
     workspace.write(".gitignore", b"/target/\n");
-    assert!(
-        workspace
-            .command("git")
-            .args(["add", ".gitignore"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        workspace
-            .command("git")
-            .args(["commit", "-m", "ignore target"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let head = String::from_utf8(
-        workspace
-            .command("git")
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    let head = head.trim();
+    workspace.git(&["add", ".gitignore"]);
+    workspace.git(&["commit", "--quiet", "-m", "ignore target"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
 
     let first_checkout = format!(
         "source '{}'; gate_worktree_checkout '{}'; echo \"$worktree\"",
@@ -293,25 +279,31 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
 
     let preserved = [
         "target/debug/sentinel",
+        "target/competitors/spider-system/release/spider",
+        "target/perf-reference-cache.json.lock",
         "target/musl-check/sentinel",
         "target/windows-check/sentinel",
         "target/aarch64-apple-darwin/sentinel",
+        "target/miri/sentinel",
+        "target/loom/sentinel",
         "target/docs-samples/manifest.json",
     ];
     let ephemeral = [
         "target/junit/report.xml",
-        "target/miri/sentinel",
-        "target/loom/sentinel",
+        "target/counts/sentinel",
         "target/tlc/state.txt",
         "target/skipped.txt",
         "target/docs-samples-counts/trycmd-collie.json",
         "target/x86_64-unknown-linux-musl/sentinel",
+        "target/unlisted-sibling/sentinel",
     ];
     for rel in preserved.iter().chain(&ephemeral) {
         let path = wt.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"marker").unwrap();
     }
+    let lock_path = wt.join("target/perf-reference-cache.json.lock");
+    let lock_inode_before = file_inode(&lock_path);
 
     let second_checkout = format!(
         "source '{}'; gate_worktree_checkout '{}'",
@@ -332,6 +324,11 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
     for rel in preserved {
         assert!(wt.join(rel).exists(), "expected {rel} to survive checkout");
     }
+    assert_eq!(
+        file_inode(&lock_path),
+        lock_inode_before,
+        "perf-reference-cache.json.lock must retain a stable inode across checkouts"
+    );
     for rel in ephemeral {
         assert!(
             !wt.join(rel).exists(),
@@ -530,8 +527,9 @@ fn interleaved_pr_target_pool_keeps_unchanged_crate_fresh_and_recompiles_changed
 
 /// External `GOODFETCH_GATE_TARGET_CACHE_DIR` symlink mode (`#4365`): keeps
 /// `$worktree/target -> $pool/active` intact across `git clean` and slot swaps,
-/// preserves `ci/preserved-target-dirs.txt` entries per slot, and wipes ephemeral
-/// outputs (`junit`, `miri`, `docs-samples-counts`, etc.) inside the activated slot.
+/// preserves `ci/preserved-target-dirs.txt` entries per slot (including stamped
+/// `miri` and `loom` target folders), and wipes ephemeral outputs (`junit`,
+/// `counts`, `docs-samples-counts`, etc.) inside the activated slot.
 #[test]
 fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ephemeral_dirs() {
     let workspace = repository();
@@ -589,8 +587,10 @@ fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ep
     for rel in [
         "target/debug/pr1-keep",
         "target/windows-check/win-keep",
+        "target/miri/miri-keep",
+        "target/loom/loom-keep",
         "target/junit/stale.xml",
-        "target/miri/stale",
+        "target/counts/stale",
         "target/docs-samples-counts/stale.json",
     ] {
         let p = wt.join(rel);
@@ -612,9 +612,11 @@ fn external_target_cache_dir_symlink_mode_preserves_target_symlink_and_cleans_ep
     checkout_slot("pr-1");
     assert!(wt.join("target/debug/pr1-keep").is_file());
     assert!(wt.join("target/windows-check/win-keep").is_file());
+    assert!(wt.join("target/miri/miri-keep").is_file());
+    assert!(wt.join("target/loom/loom-keep").is_file());
     for ephemeral in [
         "target/junit/stale.xml",
-        "target/miri/stale",
+        "target/counts/stale",
         "target/docs-samples-counts/stale.json",
     ] {
         assert!(

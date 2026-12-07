@@ -132,10 +132,18 @@ and not (
 # timing-sensitive too; this group's limit is the stricter one, and its
 # override comes first, as nextest takes each setting from the first
 # override that matches a test and sets it.
+# Container-spawning integration test modules share rootless Podman/Docker
+# storage, conmon, and loopback port setup. Running dozens at once under high
+# `nextest` concurrency stalls container startup and readiness deadlines
+# (#4515), so at most four run concurrently in the `podman-containers` group
+# while the remaining threads run non-container tests. Its override precedes
+# `timing-sensitive` so container modules such as `politeness_store` share this
+# single container budget.
 [test-groups]
 browser-fleet = { max-threads = 2 }
 compile-fail = { max-threads = 1 }
 fixture-builds = { max-threads = 4 }
+podman-containers = { max-threads = 4 }
 service-manager = { max-threads = 1 }
 timing-sensitive = { max-threads = 4 }
 
@@ -225,11 +233,20 @@ threads-required = 6
 
 [[profile.default.overrides]]
 filter = """
+(binary_id(goodfetch-collie::it) & test(/^checkpoint_object_storage::/))
+| (binary_id(goodfetch-engine::it) & test(/^politeness_store::/))
+| (binary_id(goodfetch-sink::it) & test(/^(bridge_sink|cloud_stores|files|mysql_duckdb_smtp|postgres|sftp_ftp)::/))
+| (binary_id(xtask::it_release) & test(/^(release_clean_up_pin|release_oci_helm|release_publish)::/))
+"""
+test-group = "podman-containers"
+
+[[profile.default.overrides]]
+filter = """
 (binary_id(goodfetch-bench::it) & test(/^core::/))
 | (binary_id(goodfetch-collie::it) & test(/^(browser_pool|daemon|mcp_matrix|page_ends|request_kinds|sdk::fork|sdk::refused_by_the_daemon|shedding|storage)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
 | (binary_id(goodfetch-engine) & test(/^(engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
-| (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing|politeness_store)::/))
+| (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing)::/))
 | (binary_id(goodfetch-foxhound::it) & (test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|pacing_browser|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/) | test(/^foxhound_heavy::(two_crawls_take_the_governors_http_admissions_in_turn|the_adaptive_delay_lengthens_as_the_host_slows_within_the_delay_and_the_backoff_max|membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches)($|::)/)))
 | (binary_id(goodfetch-page::it) & test(/^(code_sources|gesture_input|hop_page_reuse|human_pause|listener_arming|navigation_gate|page_close|page_reuse|root_events_lost|turns)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))

@@ -37,7 +37,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::plan::is_valid_commit_sha;
+use super::plan::{is_valid_commit_sha, past_max_age};
 use super::runs::{Key, host_tag, is_valid_host_tag, signed_line};
 use super::store_fs::{
     atomic_write_file, collect_regular_files_checked, copy_dir_files, copy_dir_files_under,
@@ -381,6 +381,17 @@ impl Journal {
             .last()
             .map_or(1, |attempt| attempt.attempt_n.saturating_add(1))
     }
+
+    /// Earliest timestamp among the journal header's `created_at` and every
+    /// recorded attempt's `at` timestamp (`X-36`). Used to clamp Level 1
+    /// promotion timestamps via `clamp_reused_at` so chained L2 -> L1 reuse
+    /// never extends past `MAX_AGE`.
+    pub(crate) fn earliest_at(&self) -> u64 {
+        self.attempts
+            .iter()
+            .map(|attempt| attempt.at)
+            .fold(self.header.created_at, std::cmp::Ord::min)
+    }
 }
 
 /// Evaluates whether a Level 2 journal may promote its completed sub-block into
@@ -520,18 +531,31 @@ pub(crate) struct ResumeSets {
     pub(crate) failed: BTreeSet<String>,
     pub(crate) unrun: BTreeSet<String>,
     pub(crate) remaining: Vec<String>,
+    /// Latest-failing outcomes in the journal whose test IDs are outside
+    /// `expected` (e.g. Vitest `vitest unhandled errors` pseudo-tests).
+    pub(crate) unexpected_failed: BTreeSet<String>,
+    /// True when the journal contains a non-interrupted non-zero attempt after
+    /// the last full clean attempt that is not a normal test-failure exit
+    /// (`1` or `100`) explained by a recorded failure among `expected` tests.
+    pub(crate) blocked_by_unexplained_non_zero: bool,
 }
 
 impl ResumeSets {
-    /// Returns `true` iff every expected test has a signed `Pass` outcome and
-    /// zero tests remain failed or unrun.
+    /// Returns `true` iff every expected test has a signed `Pass` outcome,
+    /// zero tests remain failed or unrun, no unexpected test ID is latest-Fail,
+    /// and no unexplained non-interrupted non-zero attempt taints the journal.
     pub(crate) fn is_complete(&self) -> bool {
-        self.remaining.is_empty() && self.failed.is_empty()
+        self.remaining.is_empty()
+            && self.failed.is_empty()
+            && self.unexpected_failed.is_empty()
+            && !self.blocked_by_unexplained_non_zero
     }
 }
 
 /// Computes `P`, `F`, `U`, and `R = F ∪ U` from expected executable test IDs `E`
-/// and an optional verified signed journal. Never skips a `Fail` test.
+/// and an optional verified signed journal. Never skips a `Fail` test, and
+/// refuses `Complete` on any latest-failing outcome outside `expected` or any
+/// unexplained non-interrupted non-zero attempt.
 pub(crate) fn compute_resume_sets(
     expected: &BTreeSet<String>,
     journal: Option<&Journal>,
@@ -555,6 +579,15 @@ pub(crate) fn compute_resume_sets(
         }
     }
 
+    let unexpected_failed: BTreeSet<String> = latest
+        .iter()
+        .filter(|&(test_id, outcome)| *outcome == TestOutcome::Fail && !expected.contains(*test_id))
+        .map(|(&test_id, _)| test_id.to_owned())
+        .collect();
+
+    let blocked_by_unexplained_non_zero =
+        journal.is_some_and(|j| has_unexplained_non_zero_attempt(j, expected));
+
     let remaining: Vec<String> = failed.union(&unrun).cloned().collect();
 
     ResumeSets {
@@ -562,7 +595,63 @@ pub(crate) fn compute_resume_sets(
         failed,
         unrun,
         remaining,
+        unexpected_failed,
+        blocked_by_unexplained_non_zero,
     }
+}
+
+fn has_unexplained_non_zero_attempt(journal: &Journal, expected: &BTreeSet<String>) -> bool {
+    if journal.attempts.is_empty() {
+        return false;
+    }
+    let last_full_clean_attempt_n = journal
+        .attempts
+        .iter()
+        .rev()
+        .find(|attempt| {
+            if attempt.interrupted || attempt.exit_status != 0 {
+                return false;
+            }
+            let mut passed_in_attempt = BTreeSet::new();
+            for rec in journal
+                .tests
+                .iter()
+                .filter(|t| t.attempt_n == attempt.attempt_n)
+            {
+                match rec.outcome {
+                    TestOutcome::Pass => {
+                        passed_in_attempt.insert(rec.test_id.as_str());
+                    }
+                    TestOutcome::Fail => return false,
+                    TestOutcome::Skip => {}
+                }
+            }
+            !expected.is_empty()
+                && expected
+                    .iter()
+                    .all(|id| passed_in_attempt.contains(id.as_str()))
+        })
+        .map_or(0, |a| a.attempt_n);
+
+    for attempt in &journal.attempts {
+        if attempt.attempt_n <= last_full_clean_attempt_n {
+            continue;
+        }
+        if attempt.interrupted || attempt.exit_status == 0 {
+            continue;
+        }
+        let normal_test_failure_exit = matches!(attempt.exit_status, 1 | 100);
+        let explained_by_expected_fail = normal_test_failure_exit
+            && journal.tests.iter().any(|rec| {
+                rec.attempt_n == attempt.attempt_n
+                    && rec.outcome == TestOutcome::Fail
+                    && expected.contains(&rec.test_id)
+            });
+        if !explained_by_expected_fail {
+            return true;
+        }
+    }
+    false
 }
 
 /// Optional source file & 1-based line metadata for a Vitest test, enabling
@@ -1705,6 +1794,8 @@ pub(crate) struct RecordAttemptReport {
     pub(crate) skipped: usize,
     pub(crate) fail_to_pass: Vec<FailToPassTransition>,
     pub(crate) l1_promotion_allowed: bool,
+    #[serde(default)]
+    pub(crate) earliest_at: u64,
     pub(crate) journal_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attempt_junit_path: Option<PathBuf>,
@@ -1739,6 +1830,8 @@ pub(crate) struct MergeJunitReport {
     pub(crate) raw_failure_count: usize,
     pub(crate) fail_to_pass: Vec<FailToPassTransition>,
     pub(crate) l1_promotion_allowed: bool,
+    #[serde(default)]
+    pub(crate) earliest_at: u64,
 }
 
 /// Persistent Level 2 journal & ADR 0064 audit store rooted at `<records>`.
@@ -1750,6 +1843,11 @@ pub(crate) struct JournalStore {
 impl JournalStore {
     pub(crate) fn new(records: PathBuf) -> Self {
         Self { records }
+    }
+
+    /// Root gate records directory containing `journals/` and `resume-audit.tsv`.
+    pub(crate) fn records_dir(&self) -> &Path {
+        &self.records
     }
 
     /// Path to `<records>/journals/<host_tag>/<head>/<step>--<subblock_slug>.tsv`.
@@ -1786,15 +1884,17 @@ impl JournalStore {
             .with_context(|| format!("verifying Level 2 journal {}", path.display()))
     }
 
-    /// Loads a journal for `(id, content_key, order_seed)` with fail-closed
-    /// classification: any tamper, corruption, or `content_key`/`order_seed`
-    /// mismatch returns `Invalid` or `Stale` so the caller runs fresh.
+    /// Loads a journal for `(id, content_key, order_seed)` at `now` with
+    /// fail-closed classification: any tamper, corruption, or
+    /// `content_key`/`order_seed`/`MAX_AGE` mismatch returns `Invalid` or
+    /// `Stale` so the caller runs fresh (`X-36`).
     pub(crate) fn load_for_content_key(
         &self,
         key: &Key,
         id: &JournalKey,
         expected_content_key: &ContentKey,
         expected_order_seed: Option<&str>,
+        now: u64,
     ) -> JournalLoad {
         let path = self.journal_path(id);
         let text = match std::fs::read_to_string(&path) {
@@ -1828,6 +1928,12 @@ impl JournalStore {
                 journal.header.order_seed, expected_order_seed
             ));
         }
+        if past_max_age(now, journal.header.created_at) {
+            return JournalLoad::Stale(format!(
+                "journal expired past MAX_AGE (created_at={}, now={now})",
+                journal.header.created_at
+            ));
+        }
         JournalLoad::Valid(journal)
     }
 
@@ -1856,7 +1962,13 @@ impl JournalStore {
 
         // Parse and validate outcomes BEFORE modifying disk state so malformed
         // JUnit leaves the prior journal untouched at `attempt-(n-1)`.
-        let (outcomes, raw_junit_bytes) = load_attempt_outcomes(input.runner, &input.source)?;
+        let (outcomes, raw_junit_bytes, suite_level_failure) =
+            load_attempt_outcomes(input.runner, &input.source)?;
+        let effective_exit_status = if input.exit_status == 0 && suite_level_failure {
+            1
+        } else {
+            input.exit_status
+        };
 
         let new_transitions =
             detect_new_fail_to_pass(&journal.tests, input.runner, attempt_n, &outcomes);
@@ -1875,7 +1987,7 @@ impl JournalStore {
 
         journal.attempts.push(AttemptRecord {
             attempt_n,
-            exit_status: input.exit_status,
+            exit_status: effective_exit_status,
             interrupted: input.interrupted,
             junit: junit_ref,
             at: input.at,
@@ -1906,13 +2018,20 @@ impl JournalStore {
             skipped,
             fail_to_pass: new_transitions,
             l1_promotion_allowed: journal.allows_l1_promotion(),
+            earliest_at: journal.earliest_at(),
             journal_path,
             attempt_junit_path,
         })
     }
 
     fn load_or_init_journal(&self, key: &Key, input: &RecordAttemptInput<'_>) -> (Journal, bool) {
-        match self.load_for_content_key(key, input.id, input.content_key, input.order_seed) {
+        match self.load_for_content_key(
+            key,
+            input.id,
+            input.content_key,
+            input.order_seed,
+            input.at,
+        ) {
             JournalLoad::Valid(existing) => (existing, false),
             JournalLoad::Missing | JournalLoad::Stale(_) | JournalLoad::Invalid(_) => (
                 Journal {
@@ -1996,6 +2115,7 @@ impl JournalStore {
         )?;
 
         let raw_attempt_junits = loaded_xmls.into_iter().map(|(_, path, _)| path).collect();
+        let merged_has_suite_failure = junit::has_suite_level_failure(&merged.xml)?;
         Ok(MergeJunitReport {
             merged_junit_path,
             manifest_path,
@@ -2007,15 +2127,224 @@ impl JournalStore {
             time_seconds: merged.time_seconds,
             raw_failure_count: merged.raw_failure_records.len(),
             fail_to_pass: journal.fail_to_pass_transitions(),
-            l1_promotion_allowed: journal.allows_l1_promotion(),
+            l1_promotion_allowed: journal.allows_l1_promotion()
+                && merged.failures == 0
+                && merged.errors == 0
+                && !merged_has_suite_failure,
+            earliest_at: journal.earliest_at(),
         })
     }
+
+    /// Returns `true` if a prior journal for an empty-expected target (such as
+    /// `::unowned`) contains any latest failure, non-interrupted non-zero
+    /// attempt, or suite-level JUnit failure and must therefore force a fresh
+    /// full-runner execution (`X-02`).
+    pub(crate) fn journal_has_empty_expected_blocker(
+        &self,
+        id: &JournalKey,
+        journal: &Journal,
+    ) -> bool {
+        if journal
+            .latest_outcomes()
+            .values()
+            .any(|&outcome| outcome == TestOutcome::Fail)
+        {
+            return true;
+        }
+        if journal
+            .attempts
+            .iter()
+            .any(|attempt| !attempt.interrupted && attempt.exit_status != 0)
+        {
+            return true;
+        }
+        let has_junit_refs = journal.attempts.iter().any(|a| a.junit.is_some());
+        if !has_junit_refs {
+            return false;
+        }
+        let journals_root = self.records.join(JOURNALS_DIR);
+        let attempts_dir = self.attempts_dir(id);
+        match load_verified_attempt_xmls(&journals_root, &attempts_dir, id, &journal.attempts) {
+            Ok(loaded) => loaded
+                .iter()
+                .any(|(_, _, xml)| junit::has_suite_level_failure(xml).unwrap_or(true)),
+            Err(_) => true,
+        }
+    }
+}
+
+/// Summary returned by [`gc_journals`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JournalGcReport {
+    pub(crate) evicted_dirs: usize,
+    pub(crate) freed_bytes: u64,
+}
+
+/// Garbage-collects `<records>/journals/<host_tag>/<head>/` commit directories
+/// older than `max_age_secs` at `now` (`X-36`), cleans up empty `<host_tag>/`
+/// parent directories while tolerating concurrent `NotFound`/`DirectoryNotEmpty`
+/// races, and leaves `<records>/resume-audit.tsv` strictly untouched so ADR 0064
+/// `FAIL -> PASS` blocking (`R-9a`) survives journal pruning.
+pub(crate) fn gc_journals(records: &Path, now: u64, max_age_secs: u64) -> Result<JournalGcReport> {
+    let mut report = JournalGcReport::default();
+    let journals_root = records.join(JOURNALS_DIR);
+    let host_iter = match std::fs::read_dir(&journals_root) {
+        Ok(iter) => iter,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", journals_root.display()));
+        }
+    };
+    for host_entry in host_iter {
+        let host_entry = match host_entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", journals_root.display()));
+            }
+        };
+        let host_path = host_entry.path();
+        let Ok(host_ft) = host_entry.file_type() else {
+            continue;
+        };
+        let Some(h_tag) = host_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if host_ft.is_symlink() || !host_ft.is_dir() || !is_valid_host_tag(h_tag) {
+            continue;
+        }
+        let head_iter = match std::fs::read_dir(&host_path) {
+            Ok(iter) => iter,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", host_path.display()));
+            }
+        };
+        for head_entry in head_iter {
+            let head_entry = match head_entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", host_path.display()));
+                }
+            };
+            let head_path = head_entry.path();
+            let Ok(head_ft) = head_entry.file_type() else {
+                continue;
+            };
+            if head_ft.is_symlink() || !head_ft.is_dir() {
+                continue;
+            }
+            let scan = scan_journal_commit_dir(&head_path);
+            let mtime = scan
+                .newest_mtime
+                .unwrap_or_else(|| path_mtime_secs(&head_path));
+            let effective_ts = match scan.newest_tsv_ts {
+                Some(tsv_ts) if mtime <= now.saturating_add(60) => tsv_ts.max(mtime),
+                Some(tsv_ts) => tsv_ts,
+                None => mtime,
+            };
+            if now.saturating_sub(effective_ts) > max_age_secs {
+                match std::fs::remove_dir_all(&head_path) {
+                    Ok(()) => {
+                        report.evicted_dirs += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(scan.size_bytes);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("removing expired journal dir {}", head_path.display())
+                        });
+                    }
+                }
+            }
+        }
+        // Best-effort cleanup of empty `<host_tag>/` parent directory;
+        // concurrently added journals simply make `remove_dir` fail with
+        // `DirectoryNotEmpty`, which we ignore safely.
+        let _ = std::fs::remove_dir(&host_path);
+    }
+    Ok(report)
+}
+
+#[derive(Default)]
+struct JournalDirScan {
+    size_bytes: u64,
+    newest_mtime: Option<u64>,
+    newest_tsv_ts: Option<u64>,
+}
+
+fn scan_journal_commit_dir(head_dir: &Path) -> JournalDirScan {
+    let mut scan = JournalDirScan::default();
+    scan_journal_dir_recursive(head_dir, true, &mut scan);
+    scan
+}
+
+fn scan_journal_dir_recursive(dir: &Path, is_head_root: bool, scan: &mut JournalDirScan) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            scan_journal_dir_recursive(&path, false, scan);
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                scan.size_bytes = scan.size_bytes.saturating_add(meta.len());
+                if let Ok(modified) = meta.modified()
+                    && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                {
+                    let secs = dur.as_secs();
+                    scan.newest_mtime = Some(scan.newest_mtime.map_or(secs, |cur| cur.max(secs)));
+                }
+            }
+            if is_head_root
+                && path.extension().and_then(|ext| ext.to_str()) == Some("tsv")
+                && let Ok(text) = std::fs::read_to_string(&path)
+                && let Some(tsv_ts) = newest_journal_tsv_timestamp(&text)
+            {
+                scan.newest_tsv_ts = Some(scan.newest_tsv_ts.map_or(tsv_ts, |cur| cur.max(tsv_ts)));
+            }
+        }
+    }
+}
+
+fn newest_journal_tsv_timestamp(text: &str) -> Option<u64> {
+    let mut newest: Option<u64> = None;
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let ts_str = match cols.first().copied() {
+            Some(HEADER_KIND) if cols.len() >= 7 => Some(cols[5]),
+            Some(ATTEMPT_KIND) if cols.len() >= 8 => Some(cols[6]),
+            _ => None,
+        };
+        if let Some(raw) = ts_str
+            && let Ok(ts) = raw.parse::<u64>()
+        {
+            newest = Some(newest.map_or(ts, |cur| cur.max(ts)));
+        }
+    }
+    newest
+}
+
+fn path_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |dur| dur.as_secs())
 }
 
 fn load_attempt_outcomes(
     runner: JournalRunner,
     source: &AttemptOutcomeSource<'_>,
-) -> Result<(Vec<RecordedTestOutcome>, Option<Vec<u8>>)> {
+) -> Result<(Vec<RecordedTestOutcome>, Option<Vec<u8>>, bool)> {
     match source {
         AttemptOutcomeSource::JunitFile(path) => {
             let bytes = std::fs::read(path)
@@ -2025,6 +2354,12 @@ fn load_attempt_outcomes(
             })?;
             let cases = junit::test_cases(runner.as_str(), text)
                 .with_context(|| format!("parsing attempt JUnit XML {}", path.display()))?;
+            let suite_level_failure = junit::has_suite_level_failure(text).with_context(|| {
+                format!(
+                    "checking suite-level failures in attempt JUnit XML {}",
+                    path.display()
+                )
+            })?;
             let parsed = cases
                 .into_iter()
                 .map(|case| {
@@ -2036,13 +2371,13 @@ fn load_attempt_outcomes(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok((parsed, Some(bytes)))
+            Ok((parsed, Some(bytes), suite_level_failure))
         }
         AttemptOutcomeSource::ExplicitOutcomes(list) => {
             for item in list {
                 validate_field("test_id", &item.test_id)?;
             }
-            Ok((list.clone(), None))
+            Ok((list.clone(), None, false))
         }
     }
 }
@@ -2225,6 +2560,7 @@ fn write_merged_evidence_dir(
             exit_status: merged_exit,
             junit_paths: vec![xml_file_name],
         }],
+        phases: Vec::new(),
         non_test_failures: Vec::new(),
     };
     let mut manifest_json =
@@ -3220,6 +3556,38 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
     }
 }
 
+fn load_plan_journal(
+    arguments: &PlanArguments,
+    environment: &Environment,
+    records: PathBuf,
+    id: &JournalKey,
+    content_key: &ContentKey,
+) -> Result<(Option<Journal>, Option<String>)> {
+    if arguments.no_resume || environment.gate_cache.no_resume {
+        return Ok((
+            None,
+            Some("--no-resume bypassed Level 2 journal".to_owned()),
+        ));
+    }
+    let key = super::resolve_key(environment, arguments.key.as_deref(), false)?;
+    let store = JournalStore::new(records);
+    let now = current_unix_secs();
+    Ok(
+        match store.load_for_content_key(
+            &key,
+            id,
+            content_key,
+            arguments.order_seed.as_deref(),
+            now,
+        ) {
+            JournalLoad::Valid(j) => (Some(j), None),
+            JournalLoad::Missing => (None, None),
+            JournalLoad::Stale(reason) => (None, Some(format!("stale: {reason}"))),
+            JournalLoad::Invalid(reason) => (None, Some(format!("invalid: {reason}"))),
+        },
+    )
+}
+
 fn run_plan(arguments: &PlanArguments, environment: &Environment) -> Result<ExitCode> {
     let records = environment.path(&arguments.records);
     let subblock_id = SubblockId::parse(&arguments.subblock)?;
@@ -3251,22 +3619,8 @@ fn run_plan(arguments: &PlanArguments, environment: &Environment) -> Result<Exit
         }
     }
 
-    let no_resume = arguments.no_resume || environment.gate_cache.no_resume;
-    let (journal_opt, invalidation_reason) = if no_resume {
-        (
-            None,
-            Some("--no-resume bypassed Level 2 journal".to_owned()),
-        )
-    } else {
-        let key = super::resolve_key(environment, arguments.key.as_deref(), false)?;
-        let store = JournalStore::new(records);
-        match store.load_for_content_key(&key, &id, &content_key, arguments.order_seed.as_deref()) {
-            JournalLoad::Valid(j) => (Some(j), None),
-            JournalLoad::Missing => (None, None),
-            JournalLoad::Stale(reason) => (None, Some(format!("stale: {reason}"))),
-            JournalLoad::Invalid(reason) => (None, Some(format!("invalid: {reason}"))),
-        }
-    };
+    let (journal_opt, invalidation_reason) =
+        load_plan_journal(arguments, environment, records, &id, &content_key)?;
 
     let sets = compute_resume_sets(&expected, journal_opt.as_ref());
     let status = if sets.is_complete() && journal_opt.is_some() {
@@ -3613,26 +3967,44 @@ mod tests {
         assert!(!report.l1_promotion_allowed);
 
         // Valid load on matching content_key & order_seed.
-        let loaded = match store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42")) {
-            JournalLoad::Valid(j) => j,
-            other => panic!("expected valid journal, got {other:?}"),
-        };
+        let loaded =
+            match store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42"), 1_800_000_010)
+            {
+                JournalLoad::Valid(j) => j,
+                other => panic!("expected valid journal, got {other:?}"),
+            };
         assert_eq!(loaded.attempts.len(), 1);
         assert_eq!(loaded.tests.len(), 2);
 
-        // Stale on content_key change or order_seed change.
+        // Stale on content_key change, order_seed change, or exceeding 24h MAX_AGE.
         assert!(matches!(
-            store.load_for_content_key(&key, &id, &ckey('2'), Some("seed-42")),
+            store.load_for_content_key(&key, &id, &ckey('2'), Some("seed-42"), 1_800_000_010),
             JournalLoad::Stale(_)
         ));
         assert!(matches!(
-            store.load_for_content_key(&key, &id, &ckey('1'), None),
+            store.load_for_content_key(&key, &id, &ckey('1'), None, 1_800_000_010),
+            JournalLoad::Stale(_)
+        ));
+        assert!(matches!(
+            store.load_for_content_key(
+                &key,
+                &id,
+                &ckey('1'),
+                Some("seed-42"),
+                1_800_000_001 + super::super::plan::MAX_AGE + 1
+            ),
             JournalLoad::Stale(_)
         ));
 
         // Foreign key fails closed.
         assert!(matches!(
-            store.load_for_content_key(&other_key(), &id, &ckey('1'), Some("seed-42")),
+            store.load_for_content_key(
+                &other_key(),
+                &id,
+                &ckey('1'),
+                Some("seed-42"),
+                1_800_000_010
+            ),
             JournalLoad::Invalid(_)
         ));
 
@@ -3645,7 +4017,7 @@ mod tests {
         let tampered = raw.replace("\tfail\t", "\tpass\t");
         std::fs::write(store.journal_path(&id), tampered).unwrap();
         assert!(matches!(
-            store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42")),
+            store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42"), 1_800_000_010),
             JournalLoad::Invalid(_)
         ));
 
@@ -4404,5 +4776,149 @@ mod tests {
             format!("{err:#}").contains("symlink"),
             "symlinked top-level side fragment must be rejected, got: {err:#}"
         );
+    }
+
+    #[test]
+    fn compute_resume_sets_refuses_complete_on_unexpected_failure_or_unexplained_nonzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        let key = test_key();
+
+        // Case 1: latest failure outside `expected` prevents `Complete`.
+        let id1 = sample_id("vitest:pkg-a");
+        let xml1 = dir.path().join("u1.xml");
+        std::fs::write(
+            &xml1,
+            r#"<testsuites tests="2" failures="1">
+  <testsuite name="pkg-a/a.test.ts" tests="1" failures="0">
+    <testcase classname="pkg-a/a.test.ts" name="ok" time="0.1"/>
+  </testsuite>
+  <testsuite name="vitest unhandled errors" tests="1" failures="1">
+    <testcase classname="vitest unhandled errors" name="unhandled" time="0.0"><failure message="boom">boom</failure></testcase>
+  </testsuite>
+</testsuites>"#,
+        )
+        .unwrap();
+        store
+            .record_attempt(
+                &key,
+                &RecordAttemptInput {
+                    id: &id1,
+                    content_key: &ckey('c'),
+                    tree: TREE,
+                    order_seed: None,
+                    runner: JournalRunner::Vitest,
+                    exit_status: 1,
+                    interrupted: false,
+                    source: AttemptOutcomeSource::JunitFile(&xml1),
+                    side_fragments: AttemptSideFragments::default(),
+                    at: 100,
+                },
+            )
+            .unwrap();
+        let j1 = store.read_strict(&key, &id1).unwrap();
+        let expected: BTreeSet<String> = ["ok".to_owned()].into_iter().collect();
+        let sets1 = compute_resume_sets(&expected, Some(&j1));
+        assert!(sets1.unexpected_failed.contains("unhandled"));
+        assert!(!sets1.is_complete());
+
+        // Case 2: unexplained non-interrupted non-zero attempt prevents `Complete`.
+        let id2 = sample_id("nextest:pkg-b");
+        let xml2 = dir.path().join("u2.xml");
+        std::fs::write(
+            &xml2,
+            r#"<testsuites tests="1" failures="0">
+  <testsuite name="pkg-b::unit" tests="1" failures="0">
+    <testcase classname="pkg-b::unit" name="t1" time="0.1"/>
+  </testsuite>
+</testsuites>"#,
+        )
+        .unwrap();
+        store
+            .record_attempt(
+                &key,
+                &RecordAttemptInput {
+                    id: &id2,
+                    content_key: &ckey('d'),
+                    tree: TREE,
+                    order_seed: None,
+                    runner: JournalRunner::Nextest,
+                    exit_status: 101,
+                    interrupted: false,
+                    source: AttemptOutcomeSource::JunitFile(&xml2),
+                    side_fragments: AttemptSideFragments::default(),
+                    at: 100,
+                },
+            )
+            .unwrap();
+        let j2 = store.read_strict(&key, &id2).unwrap();
+        let expected2: BTreeSet<String> = ["pkg-b::unit t1".to_owned()].into_iter().collect();
+        let sets2 = compute_resume_sets(&expected2, Some(&j2));
+        assert!(sets2.blocked_by_unexplained_non_zero);
+        assert!(!sets2.is_complete());
+    }
+
+    #[test]
+    fn record_attempt_and_merge_fail_closed_on_suite_level_failure_with_zero_cases_and_exit_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        let key = test_key();
+        let id = sample_id("pytest:pkg-s");
+        let ck = ckey('9');
+        let xml_path = dir.path().join("suite-fail.xml");
+        std::fs::write(
+            &xml_path,
+            r#"<testsuites tests="0" failures="1" errors="0"><testsuite name="pytest" tests="0" failures="1" errors="0"/></testsuites>"#,
+        )
+        .unwrap();
+
+        let report = store
+            .record_attempt(
+                &key,
+                &RecordAttemptInput {
+                    id: &id,
+                    content_key: &ck,
+                    tree: TREE,
+                    order_seed: None,
+                    runner: JournalRunner::Pytest,
+                    exit_status: 0,
+                    interrupted: false,
+                    source: AttemptOutcomeSource::JunitFile(&xml_path),
+                    side_fragments: AttemptSideFragments::default(),
+                    at: 100,
+                },
+            )
+            .unwrap();
+        assert!(!report.l1_promotion_allowed);
+
+        let journal = store.read_strict(&key, &id).unwrap();
+        assert_ne!(
+            journal.attempts[0].exit_status, 0,
+            "suite-level failure must never record exit_status=0"
+        );
+        assert!(store.journal_has_empty_expected_blocker(&id, &journal));
+
+        let ev_out = dir.path().join("merged-ev");
+        let merge_report = store
+            .merge_junit_into_evidence(
+                &key,
+                &MergeEvidenceInput {
+                    id: &id,
+                    content_key: &ck,
+                    runner: JournalRunner::Pytest,
+                    out_dir: &ev_out,
+                    invocation_id: None,
+                    chunk: None,
+                    insta_refs_out: None,
+                    test_records_out: None,
+                    docs_samples_counts_out: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(merge_report.failures, 1);
+        assert!(!merge_report.l1_promotion_allowed);
+        let manifest = crate::junit::manifest::read_manifest(&ev_out).unwrap();
+        assert_ne!(manifest.exit_status, 0);
+        assert_ne!(manifest.runners[0].exit_status, 0);
     }
 }

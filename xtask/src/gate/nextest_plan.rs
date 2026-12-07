@@ -121,52 +121,59 @@ pub(crate) fn extract_binary_ids(binaries_metadata_json: &str) -> Result<BTreeSe
 
 /// Extracts the latest positive duration (by `started_at`) per nextest test ID
 /// (`<binary_id> <test_name>`) from historical `index.jsonl` rows.
+#[cfg(test)]
 pub(crate) fn latest_nextest_durations(rows: &[IndexedOutcome]) -> BTreeMap<String, f64> {
     let mut latest: BTreeMap<String, (Timestamp, f64)> = BTreeMap::new();
     for row in rows {
-        if row.runner != "nextest"
-            || !row.duration_seconds.is_finite()
-            || row.duration_seconds <= 0.0
-        {
-            continue;
-        }
-        latest
-            .entry(row.key.test_id.clone())
-            .and_modify(|(ts, dur)| {
-                if row.started_at >= *ts {
-                    *ts = row.started_at;
-                    *dur = row.duration_seconds;
-                }
-            })
-            .or_insert((row.started_at, row.duration_seconds));
+        record_nextest_duration(&mut latest, row);
     }
     latest.into_iter().map(|(k, (_, dur))| (k, dur)).collect()
 }
 
-/// Loads historical nextest durations from `<store>/index.jsonl`, returning an
-/// empty map if the store is absent or unreadable so LPT scheduling never
-/// blocks a gate.
+fn record_nextest_duration(latest: &mut BTreeMap<String, (Timestamp, f64)>, row: &IndexedOutcome) {
+    if row.runner != "nextest" || !row.duration_seconds.is_finite() || row.duration_seconds <= 0.0 {
+        return;
+    }
+    if let Some((ts, dur)) = latest.get_mut(&row.key.test_id) {
+        if row.started_at >= *ts {
+            *ts = row.started_at;
+            *dur = row.duration_seconds;
+        }
+    } else {
+        latest.insert(
+            row.key.test_id.clone(),
+            (row.started_at, row.duration_seconds),
+        );
+    }
+}
+
+/// Loads historical nextest durations by streaming `<store>/index.jsonl` and
+/// the previous-month `index-archive/YYYY-MM.jsonl` shard line-by-line,
+/// returning an empty map if the store is absent or unreadable so LPT
+/// scheduling never blocks a gate.
 pub(crate) fn load_nextest_durations(
     root: &Path,
     explicit_store: Option<&Path>,
     env_results_dir: Option<&Path>,
 ) -> BTreeMap<String, f64> {
     let store = results::resolve_store_dir(root, explicit_store, env_results_dir);
-    let path = store.join(results::INDEX_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    load_nextest_durations_in_window(&store, results::IndexWindow::current_two_months())
+}
+
+fn load_nextest_durations_in_window(
+    store: &Path,
+    window: results::IndexWindow,
+) -> BTreeMap<String, f64> {
+    let mut latest: BTreeMap<String, (Timestamp, f64)> = BTreeMap::new();
+    if results::stream_index(store, window, |row| {
+        record_nextest_duration(&mut latest, &row);
+        Ok(())
+    })
+    .is_err()
+    {
         return BTreeMap::new();
-    };
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(row) = serde_json::from_str::<IndexedOutcome>(trimmed) {
-            rows.push(row);
-        }
     }
-    latest_nextest_durations(&rows)
+    latest.into_iter().map(|(k, (_, dur))| (k, dur)).collect()
 }
 
 fn is_safe_nextest_literal(value: &str) -> bool {
@@ -687,5 +694,118 @@ mod tests {
         .expect("warns when quarantine active");
         assert_eq!(warned.missing.len(), 1);
         assert!(warned.warn_only);
+    }
+
+    #[test]
+    fn load_nextest_durations_streams_active_and_previous_month_archive_skipping_malformed_lines() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = temp.path().join("results-store");
+        let archive_dir = store.join("index-archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let today = Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+        let current_ym = (today.year(), today.month());
+        let prev_ym = if current_ym.1 == 1 {
+            (current_ym.0 - 1, 12)
+        } else {
+            (current_ym.0, current_ym.1 - 1)
+        };
+        let old_ym = if prev_ym.1 == 1 {
+            (prev_ym.0 - 1, 12)
+        } else {
+            (prev_ym.0, prev_ym.1 - 1)
+        };
+
+        let old_ts = format!("{:04}-{:02}-15T00:00:00Z", old_ym.0, old_ym.1);
+        let prev_ts = format!("{:04}-{:02}-20T00:00:00Z", prev_ym.0, prev_ym.1);
+        let cur_ts = format!("{:04}-{:02}-01T12:00:00Z", current_ym.0, current_ym.1);
+
+        // Two-months-old archive must be skipped by the bounded two-month window.
+        let old_row = sample_row("nextest", "crate-old::it stale", 99.0, &old_ts);
+        std::fs::write(
+            archive_dir.join(format!("{:04}-{:02}.jsonl", old_ym.0, old_ym.1)),
+            format!("{}\n", serde_json::to_string(&old_row).unwrap()),
+        )
+        .unwrap();
+
+        // Previous-month archive provides rollover continuity plus a malformed line.
+        let prev_only = sample_row("nextest", "crate-prev::it carried_over", 18.5, &prev_ts);
+        let prev_updated = sample_row("nextest", "crate-both::it updated", 40.0, &prev_ts);
+        std::fs::write(
+            archive_dir.join(format!("{:04}-{:02}.jsonl", prev_ym.0, prev_ym.1)),
+            format!(
+                "{}\n{{not-valid-json\n{}\n",
+                serde_json::to_string(&prev_only).unwrap(),
+                serde_json::to_string(&prev_updated).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        // Active current-month index.jsonl updates one test, adds another, and has malformed/non-nextest lines.
+        let cur_updated = sample_row("nextest", "crate-both::it updated", 14.0, &cur_ts);
+        let cur_vitest = sample_row("vitest", "suite > ts_test", 55.0, &cur_ts);
+        let mut active_bytes = Vec::new();
+        active_bytes.extend_from_slice(b"\xff\xfeinvalid-utf8\n");
+        active_bytes.extend_from_slice(serde_json::to_string(&cur_updated).unwrap().as_bytes());
+        active_bytes.push(b'\n');
+        active_bytes.extend_from_slice(b"{\"truncated\":\n");
+        active_bytes.extend_from_slice(serde_json::to_string(&cur_vitest).unwrap().as_bytes());
+        active_bytes.push(b'\n');
+        std::fs::write(store.join("index.jsonl"), active_bytes).unwrap();
+
+        let durations = super::load_nextest_durations(temp.path(), Some(&store), None);
+        assert_eq!(durations.get("crate-prev::it carried_over"), Some(&18.5));
+        assert_eq!(durations.get("crate-both::it updated"), Some(&14.0));
+        assert!(
+            !durations.contains_key("crate-old::it stale"),
+            "archived shard older than previous month must not be loaded: {durations:?}"
+        );
+        assert!(!durations.contains_key("suite > ts_test"));
+    }
+
+    #[test]
+    fn load_nextest_durations_in_window_handles_year_boundary_rollover() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = temp.path().join("results-store");
+        let archive_dir = store.join(crate::results::INDEX_ARCHIVE_DIR);
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let nov = sample_row(
+            "nextest",
+            "crate::it nov_stale",
+            77.0,
+            "2026-11-20T00:00:00Z",
+        );
+        let dec = sample_row(
+            "nextest",
+            "crate::it dec_kept",
+            25.0,
+            "2026-12-30T00:00:00Z",
+        );
+        let jan = sample_row("nextest", "crate::it jan_new", 9.0, "2027-01-01T00:05:00Z");
+
+        std::fs::write(
+            archive_dir.join("2026-11.jsonl"),
+            format!("{}\n", serde_json::to_string(&nov).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            archive_dir.join("2026-12.jsonl"),
+            format!("{}\n", serde_json::to_string(&dec).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            store.join(crate::results::INDEX_FILE),
+            format!("{}\n", serde_json::to_string(&jan).unwrap()),
+        )
+        .unwrap();
+
+        let durations = super::load_nextest_durations_in_window(
+            &store,
+            crate::results::IndexWindow::MonthAndPrevious(jiff::civil::date(2027, 1, 1)),
+        );
+        assert_eq!(durations.get("crate::it dec_kept"), Some(&25.0));
+        assert_eq!(durations.get("crate::it jan_new"), Some(&9.0));
+        assert!(!durations.contains_key("crate::it nov_stale"));
     }
 }

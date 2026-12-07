@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use goodfetch_test_support::TestEnv;
+use goodfetch_test_support::{TestEnv, container_engine, foreground_run_args};
 use sha2::{Digest, Sha256};
 
 use crate::install_docs::{CONTAINERFILE, PREREQUISITES, Prerequisite};
@@ -55,20 +55,6 @@ fn toolchain() -> String {
         "ci/source-build/Containerfile's image holds Rust {channel}"
     );
     channel.to_owned()
-}
-
-/// The container engine that answers on this host, Docker or Podman, as
-/// `ci/container.sh` picks it.
-fn engine() -> &'static str {
-    ["docker", "podman"]
-        .into_iter()
-        .find(|engine| {
-            Command::new(engine)
-                .arg("info")
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
-        .expect("the Release suite has Docker or Podman for the source build")
 }
 
 /// The clean container's image, named by its Containerfile's digest as
@@ -164,7 +150,8 @@ fn build(
 ) -> Output {
     let mut command = Command::new(engine);
     command
-        .args(["run", "--rm", "--network", "none", "--workdir", "/src"])
+        .args(foreground_run_args())
+        .args(["--network", "none", "--workdir", "/src"])
         .arg("--volume")
         .arg(format!("{}:/src:ro", workspace().display()))
         .arg("--volume")
@@ -209,7 +196,7 @@ fn a_clean_container_builds_the_crate_with_the_listed_tools_and_fails_without_an
         return;
     }
     let env = TestEnv::new();
-    let engine = engine();
+    let engine = container_engine();
     let image = image(engine);
     let vendor = vendor(&env);
     let volume = Volume::create(engine);

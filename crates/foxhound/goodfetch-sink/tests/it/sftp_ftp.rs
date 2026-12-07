@@ -232,29 +232,31 @@ fn ftp_sink_conformance_against_ftp_container() {
         .plant(SecretKind::SinkCredential)
         .value()
         .to_owned();
-    let pasv_port = allocate_ephemeral_port();
-    let pasv_map = format!("127.0.0.1:{pasv_port}:{pasv_port}");
-    let users_env = format!("USERS=goodfetch|{ftp_pass}|/ftp/goodfetch");
-    let min_env = format!("MIN_PORT={pasv_port}");
-    let max_env = format!("MAX_PORT={pasv_port}");
-    let guard = ContainerGuard::spawn(
-        IMAGE,
-        &[
-            "-p",
-            "127.0.0.1::21",
-            "-p",
-            &pasv_map,
-            "-e",
-            &users_env,
-            "-e",
-            "ADDRESS=127.0.0.1",
-            "-e",
-            &min_env,
-            "-e",
-            &max_env,
-        ],
-        &[],
-    );
+    let (guard, ()) = ContainerGuard::spawn_with_bind_retry(IMAGE, || {
+        let pasv_port = allocate_ephemeral_port();
+        let pasv_map = format!("127.0.0.1:{pasv_port}:{pasv_port}");
+        let users_env = format!("USERS=goodfetch|{ftp_pass}|/ftp/goodfetch");
+        let min_env = format!("MIN_PORT={pasv_port}");
+        let max_env = format!("MAX_PORT={pasv_port}");
+        (
+            (),
+            vec![
+                "-p".to_owned(),
+                "127.0.0.1::21".to_owned(),
+                "-p".to_owned(),
+                pasv_map,
+                "-e".to_owned(),
+                users_env,
+                "-e".to_owned(),
+                "ADDRESS=127.0.0.1".to_owned(),
+                "-e".to_owned(),
+                min_env,
+                "-e".to_owned(),
+                max_env,
+            ],
+            Vec::new(),
+        )
+    });
     let port = guard.published_port("21/tcp");
 
     let url = url_with_credentials(&format!("ftp://127.0.0.1:{port}"), "goodfetch", &ftp_pass);

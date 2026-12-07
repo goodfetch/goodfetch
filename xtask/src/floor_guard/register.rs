@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use regex::Regex;
 
 use crate::check::Finding;
@@ -24,21 +24,57 @@ pub(crate) struct TestingSections {
     gate_files: Vec<String>,
 }
 
+/// Locates the slice after the list-introducing colon preceding a backticked
+/// path outside backticks so colons inside prose backticks (such as
+/// `` `Quality-change: <file>: <reason>` ``) and colons in trailing prose
+/// after the path list never hide the path list.
+fn gate_files_list_slice(line: &str) -> Option<&str> {
+    let mut in_backticks = false;
+    for (idx, &byte) in line.as_bytes().iter().enumerate() {
+        if byte == b'`' {
+            in_backticks = !in_backticks;
+        } else if !in_backticks && byte == b':' {
+            let rest = &line[idx + 1..];
+            if rest.trim_start_matches(' ').starts_with('`') {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
 /// The paths the Floor's bullet on the gate's own files names, each a file or,
-/// ending in `/`, a folder.
-fn gate_files(floor: &[&str]) -> Vec<String> {
-    floor
+/// ending in `/`, a folder. Parses every backticked span after the
+/// list-introducing colon preceding a backticked path outside backticks so
+/// both nested paths and root-level files (without a `/`) are enforced, while
+/// prose backticks before the list and colons in trailing prose after it are
+/// ignored.
+fn gate_files(floor: &[&str]) -> Result<Vec<String>> {
+    let Some(line) = floor
         .iter()
         .find(|line| line.starts_with(GATE_FILES_BULLET))
-        .map(|line| {
-            line.split('`')
-                .skip(1)
-                .step_by(2)
-                .filter(|span| span.contains('/'))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    else {
+        return Ok(Vec::new());
+    };
+    let list = gate_files_list_slice(line).ok_or_else(|| {
+        anyhow!(
+            "Floor bullet `{GATE_FILES_BULLET}` has no list-introducing `: ` before backticked paths"
+        )
+    })?;
+    let mut files = Vec::new();
+    let mut parts = list.split('`');
+    let _ = parts.next();
+    while let (Some(span), Some(_)) = (parts.next(), parts.next()) {
+        let trimmed = span.trim();
+        if !trimmed.is_empty() {
+            files.push(trimmed.to_owned());
+        }
+    }
+    ensure!(
+        !files.is_empty(),
+        "Floor bullet `{GATE_FILES_BULLET}` lists no gate files"
+    );
+    Ok(files)
 }
 
 /// Reads the `### Floor`, `### Recorded changes`, and `### Rules` sections of
@@ -58,7 +94,7 @@ pub(crate) fn read_testing_sections(testing: &str) -> Result<Option<TestingSecti
         }
         text.insert(section, counted);
         if section == "Floor" {
-            files = gate_files(&lines);
+            files = gate_files(&lines)?;
         }
     }
     Ok(Some(TestingSections {
@@ -169,5 +205,76 @@ fn exceptions(base: &QualityRegister, head: &QualityRegister, findings: &mut Vec
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_TESTING: &str = "\
+# Testing
+
+## Quality register
+
+### Floor
+
+- **No edit to the gate's own files** (its benchmarks, the harnesses `xtask counts` runs, and `Quality-change: <file>: <reason>`) without a `Quality-change` trailer. The guard reads them from this line, at the merge base: `ci/t3-run.sh`, `xtask/src/gate/`, `.config/nextest.toml`, `playwright.config.ts`, `vitest.config.ts`.
+
+### Recorded changes
+
+- **A change the Floor would flag carries a commit trailer.**
+
+### Rules
+
+- **Tightening is silent; loosening is loud.**
+";
+
+    #[rstest::rstest]
+    #[case::nested_script("ci/t3-run.sh", true)]
+    #[case::nested_directory_member("xtask/src/gate/dag.rs", true)]
+    #[case::dotfile_nested_config(".config/nextest.toml", true)]
+    #[case::root_playwright_config("playwright.config.ts", true)]
+    #[case::root_vitest_config("vitest.config.ts", true)]
+    #[case::prose_command_before_colon("xtask counts", false)]
+    #[case::prose_trailer_name_before_colon("Quality-change", false)]
+    #[case::prose_trailer_syntax_before_colon("Quality-change: <file>: <reason>", false)]
+    #[case::unlisted_root_file("README.md", false)]
+    fn gate_files_extracts_nested_and_root_paths_after_colon_and_ignores_prose(
+        #[case] path: &str,
+        #[case] expected: bool,
+    ) {
+        let sections = read_testing_sections(SAMPLE_TESTING)
+            .unwrap()
+            .expect("sample has Quality register");
+        assert_eq!(sections.is_gate_file(path), expected, "path={path}");
+    }
+
+    #[test]
+    fn gate_files_ignores_colons_in_trailing_prose_after_backticked_list() {
+        let testing = "\
+# Testing
+
+## Quality register
+
+### Floor
+
+- **No edit to the gate's own files** (using `Quality-change: <file>: <reason>`) without a `Quality-change` trailer. The guard reads them from this line, at the merge base: `ci/t3-run.sh`, `xtask/src/gate/`, `playwright.config.ts`. Note: see ADR 0140 for details.
+
+### Recorded changes
+
+- **A change the Floor would flag carries a commit trailer.**
+
+### Rules
+
+- **Tightening is silent; loosening is loud.**
+";
+        let sections = read_testing_sections(testing)
+            .unwrap()
+            .expect("sample has Quality register");
+        assert!(sections.is_gate_file("ci/t3-run.sh"));
+        assert!(sections.is_gate_file("xtask/src/gate/dag.rs"));
+        assert!(sections.is_gate_file("playwright.config.ts"));
+        assert!(!sections.is_gate_file("Quality-change: <file>: <reason>"));
     }
 }

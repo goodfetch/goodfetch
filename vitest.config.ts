@@ -146,6 +146,7 @@ const config: ViteUserConfig = defineConfig({
     // sources, such as another checkout's tests under `.claude/worktrees/`.
     exclude: outside,
     retry: 0,
+    allowOnly: false,
     restoreMocks: true,
     unstubEnvs: true,
     unstubGlobals: true,

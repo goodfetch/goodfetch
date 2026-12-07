@@ -682,3 +682,79 @@ fn local_gate_ingest_persists_multi_runner_junit_and_indexes_outcomes() {
         .collect();
     assert_eq!(flaky_outcomes, vec!["failed", "passed"]);
 }
+
+#[test]
+fn results_index_streams_rotated_archives_and_active_index_skipping_malformed_lines() {
+    let workspace = Workspace::from_fixture("empty");
+    let store_dir = workspace.path().join("results-store");
+    let archive_dir = store_dir.join("index-archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+
+    let archived_row = json!({
+        "test_id": "goodfetch-engine::it archived::test",
+        "tree_hash": "tree-archive",
+        "config": "linux-x64",
+        "order_seed": null,
+        "runner": "nextest",
+        "suite": "t2",
+        "tier": "t2",
+        "commit": "1111111111111111111111111111111111111111",
+        "outcome": "passed",
+        "duration_seconds": 3.5,
+        "started_at": "2026-11-20T12:00:00Z",
+        "archive": "runs/2026/11/1-1.tar.gz"
+    });
+    let active_row = json!({
+        "test_id": "goodfetch-engine::it active::test",
+        "tree_hash": "tree-active",
+        "config": "linux-x64",
+        "order_seed": null,
+        "runner": "nextest",
+        "suite": "t2",
+        "tier": "t2",
+        "commit": "2222222222222222222222222222222222222222",
+        "outcome": "failed",
+        "duration_seconds": 6.25,
+        "started_at": "2026-12-05T12:00:00Z",
+        "archive": "runs/2026/12/2-1.tar.gz"
+    });
+
+    std::fs::write(
+        archive_dir.join("2026-11.jsonl"),
+        format!("{archived_row}\n{{not-valid-json\n"),
+    )
+    .unwrap();
+    let mut active_bytes = b"\xff\xfeinvalid-utf8\n".to_vec();
+    active_bytes.extend_from_slice(active_row.to_string().as_bytes());
+    active_bytes.push(b'\n');
+    std::fs::write(store_dir.join("index.jsonl"), active_bytes).unwrap();
+
+    let store_arg = store_dir.to_str().unwrap();
+    let all = workspace.xtask(&["results", "index", "--store", store_arg]);
+    assert_eq!(all.code, 0, "stderr: {}", all.stderr);
+    let rows: Vec<Value> = all
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid index JSON"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["test_id"], "goodfetch-engine::it archived::test");
+    assert_eq!(rows[1]["test_id"], "goodfetch-engine::it active::test");
+
+    let filtered = workspace.xtask(&[
+        "results",
+        "index",
+        "--store",
+        store_arg,
+        "--test",
+        "archived::test",
+    ]);
+    assert_eq!(filtered.code, 0, "stderr: {}", filtered.stderr);
+    let filtered_rows: Vec<Value> = filtered
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid index JSON"))
+        .collect();
+    assert_eq!(filtered_rows.len(), 1, "{filtered_rows:?}");
+    assert_eq!(filtered_rows[0]["tree_hash"], "tree-archive");
+}

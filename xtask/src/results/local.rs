@@ -12,8 +12,8 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeSet;
-use std::io::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -28,8 +28,96 @@ use crate::junit::{self, Ending};
 /// `GOODFETCH_RESULTS_DIR` is unset.
 pub(crate) const DEFAULT_RESULTS_FOLDER: &str = "goodfetch-test-results";
 
-/// Append-only JSONL index filename inside the results store root.
+/// Active current-month JSONL index filename inside the results store root.
 pub(crate) const INDEX_FILE: &str = "index.jsonl";
+
+/// Directory holding monthly rotated outcome index shards (`YYYY-MM.jsonl`)
+/// inside the results store root.
+pub(crate) const INDEX_ARCHIVE_DIR: &str = "index-archive";
+
+/// Advisory lock file serializing index appends and monthly rotation.
+const INDEX_LOCK_FILE: &str = "index.jsonl.lock";
+
+/// Buffered reader/writer capacity for streaming outcome index shards.
+const INDEX_STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Which local outcome index shards to stream from `<store>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexWindow {
+    /// Active `index.jsonl` plus rotated `index-archive/YYYY-MM.jsonl`
+    /// shards for `date`'s UTC month and the immediately preceding month.
+    MonthAndPrevious(jiff::civil::Date),
+    /// Every rotated `index-archive/YYYY-MM.jsonl` shard (oldest first)
+    /// followed by active `index.jsonl`.
+    All,
+}
+
+impl IndexWindow {
+    /// Default bounded window: today's UTC month and the preceding month.
+    pub(crate) fn current_two_months() -> Self {
+        let today = Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).date();
+        Self::MonthAndPrevious(today)
+    }
+}
+
+/// UTC calendar month key for outcome index rotation and archive naming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct YearMonth {
+    year: i16,
+    month: i8,
+}
+
+impl YearMonth {
+    fn from_date(date: jiff::civil::Date) -> Self {
+        Self {
+            year: date.year(),
+            month: date.month(),
+        }
+    }
+
+    fn from_timestamp(ts: Timestamp) -> Self {
+        Self::from_date(ts.to_zoned(jiff::tz::TimeZone::UTC).date())
+    }
+
+    const fn previous(self) -> Self {
+        if self.month == 1 {
+            Self {
+                year: self.year - 1,
+                month: 12,
+            }
+        } else {
+            Self {
+                year: self.year,
+                month: self.month - 1,
+            }
+        }
+    }
+
+    fn archive_filename(self) -> String {
+        format!("{:04}-{:02}.jsonl", self.year, self.month)
+    }
+
+    fn parse_archive_filename(name: &str) -> Option<Self> {
+        let stem = name.strip_suffix(".jsonl")?;
+        let (year_str, month_str) = stem.split_once('-')?;
+        if year_str.len() != 4 || month_str.len() != 2 {
+            return None;
+        }
+        let year: i16 = year_str.parse().ok()?;
+        let month: i8 = month_str.parse().ok()?;
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        Some(Self { year, month })
+    }
+}
+
+/// Minimal timestamp-only projection used to inspect and partition lines during
+/// monthly rotation without allocating full [`IndexedOutcome`] structs.
+#[derive(Deserialize)]
+struct StartedAtOnly {
+    started_at: Timestamp,
+}
 
 /// Strongly typed composite key indexing every ingested test outcome for
 /// downstream flake scanning and health reporting (#4203).
@@ -122,25 +210,94 @@ pub(crate) fn resolve_store_dir(
     common.join(DEFAULT_RESULTS_FOLDER)
 }
 
-/// Reads all [`IndexedOutcome`] entries persisted in `<store>/index.jsonl`.
-pub(crate) fn read_index(store: &Path) -> Result<Vec<IndexedOutcome>> {
-    let path = store.join(INDEX_FILE);
-    if !path.exists() {
-        return Ok(Vec::new());
+/// Streams [`IndexedOutcome`] rows across the selected index shards
+/// line-by-line via a buffered reader, reusing a single line buffer and safely
+/// skipping blank or malformed lines without loading any file into memory.
+pub(crate) fn stream_index(
+    store: &Path,
+    window: IndexWindow,
+    mut on_row: impl FnMut(IndexedOutcome) -> Result<()>,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    for path in index_paths(store, window)? {
+        stream_index_file(&path, &mut buf, &mut on_row)?;
     }
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let mut rows = Vec::new();
-    for (line_no, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
+    Ok(())
+}
+
+fn index_paths(store: &Path, window: IndexWindow) -> Result<Vec<PathBuf>> {
+    let archive_dir = store.join(INDEX_ARCHIVE_DIR);
+    let mut paths = Vec::new();
+    match window {
+        IndexWindow::MonthAndPrevious(date) => {
+            let current = YearMonth::from_date(date);
+            let previous = current.previous();
+            for ym in [previous, current] {
+                let shard = archive_dir.join(ym.archive_filename());
+                if shard.is_file() {
+                    paths.push(shard);
+                }
+            }
+        }
+        IndexWindow::All => {
+            if archive_dir.is_dir() {
+                let mut shards: Vec<(YearMonth, PathBuf)> = Vec::new();
+                for entry in std::fs::read_dir(&archive_dir)
+                    .with_context(|| format!("reading {}", archive_dir.display()))?
+                {
+                    let path = entry?.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    if let Some(ym) = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(YearMonth::parse_archive_filename)
+                    {
+                        shards.push((ym, path));
+                    }
+                }
+                shards.sort_by_key(|(ym, _)| *ym);
+                paths.extend(shards.into_iter().map(|(_, path)| path));
+            }
+        }
+    }
+    let active = store.join(INDEX_FILE);
+    if active.is_file() {
+        paths.push(active);
+    }
+    Ok(paths)
+}
+
+fn stream_index_file(
+    path: &Path,
+    buf: &mut Vec<u8>,
+    on_row: &mut impl FnMut(IndexedOutcome) -> Result<()>,
+) -> Result<()> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("opening {}", path.display())),
+    };
+    let mut reader = std::io::BufReader::with_capacity(INDEX_STREAM_BUF_CAPACITY, file);
+    loop {
+        buf.clear();
+        let bytes_read = reader
+            .read_until(b'\n', buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed = buf.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let row: IndexedOutcome = serde_json::from_str(trimmed)
-            .with_context(|| format!("parsing {} line {}", path.display(), line_no + 1))?;
-        rows.push(row);
+        let Ok(row) = serde_json::from_slice::<IndexedOutcome>(trimmed) else {
+            continue;
+        };
+        on_row(row)?;
     }
-    Ok(rows)
+    Ok(())
 }
 
 /// Ingests local JUnit XML files from a `T1`/`T2` gate run into `local.store`.
@@ -362,23 +519,193 @@ fn ingest_local_file(
     Ok(())
 }
 
+fn with_index_lock<T>(store: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::fs::create_dir_all(store)
+        .with_context(|| format!("creating results store {}", store.display()))?;
+    let lock_path = store.join(INDEX_LOCK_FILE);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening index lock {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("acquiring index lock {}", lock_path.display()))?;
+    let outcome = op();
+    let _ = lock_file.unlock();
+    outcome
+}
+
+fn first_index_month(path: &Path) -> Result<Option<YearMonth>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("opening {}", path.display())),
+    };
+    let mut reader = std::io::BufReader::with_capacity(INDEX_STREAM_BUF_CAPACITY, file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let bytes_read = reader
+            .read_until(b'\n', &mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if bytes_read == 0 {
+            return Ok(None);
+        }
+        let trimmed = buf.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_slice::<StartedAtOnly>(trimmed) {
+            return Ok(Some(YearMonth::from_timestamp(entry.started_at)));
+        }
+    }
+}
+
+fn open_archive_writer<'a>(
+    archive_dir: &Path,
+    month: YearMonth,
+    writers: &'a mut BTreeMap<YearMonth, std::io::BufWriter<std::fs::File>>,
+) -> Result<&'a mut std::io::BufWriter<std::fs::File>> {
+    match writers.entry(month) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let path = archive_dir.join(month.archive_filename());
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .with_context(|| format!("opening {}", path.display()))?;
+            Ok(entry.insert(std::io::BufWriter::with_capacity(
+                INDEX_STREAM_BUF_CAPACITY,
+                file,
+            )))
+        }
+    }
+}
+
+fn rotate_and_append(
+    store: &Path,
+    active_path: &Path,
+    target_month: YearMonth,
+    rows: &[IndexedOutcome],
+) -> Result<()> {
+    let archive_dir = store.join(INDEX_ARCHIVE_DIR);
+    std::fs::create_dir_all(&archive_dir)
+        .with_context(|| format!("creating {}", archive_dir.display()))?;
+
+    let temp_active = tempfile::NamedTempFile::new_in(store)
+        .with_context(|| format!("creating rotated index temp file in {}", store.display()))?;
+    let mut active_writer =
+        std::io::BufWriter::with_capacity(INDEX_STREAM_BUF_CAPACITY, temp_active);
+    let mut archive_writers: BTreeMap<YearMonth, std::io::BufWriter<std::fs::File>> =
+        BTreeMap::new();
+
+    {
+        let existing = std::fs::File::open(active_path)
+            .with_context(|| format!("opening {} for rotation", active_path.display()))?;
+        let mut reader = std::io::BufReader::with_capacity(INDEX_STREAM_BUF_CAPACITY, existing);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let bytes_read = reader
+                .read_until(b'\n', &mut buf)
+                .with_context(|| format!("reading {} for rotation", active_path.display()))?;
+            if bytes_read == 0 {
+                break;
+            }
+            let trimmed = buf.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_slice::<StartedAtOnly>(trimmed) else {
+                continue;
+            };
+            let row_month = YearMonth::from_timestamp(entry.started_at);
+            if row_month == target_month {
+                active_writer.write_all(trimmed)?;
+                active_writer.write_all(b"\n")?;
+            } else {
+                let writer = open_archive_writer(&archive_dir, row_month, &mut archive_writers)?;
+                writer.write_all(trimmed)?;
+                writer.write_all(b"\n")?;
+            }
+        }
+    }
+
+    for row in rows {
+        let row_month = YearMonth::from_timestamp(row.started_at);
+        if row_month == target_month {
+            serde_json::to_writer(&mut active_writer, row)?;
+            active_writer.write_all(b"\n")?;
+        } else {
+            let writer = open_archive_writer(&archive_dir, row_month, &mut archive_writers)?;
+            serde_json::to_writer(&mut *writer, row)?;
+            writer.write_all(b"\n")?;
+        }
+    }
+
+    for (ym, mut writer) in archive_writers {
+        writer
+            .flush()
+            .with_context(|| format!("flushing archive shard {}", ym.archive_filename()))?;
+        writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)
+            .with_context(|| format!("finalizing archive shard {}", ym.archive_filename()))?
+            .sync_all()
+            .with_context(|| format!("syncing archive shard {}", ym.archive_filename()))?;
+    }
+
+    active_writer
+        .flush()
+        .with_context(|| format!("flushing rotated {}", active_path.display()))?;
+    let temp_active = active_writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)
+        .with_context(|| format!("finalizing rotated {}", active_path.display()))?;
+    temp_active
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("syncing rotated {}", active_path.display()))?;
+    temp_active
+        .persist(active_path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("replacing {}", active_path.display()))?;
+    Ok(())
+}
+
 fn append_index(store: &Path, rows: &[IndexedOutcome]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    std::fs::create_dir_all(store)
-        .with_context(|| format!("creating results store {}", store.display()))?;
-    let path = store.join(INDEX_FILE);
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    for row in rows {
-        serde_json::to_writer(&mut file, row)?;
-        file.write_all(b"\n")?;
-    }
-    Ok(())
+    let target_month = rows
+        .iter()
+        .map(|row| YearMonth::from_timestamp(row.started_at))
+        .max()
+        .expect("invariant: rows is non-empty");
+    with_index_lock(store, || {
+        let active_path = store.join(INDEX_FILE);
+        if first_index_month(&active_path)?.is_some_and(|first| first < target_month) {
+            return rotate_and_append(store, &active_path, target_month, rows);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&active_path)
+            .with_context(|| format!("opening {}", active_path.display()))?;
+        let mut writer = std::io::BufWriter::with_capacity(INDEX_STREAM_BUF_CAPACITY, file);
+        for row in rows {
+            serde_json::to_writer(&mut writer, row)?;
+            writer.write_all(b"\n")?;
+        }
+        writer
+            .flush()
+            .with_context(|| format!("flushing {}", active_path.display()))?;
+        Ok(())
+    })
 }
 
 fn next_local_run_id(now: &Timestamp) -> u64 {
@@ -743,5 +1070,168 @@ mod tests {
 
         let files = collect_local_junit_files(root, &[junit_dir]).unwrap();
         assert_eq!(files, vec![kept]);
+    }
+
+    fn sample_indexed_outcome(test_id: &str, ts: &str, duration_seconds: f64) -> IndexedOutcome {
+        IndexedOutcome {
+            key: OutcomeIndexKey {
+                test_id: test_id.to_owned(),
+                tree_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                config: "linux-x64".to_owned(),
+                order_seed: None,
+            },
+            runner: "nextest".to_owned(),
+            suite: "t2".to_owned(),
+            tier: "t2".to_owned(),
+            commit: "1111111111111111111111111111111111111111".to_owned(),
+            outcome: Outcome::Passed,
+            duration_seconds,
+            started_at: ts.parse::<Timestamp>().expect("valid timestamp"),
+            archive: "runs/2026/12/1-1.tar.gz".to_owned(),
+        }
+    }
+
+    #[test]
+    fn append_index_rotates_prior_month_to_archive_and_preserves_runs_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("results-store");
+        let runs_marker = store.join("runs/2026/11/keep.tar.gz");
+        std::fs::create_dir_all(runs_marker.parent().unwrap()).unwrap();
+        std::fs::write(&runs_marker, b"permanent-archive").unwrap();
+
+        let nov_row = sample_indexed_outcome("crate-a::it nov_test", "2026-11-28T10:00:00Z", 5.0);
+        let dec_row = sample_indexed_outcome("crate-a::it dec_test", "2026-12-02T10:00:00Z", 7.5);
+        append_index(&store, std::slice::from_ref(&nov_row)).unwrap();
+        append_index(&store, std::slice::from_ref(&dec_row)).unwrap();
+
+        // Active index.jsonl holds only the current month's rows.
+        let active_raw = std::fs::read_to_string(store.join(INDEX_FILE)).unwrap();
+        let active_rows: Vec<IndexedOutcome> = active_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(active_rows, vec![dec_row]);
+
+        // Prior month was rotated into index-archive/2026-11.jsonl.
+        let archived_path = store.join("index-archive/2026-11.jsonl");
+        assert!(
+            archived_path.is_file(),
+            "expected rotated archive at {}",
+            archived_path.display()
+        );
+        let archived_raw = std::fs::read_to_string(&archived_path).unwrap();
+        let archived_rows: Vec<IndexedOutcome> = archived_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(archived_rows, vec![nov_row]);
+
+        // Permanent runs/ archive is completely untouched.
+        assert_eq!(std::fs::read(&runs_marker).unwrap(), b"permanent-archive");
+    }
+
+    #[test]
+    fn append_index_splits_legacy_multi_month_file_handles_year_rollover_and_windows_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("results-store");
+        std::fs::create_dir_all(&store).unwrap();
+
+        let oct_row = sample_indexed_outcome("crate::it oct", "2026-10-12T08:00:00Z", 1.0);
+        let nov_row = sample_indexed_outcome("crate::it nov", "2026-11-15T08:00:00Z", 2.0);
+        let dec_old = sample_indexed_outcome("crate::it dec_old", "2026-12-01T08:00:00Z", 3.0);
+        let dec_new = sample_indexed_outcome("crate::it dec_new", "2026-12-10T08:00:00Z", 4.0);
+        let jan_row = sample_indexed_outcome("crate::it jan", "2027-01-02T08:00:00Z", 5.0);
+
+        // Write a legacy monolithic index.jsonl spanning 3 months, with blank/malformed lines
+        // and no trailing newline.
+        let legacy = format!(
+            "\n{{broken-json\n{}\n{}\n{}",
+            serde_json::to_string(&oct_row).unwrap(),
+            serde_json::to_string(&nov_row).unwrap(),
+            serde_json::to_string(&dec_old).unwrap(),
+        );
+        std::fs::write(store.join(INDEX_FILE), legacy).unwrap();
+
+        // First December ingest splits Oct & Nov into index-archive/ while keeping Dec active.
+        append_index(&store, std::slice::from_ref(&dec_new)).unwrap();
+        assert!(store.join("index-archive/2026-10.jsonl").is_file());
+        assert!(store.join("index-archive/2026-11.jsonl").is_file());
+        let dec_active: Vec<IndexedOutcome> = std::fs::read_to_string(store.join(INDEX_FILE))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(dec_active, vec![dec_old, dec_new]);
+
+        // Year-boundary rollover into January 2027 archives December and keeps Jan active.
+        append_index(&store, std::slice::from_ref(&jan_row)).unwrap();
+        assert!(store.join("index-archive/2026-12.jsonl").is_file());
+
+        // IndexWindow::All streams every shard oldest-first followed by active index.jsonl.
+        let mut all_ids = Vec::new();
+        stream_index(&store, IndexWindow::All, |row| {
+            all_ids.push(row.key.test_id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            all_ids,
+            vec![
+                "crate::it oct",
+                "crate::it nov",
+                "crate::it dec_old",
+                "crate::it dec_new",
+                "crate::it jan",
+            ]
+        );
+
+        // IndexWindow::MonthAndPrevious(2027-01-02) reads ONLY 2026-12 archive + active 2027-01.
+        let mut bounded_ids = Vec::new();
+        stream_index(
+            &store,
+            IndexWindow::MonthAndPrevious(jiff::civil::date(2027, 1, 2)),
+            |row| {
+                bounded_ids.push(row.key.test_id);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bounded_ids,
+            vec!["crate::it dec_old", "crate::it dec_new", "crate::it jan"]
+        );
+    }
+
+    #[test]
+    fn stream_index_skips_malformed_json_and_invalid_utf8_across_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("results-store");
+        let archive_dir = store.join(INDEX_ARCHIVE_DIR);
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let archived_row =
+            sample_indexed_outcome("crate::it archived", "2026-11-20T00:00:00Z", 2.0);
+        let active_row = sample_indexed_outcome("crate::it active", "2026-12-03T00:00:00Z", 3.0);
+
+        let mut archived_bytes = b"\xff\xfeinvalid\n{\"bad\":\n".to_vec();
+        archived_bytes.extend_from_slice(serde_json::to_string(&archived_row).unwrap().as_bytes());
+        archived_bytes.push(b'\n');
+        std::fs::write(archive_dir.join("2026-11.jsonl"), archived_bytes).unwrap();
+        // Unrelated non-YYYY-MM file in index-archive/ is ignored safely.
+        std::fs::write(archive_dir.join("notes.txt"), b"ignore me\n").unwrap();
+
+        let mut active_bytes = b"not-json\n".to_vec();
+        active_bytes.extend_from_slice(serde_json::to_string(&active_row).unwrap().as_bytes());
+        std::fs::write(store.join(INDEX_FILE), active_bytes).unwrap();
+
+        let mut seen = Vec::new();
+        stream_index(&store, IndexWindow::All, |row| {
+            seen.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![archived_row, active_row]);
     }
 }

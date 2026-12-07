@@ -1091,19 +1091,20 @@ fn run_results_index(
 ) -> anyhow::Result<ExitCode> {
     let store_dir =
         results::resolve_store_dir(&environment.root, store, environment.results_dir.as_deref());
-    for row in results::read_index(&store_dir)? {
+    results::stream_index(&store_dir, results::IndexWindow::All, |row| {
         if let Some(filter) = test
             && !row.key.test_id.contains(filter)
         {
-            continue;
+            return Ok(());
         }
         if let Some(filter) = tree
             && row.key.tree_hash != filter
         {
-            continue;
+            return Ok(());
         }
         output::line(&serde_json::to_string(&row)?);
-    }
+        Ok(())
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 

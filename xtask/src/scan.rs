@@ -100,11 +100,15 @@ impl LocalScanReport {
             );
         }
         out.push_str("\n### Same-day quarantine commands\n\n```bash\n");
-        for item in &self.flaky {
+        let unique_commands: BTreeSet<(&str, &str)> = self
+            .flaky
+            .iter()
+            .map(|item| (item.runner.as_str(), item.test_id.as_str()))
+            .collect();
+        for (runner, test_id) in unique_commands {
             let _ = writeln!(
                 out,
-                "just quarantine-triage {} {:?} <flaky-issue-number> --write",
-                item.runner, item.test_id
+                "just quarantine-triage {runner} {test_id:?} <flaky-issue-number> --write",
             );
         }
         out.push_str("```\n");
@@ -676,6 +680,80 @@ mod tests {
         assert_eq!(
             full.total_runs, 1,
             "--all scan must include historical archives from older months"
+        );
+    }
+
+    #[test]
+    fn render_markdown_summary_keeps_all_evidence_rows_and_deduplicates_quarantine_commands() {
+        let report = LocalScanReport {
+            total_runs: 10,
+            unique_tests: 2,
+            flaky: vec![
+                FlakyCandidate {
+                    runner: "vitest".to_owned(),
+                    test_id: "frontier > addSeeds".to_owned(),
+                    tree_hash: "3333333333333333333333333333333333333333".to_owned(),
+                    config: "linux/x64/node-24".to_owned(),
+                    passes: 2,
+                    failures: 1,
+                },
+                FlakyCandidate {
+                    runner: "nextest".to_owned(),
+                    test_id: "goodfetch-engine::it flaky::race".to_owned(),
+                    tree_hash: "1111111111111111111111111111111111111111".to_owned(),
+                    config: "linux/x64".to_owned(),
+                    passes: 1,
+                    failures: 1,
+                },
+                FlakyCandidate {
+                    runner: "vitest".to_owned(),
+                    test_id: "frontier > addSeeds".to_owned(),
+                    tree_hash: "2222222222222222222222222222222222222222".to_owned(),
+                    config: "linux/x64/node-24".to_owned(),
+                    passes: 3,
+                    failures: 1,
+                },
+                FlakyCandidate {
+                    runner: "vitest".to_owned(),
+                    test_id: "frontier > addSeeds".to_owned(),
+                    tree_hash: "1111111111111111111111111111111111111111".to_owned(),
+                    config: "macos/arm64/node-24".to_owned(),
+                    passes: 1,
+                    failures: 2,
+                },
+            ],
+        };
+
+        let summary = report.render_markdown_summary();
+        let (table_part, commands_part) = summary
+            .split_once("### Same-day quarantine commands")
+            .expect("summary must include quarantine commands section");
+
+        // All 4 evidence rows remain visible in the Markdown table.
+        assert_eq!(
+            table_part.matches("frontier > addSeeds").count(),
+            3,
+            "all 3 recurring evidence rows must stay in the table:\n{table_part}"
+        );
+        assert_eq!(
+            table_part
+                .matches("goodfetch-engine::it flaky::race")
+                .count(),
+            1
+        );
+
+        // Commands block deduplicates by (runner, test_id) in deterministic sorted order.
+        let command_lines: Vec<&str> = commands_part
+            .lines()
+            .filter(|line| line.starts_with("just quarantine-triage "))
+            .collect();
+        assert_eq!(
+            command_lines,
+            vec![
+                "just quarantine-triage nextest \"goodfetch-engine::it flaky::race\" <flaky-issue-number> --write",
+                "just quarantine-triage vitest \"frontier > addSeeds\" <flaky-issue-number> --write",
+            ],
+            "expected deduplicated, sorted quarantine commands:\n{commands_part}"
         );
     }
 }

@@ -37,7 +37,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::plan::is_valid_commit_sha;
+use super::plan::{is_valid_commit_sha, past_max_age};
 use super::runs::{Key, host_tag, is_valid_host_tag, signed_line};
 use super::store_fs::{
     atomic_write_file, collect_regular_files_checked, copy_dir_files, copy_dir_files_under,
@@ -380,6 +380,17 @@ impl Journal {
         self.attempts
             .last()
             .map_or(1, |attempt| attempt.attempt_n.saturating_add(1))
+    }
+
+    /// Earliest timestamp among the journal header's `created_at` and every
+    /// recorded attempt's `at` timestamp (`X-36`). Used to clamp Level 1
+    /// promotion timestamps via `clamp_reused_at` so chained L2 -> L1 reuse
+    /// never extends past `MAX_AGE`.
+    pub(crate) fn earliest_at(&self) -> u64 {
+        self.attempts
+            .iter()
+            .map(|attempt| attempt.at)
+            .fold(self.header.created_at, std::cmp::Ord::min)
     }
 }
 
@@ -1785,6 +1796,8 @@ pub(crate) struct RecordAttemptReport {
     pub(crate) skipped: usize,
     pub(crate) fail_to_pass: Vec<FailToPassTransition>,
     pub(crate) l1_promotion_allowed: bool,
+    #[serde(default)]
+    pub(crate) earliest_at: u64,
     pub(crate) journal_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attempt_junit_path: Option<PathBuf>,
@@ -1819,6 +1832,8 @@ pub(crate) struct MergeJunitReport {
     pub(crate) raw_failure_count: usize,
     pub(crate) fail_to_pass: Vec<FailToPassTransition>,
     pub(crate) l1_promotion_allowed: bool,
+    #[serde(default)]
+    pub(crate) earliest_at: u64,
 }
 
 /// Persistent Level 2 journal & ADR 0064 audit store rooted at `<records>`.
@@ -1830,6 +1845,11 @@ pub(crate) struct JournalStore {
 impl JournalStore {
     pub(crate) fn new(records: PathBuf) -> Self {
         Self { records }
+    }
+
+    /// Root gate records directory containing `journals/` and `resume-audit.tsv`.
+    pub(crate) fn records_dir(&self) -> &Path {
+        &self.records
     }
 
     /// Path to `<records>/journals/<host_tag>/<head>/<step>--<subblock_slug>.tsv`.
@@ -1866,15 +1886,17 @@ impl JournalStore {
             .with_context(|| format!("verifying Level 2 journal {}", path.display()))
     }
 
-    /// Loads a journal for `(id, content_key, order_seed)` with fail-closed
-    /// classification: any tamper, corruption, or `content_key`/`order_seed`
-    /// mismatch returns `Invalid` or `Stale` so the caller runs fresh.
+    /// Loads a journal for `(id, content_key, order_seed)` at `now` with
+    /// fail-closed classification: any tamper, corruption, or
+    /// `content_key`/`order_seed`/`MAX_AGE` mismatch returns `Invalid` or
+    /// `Stale` so the caller runs fresh (`X-36`).
     pub(crate) fn load_for_content_key(
         &self,
         key: &Key,
         id: &JournalKey,
         expected_content_key: &ContentKey,
         expected_order_seed: Option<&str>,
+        now: u64,
     ) -> JournalLoad {
         let path = self.journal_path(id);
         let text = match std::fs::read_to_string(&path) {
@@ -1906,6 +1928,12 @@ impl JournalStore {
             return JournalLoad::Stale(format!(
                 "order_seed changed (journal={:?}, current={:?})",
                 journal.header.order_seed, expected_order_seed
+            ));
+        }
+        if past_max_age(now, journal.header.created_at) {
+            return JournalLoad::Stale(format!(
+                "journal expired past MAX_AGE (created_at={}, now={now})",
+                journal.header.created_at
             ));
         }
         JournalLoad::Valid(journal)
@@ -1992,13 +2020,20 @@ impl JournalStore {
             skipped,
             fail_to_pass: new_transitions,
             l1_promotion_allowed: journal.allows_l1_promotion(),
+            earliest_at: journal.earliest_at(),
             journal_path,
             attempt_junit_path,
         })
     }
 
     fn load_or_init_journal(&self, key: &Key, input: &RecordAttemptInput<'_>) -> (Journal, bool) {
-        match self.load_for_content_key(key, input.id, input.content_key, input.order_seed) {
+        match self.load_for_content_key(
+            key,
+            input.id,
+            input.content_key,
+            input.order_seed,
+            input.at,
+        ) {
             JournalLoad::Valid(existing) => (existing, false),
             JournalLoad::Missing | JournalLoad::Stale(_) | JournalLoad::Invalid(_) => (
                 Journal {
@@ -2098,6 +2133,7 @@ impl JournalStore {
                 && merged.failures == 0
                 && merged.errors == 0
                 && !merged_has_suite_failure,
+            earliest_at: journal.earliest_at(),
         })
     }
 
@@ -2137,6 +2173,174 @@ impl JournalStore {
             Err(_) => true,
         }
     }
+}
+
+/// Summary returned by [`gc_journals`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JournalGcReport {
+    pub(crate) evicted_dirs: usize,
+    pub(crate) freed_bytes: u64,
+}
+
+/// Garbage-collects `<records>/journals/<host_tag>/<head>/` commit directories
+/// older than `max_age_secs` at `now` (`X-36`), cleans up empty `<host_tag>/`
+/// parent directories while tolerating concurrent `NotFound`/`DirectoryNotEmpty`
+/// races, and leaves `<records>/resume-audit.tsv` strictly untouched so ADR 0064
+/// `FAIL -> PASS` blocking (`R-9a`) survives journal pruning.
+pub(crate) fn gc_journals(records: &Path, now: u64, max_age_secs: u64) -> Result<JournalGcReport> {
+    let mut report = JournalGcReport::default();
+    let journals_root = records.join(JOURNALS_DIR);
+    let host_iter = match std::fs::read_dir(&journals_root) {
+        Ok(iter) => iter,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", journals_root.display()));
+        }
+    };
+    for host_entry in host_iter {
+        let host_entry = match host_entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", journals_root.display()));
+            }
+        };
+        let host_path = host_entry.path();
+        let Ok(host_ft) = host_entry.file_type() else {
+            continue;
+        };
+        let Some(h_tag) = host_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if host_ft.is_symlink() || !host_ft.is_dir() || !is_valid_host_tag(h_tag) {
+            continue;
+        }
+        let head_iter = match std::fs::read_dir(&host_path) {
+            Ok(iter) => iter,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", host_path.display()));
+            }
+        };
+        for head_entry in head_iter {
+            let head_entry = match head_entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", host_path.display()));
+                }
+            };
+            let head_path = head_entry.path();
+            let Ok(head_ft) = head_entry.file_type() else {
+                continue;
+            };
+            if head_ft.is_symlink() || !head_ft.is_dir() {
+                continue;
+            }
+            let scan = scan_journal_commit_dir(&head_path);
+            let mtime = scan
+                .newest_mtime
+                .unwrap_or_else(|| path_mtime_secs(&head_path));
+            let effective_ts = match scan.newest_tsv_ts {
+                Some(tsv_ts) if mtime <= now.saturating_add(60) => tsv_ts.max(mtime),
+                Some(tsv_ts) => tsv_ts,
+                None => mtime,
+            };
+            if now.saturating_sub(effective_ts) > max_age_secs {
+                match std::fs::remove_dir_all(&head_path) {
+                    Ok(()) => {
+                        report.evicted_dirs += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(scan.size_bytes);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("removing expired journal dir {}", head_path.display())
+                        });
+                    }
+                }
+            }
+        }
+        // Best-effort cleanup of empty `<host_tag>/` parent directory;
+        // concurrently added journals simply make `remove_dir` fail with
+        // `DirectoryNotEmpty`, which we ignore safely.
+        let _ = std::fs::remove_dir(&host_path);
+    }
+    Ok(report)
+}
+
+#[derive(Default)]
+struct JournalDirScan {
+    size_bytes: u64,
+    newest_mtime: Option<u64>,
+    newest_tsv_ts: Option<u64>,
+}
+
+fn scan_journal_commit_dir(head_dir: &Path) -> JournalDirScan {
+    let mut scan = JournalDirScan::default();
+    scan_journal_dir_recursive(head_dir, true, &mut scan);
+    scan
+}
+
+fn scan_journal_dir_recursive(dir: &Path, is_head_root: bool, scan: &mut JournalDirScan) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            scan_journal_dir_recursive(&path, false, scan);
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                scan.size_bytes = scan.size_bytes.saturating_add(meta.len());
+                if let Ok(modified) = meta.modified()
+                    && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                {
+                    let secs = dur.as_secs();
+                    scan.newest_mtime = Some(scan.newest_mtime.map_or(secs, |cur| cur.max(secs)));
+                }
+            }
+            if is_head_root
+                && path.extension().and_then(|ext| ext.to_str()) == Some("tsv")
+                && let Ok(text) = std::fs::read_to_string(&path)
+                && let Some(tsv_ts) = newest_journal_tsv_timestamp(&text)
+            {
+                scan.newest_tsv_ts = Some(scan.newest_tsv_ts.map_or(tsv_ts, |cur| cur.max(tsv_ts)));
+            }
+        }
+    }
+}
+
+fn newest_journal_tsv_timestamp(text: &str) -> Option<u64> {
+    let mut newest: Option<u64> = None;
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let ts_str = match cols.first().copied() {
+            Some(HEADER_KIND) if cols.len() >= 7 => Some(cols[5]),
+            Some(ATTEMPT_KIND) if cols.len() >= 8 => Some(cols[6]),
+            _ => None,
+        };
+        if let Some(raw) = ts_str
+            && let Ok(ts) = raw.parse::<u64>()
+        {
+            newest = Some(newest.map_or(ts, |cur| cur.max(ts)));
+        }
+    }
+    newest
+}
+
+fn path_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |dur| dur.as_secs())
 }
 
 fn load_attempt_outcomes(
@@ -3353,6 +3557,38 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
     }
 }
 
+fn load_plan_journal(
+    arguments: &PlanArguments,
+    environment: &Environment,
+    records: PathBuf,
+    id: &JournalKey,
+    content_key: &ContentKey,
+) -> Result<(Option<Journal>, Option<String>)> {
+    if arguments.no_resume || environment.gate_cache.no_resume {
+        return Ok((
+            None,
+            Some("--no-resume bypassed Level 2 journal".to_owned()),
+        ));
+    }
+    let key = super::resolve_key(environment, arguments.key.as_deref(), false)?;
+    let store = JournalStore::new(records);
+    let now = current_unix_secs();
+    Ok(
+        match store.load_for_content_key(
+            &key,
+            id,
+            content_key,
+            arguments.order_seed.as_deref(),
+            now,
+        ) {
+            JournalLoad::Valid(j) => (Some(j), None),
+            JournalLoad::Missing => (None, None),
+            JournalLoad::Stale(reason) => (None, Some(format!("stale: {reason}"))),
+            JournalLoad::Invalid(reason) => (None, Some(format!("invalid: {reason}"))),
+        },
+    )
+}
+
 fn run_plan(arguments: &PlanArguments, environment: &Environment) -> Result<ExitCode> {
     let records = environment.path(&arguments.records);
     let subblock_id = SubblockId::parse(&arguments.subblock)?;
@@ -3384,22 +3620,8 @@ fn run_plan(arguments: &PlanArguments, environment: &Environment) -> Result<Exit
         }
     }
 
-    let no_resume = arguments.no_resume || environment.gate_cache.no_resume;
-    let (journal_opt, invalidation_reason) = if no_resume {
-        (
-            None,
-            Some("--no-resume bypassed Level 2 journal".to_owned()),
-        )
-    } else {
-        let key = super::resolve_key(environment, arguments.key.as_deref(), false)?;
-        let store = JournalStore::new(records);
-        match store.load_for_content_key(&key, &id, &content_key, arguments.order_seed.as_deref()) {
-            JournalLoad::Valid(j) => (Some(j), None),
-            JournalLoad::Missing => (None, None),
-            JournalLoad::Stale(reason) => (None, Some(format!("stale: {reason}"))),
-            JournalLoad::Invalid(reason) => (None, Some(format!("invalid: {reason}"))),
-        }
-    };
+    let (journal_opt, invalidation_reason) =
+        load_plan_journal(arguments, environment, records, &id, &content_key)?;
 
     let sets = compute_resume_sets(&expected, journal_opt.as_ref());
     let status = if sets.is_complete() && journal_opt.is_some() {
@@ -3746,26 +3968,44 @@ mod tests {
         assert!(!report.l1_promotion_allowed);
 
         // Valid load on matching content_key & order_seed.
-        let loaded = match store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42")) {
-            JournalLoad::Valid(j) => j,
-            other => panic!("expected valid journal, got {other:?}"),
-        };
+        let loaded =
+            match store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42"), 1_800_000_010)
+            {
+                JournalLoad::Valid(j) => j,
+                other => panic!("expected valid journal, got {other:?}"),
+            };
         assert_eq!(loaded.attempts.len(), 1);
         assert_eq!(loaded.tests.len(), 2);
 
-        // Stale on content_key change or order_seed change.
+        // Stale on content_key change, order_seed change, or exceeding 24h MAX_AGE.
         assert!(matches!(
-            store.load_for_content_key(&key, &id, &ckey('2'), Some("seed-42")),
+            store.load_for_content_key(&key, &id, &ckey('2'), Some("seed-42"), 1_800_000_010),
             JournalLoad::Stale(_)
         ));
         assert!(matches!(
-            store.load_for_content_key(&key, &id, &ckey('1'), None),
+            store.load_for_content_key(&key, &id, &ckey('1'), None, 1_800_000_010),
+            JournalLoad::Stale(_)
+        ));
+        assert!(matches!(
+            store.load_for_content_key(
+                &key,
+                &id,
+                &ckey('1'),
+                Some("seed-42"),
+                1_800_000_001 + super::super::plan::MAX_AGE + 1
+            ),
             JournalLoad::Stale(_)
         ));
 
         // Foreign key fails closed.
         assert!(matches!(
-            store.load_for_content_key(&other_key(), &id, &ckey('1'), Some("seed-42")),
+            store.load_for_content_key(
+                &other_key(),
+                &id,
+                &ckey('1'),
+                Some("seed-42"),
+                1_800_000_010
+            ),
             JournalLoad::Invalid(_)
         ));
 
@@ -3778,7 +4018,7 @@ mod tests {
         let tampered = raw.replace("\tfail\t", "\tpass\t");
         std::fs::write(store.journal_path(&id), tampered).unwrap();
         assert!(matches!(
-            store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42")),
+            store.load_for_content_key(&key, &id, &ckey('1'), Some("seed-42"), 1_800_000_010),
             JournalLoad::Invalid(_)
         ));
 

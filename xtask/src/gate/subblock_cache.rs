@@ -315,6 +315,8 @@ pub(crate) struct GcReport {
     pub(crate) remaining_dirs: usize,
     pub(crate) remaining_bytes: u64,
     pub(crate) compacted_entries: Option<usize>,
+    pub(crate) evicted_journal_dirs: usize,
+    pub(crate) journal_freed_bytes: u64,
 }
 
 /// CLI arguments for `xtask gate cache-gc`.
@@ -362,13 +364,15 @@ pub(crate) fn run_gc(arguments: &GcArguments, environment: &Environment) -> Resu
         },
     )?;
     output::line(&format!(
-        "evicted_dirs={} evicted_expired={} evicted_over_quota={} freed_bytes={} remaining_dirs={} remaining_bytes={}",
+        "evicted_dirs={} evicted_expired={} evicted_over_quota={} freed_bytes={} remaining_dirs={} remaining_bytes={} evicted_journal_dirs={} journal_freed_bytes={}",
         report.evicted_dirs,
         report.evicted_expired,
         report.evicted_over_quota,
         report.freed_bytes,
         report.remaining_dirs,
         report.remaining_bytes,
+        report.evicted_journal_dirs,
+        report.journal_freed_bytes,
     ));
     Ok(ExitCode::SUCCESS)
 }
@@ -847,6 +851,12 @@ impl SubblockStore {
                 max_age_secs,
             )?);
         }
+
+        // Prune expired Level 2 journal commit directories while leaving
+        // `<records>/resume-audit.tsv` strictly untouched (`X-36` x `R-9a`).
+        let journal_gc = super::journal::gc_journals(&self.records, options.now, max_age_secs)?;
+        report.evicted_journal_dirs = journal_gc.evicted_dirs;
+        report.journal_freed_bytes = journal_gc.freed_bytes;
 
         Ok(report)
     }
@@ -2146,5 +2156,100 @@ crates/goodfetch-engine/tests/snapshots/b.snap\n"
                 "verify_green_evidence must refuse {label}-bearing empty suite, got: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn gc_prunes_expired_journal_dirs_removes_empty_host_dirs_and_preserves_resume_audit() {
+        use crate::gate::journal::{
+            AttemptOutcomeSource, AttemptSideFragments, JOURNALS_DIR, JournalKey, JournalRunner,
+            JournalStore, RESUME_AUDIT_FILE, RecordAttemptInput, ResumeAuditEntry,
+            append_resume_audit,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let records = tmp.path().join("records");
+        let store = SubblockStore::new(records.clone());
+        let jstore = JournalStore::new(records.clone());
+        let key = test_key();
+        let xml_path = tmp.path().join("ok.xml");
+        std::fs::write(
+            &xml_path,
+            r#"<testsuites tests="1" failures="0"><testsuite name="crate::it" tests="1" failures="0"><testcase classname="crate::it" name="ok" time="0.01"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+
+        let old_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fresh_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mk_id = |head, host, sub| {
+            JournalKey::new(head, host, "t2-suite", SubblockId::parse(sub).unwrap()).unwrap()
+        };
+        let old_id = mk_id(old_head, HOST, "nextest:crate-old");
+        let fresh_id = mk_id(fresh_head, HOST, "nextest:crate-fresh");
+        let other_old_id = mk_id(
+            old_head,
+            "other-host-fingerprint-0123456789",
+            "nextest:crate-other",
+        );
+
+        for (id, ckey, at) in [
+            (&old_id, content_key('1'), NOW - 49 * 3600),
+            (&fresh_id, content_key('2'), NOW - 10 * 3600),
+            (&other_old_id, content_key('3'), NOW - 60 * 3600),
+        ] {
+            let input = RecordAttemptInput {
+                id,
+                content_key: &ckey,
+                tree: TREE,
+                order_seed: None,
+                runner: JournalRunner::Nextest,
+                exit_status: 0,
+                interrupted: false,
+                source: AttemptOutcomeSource::JunitFile(&xml_path),
+                side_fragments: AttemptSideFragments::default(),
+                at,
+            };
+            jstore.record_attempt(&key, &input).unwrap();
+        }
+
+        append_resume_audit(
+            &records,
+            &key,
+            &[ResumeAuditEntry {
+                head: old_head.to_owned(),
+                host: HOST.to_owned(),
+                step: "t2-suite".to_owned(),
+                subblock_id: "nextest:crate-old".to_owned(),
+                runner: JournalRunner::Nextest,
+                test_id: "crate::it ok".to_owned(),
+                content_key: content_key('1').as_str().to_owned(),
+                prev_attempt: 1,
+                curr_attempt: 2,
+                at: NOW - 72 * 3600,
+            }],
+        )
+        .unwrap();
+        let audit_before = std::fs::read_to_string(records.join(RESUME_AUDIT_FILE)).unwrap();
+
+        let opts = GcOptions {
+            max_age_hours: 48,
+            max_bytes: u64::MAX,
+            now: NOW,
+        };
+        let report = store.gc(Some(&key), opts).unwrap();
+        assert_eq!(report.evicted_journal_dirs, 2);
+        assert!(report.journal_freed_bytes > 0);
+        assert!(!jstore.journal_path(&old_id).parent().unwrap().exists());
+        assert!(jstore.journal_path(&fresh_id).is_file());
+        assert!(
+            !records
+                .join(JOURNALS_DIR)
+                .join(&other_old_id.host_tag)
+                .exists()
+        );
+        assert_eq!(
+            audit_before,
+            std::fs::read_to_string(records.join(RESUME_AUDIT_FILE)).unwrap(),
+            "resume-audit.tsv must never be truncated or deleted by 48h journal GC"
+        );
     }
 }

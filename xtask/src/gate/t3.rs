@@ -36,7 +36,7 @@ use super::runs::Key;
 use super::store_fs::{collect_regular_files_checked, current_unix_secs, ensure_real_dir};
 use super::subblock_cache::{
     LookupOutcome, MaterializeTarget, RecordInput, SideFragments, SubblockCachePolicy,
-    SubblockStore,
+    SubblockStore, clamp_reused_at,
 };
 use super::subblock_exec;
 use super::subblock_key::{
@@ -1232,7 +1232,7 @@ fn plan_single_subblock(
     if let Some(runner) = journal_runner_of(spec) {
         let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
         if let JournalLoad::Valid(journal) =
-            l2_store.load_for_content_key(key, &jkey, &computed.content_key, order_seed)
+            l2_store.load_for_content_key(key, &jkey, &computed.content_key, order_seed, now)
         {
             let latest = journal.latest_outcomes();
             let last_clean = journal
@@ -1710,7 +1710,17 @@ fn record_one_crate_nextest(
             }
             std::fs::copy(&merge_report.merged_junit_path, &merged_dst)?;
         }
-        if report.l1_promotion_allowed && merge_report.l1_promotion_allowed {
+        if report.l1_promotion_allowed
+            && merge_report.l1_promotion_allowed
+            && !resume_audit_blocks_l1(
+                l2_store,
+                key,
+                head,
+                &computed.subblock_id,
+                &computed.content_key,
+            )?
+        {
+            let promoted_at = clamp_reused_at([merge_report.earliest_at], now);
             l1_store.record(
                 key,
                 &RecordInput {
@@ -1720,7 +1730,7 @@ fn record_one_crate_nextest(
                     host: host_fp,
                     origin: head,
                     tree,
-                    at: now,
+                    at: promoted_at,
                     by: Layer::Merge,
                     policy,
                     evidence_dir: Some(merged_stage.path()),
@@ -1733,18 +1743,41 @@ fn record_one_crate_nextest(
     Ok((l1_recorded, 1, report.fail_to_pass.len()))
 }
 
+fn resume_audit_blocks_l1(
+    l2_store: &JournalStore,
+    key: &Key,
+    head: &str,
+    subblock_id: &super::subblock_key::SubblockId,
+    content_key: &super::subblock_key::ContentKey,
+) -> Result<bool> {
+    let audit_entries = super::journal::read_resume_audit(l2_store.records_dir(), key)?;
+    Ok(subblock_exec::audit_entries_block_subblock(
+        &audit_entries,
+        head,
+        T3_STEP_NAME,
+        subblock_id,
+        content_key,
+    ))
+}
+
 fn l2_journal_blocks_l1(
     l2_store: &JournalStore,
     key: &Key,
     jkey: &JournalKey,
     content_key: &super::subblock_key::ContentKey,
     order_seed: Option<&str>,
-) -> bool {
-    match l2_store.load_for_content_key(key, jkey, content_key, order_seed) {
-        JournalLoad::Missing | JournalLoad::Stale(_) => false,
-        JournalLoad::Valid(journal) => !journal.allows_l1_promotion(),
-        JournalLoad::Invalid(_) => true,
+    now: u64,
+) -> Result<bool> {
+    if resume_audit_blocks_l1(l2_store, key, &jkey.head, &jkey.subblock_id, content_key)? {
+        return Ok(true);
     }
+    Ok(
+        match l2_store.load_for_content_key(key, jkey, content_key, order_seed, now) {
+            JournalLoad::Missing | JournalLoad::Stale(_) => false,
+            JournalLoad::Valid(journal) => !journal.allows_l1_promotion(),
+            JournalLoad::Invalid(_) => true,
+        },
+    )
 }
 
 fn combine_junit_docs(runner: &str, docs: &[String]) -> Result<String> {
@@ -1880,7 +1913,7 @@ fn record_crate_nextest_phase(
             && !split.any_input_suite_failure
         {
             let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
-            if l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed) {
+            if l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed, now)? {
                 continue;
             }
             let empty_stage = tempfile::tempdir().context("creating zero-test evidence dir")?;
@@ -1982,6 +2015,7 @@ fn split_all_runner_junits(
 )]
 fn record_l1_stage_entry(
     l1_store: &SubblockStore,
+    l2_store: &JournalStore,
     key: &Key,
     computed: &super::subblock_key::ComputedSubblockKey,
     host_fp: &str,
@@ -1991,6 +2025,15 @@ fn record_l1_stage_entry(
     policy: SubblockCachePolicy,
     runner_entries: &[(String, Vec<PathBuf>)],
 ) -> Result<usize> {
+    if resume_audit_blocks_l1(
+        l2_store,
+        key,
+        head,
+        &computed.subblock_id,
+        &computed.content_key,
+    )? {
+        return Ok(0);
+    }
     let stage = tempfile::tempdir().context("creating T3 phase evidence dir")?;
     write_manifest_evidence_dir(
         stage.path(),
@@ -2085,8 +2128,18 @@ fn record_non_crate_package_spec(
         }
         let l1_recorded = if pkg_exit == 0 && !args.interrupted && report.l1_promotion_allowed {
             let entries = [(runner.as_str().to_owned(), vec![pkg_xml_path])];
+            let promoted_at = clamp_reused_at([report.earliest_at], now);
             record_l1_stage_entry(
-                l1_store, key, computed, host_fp, head, tree, now, policy, &entries,
+                l1_store,
+                l2_store,
+                key,
+                computed,
+                host_fp,
+                head,
+                tree,
+                promoted_at,
+                policy,
+                &entries,
             )?
         } else {
             0
@@ -2097,10 +2150,11 @@ fn record_non_crate_package_spec(
         && !args.interrupted
         && parsed_runner
         && !runner_has_unowned_failure
-        && !l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed)
+        && !l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed, now)?
     {
         let l1 = record_l1_stage_entry(
             l1_store,
+            l2_store,
             key,
             computed,
             host_fp,
@@ -2138,6 +2192,7 @@ fn record_whole_runner_spec(
     let mut allow_l1 = args.exit_status == 0 && !args.interrupted;
     let mut l2_count = 0_usize;
     let mut ftp_count = 0_usize;
+    let mut promoted_at = now;
     if let Some(runner) = matching_runner
         && !runner_xmls.is_empty()
     {
@@ -2191,6 +2246,7 @@ fn record_whole_runner_spec(
         )?;
         l2_count = 1;
         ftp_count = report.fail_to_pass.len();
+        promoted_at = clamp_reused_at([report.earliest_at], now);
         if !report.l1_promotion_allowed {
             allow_l1 = false;
             if let Some(dir) = junit_dir {
@@ -2203,6 +2259,11 @@ fn record_whole_runner_spec(
                 )?;
             }
         }
+    } else if allow_l1 {
+        let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
+        if l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed, now)? {
+            allow_l1 = false;
+        }
     }
     let l1_count = if allow_l1 {
         let runner_entries: Vec<(String, Vec<PathBuf>)> = match matching_runner {
@@ -2213,12 +2274,13 @@ fn record_whole_runner_spec(
         };
         record_l1_stage_entry(
             l1_store,
+            l2_store,
             key,
             computed,
             host_fp,
             head,
             tree,
-            now,
+            promoted_at,
             policy,
             &runner_entries,
         )?
@@ -3288,5 +3350,369 @@ mod tests {
             JournalKey::new(head, host_fp, T3_STEP_NAME, computed_whole.subblock_id).unwrap();
         let j = l2_store.read_strict(&key, &jkey).unwrap();
         assert_ne!(j.attempts[0].exit_status, 0);
+    }
+
+    fn test_computed_key(id: &str, ch: char) -> crate::gate::subblock_key::ComputedSubblockKey {
+        use crate::gate::subblock_key::{ComputedSubblockKey, ContentKey, SubblockId};
+        ComputedSubblockKey {
+            subblock_id: SubblockId::parse(id).expect("id"),
+            content_key: ContentKey::parse(&ch.to_string().repeat(64)).expect("ck"),
+            pinned_to_tree: false,
+            pin_reason: None,
+        }
+    }
+
+    fn seed_t3_resume_audit_entries(
+        records: &Path,
+        key: &Key,
+        head: &str,
+        host_fp: &str,
+        entries: &[(
+            &crate::gate::subblock_key::ComputedSubblockKey,
+            JournalRunner,
+            &str,
+        )],
+    ) {
+        use crate::gate::journal::{ResumeAuditEntry, append_resume_audit};
+        let rows: Vec<ResumeAuditEntry> = entries
+            .iter()
+            .map(|(computed, runner, test_id)| ResumeAuditEntry {
+                head: head.to_owned(),
+                host: host_fp.to_owned(),
+                step: T3_STEP_NAME.to_owned(),
+                subblock_id: computed.subblock_id.as_str().to_owned(),
+                runner: *runner,
+                test_id: (*test_id).to_owned(),
+                content_key: computed.content_key.as_str().to_owned(),
+                prev_attempt: 1,
+                curr_attempt: 2,
+                at: 1_800_000_000,
+            })
+            .collect();
+        append_resume_audit(records, key, &rows).expect("append resume audit");
+    }
+
+    #[test]
+    fn t3_resume_audit_blocks_nextest_l1_after_journal_gc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let pass_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
+        let pass_xml = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="ok" time="0.01"/></testsuite></testsuites>"#;
+
+        let nx = test_computed_key("t3-nextest:crate-a", '1');
+        let nx_bin = test_computed_key("t3-nextest:crate-a::it", '2');
+        seed_t3_resume_audit_entries(
+            &records,
+            &key,
+            head,
+            host_fp,
+            &[(&nx, JournalRunner::Nextest, "crate-a::it ok")],
+        );
+        let _ = std::fs::remove_dir_all(records.join(crate::gate::journal::JOURNALS_DIR));
+
+        let (l1_nx, l2_nx, _) = record_one_crate_nextest(
+            "crate-a",
+            pass_xml,
+            &nx,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &pass_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_100,
+            Some(&junit_dir),
+        )
+        .unwrap();
+        assert_eq!((l1_nx, l2_nx), (0, 1));
+
+        let bin_jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, nx_bin.subblock_id).unwrap();
+        assert!(
+            l2_journal_blocks_l1(
+                &l2_store,
+                &key,
+                &bin_jkey,
+                &nx_bin.content_key,
+                None,
+                1_800_000_100
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn t3_resume_audit_blocks_non_crate_and_whole_runner_l1_after_journal_gc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let pass_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
+        let pass_xml = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="ok" time="0.01"/></testsuite></testsuites>"#;
+
+        let pkg = test_computed_key("t3-vitest:sdks/typescript", '3');
+        let whole = test_computed_key("t3-journeys:playwright", '4');
+        seed_t3_resume_audit_entries(
+            &records,
+            &key,
+            head,
+            host_fp,
+            &[
+                (
+                    &pkg,
+                    JournalRunner::Vitest,
+                    "sdks/typescript/a.test.ts > ok",
+                ),
+                (&whole, JournalRunner::Playwright, "journey.spec.ts > ok"),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(records.join(crate::gate::journal::JOURNALS_DIR));
+
+        let pkg_docs = vec![pass_xml.to_owned()];
+        for xmls in [Some(&pkg_docs), None] {
+            let (l1_pkg, _, _) = record_non_crate_package_spec(
+                JournalRunner::Vitest,
+                xmls,
+                true,
+                true,
+                false,
+                &pkg,
+                &key,
+                &l1_store,
+                &l2_store,
+                policy,
+                &pass_args,
+                head,
+                tree,
+                host_fp,
+                None,
+                1_800_000_100,
+                Some(&junit_dir),
+            )
+            .unwrap();
+            assert_eq!(l1_pkg, 0);
+        }
+
+        let whole_xml_path = dir.path().join("playwright.xml");
+        std::fs::write(&whole_xml_path, pass_xml).unwrap();
+        for (runner, xmls) in [
+            (Some(JournalRunner::Playwright), vec![whole_xml_path]),
+            (None, Vec::new()),
+        ] {
+            let (l1_w, _, _) = record_whole_runner_spec(
+                runner,
+                xmls,
+                &whole,
+                &key,
+                &l1_store,
+                &l2_store,
+                policy,
+                &pass_args,
+                head,
+                tree,
+                host_fp,
+                None,
+                1_800_000_100,
+                Some(&junit_dir),
+            )
+            .unwrap();
+            assert_eq!(l1_w, 0);
+        }
+    }
+
+    #[test]
+    fn t3_tampered_resume_audit_fails_closed_across_all_l1_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::create_dir_all(&junit_dir).unwrap();
+        std::fs::write(
+            records.join(crate::gate::journal::RESUME_AUDIT_FILE),
+            "tampered\tline\n",
+        )
+        .unwrap();
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let pass_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
+        let pass_xml = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="ok" time="0.01"/></testsuite></testsuites>"#;
+
+        let nx = test_computed_key("t3-nextest:crate-a", '1');
+        let pkg = test_computed_key("t3-vitest:sdks/typescript", '3');
+        let whole = test_computed_key("t3-journeys:playwright", '4');
+        let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, nx.subblock_id.clone()).unwrap();
+        let pkg_docs = vec![pass_xml.to_owned()];
+        let whole_xml = dir.path().join("playwright.xml");
+        std::fs::write(&whole_xml, pass_xml).unwrap();
+
+        assert!(
+            record_one_crate_nextest(
+                "crate-a",
+                pass_xml,
+                &nx,
+                &key,
+                &l1_store,
+                &l2_store,
+                policy,
+                &pass_args,
+                head,
+                tree,
+                host_fp,
+                None,
+                1_800_000_200,
+                Some(&junit_dir),
+            )
+            .is_err()
+        );
+        assert!(
+            l2_journal_blocks_l1(&l2_store, &key, &jkey, &nx.content_key, None, 1_800_000_200)
+                .is_err()
+        );
+        assert!(
+            record_non_crate_package_spec(
+                JournalRunner::Vitest,
+                Some(&pkg_docs),
+                true,
+                true,
+                false,
+                &pkg,
+                &key,
+                &l1_store,
+                &l2_store,
+                policy,
+                &pass_args,
+                head,
+                tree,
+                host_fp,
+                None,
+                1_800_000_200,
+                Some(&junit_dir),
+            )
+            .is_err()
+        );
+        assert!(
+            record_whole_runner_spec(
+                Some(JournalRunner::Playwright),
+                vec![whole_xml],
+                &whole,
+                &key,
+                &l1_store,
+                &l2_store,
+                policy,
+                &pass_args,
+                head,
+                tree,
+                host_fp,
+                None,
+                1_800_000_200,
+                Some(&junit_dir),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn t3_l2_resumed_promotion_clamps_l1_timestamp_to_earliest_attempt() {
+        use crate::gate::subblock_key::{ComputedSubblockKey, ContentKey, SubblockId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let t0 = 1_800_000_000_u64;
+        let t1 = t0 + 3600;
+
+        let mut interrupted_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 143);
+        interrupted_args.interrupted = true;
+        let pass_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
+
+        let xml_a = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="t_a" time="0.01"/></testsuite></testsuites>"#;
+        let xml_b = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="t_b" time="0.01"/></testsuite></testsuites>"#;
+
+        let computed = ComputedSubblockKey {
+            subblock_id: SubblockId::parse("t3-nextest:crate-a").expect("id"),
+            content_key: ContentKey::parse(&"8".repeat(64)).expect("ck"),
+            pinned_to_tree: false,
+            pin_reason: None,
+        };
+        let (l1_first, _, _) = record_one_crate_nextest(
+            "crate-a",
+            xml_a,
+            &computed,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &interrupted_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            t0,
+            Some(&junit_dir),
+        )
+        .expect("interrupted attempt 1");
+        assert_eq!(l1_first, 0);
+
+        let (l1_second, _, _) = record_one_crate_nextest(
+            "crate-a",
+            xml_b,
+            &computed,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &pass_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            t1,
+            Some(&junit_dir),
+        )
+        .expect("resumed attempt 2");
+        assert_eq!(l1_second, 1);
+
+        let entries = l1_store.read_ledger(&key).expect("read L1 ledger");
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].at <= t0,
+            "promoted L1 entry must clamp timestamp <= t0 ({t0}), got {}",
+            entries[0].at
+        );
     }
 }

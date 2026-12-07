@@ -1666,6 +1666,7 @@ impl ProcessStepExecutor {
             match session.plan_l2_rustdoc(step_name, suite, nextest_profile, krate) {
                 Ok(L2Plan::Complete {
                     l1_promotion_allowed,
+                    earliest_at,
                     ..
                 }) => {
                     self.emit_line(
@@ -1676,6 +1677,11 @@ impl ProcessStepExecutor {
                     );
                     if l1_promotion_allowed {
                         l1_state.ran_rustdoc_crates.push(krate.clone());
+                        l1_state
+                            .reused_rustdoc_ats
+                            .entry(krate.clone())
+                            .and_modify(|ts| *ts = (*ts).min(earliest_at))
+                            .or_insert(earliest_at);
                     }
                 }
                 Ok(L2Plan::Resume(plan)) => {
@@ -1726,6 +1732,7 @@ impl ProcessStepExecutor {
         };
         let mut crate_failed = false;
         let mut l1_allowed = true;
+        let mut earliest_at: Option<u64> = None;
         for (idx, extra) in invocations.iter().enumerate() {
             if self.interrupted() {
                 break;
@@ -1761,9 +1768,11 @@ impl ProcessStepExecutor {
                     interrupted,
                     SubblockSession::current_unix_secs(),
                 )
-                && !rep.l1_promotion_allowed
             {
-                l1_allowed = false;
+                earliest_at = Some(earliest_at.map_or(rep.earliest_at, |t| t.min(rep.earliest_at)));
+                if !rep.l1_promotion_allowed {
+                    l1_allowed = false;
+                }
             }
             if interrupted {
                 return Ok(true);
@@ -1792,6 +1801,13 @@ impl ProcessStepExecutor {
         }
         if !crate_failed && l1_allowed {
             l1_state.ran_rustdoc_crates.push(krate.to_owned());
+            if let Some(at) = earliest_at {
+                l1_state
+                    .reused_rustdoc_ats
+                    .entry(krate.to_owned())
+                    .and_modify(|ts| *ts = (*ts).min(at))
+                    .or_insert(at);
+            }
         }
         Ok(true)
     }
@@ -2298,6 +2314,7 @@ impl ProcessStepExecutor {
                 only_binaries: BTreeMap::new(),
                 ev_dir: ev_rel,
                 refs_file: refs_out,
+                reused_at: Some(merge_report.earliest_at),
             });
         }
         Ok(())
@@ -2564,6 +2581,7 @@ impl ProcessStepExecutor {
                 only_binaries: BTreeMap::new(),
                 ev_dir: merged_ev_rel.clone(),
                 refs_file: refs_out,
+                reused_at: Some(merge_report.earliest_at),
             });
         }
         self.record_chunk_outcome(
@@ -3848,6 +3866,7 @@ impl ProcessStepExecutor {
                     only_binaries: BTreeMap::new(),
                     ev_dir: ev_rel,
                     refs_file: None,
+                    reused_at: None,
                 });
             }
         }
@@ -4034,6 +4053,7 @@ impl ProcessStepExecutor {
                 only_binaries,
                 ev_dir: chunk_ev_dir.to_owned(),
                 refs_file,
+                reused_at: None,
             });
         }
     }
@@ -4665,12 +4685,17 @@ struct RanNextestChunk {
     only_binaries: BTreeMap<String, BTreeSet<String>>,
     ev_dir: String,
     refs_file: Option<PathBuf>,
+    /// Earliest contributing timestamp from an L2 journal promotion (`X-36`),
+    /// clamped via `clamp_reused_at` so L2 -> L1 promotion never resets `MAX_AGE`.
+    reused_at: Option<u64>,
 }
 
 struct RanNonRustUnit {
     runner: Runner,
     packages: Option<Vec<String>>,
     ev_dir: String,
+    /// Earliest contributing timestamp from an L2 journal promotion (`X-36`).
+    reused_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -4681,6 +4706,7 @@ struct SuiteL1State {
     partial_crate_binaries: BTreeMap<String, Vec<String>>,
     ran_nextest_chunks: Vec<RanNextestChunk>,
     ran_rustdoc_crates: Vec<String>,
+    reused_rustdoc_ats: BTreeMap<String, u64>,
     ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
 }
 
@@ -4725,7 +4751,10 @@ struct NonRustSubExecutor {
 enum NonRustL1Record {
     Skip,
     Scope,
-    Explicit(Option<Vec<String>>),
+    Explicit {
+        packages: Option<Vec<String>>,
+        reused_at: Option<u64>,
+    },
 }
 
 impl NonRustSubExecutor {
@@ -4810,16 +4839,20 @@ impl NonRustSubExecutor {
         {
             let packages_opt = match l1_record {
                 NonRustL1Record::Skip => None,
-                NonRustL1Record::Scope => Some(self.scope_packages_for(runner)),
-                NonRustL1Record::Explicit(explicit) => Some(explicit),
+                NonRustL1Record::Scope => Some((self.scope_packages_for(runner), None)),
+                NonRustL1Record::Explicit {
+                    packages,
+                    reused_at,
+                } => Some((packages, reused_at)),
             };
-            if let Some(packages) = packages_opt
+            if let Some((packages, reused_at)) = packages_opt
                 && let Ok(mut guard) = self.ran_non_rust.lock()
             {
                 guard.push(RanNonRustUnit {
                     runner,
                     packages,
                     ev_dir: dir.to_owned(),
+                    reused_at,
                 });
             }
         }
@@ -5123,6 +5156,7 @@ impl NonRustSubExecutor {
                 runner,
                 packages: Some(vec![pkg_opt.unwrap_or_else(|| "::unowned".to_owned())]),
                 ev_dir: ev_rel,
+                reused_at: Some(report.earliest_at),
             });
         }
         Ok(())
@@ -5299,7 +5333,10 @@ impl NonRustSubExecutor {
             1
         };
         let l1_record = if report.l1_promotion_allowed && !did_isolated_retry {
-            NonRustL1Record::Explicit(Some(vec![pkg_opt.unwrap_or("::unowned").to_owned()]))
+            NonRustL1Record::Explicit {
+                packages: Some(vec![pkg_opt.unwrap_or("::unowned").to_owned()]),
+                reused_at: Some(report.earliest_at),
+            }
         } else {
             NonRustL1Record::Skip
         };
@@ -5623,12 +5660,15 @@ impl NonRustSubExecutor {
             let l1_record = if sibling.had_failure {
                 NonRustL1Record::Skip
             } else {
-                NonRustL1Record::Explicit(Some(vec![
-                    sibling
-                        .package
-                        .clone()
-                        .unwrap_or_else(|| "::unowned".to_owned()),
-                ]))
+                NonRustL1Record::Explicit {
+                    packages: Some(vec![
+                        sibling
+                            .package
+                            .clone()
+                            .unwrap_or_else(|| "::unowned".to_owned()),
+                    ]),
+                    reused_at: None,
+                }
             };
             let sib_res = self.finalize_unit(
                 request,
@@ -5891,7 +5931,10 @@ impl NonRustSubExecutor {
             junit_abs,
             raw_status,
             elapsed,
-            NonRustL1Record::Explicit(pkg_slice),
+            NonRustL1Record::Explicit {
+                packages: pkg_slice,
+                reused_at: None,
+            },
         )
         .map(Some)
     }
@@ -6996,6 +7039,7 @@ impl ProcessStepExecutor {
         let records_opt = (step_name == "pre-merge" && test_records_dir.is_dir())
             .then_some(test_records_dir.as_path());
         for chunk in &l1_state.ran_nextest_chunks {
+            let chunk_at = super::subblock_cache::clamp_reused_at(chunk.reused_at, now);
             if let Err(err) = session.record_passing_nextest_chunk(
                 step_name,
                 suite,
@@ -7005,39 +7049,44 @@ impl ProcessStepExecutor {
                 &self.root.join(&chunk.ev_dir),
                 chunk.refs_file.as_deref(),
                 records_opt,
-                now,
+                chunk_at,
             ) {
                 output::error(&format!(
                     "warning: failed recording Level 1 nextest sub-blocks for {step_name}: {err:#}"
                 ));
             }
         }
-        if !state.doctests_failed
-            && state.overall == 0
-            && !l1_state.ran_rustdoc_crates.is_empty()
-            && let Err(err) = session.record_passing_rustdoc_crates(
-                step_name,
-                suite,
-                nextest_profile,
-                &l1_state.ran_rustdoc_crates,
-                paths.docs_counts_dir,
-                now,
-            )
-        {
-            output::error(&format!(
-                "warning: failed recording Level 1 rustdoc sub-blocks for {step_name}: {err:#}"
-            ));
+        if !state.doctests_failed && state.overall == 0 && !l1_state.ran_rustdoc_crates.is_empty() {
+            for krate in &l1_state.ran_rustdoc_crates {
+                let crate_at = super::subblock_cache::clamp_reused_at(
+                    l1_state.reused_rustdoc_ats.get(krate).copied(),
+                    now,
+                );
+                if let Err(err) = session.record_passing_rustdoc_crates(
+                    step_name,
+                    suite,
+                    nextest_profile,
+                    std::slice::from_ref(krate),
+                    paths.docs_counts_dir,
+                    crate_at,
+                ) {
+                    output::error(&format!(
+                        "warning: failed recording Level 1 rustdoc sub-blocks for {step_name}: {err:#}"
+                    ));
+                }
+            }
         }
         let non_rust_units = l1_state
             .ran_non_rust
             .lock()
             .map(|g| {
                 g.iter()
-                    .map(|u| (u.runner, u.packages.clone(), u.ev_dir.clone()))
+                    .map(|u| (u.runner, u.packages.clone(), u.ev_dir.clone(), u.reused_at))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        for (runner, packages, ev_dir) in non_rust_units {
+        for (runner, packages, ev_dir, reused_at) in non_rust_units {
+            let unit_at = super::subblock_cache::clamp_reused_at(reused_at, now);
             if let Err(err) = session.record_passing_non_rust(
                 step_name,
                 suite,
@@ -7047,7 +7096,7 @@ impl ProcessStepExecutor {
                 Some(docs_site_prebuilt),
                 &self.root.join(&ev_dir),
                 paths.docs_counts_dir,
-                now,
+                unit_at,
             ) {
                 output::error(&format!(
                     "warning: failed recording Level 1 {} sub-blocks for {step_name}: {err:#}",

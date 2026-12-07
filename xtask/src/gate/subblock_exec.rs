@@ -262,6 +262,7 @@ pub(super) enum L2Plan {
         jkey: JournalKey,
         content_key: ContentKey,
         l1_promotion_allowed: bool,
+        earliest_at: u64,
     },
     Resume(Box<L2ResumePlan>),
 }
@@ -1103,10 +1104,13 @@ impl SubblockSession {
         let computed = compute_subblock_key_detailed(&self.key_context(), spec)?;
         let jkey = JournalKey::new(&self.head, &self.host, &spec.step, computed.subblock_id)?;
         let seed = self.journal_order_seed(spec.suite, runner);
-        match self
-            .journal_store
-            .load_for_content_key(&self.key, &jkey, &computed.content_key, seed)
-        {
+        match self.journal_store.load_for_content_key(
+            &self.key,
+            &jkey,
+            &computed.content_key,
+            seed,
+            Self::current_unix_secs(),
+        ) {
             JournalLoad::Valid(journal) => Ok(Some((jkey, computed.content_key, journal))),
             JournalLoad::Missing | JournalLoad::Stale(_) | JournalLoad::Invalid(_) => Ok(None),
         }
@@ -1246,6 +1250,7 @@ impl SubblockSession {
                 jkey,
                 content_key,
                 l1_promotion_allowed: prior.allows_l1_promotion(),
+                earliest_at: prior.earliest_at(),
             });
         }
         if !sets.unexpected_failed.is_empty()
@@ -1730,6 +1735,7 @@ impl SubblockSession {
                 jkey,
                 content_key,
                 l1_promotion_allowed: prior.allows_l1_promotion(),
+                earliest_at: prior.earliest_at(),
             });
         }
         if !sets.unexpected_failed.is_empty()
@@ -2132,10 +2138,13 @@ impl SubblockSession {
             return Ok(None);
         };
         let seed = self.journal_order_seed(spec.suite, runner);
-        let JournalLoad::Valid(journal) =
-            self.journal_store
-                .load_for_content_key(&self.key, jkey, content_key, seed)
-        else {
+        let JournalLoad::Valid(journal) = self.journal_store.load_for_content_key(
+            &self.key,
+            jkey,
+            content_key,
+            seed,
+            Self::current_unix_secs(),
+        ) else {
             return Ok(None);
         };
         let mut failed = Vec::new();
@@ -2458,7 +2467,7 @@ fn fail_to_pass_subblock_matches(
     false
 }
 
-fn audit_entries_block_subblock(
+pub(super) fn audit_entries_block_subblock(
     audit_entries: &[journal::ResumeAuditEntry],
     head: &str,
     step: &str,

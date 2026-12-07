@@ -678,7 +678,7 @@ fn assert_composed_waits_and_has_not(page: &mut OnTask) {
 
 fn assert_composed_prevalidation_and_regex(page: &mut OnTask) {
     // F3: Playwright `>>` chains fail with `selector_invalid` (ADR 0085) and
-    // unparseable nested CSS fails immediately with `invalid_params` even when
+    // unparsable nested CSS fails immediately with `invalid_params` even when
     // current is empty or an earlier filter predicate short-circuits.
     for (bad_selector, expected_code) in [
         ("div >> span", "selector_invalid"),

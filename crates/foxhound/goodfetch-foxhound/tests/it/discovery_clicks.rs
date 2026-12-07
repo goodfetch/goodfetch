@@ -409,7 +409,7 @@ fn forced_http_tier_refuses_discovery_clicks_with_browser_required() {
 /// and `crawl_request.enqueue_links_by_clicking_elements` all honor composed
 /// `locator.steps` instead of silently falling back to the root selector, and
 /// reject Playwright `>>` chains with `selector_invalid` (ADR 0085) and
-/// unparseable nested CSS selectors with `invalid_params` (#2329).
+/// unparsable nested CSS selectors with `invalid_params` (#2329).
 ///
 /// Covers: operation:crawl_request.links, operation:crawl_request.enqueue_links, operation:crawl_request.enqueue_links_by_clicking_elements
 fn call_composed_link_ops(

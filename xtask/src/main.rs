@@ -14,6 +14,7 @@
 mod acceptance;
 mod advisories;
 mod affected;
+mod agents_drift;
 mod all_green;
 mod allure;
 mod api_baseline;
@@ -32,6 +33,7 @@ mod clients;
 mod codegen;
 mod commit_messages;
 mod compat;
+mod container_rm;
 mod containment;
 mod counts;
 mod dco;
@@ -157,6 +159,10 @@ enum Command {
     /// Prints which jobs of the pull-request tier a change needs and what
     /// each test runner selects, as `key=value` lines (ADRs 0032 and 0061).
     Affected(affected::Arguments),
+    /// Fails on stale `just` recipe references, broken local Markdown links,
+    /// or missing `.agents/skills/` pointers in repository agent instructions
+    /// (`AGENTS.md` and `docs/agents/*.md`; spec #4542 / #4547).
+    AgentsDrift,
     /// The "all green" check: every needed job succeeded, and no earlier
     /// attempt of the run had a failed test step (ADR 0064).
     AllGreen(all_green::Arguments),
@@ -235,6 +241,9 @@ enum Command {
     /// Fails unless every generated contract of Collie's is in Foxhound's,
     /// unchanged (ADR 0094).
     Containment,
+    /// Fails on any Rust container `rm` invocation that omits `--volumes` or
+    /// `-v`, preventing anonymous Podman volume leaks (spec #4542 / #4543).
+    ContainerRm,
     /// The Counted work of each row of the Quality register, on its
     /// benchmark, against its limit (ADR 0140).
     Counts(counts::Arguments),
@@ -850,6 +859,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
     match command {
         Command::Advisories { command } => advisories::run(&command, environment),
         Command::Affected(arguments) => affected::run(arguments, environment),
+        Command::AgentsDrift => Ok(check::report(&agents_drift::check(root)?)),
         Command::AllGreen(arguments) => all_green::run(&arguments, environment),
         Command::ApiCheck => api_check::run(root),
         Command::Artifacts { command } => artifacts::run(&command, environment),
@@ -880,6 +890,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::FloorGuard { base, head } => floor_guard::run(root, &base, &head),
         Command::Compat { command } => compat::run(command, environment),
         Command::Containment => Ok(check::report(&containment::check(root)?)),
+        Command::ContainerRm => Ok(check::report(&container_rm::check(root)?)),
         Command::Counts(arguments) => counts::run(&arguments, environment),
         Command::Dco {
             base,

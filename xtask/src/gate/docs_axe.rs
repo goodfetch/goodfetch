@@ -56,11 +56,20 @@ pub(crate) const DEFAULT_BUILD_DIR: &str = "target/docs-site/build";
 /// Shared signed content-keyed ledger file inside the gate records directory.
 const LEDGER_FILE: &str = "docs-axe.tsv";
 
+/// Companion advisory `flock` file serializing reads, appends, and compaction
+/// of `docs-axe.tsv` (`X-37`, `#4530`).
+const LEDGER_LOCK_FILE: &str = "docs-axe.tsv.lock";
+
 /// HMAC-SHA256 signing domain for `docs-axe.tsv` lines.
 const LEDGER_DOMAIN: &str = "docs-axe-v1";
 
-/// Domain separator for whole-site content key hashing.
-const CONTENT_KEY_DOMAIN: &[u8] = b"goodfetch-docs-axe-site-v1\n";
+/// Domain separator for whole-site content key hashing (`v2` bumps past
+/// pre-directory-hashing `v1` keys, `X-14`, `#4530`).
+const CONTENT_KEY_DOMAIN: &[u8] = b"goodfetch-docs-axe-site-v2\n";
+
+/// Domain separator for accessibility audit configuration digest hashing (`v2`
+/// bumps past pre-directory-hashing `v1` keys, `X-14`, `#4530`).
+const AUDIT_CONFIG_DOMAIN: &[u8] = b"goodfetch-docs-axe-config-v2\n";
 
 /// Kind tag for whole-site accessibility entries in `docs-axe.tsv`.
 const SITE_KIND: &str = "site";
@@ -73,22 +82,27 @@ const PAGE_KIND: &str = "page";
 /// `goodfetch-docs-axe-pass\t<light|dark>\t<canonical_page_id>`.
 pub(crate) const PAGE_PASS_MARKER: &str = "goodfetch-docs-axe-pass";
 
-/// Workspace files that pin Playwright, Chromium, `axe-core`, and
-/// `@axe-core/playwright` versions, axe tags, or the docs-site accessibility
-/// harness and helper modules.
-const AUDIT_INPUT_FILES: [&str; 11] = [
+/// Explicit workspace root/config files that pin Playwright, Chromium,
+/// `axe-core`, `@axe-core/playwright`, or docs-site versioning rules. Local
+/// TypeScript harness and helper modules under `website/tests/` and
+/// `test-support/typescript/src/` are hashed recursively via
+/// [`AUDIT_INPUT_DIRS`] (`X-14`, `#4530`).
+const AUDIT_INPUT_FILES: [&str; 7] = [
     "pnpm-workspace.yaml",
     "test-support/typescript/package.json",
     "ci/visual/image.toml",
     concat!(crate::products::collie_folder!(), "/src/pins.json"),
-    "test-support/typescript/src/accessibility.ts",
-    "test-support/typescript/src/playwright.ts",
-    "website/tests/pages.spec.ts",
-    "website/tests/pages-axe.spec.ts",
-    "website/tests/sitemap-sweep.ts",
-    "website/tests/site.ts",
     "playwright.config.ts",
+    "website/src/versions.ts",
+    "website/versions.json",
 ];
+
+/// Workspace directories recursively hashed (in deterministic sorted path
+/// order) into the docs-site accessibility audit configuration digest (`X-14`,
+/// `#4530`). Unrelated unit-test files (`*.test.*`), visual specs
+/// (`*.visual.spec.ts`), and snapshot directories are excluded so editing them
+/// does not spuriously invalidate cached accessibility verdicts.
+const AUDIT_INPUT_DIRS: [&str; 2] = ["website/tests", "test-support/typescript/src"];
 
 /// Candidate paths for active axe exception definitions. Every path is hashed
 /// (its bytes when present, `"absent"` when missing) so adding, modifying, or
@@ -292,6 +306,49 @@ pub(crate) fn ledger_file(records: &Path) -> PathBuf {
     records.join(LEDGER_FILE)
 }
 
+/// Path to the companion advisory `flock` file for `docs-axe.tsv`.
+pub(crate) fn ledger_lock_file(records: &Path) -> PathBuf {
+    records.join(LEDGER_LOCK_FILE)
+}
+
+fn with_ledger_lock_exclusive<T>(records: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
+    let lock_path = ledger_lock_file(records);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening docs-axe ledger lock `{}`", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("acquiring docs-axe ledger lock `{}`", lock_path.display()))?;
+    let outcome = op();
+    let _ = lock_file.unlock();
+    outcome
+}
+
+fn with_ledger_lock_shared<T>(records: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    let lock_path = ledger_lock_file(records);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening docs-axe ledger lock `{}`", lock_path.display()))?;
+    lock_file.lock_shared().with_context(|| {
+        format!(
+            "acquiring shared docs-axe ledger lock `{}`",
+            lock_path.display()
+        )
+    })?;
+    let outcome = op();
+    let _ = lock_file.unlock();
+    outcome
+}
+
 /// Whether `key` is a canonical 64-character lowercase hexadecimal SHA-256.
 pub(crate) fn is_valid_content_key(key: &str) -> bool {
     key.len() == 64
@@ -354,7 +411,7 @@ pub(crate) fn compute_content_key(root: &Path, build_dir: &Path) -> Result<Strin
 /// harness and helper modules).
 pub(crate) fn compute_audit_config_digest(root: &Path) -> Result<[u8; 32]> {
     let mut digest = Sha256::new();
-    digest.update(b"goodfetch-docs-axe-config-v1\n");
+    digest.update(AUDIT_CONFIG_DOMAIN);
     hash_audit_config(root, &mut digest)?;
     Ok(digest.finalize().into())
 }
@@ -392,6 +449,10 @@ fn hash_audit_config(root: &Path, digest: &mut Sha256) -> Result<()> {
             }
         }
     }
+
+    // 2a. Deterministic sorted recursive directory hashing over the docs-site
+    //     test suite and TypeScript test-support source tree (`X-14`, `#4530`).
+    hash_audit_input_dirs(root, digest)?;
 
     // 2b. Resolved `playwright-core/browsers.json` under pnpm's non-hoisted
     //     `.pnpm` store (falling back to a hoisted `node_modules/playwright-core/browsers.json`).
@@ -471,6 +532,127 @@ pub(super) fn hash_playwright_browsers_json(root: &Path, digest: &mut Sha256) ->
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("reading audit input {}", hoisted.display()));
+        }
+    }
+    Ok(())
+}
+
+fn hash_audit_input_dirs(root: &Path, digest: &mut Sha256) -> Result<()> {
+    for dir_rel in AUDIT_INPUT_DIRS {
+        let dir_path = root.join(dir_rel);
+        digest.update(b"audit-dir\0");
+        digest.update(dir_rel.as_bytes());
+        digest.update(b"\0");
+        match std::fs::metadata(&dir_path) {
+            Ok(meta) if meta.is_dir() => {
+                let canonical_base = std::fs::canonicalize(&dir_path)
+                    .with_context(|| format!("canonicalizing {}", dir_path.display()))?;
+                let mut files = Vec::new();
+                collect_audit_dir_files(&dir_path, &canonical_base, &dir_path, &mut files)?;
+                files.sort_by(|(left, _), (right, _)| left.cmp(right));
+                digest.update(b"present\0");
+                digest.update((files.len() as u64).to_le_bytes());
+                for (relative, full_path) in files {
+                    let bytes = std::fs::read(&full_path).with_context(|| {
+                        format!("reading audit directory input {}", full_path.display())
+                    })?;
+                    digest.update(b"dir-file\0");
+                    digest.update(relative.as_bytes());
+                    digest.update(b"\0");
+                    digest.update((bytes.len() as u64).to_le_bytes());
+                    digest.update(&bytes);
+                }
+            }
+            Ok(_) => {
+                bail!(
+                    "expected audit input directory {}, found non-directory",
+                    dir_path.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                digest.update(b"absent\0");
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading audit input dir {}", dir_path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_excluded_audit_dir(name: &str) -> bool {
+    name == "node_modules"
+        || name == "__snapshots__"
+        || name == "snapshots"
+        || name.ends_with("-snapshots")
+}
+
+fn is_included_audit_file(name: &str) -> bool {
+    if name.ends_with(".test.ts")
+        || name.ends_with(".test.tsx")
+        || name.ends_with(".test.js")
+        || name.ends_with(".test.mjs")
+        || name.ends_with(".test.cjs")
+        || name.ends_with(".visual.spec.ts")
+    {
+        return false;
+    }
+    Path::new(name).extension().is_some_and(|ext| {
+        matches!(
+            ext.to_str(),
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "mjs" | "cjs" | "json")
+        )
+    })
+}
+
+fn collect_audit_dir_files(
+    base: &Path,
+    canonical_base: &Path,
+    directory: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(directory)
+        .with_context(|| format!("reading directory {}", directory.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading entry in {}", directory.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("reading file type of {}", path.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if file_type.is_symlink() {
+            let canonical_target = std::fs::canonicalize(&path).with_context(|| {
+                format!(
+                    "resolving symlink {} in audit input dir {}",
+                    path.display(),
+                    base.display()
+                )
+            })?;
+            ensure!(
+                canonical_target.starts_with(canonical_base),
+                "audit input symlink {} escapes {}",
+                path.display(),
+                base.display()
+            );
+            continue;
+        }
+        if file_type.is_dir() {
+            if is_excluded_audit_dir(&name_str) {
+                continue;
+            }
+            collect_audit_dir_files(base, canonical_base, &path, out)?;
+        } else if file_type.is_file() && is_included_audit_file(&name_str) {
+            let relative = path
+                .strip_prefix(base)
+                .with_context(|| format!("stripping {} from {}", base.display(), path.display()))?;
+            let normalized = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((normalized, path));
         }
     }
     Ok(())
@@ -867,10 +1049,7 @@ pub(crate) fn render_page_line(entry: &PageEntry, key: &Key) -> String {
     signed_line(LEDGER_DOMAIN, &payload, key)
 }
 
-/// Reads and verifies all (`site` and `page`) entries from
-/// `records/docs-axe.tsv`. Returns an empty vector when the file does not exist
-/// yet; fails closed on any tamper or I/O error.
-pub(crate) fn read_ledger_entries(records: &Path, key: &Key) -> Result<Vec<LedgerEntry>> {
+fn read_ledger_entries_unlocked(records: &Path, key: &Key) -> Result<Vec<LedgerEntry>> {
     let path = ledger_file(records);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -878,6 +1057,17 @@ pub(crate) fn read_ledger_entries(records: &Path, key: &Key) -> Result<Vec<Ledge
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
     parse_ledger_entries(&text, key).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Reads and verifies all (`site` and `page`) entries from
+/// `records/docs-axe.tsv` under its shared companion advisory lock. Returns an
+/// empty vector when the file does not exist yet; fails closed on any tamper
+/// or I/O error.
+pub(crate) fn read_ledger_entries(records: &Path, key: &Key) -> Result<Vec<LedgerEntry>> {
+    if !records.is_dir() && !ledger_file(records).exists() {
+        return Ok(Vec::new());
+    }
+    with_ledger_lock_shared(records, || read_ledger_entries_unlocked(records, key))
 }
 
 /// Reads and verifies all whole-site entries from `records/docs-axe.tsv`.
@@ -959,18 +1149,15 @@ pub(crate) fn record_sweep(input: &SweepRecordInput<'_>) -> Result<RecordedSweep
             by: input.by,
         })
         .collect();
-    append_page_entries(input.records, &page_entries, input.key)?;
-    if full_sweep {
-        let entry = SiteEntry {
-            content_key: content_key.clone(),
-            host: input.host.to_owned(),
-            origin: input.origin.to_owned(),
-            tree: input.tree.to_owned(),
-            at: input.at,
-            by: input.by,
-        };
-        append_site_entry(input.records, &entry, input.key)?;
-    }
+    let site_entry = full_sweep.then(|| SiteEntry {
+        content_key: content_key.clone(),
+        host: input.host.to_owned(),
+        origin: input.origin.to_owned(),
+        tree: input.tree.to_owned(),
+        at: input.at,
+        by: input.by,
+    });
+    append_entries(input.records, &page_entries, site_entry.as_ref(), input.key)?;
     Ok(RecordedSweep {
         content_key,
         page_keys,
@@ -979,29 +1166,13 @@ pub(crate) fn record_sweep(input: &SweepRecordInput<'_>) -> Result<RecordedSweep
     })
 }
 
-/// Appends one HMAC-SHA256 signed site entry to `records/docs-axe.tsv` after
-/// verifying the existing ledger (if any) is intact and validly signed.
-pub(crate) fn append_site_entry(records: &Path, entry: &SiteEntry, key: &Key) -> Result<()> {
-    ensure!(
-        is_valid_content_key(&entry.content_key),
-        "refusing to write invalid docs-site accessibility content key: {:?}",
-        entry.content_key
-    );
-    // Validate existing ledger before appending so a tampered ledger is never
-    // silently extended.
-    let _ = read_ledger_entries(records, key)?;
-    std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
-    let line = render_site_line(entry, key);
-    output::append(&ledger_file(records), &line)
-}
-
-/// Appends HMAC-SHA256 signed per-page entries to `records/docs-axe.tsv` after
-/// verifying the existing ledger (if any) is intact and validly signed.
-pub(crate) fn append_page_entries(records: &Path, entries: &[PageEntry], key: &Key) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    for entry in entries {
+fn append_entries(
+    records: &Path,
+    page_entries: &[PageEntry],
+    site_entry: Option<&SiteEntry>,
+    key: &Key,
+) -> Result<()> {
+    for entry in page_entries {
         ensure!(
             is_valid_page_id(&entry.page_id),
             "refusing to write invalid docs-site page id: {:?}",
@@ -1013,13 +1184,110 @@ pub(crate) fn append_page_entries(records: &Path, entries: &[PageEntry], key: &K
             entry.audit_key
         );
     }
-    let _ = read_ledger_entries(records, key)?;
-    std::fs::create_dir_all(records).with_context(|| format!("creating {}", records.display()))?;
+    if let Some(site) = site_entry {
+        ensure!(
+            is_valid_content_key(&site.content_key),
+            "refusing to write invalid docs-site accessibility content key: {:?}",
+            site.content_key
+        );
+    }
+    if page_entries.is_empty() && site_entry.is_none() {
+        return Ok(());
+    }
     let mut rendered = String::new();
-    for entry in entries {
+    for entry in page_entries {
         rendered.push_str(&render_page_line(entry, key));
     }
-    output::append(&ledger_file(records), &rendered)
+    if let Some(site) = site_entry {
+        rendered.push_str(&render_site_line(site, key));
+    }
+    with_ledger_lock_exclusive(records, || {
+        // Validate existing ledger once under lock before appending so a
+        // tampered ledger is never silently extended.
+        let _ = read_ledger_entries_unlocked(records, key)?;
+        output::append(&ledger_file(records), &rendered)
+    })
+}
+
+/// Appends one HMAC-SHA256 signed site entry to `records/docs-axe.tsv` under
+/// its exclusive companion lock after verifying the existing ledger (if any)
+/// is intact and validly signed.
+pub(crate) fn append_site_entry(records: &Path, entry: &SiteEntry, key: &Key) -> Result<()> {
+    append_entries(records, &[], Some(entry), key)
+}
+
+/// Appends HMAC-SHA256 signed per-page entries to `records/docs-axe.tsv` under
+/// its exclusive companion lock after verifying the existing ledger (if any)
+/// is intact and validly signed.
+#[cfg(test)]
+pub(crate) fn append_page_entries(records: &Path, entries: &[PageEntry], key: &Key) -> Result<()> {
+    append_entries(records, entries, None, key)
+}
+
+/// Compacts `records/docs-axe.tsv` under its exclusive companion lock
+/// (`records/docs-axe.tsv.lock`), verifying every HMAC-SHA256 signature
+/// (failing closed without modifying the ledger on tamper), dropping entries
+/// expired past [`MAX_AGE`] and superseded duplicates while retaining the
+/// newest valid unexpired entry per `(page_id, audit_key, host)` and
+/// `(content_key, host)`, and atomically rewriting `docs-axe.tsv` via
+/// temp file + `sync_all` + rename (`X-37`, `#4530`).
+///
+/// Returns `Ok(None)` when `docs-axe.tsv` does not exist yet, or
+/// `Ok(Some(remaining_count))` after atomic compaction.
+pub(crate) fn compact_ledger(records: &Path, key: &Key, now: u64) -> Result<Option<usize>> {
+    let path = ledger_file(records);
+    if !records.is_dir() && !path.exists() {
+        return Ok(None);
+    }
+    with_ledger_lock_exclusive(records, || {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let entries = read_ledger_entries_unlocked(records, key)?;
+        let mut latest_pages: BTreeMap<(String, String, String), PageEntry> = BTreeMap::new();
+        let mut latest_sites: BTreeMap<(String, String), SiteEntry> = BTreeMap::new();
+        for entry in entries {
+            match entry {
+                LedgerEntry::Page(page) => {
+                    if past_max_age(now, page.at) {
+                        continue;
+                    }
+                    let dedup_key = (
+                        page.page_id.clone(),
+                        page.audit_key.clone(),
+                        page.host.clone(),
+                    );
+                    match latest_pages.get(&dedup_key) {
+                        Some(existing) if existing.at > page.at => {}
+                        _ => {
+                            latest_pages.insert(dedup_key, page);
+                        }
+                    }
+                }
+                LedgerEntry::Site(site) => {
+                    if past_max_age(now, site.at) {
+                        continue;
+                    }
+                    let dedup_key = (site.content_key.clone(), site.host.clone());
+                    match latest_sites.get(&dedup_key) {
+                        Some(existing) if existing.at > site.at => {}
+                        _ => {
+                            latest_sites.insert(dedup_key, site);
+                        }
+                    }
+                }
+            }
+        }
+        let mut rendered = String::new();
+        for entry in latest_pages.values() {
+            rendered.push_str(&render_page_line(entry, key));
+        }
+        for entry in latest_sites.values() {
+            rendered.push_str(&render_site_line(entry, key));
+        }
+        super::store_fs::atomic_write_file(&path, rendered.as_bytes())?;
+        Ok(Some(latest_pages.len() + latest_sites.len()))
+    })
 }
 
 /// Verifies that `records/docs-axe.tsv` holds a valid, unexpired, same-host
@@ -1337,6 +1605,8 @@ pub(crate) fn read_pages_file(path: &Path) -> Result<BTreeSet<String>> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::gate::plan::MAX_AGE;
 
@@ -1911,5 +2181,424 @@ date = 2026-12-01
                 "policy {bypassed:?} must bypass cached accessibility verdict"
             );
         }
+    }
+
+    fn fixture_site_with_helpers() -> (tempfile::TempDir, PathBuf) {
+        let (dir, build) = fixture_site();
+        let root = dir.path();
+        write(
+            root,
+            "website/src/versions.ts",
+            "export const versions = [];\n",
+        );
+        write(root, "website/versions.json", "[]\n");
+        write(
+            root,
+            "test-support/typescript/src/page-errors.ts",
+            "export function attachPageErrors() {}\n",
+        );
+        write(
+            root,
+            "test-support/typescript/src/serve-static.ts",
+            "export function serveStatic() {}\n",
+        );
+        write(
+            root,
+            "test-support/typescript/src/canaries.test.ts",
+            "test('canary', () => {});\n",
+        );
+        write(
+            root,
+            "test-support/typescript/src/screenshot.visual.spec.ts",
+            "test('visual', () => {});\n",
+        );
+        write(
+            root,
+            "test-support/typescript/src/screenshot.visual.spec.ts-snapshots/fixture.png",
+            "png-v1",
+        );
+        write(
+            root,
+            "website/tests/live/lychee-report.test.ts",
+            "test('lychee', () => {});\n",
+        );
+        (dir, build)
+    }
+
+    #[rstest]
+    #[case::support_unit_test(
+        "test-support/typescript/src/canaries.test.ts",
+        "test('canary updated', () => {});\n"
+    )]
+    #[case::visual_spec(
+        "test-support/typescript/src/screenshot.visual.spec.ts",
+        "test('visual updated', () => {});\n"
+    )]
+    #[case::visual_snapshot(
+        "test-support/typescript/src/screenshot.visual.spec.ts-snapshots/fixture.png",
+        "png-v2"
+    )]
+    #[case::website_live_unit_test(
+        "website/tests/live/lychee-report.test.ts",
+        "test('lychee updated', () => {});\n"
+    )]
+    fn directory_hashing_excludes_unit_tests_visual_specs_and_snapshots(
+        #[case] excluded: &str,
+        #[case] contents: &str,
+    ) {
+        let (dir, build) = fixture_site_with_helpers();
+        let root = dir.path();
+        let base_config = compute_audit_config_digest(root).unwrap();
+        let base_site = compute_content_key(root, &build).unwrap();
+
+        write(root, excluded, contents);
+
+        assert_eq!(
+            base_config,
+            compute_audit_config_digest(root).unwrap(),
+            "excluded file {excluded} must not change audit config digest"
+        );
+        assert_eq!(
+            base_site,
+            compute_content_key(root, &build).unwrap(),
+            "excluded file {excluded} must not change site content key"
+        );
+    }
+
+    #[rstest]
+    #[case::omitted_page_errors_helper(
+        "test-support/typescript/src/page-errors.ts",
+        "export function attachPageErrors() { return 1; }\n"
+    )]
+    #[case::omitted_serve_static_helper(
+        "test-support/typescript/src/serve-static.ts",
+        "export function serveStatic() { return 1; }\n"
+    )]
+    #[case::website_versions_ts("website/src/versions.ts", "export const versions = ['1.0.0'];\n")]
+    #[case::new_support_helper(
+        "test-support/typescript/src/new-helper.ts",
+        "export const newlyAdded = true;\n"
+    )]
+    #[case::new_website_test_helper(
+        "website/tests/new-axe-helper.ts",
+        "export const helper = true;\n"
+    )]
+    fn directory_hashing_invalidates_on_helpers_versions_and_new_files(
+        #[case] relevant: &str,
+        #[case] contents: &str,
+    ) {
+        let (dir, build) = fixture_site_with_helpers();
+        let root = dir.path();
+        let before_cfg = compute_audit_config_digest(root).unwrap();
+        let before_site = compute_content_key(root, &build).unwrap();
+        let before_pages = compute_page_keys(root, &build).unwrap();
+
+        write(root, relevant, contents);
+
+        assert_ne!(
+            before_cfg,
+            compute_audit_config_digest(root).unwrap(),
+            "mutating {relevant} must change audit config digest"
+        );
+        assert_ne!(
+            before_site,
+            compute_content_key(root, &build).unwrap(),
+            "mutating {relevant} must change site content key"
+        );
+        assert_ne!(
+            before_pages["/collie/install"].audit_key,
+            compute_page_keys(root, &build).unwrap()["/collie/install"].audit_key,
+            "mutating {relevant} must change per-page audit key"
+        );
+    }
+
+    #[test]
+    fn v2_domain_bump_misses_prior_v1_ledger_entries_cleanly() {
+        assert_eq!(CONTENT_KEY_DOMAIN, b"goodfetch-docs-axe-site-v2\n");
+        assert_eq!(AUDIT_CONFIG_DOMAIN, b"goodfetch-docs-axe-config-v2\n");
+
+        let (dir, build) = fixture_site();
+        let root = dir.path();
+        let records = root.join("records");
+        let key = test_key();
+
+        // Compute an independent v1-domain config digest and site key.
+        let mut v1_cfg = Sha256::new();
+        v1_cfg.update(b"goodfetch-docs-axe-config-v1\n");
+        hash_audit_config(root, &mut v1_cfg).unwrap();
+        let v1_cfg_digest: [u8; 32] = v1_cfg.finalize().into();
+        assert_ne!(v1_cfg_digest, compute_audit_config_digest(root).unwrap());
+
+        let v1_pages = docs_axe_deps::compute_page_keys(root, &build, &v1_cfg_digest).unwrap();
+        let v2_pages = compute_page_keys(root, &build).unwrap();
+        assert_ne!(
+            v1_pages["/collie/install"].audit_key,
+            v2_pages["/collie/install"].audit_key
+        );
+
+        let v1_site_key = format!(
+            "{:x}",
+            Sha256::digest(b"goodfetch-docs-axe-site-v1\nsynthetic-v1-site")
+        );
+        append_page_entries(
+            &records,
+            &[PageEntry {
+                page_id: "/collie/install".to_owned(),
+                audit_key: v1_pages["/collie/install"].audit_key.clone(),
+                host: "host-a".to_owned(),
+                origin: "1111111111111111111111111111111111111111".to_owned(),
+                tree: "2222222222222222222222222222222222222222".to_owned(),
+                at: NOW,
+                by: Layer::Merge,
+            }],
+            &key,
+        )
+        .unwrap();
+        append_site_entry(
+            &records,
+            &SiteEntry {
+                content_key: v1_site_key,
+                host: "host-a".to_owned(),
+                origin: "1111111111111111111111111111111111111111".to_owned(),
+                tree: "2222222222222222222222222222222222222222".to_owned(),
+                at: NOW,
+                by: Layer::Merge,
+            },
+            &key,
+        )
+        .unwrap();
+
+        // Signed v1 lines verify cleanly under unchanged LEDGER_DOMAIN, and
+        // cleanly miss under v2 key computation.
+        assert_eq!(read_ledger_entries(&records, &key).unwrap().len(), 2);
+        let plan = plan_page_sweep(
+            root,
+            &build,
+            &records,
+            &key,
+            "host-a",
+            NOW + 60,
+            default_t2_policy(),
+        )
+        .unwrap();
+        assert!(!plan.is_full_hit());
+        assert!(plan.reused.is_empty());
+        assert_eq!(plan.missing.len(), 1);
+    }
+
+    fn make_site_entry(content_key: String, host: &str, origin: &str, at: u64) -> SiteEntry {
+        SiteEntry {
+            content_key,
+            host: host.to_owned(),
+            origin: origin.to_owned(),
+            tree: "3333333333333333333333333333333333333333".to_owned(),
+            at,
+            by: Layer::Merge,
+        }
+    }
+
+    fn make_page_entry(
+        page_id: &str,
+        audit_key: String,
+        host: &str,
+        origin: &str,
+        at: u64,
+    ) -> PageEntry {
+        PageEntry {
+            page_id: page_id.to_owned(),
+            audit_key,
+            host: host.to_owned(),
+            origin: origin.to_owned(),
+            tree: "3333333333333333333333333333333333333333".to_owned(),
+            at,
+            by: Layer::Merge,
+        }
+    }
+
+    #[test]
+    fn compact_ledger_prunes_expired_and_superseded_while_keeping_fresh_valid() {
+        let (dir, build) = fixture_site();
+        let root = dir.path();
+        let records = root.join("records");
+        let key = test_key();
+        let content_key = compute_content_key(root, &build).unwrap();
+        let page_audit_key = compute_page_keys(root, &build).unwrap()["/collie/install"]
+            .audit_key
+            .clone();
+
+        // Missing ledger is a clean no-op without creating the records dir.
+        assert_eq!(compact_ledger(&records, &key, NOW).unwrap(), None);
+        assert!(!records.exists());
+
+        let old_origin = "1111111111111111111111111111111111111111";
+        let new_origin = "2222222222222222222222222222222222222222";
+        let fresh_site = make_site_entry(content_key.clone(), "host-a", new_origin, NOW - 100);
+        let fresh_page = make_page_entry(
+            "/collie/install",
+            page_audit_key.clone(),
+            "host-a",
+            new_origin,
+            NOW - 50,
+        );
+        let other_host_page = make_page_entry(
+            "/collie/install",
+            page_audit_key.clone(),
+            "host-b",
+            new_origin,
+            NOW - 200,
+        );
+
+        append_site_entry(
+            &records,
+            &make_site_entry("a".repeat(64), "host-a", old_origin, NOW - MAX_AGE - 1),
+            &key,
+        )
+        .unwrap();
+        append_site_entry(
+            &records,
+            &make_site_entry(content_key, "host-a", old_origin, NOW - 5_000),
+            &key,
+        )
+        .unwrap();
+        append_site_entry(&records, &fresh_site, &key).unwrap();
+        append_page_entries(
+            &records,
+            &[
+                make_page_entry(
+                    "/collie/old",
+                    "b".repeat(64),
+                    "host-a",
+                    old_origin,
+                    NOW - MAX_AGE - 10,
+                ),
+                make_page_entry(
+                    "/collie/install",
+                    page_audit_key,
+                    "host-a",
+                    old_origin,
+                    NOW - 4_000,
+                ),
+                fresh_page.clone(),
+                other_host_page.clone(),
+            ],
+            &key,
+        )
+        .unwrap();
+        assert_eq!(read_ledger_entries(&records, &key).unwrap().len(), 7);
+
+        let kept = compact_ledger(&records, &key, NOW).unwrap();
+        assert_eq!(kept, Some(3));
+        let after = read_ledger_entries(&records, &key).unwrap();
+        assert_eq!(after.len(), 3);
+        assert!(after.contains(&LedgerEntry::Site(fresh_site.clone())));
+        assert!(after.contains(&LedgerEntry::Page(fresh_page)));
+        assert!(after.contains(&LedgerEntry::Page(other_host_page)));
+        verify_signed_entry(&records, &key, &fresh_site, NOW).unwrap();
+    }
+
+    #[test]
+    fn compact_ledger_fails_closed_without_modifying_tampered_ledger() {
+        let (dir, build) = fixture_site();
+        let records = dir.path().join("records");
+        let key = test_key();
+        let content_key = compute_content_key(dir.path(), &build).unwrap();
+        let fresh_site = make_site_entry(
+            content_key,
+            "host-a",
+            "2222222222222222222222222222222222222222",
+            NOW - 100,
+        );
+        append_site_entry(&records, &fresh_site, &key).unwrap();
+
+        let path = ledger_file(&records);
+        let mut tampered = std::fs::read_to_string(&path).unwrap();
+        tampered.push_str("site\tbad\tline\n");
+        std::fs::write(&path, &tampered).unwrap();
+
+        let err = compact_ledger(&records, &key, NOW).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(LEDGER_FILE),
+            "unexpected tamper error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            tampered,
+            "tampered ledger must remain unmodified on fail-closed compaction"
+        );
+    }
+
+    #[test]
+    fn record_sweep_acquires_companion_lock_and_writes_page_and_site_together() {
+        let (dir, build) = fixture_site();
+        let root = dir.path().to_path_buf();
+        let records = root.join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        let junit_path = root.join("pass.xml");
+        std::fs::write(
+            &junit_path,
+            junit_for_shards(None, None, None, &["/collie/install"], &["/collie/install"]),
+        )
+        .unwrap();
+
+        // Hold exclusive lock on companion lock file so record_sweep must wait.
+        let lock_path = ledger_lock_file(&records);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let records_bg = records.clone();
+        let root_bg = root.clone();
+        let build_bg = build.clone();
+        let junit_bg = junit_path.clone();
+        let handle = std::thread::spawn(move || {
+            let key = test_key();
+            let res = record_sweep(&SweepRecordInput {
+                root: &root_bg,
+                records: &records_bg,
+                build_dir: &build_bg,
+                key: &key,
+                host: "host-a",
+                origin: "1111111111111111111111111111111111111111",
+                tree: "2222222222222222222222222222222222222222",
+                at: NOW,
+                by: Layer::Merge,
+                expected_content_key: None,
+                pages_file: None,
+                junit: &[junit_bg],
+            });
+            let _ = tx.send(res.map(|s| (s.recorded_pages, s.full_sweep)));
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "record_sweep must block while companion flock is held"
+        );
+        assert!(
+            !ledger_file(&records).exists(),
+            "docs-axe.tsv must not be written before companion lock is acquired"
+        );
+
+        lock_file.unlock().unwrap();
+        drop(lock_file);
+
+        let (recorded_pages, full_sweep) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("record_sweep should finish after lock release")
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(recorded_pages, 1);
+        assert!(full_sweep);
+
+        let entries = read_ledger_entries(&records, &test_key()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(entries[0], LedgerEntry::Page(_)));
+        assert!(matches!(entries[1], LedgerEntry::Site(_)));
     }
 }

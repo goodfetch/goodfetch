@@ -315,6 +315,7 @@ pub(crate) struct GcReport {
     pub(crate) remaining_dirs: usize,
     pub(crate) remaining_bytes: u64,
     pub(crate) compacted_entries: Option<usize>,
+    pub(crate) compacted_docs_axe_entries: Option<usize>,
     pub(crate) evicted_journal_dirs: usize,
     pub(crate) journal_freed_bytes: u64,
 }
@@ -850,6 +851,14 @@ impl SubblockStore {
                 options.now,
                 max_age_secs,
             )?);
+        }
+
+        // Compact `records/docs-axe.tsv` under its companion exclusive lock
+        // (fail-closed on tamper, pruning expired > MAX_AGE and superseded
+        // entries via atomic write-and-rename, `X-37`, `#4530`).
+        if let Some(k) = key {
+            report.compacted_docs_axe_entries =
+                super::docs_axe::compact_ledger(&self.records, k, options.now)?;
         }
 
         // Prune expired Level 2 journal commit directories while leaving
@@ -2251,5 +2260,105 @@ crates/goodfetch-engine/tests/snapshots/b.snap\n"
             std::fs::read_to_string(records.join(RESUME_AUDIT_FILE)).unwrap(),
             "resume-audit.tsv must never be truncated or deleted by 48h journal GC"
         );
+    }
+
+    #[test]
+    fn gc_compacts_docs_axe_ledger_and_fails_closed_on_tampered_docs_axe_ledger() {
+        use crate::gate::docs_axe::{
+            LedgerEntry, PageEntry, SiteEntry, append_page_entries, append_site_entry, ledger_file,
+            read_ledger_entries, verify_signed_entry,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let records = tmp.path().join("records");
+        let store = SubblockStore::new(records.clone());
+        let key = test_key();
+
+        let expired_site = SiteEntry {
+            content_key: "1".repeat(64),
+            host: HOST.to_owned(),
+            origin: ORIGIN.to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - MAX_AGE - 10,
+            by: Layer::Merge,
+        };
+        let superseded_site = SiteEntry {
+            content_key: "2".repeat(64),
+            host: HOST.to_owned(),
+            origin: ORIGIN.to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - 3600,
+            by: Layer::Merge,
+        };
+        let fresh_site = SiteEntry {
+            content_key: "2".repeat(64),
+            host: HOST.to_owned(),
+            origin: "3333333333333333333333333333333333333333".to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - 60,
+            by: Layer::Merge,
+        };
+        let expired_page = PageEntry {
+            page_id: "/collie/expired".to_owned(),
+            audit_key: "4".repeat(64),
+            host: HOST.to_owned(),
+            origin: ORIGIN.to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - MAX_AGE - 5,
+            by: Layer::Merge,
+        };
+        let fresh_page = PageEntry {
+            page_id: "/collie/fresh".to_owned(),
+            audit_key: "5".repeat(64),
+            host: HOST.to_owned(),
+            origin: ORIGIN.to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - 120,
+            by: Layer::Merge,
+        };
+
+        append_site_entry(&records, &expired_site, &key).unwrap();
+        append_site_entry(&records, &superseded_site, &key).unwrap();
+        append_site_entry(&records, &fresh_site, &key).unwrap();
+        append_page_entries(&records, &[expired_page, fresh_page.clone()], &key).unwrap();
+
+        let report = store
+            .gc(
+                Some(&key),
+                GcOptions {
+                    max_age_hours: 48,
+                    max_bytes: u64::MAX,
+                    now: NOW,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.compacted_docs_axe_entries, Some(2));
+        let remaining = read_ledger_entries(&records, &key).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&LedgerEntry::Site(fresh_site.clone())));
+        assert!(remaining.contains(&LedgerEntry::Page(fresh_page)));
+        verify_signed_entry(&records, &key, &fresh_site, NOW).unwrap();
+
+        // Tamper docs-axe.tsv: cache-gc must fail closed and leave file intact.
+        let axe_path = ledger_file(&records);
+        let mut tampered = std::fs::read_to_string(&axe_path).unwrap();
+        tampered.push_str("tampered\tdocs-axe\n");
+        std::fs::write(&axe_path, &tampered).unwrap();
+
+        let err = store
+            .gc(
+                Some(&key),
+                GcOptions {
+                    max_age_hours: 48,
+                    max_bytes: u64::MAX,
+                    now: NOW,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("docs-axe.tsv"),
+            "cache-gc must fail closed on tampered docs-axe.tsv, got: {err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&axe_path).unwrap(), tampered);
     }
 }

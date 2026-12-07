@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use super::check::{
-    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
+    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, compact_bundle_into,
+    wait_argument,
 };
 use super::{Acted, Action, Landed, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
@@ -560,13 +561,16 @@ fn guard_act_reports_latest_attached_step_when_budget_expires_before_isolated_pr
 
 /// `GUARD_BUNDLE` derefs to `&str` as consumed by CDP `Runtime.evaluate`,
 /// exposes all four guard entrypoints (`check`, `disarm`, `setValue`,
-/// `settled`), and stays compact so one-time bundle installation stays well
-/// within the guard heap budget.
+/// `settled`), parses cleanly under Node.js, and stays compact so one-time
+/// bundle installation stays well within the guard heap budget.
 #[test]
 fn guard_bundle_is_compact_and_exposes_all_guard_entrypoints() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
     let bundle: &str = &GUARD_BUNDLE;
 
-    assert!(bundle.starts_with("(() => {"));
+    assert!(bundle.starts_with("(()=>{"));
     assert!(bundle.ends_with("})()"));
     assert!(bundle.contains("function resolveLocator("));
     assert!(bundle.contains("async function check("));
@@ -577,16 +581,98 @@ fn guard_bundle_is_compact_and_exposes_all_guard_entrypoints() {
     assert!(bundle.contains("setValue(value)"));
     assert!(bundle.contains("settled()"));
     assert!(
-        bundle.len() < 45_000,
-        "expected compacted GUARD_BUNDLE < 45_000 bytes, got {} bytes",
+        bundle.len() < 41_000,
+        "expected compacted GUARD_BUNDLE < 41_000 bytes, got {} bytes",
         bundle.len()
+    );
+
+    let mut child = Command::new("node")
+        .arg("--check")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("node must be available to syntax-check GUARD_BUNDLE");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(bundle.as_bytes())
+        .expect("write GUARD_BUNDLE to node --check");
+    let output = child.wait_with_output().expect("wait on node --check");
+    assert!(
+        output.status.success(),
+        "node --check rejected GUARD_BUNDLE: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let eval_output = Command::new("node")
+        .args([
+            "-e",
+            "const fs=require('fs');const b=eval(fs.readFileSync(0,'utf8'));\
+             for(const k of ['check','disarm','setValue','settled']){\
+               if(typeof b[k]!=='function') throw new Error('missing '+k);\
+             }",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(bundle.as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("node must evaluate GUARD_BUNDLE IIFE");
+    assert!(
+        eval_output.status.success(),
+        "node failed evaluating GUARD_BUNDLE: {}",
+        String::from_utf8_lossy(&eval_output.stderr)
     );
 }
 
-/// `check::argument` and `check::wait_argument` serialize the exact wire JSON
-/// expected by `check.js`, omitting default/absent optional fields.
+/// The compile-time JS compactor preserves string/template/regex literals,
+/// division, ASI-sensitive newlines, and non-mergeable operator spaces while
+/// stripping comments and redundant whitespace.
 #[test]
-fn check_and_wait_arguments_serialize_exact_wire_json() {
+fn js_compactor_preserves_literals_regexes_and_asi() {
+    let sample = ["/* header\n   block comment */\n\
+         function demo(a, b) {\n\
+           // line comment\n\
+           const s = \"a // not comment /* */  b\";\n\
+           const t = `head ${a ? \"}\" : `nested ${b}`} tail`;\n\
+           const r = /a[/]b\\//gi;\n\
+           const d = a / 2 + a++ / 2;\n\
+           const u = a - -b + +b;\n\
+           if (r.test(s + t)) {\n\
+             return\n\
+             d + u\n\
+           }\n\
+           return /ok/.test(s);\n\
+         }\n"];
+    let len = compact_bundle_into(&sample, None);
+    let mut buf = vec![0u8; len];
+    assert_eq!(compact_bundle_into(&sample, Some(&mut buf)), len);
+    let compacted = String::from_utf8(buf).expect("valid UTF-8");
+
+    assert!(!compacted.contains("header"));
+    assert!(!compacted.contains("line comment"));
+    assert!(compacted.contains("\"a // not comment /* */  b\""));
+    assert!(compacted.contains("`head ${a ? \"}\" : `nested ${b}`} tail`"));
+    assert!(compacted.contains("/a[/]b\\//gi"));
+    assert!(compacted.contains("a / 2 + a++ / 2"));
+    assert!(compacted.contains("a - -b + +b"));
+    assert!(compacted.contains("return\nd + u"));
+    assert!(compacted.contains("return /ok/.test(s);"));
+}
+
+/// `check::argument` serializes the exact wire JSON expected by `check.js`,
+/// omitting default/absent optional fields.
+#[test]
+fn check_argument_serializes_exact_wire_json() {
     let minimal = argument(
         Target::Locator("#submit", None, &[]),
         "pointer",
@@ -682,7 +768,12 @@ fn check_and_wait_arguments_serialize_exact_wire_json() {
             "handle": 42,
         })
     );
+}
 
+/// `check::wait_argument` serializes the exact wire JSON expected by
+/// `check.js`, omitting default/absent optional fields.
+#[test]
+fn wait_argument_serializes_exact_wire_json() {
     let wait_minimal = wait_argument(
         (".row", None, &[]),
         "visible",
@@ -699,6 +790,10 @@ fn check_and_wait_arguments_serialize_exact_wire_json() {
         })
     );
 
+    let by = LocatorBy::TestId {
+        test_id: goodfetch_protocol::page::LocatorText::Text("cta".to_owned()),
+    };
+    let steps = [LocatorStep::First];
     let wait_full = wait_argument(
         ("", Some(&by), &steps),
         "count",

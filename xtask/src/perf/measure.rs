@@ -118,6 +118,7 @@ pub(crate) struct BuildOptions<'a> {
     pub(crate) records: Option<&'a Path>,
     pub(crate) reference_cache: Option<&'a Path>,
     pub(crate) fingerprint: Option<HostFingerprint>,
+    pub(crate) mem_available_gib: Option<u64>,
 }
 
 /// Options controlling `xtask perf run` host-local caching.
@@ -318,7 +319,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
     let (base_cached_targets, base_build_targets) =
         partition_cached_base_targets(&cache_path, &commit, &base_targets, &fingerprint, shadow);
 
-    let mem_available_gib = read_mem_available_gib();
+    let mem_available_gib = resolve_mem_available_gib(options.mem_available_gib);
     let (reference, head_stdout) = if granted_cores >= PARALLEL_BUILD_MIN_CORES {
         build_trees_parallel(
             cargo,
@@ -420,6 +421,17 @@ fn partition_cached_base_targets(
 
 fn read_mem_available_gib() -> Option<u64> {
     crate::environment::read_mem_available_gib()
+}
+
+fn resolve_mem_available_gib(override_gib: Option<u64>) -> Option<u64> {
+    resolve_mem_available_gib_with(override_gib, read_mem_available_gib)
+}
+
+fn resolve_mem_available_gib_with(
+    override_gib: Option<u64>,
+    read_live: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    override_gib.or_else(read_live)
 }
 
 /// Maximum number of perf build trees (`[head]`, `[base]`, `[reference]`)

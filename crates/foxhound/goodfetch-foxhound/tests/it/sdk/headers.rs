@@ -78,8 +78,8 @@ fn seed_and_enqueue_headers_reach_proving_ground_on_every_tier_and_deduplicate(
 ) {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let root_url = site.url(HOST, "/corpus/article/1");
-    let child_url = site.url(HOST, "/corpus/article/2");
+    let root_url = site.url(HOST, "/corpus/article?n=1");
+    let child_url = site.url(HOST, "/corpus/article?n=2");
 
     real_time_runtime().block_on(async {
         let foxhound = Foxhound::connect(tier_options(&env, &site, tier))
@@ -148,12 +148,12 @@ fn seed_and_enqueue_headers_reach_proving_ground_on_every_tier_and_deduplicate(
         foxhound.close().await.unwrap();
 
         assert_eq!(
-            observed_header(&site, "/corpus/article/1", "x-seed-tag").as_deref(),
+            observed_header(&site, "/corpus/article?n=1", "x-seed-tag").as_deref(),
             Some("from-seed"),
             "seed header must reach Proving ground on tier {tier:?}"
         );
         assert_eq!(
-            observed_header(&site, "/corpus/article/2", "x-enqueue-tag").as_deref(),
+            observed_header(&site, "/corpus/article?n=2", "x-enqueue-tag").as_deref(),
             Some("from-enqueue"),
             "enqueued header must reach Proving ground on tier {tier:?}"
         );
@@ -187,8 +187,8 @@ fn seed_and_enqueue_headers_reach_proving_ground_on_every_tier_and_deduplicate(
 fn request_headers_survive_checkpoint_and_resume() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let root_url = site.url(HOST, "/corpus/article/1");
-    let child_url = site.url(HOST, "/corpus/article/2");
+    let root_url = site.url(HOST, "/corpus/article?n=1");
+    let child_url = site.url(HOST, "/corpus/article?n=2");
     let run_id = RunId::parse("headers-resume").unwrap();
 
     real_time_runtime().block_on(async {
@@ -278,7 +278,7 @@ fn request_headers_survive_checkpoint_and_resume() {
         foxhound.close().await.unwrap();
 
         assert_eq!(
-            observed_header(&site, "/corpus/article/2", "x-resume-header").as_deref(),
+            observed_header(&site, "/corpus/article?n=2", "x-resume-header").as_deref(),
             Some("kept-across-stop")
         );
         assert_eq!(
@@ -298,8 +298,8 @@ fn request_headers_survive_checkpoint_and_resume() {
 fn forbidden_headers_fail_with_header_forbidden_and_add_nothing() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let root_url = site.url(HOST, "/corpus/article/1");
-    let blocked_url = site.url(HOST, "/corpus/article/3");
+    let root_url = site.url(HOST, "/corpus/article?n=1");
+    let blocked_url = site.url(HOST, "/corpus/article?n=3");
     let forbidden = [
         ("Host", "other.test"),
         ("Cookie", "session=disallowed"),
@@ -381,7 +381,7 @@ fn forbidden_headers_fail_with_header_forbidden_and_add_nothing() {
             site.received_requests()
                 .unwrap()
                 .of_the_case()
-                .all(|req| req.target != "/corpus/article/3"),
+                .all(|req| req.target != "/corpus/article?n=3"),
             "no forbidden seed or enqueue may be fetched"
         );
     });
@@ -392,8 +392,8 @@ fn forbidden_headers_fail_with_header_forbidden_and_add_nothing() {
 fn blocking_seed_and_enqueue_headers_reach_proving_ground() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let root_url = site.url(HOST, "/corpus/article/1");
-    let child_url = site.url(HOST, "/corpus/article/2");
+    let root_url = site.url(HOST, "/corpus/article?n=1");
+    let child_url = site.url(HOST, "/corpus/article?n=2");
 
     let foxhound =
         blocking::Foxhound::connect(tier_options(&env, &site, fetch::Tier::Http)).unwrap();
@@ -428,11 +428,11 @@ fn blocking_seed_and_enqueue_headers_reach_proving_ground() {
     foxhound.close().unwrap();
 
     assert_eq!(
-        observed_header(&site, "/corpus/article/1", "x-blocking-seed").as_deref(),
+        observed_header(&site, "/corpus/article?n=1", "x-blocking-seed").as_deref(),
         Some("seed-val")
     );
     assert_eq!(
-        observed_header(&site, "/corpus/article/2", "x-blocking-tag").as_deref(),
+        observed_header(&site, "/corpus/article?n=2", "x-blocking-tag").as_deref(),
         Some("from-blocking")
     );
 }

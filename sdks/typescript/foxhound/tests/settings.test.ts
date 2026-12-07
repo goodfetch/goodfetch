@@ -94,6 +94,7 @@ describe(
           seeds: [seed(seedUrl, root)],
           settings: {
             crawl: {
+              handleStatuses: [404],
               maxURLLength: null,
               maxPathSegments: null,
               maxSegmentRepeats: null,

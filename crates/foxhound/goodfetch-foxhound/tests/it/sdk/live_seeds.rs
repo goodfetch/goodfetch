@@ -61,7 +61,7 @@ fn seeds_answers_without_round_trip_including_resume_and_all_refused_behavior() 
 }
 
 async fn verify_seeds_and_resume(foxhound: &Foxhound, site: &ProvingGround) {
-    let root_url = site.url(HOST, "/corpus/article/1");
+    let root_url = site.url(HOST, "/corpus/article?n=1");
     let run_id = RunId::parse("live-seeds-resume-1494").unwrap();
     let entered = Arc::new(Notify::new());
     let entered_in = Arc::clone(&entered);
@@ -143,7 +143,7 @@ async fn verify_seeds_and_resume(foxhound: &Foxhound, site: &ProvingGround) {
 }
 
 async fn verify_all_refused_and_keep_alive(foxhound: &Foxhound, site: &ProvingGround) {
-    let second_url = site.url(HOST, "/corpus/article/2");
+    let second_url = site.url(HOST, "/corpus/article?n=2");
 
     // 1. All seeds refused -> finishes at once unless `crawl.keep_alive`.
     let mut empty_crawl = Crawl::new();
@@ -232,7 +232,7 @@ async fn verify_all_refused_and_keep_alive(foxhound: &Foxhound, site: &ProvingGr
 fn keep_alive_idle_time_counts_toward_timeout_run() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let root_url = site.url(HOST, "/corpus/article/1");
+    let root_url = site.url(HOST, "/corpus/article?n=1");
 
     real_time_runtime().block_on(async {
         let settings = site_settings(&site)
@@ -297,11 +297,11 @@ fn keep_alive_idle_time_counts_toward_timeout_run() {
 fn attempt_add_seed_and_add_seeds_stage_with_attempt() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let root_url = site.url(HOST, "/corpus/article/1");
-    let discarded_single = site.url(HOST, "/corpus/article/10");
-    let discarded_stream = site.url(HOST, "/corpus/article/11");
-    let committed_single = site.url(HOST, "/corpus/article/12");
-    let committed_stream = site.url(HOST, "/corpus/article/13");
+    let root_url = site.url(HOST, "/corpus/article?n=1");
+    let discarded_single = site.url(HOST, "/corpus/article?n=10");
+    let discarded_stream = site.url(HOST, "/corpus/article?n=11");
+    let committed_single = site.url(HOST, "/corpus/article?n=12");
+    let committed_stream = site.url(HOST, "/corpus/article?n=13");
 
     real_time_runtime().block_on(async {
         let foxhound = Foxhound::connect(fast_options(&env, &site)).await.unwrap();
@@ -404,8 +404,8 @@ fn add_seeds_streams_100_in_order_validates_payload_and_blocking_works() {
 }
 
 async fn verify_async_stream_and_payloads(env: &TestEnv, site: &ProvingGround) {
-    let url = |path: &str| site.url(HOST, path);
-    let root_url = url("/corpus/article/1");
+    let scale_url = |path: &str| site.url("scale.test", path);
+    let root_url = scale_url("/items/1000");
     let foxhound = Foxhound::connect(fast_options(env, site)).await.unwrap();
     let handled_numbers: Arc<Mutex<Vec<u32>>> = Arc::default();
     let handled_in = Arc::clone(&handled_numbers);
@@ -451,7 +451,7 @@ async fn verify_async_stream_and_payloads(env: &TestEnv, site: &ProvingGround) {
         let seeds_100: Vec<Seed> = (1..=100_u32)
             .map(|i| {
                 Seed::new(
-                    url(&format!("/corpus/article/1?seed={i}")),
+                    scale_url(&format!("/items/{i}")),
                     &shelf,
                     Shelf { number: i },
                 )
@@ -464,11 +464,11 @@ async fn verify_async_stream_and_payloads(env: &TestEnv, site: &ProvingGround) {
         }
         assert_eq!(answers.len(), 100);
         for (idx, answer) in answers.iter().enumerate() {
-            let expected_query = format!("?seed={}", idx + 1);
+            let expected_path = format!("/items/{}", idx + 1);
             match answer {
                 Enqueued::Added { url: added_url, .. } => {
                     assert!(
-                        added_url.ends_with(&expected_query),
+                        added_url.ends_with(&expected_path),
                         "answer {idx} out of order: got {added_url}"
                     );
                 }
@@ -522,7 +522,7 @@ async fn assert_payload_invalid_errors(
 
 fn verify_blocking_live_seeds(env: &TestEnv, site: &ProvingGround) {
     let url = |path: &str| site.url(HOST, path);
-    let root_url = url("/corpus/article/1");
+    let root_url = url("/corpus/article?n=1");
     let foxhound = blocking::Foxhound::connect(fast_options(env, site)).unwrap();
     let seen_blocking: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen_in = Arc::clone(&seen_blocking);
@@ -542,9 +542,9 @@ fn verify_blocking_live_seeds(env: &TestEnv, site: &ProvingGround) {
     assert_eq!(run.seeds().len(), 1);
     assert!(matches!(run.seeds()[0], Enqueued::Added { .. }));
 
-    let b1 = url("/corpus/article/1?blocking=1");
-    let b2 = url("/corpus/article/1?blocking=2");
-    let b3 = url("/corpus/article/1?blocking=3");
+    let b1 = url("/corpus/article?blocking=1");
+    let b2 = url("/corpus/article?blocking=2");
+    let b3 = url("/corpus/article?blocking=3");
     #[expect(
         clippy::disallowed_methods,
         reason = "blocking SDK twin drives add_seed/add_seeds/finish concurrently while crawl.serve blocks this thread"

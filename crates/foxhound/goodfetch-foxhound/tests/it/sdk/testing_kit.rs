@@ -618,7 +618,7 @@ fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay()
     let warc_path = recording_dir.path().join("catalog.warc");
     let warc_str = warc_path.to_string_lossy().into_owned();
 
-    let (live_records, live_elapsed, live_requests) = real_time_runtime().block_on(async {
+    let (live_records, live_requests) = real_time_runtime().block_on(async {
         let foxhound = Foxhound::connect(site_connect_options(&env, &site))
             .await
             .unwrap();
@@ -630,11 +630,6 @@ fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay()
             .await
             .unwrap();
         let report = crawl.serve(&run).await.unwrap();
-        let elapsed = report
-            .report
-            .ended_at
-            .duration_since(report.report.started_at)
-            .unwrap_or_default();
         assert_eq!(report.report.lifecycle, Lifecycle::Finished);
 
         let mut records = Vec::new();
@@ -646,7 +641,7 @@ fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay()
         let observed = ReceivedRequests::of(&site.observations().unwrap())
             .every()
             .count();
-        (records, elapsed, observed)
+        (records, observed)
     });
     assert!(live_requests > 0, "live recording must hit Proving Ground");
     assert_eq!(
@@ -657,6 +652,7 @@ fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay()
     // Replay the whole crawl offline on TestEngine with a large Politeness delay:
     // Proving Ground observes zero new requests, Records match identically,
     // recording.misses is empty, and Politeness delay is bypassed.
+    let replay_politeness_delay = Duration::from_secs(30);
     let (replay_report, replay_records, replay_elapsed) = real_time_runtime().block_on(async {
         let engine = TestEngine::start(test_options(&env)).await.unwrap();
         let (crawl, listing) = catalog();
@@ -667,7 +663,7 @@ fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay()
             .settings(
                 Settings::new()
                     .set(fetch::TIER, fetch::Tier::Http)
-                    .set(politeness::domain::DELAY, Duration::from_secs(2)),
+                    .set(politeness::domain::DELAY, replay_politeness_delay),
             )
             .await
             .unwrap();
@@ -703,13 +699,13 @@ fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay()
         .expect("recording report");
     assert_eq!(rec.mode, "replay");
     assert!(rec.misses.is_empty(), "expected empty misses: {rec:?}");
-    assert!(rec.responses_used >= 1, "{rec:?}");
+    assert!(rec.responses_used >= 2, "{rec:?}");
     assert!(rec.recorded_from.is_some(), "{rec:?}");
     assert!(rec.recorded_to.is_some(), "{rec:?}");
     assert!(rec.written_by.is_some(), "{rec:?}");
     assert!(
-        replay_elapsed < live_elapsed && replay_elapsed < Duration::from_secs(2),
-        "replay ({replay_elapsed:?}) must bypass Politeness delay and beat live ({live_elapsed:?})"
+        replay_elapsed < replay_politeness_delay,
+        "replay ({replay_elapsed:?}) must bypass Politeness delay ({replay_politeness_delay:?})"
     );
 
     // Blocking StartCrawl::recording replays the same WARC completely offline.

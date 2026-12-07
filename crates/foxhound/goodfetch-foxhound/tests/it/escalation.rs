@@ -271,6 +271,7 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
         &settings(
             &proving_ground,
             &json!({
+                "crawl": { "handle_statuses": [403] },
                 "fetch": { "tier": "http", "sample": { "count": 1 }, "block_classification": false },
                 "consent": { "handling": "off" },
                 "session": { "pool": { "max_size": 1 } },
@@ -329,6 +330,7 @@ fn with_block_classification_off_forced_probe_does_not_block_a_challenge_page() 
         &settings(
             &proving_ground,
             &json!({
+                "crawl": { "handle_statuses": [403] },
                 "fetch": { "tier": "http", "sample": { "count": 1 }, "block_classification": false },
                 "session": { "pool": { "max_size": 1 } },
             }),
@@ -790,7 +792,7 @@ fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
     let mut engine = engine(&env);
     let (host, ip) = ("learning.test", proving_ground.address().ip().to_string());
     let origin = proving_ground.url(host, "");
-    let (escalated, pending) = ("/shop/3?n=3&ref=3", "/shop/3?n=7&ref=7");
+    let (escalated, pending) = ("/shop/7?n=3&ref=3", "/shop/7?n=7&ref=7");
     let settings = json!({
         "fetch": { "tier": "auto", "http_from": "browser", "sample": { "count": 1 } },
         "session": { "pool": { "max_size": 1 } },
@@ -799,13 +801,13 @@ fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
         "run_state": { "batch": { "per_attempt": true } },
     });
     let seeds: Vec<Value> = [
-        "/shop/3?n=4",
-        "/shop/3?n=1",
-        "/shop/3?n=1&ref=1",
-        "/shop/3?n=2",
-        "/shop/3?n=2&ref=2",
-        "/shop/3?n=3",
-        "/shop/3?n=7",
+        "/shop/7?n=4",
+        "/shop/7?n=1",
+        "/shop/7?n=1&ref=1",
+        "/shop/7?n=2",
+        "/shop/7?n=2&ref=2",
+        "/shop/7?n=3",
+        "/shop/7?n=7",
         escalated,
         pending,
     ]

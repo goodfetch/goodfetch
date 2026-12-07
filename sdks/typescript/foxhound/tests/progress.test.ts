@@ -65,9 +65,9 @@ describe(
 
           const run = await foxhound.startCrawl(crawl, {
             seeds: [
-              seed(provingGroundUrl(provingGround, accessHost, "/corpus/article/1"), page),
-              seed(provingGroundUrl(provingGround, accessHost, "/corpus/article/2"), page),
-              seed(provingGroundUrl(provingGround, accessHost, "/corpus/article/3"), page),
+              seed(provingGroundUrl(provingGround, accessHost, "/corpus/article?n=1"), page),
+              seed(provingGroundUrl(provingGround, accessHost, "/corpus/article?n=2"), page),
+              seed(provingGroundUrl(provingGround, accessHost, "/corpus/article?n=3"), page),
             ],
           });
 
@@ -177,7 +177,6 @@ describe(
       },
       async ({ env, provingGround }) => {
         const sitemapHost = "sitemap-seed.test";
-        const accessHost = "access.test";
 
         // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const foxhound = await Foxhound.connect({
@@ -239,11 +238,7 @@ describe(
           burstCrawl.handle(burstPage, async () => undefined);
           const burstSeeds = Array.from({ length: 30 }, (_unused, idx) =>
             seed(
-              provingGroundUrl(
-                provingGround,
-                accessHost,
-                `/corpus/article/1?burst=${String(idx + 1)}`,
-              ),
+              provingGroundUrl(provingGround, "scale.test", `/items/${String(idx + 1)}`),
               burstPage,
             ),
           );

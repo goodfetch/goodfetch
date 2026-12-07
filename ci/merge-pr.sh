@@ -577,6 +577,9 @@ on_exit() {
   fi
   [[ -z $locked ]] || gate_worktree_unlock
   echo "$status" >"$run.status"
+  if ((status == 0)) && [[ -n $merged_pr && -n ${GOODFETCH_POST_MERGE_HOOK:-} && -x ${GOODFETCH_POST_MERGE_HOOK} ]]; then
+    "${GOODFETCH_POST_MERGE_HOOK}" </dev/null >/dev/null 2>&1 8>&- &
+  fi
 }
 trap on_exit EXIT
 
@@ -884,12 +887,31 @@ pre_lock_filter() {
   fi
 }
 
+# Non-blocking stale-checkout warning (spec #4542 / #4546): alerts when the
+# invoking checkout lags behind `origin/$base` on commits touching `ci/` or
+# `justfile`, without aborting the merge or failing synthetic fixtures lacking
+# `origin/$base`.
+warn_stale_checkout() {
+  local stale_count=""
+  if ! git rev-parse --verify --quiet "origin/$base" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    return 0
+  fi
+  stale_count=$(git rev-list --count "HEAD..origin/$base" -- ci/ justfile 2>/dev/null || true)
+  if [[ $stale_count =~ ^[0-9]+$ ]] && ((stale_count > 0)); then
+    echo "warning: invoking checkout lags origin/$base by $stale_count commit(s) touching ci/ or justfile; consider updating this checkout (continuing merge)" >&2
+  fi
+}
+
 # Before the lock and any wait, so a pull request the gate refuses is refused
 # at once and holds nothing.
 gate="read-pr"
 span_begin lead_in read-pr
 read_pull_request
 span_end 0
+warn_stale_checkout
 span_begin lead_in pre-filter
 pre_lock_filter
 span_end 0

@@ -976,11 +976,12 @@ fn stopping_causes_never_escalate_or_retry_and_report_counts_by_block_cause() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = list_engine(&env, &proving_ground, &["datacenter", "isp"], None);
-    let run_settings = list_settings(
+    let mut run_settings = list_settings(
         &proving_ground,
         &["datacenter", "isp"],
         &json!({ "max": 2 }),
     );
+    run_settings["crawl"]["handle_statuses"] = json!([402]);
     let finished = crawl_declaring(
         &mut engine,
         "stopping-causes",
@@ -1090,27 +1091,27 @@ fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
         &["datacenter", "isp", "residential"],
         None,
     );
-    let quota_seeds = |prefix: &str| -> Vec<Value> {
-        (1..=10)
+    let quota_seeds = |start: usize| -> Vec<Value> {
+        (start..start + 10)
             .map(|n| {
                 json!({
-                    "url": proving_ground.url("2.limits.test", &format!("/items/{prefix}-{n:02}")),
+                    "url": proving_ground.url("2.limits.test", &format!("/items/L-{n:04}")),
                     "label": "page"
                 })
             })
             .collect()
     };
     // Spend `datacenter` and `isp` 10-page quotas on `2.limits.test`.
-    for (run_id, kind, prefix) in [
-        ("spend-dc", "datacenter", "DC"),
-        ("spend-isp", "isp", "ISP"),
+    for (run_id, kind, start) in [
+        ("spend-dc", "datacenter", 1_usize),
+        ("spend-isp", "isp", 11_usize),
     ] {
         let mut s = list_settings(&proving_ground, &[kind], &json!({ "max": 0 }));
         s["proxy"]["kind"] = json!(kind);
         let fin = crawl_declaring(
             &mut engine,
             run_id,
-            &quota_seeds(prefix),
+            &quota_seeds(start),
             &json!({ "page": {} }),
             &s,
             &mut |_, _| json!({ "result": {} }),
@@ -1130,7 +1131,7 @@ fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
         &mut engine,
         "two-escalations-plus-retry",
         &[json!({
-            "url": proving_ground.url("2.limits.test", "/items/FINAL-01"),
+            "url": proving_ground.url("2.limits.test", "/items/L-0021"),
             "label": "page"
         })],
         &json!({ "page": {} }),
@@ -1164,7 +1165,7 @@ fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
 
     assert_eq!(handler_calls, 2);
     assert_eq!(
-        proxies_to(&proving_ground, "/items/FINAL-01"),
+        proxies_to(&proving_ground, "/items/L-0021"),
         BTreeSet::from([
             "datacenter".to_owned(),
             "isp".to_owned(),

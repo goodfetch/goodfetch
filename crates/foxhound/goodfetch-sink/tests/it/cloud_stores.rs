@@ -176,28 +176,37 @@ impl FakeGcs {
         std::os::unix::fs::PermissionsExt::set_mode(&mut bperms, 0o777);
         std::fs::set_permissions(data_dir.path().join(bucket), bperms).unwrap();
 
-        let port = allocate_ephemeral_port();
-        let host_port = format!("127.0.0.1:{port}");
-        let endpoint = format!("http://{host_port}");
-        let port_map = format!("{host_port}:4443");
         let vol_map = format!("{}:/data", data_dir.path().display());
-
-        let guard = ContainerGuard::spawn(
-            Self::IMAGE_FILE,
-            &["--user", "0:0", "-p", &port_map, "-v", &vol_map],
-            &[
-                "-scheme",
-                "http",
-                "-port",
-                "4443",
-                "-backend",
-                "memory",
-                "-external-url",
-                &endpoint,
-                "-data",
-                "/data",
-            ],
-        );
+        let (guard, (host_port, endpoint)) =
+            ContainerGuard::spawn_with_bind_retry(Self::IMAGE_FILE, || {
+                let port = allocate_ephemeral_port();
+                let host_port = format!("127.0.0.1:{port}");
+                let endpoint = format!("http://{host_port}");
+                let port_map = format!("{host_port}:4443");
+                (
+                    (host_port, endpoint.clone()),
+                    vec![
+                        "--user".to_owned(),
+                        "0:0".to_owned(),
+                        "-p".to_owned(),
+                        port_map,
+                        "-v".to_owned(),
+                        vol_map.clone(),
+                    ],
+                    vec![
+                        "-scheme".to_owned(),
+                        "http".to_owned(),
+                        "-port".to_owned(),
+                        "4443".to_owned(),
+                        "-backend".to_owned(),
+                        "memory".to_owned(),
+                        "-external-url".to_owned(),
+                        endpoint,
+                        "-data".to_owned(),
+                        "/data".to_owned(),
+                    ],
+                )
+            });
         wait_tcp(&host_port);
         Self {
             _guard: guard,

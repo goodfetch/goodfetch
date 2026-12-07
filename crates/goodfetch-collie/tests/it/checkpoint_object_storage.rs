@@ -30,7 +30,10 @@ use bytes::Bytes;
 use goodfetch_engine::aws_signing::{Credentials as AwsCredentials, Scope, signed_request};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_test_client::{Attached, HomeLayout, hello};
-use goodfetch_test_support::{MESSAGE_DEADLINE, TestEnv};
+use goodfetch_test_support::{
+    ContainerState, MESSAGE_DEADLINE, TestEnv, container_engine, container_logs, container_state,
+    detached_run_args, force_remove_container, published_port,
+};
 use http::Method;
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -50,22 +53,6 @@ const POLL: Duration = Duration::from_millis(50);
 const AZURITE_ACCOUNT: &str = "devstoreaccount1";
 const AZURITE_KEY: &str =
     "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
-
-/// Finds a working container engine (`docker` or `podman`); panics if none answers.
-fn container_engine() -> &'static str {
-    for candidate in ["docker", "podman"] {
-        if Command::new(candidate)
-            .arg("info")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            return candidate;
-        }
-    }
-    panic!(
-        "no container engine (docker or podman) answers; Linux object-storage Checkpoint tests require one"
-    );
-}
 
 /// Parses `[section]` `repository@digest` from `ci/object-storage/images.toml`.
 fn pinned_image(section: &str) -> String {
@@ -93,11 +80,6 @@ fn pinned_image(section: &str) -> String {
     format!("{repo}@{digest}")
 }
 
-fn free_loopback_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 struct Container {
     engine: &'static str,
     id: String,
@@ -121,11 +103,11 @@ impl Container {
             inspected.status.success(),
             "image {image} is not pulled; run `ci/object-storage/fetch.sh` or `just fetch`"
         );
-        let port = free_loopback_port();
-        let publish = format!("127.0.0.1:{port}:{container_port}");
+        let publish = format!("127.0.0.1::{container_port}");
         let mut command = Command::new(engine);
         command
-            .args(["run", "--detach", "-p", &publish])
+            .args(detached_run_args(false))
+            .args(["-p", &publish])
             .args(extra_run_args)
             .arg(&image)
             .args(cmd_args);
@@ -136,7 +118,12 @@ impl Container {
             String::from_utf8_lossy(&output.stderr)
         );
         let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let container = Self { engine, id, port };
+        let mut container = Self {
+            engine,
+            id,
+            port: 0,
+        };
+        container.port = published_port(engine, &container.id, &format!("{container_port}/tcp"));
         container.wait_tcp();
         container
     }
@@ -148,28 +135,26 @@ impl Container {
             if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
                 return;
             }
+            if let ContainerState::Exited { exit_code } = container_state(self.engine, &self.id) {
+                panic!(
+                    "container {} exited early (code {exit_code:?}) before listening on {addr}:\n{}",
+                    self.id,
+                    container_logs(self.engine, &self.id)
+                );
+            }
             std::thread::sleep(POLL);
         }
-        let logs = Command::new(self.engine)
-            .args(["logs", &self.id])
-            .output()
-            .map(|o| {
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-            })
-            .unwrap_or_default();
-        panic!("container {} did not listen on {addr}:\n{logs}", self.id);
+        panic!(
+            "container {} did not listen on {addr}:\n{}",
+            self.id,
+            container_logs(self.engine, &self.id)
+        );
     }
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = Command::new(self.engine)
-            .args(["rm", "-f", "--volumes", &self.id])
-            .output();
+        force_remove_container(self.engine, &self.id);
     }
 }
 

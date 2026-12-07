@@ -201,7 +201,9 @@ impl DaemonClient {
         let id = id.into();
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         loop {
-            let message = self.next().expect("the engine closed before replying");
+            let message = self.next().unwrap_or_else(|| {
+                panic!("the engine closed before replying to `{method}` (id {id})")
+            });
             if is_handler_request(&message) {
                 if let Some(mut reply) = handler(&message["params"]) {
                     reply["jsonrpc"] = json!("2.0");

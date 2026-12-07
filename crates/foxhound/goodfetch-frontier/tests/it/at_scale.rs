@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::PAGE_CACHE_KIB;
 use goodfetch_frontier::{
@@ -67,6 +68,7 @@ impl RunFile {
             SharedBudget::new(budget),
             move || acknowledged.load(Ordering::SeqCst),
             &Metrics::none(),
+            Entropy::seeded(env.seed()),
         );
         invariants.fill_memory(&connection).unwrap();
         let file = Self {

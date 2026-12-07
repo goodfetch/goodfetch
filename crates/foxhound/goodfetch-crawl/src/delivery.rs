@@ -3679,7 +3679,11 @@ async fn open(
     let stored = Stored::new(
         run.state().clone(),
         within,
-        (admission.keys(), run.identity().clock()),
+        (
+            admission.keys(),
+            run.identity().clock(),
+            run.fork_entropy().await,
+        ),
         run.identity().metrics(),
     );
     stored

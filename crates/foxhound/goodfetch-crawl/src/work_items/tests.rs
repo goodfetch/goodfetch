@@ -589,6 +589,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
         goodfetch_frontier::SharedBudget::new(1024 * 1024),
         || 0,
         &metrics,
+        Entropy::seeded(1),
     );
     let invariants = crate::invariants::Invariants::new(
         frontier,

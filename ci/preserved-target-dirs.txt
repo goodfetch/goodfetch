@@ -17,6 +17,7 @@ msrv
 perf-base
 perf-base-tree
 perf-reference
+perf-startup-isolated
 perf-reference-cache.json
 perf-checkpoints.jsonl
 stress-base

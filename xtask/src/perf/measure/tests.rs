@@ -10,11 +10,13 @@ use crate::perf::reference_cache::{self, CacheHits, HostFingerprint, TreePositio
 use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
 use super::{
-    Plan, PoolJob, PoolSide, PreparedRun, admission_filter, cargo_bench, cargo_bench_batches,
-    has_valid_worktree, hash_head_executables_from_messages, is_clean_tree_at,
-    max_parallel_perf_trees, measure_at_once_with_workers, move_tree, persist_cache_entries,
-    plan_head_jobs, reference_tree, remove_reference_tree, run_pool, serial_tree_cargo_build_jobs,
-    size_limit, target_priority, target_tokens, verify_shadow_diff,
+    Plan, PoolJob, PoolSide, PreparedRun, STARTUP_COLLIE_BIN_ENV, STARTUP_FOXHOUND_BIN_ENV,
+    STARTUP_ISOLATED_TARGET, admission_command, admission_filter, cargo_bench, cargo_bench_batches,
+    cargo_command, cargo_startup_binary_builds, has_valid_worktree,
+    hash_head_executables_from_messages, is_clean_tree_at, make_bench_job, max_parallel_perf_trees,
+    measure_at_once_with_workers, move_tree, persist_cache_entries, plan_head_jobs, reference_tree,
+    remove_reference_tree, run_pool, serial_tree_cargo_build_jobs, size_limit, target_priority,
+    target_tokens, verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -540,6 +542,7 @@ fn preserved_target_dirs_includes_perf_reference_and_checkpoints() {
         "perf-base",
         "perf-base-tree",
         "perf-reference",
+        "perf-startup-isolated",
         "perf-reference-cache.json",
         "perf-checkpoints.jsonl",
         "stress-base",
@@ -836,6 +839,7 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
     plan_hashes.insert("goodfetch-engine/instructions".to_owned(), engine_sha);
     let plan = Plan {
         base: "0000000000000000000000000000000000000000".to_owned(),
+        head_commit: None,
         head_targets: vec![
             "goodfetch-collie/startup".to_owned(),
             "goodfetch-engine/instructions".to_owned(),
@@ -994,6 +998,7 @@ fn persist_cache_entries_backfills_exe_reused_head_into_clean_commit() {
 
     let plan = Plan {
         base: "0000000000000000000000000000000000000000".to_owned(),
+        head_commit: None,
         head_targets: vec![
             "goodfetch-collie/startup".to_owned(),
             "goodfetch-engine/instructions".to_owned(),
@@ -1072,5 +1077,274 @@ fn persist_cache_entries_backfills_exe_reused_head_into_clean_commit() {
             &fp
         ),
         None
+    );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum EnvEntry {
+    Unchanged,
+    Removed,
+    Set(String),
+}
+
+fn command_env_entry(cmd: &Command, key: &str) -> EnvEntry {
+    match cmd.get_envs().find(|(k, _)| *k == OsStr::new(key)) {
+        None => EnvEntry::Unchanged,
+        Some((_, None)) => EnvEntry::Removed,
+        Some((_, Some(val))) => EnvEntry::Set(val.to_string_lossy().into_owned()),
+    }
+}
+
+fn assert_isolated_startup_env(
+    cmd: &Command,
+    set_key: &str,
+    removed_key: &str,
+    expected_suffix: &str,
+) {
+    let EnvEntry::Set(val) = command_env_entry(cmd, set_key) else {
+        panic!("expected {set_key} to be set on command");
+    };
+    let path = PathBuf::from(&val);
+    assert!(
+        path.is_absolute(),
+        "isolated binary path must be absolute, got {val}"
+    );
+    assert!(
+        path.ends_with(expected_suffix),
+        "unexpected isolated path `{val}` (expected suffix `{expected_suffix}`)"
+    );
+    assert_eq!(
+        command_env_entry(cmd, removed_key),
+        EnvEntry::Removed,
+        "other startup env {removed_key} must stay removed"
+    );
+}
+
+#[test]
+fn cargo_command_clears_stale_startup_binary_env_vars() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let cmd = cargo_command(
+        OsStr::new("cargo"),
+        temp.path(),
+        &temp.path().join("target"),
+    );
+    assert_eq!(
+        command_env_entry(&cmd, STARTUP_COLLIE_BIN_ENV),
+        EnvEntry::Removed,
+        "cargo_command must remove stale {STARTUP_COLLIE_BIN_ENV}"
+    );
+    assert_eq!(
+        command_env_entry(&cmd, STARTUP_FOXHOUND_BIN_ENV),
+        EnvEntry::Removed,
+        "cargo_command must remove stale {STARTUP_FOXHOUND_BIN_ENV}"
+    );
+}
+
+#[test]
+fn cargo_startup_binary_builds_emits_separate_isolated_builds_only_for_startup_targets() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("invariant: xtask has workspace parent");
+    let side_target = workspace_root.join("target/perf-base");
+    let expected_isolated_target = side_target.join(STARTUP_ISOLATED_TARGET);
+
+    let non_startup = vec![
+        "goodfetch-engine/instructions".to_owned(),
+        "goodfetch-foxhound/heap".to_owned(),
+        "goodfetch-foxhound/instructions".to_owned(),
+    ];
+    assert!(
+        cargo_startup_binary_builds(
+            OsStr::new("cargo"),
+            workspace_root,
+            &side_target,
+            &non_startup,
+        )
+        .is_empty(),
+        "non-startup targets must not trigger isolated startup binary builds"
+    );
+
+    let selected = vec![
+        "goodfetch-foxhound/startup".to_owned(),
+        "goodfetch-collie/startup".to_owned(),
+        "goodfetch-collie/startup".to_owned(),
+        "goodfetch-engine/instructions".to_owned(),
+    ];
+    let builds =
+        cargo_startup_binary_builds(OsStr::new("cargo"), workspace_root, &side_target, &selected);
+    assert_eq!(
+        builds.len(),
+        2,
+        "must emit one separate build per startup binary"
+    );
+
+    let expected = [
+        (
+            "isolated goodfetch-collie binary",
+            vec![
+                "build",
+                "--locked",
+                "--profile",
+                "bench",
+                "--package",
+                "goodfetch-collie",
+                "--bin",
+                "goodfetch-collie",
+                "--features",
+                "executable",
+            ],
+        ),
+        (
+            "isolated goodfetch-foxhound binary",
+            vec![
+                "build",
+                "--locked",
+                "--profile",
+                "bench",
+                "--package",
+                "goodfetch-foxhound",
+                "--bin",
+                "goodfetch-foxhound",
+                "--features",
+                "executable",
+            ],
+        ),
+    ];
+    for ((label, cmd), (exp_label, exp_args)) in builds.iter().zip(expected.iter()) {
+        assert_eq!(label, exp_label);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, *exp_args);
+        assert!(
+            !args.iter().any(|arg| arg == BENCH_FEATURE_UNIFIER_PACKAGE),
+            "isolated startup build must never include {BENCH_FEATURE_UNIFIER_PACKAGE}: {args:?}"
+        );
+        assert_eq!(
+            command_env_entry(cmd, "CARGO_TARGET_DIR"),
+            EnvEntry::Set(expected_isolated_target.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            command_env_entry(cmd, STARTUP_COLLIE_BIN_ENV),
+            EnvEntry::Removed
+        );
+        assert_eq!(
+            command_env_entry(cmd, STARTUP_FOXHOUND_BIN_ENV),
+            EnvEntry::Removed
+        );
+    }
+}
+
+#[test]
+fn make_bench_job_passes_absolute_isolated_startup_binary_paths() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let root = temp.path();
+    let rel_target = relative_from_cwd(&root.join("target/perf-reference"));
+    let gungraun_root = root.join("target/perf/gungraun");
+    let parts_dir = root.join("target/perf/parts");
+
+    let collie_job = make_bench_job(
+        PoolSide::Reference,
+        0,
+        "goodfetch-collie/startup",
+        4,
+        &gungraun_root,
+        &parts_dir,
+        OsStr::new("cargo"),
+        root,
+        &rel_target,
+    );
+    assert_isolated_startup_env(
+        &collie_job.command,
+        STARTUP_COLLIE_BIN_ENV,
+        STARTUP_FOXHOUND_BIN_ENV,
+        &format!(
+            "target/perf-reference/{STARTUP_ISOLATED_TARGET}/release/goodfetch-collie{}",
+            std::env::consts::EXE_SUFFIX
+        ),
+    );
+
+    let foxhound_job = make_bench_job(
+        PoolSide::Base,
+        1,
+        "goodfetch-foxhound/startup",
+        4,
+        &gungraun_root,
+        &parts_dir,
+        OsStr::new("cargo"),
+        root,
+        &root.join("target/perf-base"),
+    );
+    assert_isolated_startup_env(
+        &foxhound_job.command,
+        STARTUP_FOXHOUND_BIN_ENV,
+        STARTUP_COLLIE_BIN_ENV,
+        &format!(
+            "target/perf-base/{STARTUP_ISOLATED_TARGET}/release/goodfetch-foxhound{}",
+            std::env::consts::EXE_SUFFIX
+        ),
+    );
+
+    let non_startup_job = make_bench_job(
+        PoolSide::Head,
+        2,
+        "goodfetch-foxhound/heap",
+        4,
+        &gungraun_root,
+        &parts_dir,
+        OsStr::new("cargo"),
+        root,
+        &root.join("target"),
+    );
+    assert_eq!(
+        command_env_entry(&non_startup_job.command, STARTUP_COLLIE_BIN_ENV),
+        EnvEntry::Removed
+    );
+    assert_eq!(
+        command_env_entry(&non_startup_job.command, STARTUP_FOXHOUND_BIN_ENV),
+        EnvEntry::Removed
+    );
+}
+
+#[test]
+fn admission_command_passes_absolute_isolated_startup_binary_paths() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let root = temp.path();
+    let gungraun_root = root.join("target/perf/gungraun");
+
+    let admit_collie = admission_command(
+        OsStr::new("cargo"),
+        root,
+        &root.join("target"),
+        "goodfetch-collie/startup",
+        "startup::startup::version",
+        &gungraun_root.join("run-01-0"),
+    );
+    assert_isolated_startup_env(
+        &admit_collie,
+        STARTUP_COLLIE_BIN_ENV,
+        STARTUP_FOXHOUND_BIN_ENV,
+        &format!(
+            "target/{STARTUP_ISOLATED_TARGET}/release/goodfetch-collie{}",
+            std::env::consts::EXE_SUFFIX
+        ),
+    );
+
+    let admit_other = admission_command(
+        OsStr::new("cargo"),
+        root,
+        &root.join("target"),
+        "goodfetch-engine/instructions",
+        "instructions::engine::dispatch",
+        &gungraun_root.join("run-01-1"),
+    );
+    assert_eq!(
+        command_env_entry(&admit_other, STARTUP_COLLIE_BIN_ENV),
+        EnvEntry::Removed
+    );
+    assert_eq!(
+        command_env_entry(&admit_other, STARTUP_FOXHOUND_BIN_ENV),
+        EnvEntry::Removed
     );
 }

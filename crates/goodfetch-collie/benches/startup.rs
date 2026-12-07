@@ -41,7 +41,7 @@
 //! counts out; a fork early by 160,000 instructions came once in more
 //! than 80 runs, the other early ones by under 30,000.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::formats::USER_CONFIGURATION;
 use goodfetch_protocol::settings::HOME_VARIABLE;
@@ -54,6 +54,33 @@ const HELLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/fixtures/hello
 
 /// The Attached engine's Goodfetch home, in gungraun's sandbox.
 const HOME: &str = "home";
+
+/// Environment variable through which `xtask perf` supplies an isolated
+/// production-only `--profile bench --features executable` Collie binary
+/// (free of `[dev-dependencies]` feature unification, #4437).
+const STARTUP_BIN_ENV: &str = "GOODFETCH_PERF_STARTUP_COLLIE_BIN";
+
+/// Resolves the Collie executable for all startup benchmarks: prefers the
+/// isolated `--profile bench --features executable` binary supplied by
+/// `xtask perf` via [`STARTUP_BIN_ENV`], falling back to
+/// `CARGO_BIN_EXE_goodfetch-collie` only when unset (for standalone local
+/// `cargo bench`, #4437).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "startup benchmark driver reads its xtask-supplied isolated binary path from the environment (ADR 0059, #4437)"
+)]
+fn startup_executable() -> PathBuf {
+    match std::env::var_os(STARTUP_BIN_ENV) {
+        Some(path) => {
+            assert!(
+                !path.is_empty(),
+                "{STARTUP_BIN_ENV} is set but empty; pass an absolute path or unset it"
+            );
+            PathBuf::from(path)
+        }
+        None => PathBuf::from(env!("CARGO_BIN_EXE_goodfetch-collie")),
+    }
+}
 
 /// Makes [`HOME`] in the sandbox, whose user configuration gives the engine
 /// one thread of each kind and an hour between the governor's samples.
@@ -92,7 +119,7 @@ fn engine_bench_config() -> BinaryBenchmarkConfig {
     config = engine_bench_config()
 )]
 fn attached_engine_answers_hello() -> gungraun::Command {
-    gungraun::Command::new(env!("CARGO_BIN_EXE_goodfetch-collie"))
+    gungraun::Command::new(startup_executable())
         .arg("attached-engine")
         .env(HOME_VARIABLE, HOME)
         .stdin(Stdin::from(Stdio::File(HELLO.into())))
@@ -107,16 +134,20 @@ fn attached_engine_answers_hello() -> gungraun::Command {
     config = engine_bench_config()
 )]
 fn engine_info_on_auto() -> gungraun::Command {
-    gungraun::Command::new(env!("CARGO_BIN_EXE_goodfetch-collie"))
+    gungraun::Command::new(startup_executable())
         .args(["engine", "info", "--json"])
         .env(HOME_VARIABLE, HOME)
         .build()
 }
 
-#[binary_benchmark]
+#[binary_benchmark(
+    setup = pinned_home(),
+    config = BinaryBenchmarkConfig::default().sandbox(Sandbox::new(true))
+)]
 fn version() -> gungraun::Command {
-    gungraun::Command::new(env!("CARGO_BIN_EXE_goodfetch-collie"))
+    gungraun::Command::new(startup_executable())
         .arg("--version")
+        .env(HOME_VARIABLE, HOME)
         .build()
 }
 

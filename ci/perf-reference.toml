@@ -86,9 +86,3 @@ figure = "goodfetch-engine/instructions::engine::run_state_writes/hundred_record
 up_to = 5848624
 cause = "sqlite_store open path (Durability::apply) drift measured on 9b77b38647; #4438 bisects and trims it"
 decision = "TESTING.md Exception X40: temporary exception of 2026-12-04 under ADR 0140 note of 2026-12-04; removed by issue 4438"
-
-[[accepted]]
-figure = "goodfetch-foxhound/heap::crawl::in_memory_pages total-allocations"
-up_to = 468318
-cause = "in-memory crawl page allocation drift measured on 9b77b38647 (up from 394.8k in T3 Run #4); #4439 bisects and fixes it"
-decision = "TESTING.md Exception X40: temporary exception of 2026-12-04 under ADR 0140 note of 2026-12-04; removed by issue 4439"

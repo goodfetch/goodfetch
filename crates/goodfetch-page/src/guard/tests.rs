@@ -16,13 +16,17 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::connection::{CLOSED, Form};
-use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::page::actions::{InputFile, SelectOption};
+use goodfetch_protocol::page::{LocatorBy, LocatorStep, PageId, SessionId};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
-use super::check::{CHECK, Seen};
+use super::check::compact::compact_bundle_into;
+use super::check::{
+    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
+};
 use super::{Acted, Action, Landed, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
@@ -552,5 +556,316 @@ fn guard_act_reports_latest_attached_step_when_budget_expires_before_isolated_pr
         details.get("waited_for"),
         Some(&json!("target_attached")),
         "expected target_attached, got: {details:?}"
+    );
+}
+
+/// `GUARD_BUNDLE` derefs to a static `&str` as consumed by CDP
+/// `Runtime.evaluate`, exposes all four guard entrypoints (`check`, `disarm`,
+/// `setValue`, `settled`), and stays compact so one-time bundle installation
+/// stays well within the guard heap budget.
+#[test]
+fn guard_bundle_is_compact_and_exposes_all_guard_entrypoints() {
+    let bundle: &str = &GUARD_BUNDLE;
+    let bundle_again: &str = &GUARD_BUNDLE;
+
+    assert_ne!(bundle, "");
+    assert!(
+        std::ptr::eq(bundle.as_ptr(), bundle_again.as_ptr()),
+        "GUARD_BUNDLE must point to static read-only storage"
+    );
+    assert!(std::str::from_utf8(bundle.as_bytes()).is_ok());
+    assert!(bundle.starts_with("(()=>{"));
+    assert!(bundle.ends_with("})()"));
+    assert!(bundle.contains("function resolveLocator("));
+    assert!(bundle.contains("async function check("));
+    assert!(bundle.contains("function disarm()"));
+    assert!(bundle.contains("function setValue(value)"));
+    assert!(bundle.contains("check(arg)"));
+    assert!(bundle.contains("disarm()"));
+    assert!(bundle.contains("setValue(value)"));
+    assert!(bundle.contains("settled()"));
+    assert!(
+        bundle.len() < 41_000,
+        "expected compacted GUARD_BUNDLE < 41_000 bytes, got {} bytes",
+        bundle.len()
+    );
+}
+
+/// The compile-time JS compactor preserves string/template/regex literals,
+/// division, ASI-sensitive newlines, and non-mergeable operator spaces while
+/// stripping comments and redundant whitespace.
+#[test]
+fn js_compactor_preserves_literals_regexes_and_asi() {
+    let sample = ["/* header\n   block comment */\n\
+         function demo(a, b) {\n\
+           // line comment\n\
+           const s = \"a // not comment /* */  b\";\n\
+           const t = `head ${a ? \"}\" : `nested ${b}`} tail`;\n\
+           const r = /a[/]b\\//gi;\n\
+           const d = a / 2 + a++ / 2;\n\
+           const u = a - -b + +b;\n\
+           if (r.test(s + t)) {\n\
+             return\n\
+             d + u\n\
+           }\n\
+           return /ok/.test(s);\n\
+         }\n"];
+    let len = compact_bundle_into(&sample, None);
+    let mut buf = vec![0u8; len];
+    assert_eq!(compact_bundle_into(&sample, Some(&mut buf)), len);
+    let compacted = String::from_utf8(buf).expect("valid UTF-8");
+
+    assert!(!compacted.contains("header"));
+    assert!(!compacted.contains("line comment"));
+    assert!(compacted.contains("\"a // not comment /* */  b\""));
+    assert!(compacted.contains("`head ${a?\"}\":`nested ${b}`} tail`"));
+    assert!(compacted.contains("/a[/]b\\//gi"));
+    assert!(compacted.contains("a / 2 + a++ / 2"));
+    assert!(compacted.contains("a - -b + +b"));
+    assert!(compacted.contains("return\nd + u"));
+    assert!(compacted.contains("return /ok/.test(s);"));
+}
+
+/// Helper to compact a single JS snippet via `compact_bundle_into`.
+fn compact_snippet(source: &str) -> String {
+    let parts = [source];
+    let len = compact_bundle_into(&parts, None);
+    let mut buf = vec![0u8; len];
+    assert_eq!(compact_bundle_into(&parts, Some(&mut buf)), len);
+    String::from_utf8(buf).expect("compacted JS is valid UTF-8")
+}
+
+/// Statement-header `)` (`if`/`while`/`for`/`with`) and block `}` allow a
+/// following regex literal, whereas grouping `)` and object/function
+/// expression `}` treat `/` as division.
+#[test]
+fn js_compactor_distinguishes_regex_after_statement_headers_and_blocks_from_division() {
+    assert!(compact_snippet("if (x) /a  b/.test(s);").contains("/a  b/.test(s);"));
+    assert!(compact_snippet("if (x) /a = b/.test(s);").contains("/a = b/.test(s);"));
+    assert!(compact_snippet("while (x) /a  b/.test(s);").contains("/a  b/.test(s);"));
+    assert!(
+        compact_snippet("for (let i = 0; i < 1; i++) /a  b/.test(s);").contains("/a  b/.test(s);")
+    );
+    assert!(compact_snippet("with (x) /a  b/.test(s);").contains("/a  b/.test(s);"));
+    assert!(compact_snippet("{ foo(); }\n/a  b/.test(s);").contains("/a  b/.test(s);"));
+
+    let with_quote = compact_snippet("if (x) /a'b/.test(s);\n// comment\nconst y = 1;");
+    assert!(with_quote.contains("/a'b/.test(s);"), "got: {with_quote}");
+    assert!(!with_quote.contains("comment"), "got: {with_quote}");
+    assert!(with_quote.contains("const y=1;"), "got: {with_quote}");
+
+    let div_paren = compact_snippet("const d = (x) / 2; // comment\nconst e = (y) / 3;");
+    assert!(!div_paren.contains("comment"), "got: {div_paren}");
+    assert!(div_paren.contains("const e=(y) / 3;"), "got: {div_paren}");
+
+    let div_obj = compact_snippet("const o = { a: 1 } / 2; // comment\nconst k = 1;");
+    assert!(!div_obj.contains("comment"), "got: {div_obj}");
+    assert!(div_obj.contains("const k=1;"), "got: {div_obj}");
+
+    let div_fn =
+        compact_snippet("const f = function() { return 1; } / 2; // comment\nconst k = 1;");
+    assert!(!div_fn.contains("comment"), "got: {div_fn}");
+    assert!(div_fn.contains("const k=1;"), "got: {div_fn}");
+}
+
+/// Template `${...}` interpolations scan regex literals and comments using the
+/// same lexical rules so quotes or braces inside them never corrupt template
+/// boundaries.
+#[test]
+fn js_compactor_handles_regexes_and_comments_inside_template_interpolations() {
+    let quote_in_regex =
+        compact_snippet("const t = `${s.replace(/'/g, \"x\")} end`;\nconst y = 1;");
+    assert!(
+        quote_in_regex.contains('`') && quote_in_regex.contains(" end`;"),
+        "got: {quote_in_regex}"
+    );
+    assert!(quote_in_regex.contains("/'/g"), "got: {quote_in_regex}");
+    assert!(
+        quote_in_regex.contains("const y=1;"),
+        "got: {quote_in_regex}"
+    );
+
+    let brace_in_regex =
+        compact_snippet("const t = `${s.replace(/}/g, \"x\")} end`;\nconst y = 1;");
+    assert!(
+        brace_in_regex.contains("/}/g") && brace_in_regex.contains(" end`;"),
+        "got: {brace_in_regex}"
+    );
+    assert!(
+        brace_in_regex.contains("const y=1;"),
+        "got: {brace_in_regex}"
+    );
+
+    let brace_in_comment = compact_snippet("const t = `${/* } */ a} end`;\nconst y = 1;");
+    assert!(!brace_in_comment.contains("/*"), "got: {brace_in_comment}");
+    assert!(
+        brace_in_comment.contains("${a} end`;"),
+        "got: {brace_in_comment}"
+    );
+    assert!(
+        brace_in_comment.contains("const y=1;"),
+        "got: {brace_in_comment}"
+    );
+}
+
+/// Non-ASCII identifiers set division context (not regex), and unterminated
+/// `/*` block comments consume cleanly through EOF without leaking the final
+/// byte as code.
+#[test]
+fn js_compactor_handles_non_ascii_identifiers_and_unterminated_block_comments() {
+    let non_ascii = compact_snippet("const π = 4;\nconst h = π / 2; // comment\nconst k = π / 3;");
+    assert!(!non_ascii.contains("comment"), "got: {non_ascii}");
+    assert!(non_ascii.contains("const π=4;"), "got: {non_ascii}");
+    assert!(non_ascii.contains("const h=π / 2;"), "got: {non_ascii}");
+    assert!(non_ascii.contains("const k=π / 3;"), "got: {non_ascii}");
+
+    let unterminated = compact_snippet("const x = 1; /* abc");
+    assert_eq!(unterminated, "const x=1;");
+}
+
+/// `check::argument` serializes the exact wire JSON expected by `check.js`,
+/// omitting default/absent optional fields.
+#[test]
+fn check_argument_serializes_exact_wire_json() {
+    let minimal = argument(
+        Target::Locator("#submit", None, &[]),
+        "pointer",
+        Duration::from_millis(1_000),
+        false,
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+        CheckExtras::default(),
+    );
+    assert_eq!(
+        serde_json::to_value(&minimal).expect("minimal argument serializes"),
+        json!({
+            "action": "pointer",
+            "events": [
+                "pointerdown",
+                "mousedown",
+                "pointerup",
+                "mouseup",
+                "click",
+                "dblclick",
+                "contextmenu",
+            ],
+            "slice": 1000,
+            "selector": "#submit",
+        })
+    );
+
+    let by = LocatorBy::TestId {
+        test_id: goodfetch_protocol::page::LocatorText::Text("cta".to_owned()),
+    };
+    let steps = [LocatorStep::First];
+    let options = [SelectOption {
+        value: Some("fr".to_owned()),
+        label: None,
+        index: None,
+    }];
+    let files = [InputFile {
+        name: "a.txt".to_owned(),
+        mime_type: Some("text/plain".to_owned()),
+        content_base64: "YQ==".to_owned(),
+    }];
+    let full = argument(
+        Target::Locator("", Some(&by), &steps),
+        "hover",
+        Duration::from_millis(250),
+        true,
+        "data-qa",
+        CheckExtras {
+            force: true,
+            events: &HOVER_EVENTS,
+            options: Some(&options),
+            files: Some(&files),
+        },
+    );
+    assert_eq!(
+        serde_json::to_value(&full).expect("full argument serializes"),
+        json!({
+            "action": "hover",
+            "events": ["pointermove", "mousemove", "pointerenter", "mouseenter"],
+            "slice": 250,
+            "human_scroll": true,
+            "force": true,
+            "options": options,
+            "files": files,
+            "test_id_attribute": "data-qa",
+            "selector": "",
+            "by": by,
+            "steps": steps,
+        })
+    );
+
+    let handle_arg = argument(
+        Target::Handle(42),
+        "pointer",
+        Duration::from_millis(500),
+        false,
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+        CheckExtras::default(),
+    );
+    assert_eq!(
+        serde_json::to_value(&handle_arg).expect("handle argument serializes"),
+        json!({
+            "action": "pointer",
+            "events": [
+                "pointerdown",
+                "mousedown",
+                "pointerup",
+                "mouseup",
+                "click",
+                "dblclick",
+                "contextmenu",
+            ],
+            "slice": 500,
+            "handle": 42,
+        })
+    );
+}
+
+/// `check::wait_argument` serializes the exact wire JSON expected by
+/// `check.js`, omitting default/absent optional fields.
+#[test]
+fn wait_argument_serializes_exact_wire_json() {
+    let wait_minimal = wait_argument(
+        (".row", None, &[]),
+        "visible",
+        (None, None),
+        Duration::from_millis(1_000),
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+    );
+    assert_eq!(
+        serde_json::to_value(&wait_minimal).expect("minimal wait argument serializes"),
+        json!({
+            "selector": ".row",
+            "action": "visible",
+            "slice": 1000,
+        })
+    );
+
+    let by = LocatorBy::TestId {
+        test_id: goodfetch_protocol::page::LocatorText::Text("cta".to_owned()),
+    };
+    let steps = [LocatorStep::First];
+    let wait_full = wait_argument(
+        ("", Some(&by), &steps),
+        "count",
+        (Some(1), Some(5)),
+        Duration::from_millis(750),
+        "data-qa",
+    );
+    assert_eq!(
+        serde_json::to_value(&wait_full).expect("full wait argument serializes"),
+        json!({
+            "selector": "",
+            "action": "count",
+            "slice": 750,
+            "by": by,
+            "steps": steps,
+            "test_id_attribute": "data-qa",
+            "min": 1,
+            "max": 5,
+        })
     );
 }

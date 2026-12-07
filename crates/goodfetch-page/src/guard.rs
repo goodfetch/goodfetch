@@ -53,7 +53,7 @@ use goodfetch_protocol::page::{
 };
 use goodfetch_protocol::settings::SettingLimit;
 use secrecy::ExposeSecret as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use self::check::{
@@ -892,9 +892,9 @@ pub(super) enum CheckOutcome {
 /// Runs one `check.js` check against `turn`, enforcing the grace timer once
 /// `answered` is `true` so a hanging follow-up check preserves the last seen
 /// waiting step.
-pub(super) async fn check_once(
+pub(super) async fn check_once<A: Serialize + Sync>(
     turn: &mut Turn,
-    argument: &serde_json::Value,
+    argument: &A,
     budget: &mut ActionBudget,
     (clock, progress, remaining): (&Clock, Option<&Progress>, Duration),
     answered: &mut bool,

@@ -4,11 +4,12 @@
 //! `just existing-code <issue>` checks one issue; the sweep checks every
 //! `ready-for-agent` issue.
 
+mod draft;
 mod evidence;
 mod list;
 mod sweep;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
@@ -30,9 +31,19 @@ pub(crate) enum Command {
     /// Checks one issue's `Existing code` list against `origin/main`: fails
     /// on a spec with no list, a list with no known read commit on `main`, an
     /// item that cites nothing, and a cited path, symbol or line that moved.
+    /// With `--file`, runs completely offline against a local Markdown draft
+    /// and additionally checks draft-format rules and `wording.toml` prose.
     Check {
-        /// The issue's number.
-        issue: u64,
+        /// The issue's number (mutually exclusive with `--file`).
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        issue: Option<u64>,
+        /// Check a local Markdown draft file offline against local `origin/main`.
+        #[arg(long, value_name = "PATH", conflicts_with = "issue")]
+        file: Option<PathBuf>,
+        /// Enforce spec-level `Existing code` rules for `--file` even if the
+        /// draft's first heading does not start with `Spec:`.
+        #[arg(long, requires = "file")]
+        spec: bool,
         #[command(flatten)]
         github: github::Arguments,
     },
@@ -53,7 +64,18 @@ pub(crate) enum Command {
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
     match command {
-        Command::Check { issue, github } => {
+        Command::Check {
+            issue: _,
+            file: Some(file),
+            spec,
+            github: _,
+        } => run_file_check(root, environment, &file, spec),
+        Command::Check {
+            issue: Some(issue),
+            file: None,
+            spec: _,
+            github,
+        } => {
             let api = github.authenticated(environment.token())?;
             let issue: Issue = api.get(&format!("/repos/{}/issues/{issue}", github.repository))?;
             if issue.pull_request.is_some() {
@@ -71,12 +93,60 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             check::note(&findings(moved));
             Ok(check::report(&findings(failed)))
         }
+        Command::Check {
+            issue: None,
+            file: None,
+            ..
+        } => bail!("either an issue number or `--file <path>` is required"),
         Command::Sweep { apply, github } => {
             let api = github.authenticated(environment.token())?;
             sweep::sweep(&Checker::new(root)?, &api, &github.repository, apply)?;
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
+)]
+fn run_file_check(
+    root: &Path,
+    environment: &Environment,
+    file: &Path,
+    spec: bool,
+) -> Result<ExitCode> {
+    let resolved = environment.path(file);
+    let body = std::fs::read_to_string(&resolved)
+        .with_context(|| format!("reading draft {}", resolved.display()))?;
+    let label = file.display().to_string();
+    let mut draft_findings = draft::check(root, &label, &body)?;
+
+    let is_spec = spec || draft::heading_starts_with_spec(&body);
+    let synthetic = Issue {
+        number: 0,
+        title: if is_spec {
+            String::from("Spec: draft")
+        } else {
+            String::from("Draft")
+        },
+        body: Some(body),
+        created_at: Timestamp::now(),
+        sub_issues_summary: None,
+        parent_issue_url: None,
+        pull_request: None,
+    };
+    let problems = Checker::new(root)?.check(&synthetic)?;
+    for problem in &problems {
+        let finding = problem.finding_for(&label);
+        if problem.only_moved() {
+            draft_findings.notes.push(finding);
+        } else {
+            draft_findings.errors.push(finding);
+        }
+    }
+    check::note(&draft_findings.notes);
+    Ok(check::report(&draft_findings.errors))
 }
 
 /// An issue as GitHub's REST interface answers it.
@@ -200,9 +270,13 @@ impl Problem {
     }
 
     fn finding(&self, issue: u64) -> Finding {
+        self.finding_for(&format!("#{issue}"))
+    }
+
+    fn finding_for(&self, subject_prefix: &str) -> Finding {
         let kind = self.kind.name();
         match &self.item {
-            None => Finding::new(kind, format!("#{issue}"), self.says.clone()),
+            None => Finding::new(kind, subject_prefix.to_owned(), self.says.clone()),
             Some(About {
                 index,
                 statement,
@@ -210,8 +284,8 @@ impl Problem {
             }) => Finding::new(
                 kind,
                 match citation {
-                    Some(citation) => format!("#{issue} {citation}"),
-                    None => format!("#{issue} item {index}"),
+                    Some(citation) => format!("{subject_prefix} {citation}"),
+                    None => format!("{subject_prefix} item {index}"),
                 },
                 format!("{}; item {index}: {statement}", self.says),
             ),

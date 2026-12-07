@@ -402,7 +402,7 @@ impl Drop for Valkey {
         #[cfg(target_os = "linux")]
         {
             let _removed = Command::new(self.engine)
-                .args(["rm", "--force", &self.container])
+                .args(["rm", "--force", "--volumes", &self.container])
                 .output();
         }
         #[cfg(target_os = "macos")]
@@ -536,7 +536,7 @@ impl ValkeyCluster {
 impl Drop for ValkeyCluster {
     fn drop(&mut self) {
         let _removed = Command::new(self.engine)
-            .args(["rm", "--force", &self.container])
+            .args(["rm", "--force", "--volumes", &self.container])
             .output();
     }
 }
@@ -685,7 +685,7 @@ impl ValkeySentinel {
 impl Drop for ValkeySentinel {
     fn drop(&mut self) {
         let _removed = Command::new(self.engine)
-            .args(["rm", "--force", &self.container])
+            .args(["rm", "--force", "--volumes", &self.container])
             .output();
     }
 }

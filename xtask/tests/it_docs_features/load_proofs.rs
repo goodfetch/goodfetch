@@ -136,3 +136,23 @@ fn a_pull_request_is_refused() {
     assert_ne!(outcome.code, 0, "{}", outcome.stdout);
     assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
 }
+
+#[test]
+fn offline_file_mode_checks_local_draft_without_github_token() {
+    let workspace = Workspace::from_fixture("empty");
+    let clean = asking("It passes one normal run.");
+    let bad = asking("It passes 50 runs in a row.");
+    workspace.write("drafts/clean.md", clean.as_bytes());
+    workspace.write("drafts/bad.md", bad.as_bytes());
+
+    let ok = workspace.xtask(&["load-proofs", "check", "--file", "drafts/clean.md"]);
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    assert_eq!(ok.findings(), vec![]);
+
+    let fail = workspace.xtask(&["load-proofs", "check", "--file", "drafts/bad.md"]);
+    assert_eq!(fail.code, 1, "{}", fail.stderr);
+    assert_eq!(
+        fail.findings(),
+        vec![finding("load-proof", "drafts/bad.md line 8")]
+    );
+}

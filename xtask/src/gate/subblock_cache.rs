@@ -2287,7 +2287,7 @@ crates/goodfetch-engine/tests/snapshots/b.snap\n"
         let superseded_site = SiteEntry {
             content_key: "2".repeat(64),
             host: HOST.to_owned(),
-            origin: ORIGIN.to_owned(),
+            origin: "3333333333333333333333333333333333333333".to_owned(),
             tree: TREE.to_owned(),
             at: NOW - 3600,
             by: Layer::Merge,

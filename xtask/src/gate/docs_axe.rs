@@ -1229,8 +1229,8 @@ pub(crate) fn append_page_entries(records: &Path, entries: &[PageEntry], key: &K
 /// (failing closed without modifying the ledger on tamper), dropping entries
 /// expired past [`MAX_AGE`] and superseded duplicates while retaining the
 /// newest valid unexpired entry per `(page_id, audit_key, host)` and
-/// `(content_key, host)`, and atomically rewriting `docs-axe.tsv` via
-/// temp file + `sync_all` + rename (`X-37`, `#4530`).
+/// `(content_key, host, origin, tree, by)`, and atomically rewriting
+/// `docs-axe.tsv` via temp file + `sync_all` + rename (`X-37`, `#4530`).
 ///
 /// Returns `Ok(None)` when `docs-axe.tsv` does not exist yet, or
 /// `Ok(Some(remaining_count))` after atomic compaction.
@@ -1245,7 +1245,8 @@ pub(crate) fn compact_ledger(records: &Path, key: &Key, now: u64) -> Result<Opti
         }
         let entries = read_ledger_entries_unlocked(records, key)?;
         let mut latest_pages: BTreeMap<(String, String, String), PageEntry> = BTreeMap::new();
-        let mut latest_sites: BTreeMap<(String, String), SiteEntry> = BTreeMap::new();
+        let mut latest_sites: BTreeMap<(String, String, String, String, &'static str), SiteEntry> =
+            BTreeMap::new();
         for entry in entries {
             match entry {
                 LedgerEntry::Page(page) => {
@@ -1268,7 +1269,13 @@ pub(crate) fn compact_ledger(records: &Path, key: &Key, now: u64) -> Result<Opti
                     if past_max_age(now, site.at) {
                         continue;
                     }
-                    let dedup_key = (site.content_key.clone(), site.host.clone());
+                    let dedup_key = (
+                        site.content_key.clone(),
+                        site.host.clone(),
+                        site.origin.clone(),
+                        site.tree.clone(),
+                        site.by.name(),
+                    );
                     match latest_sites.get(&dedup_key) {
                         Some(existing) if existing.at > site.at => {}
                         _ => {
@@ -2456,7 +2463,7 @@ date = 2026-12-01
         .unwrap();
         append_site_entry(
             &records,
-            &make_site_entry(content_key, "host-a", old_origin, NOW - 5_000),
+            &make_site_entry(content_key, "host-a", new_origin, NOW - 5_000),
             &key,
         )
         .unwrap();
@@ -2494,6 +2501,33 @@ date = 2026-12-01
         assert!(after.contains(&LedgerEntry::Page(fresh_page)));
         assert!(after.contains(&LedgerEntry::Page(other_host_page)));
         verify_signed_entry(&records, &key, &fresh_site, NOW).unwrap();
+    }
+
+    #[test]
+    fn compact_ledger_preserves_earlier_unexpired_origin_for_verify_signed_entry() {
+        let (dir, build) = fixture_site();
+        let root = dir.path();
+        let records = root.join("records");
+        let key = test_key();
+        let content_key = compute_content_key(root, &build).unwrap();
+
+        let origin_a = "1111111111111111111111111111111111111111";
+        let origin_b = "2222222222222222222222222222222222222222";
+        let superseded_a = make_site_entry(content_key.clone(), "host-a", origin_a, NOW - 6_000);
+        let site_a = make_site_entry(content_key.clone(), "host-a", origin_a, NOW - 5_000);
+        let site_b = SiteEntry {
+            tree: "4444444444444444444444444444444444444444".to_owned(),
+            ..make_site_entry(content_key, "host-a", origin_b, NOW - 100)
+        };
+
+        append_site_entry(&records, &superseded_a, &key).unwrap();
+        append_site_entry(&records, &site_a, &key).unwrap();
+        append_site_entry(&records, &site_b, &key).unwrap();
+
+        let kept = compact_ledger(&records, &key, NOW).unwrap();
+        assert_eq!(kept, Some(2));
+        verify_signed_entry(&records, &key, &site_a, NOW).unwrap();
+        verify_signed_entry(&records, &key, &site_b, NOW).unwrap();
     }
 
     #[test]

@@ -258,32 +258,31 @@ pub fn retry_on_bind_conflict<T>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn run_arg_builders_include_test_label_and_stop_timeout() {
-        for args in [
-            detached_run_args(false),
-            detached_run_args(true),
-            foreground_run_args(),
-        ] {
-            let label_pos = args
-                .iter()
-                .position(|arg| *arg == "--label")
-                .expect("--label flag present");
-            assert_eq!(args.get(label_pos + 1), Some(&TEST_CONTAINER_LABEL));
+    #[rstest::rstest]
+    #[case::detached_keep(detached_run_args(false), false, true)]
+    #[case::detached_rm(detached_run_args(true), true, true)]
+    #[case::foreground_rm(foreground_run_args(), true, false)]
+    fn run_arg_builders_include_test_label_and_stop_timeout(
+        #[case] args: Vec<&'static str>,
+        #[case] expect_rm: bool,
+        #[case] expect_detach: bool,
+    ) {
+        let label_pos = args
+            .iter()
+            .position(|arg| *arg == "--label")
+            .expect("--label flag present");
+        assert_eq!(args.get(label_pos + 1), Some(&TEST_CONTAINER_LABEL));
 
-            let timeout_pos = args
-                .iter()
-                .position(|arg| *arg == "--stop-timeout")
-                .expect("--stop-timeout flag present");
-            assert_eq!(
-                args.get(timeout_pos + 1),
-                Some(&CONTAINER_STOP_TIMEOUT_SECS)
-            );
-        }
-        assert!(detached_run_args(true).contains(&"--rm"));
-        assert!(!detached_run_args(false).contains(&"--rm"));
-        assert!(foreground_run_args().contains(&"--rm"));
-        assert!(!foreground_run_args().contains(&"--detach"));
+        let timeout_pos = args
+            .iter()
+            .position(|arg| *arg == "--stop-timeout")
+            .expect("--stop-timeout flag present");
+        assert_eq!(
+            args.get(timeout_pos + 1),
+            Some(&CONTAINER_STOP_TIMEOUT_SECS)
+        );
+        assert_eq!(args.contains(&"--rm"), expect_rm);
+        assert_eq!(args.contains(&"--detach"), expect_detach);
     }
 
     #[test]

@@ -4243,16 +4243,15 @@ smoke-journeys.action=run\n";
         }
     }
 
-    #[test]
-    fn r7_non_cargo_steps_drop_shared_target_while_every_cargo_step_stays_serialized() {
-        for form in [
-            crate::gate::steps::Form::T2,
-            crate::gate::steps::Form::Quick,
-            crate::gate::steps::Form::All,
-            crate::gate::steps::Form::Docs,
-        ] {
-            assert_r7_topology_for_form(form);
-        }
+    #[rstest::rstest]
+    #[case::t2(crate::gate::steps::Form::T2)]
+    #[case::quick(crate::gate::steps::Form::Quick)]
+    #[case::all(crate::gate::steps::Form::All)]
+    #[case::docs(crate::gate::steps::Form::Docs)]
+    fn r7_non_cargo_steps_drop_shared_target_while_every_cargo_step_stays_serialized(
+        #[case] form: crate::gate::steps::Form,
+    ) {
+        assert_r7_topology_for_form(form);
     }
 
     struct PairOverlapAndCargoGuardExecutor {

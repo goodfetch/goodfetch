@@ -1825,27 +1825,61 @@ fn fold_wait_releases_fuzz_run_after_600s_cap_when_constrained_overruns() {
 #[test]
 fn base_fuzz_target_seconds_matches_fuzz_nightly_formula() {
     let n = FALLBACK_FUZZ_TARGET_COUNT;
-    let cases = [
-        (FuzzScope::Off, 32, Some(900), Some(7200), None),
-        (FuzzScope::Replay, 32, Some(900), Some(7200), None),
-        (FuzzScope::Quick, 32, None, Some(7200), Some(600)),
-        (FuzzScope::Quick, 16, Some(450), Some(7200), Some(450)),
-        (FuzzScope::Deep, 32, None, None, Some(1800)),
-        (FuzzScope::Deep, 16, None, None, Some(1200)),
-        (FuzzScope::Deep, 48, None, None, Some(3600)),
-        (FuzzScope::Deep, 32, None, Some(7200), Some(3600)),
-        (FuzzScope::Deep, 32, None, Some(20), Some(10)),
-        (FuzzScope::Deep, 32, Some(900), Some(7200), Some(900)),
-        (FuzzScope::Deep, 32, None, Some(1), None),
-        (FuzzScope::Deep, 16, None, Some(2), None),
-    ];
-    for (mode, cpus, target_s, total_s, expected) in cases {
-        assert_eq!(
-            base_fuzz_target_seconds(mode, cpus, n, target_s, total_s),
-            expected,
-            "mode={mode:?} cpus={cpus} target_s={target_s:?} total_s={total_s:?}"
-        );
-    }
+
+    // Off & Replay always return None regardless of overrides.
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Off, 32, n, Some(900), Some(7200)),
+        None
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Replay, 32, n, Some(900), Some(7200)),
+        None
+    );
+
+    // Quick ignores GOODFETCH_FUZZ_SECONDS and defaults to 600s unless TARGET_SECONDS is set.
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Quick, 32, n, None, Some(7200)),
+        Some(600)
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Quick, 16, n, Some(450), Some(7200)),
+        Some(450)
+    );
+
+    // Deep matches `ci/fuzz-nightly.sh`: TARGET_SECONDS wins, else total / ceil(n / total_cpus).
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 32, n, None, None),
+        Some(1800)
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 16, n, None, None),
+        Some(1200)
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 48, n, None, None),
+        Some(3600)
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 32, n, None, Some(7200)),
+        Some(3600)
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 32, n, None, Some(20)),
+        Some(10)
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 32, n, Some(900), Some(7200)),
+        Some(900)
+    );
+    // share == 0 returns None so fuzz-nightly.sh fails loudly instead of clamping or clobbering.
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 32, n, None, Some(1)),
+        None
+    );
+    assert_eq!(
+        base_fuzz_target_seconds(FuzzScope::Deep, 16, n, None, Some(2)),
+        None
+    );
 }
 
 #[test]

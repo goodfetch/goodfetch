@@ -1371,19 +1371,11 @@ reason = "Pre-existing baseline failure"
     }
 
     #[test]
-    fn prepare_saved_listing_validates_runners_and_emits_pytest_empty_receipt() {
+    fn prepare_saved_listing_rejects_corrupt_nextest_and_preserves_non_empty_pytest() {
         let dir = tempfile::tempdir().unwrap();
 
         // Corrupt/truncated JSON fails validation before persistence.
         assert!(prepare_saved_listing(Runner::Nextest, dir.path(), b"{".to_vec()).is_err());
-
-        // Empty pytest output (both 0-byte and exit-5 summary text) normalizes to positive receipt.
-        for raw in [b"".as_slice(), b"no tests collected in 0.01s\n".as_slice()] {
-            let prepared = prepare_saved_listing(Runner::Pytest, dir.path(), raw.to_vec()).unwrap();
-            let text = String::from_utf8(prepared).unwrap();
-            assert_eq!(text, "# goodfetch-pytest-listing-empty\n");
-            assert!(!text.contains("::"));
-        }
 
         // Non-empty pytest output is preserved verbatim.
         let non_empty = b"tests/test_smoke.py::test_ok\n".to_vec();
@@ -1391,6 +1383,17 @@ reason = "Pre-existing baseline failure"
             prepare_saved_listing(Runner::Pytest, dir.path(), non_empty.clone()).unwrap(),
             non_empty
         );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_bytes(b"")]
+    #[case::exit_5_summary(b"no tests collected in 0.01s\n")]
+    fn prepare_saved_listing_emits_pytest_empty_receipt(#[case] raw: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare_saved_listing(Runner::Pytest, dir.path(), raw.to_vec()).unwrap();
+        let text = String::from_utf8(prepared).unwrap();
+        assert_eq!(text, "# goodfetch-pytest-listing-empty\n");
+        assert!(!text.contains("::"));
     }
 
     #[test]

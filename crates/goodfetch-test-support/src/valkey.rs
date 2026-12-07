@@ -1039,34 +1039,43 @@ mod tests {
         assert!(matches!(fatal, Err(ContainerStartFailure::Fatal { .. })));
     }
 
-    #[test]
-    fn valkey_run_arg_builders_attach_test_label_stop_timeout_and_cluster_sigterm_trap() {
-        let image = "docker.io/valkey/valkey@sha256:deadbeef";
-        let cases = [
-            valkey_unix_run_args(Path::new("/tmp/valkey-sock"), image),
-            valkey_tcp_run_args(17_001, image),
-            valkey_cluster_run_args([17_001, 17_002, 17_003], image),
-            valkey_sentinel_run_args(17_001, 17_002, "mymaster", image),
-        ];
-        for args in cases {
-            let label_pos = args
-                .iter()
-                .position(|arg| arg == "--label")
-                .expect("--label flag present");
-            assert_eq!(
-                args.get(label_pos + 1).map(String::as_str),
-                Some(TEST_CONTAINER_LABEL)
-            );
-            let timeout_pos = args
-                .iter()
-                .position(|arg| arg == "--stop-timeout")
-                .expect("--stop-timeout flag present");
-            assert_eq!(
-                args.get(timeout_pos + 1).map(String::as_str),
-                Some(CONTAINER_STOP_TIMEOUT_SECS)
-            );
-        }
+    #[rstest::rstest]
+    #[case::unix(valkey_unix_run_args(
+        Path::new("/tmp/valkey-sock"),
+        "docker.io/valkey/valkey@sha256:deadbeef",
+    ))]
+    #[case::tcp(valkey_tcp_run_args(17_001, "docker.io/valkey/valkey@sha256:deadbeef"))]
+    #[case::cluster(valkey_cluster_run_args(
+        [17_001, 17_002, 17_003],
+        "docker.io/valkey/valkey@sha256:deadbeef",
+    ))]
+    #[case::sentinel(valkey_sentinel_run_args(
+        17_001,
+        17_002,
+        "mymaster",
+        "docker.io/valkey/valkey@sha256:deadbeef",
+    ))]
+    fn valkey_run_arg_builders_attach_test_label_and_stop_timeout(#[case] args: Vec<String>) {
+        let label_pos = args
+            .iter()
+            .position(|arg| arg == "--label")
+            .expect("--label flag present");
+        assert_eq!(
+            args.get(label_pos + 1).map(String::as_str),
+            Some(TEST_CONTAINER_LABEL)
+        );
+        let timeout_pos = args
+            .iter()
+            .position(|arg| arg == "--stop-timeout")
+            .expect("--stop-timeout flag present");
+        assert_eq!(
+            args.get(timeout_pos + 1).map(String::as_str),
+            Some(CONTAINER_STOP_TIMEOUT_SECS)
+        );
+    }
 
+    #[test]
+    fn valkey_cluster_script_traps_sigterm_without_tail_dev_null() {
         let script = valkey_cluster_script([17_001, 17_002, 17_003]);
         assert!(
             script.contains("trap 'exit 0' TERM INT"),

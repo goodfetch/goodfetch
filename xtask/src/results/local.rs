@@ -211,18 +211,24 @@ pub(crate) fn resolve_store_dir(
 }
 
 /// Streams [`IndexedOutcome`] rows across the selected index shards
-/// line-by-line via a buffered reader, reusing a single line buffer and safely
-/// skipping blank or malformed lines without loading any file into memory.
+/// line-by-line via a buffered reader under a shared `flock` on
+/// `index.jsonl.lock`, reusing a single line buffer and safely skipping blank
+/// or malformed lines without loading any file into memory.
 pub(crate) fn stream_index(
     store: &Path,
     window: IndexWindow,
     mut on_row: impl FnMut(IndexedOutcome) -> Result<()>,
 ) -> Result<()> {
-    let mut buf = Vec::new();
-    for path in index_paths(store, window)? {
-        stream_index_file(&path, &mut buf, &mut on_row)?;
+    if !store.is_dir() {
+        return Ok(());
     }
-    Ok(())
+    with_index_lock_shared(store, || {
+        let mut buf = Vec::new();
+        for path in index_paths(store, window)? {
+            stream_index_file(&path, &mut buf, &mut on_row)?;
+        }
+        Ok(())
+    })
 }
 
 fn index_paths(store: &Path, window: IndexWindow) -> Result<Vec<PathBuf>> {
@@ -533,6 +539,23 @@ fn with_index_lock<T>(store: &Path, op: impl FnOnce() -> Result<T>) -> Result<T>
     lock_file
         .lock()
         .with_context(|| format!("acquiring index lock {}", lock_path.display()))?;
+    let outcome = op();
+    let _ = lock_file.unlock();
+    outcome
+}
+
+fn with_index_lock_shared<T>(store: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    let lock_path = store.join(INDEX_LOCK_FILE);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening index lock {}", lock_path.display()))?;
+    lock_file
+        .lock_shared()
+        .with_context(|| format!("acquiring shared index lock {}", lock_path.display()))?;
     let outcome = op();
     let _ = lock_file.unlock();
     outcome
@@ -1233,5 +1256,51 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, vec![archived_row, active_row]);
+    }
+
+    #[test]
+    fn stream_index_waits_for_exclusive_index_lock_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("results-store");
+        let row = sample_indexed_outcome("crate::it locked", "2026-12-03T00:00:00Z", 1.5);
+        append_index(&store, std::slice::from_ref(&row)).unwrap();
+
+        let lock_path = store.join(INDEX_LOCK_FILE);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_bg = store.clone();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let res = stream_index(&store_bg, IndexWindow::All, |entry| {
+                seen.push(entry);
+                Ok(())
+            })
+            .map(|()| seen);
+            let _ = tx.send(res);
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "stream_index must block while exclusive index flock is held"
+        );
+
+        lock_file.unlock().unwrap();
+        drop(lock_file);
+
+        let seen = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("stream_index should finish after lock release")
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(seen, vec![row]);
     }
 }

@@ -544,12 +544,9 @@ struct FuzzReceipt {
     _mode: String,
     #[serde(rename = "stage")]
     _stage: String,
-    #[serde(rename = "status")]
-    _status: String,
-    #[serde(rename = "targets_expected")]
-    _targets_expected: usize,
-    #[serde(rename = "targets_with_receipt")]
-    _targets_with_receipt: usize,
+    status: String,
+    targets_expected: usize,
+    targets_with_receipt: usize,
     #[serde(default)]
     failures: Vec<FuzzReceiptFailure>,
 }
@@ -638,6 +635,7 @@ fn collect_fuzz_receipt_failures(
                 );
             }
             let (phase_key, _) = phase_dir_for_junit(&root_path, &receipt_path);
+            let receipt_has_items = !receipt.failures.is_empty();
             for item in receipt.failures {
                 if seen.insert((phase_key.clone(), item.target_key.clone())) {
                     failures.push(FuzzPhaseFailure {
@@ -648,6 +646,35 @@ fn collect_fuzz_receipt_failures(
                         artifact_path: item.artifact_path,
                         replay_command: item.replay_command,
                         log_path: item.log_path,
+                    });
+                }
+            }
+            if !receipt_has_items
+                && (receipt.status != "pass"
+                    || receipt.targets_with_receipt != receipt.targets_expected)
+            {
+                let target_key = format!("fuzz-receipt:{phase_key}");
+                if seen.insert((phase_key.clone(), target_key.clone())) {
+                    let failure_class = if receipt.targets_with_receipt == receipt.targets_expected
+                    {
+                        "phase-failed".to_owned()
+                    } else {
+                        "receipt-count-mismatch".to_owned()
+                    };
+                    failures.push(FuzzPhaseFailure {
+                        phase_key: phase_key.clone(),
+                        target_key,
+                        failure_class,
+                        exit_status: None,
+                        artifact_path: None,
+                        replay_command: format!(
+                            "inspect {} (status={}, targets_with_receipt={}/{})",
+                            receipt_path.display(),
+                            receipt.status,
+                            receipt.targets_with_receipt,
+                            receipt.targets_expected
+                        ),
+                        log_path: receipt_path.display().to_string(),
                     });
                 }
             }
@@ -1767,10 +1794,14 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::path::Path;
 
+    use rstest::rstest;
+
     use super::{
-        PhaseFailure, is_swarm_t3_simulation, parse_simulation_seed_from_junit,
+        PhaseFailure, TriageFromJunitArguments, TriageOutcome, collect_fuzz_receipt_failures,
+        fuzz_failure_report, is_swarm_t3_simulation, parse_simulation_seed_from_junit,
         select_balanced_failures,
     };
+    use crate::Environment;
     use crate::runners::Runner;
 
     fn failure_for(phase: &str, runner: Runner, test_id: &str) -> PhaseFailure {
@@ -2014,6 +2045,107 @@ mod tests {
                 false,
             ),
             "skip"
+        );
+    }
+
+    #[rstest]
+    #[case::status_fail_empty_failures("fail", 10, 10)]
+    #[case::receipt_count_mismatch_with_fail("fail", 10, 8)]
+    #[case::receipt_count_mismatch_with_pass("pass", 10, 8)]
+    fn collect_fuzz_receipt_failures_surfaces_non_replayable_finding_when_failed_or_incomplete_without_items(
+        #[case] status: &str,
+        #[case] targets_expected: usize,
+        #[case] targets_with_receipt: usize,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fuzz_dir = dir.path().join("fuzz-run");
+        std::fs::create_dir_all(&fuzz_dir).expect("create fuzz-run dir");
+        std::fs::write(
+            fuzz_dir.join("fuzz-receipt.json"),
+            format!(
+                r#"{{
+  "schema_version": 1,
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "deep",
+  "stage": "run",
+  "status": "{status}",
+  "targets_expected": {targets_expected},
+  "targets_with_receipt": {targets_with_receipt},
+  "failures": []
+}}"#
+            ),
+        )
+        .expect("write fuzz-receipt.json");
+
+        let args = TriageFromJunitArguments {
+            junit: vec![dir.path().to_path_buf()],
+            records: Some(dir.path().join("records")),
+            max_failures: 5,
+            no_bisect: true,
+            local_only: true,
+            test_command: None,
+            require_replay_junit: false,
+            github: crate::github::Arguments {
+                repository: "goodfetch/goodfetch".to_owned(),
+                api_url: crate::github::API_URL.to_owned(),
+            },
+        };
+        let mut env = Environment::of(&[]);
+        env.root = dir.path().to_path_buf();
+
+        let failures =
+            collect_fuzz_receipt_failures(&args, &env).expect("collect_fuzz_receipt_failures");
+        assert_eq!(
+            failures.len(),
+            1,
+            "failed or incomplete fuzz receipt with empty failures[] must surface 1 finding"
+        );
+        let report = fuzz_failure_report(&failures[0]);
+        assert_eq!(report.outcome, TriageOutcome::NonReplayable);
+        assert_eq!(report.runner, "fuzz");
+    }
+
+    #[test]
+    fn collect_fuzz_receipt_failures_ignores_passing_complete_receipt_without_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fuzz_dir = dir.path().join("fuzz-run");
+        std::fs::create_dir_all(&fuzz_dir).expect("create fuzz-run dir");
+        std::fs::write(
+            fuzz_dir.join("fuzz-receipt.json"),
+            r#"{
+  "schema_version": 1,
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "deep",
+  "stage": "run",
+  "status": "pass",
+  "targets_expected": 10,
+  "targets_with_receipt": 10,
+  "failures": []
+}"#,
+        )
+        .expect("write fuzz-receipt.json");
+
+        let args = TriageFromJunitArguments {
+            junit: vec![dir.path().to_path_buf()],
+            records: Some(dir.path().join("records")),
+            max_failures: 5,
+            no_bisect: true,
+            local_only: true,
+            test_command: None,
+            require_replay_junit: false,
+            github: crate::github::Arguments {
+                repository: "goodfetch/goodfetch".to_owned(),
+                api_url: crate::github::API_URL.to_owned(),
+            },
+        };
+        let mut env = Environment::of(&[]);
+        env.root = dir.path().to_path_buf();
+
+        let failures =
+            collect_fuzz_receipt_failures(&args, &env).expect("collect_fuzz_receipt_failures");
+        assert!(
+            failures.is_empty(),
+            "clean passing fuzz receipt with matching counts must emit 0 failures"
         );
     }
 }

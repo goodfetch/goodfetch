@@ -1050,21 +1050,22 @@ move_nextest_profile_junit() {
   local profile=$1 dest=$2 report
   for report in "$xtask_target_root/nextest/$profile/junit.xml" "$root/target/nextest/$profile/junit.xml"; do
     [[ -f $report ]] || continue
-    mkdir -p "$dest"
-    cp "$report" "$dest/nextest-$profile.xml"
-    rm -f "$report"
+    mkdir -p "$dest" || return 1
+    cp "$report" "$dest/nextest-$profile.xml" || return 1
+    rm -f "$report" || return 1
   done
 }
 
 move_dir_junits() {
-  local src_dir=$1 dest=$2 report rel
+  local src_dir=$1 dest=$2 report rel rel_dir
   [[ -d $src_dir ]] || return 0
   while IFS= read -r report; do
     [[ -f $report ]] || continue
     rel=${report#"$src_dir"/}
-    mkdir -p "$dest/$(dirname "$rel")"
-    cp "$report" "$dest/$rel"
-    rm -f "$report"
+    rel_dir=$(dirname "$rel") || return 1
+    mkdir -p "$dest/$rel_dir" || return 1
+    cp "$report" "$dest/$rel" || return 1
+    rm -f "$report" || return 1
   done < <(find "$src_dir" -type f -name '*.xml' | LC_ALL=C sort)
 }
 
@@ -1076,9 +1077,15 @@ write_phase_exit_json() {
   local exit_status=$2
   local dest="$t3_junit_dir/$phase"
   local tmp="$dest/phase-exit.json.tmp.$$"
-  mkdir -p "$dest"
-  printf '{\n  "phase": "%s",\n  "exit_status": %d\n}\n' "$phase" "$exit_status" >"$tmp"
-  mv "$tmp" "$dest/phase-exit.json"
+  mkdir -p "$dest" || return 1
+  if ! printf '{\n  "phase": "%s",\n  "exit_status": %d\n}\n' "$phase" "$exit_status" >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$dest/phase-exit.json"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # Lists non-skipped JUnit-producing phases that recorded a `phase-exit.json`
@@ -1127,8 +1134,9 @@ write_phase_env_json() {
   if [[ -z $allowed_cpus && -z $mem_high && -z $order_seed && -z $detect_async_leaks ]]; then
     return 0
   fi
-  mkdir -p "$dest"
-  perl -e '
+  mkdir -p "$dest" || return 1
+  local tmp="$dest/phase-env.json.tmp.$$"
+  if ! perl -e '
     use strict;
     use warnings;
     my ($cpus, $mem, $seed, $detect_leaks) = @ARGV;
@@ -1151,7 +1159,14 @@ write_phase_env_json() {
       push @parts, "  \"detect_async_leaks\": false";
     }
     print "{\n" . join(",\n", @parts) . "\n}\n";
-  ' "$allowed_cpus" "$mem_high" "$order_seed" "$detect_async_leaks" >"$dest/phase-env.json"
+  ' "$allowed_cpus" "$mem_high" "$order_seed" "$detect_async_leaks" >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$dest/phase-env.json"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # Snapshots ONLY the expected runner/profile JUnit XMLs produced by `<phase>`
@@ -1164,58 +1179,58 @@ snapshot_phase_junit() {
   local report profile
   case "$phase" in
     nextest-t3 | daemon-soak)
-      move_nextest_profile_junit "t3" "$dest"
+      move_nextest_profile_junit "t3" "$dest" || return 1
       ;;
     docker-sinks)
-      move_nextest_profile_junit "container" "$dest"
+      move_nextest_profile_junit "container" "$dest" || return 1
       ;;
     lazyfs-smoke)
-      move_nextest_profile_junit "ci" "$dest"
+      move_nextest_profile_junit "ci" "$dest" || return 1
       ;;
     ts-python)
-      move_dir_junits "$root/target/junit" "$dest"
+      move_dir_junits "$root/target/junit" "$dest" || return 1
       ;;
     visual-docs)
-      move_dir_junits "$root/target/visual-image/junit" "$dest"
-      move_dir_junits "$root/target/junit" "$dest"
+      move_dir_junits "$root/target/visual-image/junit" "$dest" || return 1
+      move_dir_junits "$root/target/junit" "$dest" || return 1
       ;;
     swarm-dst-proptest)
-      move_nextest_profile_junit "t3" "$dest"
-      move_nextest_profile_junit "quick" "$dest"
-      move_nextest_profile_junit "default" "$dest"
-      move_nextest_profile_junit "ci" "$dest"
+      move_nextest_profile_junit "t3" "$dest" || return 1
+      move_nextest_profile_junit "quick" "$dest" || return 1
+      move_nextest_profile_junit "default" "$dest" || return 1
+      move_nextest_profile_junit "ci" "$dest" || return 1
       for report in "$xtask_target_root"/nextest/simulation-seed-*/junit.xml "$root"/target/nextest/simulation-seed-*/junit.xml; do
         [[ -f $report ]] || continue
-        profile=$(basename "$(dirname "$report")")
-        mkdir -p "$dest"
-        cp "$report" "$dest/nextest-$profile.xml"
-        rm -f "$report"
+        profile=$(basename "$(dirname "$report")") || return 1
+        mkdir -p "$dest" || return 1
+        cp "$report" "$dest/nextest-$profile.xml" || return 1
+        rm -f "$report" || return 1
       done
-      move_dir_junits "$root/target/junit" "$dest"
+      move_dir_junits "$root/target/junit" "$dest" || return 1
       ;;
     heavy-stress)
-      move_nextest_profile_junit "ci" "$dest"
-      move_dir_junits "$root/target/junit" "$dest"
+      move_nextest_profile_junit "ci" "$dest" || return 1
+      move_dir_junits "$root/target/junit" "$dest" || return 1
       ;;
     constrained-shuffled)
       for report in "$xtask_target_root"/nextest/*/junit.xml "$root"/target/nextest/*/junit.xml; do
         [[ -f $report ]] || continue
-        profile=$(basename "$(dirname "$report")")
-        mkdir -p "$dest"
-        cp "$report" "$dest/nextest-$profile.xml"
-        rm -f "$report"
+        profile=$(basename "$(dirname "$report")") || return 1
+        mkdir -p "$dest" || return 1
+        cp "$report" "$dest/nextest-$profile.xml" || return 1
+        rm -f "$report" || return 1
       done
-      move_dir_junits "$root/target/junit" "$dest"
+      move_dir_junits "$root/target/junit" "$dest" || return 1
       ;;
     counts-deep | perf)
-      move_dir_junits "$xtask_target_root/junit/$phase" "$dest"
-      move_dir_junits "$root/target/junit/$phase" "$dest"
+      move_dir_junits "$xtask_target_root/junit/$phase" "$dest" || return 1
+      move_dir_junits "$root/target/junit/$phase" "$dest" || return 1
       ;;
     journeys | conformance | fuzz-32 | fuzz-build | fuzz-run | junit-scan)
       ;;
   esac
   if [[ $phase != junit-scan ]]; then
-    write_phase_env_json "$phase"
+    write_phase_env_json "$phase" || return 1
   fi
 }
 
@@ -1717,10 +1732,15 @@ run_nextest_t3() {
     fi
   fi
 
-  local status=0
+  local status=0 snap_rc=0
   T3_CMD_TIMEOUT_S="$(phase_timeout_seconds "nextest-t3")" \
     run_prebuilt_nextest "t3" "$filter_expr" "$missing_targets" "$allow_no_tests" || status=$?
-  snapshot_phase_junit "nextest-t3"
+  snapshot_phase_junit "nextest-t3" || snap_rc=$?
+  if ((snap_rc != 0)); then
+    echo "error: failed to snapshot JUnit files for T3 phase nextest-t3 (exit $snap_rc)" >&2
+    ((status != 0)) || status=$snap_rc
+    return "$status"
+  fi
   record_t3_phase "nextest-t3" "$status" "$dest" "$missing_crates" "" "$missing_targets"
   return "$status"
 }
@@ -1877,7 +1897,13 @@ run_ts_python() {
     fi
   fi
 
-  snapshot_phase_junit "ts-python"
+  local snap_rc=0
+  snapshot_phase_junit "ts-python" || snap_rc=$?
+  if ((snap_rc != 0)); then
+    echo "error: failed to snapshot JUnit files for T3 phase ts-python (exit $snap_rc)" >&2
+    ((status != 0)) || status=$snap_rc
+    return "$status"
+  fi
   local record_status=$status
   if ((ds_rc != 0)); then
     # L-05: A failing `docs-samples check` (typically exit 1) must never pass a
@@ -1938,8 +1964,14 @@ run_visual_docs() {
     echo "=== T3 sub-phase visual: reused ($v_reason) ==="
   else
     t3_run_cmd "$(phase_timeout_seconds "visual-docs")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" visual || vs=$?
-    snapshot_phase_junit "visual-docs"
-    record_t3_phase "visual" "$vs" "$dest"
+    local snap_rc=0
+    snapshot_phase_junit "visual-docs" || snap_rc=$?
+    if ((snap_rc != 0)); then
+      echo "error: failed to snapshot JUnit files for T3 phase visual-docs (exit $snap_rc)" >&2
+      ((vs != 0)) || vs=$snap_rc
+    else
+      record_t3_phase "visual" "$vs" "$dest"
+    fi
     if ((vs != 0)); then
       s=$vs
     fi
@@ -1989,10 +2021,15 @@ run_docker_sinks() {
     allow_no_tests=true
   fi
 
-  local status=0
+  local status=0 snap_rc=0
   T3_CMD_TIMEOUT_S="$(phase_timeout_seconds "docker-sinks")" \
     run_prebuilt_nextest "container" "$exclude_expr" "$missing_targets" "$allow_no_tests" || status=$?
-  snapshot_phase_junit "docker-sinks"
+  snapshot_phase_junit "docker-sinks" || snap_rc=$?
+  if ((snap_rc != 0)); then
+    echo "error: failed to snapshot JUnit files for T3 phase docker-sinks (exit $snap_rc)" >&2
+    ((status != 0)) || status=$snap_rc
+    return "$status"
+  fi
   record_t3_phase "docker-sinks" "$status" "$dest" "$missing_crates" "" "$missing_targets"
   return "$status"
 }
@@ -2285,7 +2322,13 @@ run_heavy_stress() {
     GOODFETCH_STRESS_TIER=t3 \
     "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" stress "$base" || status=$?
   rm -rf "$xtask_target_root/stress-base" || true
-  snapshot_phase_junit "heavy-stress"
+  local snap_rc=0
+  snapshot_phase_junit "heavy-stress" || snap_rc=$?
+  if ((snap_rc != 0)); then
+    echo "error: failed to snapshot JUnit files for T3 phase heavy-stress (exit $snap_rc)" >&2
+    ((status != 0)) || status=$snap_rc
+    return "$status"
+  fi
   record_t3_phase "heavy-stress" "$status" "$dest" "" "$base"
   return "$status"
 }

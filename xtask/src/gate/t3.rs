@@ -1660,19 +1660,31 @@ fn nextest_crate_exit(crate_failed: bool, phase_exit: i32, interrupted: bool) ->
     }
 }
 
+/// Per-runner failure accounting across split non-crate packages (`X-02`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RunnerExitAccounting {
+    exit_one_explained: bool,
+    runner_has_unowned_failure: bool,
+    runner_has_any_failure: bool,
+}
+
 fn non_crate_package_exit(
     pkg_failed: bool,
     phase: DeterministicPhase,
     phase_exit: i32,
     interrupted: bool,
-    exit_one_explained: bool,
+    accounting: RunnerExitAccounting,
 ) -> i32 {
     if pkg_failed {
         1
     } else if interrupted {
         143
+    } else if accounting.runner_has_unowned_failure {
+        if phase_exit != 0 { phase_exit } else { 1 }
     } else if phase_exit == 0
-        || (phase != DeterministicPhase::HeavyStress && phase_exit == 1 && exit_one_explained)
+        || (phase != DeterministicPhase::HeavyStress
+            && phase_exit == 1
+            && accounting.exit_one_explained)
     {
         0
     } else {
@@ -1691,6 +1703,7 @@ fn record_one_crate_nextest(
     key: &Key,
     l1_store: &SubblockStore,
     l2_store: &JournalStore,
+    audit_entries: &[super::journal::ResumeAuditEntry],
     policy: SubblockCachePolicy,
     args: &PhaseRecordArguments,
     head: &str,
@@ -1768,12 +1781,11 @@ fn record_one_crate_nextest(
         if report.l1_promotion_allowed
             && merge_report.l1_promotion_allowed
             && !resume_audit_blocks_l1(
-                l2_store,
-                key,
+                audit_entries,
                 head,
                 &computed.subblock_id,
                 &computed.content_key,
-            )?
+            )
         {
             let promoted_at = clamp_reused_at([merge_report.earliest_at], now);
             l1_store.record(
@@ -1799,40 +1811,37 @@ fn record_one_crate_nextest(
 }
 
 fn resume_audit_blocks_l1(
-    l2_store: &JournalStore,
-    key: &Key,
+    audit_entries: &[super::journal::ResumeAuditEntry],
     head: &str,
     subblock_id: &super::subblock_key::SubblockId,
     content_key: &super::subblock_key::ContentKey,
-) -> Result<bool> {
-    let audit_entries = super::journal::read_resume_audit(l2_store.records_dir(), key)?;
-    Ok(subblock_exec::audit_entries_block_subblock(
-        &audit_entries,
+) -> bool {
+    subblock_exec::audit_entries_block_subblock(
+        audit_entries,
         head,
         T3_STEP_NAME,
         subblock_id,
         content_key,
-    ))
+    )
 }
 
 fn l2_journal_blocks_l1(
     l2_store: &JournalStore,
     key: &Key,
+    audit_entries: &[super::journal::ResumeAuditEntry],
     jkey: &JournalKey,
     content_key: &super::subblock_key::ContentKey,
     order_seed: Option<&str>,
     now: u64,
-) -> Result<bool> {
-    if resume_audit_blocks_l1(l2_store, key, &jkey.head, &jkey.subblock_id, content_key)? {
-        return Ok(true);
+) -> bool {
+    if resume_audit_blocks_l1(audit_entries, &jkey.head, &jkey.subblock_id, content_key) {
+        return true;
     }
-    Ok(
-        match l2_store.load_for_content_key(key, jkey, content_key, order_seed, now) {
-            JournalLoad::Missing | JournalLoad::Stale(_) => false,
-            JournalLoad::Valid(journal) => !journal.allows_l1_promotion(),
-            JournalLoad::Invalid(_) => true,
-        },
-    )
+    match l2_store.load_for_content_key(key, jkey, content_key, order_seed, now) {
+        JournalLoad::Missing | JournalLoad::Stale(_) => false,
+        JournalLoad::Valid(journal) => !journal.allows_l1_promotion(),
+        JournalLoad::Invalid(_) => true,
+    }
 }
 
 fn combine_junit_docs(runner: &str, docs: &[String]) -> Result<String> {
@@ -1916,6 +1925,7 @@ fn record_crate_nextest_phase(
     now: u64,
     junit_dir: Option<&Path>,
 ) -> Result<(usize, usize, usize)> {
+    let mut audit_entries = super::journal::read_resume_audit(l2_store.records_dir(), key)?;
     let has_crate_specs = specs
         .iter()
         .any(|spec| matches!(nextest_target_of(spec), Some((_, None))));
@@ -1950,6 +1960,7 @@ fn record_crate_nextest_phase(
                 key,
                 l1_store,
                 l2_store,
+                &audit_entries,
                 policy,
                 args,
                 head,
@@ -1959,6 +1970,9 @@ fn record_crate_nextest_phase(
                 now,
                 junit_dir,
             )?;
+            if ftp > 0 {
+                audit_entries = super::journal::read_resume_audit(l2_store.records_dir(), key)?;
+            }
             l1_recorded += l1;
             l2_recorded += l2;
             fail_to_pass += ftp;
@@ -1968,7 +1982,15 @@ fn record_crate_nextest_phase(
             && !split.any_input_suite_failure
         {
             let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
-            if l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed, now)? {
+            if l2_journal_blocks_l1(
+                l2_store,
+                key,
+                &audit_entries,
+                &jkey,
+                &computed.content_key,
+                order_seed,
+                now,
+            ) {
                 continue;
             }
             let empty_stage = tempfile::tempdir().context("creating zero-test evidence dir")?;
@@ -2023,6 +2045,7 @@ fn non_crate_scope_of(spec: &SubblockSpec) -> NonCrateScope {
 struct SplitRunnerJunits {
     by_runner_pkg: BTreeMap<(JournalRunner, Option<String>), Vec<String>>,
     parsed_runners: BTreeSet<JournalRunner>,
+    runners_with_input_suite_failure: BTreeSet<JournalRunner>,
 }
 
 fn split_all_runner_junits(
@@ -2031,6 +2054,7 @@ fn split_all_runner_junits(
 ) -> Result<SplitRunnerJunits> {
     let mut by_runner_pkg: BTreeMap<(JournalRunner, Option<String>), Vec<String>> = BTreeMap::new();
     let mut parsed_runners = BTreeSet::new();
+    let mut runners_with_input_suite_failure = BTreeSet::new();
     for (&jrunner, xml_paths) in by_runner {
         let Some(runner) = jrunner.to_suite_runner() else {
             continue;
@@ -2038,6 +2062,9 @@ fn split_all_runner_junits(
         for xml_path in xml_paths {
             let text = std::fs::read_to_string(xml_path)
                 .with_context(|| format!("reading {}", xml_path.display()))?;
+            if junit::has_suite_level_failure(&text)? {
+                runners_with_input_suite_failure.insert(jrunner);
+            }
             if runner == Runner::Nextest {
                 for (krate, crate_xml) in junit::split_nextest_by_crate(&text)? {
                     by_runner_pkg
@@ -2061,6 +2088,7 @@ fn split_all_runner_junits(
     Ok(SplitRunnerJunits {
         by_runner_pkg,
         parsed_runners,
+        runners_with_input_suite_failure,
     })
 }
 
@@ -2070,8 +2098,8 @@ fn split_all_runner_junits(
 )]
 fn record_l1_stage_entry(
     l1_store: &SubblockStore,
-    l2_store: &JournalStore,
     key: &Key,
+    audit_entries: &[super::journal::ResumeAuditEntry],
     computed: &super::subblock_key::ComputedSubblockKey,
     host_fp: &str,
     head: &str,
@@ -2081,12 +2109,11 @@ fn record_l1_stage_entry(
     runner_entries: &[(String, Vec<PathBuf>)],
 ) -> Result<usize> {
     if resume_audit_blocks_l1(
-        l2_store,
-        key,
+        audit_entries,
         head,
         &computed.subblock_id,
         &computed.content_key,
-    )? {
+    ) {
         return Ok(0);
     }
     let stage = tempfile::tempdir().context("creating T3 phase evidence dir")?;
@@ -2124,12 +2151,12 @@ fn record_non_crate_package_spec(
     runner: JournalRunner,
     pkg_xmls: Option<&Vec<String>>,
     parsed_runner: bool,
-    exit_one_explained: bool,
-    runner_has_unowned_failure: bool,
+    accounting: RunnerExitAccounting,
     computed: &super::subblock_key::ComputedSubblockKey,
     key: &Key,
     l1_store: &SubblockStore,
     l2_store: &JournalStore,
+    audit_entries: &[super::journal::ResumeAuditEntry],
     policy: SubblockCachePolicy,
     args: &PhaseRecordArguments,
     head: &str,
@@ -2155,7 +2182,7 @@ fn record_non_crate_package_spec(
             args.phase,
             args.exit_status,
             args.interrupted,
-            exit_one_explained,
+            accounting,
         );
         let stage_dir = tempfile::tempdir().context("creating per-package JUnit stage dir")?;
         let pkg_xml_path = stage_dir.path().join(format!("{}.xml", runner.as_str()));
@@ -2186,8 +2213,8 @@ fn record_non_crate_package_spec(
             let promoted_at = clamp_reused_at([report.earliest_at], now);
             record_l1_stage_entry(
                 l1_store,
-                l2_store,
                 key,
+                audit_entries,
                 computed,
                 host_fp,
                 head,
@@ -2204,13 +2231,21 @@ fn record_non_crate_package_spec(
     if args.exit_status == 0
         && !args.interrupted
         && parsed_runner
-        && !runner_has_unowned_failure
-        && !l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed, now)?
+        && !accounting.runner_has_any_failure
+        && !l2_journal_blocks_l1(
+            l2_store,
+            key,
+            audit_entries,
+            &jkey,
+            &computed.content_key,
+            order_seed,
+            now,
+        )
     {
         let l1 = record_l1_stage_entry(
             l1_store,
-            l2_store,
             key,
+            audit_entries,
             computed,
             host_fp,
             head,
@@ -2224,6 +2259,34 @@ fn record_non_crate_package_spec(
     Ok((0, 0, 0))
 }
 
+fn prepare_runner_attempt_xml(
+    runner: JournalRunner,
+    runner_xmls: &[PathBuf],
+) -> Result<(bool, PathBuf, Option<tempfile::TempDir>)> {
+    let mut docs = Vec::with_capacity(runner_xmls.len());
+    let mut any_xml_failure = false;
+    for xml_path in runner_xmls {
+        let text = std::fs::read_to_string(xml_path)
+            .with_context(|| format!("reading {}", xml_path.display()))?;
+        let cases = junit::test_case_outcomes(runner.as_str(), &text)?;
+        if junit::has_suite_level_failure(&text)?
+            || cases.iter().any(|c| c.ending == Ending::Failed)
+        {
+            any_xml_failure = true;
+        }
+        docs.push(text);
+    }
+    if runner_xmls.len() == 1 {
+        Ok((any_xml_failure, runner_xmls[0].clone(), None))
+    } else {
+        let combined = combine_junit_docs(runner.as_str(), &docs)?;
+        let dir = tempfile::tempdir().context("creating combined runner JUnit dir")?;
+        let path = dir.path().join(format!("{}.xml", runner.as_str()));
+        std::fs::write(&path, &combined)?;
+        Ok((any_xml_failure, path, Some(dir)))
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "records one whole-runner deterministic T3 spec into L2 and L1 stores"
@@ -2235,6 +2298,7 @@ fn record_whole_runner_spec(
     key: &Key,
     l1_store: &SubblockStore,
     l2_store: &JournalStore,
+    audit_entries: &[super::journal::ResumeAuditEntry],
     policy: SubblockCachePolicy,
     args: &PhaseRecordArguments,
     head: &str,
@@ -2252,19 +2316,8 @@ fn record_whole_runner_spec(
         && !runner_xmls.is_empty()
     {
         let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
-        let mut docs = Vec::with_capacity(runner_xmls.len());
-        let mut any_xml_failure = false;
-        for xml_path in &runner_xmls {
-            let text = std::fs::read_to_string(xml_path)
-                .with_context(|| format!("reading {}", xml_path.display()))?;
-            let cases = junit::test_case_outcomes(runner.as_str(), &text)?;
-            if junit::has_suite_level_failure(&text)?
-                || cases.iter().any(|c| c.ending == Ending::Failed)
-            {
-                any_xml_failure = true;
-            }
-            docs.push(text);
-        }
+        let (any_xml_failure, attempt_xml_path, _combined_guard) =
+            prepare_runner_attempt_xml(runner, &runner_xmls)?;
         if any_xml_failure {
             allow_l1 = false;
         }
@@ -2272,17 +2325,6 @@ fn record_whole_runner_spec(
             1
         } else {
             args.exit_status
-        };
-        let _combined_guard;
-        let attempt_xml_path = if runner_xmls.len() == 1 {
-            runner_xmls[0].clone()
-        } else {
-            let combined = combine_junit_docs(runner.as_str(), &docs)?;
-            let dir = tempfile::tempdir().context("creating combined runner JUnit dir")?;
-            let path = dir.path().join(format!("{}.xml", runner.as_str()));
-            std::fs::write(&path, &combined)?;
-            _combined_guard = dir;
-            path
         };
         let report = l2_store.record_attempt(
             key,
@@ -2316,7 +2358,15 @@ fn record_whole_runner_spec(
         }
     } else if allow_l1 {
         let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
-        if l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed, now)? {
+        if l2_journal_blocks_l1(
+            l2_store,
+            key,
+            audit_entries,
+            &jkey,
+            &computed.content_key,
+            order_seed,
+            now,
+        ) {
             allow_l1 = false;
         }
     }
@@ -2329,8 +2379,8 @@ fn record_whole_runner_spec(
         };
         record_l1_stage_entry(
             l1_store,
-            l2_store,
             key,
+            audit_entries,
             computed,
             host_fp,
             head,
@@ -2345,12 +2395,13 @@ fn record_whole_runner_spec(
     Ok((l1_count, l2_count, ftp_count))
 }
 
-/// For each runner with package-scoped specs, computes
-/// `(exit_one_explained_by_concrete_pkg, runner_has_unowned_failure)` (`X-02`).
+/// For each runner with package-scoped specs, computes per-runner exit
+/// accounting (`exit_one_explained`, `runner_has_unowned_failure`,
+/// `runner_has_any_failure`) (`X-01` / `X-02`).
 fn compute_runner_exit_accounting(
     specs: &[SubblockSpec],
     split: &SplitRunnerJunits,
-) -> Result<BTreeMap<JournalRunner, (bool, bool)>> {
+) -> Result<BTreeMap<JournalRunner, RunnerExitAccounting>> {
     let mut listed_concrete_by_runner: BTreeMap<JournalRunner, BTreeSet<String>> = BTreeMap::new();
     for spec in specs {
         if let (NonCrateScope::Package(Some(pkg)), Some(runner)) =
@@ -2393,9 +2444,19 @@ fn compute_runner_exit_accounting(
                 }
             }
         }
+        let any_input_suite_failure = split.runners_with_input_suite_failure.contains(&runner);
+        if any_input_suite_failure && !concrete_listed_failed {
+            unowned_failed = true;
+        }
         accounting.insert(
             runner,
-            (concrete_listed_failed && !unowned_failed, unowned_failed),
+            RunnerExitAccounting {
+                exit_one_explained: concrete_listed_failed && !unowned_failed,
+                runner_has_unowned_failure: unowned_failed,
+                runner_has_any_failure: concrete_listed_failed
+                    || unowned_failed
+                    || any_input_suite_failure,
+            },
         );
     }
     Ok(accounting)
@@ -2420,6 +2481,7 @@ fn record_non_crate_phase(
     now: u64,
     junit_dir: Option<&Path>,
 ) -> Result<(usize, usize, usize)> {
+    let mut audit_entries = super::journal::read_resume_audit(l2_store.records_dir(), key)?;
     let by_runner = match junit_dir {
         Some(dir) => collect_fresh_junits_by_runner(dir)?,
         None => BTreeMap::new(),
@@ -2451,20 +2513,20 @@ fn record_non_crate_phase(
         ) {
             let pkg_xmls = split.by_runner_pkg.get(&(runner, package));
             let parsed_runner = split.parsed_runners.contains(&runner);
-            let (exit_one_explained, runner_has_unowned_failure) = runner_exit_accounting
+            let accounting = runner_exit_accounting
                 .get(&runner)
                 .copied()
-                .unwrap_or((false, false));
+                .unwrap_or_default();
             record_non_crate_package_spec(
                 runner,
                 pkg_xmls,
                 parsed_runner,
-                exit_one_explained,
-                runner_has_unowned_failure,
+                accounting,
                 &computed,
                 key,
                 l1_store,
                 l2_store,
+                &audit_entries,
                 policy,
                 args,
                 head,
@@ -2486,6 +2548,7 @@ fn record_non_crate_phase(
                 key,
                 l1_store,
                 l2_store,
+                &audit_entries,
                 policy,
                 args,
                 head,
@@ -2496,6 +2559,9 @@ fn record_non_crate_phase(
                 junit_dir,
             )?
         };
+        if ftp > 0 {
+            audit_entries = super::journal::read_resume_audit(l2_store.records_dir(), key)?;
+        }
         l1_count += l1;
         l2_count += l2;
         ftp_count += ftp;
@@ -2606,6 +2672,7 @@ mod tests {
     use super::*;
     use crate::results::{LocalGateStatus, LocalIngest, ingest_local};
     use crate::scan::scan_local;
+    use rstest::rstest;
 
     #[test]
     fn build_nextest_exclude_expr_formats_and_escapes_binary_and_test_pairs() {
@@ -2979,50 +3046,89 @@ mod tests {
         assert_eq!(nextest_crate_exit(false, 137, false), 137);
         assert_eq!(nextest_crate_exit(false, 1, false), 1);
 
-        // Non-crate package exit: strict allowlist (0, or 1 on non-HeavyStress
-        // ONLY when explained by a concrete listed package failure with zero
-        // ::unowned failures) so pytest 2/3/4/5, panic 101, timeout 124/125,
-        // shell 126/127, signals >=128, interruption, unexplained exit 1, and
+        // Non-crate package exit: strict allowlist (0 with zero ::unowned
+        // failures, or 1 on non-HeavyStress ONLY when explained by a concrete
+        // listed package failure with zero ::unowned failures) so pytest
+        // 2/3/4/5, panic 101, timeout 124/125, shell 126/127, signals >=128,
+        // interruption, unexplained exit 1, exit 0 with ::unowned failure, and
         // any HeavyStress non-zero never promote to L1.
+        let clean = RunnerExitAccounting::default();
+        let explained = RunnerExitAccounting {
+            exit_one_explained: true,
+            runner_has_unowned_failure: false,
+            runner_has_any_failure: true,
+        };
+        let unowned_fail = RunnerExitAccounting {
+            exit_one_explained: false,
+            runner_has_unowned_failure: true,
+            runner_has_any_failure: true,
+        };
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, false, false),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, false, clean),
             0
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false, true),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false, explained),
             0
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false, false),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false, clean),
             1,
             "unexplained TsPython exit=1 (e.g. ::unowned failure) must block L1 promotion"
         );
         assert_eq!(
-            non_crate_package_exit(true, DeterministicPhase::TsPython, 1, false, true),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, false, unowned_fail),
+            1,
+            "TsPython exit=0 with ::unowned failure must return 1 instead of 0"
+        );
+        assert_eq!(
+            non_crate_package_exit(true, DeterministicPhase::TsPython, 1, false, explained),
             1
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, true, true),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, true, explained),
             143
         );
         for blocked in [2, 3, 4, 5, 101, 124, 125, 126, 127, 128, 137] {
             assert_eq!(
-                non_crate_package_exit(false, DeterministicPhase::TsPython, blocked, false, true),
+                non_crate_package_exit(
+                    false,
+                    DeterministicPhase::TsPython,
+                    blocked,
+                    false,
+                    explained
+                ),
                 blocked,
                 "expected TsPython phase_exit={blocked} to block L1 promotion"
             );
         }
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 1, false, true),
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 1, false, explained),
             1
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 100, false, true),
+            non_crate_package_exit(
+                false,
+                DeterministicPhase::HeavyStress,
+                100,
+                false,
+                explained
+            ),
             100
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 0, false, false),
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 0, false, clean),
             0
+        );
+        assert_eq!(
+            non_crate_package_exit(
+                false,
+                DeterministicPhase::HeavyStress,
+                0,
+                false,
+                unowned_fail
+            ),
+            1
         );
     }
 
@@ -3201,12 +3307,12 @@ mod tests {
             JournalRunner::Pytest,
             Some(&docs),
             true,
-            false,
-            false,
+            RunnerExitAccounting::default(),
             &computed,
             &key,
             &l1_store,
             &l2_store,
+            &[],
             policy,
             &fail_args,
             head,
@@ -3234,12 +3340,12 @@ mod tests {
             JournalRunner::Pytest,
             None,
             true,
-            false,
-            false,
+            RunnerExitAccounting::default(),
             &computed,
             &key,
             &l1_store,
             &l2_store,
+            &[],
             policy,
             &clean_args,
             head,
@@ -3299,12 +3405,12 @@ mod tests {
             JournalRunner::Pytest,
             Some(&multi_docs),
             true,
-            false,
-            false,
+            RunnerExitAccounting::default(),
             &computed_multi,
             &key,
             &l1_store,
             &l2_store,
+            &[],
             policy,
             &fail_args,
             head,
@@ -3351,6 +3457,7 @@ mod tests {
             &key,
             &l1_store,
             &l2_store,
+            &[],
             policy,
             &zero_args,
             head,
@@ -3382,6 +3489,7 @@ mod tests {
             &key,
             &l1_store,
             &l2_store,
+            &[],
             policy,
             &zero_args,
             head,
@@ -3470,6 +3578,7 @@ mod tests {
             &[(&nx, JournalRunner::Nextest, "crate-a::it ok")],
         );
         let _ = std::fs::remove_dir_all(records.join(crate::gate::journal::JOURNALS_DIR));
+        let audit_entries = crate::gate::journal::read_resume_audit(&records, &key).unwrap();
 
         let (l1_nx, l2_nx, _) = record_one_crate_nextest(
             "crate-a",
@@ -3478,6 +3587,7 @@ mod tests {
             &key,
             &l1_store,
             &l2_store,
+            &audit_entries,
             policy,
             &pass_args,
             head,
@@ -3491,21 +3601,21 @@ mod tests {
         assert_eq!((l1_nx, l2_nx), (0, 1));
 
         let bin_jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, nx_bin.subblock_id).unwrap();
-        assert!(
-            l2_journal_blocks_l1(
-                &l2_store,
-                &key,
-                &bin_jkey,
-                &nx_bin.content_key,
-                None,
-                1_800_000_100
-            )
-            .unwrap()
-        );
+        assert!(l2_journal_blocks_l1(
+            &l2_store,
+            &key,
+            &audit_entries,
+            &bin_jkey,
+            &nx_bin.content_key,
+            None,
+            1_800_000_100
+        ));
     }
 
-    #[test]
-    fn t3_resume_audit_blocks_non_crate_and_whole_runner_l1_after_journal_gc() {
+    #[rstest]
+    #[case::with_pkg_xml(true)]
+    #[case::without_pkg_xml(false)]
+    fn t3_resume_audit_blocks_non_crate_package_l1_after_journal_gc(#[case] has_xml: bool) {
         let dir = tempfile::tempdir().expect("tempdir");
         let records = dir.path().join("records");
         let junit_dir = dir.path().join("junit");
@@ -3522,78 +3632,105 @@ mod tests {
         let pass_xml = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="ok" time="0.01"/></testsuite></testsuites>"#;
 
         let pkg = test_computed_key("t3-vitest:sdks/typescript", '3');
+        seed_t3_resume_audit_entries(
+            &records,
+            &key,
+            head,
+            host_fp,
+            &[(
+                &pkg,
+                JournalRunner::Vitest,
+                "sdks/typescript/a.test.ts > ok",
+            )],
+        );
+        let _ = std::fs::remove_dir_all(records.join(crate::gate::journal::JOURNALS_DIR));
+        let audit_entries = crate::gate::journal::read_resume_audit(&records, &key).unwrap();
+
+        let pkg_docs = vec![pass_xml.to_owned()];
+        let (l1_pkg, _, _) = record_non_crate_package_spec(
+            JournalRunner::Vitest,
+            has_xml.then_some(&pkg_docs),
+            true,
+            RunnerExitAccounting::default(),
+            &pkg,
+            &key,
+            &l1_store,
+            &l2_store,
+            &audit_entries,
+            policy,
+            &pass_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_100,
+            Some(&junit_dir),
+        )
+        .unwrap();
+        assert_eq!(l1_pkg, 0);
+    }
+
+    #[rstest]
+    #[case::with_runner_xml(true)]
+    #[case::without_runner_xml(false)]
+    fn t3_resume_audit_blocks_whole_runner_l1_after_journal_gc(#[case] has_runner_xml: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let pass_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
+        let pass_xml = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="ok" time="0.01"/></testsuite></testsuites>"#;
+
         let whole = test_computed_key("t3-journeys:playwright", '4');
         seed_t3_resume_audit_entries(
             &records,
             &key,
             head,
             host_fp,
-            &[
-                (
-                    &pkg,
-                    JournalRunner::Vitest,
-                    "sdks/typescript/a.test.ts > ok",
-                ),
-                (&whole, JournalRunner::Playwright, "journey.spec.ts > ok"),
-            ],
+            &[(&whole, JournalRunner::Playwright, "journey.spec.ts > ok")],
         );
         let _ = std::fs::remove_dir_all(records.join(crate::gate::journal::JOURNALS_DIR));
-
-        let pkg_docs = vec![pass_xml.to_owned()];
-        for xmls in [Some(&pkg_docs), None] {
-            let (l1_pkg, _, _) = record_non_crate_package_spec(
-                JournalRunner::Vitest,
-                xmls,
-                true,
-                true,
-                false,
-                &pkg,
-                &key,
-                &l1_store,
-                &l2_store,
-                policy,
-                &pass_args,
-                head,
-                tree,
-                host_fp,
-                None,
-                1_800_000_100,
-                Some(&junit_dir),
-            )
-            .unwrap();
-            assert_eq!(l1_pkg, 0);
-        }
+        let audit_entries = crate::gate::journal::read_resume_audit(&records, &key).unwrap();
 
         let whole_xml_path = dir.path().join("playwright.xml");
         std::fs::write(&whole_xml_path, pass_xml).unwrap();
-        for (runner, xmls) in [
-            (Some(JournalRunner::Playwright), vec![whole_xml_path]),
-            (None, Vec::new()),
-        ] {
-            let (l1_w, _, _) = record_whole_runner_spec(
-                runner,
-                xmls,
-                &whole,
-                &key,
-                &l1_store,
-                &l2_store,
-                policy,
-                &pass_args,
-                head,
-                tree,
-                host_fp,
-                None,
-                1_800_000_100,
-                Some(&junit_dir),
-            )
-            .unwrap();
-            assert_eq!(l1_w, 0);
-        }
+        let (runner, xmls) = if has_runner_xml {
+            (Some(JournalRunner::Playwright), vec![whole_xml_path])
+        } else {
+            (None, Vec::new())
+        };
+        let (l1_w, _, _) = record_whole_runner_spec(
+            runner,
+            xmls,
+            &whole,
+            &key,
+            &l1_store,
+            &l2_store,
+            &audit_entries,
+            policy,
+            &pass_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_100,
+            Some(&junit_dir),
+        )
+        .unwrap();
+        assert_eq!(l1_w, 0);
     }
 
     #[test]
     fn t3_tampered_resume_audit_fails_closed_across_all_l1_paths() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, head, tree, workspace, tree_index, precomputed) = make_t3_ts_fixture_repo();
         let records = dir.path().join("records");
         let junit_dir = dir.path().join("junit");
         std::fs::create_dir_all(&records).unwrap();
@@ -3608,83 +3745,75 @@ mod tests {
         let l1_store = SubblockStore::new(records.clone());
         let l2_store = JournalStore::new(records.clone());
         let policy = SubblockCachePolicy::standard(Layer::Merge);
-        let head = "1111111111111111111111111111111111111111";
-        let tree = "2222222222222222222222222222222222222222";
         let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
-        let pass_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
-        let pass_xml = r#"<testsuites tests="1" failures="0" errors="0"><testsuite name="crate-a::it" tests="1" failures="0" errors="0"><testcase classname="crate-a::it" name="ok" time="0.01"/></testsuite></testsuites>"#;
+        let pass_args = test_phase_record_args(&records, &junit_dir, &head, host_fp, 0);
+        let empty = BTreeSet::new();
+        let ctx = SubblockKeyContext {
+            root: dir.path(),
+            head: &head,
+            tree: &tree,
+            tree_index: &tree_index,
+            host_fingerprint: host_fp,
+            workspace: &workspace,
+            rust_inputs: None,
+            tests_read_elsewhere: &empty,
+            order_seed: None,
+            skipped_txt_digest: None,
+            docs_samples_manifest_digest: None,
+            docs_site_build_digest: None,
+            precomputed: Some(&precomputed),
+        };
+        let nextest_specs = vec![t3_base_spec(
+            SubblockKind::T3Nextest {
+                krate: "stub".to_owned(),
+                binary: None,
+            },
+            Some("t3"),
+        )];
+        let non_crate_specs = vec![t3_base_spec(
+            SubblockKind::T3Vitest {
+                package: Some("sdks/typescript/collie".to_owned()),
+            },
+            None,
+        )];
 
-        let nx = test_computed_key("t3-nextest:crate-a", '1');
-        let pkg = test_computed_key("t3-vitest:sdks/typescript", '3');
-        let whole = test_computed_key("t3-journeys:playwright", '4');
-        let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, nx.subblock_id.clone()).unwrap();
-        let pkg_docs = vec![pass_xml.to_owned()];
-        let whole_xml = dir.path().join("playwright.xml");
-        std::fs::write(&whole_xml, pass_xml).unwrap();
-
         assert!(
-            record_one_crate_nextest(
-                "crate-a",
-                pass_xml,
-                &nx,
+            record_crate_nextest_phase(
+                &nextest_specs,
+                &ctx,
                 &key,
                 &l1_store,
                 &l2_store,
                 policy,
                 &pass_args,
-                head,
-                tree,
+                &head,
+                &tree,
                 host_fp,
                 None,
                 1_800_000_200,
                 Some(&junit_dir),
             )
-            .is_err()
+            .is_err(),
+            "tampered resume-audit.tsv must fail closed in record_crate_nextest_phase"
         );
         assert!(
-            l2_journal_blocks_l1(&l2_store, &key, &jkey, &nx.content_key, None, 1_800_000_200)
-                .is_err()
-        );
-        assert!(
-            record_non_crate_package_spec(
-                JournalRunner::Vitest,
-                Some(&pkg_docs),
-                true,
-                true,
-                false,
-                &pkg,
+            record_non_crate_phase(
+                &non_crate_specs,
+                &ctx,
                 &key,
                 &l1_store,
                 &l2_store,
                 policy,
                 &pass_args,
-                head,
-                tree,
+                &head,
+                &tree,
                 host_fp,
                 None,
                 1_800_000_200,
                 Some(&junit_dir),
             )
-            .is_err()
-        );
-        assert!(
-            record_whole_runner_spec(
-                Some(JournalRunner::Playwright),
-                vec![whole_xml],
-                &whole,
-                &key,
-                &l1_store,
-                &l2_store,
-                policy,
-                &pass_args,
-                head,
-                tree,
-                host_fp,
-                None,
-                1_800_000_200,
-                Some(&junit_dir),
-            )
-            .is_err()
+            .is_err(),
+            "tampered resume-audit.tsv must fail closed in record_non_crate_phase"
         );
     }
 
@@ -3727,6 +3856,7 @@ mod tests {
             &key,
             &l1_store,
             &l2_store,
+            &[],
             policy,
             &interrupted_args,
             head,
@@ -3746,6 +3876,7 @@ mod tests {
             &key,
             &l1_store,
             &l2_store,
+            &[],
             policy,
             &pass_args,
             head,
@@ -3899,24 +4030,263 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::none(None)]
+    #[case::empty(Some(""))]
+    #[case::whitespace(Some("   "))]
+    fn resolve_stress_base_oid_refuses_absent_or_blank_base_instead_of_head_tilde_1(
+        #[case] missing: Option<&str>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let (_c1, _c2) = init_clean_git_repo(&repo);
+
+        let err = resolve_stress_base_oid(&repo, missing)
+            .expect_err("missing --stress-base must fail closed instead of falling back to HEAD~1");
+        assert!(
+            err.to_string().contains("--stress-base"),
+            "expected --stress-base guidance: {err}"
+        );
+    }
+
     #[test]
-    fn resolve_stress_base_oid_refuses_absent_or_blank_base_instead_of_head_tilde_1() {
+    fn resolve_stress_base_oid_accepts_explicit_ref() {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path().join("repo");
         let (c1, _c2) = init_clean_git_repo(&repo);
 
-        for missing in [None, Some(""), Some("   ")] {
-            let err = resolve_stress_base_oid(&repo, missing).expect_err(
-                "missing --stress-base must fail closed instead of falling back to HEAD~1",
-            );
-            assert!(
-                err.to_string().contains("--stress-base"),
-                "expected --stress-base guidance: {err}"
-            );
-        }
-
         let resolved =
             resolve_stress_base_oid(&repo, Some(&c1)).expect("explicit --stress-base resolves");
         assert_eq!(resolved, c1);
+    }
+
+    fn make_t3_ts_fixture_repo() -> (
+        tempfile::TempDir,
+        String,
+        String,
+        WorkspaceMembers,
+        GitTreeIndex,
+        PrecomputedKeyData,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(p, body).expect("write fixture file");
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/stub\"]\n",
+        );
+        write(
+            "crates/stub/Cargo.toml",
+            "[package]\nname = \"stub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("crates/stub/src/lib.rs", "");
+        write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'sdks/typescript/collie'\n  - 'sdks/typescript/foxhound'\n",
+        );
+        write(
+            "sdks/typescript/collie/package.json",
+            r#"{"name":"@goodfetch/collie","version":"0.0.0"}"#,
+        );
+        write(
+            "sdks/typescript/foxhound/package.json",
+            r#"{"name":"@goodfetch/foxhound","version":"0.0.0"}"#,
+        );
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@goodfetch.dev"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "--no-verify", "-m", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+        let tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+        let workspace =
+            WorkspaceMembers::read(std::ffi::OsStr::new("cargo"), root).expect("read workspace");
+        let tree_index = GitTreeIndex::from_git(root, &tree).expect("tree index");
+        let precomputed =
+            PrecomputedKeyData::build(root, &workspace, &tree_index, None).expect("precomputed");
+        (dir, head, tree, workspace, tree_index, precomputed)
+    }
+
+    #[test]
+    fn t3_non_crate_phase_blocks_empty_xml_sibling_l1_when_concrete_pkg_has_suite_failure_exit_zero()
+     {
+        let (dir, head, tree, workspace, tree_index, precomputed) = make_t3_ts_fixture_repo();
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        // Concrete listed package `sdks/typescript/collie` fails at suite level with
+        // exit_status=0 while sibling `sdks/typescript/foxhound` emits zero XML (`pkg_xmls=None`).
+        std::fs::write(
+            junit_dir.join("vitest.xml"),
+            r#"<testsuites tests="0" failures="1" errors="0"><testsuite name="sdks/typescript/collie/a.test.ts" tests="0" failures="1" errors="0"/></testsuites>"#,
+        )
+        .expect("write vitest.xml");
+
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let args = test_phase_record_args(&records, &junit_dir, &head, host_fp, 0);
+        let empty = BTreeSet::new();
+        let ctx = SubblockKeyContext {
+            root: dir.path(),
+            head: &head,
+            tree: &tree,
+            tree_index: &tree_index,
+            host_fingerprint: host_fp,
+            workspace: &workspace,
+            rust_inputs: None,
+            tests_read_elsewhere: &empty,
+            order_seed: None,
+            skipped_txt_digest: None,
+            docs_samples_manifest_digest: None,
+            docs_site_build_digest: None,
+            precomputed: Some(&precomputed),
+        };
+        let specs = vec![
+            t3_base_spec(
+                SubblockKind::T3Vitest {
+                    package: Some("sdks/typescript/collie".to_owned()),
+                },
+                None,
+            ),
+            t3_base_spec(
+                SubblockKind::T3Vitest {
+                    package: Some("sdks/typescript/foxhound".to_owned()),
+                },
+                None,
+            ),
+        ];
+
+        let (l1_recorded, _, _) = record_non_crate_phase(
+            &specs,
+            &ctx,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &args,
+            &head,
+            &tree,
+            host_fp,
+            None,
+            1_800_000_000,
+            Some(&junit_dir),
+        )
+        .expect("record_non_crate_phase");
+        assert_eq!(
+            l1_recorded, 0,
+            "sibling with pkg_xmls=None must NOT promote to L1 when another concrete package failed with exit 0"
+        );
+        let ledger = l1_store.read_ledger(&key).expect("read L1 ledger");
+        assert!(ledger.is_empty(), "L1 ledger must stay empty: {ledger:?}");
+    }
+
+    #[test]
+    fn t3_non_crate_phase_blocks_concrete_pkg_l1_when_unowned_fails_with_exit_zero() {
+        let (dir, head, tree, workspace, tree_index, precomputed) = make_t3_ts_fixture_repo();
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        std::fs::write(
+            junit_dir.join("vitest.xml"),
+            r#"<testsuites tests="2" failures="1" errors="0">
+  <testsuite name="sdks/typescript/collie/ok.test.ts" tests="1" failures="0" errors="0">
+    <testcase classname="sdks/typescript/collie/ok.test.ts" name="ok" time="0.1"/>
+  </testsuite>
+  <testsuite name="vitest unhandled errors" tests="1" failures="1" errors="0">
+    <testcase classname="vitest unhandled errors" name="unhandled" time="0.0">
+      <failure message="boom">boom</failure>
+    </testcase>
+  </testsuite>
+</testsuites>"#,
+        )
+        .expect("write vitest.xml");
+
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let args = test_phase_record_args(&records, &junit_dir, &head, host_fp, 0);
+        let empty = BTreeSet::new();
+        let ctx = SubblockKeyContext {
+            root: dir.path(),
+            head: &head,
+            tree: &tree,
+            tree_index: &tree_index,
+            host_fingerprint: host_fp,
+            workspace: &workspace,
+            rust_inputs: None,
+            tests_read_elsewhere: &empty,
+            order_seed: None,
+            skipped_txt_digest: None,
+            docs_samples_manifest_digest: None,
+            docs_site_build_digest: None,
+            precomputed: Some(&precomputed),
+        };
+        let collie_spec = t3_base_spec(
+            SubblockKind::T3Vitest {
+                package: Some("sdks/typescript/collie".to_owned()),
+            },
+            None,
+        );
+        let unowned_spec = t3_base_spec(SubblockKind::T3Vitest { package: None }, None);
+        let specs = vec![collie_spec.clone(), unowned_spec];
+
+        let (l1_recorded, _, _) = record_non_crate_phase(
+            &specs,
+            &ctx,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &args,
+            &head,
+            &tree,
+            host_fp,
+            None,
+            1_800_000_000,
+            Some(&junit_dir),
+        )
+        .expect("record_non_crate_phase");
+        assert_eq!(
+            l1_recorded, 0,
+            "passing concrete package must NOT promote to L1 when ::unowned fails with exit 0"
+        );
+        let ledger = l1_store.read_ledger(&key).expect("read L1 ledger");
+        assert!(ledger.is_empty(), "L1 ledger must stay empty: {ledger:?}");
+
+        let computed = compute_subblock_key_detailed(&ctx, &collie_spec).expect("collie key");
+        let jkey = JournalKey::new(&head, host_fp, T3_STEP_NAME, computed.subblock_id)
+            .expect("collie jkey");
+        let journal = l2_store.read_strict(&key, &jkey).expect("collie journal");
+        assert_eq!(
+            journal.attempts[0].exit_status, 1,
+            "collie L2 attempt must record exit_status=1 when ::unowned fails with exit 0"
+        );
+        assert!(!journal.allows_l1_promotion());
     }
 }

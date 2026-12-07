@@ -1402,6 +1402,7 @@ fn validate_safe_rel_path(rel: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::gate::plan::MAX_AGE;
+    use rstest::rstest;
 
     const ORIGIN: &str = "1111111111111111111111111111111111111111";
     const TREE: &str = "2222222222222222222222222222222222222222";
@@ -2106,66 +2107,66 @@ crates/goodfetch-engine/tests/snapshots/b.snap\n"
         );
     }
 
-    #[test]
-    fn verify_green_evidence_rejects_suite_level_failures_with_zero_cases_and_exit_zero() {
+    #[rstest]
+    #[case::failures(
+        "failures",
+        r#"<testsuites tests="0" failures="1" errors="0"><testsuite name="s" tests="0" failures="1" errors="0"/></testsuites>"#
+    )]
+    #[case::errors(
+        "errors",
+        r#"<testsuites tests="0" failures="0" errors="1"><testsuite name="s" tests="0" failures="0" errors="1"/></testsuites>"#
+    )]
+    fn verify_green_evidence_rejects_suite_level_failures_with_zero_cases_and_exit_zero(
+        #[case] label: &str,
+        #[case] xml: &str,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let store = SubblockStore::new(tmp.path().join("records"));
         let key = test_key();
-        for (label, xml) in [
-            (
-                "failures",
-                r#"<testsuites tests="0" failures="1" errors="0"><testsuite name="s" tests="0" failures="1" errors="0"/></testsuites>"#,
-            ),
-            (
-                "errors",
-                r#"<testsuites tests="0" failures="0" errors="1"><testsuite name="s" tests="0" failures="0" errors="1"/></testsuites>"#,
-            ),
-        ] {
-            let ev_dir = tmp.path().join(format!("ev-{label}"));
-            std::fs::create_dir_all(&ev_dir).unwrap();
-            std::fs::write(ev_dir.join("pytest.xml"), xml).unwrap();
-            let manifest = junit_manifest::EvidenceManifest {
-                schema_version: junit_manifest::MANIFEST_SCHEMA_VERSION,
-                invocation_id: format!("inv-{label}"),
-                step: "t2-suite".to_owned(),
-                chunk: None,
+        let ev_dir = tmp.path().join(format!("ev-{label}"));
+        std::fs::create_dir_all(&ev_dir).unwrap();
+        std::fs::write(ev_dir.join("pytest.xml"), xml).unwrap();
+        let manifest = junit_manifest::EvidenceManifest {
+            schema_version: junit_manifest::MANIFEST_SCHEMA_VERSION,
+            invocation_id: format!("inv-{label}"),
+            step: "t2-suite".to_owned(),
+            chunk: None,
+            exit_status: 0,
+            runners: vec![junit_manifest::RunnerEvidence {
+                runner: "pytest".to_owned(),
                 exit_status: 0,
-                runners: vec![junit_manifest::RunnerEvidence {
-                    runner: "pytest".to_owned(),
-                    exit_status: 0,
-                    junit_paths: vec!["pytest.xml".to_owned()],
-                }],
-                phases: Vec::new(),
-                non_test_failures: Vec::new(),
-            };
-            std::fs::write(
-                ev_dir.join(junit_manifest::MANIFEST_FILE),
-                serde_json::to_string_pretty(&manifest).unwrap(),
+                junit_paths: vec!["pytest.xml".to_owned()],
+            }],
+            phases: Vec::new(),
+            non_test_failures: Vec::new(),
+        };
+        std::fs::write(
+            ev_dir.join(junit_manifest::MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = store
+            .record(
+                &key,
+                &RecordInput {
+                    step: "t2-suite",
+                    subblock_id: &SubblockId::parse("pytest:sdks/python/collie").unwrap(),
+                    content_key: &content_key('7'),
+                    host: HOST,
+                    origin: ORIGIN,
+                    tree: TREE,
+                    at: NOW,
+                    by: Layer::Merge,
+                    policy: SubblockCachePolicy::standard(Layer::Merge),
+                    evidence_dir: Some(&ev_dir),
+                    side_fragments: &SideFragments::default(),
+                },
             )
-            .unwrap();
-            let err = store
-                .record(
-                    &key,
-                    &RecordInput {
-                        step: "t2-suite",
-                        subblock_id: &SubblockId::parse("pytest:sdks/python/collie").unwrap(),
-                        content_key: &content_key('7'),
-                        host: HOST,
-                        origin: ORIGIN,
-                        tree: TREE,
-                        at: NOW,
-                        by: Layer::Merge,
-                        policy: SubblockCachePolicy::standard(Layer::Merge),
-                        evidence_dir: Some(&ev_dir),
-                        side_fragments: &SideFragments::default(),
-                    },
-                )
-                .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("suite-level"),
-                "verify_green_evidence must refuse {label}-bearing empty suite, got: {err:#}"
-            );
-        }
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("suite-level"),
+            "verify_green_evidence must refuse {label}-bearing empty suite, got: {err:#}"
+        );
     }
 
     #[test]

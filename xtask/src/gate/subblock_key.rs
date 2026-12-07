@@ -2918,6 +2918,7 @@ fn hash_kv(hasher: &mut Sha256, tag: &str, key: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use std::ffi::OsStr;
     use std::process::Command;
 
@@ -5044,18 +5045,8 @@ edition = "2021"
         );
     }
 
-    #[test]
-    fn v2_content_key_domain_and_expanded_harness_inputs_invalidate_on_edits_not_t3_sched() {
-        assert_eq!(CONTENT_KEY_DOMAIN, b"goodfetch-subblock-v2\n");
-        let (dir, workspace, _head, _tree, _idx) = make_fixture_repo();
-        let root = dir.path();
-        write(root, "ci/pre-merge.sh", "#!/usr/bin/env bash\n# v1\n");
-        write(root, "xtask/src/junit.rs", "// junit v1\n");
-        write(root, "xtask/src/gate/verdict.rs", "// verdict v1\n");
-        write(root, "xtask/src/gate/t3_sched.rs", "// t3_sched v1\n");
-        let (h1, t1, idx1) = commit_all(root, "seed expanded harness inputs");
-        let empty = BTreeSet::new();
-        let spec = SubblockSpec {
+    fn vitest_harness_test_spec() -> SubblockSpec {
+        SubblockSpec {
             step: "t2-suite".to_owned(),
             kind: SubblockKind::Vitest {
                 package: Some("sdks/typescript/a".to_owned()),
@@ -5071,7 +5062,33 @@ edition = "2021"
             docs_axe_separate: None,
             docs_links_separate: None,
             docs_site_prebuilt: None,
-        };
+        }
+    }
+
+    fn seed_expanded_harness_fixture_repo() -> (
+        tempfile::TempDir,
+        WorkspaceMembers,
+        String,
+        String,
+        GitTreeIndex,
+    ) {
+        let (dir, workspace, _head, _tree, _idx) = make_fixture_repo();
+        let root = dir.path();
+        write(root, "ci/pre-merge.sh", "#!/usr/bin/env bash\n# v1\n");
+        write(root, "xtask/src/junit.rs", "// junit v1\n");
+        write(root, "xtask/src/gate/verdict.rs", "// verdict v1\n");
+        write(root, "xtask/src/gate/t3_sched.rs", "// t3_sched v1\n");
+        let (h1, t1, idx1) = commit_all(root, "seed expanded harness inputs");
+        (dir, workspace, h1, t1, idx1)
+    }
+
+    #[test]
+    fn v2_content_key_domain_ignores_unrelated_t3_sched_edits() {
+        assert_eq!(CONTENT_KEY_DOMAIN, b"goodfetch-subblock-v2\n");
+        let (dir, workspace, h1, t1, idx1) = seed_expanded_harness_fixture_repo();
+        let root = dir.path();
+        let empty = BTreeSet::new();
+        let spec = vitest_harness_test_spec();
 
         let ctx1 = make_ctx(root, &h1, &t1, &idx1, &workspace, None, &empty);
         let d1 = compute_subblock_key_detailed(&ctx1, &spec).unwrap();
@@ -5090,29 +5107,39 @@ edition = "2021"
             compute_subblock_key(&ctx2, &spec).unwrap(),
             "unrelated t3_sched edit must not change sub-block key"
         );
+    }
 
-        // Editing newly registered shell wrapper, junit, and verdict modules MUST invalidate.
-        for (path, content) in [
-            ("ci/pre-merge.sh", "#!/usr/bin/env bash\n# v2\n"),
-            ("xtask/src/junit.rs", "// junit v2\n"),
-            ("xtask/src/gate/verdict.rs", "// verdict v2\n"),
-        ] {
-            write(root, path, content);
-            let (head_after, tree_after, index_after) = commit_all(root, &format!("edit {path}"));
-            let ctx_after = make_ctx(
-                root,
-                &head_after,
-                &tree_after,
-                &index_after,
-                &workspace,
-                None,
-                &empty,
-            );
-            let key_after = compute_subblock_key(&ctx_after, &spec).unwrap();
-            assert_ne!(
-                k1, key_after,
-                "editing registered harness input {path} must invalidate sub-block key"
-            );
-        }
+    #[rstest]
+    #[case::pre_merge_sh("ci/pre-merge.sh", "#!/usr/bin/env bash\n# v2\n")]
+    #[case::junit_rs("xtask/src/junit.rs", "// junit v2\n")]
+    #[case::verdict_rs("xtask/src/gate/verdict.rs", "// verdict v2\n")]
+    fn v2_content_key_invalidates_independently_on_registered_harness_input(
+        #[case] path: &str,
+        #[case] content: &str,
+    ) {
+        let (dir, workspace, h1, t1, idx1) = seed_expanded_harness_fixture_repo();
+        let root = dir.path();
+        let empty = BTreeSet::new();
+        let spec = vitest_harness_test_spec();
+
+        let ctx1 = make_ctx(root, &h1, &t1, &idx1, &workspace, None, &empty);
+        let k1 = compute_subblock_key(&ctx1, &spec).unwrap();
+
+        write(root, path, content);
+        let (head_after, tree_after, index_after) = commit_all(root, &format!("edit {path}"));
+        let ctx_after = make_ctx(
+            root,
+            &head_after,
+            &tree_after,
+            &index_after,
+            &workspace,
+            None,
+            &empty,
+        );
+        let key_after = compute_subblock_key(&ctx_after, &spec).unwrap();
+        assert_ne!(
+            k1, key_after,
+            "editing registered harness input {path} independently must invalidate sub-block key"
+        );
     }
 }

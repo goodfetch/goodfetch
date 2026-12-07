@@ -6721,6 +6721,99 @@ fn t3_x28_junit_scan_timeout_budget_is_900s_and_honors_override() {
 }
 
 #[cfg(unix)]
+#[test]
+fn t3_run_sh_snapshot_phase_junit_and_phase_exit_json_fail_closed_under_or_capture() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = std::process::Command::new("bash");
+    strip_ambient_t3_env(&mut cmd);
+    let out = cmd
+        .current_dir(repo_root)
+        .env("TEST_WORK", dir.path())
+        .args([
+            "-c",
+            r#"
+            set -euo pipefail
+            eval "$(awk '/^move_nextest_profile_junit\(\)/,/^# Emits a minimal JUnit/' ci/t3-run.sh | sed '$d')"
+
+            root="$TEST_WORK/root"
+            xtask_target_root="$TEST_WORK/xtask-target"
+            t3_junit_dir="$TEST_WORK/t3-junit"
+            mkdir -p "$root/target/junit" "$xtask_target_root/nextest/t3" "$t3_junit_dir"
+
+            # 1) mkdir -p fails inside move_nextest_profile_junit under `|| snap_rc=$?`
+            printf '<testsuites/>' >"$xtask_target_root/nextest/t3/junit.xml"
+            : >"$t3_junit_dir/nextest-t3"
+            snap_rc=0
+            snapshot_phase_junit "nextest-t3" 2>/dev/null || snap_rc=$?
+            printf 'case1_rc=%d case1_src=%s\n' "$snap_rc" "$([[ -f $xtask_target_root/nextest/t3/junit.xml ]] && echo kept || echo deleted)"
+            rm -f "$t3_junit_dir/nextest-t3"
+
+            # 2) cp fails inside move_nextest_profile_junit (target path blocks file copy even as root) under `|| snap_rc=$?`
+            mkdir -p "$t3_junit_dir/nextest-t3/nextest-t3.xml/junit.xml"
+            snap_rc=0
+            snapshot_phase_junit "nextest-t3" 2>/dev/null || snap_rc=$?
+            printf 'case2_rc=%d case2_src=%s\n' "$snap_rc" "$([[ -f $xtask_target_root/nextest/t3/junit.xml ]] && echo kept || echo deleted)"
+            rm -rf "$t3_junit_dir/nextest-t3"
+
+            # 3) cp fails inside move_dir_junits under `|| snap_rc=$?`
+            printf '<testsuites/>' >"$root/target/junit/vitest.xml"
+            mkdir -p "$t3_junit_dir/ts-python/vitest.xml/vitest.xml"
+            snap_rc=0
+            snapshot_phase_junit "ts-python" 2>/dev/null || snap_rc=$?
+            printf 'case3_rc=%d case3_src=%s\n' "$snap_rc" "$([[ -f $root/target/junit/vitest.xml ]] && echo kept || echo deleted)"
+            rm -rf "$t3_junit_dir/ts-python"
+
+            # 4) cp fails inside constrained-shuffled inline loop under `|| snap_rc=$?`
+            mkdir -p "$t3_junit_dir/constrained-shuffled/nextest-t3.xml/junit.xml"
+            snap_rc=0
+            snapshot_phase_junit "constrained-shuffled" 2>/dev/null || snap_rc=$?
+            printf 'case4_rc=%d case4_src=%s\n' "$snap_rc" "$([[ -f $xtask_target_root/nextest/t3/junit.xml ]] && echo kept || echo deleted)"
+            rm -rf "$t3_junit_dir/constrained-shuffled"
+
+            # 5) write_phase_exit_json fails on partial printf write under `|| exit_rec_rc=$?`
+            exit_rec_rc=0
+            write_phase_exit_json "nextest-t3" "not-a-number" 2>/dev/null || exit_rec_rc=$?
+            tmp_left=$(find "$t3_junit_dir/nextest-t3" -name 'phase-exit.json.tmp.*' 2>/dev/null | wc -l | tr -d ' ')
+            printf 'case5_rc=%d case5_dest=%s case5_tmps=%s\n' \
+              "$exit_rec_rc" \
+              "$([[ -e $t3_junit_dir/nextest-t3/phase-exit.json ]] && echo present || echo absent)" \
+              "$tmp_left"
+
+            # 6) write_phase_exit_json fails when mkdir -p fails under `|| exit_rec_rc=$?`
+            rm -rf "$t3_junit_dir/nextest-t3"
+            : >"$t3_junit_dir/nextest-t3"
+            exit_rec_rc=0
+            write_phase_exit_json "nextest-t3" 0 2>/dev/null || exit_rec_rc=$?
+            printf 'case6_rc=%d\n' "$exit_rec_rc"
+            "#,
+        ])
+        .output()
+        .expect("run bash probe");
+    assert!(
+        out.status.success(),
+        "bash probe exited unexpectedly: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "case1_rc=1 case1_src=kept",
+            "case2_rc=1 case2_src=kept",
+            "case3_rc=1 case3_src=kept",
+            "case4_rc=1 case4_src=kept",
+            "case5_rc=1 case5_dest=absent case5_tmps=0",
+            "case6_rc=1",
+        ],
+        "snapshot_phase_junit / write_phase_exit_json must fail closed without deleting XMLs or moving truncated receipts:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
 struct ShellParityCase {
     name: &'static str,
     profile: BudgetProfile,

@@ -535,9 +535,8 @@ pub(crate) struct ResumeSets {
     /// `expected` (e.g. Vitest `vitest unhandled errors` pseudo-tests).
     pub(crate) unexpected_failed: BTreeSet<String>,
     /// True when the journal contains a non-interrupted non-zero attempt after
-    /// the last full clean attempt that is not explained by a recorded failure
-    /// among `expected` tests (or when the latest attempt itself exited
-    /// non-zero while non-interrupted).
+    /// the last full clean attempt that is not a normal test-failure exit
+    /// (`1` or `100`) explained by a recorded failure among `expected` tests.
     pub(crate) blocked_by_unexplained_non_zero: bool,
 }
 
@@ -602,9 +601,9 @@ pub(crate) fn compute_resume_sets(
 }
 
 fn has_unexplained_non_zero_attempt(journal: &Journal, expected: &BTreeSet<String>) -> bool {
-    let Some(latest_attempt) = journal.attempts.last() else {
+    if journal.attempts.is_empty() {
         return false;
-    };
+    }
     let last_full_clean_attempt_n = journal
         .attempts
         .iter()
@@ -641,14 +640,13 @@ fn has_unexplained_non_zero_attempt(journal: &Journal, expected: &BTreeSet<Strin
         if attempt.interrupted || attempt.exit_status == 0 {
             continue;
         }
-        if attempt.attempt_n == latest_attempt.attempt_n {
-            return true;
-        }
-        let explained_by_expected_fail = journal.tests.iter().any(|rec| {
-            rec.attempt_n == attempt.attempt_n
-                && rec.outcome == TestOutcome::Fail
-                && expected.contains(&rec.test_id)
-        });
+        let normal_test_failure_exit = matches!(attempt.exit_status, 1 | 100);
+        let explained_by_expected_fail = normal_test_failure_exit
+            && journal.tests.iter().any(|rec| {
+                rec.attempt_n == attempt.attempt_n
+                    && rec.outcome == TestOutcome::Fail
+                    && expected.contains(&rec.test_id)
+            });
         if !explained_by_expected_fail {
             return true;
         }

@@ -2231,8 +2231,8 @@ exec "$@"
     assert!(
         timeout_calls
             .lines()
-            .any(|line| line.contains("--kill-after=30s 300s") && line.contains("results scan")),
-        "expected junit-scan phase to be wrapped in t3_run_cmd (N-10):\n{timeout_calls}"
+            .any(|line| line.contains("--kill-after=30s 900s") && line.contains("results scan")),
+        "expected junit-scan phase to be wrapped in t3_run_cmd with 900s budget (N-10 / X-28):\n{timeout_calls}"
     );
 }
 

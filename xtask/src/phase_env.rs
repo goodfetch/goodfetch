@@ -397,6 +397,8 @@ pub(crate) fn wrap_command_for_phase_env(
 mod tests {
     use std::process::Command;
 
+    use rstest::rstest;
+
     use super::{
         CgroupEnforcement, PhaseEnv, validate_allowed_cpus, validate_cpu_quota,
         validate_memory_high, wrap_command_for_phase_env,
@@ -565,7 +567,7 @@ mod tests {
         assert!(PhaseEnv::load(&path).is_err());
 
         // Even an in-memory Unenforced PhaseEnv never wraps a replay command in systemd-run.
-        let mut inner = Command::new("cargo");
+        let mut inner = Command::new("echo");
         inner.arg("test");
         let contradictory = PhaseEnv {
             allowed_cpus: Some("0-7".to_owned()),
@@ -577,26 +579,30 @@ mod tests {
         };
         assert!(!contradictory.has_cgroup_limits());
         let unwrapped = wrap_command_for_phase_env(inner, Some(&contradictory), true);
-        assert_eq!(unwrapped.get_program(), "cargo");
+        assert_eq!(unwrapped.get_program(), "echo");
+    }
 
-        // Enforced variants parse and preserve cgroup limits.
-        for (raw, expected) in [
-            (
-                "systemctl-set-property",
-                CgroupEnforcement::SystemctlSetProperty,
+    #[rstest]
+    #[case::systemctl_set_property(
+        "systemctl-set-property",
+        CgroupEnforcement::SystemctlSetProperty
+    )]
+    #[case::systemd_run_scope("systemd-run-scope", CgroupEnforcement::SystemdRunScope)]
+    fn phase_env_accepts_enforced_cgroup_variants(
+        #[case] raw: &str,
+        #[case] expected: CgroupEnforcement,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phase-env.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "cgroup_enforcement": "{raw}"}}"#
             ),
-            ("systemd-run-scope", CgroupEnforcement::SystemdRunScope),
-        ] {
-            std::fs::write(
-                &path,
-                format!(
-                    r#"{{"allowed_cpus": "0-7", "memory_high": "32G", "cpu_quota": "800%", "cgroup_enforcement": "{raw}"}}"#
-                ),
-            )
-            .unwrap();
-            let loaded = PhaseEnv::load(&path).unwrap().unwrap();
-            assert_eq!(loaded.cgroup_enforcement, Some(expected));
-            assert!(loaded.has_cgroup_limits());
-        }
+        )
+        .unwrap();
+        let loaded = PhaseEnv::load(&path).unwrap().unwrap();
+        assert_eq!(loaded.cgroup_enforcement, Some(expected));
+        assert!(loaded.has_cgroup_limits());
     }
 }

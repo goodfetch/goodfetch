@@ -211,7 +211,7 @@ fn the_default_repeat_cap_ends_a_relative_link_loop_and_null_turns_it_off() {
 /// Covers: story:6-228, setting:crawl.max_url_length, setting:crawl.max_path_segments, setting:crawl.max_segment_repeats, operation:run.add_seed
 #[rstest]
 #[case::built_in(
-    json!({}),
+    json!({ "handle_statuses": [404] }),
     &["max_url_length", "max_path_segments", "max_segment_repeats", "out_of_scope", "added", "max_segment_repeats"],
     json!("unverified"),
     json!([
@@ -221,7 +221,7 @@ fn the_default_repeat_cap_ends_a_relative_link_loop_and_null_turns_it_off() {
     ]),
 )]
 #[case::off(
-    json!({ "max_url_length": null, "max_path_segments": null, "max_segment_repeats": null }),
+    json!({ "handle_statuses": [404], "max_url_length": null, "max_path_segments": null, "max_segment_repeats": null }),
     &["added", "added", "added", "out_of_scope", "added", "added"],
     json!("complete"),
     Value::Null,

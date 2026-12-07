@@ -26,7 +26,8 @@
 # The gate's log and the merge's message name the gate that ran and why, and
 # a quick merge of a change a test reads says what it did not run. Before the
 # gate, `ci/t3-debt.sh` prints `N/10 merges since last green T3` (spec #4188;
-# `--past-cap` is accepted for compatibility). It refuses to start a gate while the file system of
+# `--past-cap` is an advisory compatibility note recorded in the merge commit,
+# not an enforced merge cap). It refuses to start a gate while the file system of
 # the gate's `target/` has less free space than a gate's builds take (#1822)
 # or, on Linux, a full gate whose stress run could not run a LazyFS power cut;
 # keeps a failing gate's log and test results where no cleanup reaches them
@@ -54,7 +55,8 @@ fi
 number=${1:?$usage}
 shift
 # The options as given, which the gate started below takes too: `--past-cap`
-# (owner-only), `--full` (owner-only), `--quick` (owner-only T1 quick-gate
+# (advisory compatibility note recorded in the merge message; no hard cap is
+# enforced), `--full` (owner-only), `--quick` (owner-only T1 quick-gate
 # override), `--observe-t2` (T2 observation window ramp, 3-5 merges before
 # switching T2 to blocking default; D2), and `--no-resume` (bypass Level 1
 # sub-block cache & Level 2 per-test journal).

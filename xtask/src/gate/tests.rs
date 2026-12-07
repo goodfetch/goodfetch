@@ -5528,6 +5528,35 @@ case "${{1:-}}" in
           phase-record) printf 'recorded=true\n' ;;
           record-green) printf 'recorded-green\n' ;;
           record-fuzz-green) printf 'recorded-fuzz-green\n' ;;
+          write-junit-manifest)
+            if [[ ${{TEST_FAIL_MANIFEST:-0}} == 1 ]]; then
+              echo "simulated manifest write failure" >&2
+              exit 9
+            fi
+            ;;
+          schedule)
+            if [[ -n ${{TEST_SCHEDULE_ACTION:-}} ]]; then
+              junit_arg=""
+              shift 3
+              while [[ $# -gt 0 ]]; do
+                case "$1" in
+                  --junit-dir) junit_arg=$2; shift 2 ;;
+                  *) shift ;;
+                esac
+              done
+              mkdir -p "$junit_arg"
+              if [[ $TEST_SCHEDULE_ACTION == write-manifest-fail ]]; then
+                mkdir -p "$junit_arg/nextest-t3"
+                printf '<testsuites tests="1"/>\n' >"$junit_arg/nextest-t3/nextest-t3.xml"
+                printf '{{"sentinel":"scheduler-owned"}}\n' >"$junit_arg/manifest.json"
+                exit 100
+              elif [[ $TEST_SCHEDULE_ACTION == fuzz-receipt-only-fail ]]; then
+                mkdir -p "$junit_arg/fuzz-run"
+                printf '{{"schema_version":1,"commit":"deadbeef","mode":"deep","stage":"run","status":"fail","targets_expected":1,"targets_with_receipt":1,"failures":[]}}\n' >"$junit_arg/fuzz-run/fuzz-receipt.json"
+                exit 1
+              fi
+            fi
+            ;;
         esac
         ;;
     esac
@@ -5987,6 +6016,112 @@ fn t3_n06_gungraun_skipped_checkpoints_and_manifest_order() {
     );
     let full_log = std::fs::read_to_string(&fx.xtask_log).unwrap();
     assert_metrology_outputs_and_checkpoints(&fx, &full_log, true, "positive control");
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_junit_scan_fails_closed_on_zero_xml_or_manifest_error_and_footer_preserves_scheduler_manifest()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_t3_n06_fixture(dir.path());
+    let junit_dir = fx.work.join("target/t3-junit");
+
+    // 1) Non-skipped JUnit-producing phase recorded (`phase-exit.json`) with
+    //    zero discovered XML files -> `junit-scan` must exit non-zero (`X-07`).
+    let nextest_dir = junit_dir.join("nextest-t3");
+    std::fs::create_dir_all(&nextest_dir).unwrap();
+    std::fs::write(
+        nextest_dir.join("phase-exit.json"),
+        "{\"phase\":\"nextest-t3\",\"exit_status\":0}\n",
+    )
+    .unwrap();
+    let zero_xml = fx.run_t3_mode(
+        false,
+        &["--run-phase", "junit-scan"],
+        &[(
+            "GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR",
+            junit_dir.to_str().unwrap(),
+        )],
+    );
+    assert!(
+        !zero_xml.status.success(),
+        "junit-scan must fail closed on 0 XML files after a non-skipped JUnit-producing phase:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&zero_xml.stdout),
+        String::from_utf8_lossy(&zero_xml.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&zero_xml.stderr).contains("zero JUnit XML files"),
+        "expected explicit zero-XML error on stderr:\n{}",
+        String::from_utf8_lossy(&zero_xml.stderr)
+    );
+
+    // 2) When XML exists and `write-junit-manifest` fails, `junit-scan` must
+    //    propagate the non-zero exit status instead of downgrading to a warning (`X-07`).
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        "<testsuites tests=\"1\"/>\n",
+    )
+    .unwrap();
+    let bad_manifest = fx.run_t3_mode(
+        false,
+        &["--run-phase", "junit-scan"],
+        &[
+            (
+                "GOODFETCH_GATE_RUNTIME_T3_JUNIT_DIR",
+                junit_dir.to_str().unwrap(),
+            ),
+            ("TEST_FAIL_MANIFEST", "1"),
+        ],
+    );
+    assert!(
+        !bad_manifest.status.success(),
+        "junit-scan must fail closed when write-junit-manifest fails:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&bad_manifest.stdout),
+        String::from_utf8_lossy(&bad_manifest.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_manifest.stderr).contains("failed to write canonical"),
+        "expected canonical manifest error on stderr:\n{}",
+        String::from_utf8_lossy(&bad_manifest.stderr)
+    );
+
+    // 3) Scheduled mode failure footer must NOT clobber `t3 schedule`'s manifest (`X-07`).
+    std::fs::write(&fx.xtask_log, "").unwrap();
+    let sched_fail = fx.run_t3_mode(
+        false,
+        &["--schedule", "lanes-fold", "--fuzz=off"],
+        &[("TEST_SCHEDULE_ACTION", "write-manifest-fail")],
+    );
+    assert_eq!(sched_fail.status.code(), Some(100));
+    let manifest_raw = std::fs::read_to_string(junit_dir.join("manifest.json")).unwrap();
+    assert!(
+        manifest_raw.contains("scheduler-owned"),
+        "failure footer must not overwrite scheduler's manifest.json: {manifest_raw}"
+    );
+    let xlog_sched = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        !xlog_sched.contains("xtask gate t3 write-junit-manifest "),
+        "failure footer must not invoke write-junit-manifest when scheduler already wrote manifest.json:\n{xlog_sched}"
+    );
+
+    // 4) Failure footer triggers `triage-from-junit` when ONLY `fuzz-receipt.json`
+    //    exists under `target/t3-junit/` with zero `*.xml` files (`X-40`).
+    let _ = std::fs::remove_dir_all(&junit_dir);
+    std::fs::write(&fx.xtask_log, "").unwrap();
+    let fuzz_fail = fx.run_t3_mode(
+        false,
+        &["--schedule", "lanes-fold", "--fuzz=deep"],
+        &[
+            ("TEST_SCHEDULE_ACTION", "fuzz-receipt-only-fail"),
+            ("GOODFETCH_T3_AUTO_TRIAGE", "1"),
+        ],
+    );
+    assert_eq!(fuzz_fail.status.code(), Some(1));
+    let xlog_fuzz = std::fs::read_to_string(&fx.xtask_log).unwrap();
+    assert!(
+        xlog_fuzz.contains("xtask triage-from-junit "),
+        "failure footer must invoke triage-from-junit on fuzz-receipt.json even with zero XML files:\n{xlog_fuzz}"
+    );
 }
 
 #[cfg(unix)]

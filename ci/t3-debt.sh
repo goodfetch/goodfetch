@@ -221,6 +221,9 @@ case "$cmd" in
       fuzz_merges=$(git rev-list --count --first-parent "$fuzz_commit..$git_ref" 2>/dev/null || echo "$fuzz_merges")
     fi
     print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
+    if [[ -z $last_commit ]]; then
+      echo "note: last_green_commit is null in $state_file — automated bisect reports BisectUnavailable until a canonical green \`quiet-window\` \`just t3-run\` anchors it (or pass \`--good <sha>\` to \`just t3-triage\`)"
+    fi
     ;;
   record-merge)
     acquire_state_lock

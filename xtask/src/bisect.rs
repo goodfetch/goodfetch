@@ -520,13 +520,151 @@ fn collect_phase_failures(
     Ok(by_bucket)
 }
 
-fn render_failure_inventory(selection: &FailureSelection, max_failures: usize) -> String {
+const FUZZ_RECEIPT_FILE: &str = "fuzz-receipt.json";
+const FUZZ_RECEIPT_SCHEMA_VERSION: u32 = 1;
+
+/// Structured fuzz phase receipt emitted by `ci/fuzz-nightly.sh` (`T03`, `X-40`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FuzzReceipt {
+    schema_version: u32,
+    #[serde(rename = "commit")]
+    _commit: String,
+    #[serde(rename = "mode")]
+    _mode: String,
+    #[serde(rename = "stage")]
+    _stage: String,
+    #[serde(rename = "status")]
+    _status: String,
+    #[serde(rename = "targets_expected")]
+    _targets_expected: usize,
+    #[serde(rename = "targets_with_receipt")]
+    _targets_with_receipt: usize,
+    #[serde(default)]
+    failures: Vec<FuzzReceiptFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FuzzReceiptFailure {
+    target_key: String,
+    #[serde(rename = "crate_dir")]
+    _crate_dir: String,
+    #[serde(rename = "target_name")]
+    _target_name: String,
+    failure_class: String,
+    exit_status: Option<i32>,
+    artifact_path: Option<String>,
+    replay_command: String,
+    log_path: String,
+}
+
+/// One fuzz target failure ingested from a `fuzz-receipt.json` under the T3
+/// evidence directory (`X-40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FuzzPhaseFailure {
+    phase_key: String,
+    target_key: String,
+    failure_class: String,
+    exit_status: Option<i32>,
+    artifact_path: Option<String>,
+    replay_command: String,
+    log_path: String,
+}
+
+fn collect_fuzz_receipt_paths(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_file() {
+        if path
+            .file_name()
+            .is_some_and(|name| name == FUZZ_RECEIPT_FILE)
+        {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+        .with_context(|| format!("reading fuzz receipt directory `{}`", path.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry
+            .file_name()
+            .is_some_and(|name| name == manifest::RAW_ATTEMPTS_DIR || name == manifest::MERGED_DIR)
+        {
+            continue;
+        }
+        collect_fuzz_receipt_paths(&entry, out)?;
+    }
+    Ok(())
+}
+
+fn collect_fuzz_receipt_failures(
+    arguments: &TriageFromJunitArguments,
+    environment: &Environment,
+) -> Result<Vec<FuzzPhaseFailure>> {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut failures = Vec::new();
+    for raw_path in &arguments.junit {
+        let root_path = environment.path(raw_path);
+        let mut receipt_paths = Vec::new();
+        collect_fuzz_receipt_paths(&root_path, &mut receipt_paths)?;
+        receipt_paths.sort();
+        receipt_paths.dedup();
+        for receipt_path in receipt_paths {
+            let raw = std::fs::read_to_string(&receipt_path)
+                .with_context(|| format!("reading fuzz receipt `{}`", receipt_path.display()))?;
+            let receipt: FuzzReceipt = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing fuzz receipt `{}`", receipt_path.display()))?;
+            if receipt.schema_version != FUZZ_RECEIPT_SCHEMA_VERSION {
+                bail!(
+                    "unsupported fuzz receipt schema_version {} in `{}` (expected {FUZZ_RECEIPT_SCHEMA_VERSION})",
+                    receipt.schema_version,
+                    receipt_path.display()
+                );
+            }
+            let (phase_key, _) = phase_dir_for_junit(&root_path, &receipt_path);
+            for item in receipt.failures {
+                if seen.insert((phase_key.clone(), item.target_key.clone())) {
+                    failures.push(FuzzPhaseFailure {
+                        phase_key: phase_key.clone(),
+                        target_key: item.target_key,
+                        failure_class: item.failure_class,
+                        exit_status: item.exit_status,
+                        artifact_path: item.artifact_path,
+                        replay_command: item.replay_command,
+                        log_path: item.log_path,
+                    });
+                }
+            }
+        }
+    }
+    Ok(failures)
+}
+
+fn render_failure_inventory(
+    selection: &FailureSelection,
+    fuzz_failures: &[FuzzPhaseFailure],
+    max_failures: usize,
+) -> String {
     let mut out = String::new();
     let total = selection.all.len();
-    let _ = writeln!(
-        out,
-        "t3-triage: failure inventory ({total} canonical failing test(s)):"
-    );
+    if fuzz_failures.is_empty() {
+        let _ = writeln!(
+            out,
+            "t3-triage: failure inventory ({total} canonical failing test(s)):"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "t3-triage: failure inventory ({total} canonical failing test(s), {} fuzz failure(s)):",
+            fuzz_failures.len()
+        );
+    }
     for (idx, failure) in selection.all.iter().enumerate() {
         let status = if idx < selection.selected.len() {
             if failure.non_replayable_reason.is_some() {
@@ -552,6 +690,26 @@ fn render_failure_inventory(selection: &FailureSelection, max_failures: usize) -
             status
         );
     }
+    for (idx, fuzz) in fuzz_failures.iter().enumerate() {
+        let exit_str = fuzz
+            .exit_status
+            .map_or_else(|| "none".to_owned(), |code| code.to_string());
+        let artifact_str = fuzz.artifact_path.as_deref().unwrap_or("none");
+        let _ = writeln!(
+            out,
+            "  F{}. [{}] (fuzz) {} [class={}, exit={}, artifact={}] (non-replayable)",
+            idx + 1,
+            fuzz.phase_key,
+            fuzz.target_key,
+            fuzz.failure_class,
+            exit_str,
+            artifact_str
+        );
+        let _ = writeln!(out, "      replay: {}", fuzz.replay_command);
+        if !fuzz.log_path.is_empty() {
+            let _ = writeln!(out, "      log: {}", fuzz.log_path);
+        }
+    }
     if !selection.omitted.is_empty() {
         let _ = writeln!(
             out,
@@ -571,20 +729,60 @@ fn render_failure_inventory(selection: &FailureSelection, max_failures: usize) -
     out.trim_end().to_owned()
 }
 
+fn fuzz_failure_report(failure: &FuzzPhaseFailure) -> TriageReport {
+    let exit_str = failure
+        .exit_status
+        .map_or_else(|| "none".to_owned(), |code| code.to_string());
+    let artifact_str = failure.artifact_path.as_deref().unwrap_or("none");
+    let mut note = format!(
+        "fuzz {} failure (phase={}, exit={exit_str}); artifact={artifact_str}; replay: {}",
+        failure.failure_class, failure.phase_key, failure.replay_command
+    );
+    if !failure.log_path.is_empty() {
+        let _ = write!(note, "; log: {}", failure.log_path);
+    }
+    TriageReport {
+        runner: "fuzz".to_owned(),
+        test_id: failure.target_key.clone(),
+        outcome: TriageOutcome::NonReplayable,
+        count: 0,
+        passed: 0,
+        failed: 0,
+        inconclusive: 0,
+        bisect_skipped: true,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: None,
+        bad_commit: None,
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: None,
+        bisect_steps: 0,
+        note: Some(note),
+    }
+}
+
 pub(crate) fn run_from_junit(
     arguments: &TriageFromJunitArguments,
     environment: &Environment,
 ) -> Result<ExitCode> {
     let by_bucket = collect_phase_failures(arguments, environment)?;
     let selection = select_balanced_failures(by_bucket, arguments.max_failures);
-    if selection.all.is_empty() {
+    let fuzz_failures = collect_fuzz_receipt_failures(arguments, environment)?;
+    if selection.all.is_empty() && fuzz_failures.is_empty() {
         output::line("t3-triage: no failing test cases found in provided JUnit file(s)");
         return Ok(ExitCode::SUCCESS);
     }
     output::line(&render_failure_inventory(
         &selection,
+        &fuzz_failures,
         arguments.max_failures,
     ));
+    for fuzz in &fuzz_failures {
+        let report = fuzz_failure_report(fuzz);
+        output::line(&render_report(&report));
+    }
     for failure in selection.selected {
         if let Some(reason) = &failure.non_replayable_reason {
             let report = non_replayable_report(failure.runner, &failure.test_id, reason);
@@ -721,6 +919,7 @@ fn bisect_unavailable_report(
     passed: u32,
     failed: u32,
     bad_commit: String,
+    state_path: &Path,
 ) -> TriageReport {
     TriageReport {
         runner: arguments.runner.name().to_owned(),
@@ -740,10 +939,12 @@ fn bisect_unavailable_report(
         introducing_pr: None,
         mandatory_action: Some(classify_action(arguments.severity, test.as_str(), "")),
         bisect_steps: 0,
-        note: Some(
-            "no last green T3 commit recorded; pass `--good <commit>` to run `git bisect --first-parent`"
-                .to_owned(),
-        ),
+        note: Some(format!(
+            "BisectUnavailable: `last_green_commit` is null in {}; pass `--good <sha>` (for example `just t3-triage {} {:?} --good <sha>`) to run `git bisect --first-parent`, or complete a canonical green `quiet-window` `just t3-run` to anchor `last_green_commit`",
+            state_path.display(),
+            arguments.runner.name(),
+            test.as_str(),
+        )),
     }
 }
 
@@ -879,7 +1080,8 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
     }
 
     let bad_commit = git::commit(root, &arguments.bad)?;
-    let good_commit = resolve_good_commit(root, arguments, environment)?;
+    let state_path = resolve_t3_state_path(root, arguments, environment);
+    let good_commit = resolve_good_commit(root, arguments, &state_path)?;
     let Some(good_commit) = good_commit else {
         return Ok(bisect_unavailable_report(
             arguments,
@@ -888,6 +1090,7 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
             summary.passed,
             summary.failed,
             bad_commit,
+            &state_path,
         ));
     };
 
@@ -1134,15 +1337,12 @@ fn maybe_file_flaky_issue(
     Ok(issues.actions().first().cloned())
 }
 
-fn resolve_good_commit(
+fn resolve_t3_state_path(
     root: &Path,
     arguments: &T3TriageArguments,
     environment: &Environment,
-) -> Result<Option<String>> {
-    if let Some(explicit) = &arguments.good {
-        return Ok(Some(git::commit(root, explicit)?));
-    }
-    let state_path = if let Some(dir) = &arguments.records {
+) -> PathBuf {
+    if let Some(dir) = &arguments.records {
         environment.path(dir).join(t3::STATE_FILE_NAME)
     } else if let Some(path) = &environment.t3_state {
         environment.path(path)
@@ -1155,8 +1355,18 @@ fn resolve_good_commit(
         )
         .map_or_else(|_| root.join(".git"), PathBuf::from);
         common.join("goodfetch-gate-runs").join(t3::STATE_FILE_NAME)
-    };
-    let state = t3::load_state(&state_path)?;
+    }
+}
+
+fn resolve_good_commit(
+    root: &Path,
+    arguments: &T3TriageArguments,
+    state_path: &Path,
+) -> Result<Option<String>> {
+    if let Some(explicit) = &arguments.good {
+        return Ok(Some(git::commit(root, explicit)?));
+    }
+    let state = t3::load_state(state_path)?;
     match state.last_green_commit {
         Some(commit) => Ok(Some(git::commit(root, &commit)?)),
         None => Ok(None),
@@ -1642,7 +1852,7 @@ mod tests {
             ]
         );
         assert_eq!(selection.omitted.len(), 2);
-        let inventory = super::render_failure_inventory(&selection, 3);
+        let inventory = super::render_failure_inventory(&selection, &[], 3);
         assert!(inventory.contains("2 omitted of 5"), "{inventory}");
     }
 

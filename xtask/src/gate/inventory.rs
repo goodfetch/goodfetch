@@ -1513,6 +1513,7 @@ mod tests {
                 exit_status: 0,
                 junit_paths: vec!["vitest.xml".to_owned()],
             }],
+            phases: Vec::new(),
             non_test_failures: Vec::new(),
         };
         let expected = BTreeMap::from([
@@ -1610,6 +1611,7 @@ tests in `` modules: skipped, empty pattern ignored\n";
                 exit_status: 0,
                 junit_paths: vec!["nextest.xml".to_owned()],
             }],
+            phases: Vec::new(),
             non_test_failures: Vec::new(),
         };
         let manifests = vec![(PathBuf::from("/ev"), manifest)];
@@ -1666,6 +1668,7 @@ tests in `` modules: skipped, empty pattern ignored\n";
                     junit_paths: vec!["pytest.xml".to_owned()],
                 },
             ],
+            phases: Vec::new(),
             non_test_failures: Vec::new(),
         };
         let manifests = vec![(PathBuf::from("/ev"), manifest)];

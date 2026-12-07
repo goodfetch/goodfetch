@@ -2126,6 +2126,7 @@ crates/goodfetch-engine/tests/snapshots/b.snap\n"
                     exit_status: 0,
                     junit_paths: vec!["pytest.xml".to_owned()],
                 }],
+                phases: Vec::new(),
                 non_test_failures: Vec::new(),
             };
             std::fs::write(

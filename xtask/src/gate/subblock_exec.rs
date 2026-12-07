@@ -3355,6 +3355,7 @@ pub(super) fn stage_single_runner_evidence_with_status(
             exit_status,
             junit_paths: vec![xml_name],
         }],
+        phases: Vec::new(),
         non_test_failures: Vec::new(),
     };
     let json = serde_json::to_string_pretty(&manifest).context("serializing manifest.json")?;

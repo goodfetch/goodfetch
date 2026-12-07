@@ -325,6 +325,24 @@ pub(crate) struct PhaseRecordArguments {
     junit_dir: Option<PathBuf>,
 }
 
+/// Parses a `<phase>=<exit_status>` CLI argument for `write-junit-manifest` (`X-07`).
+fn parse_phase_exit_arg(raw: &str) -> std::result::Result<(String, i32), String> {
+    let Some((phase, code)) = raw.split_once('=') else {
+        return Err(format!(
+            "expected `<phase>=<exit_status>` for --phase-exit, got `{raw}`"
+        ));
+    };
+    let phase = phase.trim();
+    if phase.is_empty() {
+        return Err(format!("empty phase name in --phase-exit `{raw}`"));
+    }
+    let exit_status = code
+        .trim()
+        .parse::<i32>()
+        .map_err(|err| format!("invalid exit status in --phase-exit `{raw}`: {err}"))?;
+    Ok((phase.to_owned(), exit_status))
+}
+
 /// `xtask gate t3` subcommands.
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -422,7 +440,7 @@ pub(crate) enum Command {
     /// with `PR-E` `fuzz-run` fold; ADR 0135 / ADR 0067, spec W2-D).
     Schedule(super::t3_sched::ScheduleArguments),
     /// Emits a canonical `manifest.json` in `target/t3-junit/` listing merged
-    /// runner XMLs while excluding `raw-attempts/` (`F-06`).
+    /// runner XMLs while excluding `raw-attempts/` (`F-06`, `X-07`).
     WriteJunitManifest {
         /// JUnit root directory (`target/t3-junit`).
         #[arg(long)]
@@ -430,6 +448,9 @@ pub(crate) enum Command {
         /// Overall exit status recorded in the manifest.
         #[arg(long, default_value_t = 0)]
         exit_status: i32,
+        /// Optional per-phase exit status (`<phase>=<exit_code>`), repeatable (`X-07`).
+        #[arg(long = "phase-exit", value_parser = parse_phase_exit_arg)]
+        phase_exits: Vec<(String, i32)>,
     },
 }
 
@@ -609,6 +630,41 @@ fn utc_now_iso() -> String {
     Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+fn run_debt_command(
+    root: &Path,
+    records: &Path,
+    git_ref: Option<&str>,
+    threshold: u64,
+    kv: bool,
+    environment: &Environment,
+) -> Result<()> {
+    let state_path = state_path_in(&environment.path(records));
+    let state = load_state(&state_path)?;
+    let git_count = state
+        .last_green_commit
+        .as_deref()
+        .zip(git_ref)
+        .and_then(|(commit, reference)| git_first_parent_merges(root, commit, reference));
+    let git_fuzz_count = state
+        .last_green_fuzz_commit
+        .as_deref()
+        .zip(git_ref)
+        .and_then(|(commit, reference)| git_first_parent_merges(root, commit, reference));
+    let report = debt_report(&state, git_count, git_fuzz_count, threshold);
+    if kv {
+        output::line(&report.render_kv());
+    } else {
+        output::line(&report.summary_line());
+        if report.last_green_commit.is_none() {
+            output::line(&format!(
+                "note: last_green_commit is null in {} — automated bisect reports BisectUnavailable until a canonical green `quiet-window` `just t3-run` anchors it (or pass `--good <sha>` to `just t3-triage`)",
+                state_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     let root = environment.root.as_path();
     match command {
@@ -617,26 +673,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             git_ref,
             threshold,
             kv,
-        } => {
-            let state_path = state_path_in(&environment.path(&records));
-            let state = load_state(&state_path)?;
-            let git_count = state
-                .last_green_commit
-                .as_deref()
-                .zip(git_ref.as_deref())
-                .and_then(|(commit, reference)| git_first_parent_merges(root, commit, reference));
-            let git_fuzz_count = state
-                .last_green_fuzz_commit
-                .as_deref()
-                .zip(git_ref.as_deref())
-                .and_then(|(commit, reference)| git_first_parent_merges(root, commit, reference));
-            let report = debt_report(&state, git_count, git_fuzz_count, threshold);
-            if kv {
-                output::line(&report.render_kv());
-            } else {
-                output::line(&report.summary_line());
-            }
-        }
+        } => run_debt_command(
+            root,
+            &records,
+            git_ref.as_deref(),
+            threshold,
+            kv,
+            environment,
+        )?,
         Command::RecordMerge { records, threshold } => {
             let state_path = state_path_in(&environment.path(&records));
             let report = record_merge(&state_path, threshold)?;
@@ -701,9 +745,15 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::WriteJunitManifest {
             junit_dir,
             exit_status,
+            phase_exits,
         } => {
             let resolved = environment.path(&junit_dir);
-            crate::junit::manifest::write_canonical_t3_manifest(&resolved, exit_status)?;
+            let phase_map: BTreeMap<String, i32> = phase_exits.into_iter().collect();
+            crate::junit::manifest::write_canonical_t3_manifest_with_phases(
+                &resolved,
+                exit_status,
+                &phase_map,
+            )?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1534,6 +1584,7 @@ fn write_manifest_evidence_dir(
         chunk: None,
         exit_status: 0,
         runners,
+        phases: Vec::new(),
         non_test_failures: Vec::new(),
     };
     let encoded = serde_json::to_string_pretty(&manifest).context("encoding evidence manifest")?;

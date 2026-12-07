@@ -1334,3 +1334,174 @@ exit 1"#,
     assert_proof4_combined_assertions(&out.stdout, &out.stderr, &probe_log);
     assert_proof4_ingest_and_direct_unhandled(&ws, &junit_root);
 }
+
+fn write_sample_fuzz_receipt(junit_root: &Path) {
+    let fuzz_dir = junit_root.join("fuzz-run");
+    std::fs::create_dir_all(&fuzz_dir).unwrap();
+    std::fs::write(
+        fuzz_dir.join("fuzz-receipt.json"),
+        r#"{
+  "schema_version": 1,
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "deep",
+  "stage": "run",
+  "status": "fail",
+  "targets_expected": 33,
+  "targets_with_receipt": 33,
+  "failures": [
+    {
+      "target_key": "crates_goodfetch-page_fuzz__stream_differential",
+      "crate_dir": "crates/goodfetch-page/fuzz",
+      "target_name": "stream_differential",
+      "failure_class": "crash",
+      "exit_status": 77,
+      "artifact_path": "/var/fuzz/crashes/stream_differential/crash-deadbeef",
+      "replay_command": "cargo +nightly fuzz run --fuzz-dir crates/goodfetch-page/fuzz stream_differential /var/fuzz/crashes/stream_differential/crash-deadbeef",
+      "log_path": "/var/fuzz/logs/stream_differential.log"
+    }
+  ]
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn triage_from_junit_ingests_fuzz_failure_receipt_alone_and_alongside_junit() {
+    let ws = Workspace::from_fixture("empty");
+    let junit_root = ws.path().join("target/t3-junit-fuzz");
+    write_sample_fuzz_receipt(&junit_root);
+
+    let probe_log = ws.path().join("fuzz-probe.log");
+    let probe = format!("echo invoked >>\"{}\"; exit 1", probe_log.display());
+
+    // 1) Fuzz receipt alone (zero JUnit XML files): must surface fuzz failure
+    //    in inventory + NonReplayable report without invoking any JUnit replay.
+    let alone = ws.xtask(&[
+        "triage-from-junit",
+        "--junit",
+        junit_root.to_str().unwrap(),
+        "--no-bisect",
+        "--local-only",
+        "--test-command",
+        &probe,
+    ]);
+    assert_eq!(alone.code, 0, "stderr: {}", alone.stderr);
+    for needle in [
+        "0 canonical failing test(s), 1 fuzz failure(s)",
+        "crates_goodfetch-page_fuzz__stream_differential",
+        "/var/fuzz/crashes/stream_differential/crash-deadbeef",
+        "cargo +nightly fuzz run --fuzz-dir crates/goodfetch-page/fuzz stream_differential",
+        "T3 triage (fuzz) crates_goodfetch-page_fuzz__stream_differential: 0/0 passed, 0/0 failed [outcome=NonReplayable]",
+    ] {
+        assert!(
+            alone.stdout.contains(needle),
+            "missing `{needle}` in fuzz-only triage output:\n{}",
+            alone.stdout
+        );
+    }
+    assert!(
+        !probe_log.exists(),
+        "fuzz failure must never invoke JUnit replay probe"
+    );
+
+    // 2) Fuzz receipt alongside a JUnit XML failure: both appear in inventory,
+    //    only the JUnit failure invokes replay.
+    let nextest_dir = junit_root.join("nextest-t3");
+    std::fs::create_dir_all(&nextest_dir).unwrap();
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        "<testsuites tests=\"1\" failures=\"1\"><testsuite name=\"goodfetch-engine::it\"><testcase name=\"parser::regression\" time=\"0.01\"><failure message=\"boom\">trace</failure></testcase></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    let combined = ws.xtask(&[
+        "triage-from-junit",
+        "--junit",
+        junit_root.to_str().unwrap(),
+        "--no-bisect",
+        "--local-only",
+        "--test-command",
+        &probe,
+    ]);
+    assert_eq!(combined.code, 0, "stderr: {}", combined.stderr);
+    assert!(
+        combined
+            .stdout
+            .contains("1 canonical failing test(s), 1 fuzz failure(s)")
+            && combined
+                .stdout
+                .contains("goodfetch-engine::it parser::regression")
+            && combined
+                .stdout
+                .contains("crates_goodfetch-page_fuzz__stream_differential"),
+        "expected combined JUnit + fuzz inventory:\n{}",
+        combined.stdout
+    );
+    let log_lines: Vec<String> = std::fs::read_to_string(&probe_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        log_lines.len(),
+        5,
+        "only the 1 JUnit failure should run 5x replay, never the fuzz failure: {log_lines:?}"
+    );
+}
+
+#[test]
+fn bisect_unavailable_and_debt_status_emit_actionable_null_anchor_guidance() {
+    let ws = repository();
+    let records = ws.path().join("gate-records");
+    std::fs::create_dir_all(&records).unwrap();
+    let junit_root = ws.path().join("target/t3-junit-null-anchor");
+    let nextest_dir = junit_root.join("nextest-t3");
+    std::fs::create_dir_all(&nextest_dir).unwrap();
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        concat!(
+            "<testsuites tests=\"1\" failures=\"1\">\n",
+            "  <testsuite name=\"goodfetch-engine::it\">\n",
+            "    <testcase name=\"parser::null_anchor\" time=\"0.01\">\n",
+            "      <failure message=\"boom\">trace</failure>\n",
+            "    </testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+
+    // `triage-from-junit` with bisect enabled (no `--no-bisect`) when
+    // `last_green_commit` is null must emit explicit `BisectUnavailable`
+    // guidance naming `--good <sha>` and `t3-state.json`.
+    let out = ws.xtask(&[
+        "triage-from-junit",
+        "--junit",
+        junit_root.to_str().unwrap(),
+        "--records",
+        records.to_str().unwrap(),
+        "--local-only",
+        "--test-command",
+        "exit 1",
+    ]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stdout.contains("[outcome=BisectUnavailable]")
+            && out.stdout.contains("--good <sha>")
+            && out.stdout.contains("t3-state.json")
+            && out.stdout.contains("quiet-window"),
+        "expected actionable BisectUnavailable guidance:\n{}",
+        out.stdout
+    );
+
+    // `xtask gate t3 debt` with null `last_green_commit` prints the same guidance.
+    let debt = ws.xtask(&["gate", "t3", "debt", "--records", records.to_str().unwrap()]);
+    assert_eq!(debt.code, 0, "stderr: {}", debt.stderr);
+    assert!(
+        debt.stdout.contains("BisectUnavailable")
+            && debt.stdout.contains("--good <sha>")
+            && debt.stdout.contains("t3-state.json"),
+        "expected actionable null-anchor guidance in debt status:\n{}",
+        debt.stdout
+    );
+}

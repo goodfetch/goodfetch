@@ -2562,6 +2562,7 @@ fn write_merged_evidence_dir(
             exit_status: merged_exit,
             junit_paths: vec![xml_file_name],
         }],
+        phases: Vec::new(),
         non_test_failures: Vec::new(),
     };
     let mut manifest_json =

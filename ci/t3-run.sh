@@ -992,6 +992,35 @@ move_dir_junits() {
   done < <(find "$src_dir" -type f -name '*.xml' | LC_ALL=C sort)
 }
 
+# Writes `<t3_junit_dir>/<phase>/phase-exit.json` atomically so canonical
+# `manifest.json` derives per-runner exit statuses from each owning phase
+# (`X-07`).
+write_phase_exit_json() {
+  local phase=$1
+  local exit_status=$2
+  local dest="$t3_junit_dir/$phase"
+  local tmp="$dest/phase-exit.json.tmp.$$"
+  mkdir -p "$dest"
+  printf '{\n  "phase": "%s",\n  "exit_status": %d\n}\n' "$phase" "$exit_status" >"$tmp"
+  mv "$tmp" "$dest/phase-exit.json"
+}
+
+# Lists non-skipped JUnit-producing phases that recorded a `phase-exit.json`
+# under `$t3_junit_dir` (`X-07`). Returns non-zero when none ran.
+junit_producing_phases_recorded() {
+  local p found=()
+  for p in nextest-t3 ts-python visual-docs docker-sinks lazyfs-smoke counts-deep perf daemon-soak swarm-dst-proptest heavy-stress constrained-shuffled; do
+    if [[ -f "$t3_junit_dir/$p/phase-exit.json" ]]; then
+      found+=("$p")
+    fi
+  done
+  if ((${#found[@]} > 0)); then
+    printf '%s\n' "${found[*]}"
+    return 0
+  fi
+  return 1
+}
+
 # Persists `target/t3-junit/<phase>/phase-env.json` with the phase's cgroup
 # CPU/memory limits and optional `order_seed` so `triage-from-junit` can replay
 # failures under matching constraints.
@@ -2178,16 +2207,27 @@ run_junit_scan() {
       manifest_exit=${verdict:-1}
       ((manifest_exit != 0)) || manifest_exit=1
     fi
+    local manifest_rc=0
     t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" gate t3 write-junit-manifest \
-      --junit-dir "$t3_junit_dir" --exit-status "$manifest_exit" ||
-      echo "warning: failed to write canonical $t3_junit_dir/manifest.json" >&2
-    local ingest_rc=0
-    t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" results ingest --local \
-      --form t3 --tier t3 --status "$ingest_status" \
-      --store "$results_dir" --junit "$t3_junit_dir" || ingest_rc=$?
-    if ((ingest_rc != 0)); then
-      echo "error: xtask results ingest failed with exit code $ingest_rc" >&2
-      status=$ingest_rc
+      --junit-dir "$t3_junit_dir" --exit-status "$manifest_exit" || manifest_rc=$?
+    if ((manifest_rc != 0)); then
+      echo "error: failed to write canonical $t3_junit_dir/manifest.json (exit code $manifest_rc)" >&2
+      status=$manifest_rc
+    else
+      local ingest_rc=0
+      t3_run_cmd "$budget" "$GOODFETCH_XTASK_BIN" results ingest --local \
+        --form t3 --tier t3 --status "$ingest_status" \
+        --store "$results_dir" --junit "$t3_junit_dir" || ingest_rc=$?
+      if ((ingest_rc != 0)); then
+        echo "error: xtask results ingest failed with exit code $ingest_rc" >&2
+        status=$ingest_rc
+      fi
+    fi
+  else
+    local ran_junit_phases=""
+    if ran_junit_phases=$(junit_producing_phases_recorded); then
+      echo "error: junit-scan found zero JUnit XML files under $t3_junit_dir after non-skipped JUnit-producing phase(s) ran: $ran_junit_phases" >&2
+      status=1
     fi
   fi
   local scan_args=(results scan --store "$results_dir" --summary "$results_dir/t3-health-summary.md")
@@ -2255,6 +2295,9 @@ run_phase() {
         mkdir -p "$t3_meta_dir"
         : >"$t3_meta_dir/fuzz_passed.flag"
       fi
+      if [[ $name != junit-scan ]]; then
+        write_phase_exit_json "$name" 0
+      fi
       end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
       elapsed=$(($(date -u +%s) - started))
       append_phase_timing "$name" "$start_utc" "$end_utc" "$elapsed" 0 true false "" "null" "null"
@@ -2275,9 +2318,24 @@ run_phase() {
   cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
   mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
-    snapshot_phase_junit "$name"
+    local snap_rc=0
+    snapshot_phase_junit "$name" || snap_rc=$?
+    if ((snap_rc != 0)); then
+      echo "error: failed to snapshot JUnit files for T3 phase $name (exit $snap_rc)" >&2
+      if ((status == 0)); then
+        status=$snap_rc
+      fi
+    fi
     if ! $phase_was_skipped; then
       emit_metrology_junit_if_missing "$name" "$status"
+      local exit_rec_rc=0
+      write_phase_exit_json "$name" "$status" || exit_rec_rc=$?
+      if ((exit_rec_rc != 0)); then
+        echo "error: failed to write phase exit receipt for T3 phase $name (exit $exit_rec_rc)" >&2
+        if ((status == 0)); then
+          status=$exit_rec_rc
+        fi
+      fi
     fi
   fi
   active_phase=""
@@ -2342,6 +2400,9 @@ run_single_phase() {
         mkdir -p "$t3_meta_dir"
         : >"$t3_meta_dir/fuzz_passed.flag"
       fi
+      if [[ $name != junit-scan ]]; then
+        write_phase_exit_json "$name" 0
+      fi
       echo "=== T3 phase $name: reused same-commit PhaseCheckpoint at $commit (restored_junit_files=$ck_restored) ==="
       write_phase_meta_file true false "null" "null" ""
       return 0
@@ -2359,9 +2420,24 @@ run_single_phase() {
   cg_json=$(gate_format_step_cgroup "$cg_before" "$cg_after")
   mem_json=$(t3_format_memory_stat "$mem_before" "$mem_after")
   if [[ $name != junit-scan ]]; then
-    snapshot_phase_junit "$name"
+    local snap_rc=0
+    snapshot_phase_junit "$name" || snap_rc=$?
+    if ((snap_rc != 0)); then
+      echo "error: failed to snapshot JUnit files for T3 phase $name (exit $snap_rc)" >&2
+      if ((status == 0)); then
+        status=$snap_rc
+      fi
+    fi
     if ! $phase_was_skipped; then
       emit_metrology_junit_if_missing "$name" "$status"
+      local exit_rec_rc=0
+      write_phase_exit_json "$name" "$status" || exit_rec_rc=$?
+      if ((exit_rec_rc != 0)); then
+        echo "error: failed to write phase exit receipt for T3 phase $name (exit $exit_rec_rc)" >&2
+        if ((status == 0)); then
+          status=$exit_rec_rc
+        fi
+      fi
     fi
   fi
   active_phase=""
@@ -2526,12 +2602,22 @@ if [[ $schedule == serial ]]; then
 else
   echo "T3 safety net ($mode, schedule=$schedule) failed at $commit (exit $verdict)" >&2
 fi
-if [[ -d $t3_junit_dir ]] && find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
-  run_xtask gate t3 write-junit-manifest --junit-dir "$t3_junit_dir" --exit-status "$verdict" ||
-    echo "warning: failed to write canonical $t3_junit_dir/manifest.json" >&2
+# Single authoritative manifest writer (`X-07`): in scheduled modes (`lanes` /
+# `lanes-fold`), `xtask gate t3 schedule` already wrote `manifest.json` with
+# per-phase exit statuses; never clobber it here. Only emit a fallback manifest
+# when `schedule == serial` or no canonical manifest exists yet, reading
+# `<phase>/phase-exit.json` receipts and failing loudly on write error.
+if [[ -d $t3_junit_dir ]] &&
+  { [[ $schedule == serial ]] || [[ ! -f $t3_junit_dir/manifest.json ]]; } &&
+  find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
+  footer_manifest_rc=0
+  run_xtask gate t3 write-junit-manifest --junit-dir "$t3_junit_dir" --exit-status "$verdict" || footer_manifest_rc=$?
+  if ((footer_manifest_rc != 0)); then
+    echo "error: failed to write canonical $t3_junit_dir/manifest.json (exit code $footer_manifest_rc)" >&2
+  fi
 fi
 if ! $interrupted && [[ -n ${GOODFETCH_T3_AUTO_TRIAGE:-1} && ${GOODFETCH_T3_AUTO_TRIAGE:-1} != 0 ]]; then
-  if find "$t3_junit_dir" -type f -name '*.xml' -print -quit | grep -q .; then
+  if [[ -d $t3_junit_dir ]] && find "$t3_junit_dir" -type f \( -name '*.xml' -o -name 'fuzz-receipt.json' \) -print -quit | grep -q .; then
     mkdir -p "$t3_logs_dir"
     triage_args=(triage-from-junit --junit "$t3_junit_dir" --records "$records")
     if [[ ${GOODFETCH_T3_AUTO_TRIAGE_BISECT:-0} != 1 ]]; then

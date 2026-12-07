@@ -923,15 +923,56 @@ fn snapshot_phase_junit_files_moves_expected_reports_and_removes_originals() {
     std::fs::create_dir_all(vitest_xml.parent().unwrap()).unwrap();
     std::fs::write(&vitest_xml, "<testsuite name='vitest'/>").unwrap();
 
-    super::exec::snapshot_phase_junit_files("nextest-t3", root, &target_root, &junit_dir);
+    super::exec::snapshot_phase_junit_files("nextest-t3", root, &target_root, &junit_dir).unwrap();
     assert!(!t3_xml.exists());
     assert!(junit_dir.join("nextest-t3/nextest-t3.xml").is_file());
     // Untouched sibling JUnit directory belongs to ts-python.
     assert!(vitest_xml.is_file());
 
-    super::exec::snapshot_phase_junit_files("ts-python", root, &target_root, &junit_dir);
+    super::exec::snapshot_phase_junit_files("ts-python", root, &target_root, &junit_dir).unwrap();
     assert!(!vitest_xml.exists());
     assert!(junit_dir.join("ts-python/vitest/report.xml").is_file());
+}
+
+#[test]
+fn snapshot_phase_junit_files_fails_closed_when_destination_cannot_be_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target_root = root.join("target");
+    let blocked_junit_dir = target_root.join("t3-junit");
+    // Blocking file where a directory is expected forces create_dir_all/move failure.
+    std::fs::create_dir_all(&target_root).unwrap();
+    std::fs::write(&blocked_junit_dir, "not-a-directory").unwrap();
+
+    let t3_xml = target_root.join("nextest/t3/junit.xml");
+    std::fs::create_dir_all(t3_xml.parent().unwrap()).unwrap();
+    std::fs::write(&t3_xml, "<testsuite name='t3'/>").unwrap();
+    let err = super::exec::snapshot_phase_junit_files(
+        "nextest-t3",
+        root,
+        &target_root,
+        &blocked_junit_dir,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("creating T3 phase JUnit directory"),
+        "expected fail-closed directory creation error, got: {err:#}"
+    );
+
+    let vitest_xml = target_root.join("junit/vitest/report.xml");
+    std::fs::create_dir_all(vitest_xml.parent().unwrap()).unwrap();
+    std::fs::write(&vitest_xml, "<testsuite name='vitest'/>").unwrap();
+    let dir_err = super::exec::snapshot_phase_junit_files(
+        "ts-python",
+        root,
+        &target_root,
+        &blocked_junit_dir,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{dir_err:#}").contains("creating T3 phase JUnit directory"),
+        "expected fail-closed move_dir_junits error, got: {dir_err:#}"
+    );
 }
 
 #[test]
@@ -1065,7 +1106,7 @@ fn swarm_dst_proptest_snapshot_sweeps_simulation_seed_junits_and_writes_phase_en
     )
     .unwrap();
 
-    snapshot_phase_junit_files("swarm-dst-proptest", &root, &target_root, &junit_dir);
+    snapshot_phase_junit_files("swarm-dst-proptest", &root, &target_root, &junit_dir).unwrap();
     assert!(
         junit_dir
             .join("swarm-dst-proptest/nextest-simulation-seed-42.xml")

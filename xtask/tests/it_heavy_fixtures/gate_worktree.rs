@@ -218,6 +218,9 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
         "release",
         "ci-test",
         "msrv",
+        "perf-reference-cache.json",
+        "perf-reference-cache.json.lock",
+        "competitors",
         "musl-check",
         "windows-check",
         "aarch64-apple-darwin",
@@ -243,36 +246,18 @@ fn preserved_target_dirs_registry_includes_cross_targets_and_excludes_miri_and_l
     }
 }
 
+fn file_inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).unwrap().ino()
+}
+
 #[test]
 fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs() {
     let workspace = repository();
     workspace.write(".gitignore", b"/target/\n");
-    assert!(
-        workspace
-            .command("git")
-            .args(["add", ".gitignore"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        workspace
-            .command("git")
-            .args(["commit", "-m", "ignore target"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let head = String::from_utf8(
-        workspace
-            .command("git")
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    let head = head.trim();
+    workspace.git(&["add", ".gitignore"]);
+    workspace.git(&["commit", "--quiet", "-m", "ignore target"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
 
     let first_checkout = format!(
         "source '{}'; gate_worktree_checkout '{}'; echo \"$worktree\"",
@@ -293,6 +278,8 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
 
     let preserved = [
         "target/debug/sentinel",
+        "target/competitors/spider-system/release/spider",
+        "target/perf-reference-cache.json.lock",
         "target/musl-check/sentinel",
         "target/windows-check/sentinel",
         "target/aarch64-apple-darwin/sentinel",
@@ -306,12 +293,15 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
         "target/skipped.txt",
         "target/docs-samples-counts/trycmd-collie.json",
         "target/x86_64-unknown-linux-musl/sentinel",
+        "target/unlisted-sibling/sentinel",
     ];
     for rel in preserved.iter().chain(&ephemeral) {
         let path = wt.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"marker").unwrap();
     }
+    let lock_path = wt.join("target/perf-reference-cache.json.lock");
+    let lock_inode_before = file_inode(&lock_path);
 
     let second_checkout = format!(
         "source '{}'; gate_worktree_checkout '{}'",
@@ -332,6 +322,11 @@ fn gate_worktree_checkout_preserves_cross_targets_and_deletes_ephemeral_outputs(
     for rel in preserved {
         assert!(wt.join(rel).exists(), "expected {rel} to survive checkout");
     }
+    assert_eq!(
+        file_inode(&lock_path),
+        lock_inode_before,
+        "perf-reference-cache.json.lock must retain a stable inode across checkouts"
+    );
     for rel in ephemeral {
         assert!(
             !wt.join(rel).exists(),

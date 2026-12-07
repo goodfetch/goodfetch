@@ -13,12 +13,15 @@ release
 ci-test
 msrv
 
-# Perf and stress base builds / listings, reference cache, and local checkpoints
+# Perf and stress base builds / listings, reference cache, competitor release
+# builds, and local checkpoints
 perf-base
 perf-base-tree
 perf-reference
 perf-reference-cache.json
+perf-reference-cache.json.lock
 perf-checkpoints.jsonl
+competitors
 stress-base
 stress-listings
 

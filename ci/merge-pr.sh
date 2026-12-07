@@ -530,7 +530,7 @@ on_exit() {
     local sweep_t0 sweep_t1 sweep_rc=0 sweep_dur
     local on_merge_out="" on_merge_k="" on_merge_v="" seed_dir="" slots_remaining=""
     sweep_t0=$phase_cursor
-    run_gate_xtask sweep-target --read-since "$started" || {
+    run_gate_xtask sweep-target --read-since "$started" --leave competitors || {
       sweep_rc=$?
       echo "warning: the gate's target/ was not swept" >&2
     }
@@ -1406,20 +1406,49 @@ prune_stress_listings() {
   ' -- "$dir" "$keep_merged" "$keep_base" "$max_extra"
 }
 
-listings="$worktree/target/stress-listings"
+copy_stress_listings() {
+  local dir=$1 src_commit=$2 dst_commit=$3
+  local src="${dir:?}/${src_commit:?}"
+  local dst="${dir:?}/${dst_commit:?}"
+  [[ -d $src ]] || return 1
+  local stage
+  stage=$(mktemp -d "${dir:?}/.stage-${dst_commit}.XXXXXX") || return 1
+  if cp -R "$src/." "$stage/" &&
+    rm -rf "$dst" &&
+    mv "$stage" "$dst"; then
+    return 0
+  fi
+  rm -rf "$stage"
+  return 1
+}
+
+if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  if [[ $CARGO_TARGET_DIR == /* ]]; then
+    listings="$CARGO_TARGET_DIR/stress-listings"
+  else
+    listings="$worktree/$CARGO_TARGET_DIR/stress-listings"
+  fi
+else
+  listings="$worktree/target/stress-listings"
+fi
 if [[ $gate == quick && $affected == full ]]; then
   # A quick merge of a change a test reads may have added, renamed or removed
   # tests, and built no test binary to list: the base's listings are not the
-  # merge's, so none is kept.
-  rm -rf "$listings"
+  # merge's, so none is kept for `$merged` (preserving `$base_tip` and older commits).
+  rm -rf "${listings:?}/${merged:?}"
   echo "warning: a test reads the change the quick gate merged, so no stress listings of $merged were saved; the next stress run lists its base from a checkout" >&2
 elif [[ $gate == quick || $gate == docs ]]; then
   # No test reads this change, so the base's listings, when saved, are the
-  # merge's too, and no test binary was built to list.
-  if $merged_verified && [[ -d "$listings/$base_tip" ]] && mv "$listings/$base_tip" "$listings/$merged"; then
+  # merge's too, and no test binary was built to list. Copy via staged
+  # write-and-rename (plain `cp -R`, never `cp -al` hard links) so `$base_tip`
+  # and historical commits survive intact.
+  if $merged_verified &&
+    [[ -d "$listings/$base_tip" ]] &&
+    copy_stress_listings "$listings" "$base_tip" "$merged" &&
+    prune_stress_listings "$listings" "$merged" "${base_tip:-}" 5; then
     echo "Kept the stress listings of $base_tip for $merged"
   else
-    rm -rf "$listings"
+    rm -rf "${listings:?}/${merged:?}"
     echo "warning: no stress listings of $merged were saved; the next stress run lists its base from a checkout" >&2
   fi
 elif $merged_verified &&
@@ -1430,7 +1459,10 @@ elif $merged_verified &&
     prune_stress_listings "$listings" "$merged" "${base_tip:-}" 5); then
   echo "Saved the stress listings of $merged for the next gate"
 else
-  rm -rf "$listings"
+  rm -rf "${listings:?}/${merged:?}"
+  if [[ -n ${head:-} && $head != "${base_tip:-}" ]]; then
+    rm -rf "${listings:?}/${head:?}"
+  fi
   echo "warning: the stress listings of $merged were not saved; the next stress run lists its base from a checkout" >&2
 fi
 if $merged_verified; then

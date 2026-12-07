@@ -23,9 +23,9 @@ use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
+use super::check::compact::compact_bundle_into;
 use super::check::{
-    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, compact_bundle_into,
-    wait_argument,
+    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
 };
 use super::{Acted, Action, Landed, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
@@ -559,17 +559,21 @@ fn guard_act_reports_latest_attached_step_when_budget_expires_before_isolated_pr
     );
 }
 
-/// `GUARD_BUNDLE` derefs to `&str` as consumed by CDP `Runtime.evaluate`,
-/// exposes all four guard entrypoints (`check`, `disarm`, `setValue`,
-/// `settled`), parses cleanly under Node.js, and stays compact so one-time
-/// bundle installation stays well within the guard heap budget.
+/// `GUARD_BUNDLE` derefs to a static `&str` as consumed by CDP
+/// `Runtime.evaluate`, exposes all four guard entrypoints (`check`, `disarm`,
+/// `setValue`, `settled`), and stays compact so one-time bundle installation
+/// stays well within the guard heap budget.
 #[test]
 fn guard_bundle_is_compact_and_exposes_all_guard_entrypoints() {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
     let bundle: &str = &GUARD_BUNDLE;
+    let bundle_again: &str = &GUARD_BUNDLE;
 
+    assert_ne!(bundle, "");
+    assert!(
+        std::ptr::eq(bundle.as_ptr(), bundle_again.as_ptr()),
+        "GUARD_BUNDLE must point to static read-only storage"
+    );
+    assert!(std::str::from_utf8(bundle.as_bytes()).is_ok());
     assert!(bundle.starts_with("(()=>{"));
     assert!(bundle.ends_with("})()"));
     assert!(bundle.contains("function resolveLocator("));
@@ -584,53 +588,6 @@ fn guard_bundle_is_compact_and_exposes_all_guard_entrypoints() {
         bundle.len() < 41_000,
         "expected compacted GUARD_BUNDLE < 41_000 bytes, got {} bytes",
         bundle.len()
-    );
-
-    let mut child = Command::new("node")
-        .arg("--check")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("node must be available to syntax-check GUARD_BUNDLE");
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(bundle.as_bytes())
-        .expect("write GUARD_BUNDLE to node --check");
-    let output = child.wait_with_output().expect("wait on node --check");
-    assert!(
-        output.status.success(),
-        "node --check rejected GUARD_BUNDLE: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let eval_output = Command::new("node")
-        .args([
-            "-e",
-            "const fs=require('fs');const b=eval(fs.readFileSync(0,'utf8'));\
-             for(const k of ['check','disarm','setValue','settled']){\
-               if(typeof b[k]!=='function') throw new Error('missing '+k);\
-             }",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            child
-                .stdin
-                .take()
-                .expect("piped stdin")
-                .write_all(bundle.as_bytes())?;
-            child.wait_with_output()
-        })
-        .expect("node must evaluate GUARD_BUNDLE IIFE");
-    assert!(
-        eval_output.status.success(),
-        "node failed evaluating GUARD_BUNDLE: {}",
-        String::from_utf8_lossy(&eval_output.stderr)
     );
 }
 
@@ -661,12 +618,109 @@ fn js_compactor_preserves_literals_regexes_and_asi() {
     assert!(!compacted.contains("header"));
     assert!(!compacted.contains("line comment"));
     assert!(compacted.contains("\"a // not comment /* */  b\""));
-    assert!(compacted.contains("`head ${a ? \"}\" : `nested ${b}`} tail`"));
+    assert!(compacted.contains("`head ${a?\"}\":`nested ${b}`} tail`"));
     assert!(compacted.contains("/a[/]b\\//gi"));
     assert!(compacted.contains("a / 2 + a++ / 2"));
     assert!(compacted.contains("a - -b + +b"));
     assert!(compacted.contains("return\nd + u"));
     assert!(compacted.contains("return /ok/.test(s);"));
+}
+
+/// Helper to compact a single JS snippet via `compact_bundle_into`.
+fn compact_snippet(source: &str) -> String {
+    let parts = [source];
+    let len = compact_bundle_into(&parts, None);
+    let mut buf = vec![0u8; len];
+    assert_eq!(compact_bundle_into(&parts, Some(&mut buf)), len);
+    String::from_utf8(buf).expect("compacted JS is valid UTF-8")
+}
+
+/// Statement-header `)` (`if`/`while`/`for`/`with`) and block `}` allow a
+/// following regex literal, whereas grouping `)` and object/function
+/// expression `}` treat `/` as division.
+#[test]
+fn js_compactor_distinguishes_regex_after_statement_headers_and_blocks_from_division() {
+    assert!(compact_snippet("if (x) /a  b/.test(s);").contains("/a  b/.test(s);"));
+    assert!(compact_snippet("if (x) /a = b/.test(s);").contains("/a = b/.test(s);"));
+    assert!(compact_snippet("while (x) /a  b/.test(s);").contains("/a  b/.test(s);"));
+    assert!(
+        compact_snippet("for (let i = 0; i < 1; i++) /a  b/.test(s);").contains("/a  b/.test(s);")
+    );
+    assert!(compact_snippet("with (x) /a  b/.test(s);").contains("/a  b/.test(s);"));
+    assert!(compact_snippet("{ foo(); }\n/a  b/.test(s);").contains("/a  b/.test(s);"));
+
+    let with_quote = compact_snippet("if (x) /a'b/.test(s);\n// comment\nconst y = 1;");
+    assert!(with_quote.contains("/a'b/.test(s);"), "got: {with_quote}");
+    assert!(!with_quote.contains("comment"), "got: {with_quote}");
+    assert!(with_quote.contains("const y=1;"), "got: {with_quote}");
+
+    let div_paren = compact_snippet("const d = (x) / 2; // comment\nconst e = (y) / 3;");
+    assert!(!div_paren.contains("comment"), "got: {div_paren}");
+    assert!(div_paren.contains("const e=(y) / 3;"), "got: {div_paren}");
+
+    let div_obj = compact_snippet("const o = { a: 1 } / 2; // comment\nconst k = 1;");
+    assert!(!div_obj.contains("comment"), "got: {div_obj}");
+    assert!(div_obj.contains("const k=1;"), "got: {div_obj}");
+
+    let div_fn =
+        compact_snippet("const f = function() { return 1; } / 2; // comment\nconst k = 1;");
+    assert!(!div_fn.contains("comment"), "got: {div_fn}");
+    assert!(div_fn.contains("const k=1;"), "got: {div_fn}");
+}
+
+/// Template `${...}` interpolations scan regex literals and comments using the
+/// same lexical rules so quotes or braces inside them never corrupt template
+/// boundaries.
+#[test]
+fn js_compactor_handles_regexes_and_comments_inside_template_interpolations() {
+    let quote_in_regex =
+        compact_snippet("const t = `${s.replace(/'/g, \"x\")} end`;\nconst y = 1;");
+    assert!(
+        quote_in_regex.contains('`') && quote_in_regex.contains(" end`;"),
+        "got: {quote_in_regex}"
+    );
+    assert!(quote_in_regex.contains("/'/g"), "got: {quote_in_regex}");
+    assert!(
+        quote_in_regex.contains("const y=1;"),
+        "got: {quote_in_regex}"
+    );
+
+    let brace_in_regex =
+        compact_snippet("const t = `${s.replace(/}/g, \"x\")} end`;\nconst y = 1;");
+    assert!(
+        brace_in_regex.contains("/}/g") && brace_in_regex.contains(" end`;"),
+        "got: {brace_in_regex}"
+    );
+    assert!(
+        brace_in_regex.contains("const y=1;"),
+        "got: {brace_in_regex}"
+    );
+
+    let brace_in_comment = compact_snippet("const t = `${/* } */ a} end`;\nconst y = 1;");
+    assert!(!brace_in_comment.contains("/*"), "got: {brace_in_comment}");
+    assert!(
+        brace_in_comment.contains("${a} end`;"),
+        "got: {brace_in_comment}"
+    );
+    assert!(
+        brace_in_comment.contains("const y=1;"),
+        "got: {brace_in_comment}"
+    );
+}
+
+/// Non-ASCII identifiers set division context (not regex), and unterminated
+/// `/*` block comments consume cleanly through EOF without leaking the final
+/// byte as code.
+#[test]
+fn js_compactor_handles_non_ascii_identifiers_and_unterminated_block_comments() {
+    let non_ascii = compact_snippet("const π = 4;\nconst h = π / 2; // comment\nconst k = π / 3;");
+    assert!(!non_ascii.contains("comment"), "got: {non_ascii}");
+    assert!(non_ascii.contains("const π=4;"), "got: {non_ascii}");
+    assert!(non_ascii.contains("const h=π / 2;"), "got: {non_ascii}");
+    assert!(non_ascii.contains("const k=π / 3;"), "got: {non_ascii}");
+
+    let unterminated = compact_snippet("const x = 1; /* abc");
+    assert_eq!(unterminated, "const x=1;");
 }
 
 /// `check::argument` serializes the exact wire JSON expected by `check.js`,

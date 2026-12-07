@@ -2,10 +2,12 @@
 //! ADR 0064; spec #4186, issue 4204 — Pillar 3 of the zero-retry foundation).
 //!
 //! Runs 5 isolated repetitions (default) of a single failing test under locked
-//! `retries = 0`, recording each repetition's exact `GOODFETCH_ORDER_SEED` and
-//! `GOODFETCH_TEST_SEED`, reporting the pass/fail split and classification
-//! (`deterministic-pass`, `deterministic-fail`, or `flaky`), and never writing
-//! or modifying any gate verdict or `goodfetch-gate-runs/` record.
+//! `retries = 0`, verifying each repetition against fresh JUnit XML positive
+//! execution proof (`run_once_verified`), recording each repetition's exact
+//! `GOODFETCH_ORDER_SEED` and `GOODFETCH_TEST_SEED`, reporting the pass/fail/
+//! inconclusive split and classification (`deterministic-pass`,
+//! `deterministic-fail`, `flaky`, or `inconclusive`), and never writing or
+//! modifying any gate verdict or `goodfetch-gate-runs/` record.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-process ban targets async crates (STYLE.md)"
@@ -141,13 +143,14 @@ pub(crate) struct Arguments {
     json: bool,
 }
 
-/// Overall classification of the 5x isolated replay.
+/// Overall classification of the isolated replay.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Classification {
     DeterministicPass,
     DeterministicFail,
     Flaky,
+    Inconclusive,
 }
 
 impl Classification {
@@ -156,6 +159,26 @@ impl Classification {
             Self::DeterministicPass => "deterministic-pass",
             Self::DeterministicFail => "deterministic-fail",
             Self::Flaky => "flaky",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+/// Verified outcome of one isolated repetition.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RepetitionOutcome {
+    Passed,
+    Failed,
+    Inconclusive,
+}
+
+impl RepetitionOutcome {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "PASS",
+            Self::Failed => "FAIL",
+            Self::Inconclusive => "INCONCLUSIVE",
         }
     }
 }
@@ -164,11 +187,14 @@ impl Classification {
 #[derive(Serialize, Clone, Debug)]
 pub(crate) struct Repetition {
     pub(crate) iteration: u32,
+    pub(crate) outcome: RepetitionOutcome,
     pub(crate) passed: bool,
     pub(crate) exit_code: i32,
     pub(crate) order_seed: u64,
     pub(crate) entropy_seed: u64,
     pub(crate) duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) inconclusive_reason: Option<String>,
 }
 
 /// Full structured report produced by `xtask flake-check`.
@@ -179,12 +205,14 @@ pub(crate) struct Report {
     pub(crate) count: u32,
     pub(crate) passed: u32,
     pub(crate) failed: u32,
+    pub(crate) inconclusive: u32,
     pub(crate) classification: Classification,
     pub(crate) repetitions: Vec<Repetition>,
 }
 
 /// Executes `xtask flake-check`: strictly read-only with respect to gate
-/// records and verdicts.
+/// records and verdicts, requiring fresh JUnit XML positive proof that the
+/// target test executed on every repetition.
 pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
     let runner = arguments.runner;
     let test = TestId::parse(runner, &arguments.test_id)?;
@@ -202,7 +230,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             entropy_seed,
         } = iteration_seeds_with_captured_test_seed(base_seed, iteration, arguments.test_seed);
         let started = Instant::now();
-        let exit_code = run_once(
+        let replay_outcome = run_once_verified(
             runner,
             &test,
             &environment.root,
@@ -211,27 +239,64 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
             order_seed,
             entropy_seed,
             iteration,
+            None,
+            None,
+            false,
         )?;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (outcome, passed, exit_code, inconclusive_reason) = match replay_outcome {
+            ReplayOutcome::Passed => (RepetitionOutcome::Passed, true, 0, None),
+            ReplayOutcome::Failed { exit_code, .. } => {
+                (RepetitionOutcome::Failed, false, exit_code, None)
+            }
+            ReplayOutcome::Inconclusive { exit_code, reason } => (
+                RepetitionOutcome::Inconclusive,
+                false,
+                exit_code,
+                Some(reason),
+            ),
+        };
         repetitions.push(Repetition {
             iteration,
-            passed: exit_code == 0,
+            outcome,
+            passed,
             exit_code,
             order_seed,
             entropy_seed,
             duration_ms,
+            inconclusive_reason,
         });
     }
 
-    let passed = u32::try_from(repetitions.iter().filter(|r| r.passed).count()).unwrap_or(0);
-    let failed = count.saturating_sub(passed);
-    let classification = classify(passed, count);
+    let passed = u32::try_from(
+        repetitions
+            .iter()
+            .filter(|r| r.outcome == RepetitionOutcome::Passed)
+            .count(),
+    )
+    .unwrap_or(0);
+    let failed = u32::try_from(
+        repetitions
+            .iter()
+            .filter(|r| r.outcome == RepetitionOutcome::Failed)
+            .count(),
+    )
+    .unwrap_or(0);
+    let inconclusive = u32::try_from(
+        repetitions
+            .iter()
+            .filter(|r| r.outcome == RepetitionOutcome::Inconclusive)
+            .count(),
+    )
+    .unwrap_or(0);
+    let classification = classify(passed, failed, inconclusive, count);
     let report = Report {
         runner: runner.name().to_owned(),
         test_id: test.to_string(),
         count,
         passed,
         failed,
+        inconclusive,
         classification,
         repetitions,
     };
@@ -249,10 +314,12 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
     })
 }
 
-fn classify(passed: u32, count: u32) -> Classification {
-    if passed == count {
+fn classify(passed: u32, failed: u32, inconclusive: u32, count: u32) -> Classification {
+    if inconclusive > 0 || passed.saturating_add(failed) != count {
+        Classification::Inconclusive
+    } else if passed == count {
         Classification::DeterministicPass
-    } else if passed == 0 {
+    } else if failed == count {
         Classification::DeterministicFail
     } else {
         Classification::Flaky
@@ -262,121 +329,6 @@ fn classify(passed: u32, count: u32) -> Classification {
 fn default_base_seed() -> u64 {
     let now = jiff::Timestamp::now();
     u64::try_from(now.as_millisecond()).unwrap_or(1)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-iteration runner inputs are distinct values from run()"
-)]
-pub(crate) fn run_once(
-    runner: Runner,
-    test: &TestId,
-    root: &Path,
-    cargo: &std::ffi::OsStr,
-    cargo_profile: Option<&str>,
-    order_seed: u64,
-    entropy_seed: u64,
-    iteration: u32,
-) -> Result<i32> {
-    run_once_with_tools(
-        runner,
-        test,
-        root,
-        cargo,
-        cargo_profile,
-        order_seed,
-        entropy_seed,
-        iteration,
-        None,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-iteration runner inputs are distinct values from bisect/run()"
-)]
-pub(crate) fn run_once_with_tools(
-    runner: Runner,
-    test: &TestId,
-    root: &Path,
-    cargo: &std::ffi::OsStr,
-    cargo_profile: Option<&str>,
-    order_seed: u64,
-    entropy_seed: u64,
-    iteration: u32,
-    test_tools: Option<&Path>,
-) -> Result<i32> {
-    run_once_with_tools_and_env(
-        runner,
-        test,
-        root,
-        cargo,
-        cargo_profile,
-        order_seed,
-        entropy_seed,
-        iteration,
-        test_tools,
-        None,
-        false,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-iteration runner inputs are distinct values from bisect/run()"
-)]
-pub(crate) fn run_once_with_tools_and_env(
-    runner: Runner,
-    test: &TestId,
-    root: &Path,
-    cargo: &std::ffi::OsStr,
-    cargo_profile: Option<&str>,
-    order_seed: u64,
-    entropy_seed: u64,
-    iteration: u32,
-    test_tools: Option<&Path>,
-    phase_env: Option<&PhaseEnv>,
-    swarm_t3: bool,
-) -> Result<i32> {
-    let existing_rustflags = std::env::var("RUSTFLAGS").ok();
-    let existing_encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
-    let existing_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
-    let cargo_env = CargoEnv {
-        rustflags: existing_rustflags.as_deref(),
-        encoded_rustflags: existing_encoded_rustflags.as_deref(),
-        target_dir: existing_target_dir.as_deref(),
-    };
-    let mut command = build_command(
-        runner,
-        test,
-        root,
-        cargo,
-        cargo_profile,
-        order_seed,
-        cargo_env,
-        swarm_t3,
-    );
-    command
-        .current_dir(root)
-        .env("GOODFETCH_ORDER_SEED", order_seed.to_string())
-        .env("GOODFETCH_TEST_SEED", entropy_seed.to_string())
-        .env("GOODFETCH_FLAKE_CHECK_ITERATION", iteration.to_string())
-        .env("GOODFETCH_TEST_SUITE", "pre-merge");
-    if let Some(manifest) = test_tools {
-        command.env("GOODFETCH_TEST_TOOLS", manifest);
-    }
-    let mut command = wrap_command_for_phase_env(
-        command,
-        phase_env,
-        probe_systemd_scope_for_phase_env(phase_env),
-    );
-    let status = command.status().with_context(|| {
-        format!(
-            "running {} for `{test}` (iteration {iteration})",
-            runner.name()
-        )
-    })?;
-    Ok(status.code().unwrap_or(1))
 }
 
 /// Runs one isolated replay iteration and requires fresh JUnit XML positive
@@ -590,11 +542,22 @@ pub(crate) fn is_simulation_test(test: &TestId) -> bool {
 }
 
 /// Derives scoped `cargo nextest run` package/target flags from a nextest
-/// `binary_id` so simulation replays reuse prebuilt `target/simulation/`
-/// binaries instead of cold-building `--workspace`.
-fn simulation_package_args(binary_id: &str) -> Vec<String> {
-    if let Some((pkg, target)) = binary_id.split_once("::") {
-        if let Some(bin) = target.strip_prefix("bin/").filter(|name| !name.is_empty()) {
+/// `binary_id` so replays compile and run only the target crate/binary instead
+/// of cold-building `--workspace`. Falls back to `--workspace` only when
+/// `binary_id` is empty or unparseable.
+fn nextest_package_args(binary_id: &str) -> Vec<String> {
+    let trimmed = binary_id.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return vec!["--workspace".to_owned()];
+    }
+    if let Some((pkg, target)) = trimmed.split_once("::") {
+        if pkg.is_empty() || pkg.contains('/') {
+            return vec!["--workspace".to_owned()];
+        }
+        if let Some(bin) = target
+            .strip_prefix("bin/")
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+        {
             return vec![
                 "-p".to_owned(),
                 pkg.to_owned(),
@@ -604,7 +567,7 @@ fn simulation_package_args(binary_id: &str) -> Vec<String> {
         }
         if let Some(example) = target
             .strip_prefix("example/")
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !name.contains('/'))
         {
             return vec![
                 "-p".to_owned(),
@@ -615,7 +578,7 @@ fn simulation_package_args(binary_id: &str) -> Vec<String> {
         }
         if let Some(bench) = target
             .strip_prefix("bench/")
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !name.contains('/'))
         {
             return vec![
                 "-p".to_owned(),
@@ -624,7 +587,7 @@ fn simulation_package_args(binary_id: &str) -> Vec<String> {
                 bench.to_owned(),
             ];
         }
-        if !target.is_empty() && !target.contains('/') {
+        if !target.is_empty() && !target.contains('/') && !target.contains("::") {
             return vec![
                 "-p".to_owned(),
                 pkg.to_owned(),
@@ -634,7 +597,10 @@ fn simulation_package_args(binary_id: &str) -> Vec<String> {
         }
         return vec!["-p".to_owned(), pkg.to_owned()];
     }
-    vec!["-p".to_owned(), binary_id.to_owned(), "--lib".to_owned()]
+    if trimmed.contains('/') {
+        return vec!["--workspace".to_owned()];
+    }
+    vec!["-p".to_owned(), trimmed.to_owned(), "--lib".to_owned()]
 }
 
 /// Returns `true` when `tokens` already enables `tokio_unstable` via
@@ -685,6 +651,7 @@ fn simulation_target_dir(root: &Path, existing_target_dir: Option<&Path>) -> Pat
     }
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "runner command builder takes explicit boundary inputs to stay host-env independent"
@@ -736,11 +703,7 @@ fn build_command_with_junit(
             );
             let mut cmd = crate::child_cargo::command(cargo);
             cmd.args(["nextest", "run"]);
-            if is_simulation_test(test) {
-                cmd.args(simulation_package_args(test.nextest_binary()));
-            } else {
-                cmd.arg("--workspace");
-            }
+            cmd.args(nextest_package_args(test.nextest_binary()));
             cmd.args(["--profile", "ci"]);
             if replay_junit_path.is_some() {
                 cmd.args(["--no-tests", "fail"]);
@@ -819,19 +782,35 @@ fn build_command_with_junit(
 
 fn render_text(report: &Report) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Flake check ({}) {}: {}/{} passed, {}/{} failed [{}]",
-        report.runner,
-        report.test_id,
-        report.passed,
-        report.count,
-        report.failed,
-        report.count,
-        report.classification.name()
-    );
+    if report.inconclusive > 0 {
+        let _ = writeln!(
+            out,
+            "Flake check ({}) {}: {}/{} passed, {}/{} failed, {}/{} inconclusive [{}]",
+            report.runner,
+            report.test_id,
+            report.passed,
+            report.count,
+            report.failed,
+            report.count,
+            report.inconclusive,
+            report.count,
+            report.classification.name()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Flake check ({}) {}: {}/{} passed, {}/{} failed [{}]",
+            report.runner,
+            report.test_id,
+            report.passed,
+            report.count,
+            report.failed,
+            report.count,
+            report.classification.name()
+        );
+    }
     for rep in &report.repetitions {
-        let status = if rep.passed { "PASS" } else { "FAIL" };
+        let status = rep.outcome.label();
         let _ = writeln!(
             out,
             "  run {}/{}: {} (exit={}, order_seed={}, entropy_seed={}, {} ms)",
@@ -843,6 +822,9 @@ fn render_text(report: &Report) -> String {
             rep.entropy_seed,
             rep.duration_ms
         );
+        if let Some(reason) = &rep.inconclusive_reason {
+            let _ = writeln!(out, "    reason: {reason}");
+        }
     }
     if report.classification == Classification::Flaky {
         let _ = writeln!(
@@ -865,7 +847,7 @@ mod tests {
 
     use super::{
         CargoEnv, IterationSeeds, MAX_SAFE_SEED, PhaseEnv, Runner, TestId, build_command,
-        is_simulation_test, iteration_seeds, simulation_encoded_rustflags, simulation_package_args,
+        is_simulation_test, iteration_seeds, nextest_package_args, simulation_encoded_rustflags,
         simulation_rustflags, simulation_target_dir, wrap_command_for_phase_env,
     };
 
@@ -1026,23 +1008,57 @@ mod tests {
     }
 
     #[test]
-    fn simulation_package_args_scopes_to_package_and_target() {
+    fn nextest_package_args_scopes_to_package_and_target_and_falls_back_on_unparseable() {
         assert_eq!(
-            simulation_package_args("goodfetch-engine::it"),
+            nextest_package_args("goodfetch-engine::it"),
             vec!["-p", "goodfetch-engine", "--test", "it"]
         );
         assert_eq!(
-            simulation_package_args("goodfetch-simulation"),
+            nextest_package_args("goodfetch-collie::it"),
+            vec!["-p", "goodfetch-collie", "--test", "it"]
+        );
+        assert_eq!(
+            nextest_package_args("xtask::it_heavy_fixtures"),
+            vec!["-p", "xtask", "--test", "it_heavy_fixtures"]
+        );
+        assert_eq!(
+            nextest_package_args("goodfetch-simulation"),
             vec!["-p", "goodfetch-simulation", "--lib"]
         );
         assert_eq!(
-            simulation_package_args("goodfetch-collie::bin/collie"),
+            nextest_package_args("goodfetch-engine"),
+            vec!["-p", "goodfetch-engine", "--lib"]
+        );
+        assert_eq!(
+            nextest_package_args("goodfetch-collie::bin/collie"),
             vec!["-p", "goodfetch-collie", "--bin", "collie"]
         );
         assert_eq!(
-            simulation_package_args("goodfetch-engine::unknown/sub"),
+            nextest_package_args("xtask::bin/xtask"),
+            vec!["-p", "xtask", "--bin", "xtask"]
+        );
+        assert_eq!(
+            nextest_package_args("goodfetch-foxhound::example/counts"),
+            vec!["-p", "goodfetch-foxhound", "--example", "counts"]
+        );
+        assert_eq!(
+            nextest_package_args("goodfetch-engine::bench/dispatch"),
+            vec!["-p", "goodfetch-engine", "--bench", "dispatch"]
+        );
+        assert_eq!(
+            nextest_package_args("goodfetch-engine::unknown/sub"),
             vec!["-p", "goodfetch-engine"]
         );
+        assert_eq!(
+            nextest_package_args("goodfetch-engine::bin/"),
+            vec!["-p", "goodfetch-engine"]
+        );
+        assert_eq!(nextest_package_args(""), vec!["--workspace"]);
+        assert_eq!(nextest_package_args("   "), vec!["--workspace"]);
+        assert_eq!(nextest_package_args("::it"), vec!["--workspace"]);
+        assert_eq!(nextest_package_args("bad/pkg"), vec!["--workspace"]);
+        assert_eq!(nextest_package_args("bad/pkg::it"), vec!["--workspace"]);
+        assert_eq!(nextest_package_args("pkg with space"), vec!["--workspace"]);
     }
 
     #[test]
@@ -1182,11 +1198,88 @@ mod tests {
             CargoEnv::default(),
             false,
         );
+        let regular_args: Vec<&str> = regular_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf-8 arg"))
+            .collect();
+        assert!(
+            !regular_args.contains(&"--workspace")
+                && regular_args
+                    .windows(4)
+                    .any(|w| w == ["-p", "goodfetch-engine", "--test", "it"]),
+            "non-simulation nextest replay must scope to -p <pkg> --test <target> instead of --workspace: {regular_args:?}"
+        );
         assert!(
             !regular_cmd
                 .get_envs()
                 .any(|(k, _)| k == OsStr::new("RUSTFLAGS")),
             "non-simulation nextest command must not override RUSTFLAGS"
+        );
+    }
+
+    #[rstest]
+    #[case::lib(
+        "goodfetch-engine governor::tests::basic",
+        &["-p", "goodfetch-engine", "--lib"][..],
+        "binary_id(=goodfetch-engine) & test(=governor::tests::basic)",
+    )]
+    #[case::integration(
+        "goodfetch-engine::it durable::basic",
+        &["-p", "goodfetch-engine", "--test", "it"][..],
+        "binary_id(=goodfetch-engine::it) & test(=durable::basic)",
+    )]
+    #[case::bin(
+        "goodfetch-collie::bin/goodfetch-collie cli::parses_flags",
+        &["-p", "goodfetch-collie", "--bin", "goodfetch-collie"][..],
+        "binary_id(=goodfetch-collie::bin/goodfetch-collie) & test(=cli::parses_flags)",
+    )]
+    #[case::example(
+        "goodfetch-foxhound::example/counts counts::smoke",
+        &["-p", "goodfetch-foxhound", "--example", "counts"][..],
+        "binary_id(=goodfetch-foxhound::example/counts) & test(=counts::smoke)",
+    )]
+    #[case::bench(
+        "goodfetch-engine::bench/dispatch bench::smoke",
+        &["-p", "goodfetch-engine", "--bench", "dispatch"][..],
+        "binary_id(=goodfetch-engine::bench/dispatch) & test(=bench::smoke)",
+    )]
+    #[case::simulation(
+        "goodfetch-simulation::it simulation::faults::basic",
+        &["-p", "goodfetch-simulation", "--test", "it"][..],
+        "binary_id(=goodfetch-simulation::it) & test(=simulation::faults::basic)",
+    )]
+    fn build_command_scopes_every_nextest_target_without_workspace(
+        #[case] test_id: &str,
+        #[case] expected_scope: &[&str],
+        #[case] expected_filter: &str,
+    ) {
+        let parsed = TestId::parse(Runner::Nextest, test_id).expect("valid nextest id");
+        let cmd = build_command(
+            Runner::Nextest,
+            &parsed,
+            Path::new("/repo"),
+            OsStr::new("cargo"),
+            None,
+            42,
+            CargoEnv::default(),
+            false,
+        );
+        let args: Vec<&str> = cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf-8 arg"))
+            .collect();
+        assert!(
+            !args.contains(&"--workspace"),
+            "nextest replay for `{test_id}` must not emit --workspace: {args:?}"
+        );
+        assert!(
+            args.windows(expected_scope.len())
+                .any(|w| w == expected_scope),
+            "expected scope {expected_scope:?} in {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-E", expected_filter]),
+            "expected filter `-E {expected_filter}` in {args:?}"
         );
     }
 
@@ -1339,5 +1432,101 @@ mod tests {
             super::verify_replay_junit(Runner::Vitest, &unhandled, &unhandled_xml, 0),
             super::ReplayOutcome::Inconclusive { .. }
         ));
+    }
+
+    #[test]
+    fn classify_treats_any_inconclusive_iteration_as_inconclusive() {
+        assert_eq!(
+            super::classify(5, 0, 0, 5),
+            super::Classification::DeterministicPass
+        );
+        assert_eq!(
+            super::classify(0, 5, 0, 5),
+            super::Classification::DeterministicFail
+        );
+        assert_eq!(super::classify(3, 2, 0, 5), super::Classification::Flaky);
+        assert_eq!(
+            super::classify(0, 0, 5, 5),
+            super::Classification::Inconclusive
+        );
+        assert_eq!(
+            super::classify(4, 0, 1, 5),
+            super::Classification::Inconclusive
+        );
+        assert_eq!(
+            super::classify(0, 4, 1, 5),
+            super::Classification::Inconclusive
+        );
+        assert_eq!(
+            super::classify(2, 2, 1, 5),
+            super::Classification::Inconclusive
+        );
+    }
+
+    #[test]
+    fn render_text_reports_inconclusive_reasons_without_quarantine_helper() {
+        let report = super::Report {
+            runner: "vitest".to_owned(),
+            test_id: "sdk > typo".to_owned(),
+            count: 2,
+            passed: 0,
+            failed: 0,
+            inconclusive: 2,
+            classification: super::Classification::Inconclusive,
+            repetitions: vec![
+                super::Repetition {
+                    iteration: 1,
+                    outcome: super::RepetitionOutcome::Inconclusive,
+                    passed: false,
+                    exit_code: 0,
+                    order_seed: 101,
+                    entropy_seed: 201,
+                    duration_ms: 5,
+                    inconclusive_reason: Some("0 matching test cases".to_owned()),
+                },
+                super::Repetition {
+                    iteration: 2,
+                    outcome: super::RepetitionOutcome::Inconclusive,
+                    passed: false,
+                    exit_code: 0,
+                    order_seed: 102,
+                    entropy_seed: 202,
+                    duration_ms: 4,
+                    inconclusive_reason: Some("0 matching test cases".to_owned()),
+                },
+            ],
+        };
+        let rendered = super::render_text(&report);
+        assert!(
+            rendered.contains("0/2 passed, 0/2 failed, 2/2 inconclusive [inconclusive]")
+                && rendered.contains("run 1/2: INCONCLUSIVE (exit=0,")
+                && rendered.contains("reason: 0 matching test cases")
+                && !rendered.contains("Quarantine triage helper"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn build_command_falls_back_to_workspace_for_unparseable_nextest_binary() {
+        let unparseable =
+            TestId::parse(Runner::Nextest, "::it orphan::test").expect("contains space");
+        let cmd = build_command(
+            Runner::Nextest,
+            &unparseable,
+            Path::new("/repo"),
+            OsStr::new("cargo"),
+            None,
+            42,
+            CargoEnv::default(),
+            false,
+        );
+        let args: Vec<&str> = cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf-8 arg"))
+            .collect();
+        assert!(
+            args.contains(&"--workspace"),
+            "unparseable nextest binary_id must fall back to --workspace: {args:?}"
+        );
     }
 }

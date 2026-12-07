@@ -836,6 +836,7 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
     plan_hashes.insert("goodfetch-engine/instructions".to_owned(), engine_sha);
     let plan = Plan {
         base: "0000000000000000000000000000000000000000".to_owned(),
+        head_commit: None,
         head_targets: vec![
             "goodfetch-collie/startup".to_owned(),
             "goodfetch-engine/instructions".to_owned(),
@@ -994,6 +995,7 @@ fn persist_cache_entries_backfills_exe_reused_head_into_clean_commit() {
 
     let plan = Plan {
         base: "0000000000000000000000000000000000000000".to_owned(),
+        head_commit: None,
         head_targets: vec![
             "goodfetch-collie/startup".to_owned(),
             "goodfetch-engine/instructions".to_owned(),

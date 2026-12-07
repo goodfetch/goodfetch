@@ -123,6 +123,10 @@ struct Plan {
     /// The resolved base commit (walked back to `perf.base` when gate records
     /// show an earlier last-green `perf` checkpoint).
     base: String,
+    /// `HEAD` commit observed during `xtask perf build` (`H3-D`); `perf run`
+    /// fails closed if the working tree's `HEAD` changed since `build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_commit: Option<String>,
     /// `<crate>/<bench target>`, as `xtask affected` selects them.
     head_targets: Vec<String>,
     /// The selected targets the base has too.
@@ -275,6 +279,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
     let granted_cores = budget.cores;
     let shadow = cache_shadow_enabled()?;
     let commit = resolve_perf_base(root, options.base, options.records)?;
+    let head_commit = git::commit(root, "HEAD").context("resolving HEAD commit for perf plan")?;
     let targets = options.targets;
     let ref_commit = reference::pinned(root)?
         .map(|revision| {
@@ -340,6 +345,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
 
     let plan = Plan {
         base: commit,
+        head_commit: Some(head_commit),
         head_targets: targets.to_vec(),
         base_targets,
         base_cached_targets,
@@ -1275,6 +1281,19 @@ fn load_run_plan(
     Ok((plan, cache_path, fingerprint))
 }
 
+fn verify_plan_head_commit(root: &Path, plan: &Plan) -> Result<()> {
+    let Some(expected) = plan.head_commit.as_deref() else {
+        return Ok(());
+    };
+    let current = git::commit(root, "HEAD")
+        .context("resolving current HEAD commit before `xtask perf run`")?;
+    ensure!(
+        current == expected,
+        "working tree HEAD changed between `xtask perf build` ({expected}) and `xtask perf run` ({current}); rerun `xtask perf build`"
+    );
+    Ok(())
+}
+
 /// Measures all uncached base, head, and pinned reference targets in ONE
 /// bounded wait-any token pool (longest-first, `GUNGRAUN_PARALLEL` inside the
 /// global token budget, isolated per-target `GUNGRAUN_HOME`, zero `--baseline`
@@ -1285,6 +1304,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     let shadow = cache_shadow_enabled()?;
     let out = out(root);
     let (plan, cache_path, fingerprint) = load_run_plan(root, &out, options)?;
+    verify_plan_head_commit(root, &plan)?;
     reference_cache::purge_excluded_head_executables(&cache_path)?;
     let tree = base_tree(root);
 

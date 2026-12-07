@@ -3,7 +3,7 @@
 //!
 //! Stores strictly host-local benchmark results outside Git (by default
 //! `<target_directory>/perf-reference-cache.json`) in a bounded multi-entry
-//! store (`SCHEMA_VERSION = 3`):
+//! store (`SCHEMA_VERSION = 4`):
 //! - **Commit-keyed entries** keyed by `(commit, target, tree_position,
 //!   host_fingerprint)`, written ONLY from clean Git trees, plus per-side
 //!   metadata (`absent_targets`, `size_json`, `protocol_json`).
@@ -15,6 +15,10 @@
 //! `rustc_version`, `ci_image_digest`, `valgrind_version`,
 //! `gungraun_runner_version`, `glibc_version`, `tmpdir`, `rustflags`,
 //! `cargo_profile_bench`, `callgrind_names`) invalidates lookup automatically.
+//!
+//! Size: one concern, the host-local fingerprinted perf results cache store
+//! (schema versioning, host fingerprinting, advisory-locked RMW persistence,
+//! LRU eviction, and quarantine).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs and blocking-process bans target async crates (STYLE.md)"
@@ -36,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Current schema version of the host-local multi-entry perf results cache JSON file.
-pub(crate) const SCHEMA_VERSION: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 4;
 
 /// Default filename inside Cargo's `target_directory` (git-ignored, host-local).
 pub(crate) const DEFAULT_CACHE_FILE: &str = "perf-reference-cache.json";
@@ -111,6 +115,7 @@ pub(crate) struct HostFingerprint {
 impl HostFingerprint {
     /// Detects the current host's full fingerprint, including toolchain,
     /// Valgrind, `gungraun-runner`, glibc, `TMPDIR`, `RUSTFLAGS`,
+    /// `CARGO_ENCODED_RUSTFLAGS`, `CARGO_TARGET_*_RUSTFLAGS`,
     /// `CARGO_PROFILE_BENCH_*`, and `GOODFETCH_CALLGRIND_NAMES`.
     pub(crate) fn detect(root: &Path) -> Self {
         Self {
@@ -410,29 +415,34 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
+/// Minimal probe used only when full [`CacheStore`] deserialization fails, so
+/// an older or future schema with unknown/incompatible fields is distinguished
+/// from corrupt JSON without double-parsing valid cache files (`R-9d`).
+#[derive(Deserialize)]
+struct SchemaVersionProbe {
+    schema_version: Option<u64>,
+}
+
 fn load_store(path: &Path) -> StoreLoad {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return StoreLoad::Missing,
         Err(err) => return StoreLoad::IoError(err),
     };
-    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(version) = raw
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64)
-        && version != u64::from(SCHEMA_VERSION)
-    {
-        return StoreLoad::SchemaMismatch { found: version };
-    }
-    let Ok(store) = serde_json::from_slice::<CacheStore>(&bytes) else {
-        return StoreLoad::Corrupt;
-    };
-    if store.schema_version != SCHEMA_VERSION {
-        return StoreLoad::SchemaMismatch {
+    match serde_json::from_slice::<CacheStore>(&bytes) {
+        Ok(store) if store.schema_version == SCHEMA_VERSION => StoreLoad::Loaded(store),
+        Ok(store) => StoreLoad::SchemaMismatch {
             found: u64::from(store.schema_version),
-        };
+        },
+        Err(_) => match serde_json::from_slice::<SchemaVersionProbe>(&bytes) {
+            Ok(SchemaVersionProbe {
+                schema_version: Some(version),
+            }) if version != u64::from(SCHEMA_VERSION) => {
+                StoreLoad::SchemaMismatch { found: version }
+            }
+            _ => StoreLoad::Corrupt,
+        },
     }
-    StoreLoad::Loaded(store)
 }
 
 /// Convenience wrapper looking up a pinned drift reference entry
@@ -904,28 +914,37 @@ pub(crate) fn touch_used(
     })
 }
 
-/// Writes `store` atomically to `path` (via temp file + `sync_all` + rename in
-/// the same directory) so concurrent or interrupted runs never observe partial
-/// JSON.
+/// Writes `store` atomically to `path` via an RAII temporary file, `sync_all`,
+/// and rename in the same directory (`R-9d`) so concurrent or interrupted runs
+/// never observe partial JSON and failed saves never leak `.tmp` files.
 fn save_store(path: &Path, store: &CacheStore) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+            parent
+        }
+        _ => Path::new("."),
+    };
     let bytes = serde_json::to_vec_pretty(store).context("serializing perf cache store")?;
-    let mut file =
-        std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    file.write_all(&bytes)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", tmp.display()))?;
-    drop(file);
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("moving {} to {}", tmp.display(), path.display()))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".perf-reference-cache.")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    temp.write_all(&bytes)
+        .with_context(|| format!("writing {}", temp.path().display()))?;
+    temp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing {}", temp.path().display()))?;
+    temp.persist(path).map_err(|err| {
+        let temp_path = err.file.path().to_path_buf();
+        anyhow::Error::new(err.error).context(format!(
+            "moving {} to {}",
+            temp_path.display(),
+            path.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -975,15 +994,45 @@ fn detect_glibc_version() -> String {
 }
 
 fn detect_rustflags() -> String {
-    let rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let encoded = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-    if encoded.is_empty() {
-        rustflags
-    } else if rustflags.is_empty() {
-        format!("encoded:{encoded}")
-    } else {
-        format!("{rustflags}|encoded:{encoded}")
+    detect_rustflags_from_vars(std::env::vars())
+}
+
+fn is_cargo_target_rustflags(key: &str) -> bool {
+    key.strip_prefix("CARGO_TARGET_")
+        .and_then(|rest| rest.strip_suffix("_RUSTFLAGS"))
+        .is_some_and(|triple| !triple.is_empty())
+}
+
+fn detect_rustflags_from_vars<I>(vars: I) -> String
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut rustflags = String::new();
+    let mut encoded = String::new();
+    let mut target_rustflags = BTreeMap::new();
+    for (key, value) in vars {
+        if value.is_empty() {
+            continue;
+        }
+        if key == "RUSTFLAGS" {
+            rustflags = value;
+        } else if key == "CARGO_ENCODED_RUSTFLAGS" {
+            encoded = value;
+        } else if is_cargo_target_rustflags(&key) {
+            target_rustflags.insert(key, value);
+        }
     }
+    let mut parts = Vec::with_capacity(target_rustflags.len() + 2);
+    if !rustflags.is_empty() {
+        parts.push(rustflags);
+    }
+    if !encoded.is_empty() {
+        parts.push(format!("encoded:{encoded}"));
+    }
+    for (key, value) in target_rustflags {
+        parts.push(format!("{key}={value}"));
+    }
+    parts.join("|")
 }
 
 fn detect_cargo_profile_bench() -> BTreeMap<String, String> {
@@ -1436,6 +1485,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn schema_v3_file_quarantines_cleanly_and_initializes_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join(DEFAULT_CACHE_FILE);
+        let fp = sample_fingerprint();
+        let v3_payload = serde_json::json!({
+            "schema_version": 3,
+            "next_seq": 1,
+            "commit_targets": [
+                {
+                    "commit": "5d900125ec3eeaf15cbea22289cee3f3d9e283ef",
+                    "target": "goodfetch-collie/startup",
+                    "tree_position": "reference",
+                    "fingerprint": fp,
+                    "gungraun_jsonl": "{\"id\":\"dev-unified\"}\n",
+                    "last_used_seq": 1
+                }
+            ],
+            "commit_sides": [],
+            "head_executables": []
+        });
+        let v3_text = serde_json::to_string_pretty(&v3_payload).unwrap();
+        std::fs::write(&cache_path, &v3_text).unwrap();
+
+        assert_eq!(
+            lookup(
+                &cache_path,
+                "5d900125ec3eeaf15cbea22289cee3f3d9e283ef",
+                &["goodfetch-collie/startup".to_owned()],
+                &fp,
+            ),
+            Lookup::Miss("cache schema version mismatch")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            v3_text,
+            "read-only lookup must leave v3 file untouched"
+        );
+
+        merge_and_save_commit_side(
+            &cache_path,
+            "5d900125ec3eeaf15cbea22289cee3f3d9e283ef",
+            TreePosition::Reference,
+            &fp,
+            BTreeMap::from([(
+                "goodfetch-collie/startup".to_owned(),
+                "{\"id\":\"isolated\"}\n".to_owned(),
+            )]),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let quarantined: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("perf-reference-cache.json.schema-v3-"))
+            })
+            .collect();
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "expected quarantined schema-v3 backup"
+        );
+        assert_eq!(std::fs::read_to_string(&quarantined[0]).unwrap(), v3_text);
+
+        let StoreLoad::Loaded(store) = load_store(&cache_path) else {
+            panic!("expected initialized v4 store after quarantine");
+        };
+        assert_eq!(store.schema_version, 4);
+        assert_eq!(SCHEMA_VERSION, 4);
+    }
+
     fn legacy_startup_cache_store(
         driver_sha: &str,
         engine_sha: &str,
@@ -1785,5 +1912,157 @@ mod tests {
             quarantined.is_empty(),
             "non-NotFound I/O error must never quarantine path: {quarantined:?}"
         );
+    }
+
+    #[test]
+    fn detect_rustflags_includes_sorted_cargo_target_rustflags() {
+        assert_eq!(detect_rustflags_from_vars(Vec::new()), "");
+        assert_eq!(
+            detect_rustflags_from_vars(vec![("RUSTFLAGS".to_owned(), "-C debuginfo=1".to_owned())]),
+            "-C debuginfo=1"
+        );
+        assert_eq!(
+            detect_rustflags_from_vars(vec![(
+                "CARGO_ENCODED_RUSTFLAGS".to_owned(),
+                "-C\x1fopt-level=3".to_owned()
+            )]),
+            "encoded:-C\x1fopt-level=3"
+        );
+
+        let a = detect_rustflags_from_vars(vec![
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_owned(),
+                "-C link-arg=-fuse-ld=mold".to_owned(),
+            ),
+            (
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS".to_owned(),
+                "-C target-cpu=apple-m1".to_owned(),
+            ),
+            ("CARGO_TARGET_EMPTY_RUSTFLAGS".to_owned(), String::new()),
+            ("CARGO_TARGET__RUSTFLAGS".to_owned(), "ignored".to_owned()),
+            ("UNRELATED_RUSTFLAGS".to_owned(), "ignored".to_owned()),
+            ("RUSTFLAGS".to_owned(), "-D warnings".to_owned()),
+        ]);
+        let b = detect_rustflags_from_vars(vec![
+            ("RUSTFLAGS".to_owned(), "-D warnings".to_owned()),
+            (
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS".to_owned(),
+                "-C target-cpu=apple-m1".to_owned(),
+            ),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_owned(),
+                "-C link-arg=-fuse-ld=mold".to_owned(),
+            ),
+        ]);
+        assert_eq!(a, b, "target rustflags must sort deterministically");
+        assert_eq!(
+            a,
+            "-D warnings|CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=-C target-cpu=apple-m1|CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+        );
+
+        // Mutating CARGO_TARGET_*_RUSTFLAGS invalidates cache lookup via HostFingerprint.
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join(DEFAULT_CACHE_FILE);
+        let mut fp_before = sample_fingerprint();
+        fp_before.rustflags = detect_rustflags_from_vars(vec![(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_owned(),
+            "-C link-arg=-fuse-ld=lld".to_owned(),
+        )]);
+        merge_and_save(
+            &cache_path,
+            "abc123",
+            &fp_before,
+            BTreeMap::from([(
+                "goodfetch-engine/instructions".to_owned(),
+                "{\"id\":\"bench\"}\n".to_owned(),
+            )]),
+            BTreeSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut fp_after = fp_before;
+        fp_after.rustflags = detect_rustflags_from_vars(vec![(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_owned(),
+            "-C link-arg=-fuse-ld=mold".to_owned(),
+        )]);
+        assert_eq!(
+            lookup(
+                &cache_path,
+                "abc123",
+                &["goodfetch-engine/instructions".to_owned()],
+                &fp_after,
+            ),
+            Lookup::Miss("host fingerprint mismatch")
+        );
+    }
+
+    #[test]
+    fn save_store_failure_leaves_no_stray_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest_as_dir = dir.path().join(DEFAULT_CACHE_FILE);
+        std::fs::create_dir(&dest_as_dir).unwrap();
+
+        let err = save_store(&dest_as_dir, &CacheStore::empty())
+            .expect_err("saving over a directory must fail");
+        assert!(
+            format!("{err:#}").contains(DEFAULT_CACHE_FILE),
+            "unexpected error: {err:#}"
+        );
+
+        let stray: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path != &dest_as_dir)
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "failed save_store must leave zero stray temp files, found: {stray:?}"
+        );
+    }
+
+    #[test]
+    fn load_store_classifies_current_mismatch_future_and_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let valid_path = dir.path().join("valid.json");
+        save_store(&valid_path, &CacheStore::empty()).unwrap();
+        assert!(
+            matches!(load_store(&valid_path), StoreLoad::Loaded(s) if s.schema_version == SCHEMA_VERSION)
+        );
+
+        let v3_same_shape = dir.path().join("v3.json");
+        let mut old_store = CacheStore::empty();
+        old_store.schema_version = 3;
+        save_store(&v3_same_shape, &old_store).unwrap();
+        assert!(matches!(
+            load_store(&v3_same_shape),
+            StoreLoad::SchemaMismatch { found: 3 }
+        ));
+
+        let future_unknown = dir.path().join("v99.json");
+        std::fs::write(
+            &future_unknown,
+            r#"{"schema_version":99,"brand_new_field":[1,2,3]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_store(&future_unknown),
+            StoreLoad::SchemaMismatch { found: 99 }
+        ));
+
+        let current_unknown = dir.path().join("v4-bad-field.json");
+        std::fs::write(
+            &current_unknown,
+            format!(r#"{{"schema_version":{SCHEMA_VERSION},"unexpected":true}}"#),
+        )
+        .unwrap();
+        assert!(matches!(load_store(&current_unknown), StoreLoad::Corrupt));
+
+        let invalid_json = dir.path().join("broken.json");
+        std::fs::write(&invalid_json, "{broken").unwrap();
+        assert!(matches!(load_store(&invalid_json), StoreLoad::Corrupt));
     }
 }

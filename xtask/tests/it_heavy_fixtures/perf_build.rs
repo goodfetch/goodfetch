@@ -1393,3 +1393,52 @@ fn shadow_mode_fails_loudly_on_reference_cache_drift() {
         shadow_run.stderr
     );
 }
+
+/// Post-R8 `H3-D`: `xtask perf build` records `head_commit` in `plan.json` and
+/// `xtask perf run` fails closed if the working tree's `HEAD` changed since
+/// `perf build`.
+#[cfg(unix)]
+#[test]
+fn perf_run_fails_closed_when_head_changes_after_perf_build() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    let (cargo, _) = reference_cache_cargo(&workspace);
+
+    let build = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(build.code, 0, "{}", build.stderr);
+
+    let plan: Value =
+        serde_json::from_slice(&workspace.read("target/perf/plan.json").unwrap()).unwrap();
+    assert_eq!(
+        plan["head_commit"].as_str(),
+        Some(c0.as_str()),
+        "plan.json must record head_commit: {plan:#}"
+    );
+
+    // Advance HEAD after `perf build` without rebuilding.
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/src/lib.rs",
+        b"// moved\n",
+    );
+    let c1 = workspace.commit_all();
+    assert_ne!(c0, c1);
+
+    let run = workspace.xtask_with_env(&["perf", "run"], &[("CARGO", cargo.as_os_str())]);
+    assert_ne!(run.code, 0, "perf run must fail closed when HEAD changed");
+    assert!(
+        run.stderr.contains(&c0) && run.stderr.contains(&c1),
+        "error must name both built and current HEAD commits:\n{}",
+        run.stderr
+    );
+}

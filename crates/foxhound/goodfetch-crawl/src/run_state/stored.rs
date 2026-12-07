@@ -162,7 +162,7 @@ impl Stored {
     pub(crate) fn new(
         writer: goodfetch_engine::run_state::RunState,
         within: Within,
-        (keys, clock): (Keys, Clock),
+        (keys, clock, entropy): (Keys, Clock, Entropy),
         metrics: &Metrics,
     ) -> Self {
         let work = metrics.counted_work().clone();
@@ -191,6 +191,7 @@ impl Stored {
                 SharedBudget::new(writer.memory_budget()),
                 move || *commits.borrow(),
                 metrics,
+                entropy,
             );
         }
         // One watch tells both what learning noted and the visits held of

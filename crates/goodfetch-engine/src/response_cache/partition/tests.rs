@@ -97,8 +97,12 @@ fn the_partitions_a_lookup_reads(
 }
 
 /// Any Session's keeper: none, a Saved identity, names that could be read
-/// as another partition's among them, or a Session of a Run.
-fn keepers() -> impl Strategy<Value = Option<Keeper>> {
+/// as another partition's among them, or a Session of a Run whose ID comes
+/// from `raw_runs`, filtering out names [`RunId::parse`] refuses (such as
+/// Windows reserved device names `con`, `prn`, `aux`, `nul`).
+fn keepers_with_runs(
+    raw_runs: impl Strategy<Value = String>,
+) -> impl Strategy<Value = Option<Keeper>> {
     prop_oneof![
         Just(None),
         prop_oneof![
@@ -107,11 +111,21 @@ fn keepers() -> impl Strategy<Value = Option<Keeper>> {
             Just("session:r1:s1".to_owned()),
         ]
         .prop_map(|name| Some(Keeper::SavedIdentity(name))),
-        ("[a-z0-9]{1,3}", "[a-z0-9:]{0,4}").prop_map(|(run, session)| Some(Keeper::Session {
-            run_id: RunId::parse(&run).unwrap(),
-            session_id: SessionId(session),
-        })),
+        (
+            raw_runs.prop_filter_map("valid RunId", |run| RunId::parse(&run).ok()),
+            "[a-z0-9:]{0,4}",
+        )
+            .prop_map(|(run_id, session)| Some(Keeper::Session {
+                run_id,
+                session_id: SessionId(session),
+            })),
     ]
+}
+
+/// Any Session's keeper: none, a Saved identity, names that could be read
+/// as another partition's among them, or a Session of a Run.
+fn keepers() -> impl Strategy<Value = Option<Keeper>> {
+    keepers_with_runs("[a-z0-9]{1,3}")
 }
 
 /// Any request, with or without a cookie or credential.
@@ -210,4 +224,75 @@ proptest! {
     ) {
         prop_assert!(!shares(&stored, &stored_request, &response, &asked, &asked_request));
     }
+}
+
+/// Reserved Windows device names (`con`, `prn`, `aux`, `nul`) yielded by
+/// the raw Run ID generator are rejected cleanly by `keepers` rather
+/// than panicking on `RunId::parse` (#4537).
+#[rstest]
+#[case::con("con")]
+#[case::prn("prn")]
+#[case::aux("aux")]
+#[case::nul("nul")]
+fn keepers_rejects_windows_reserved_run_id_without_panicking(#[case] reserved: &str) {
+    use proptest::strategy::ValueTree as _;
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            max_local_rejects: 8,
+            ..Config::default()
+        },
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let strategy = keepers_with_runs(Just(reserved.to_owned()));
+    let mut rejected = 0_usize;
+    for _ in 0..64 {
+        match strategy.new_tree(&mut runner) {
+            Ok(tree) => assert!(
+                !matches!(tree.current(), Some(Keeper::Session { .. })),
+                "reserved RunId {reserved:?} must never produce a Session keeper"
+            ),
+            Err(_) => rejected += 1,
+        }
+    }
+    assert!(
+        rejected > 0,
+        "reserved RunId {reserved:?} never exercised the Session keeper arm"
+    );
+}
+
+/// When mixed with a valid Run ID, reserved Windows device names are skipped
+/// and only valid Session keepers are produced (#4537).
+#[test]
+fn keepers_skips_windows_reserved_run_ids_in_mixed_strategy() {
+    use proptest::strategy::ValueTree as _;
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let mixed = keepers_with_runs(prop_oneof![
+        Just("con".to_owned()),
+        Just("prn".to_owned()),
+        Just("aux".to_owned()),
+        Just("nul".to_owned()),
+        Just("r1".to_owned()),
+    ]);
+    let mut sessions_seen = 0_usize;
+    for _ in 0..128 {
+        let keeper = mixed
+            .new_tree(&mut runner)
+            .expect("mixed strategy filters reserved names and generates valid keepers")
+            .current();
+        if let Some(Keeper::Session { run_id, .. }) = keeper {
+            assert_eq!(run_id.as_str(), "r1");
+            sessions_seen += 1;
+        }
+    }
+    assert!(
+        sessions_seen > 0,
+        "mixed strategy never produced a valid Session keeper"
+    );
 }

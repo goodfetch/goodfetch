@@ -3,7 +3,7 @@
 //! (ADR 0019). Pure, so the check-and-arm round trip's benchmark builds the
 //! very command the guard sends (ADR 0071).
 
-use std::sync::LazyLock;
+use std::ops::Deref;
 use std::time::Duration;
 
 use goodfetch_protocol::connection::WaitedFor;
@@ -11,7 +11,6 @@ use goodfetch_protocol::page::actions::{InputFile, SelectOption};
 use goodfetch_protocol::page::waits::ElementState;
 use goodfetch_protocol::page::{LocatorBy, LocatorStep};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 /// The check and arm, a function the guard's world calls.
 pub(crate) const CHECK: &str = include_str!("check.js");
@@ -25,27 +24,142 @@ pub(crate) const DISARM: &str = include_str!("disarm.js");
 /// The fill of an input whose value a person picks rather than types.
 pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
 
+const BUNDLE_PARTS: [&str; 6] = [
+    "(() => {",
+    RESOLVE_JS,
+    CHECK,
+    DISARM,
+    SET_VALUE,
+    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){}};})()",
+];
+
+const fn is_ascii_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r')
+}
+
+/// Returns `(start, end)` of the trimmed line if it contains executable code,
+/// or `None` for blank lines, full-line `//` comments, and single-line
+/// `/* ... */` comments.
+const fn trim_code_line(bytes: &[u8], mut start: usize, mut end: usize) -> Option<(usize, usize)> {
+    while start < end && is_ascii_space(bytes[start]) {
+        start += 1;
+    }
+    while end > start && is_ascii_space(bytes[end - 1]) {
+        end -= 1;
+    }
+    let len = end - start;
+    if len == 0 {
+        return None;
+    }
+    if len >= 2 && bytes[start] == b'/' && bytes[start + 1] == b'/' {
+        return None;
+    }
+    if len >= 4
+        && bytes[start] == b'/'
+        && bytes[start + 1] == b'*'
+        && bytes[end - 2] == b'*'
+        && bytes[end - 1] == b'/'
+    {
+        let mut cursor = start + 2;
+        let mut closes_early = false;
+        while cursor + 1 < end - 2 {
+            if bytes[cursor] == b'*' && bytes[cursor + 1] == b'/' {
+                closes_early = true;
+                break;
+            }
+            cursor += 1;
+        }
+        if !closes_early {
+            return None;
+        }
+    }
+    Some((start, end))
+}
+
+const fn compacted_bundle_len(parts: &[&str]) -> usize {
+    let mut total = 0;
+    let mut part_idx = 0;
+    while part_idx < parts.len() {
+        let bytes = parts[part_idx].as_bytes();
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            let line_start = cursor;
+            while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                cursor += 1;
+            }
+            if let Some((start, end)) = trim_code_line(bytes, line_start, cursor) {
+                if total > 0 {
+                    total += 1;
+                }
+                total += end - start;
+            }
+            if cursor < bytes.len() {
+                cursor += 1;
+            }
+        }
+        part_idx += 1;
+    }
+    total
+}
+
+const fn build_compacted_bundle<const N: usize>(parts: &[&str]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut written = 0;
+    let mut part_idx = 0;
+    while part_idx < parts.len() {
+        let bytes = parts[part_idx].as_bytes();
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            let line_start = cursor;
+            while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                cursor += 1;
+            }
+            if let Some((start, end)) = trim_code_line(bytes, line_start, cursor) {
+                if written > 0 {
+                    out[written] = b'\n';
+                    written += 1;
+                }
+                let mut i = start;
+                while i < end {
+                    out[written] = bytes[i];
+                    written += 1;
+                    i += 1;
+                }
+            }
+            if cursor < bytes.len() {
+                cursor += 1;
+            }
+        }
+        part_idx += 1;
+    }
+    out
+}
+
+const GUARD_BUNDLE_LEN: usize = compacted_bundle_len(&BUNDLE_PARTS);
+const GUARD_BUNDLE_BYTES: [u8; GUARD_BUNDLE_LEN] = build_compacted_bundle(&BUNDLE_PARTS);
+
+/// Compile-time compacted guard installer script stored in static read-only
+/// memory so bundle installation allocates zero heap memory for the source.
+pub(crate) struct GuardBundle(&'static str);
+
+impl Deref for GuardBundle {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+
 /// One-time installer expression evaluated once per guard world context
 /// (`Runtime.evaluate`, `returnByValue: false`), returning a remote-object
 /// bundle holding `check`, `disarm`, `setValue`, and `settled` so no action
 /// check, disarm, picked fill, or press resends script source (ADR 0140's
 /// C3, #1893, cases C3-1..C3-5).
-pub(crate) static GUARD_BUNDLE: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "(() => {{\n\
-         {RESOLVE_JS}\n\
-         {CHECK}\n\
-         {DISARM}\n\
-         {SET_VALUE}\n\
-         return {{\n\
-           check(arg) {{ return check(arg, resolveLocator); }},\n\
-           disarm() {{ return disarm(); }},\n\
-           setValue(value) {{ return setValue(value); }},\n\
-           settled() {{}},\n\
-         }};\n\
-         }})()"
-    )
-});
+pub(crate) static GUARD_BUNDLE: GuardBundle =
+    GuardBundle(match std::str::from_utf8(&GUARD_BUNDLE_BYTES) {
+        Ok(source) => source,
+        Err(_) => panic!("invariant: compacted guard bundle is valid UTF-8"),
+    });
 
 /// Short invocation stub called on the kept guard bundle handle (`objectId`).
 pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
@@ -101,6 +215,53 @@ pub(crate) struct CheckExtras<'a> {
     pub(crate) files: Option<&'a [InputFile]>,
 }
 
+/// Borrowed wire payload for `check.js` action checks, serialized directly into
+/// CDP JSON without allocating an intermediate `serde_json::Value` tree.
+#[derive(Serialize)]
+pub(crate) struct CheckArgument<'a> {
+    action: &'a str,
+    events: &'static [&'static str],
+    slice: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    human_scroll: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    force: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<&'a [SelectOption]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<&'a [InputFile]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_id_attribute: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selector: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a LocatorBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<&'a [LocatorStep]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<u64>,
+}
+
+/// Borrowed wire payload for `check.js` locator wait and non-waiting question
+/// checks, serialized directly into CDP JSON without an intermediate
+/// `serde_json::Value`.
+#[derive(Serialize)]
+pub(crate) struct WaitArgument<'a> {
+    selector: &'a str,
+    action: &'a str,
+    slice: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a LocatorBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<&'a [LocatorStep]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_id_attribute: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max: Option<u64>,
+}
+
 /// The check's argument: its target, the kind of action, which decides the
 /// conditions (`pointer`, `text`, `fill`, `clear`, `hover`, `tap`, `check`,
 /// `uncheck`, `select_option`, `select_text`, `set_input_files`, `focus`,
@@ -109,86 +270,69 @@ pub(crate) struct CheckExtras<'a> {
 /// off-screen target should ask the engine to scroll with wheel notches
 /// instead of teleporting into view, the page's configured
 /// `locator.test_id_attribute`, and action-specific options.
-pub(crate) fn argument(
-    target: Target<'_>,
-    kind: &str,
+pub(crate) fn argument<'a>(
+    target: Target<'a>,
+    kind: &'a str,
     slice: Duration,
     human_scroll: bool,
-    test_id_attribute: &str,
-    extras: CheckExtras<'_>,
-) -> Value {
+    test_id_attribute: &'a str,
+    extras: CheckExtras<'a>,
+) -> CheckArgument<'a> {
     let events = if extras.events.is_empty() {
         &CLICK_EVENTS[..]
     } else {
         extras.events
     };
-    let mut argument = json!({
-        "action": kind,
-        "events": events,
-        "slice": u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
-    });
-    if human_scroll {
-        argument["human_scroll"] = json!(true);
+    let (selector, by, steps, handle) = match target {
+        Target::Locator(selector, by, steps) => (
+            Some(selector),
+            by,
+            (!steps.is_empty()).then_some(steps),
+            None,
+        ),
+        Target::Handle(handle) => (None, None, None, Some(handle)),
+    };
+    CheckArgument {
+        action: kind,
+        events,
+        slice: u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
+        human_scroll,
+        force: extras.force,
+        options: extras.options,
+        files: extras.files,
+        test_id_attribute: (test_id_attribute
+            != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
+            .then_some(test_id_attribute),
+        selector,
+        by,
+        steps,
+        handle,
     }
-    if extras.force {
-        argument["force"] = json!(true);
-    }
-    if let Some(options) = extras.options {
-        argument["options"] = json!(options);
-    }
-    if let Some(files) = extras.files {
-        argument["files"] = json!(files);
-    }
-    if test_id_attribute != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
-        argument["test_id_attribute"] = json!(test_id_attribute);
-    }
-    match target {
-        Target::Locator(selector, by, steps) => {
-            argument["selector"] = json!(selector);
-            if let Some(by) = by {
-                argument["by"] = json!(by);
-            }
-            if !steps.is_empty() {
-                argument["steps"] = json!(steps);
-            }
-        }
-        Target::Handle(handle) => argument["handle"] = json!(handle),
-    }
-    argument
 }
 
 /// A locator wait's check's argument: the locator, the state its matches are
 /// waited for in (`attached`, `detached`, `visible`, `hidden` or `count`
 /// within `min` and `max`), how long it may wait in the page before it
 /// answers, and the page's configured `locator.test_id_attribute`.
-pub(crate) fn wait_argument(
-    (selector, by, steps): (&str, Option<&LocatorBy>, &[LocatorStep]),
-    state: &str,
+pub(crate) fn wait_argument<'a>(
+    (selector, by, steps): (&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
+    state: &'a str,
     (min, max): (Option<u64>, Option<u64>),
     slice: Duration,
-    test_id_attribute: &str,
-) -> Value {
-    let mut argument = json!({
-        "selector": selector,
-        "action": state,
-        "slice": u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
-    });
-    if let Some(by) = by {
-        argument["by"] = json!(by);
+    test_id_attribute: &'a str,
+) -> WaitArgument<'a> {
+    WaitArgument {
+        selector,
+        action: state,
+        slice: u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
+        by,
+        steps: (!steps.is_empty()).then_some(steps),
+        test_id_attribute: (test_id_attribute
+            != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
+            .then_some(test_id_attribute),
+        min,
+        max,
     }
-    if !steps.is_empty() {
-        argument["steps"] = json!(steps);
-    }
-    if test_id_attribute != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE {
-        argument["test_id_attribute"] = json!(test_id_attribute);
-    }
-    if let Some(min) = min {
-        argument["min"] = json!(min);
-    }
-    if let Some(max) = max {
-        argument["max"] = json!(max);
-    }
-    argument
 }
 
 const fn default_width() -> f64 {

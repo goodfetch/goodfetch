@@ -16,13 +16,16 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::connection::{CLOSED, Form};
-use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::page::actions::{InputFile, SelectOption};
+use goodfetch_protocol::page::{LocatorBy, LocatorStep, PageId, SessionId};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
-use super::check::{CHECK, Seen};
+use super::check::{
+    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
+};
 use super::{Acted, Action, Landed, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
@@ -552,5 +555,168 @@ fn guard_act_reports_latest_attached_step_when_budget_expires_before_isolated_pr
         details.get("waited_for"),
         Some(&json!("target_attached")),
         "expected target_attached, got: {details:?}"
+    );
+}
+
+/// `GUARD_BUNDLE` derefs to `&str` as consumed by CDP `Runtime.evaluate`,
+/// exposes all four guard entrypoints (`check`, `disarm`, `setValue`,
+/// `settled`), and stays compact so one-time bundle installation stays well
+/// within the guard heap budget.
+#[test]
+fn guard_bundle_is_compact_and_exposes_all_guard_entrypoints() {
+    let bundle: &str = &GUARD_BUNDLE;
+
+    assert!(bundle.starts_with("(() => {"));
+    assert!(bundle.ends_with("})()"));
+    assert!(bundle.contains("function resolveLocator("));
+    assert!(bundle.contains("async function check("));
+    assert!(bundle.contains("function disarm()"));
+    assert!(bundle.contains("function setValue(value)"));
+    assert!(bundle.contains("check(arg)"));
+    assert!(bundle.contains("disarm()"));
+    assert!(bundle.contains("setValue(value)"));
+    assert!(bundle.contains("settled()"));
+    assert!(
+        bundle.len() < 45_000,
+        "expected compacted GUARD_BUNDLE < 45_000 bytes, got {} bytes",
+        bundle.len()
+    );
+}
+
+/// `check::argument` and `check::wait_argument` serialize the exact wire JSON
+/// expected by `check.js`, omitting default/absent optional fields.
+#[test]
+fn check_and_wait_arguments_serialize_exact_wire_json() {
+    let minimal = argument(
+        Target::Locator("#submit", None, &[]),
+        "pointer",
+        Duration::from_millis(1_000),
+        false,
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+        CheckExtras::default(),
+    );
+    assert_eq!(
+        serde_json::to_value(&minimal).expect("minimal argument serializes"),
+        json!({
+            "action": "pointer",
+            "events": [
+                "pointerdown",
+                "mousedown",
+                "pointerup",
+                "mouseup",
+                "click",
+                "dblclick",
+                "contextmenu",
+            ],
+            "slice": 1000,
+            "selector": "#submit",
+        })
+    );
+
+    let by = LocatorBy::TestId {
+        test_id: goodfetch_protocol::page::LocatorText::Text("cta".to_owned()),
+    };
+    let steps = [LocatorStep::First];
+    let options = [SelectOption {
+        value: Some("fr".to_owned()),
+        label: None,
+        index: None,
+    }];
+    let files = [InputFile {
+        name: "a.txt".to_owned(),
+        mime_type: Some("text/plain".to_owned()),
+        content_base64: "YQ==".to_owned(),
+    }];
+    let full = argument(
+        Target::Locator("", Some(&by), &steps),
+        "hover",
+        Duration::from_millis(250),
+        true,
+        "data-qa",
+        CheckExtras {
+            force: true,
+            events: &HOVER_EVENTS,
+            options: Some(&options),
+            files: Some(&files),
+        },
+    );
+    assert_eq!(
+        serde_json::to_value(&full).expect("full argument serializes"),
+        json!({
+            "action": "hover",
+            "events": ["pointermove", "mousemove", "pointerenter", "mouseenter"],
+            "slice": 250,
+            "human_scroll": true,
+            "force": true,
+            "options": options,
+            "files": files,
+            "test_id_attribute": "data-qa",
+            "selector": "",
+            "by": by,
+            "steps": steps,
+        })
+    );
+
+    let handle_arg = argument(
+        Target::Handle(42),
+        "pointer",
+        Duration::from_millis(500),
+        false,
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+        CheckExtras::default(),
+    );
+    assert_eq!(
+        serde_json::to_value(&handle_arg).expect("handle argument serializes"),
+        json!({
+            "action": "pointer",
+            "events": [
+                "pointerdown",
+                "mousedown",
+                "pointerup",
+                "mouseup",
+                "click",
+                "dblclick",
+                "contextmenu",
+            ],
+            "slice": 500,
+            "handle": 42,
+        })
+    );
+
+    let wait_minimal = wait_argument(
+        (".row", None, &[]),
+        "visible",
+        (None, None),
+        Duration::from_millis(1_000),
+        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+    );
+    assert_eq!(
+        serde_json::to_value(&wait_minimal).expect("minimal wait argument serializes"),
+        json!({
+            "selector": ".row",
+            "action": "visible",
+            "slice": 1000,
+        })
+    );
+
+    let wait_full = wait_argument(
+        ("", Some(&by), &steps),
+        "count",
+        (Some(1), Some(5)),
+        Duration::from_millis(750),
+        "data-qa",
+    );
+    assert_eq!(
+        serde_json::to_value(&wait_full).expect("full wait argument serializes"),
+        json!({
+            "selector": "",
+            "action": "count",
+            "slice": 750,
+            "by": by,
+            "steps": steps,
+            "test_id_attribute": "data-qa",
+            "min": 1,
+            "max": 5,
+        })
     );
 }

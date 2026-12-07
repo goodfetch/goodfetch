@@ -4,7 +4,10 @@
 //! 1. Runs 5 isolated targeted replays of **only** the failing test (reusing
 //!    `flake_check::run_once` under locked `retries = 0`).
 //! 2. If all replays pass (`not-reproduced`), warns about possible environment
-//!    mismatch and skips both quarantine and bisect.
+//!    mismatch, skips bisect and automatic quarantine, and emits an actionable
+//!    manual `quarantine-triage` command hint (plus a mandatory manual-triage
+//!    action when the local results store already holds same-tree pass+fail
+//!    history; `X-23`, `#4527`).
 //! 3. If some replays pass and some fail (`flaky`), files or updates a
 //!    `flaky-test` issue for same-day `quarantine.toml` entry and skips bisect.
 //! 4. If all 5 replays fail deterministically (`0/5` passed), runs
@@ -175,6 +178,10 @@ pub(crate) enum MandatoryAction {
     PriorityFixForward,
     /// Full PR revert on compile, safety, security, or durability break.
     FullRevert,
+    /// Review or file a flaky-test issue and run the manual quarantine-triage
+    /// command when a `NotReproduced` test already has same-tree pass+fail
+    /// history in the local results store (`X-23`, `#4527`).
+    ManualQuarantineTriage,
 }
 
 impl MandatoryAction {
@@ -184,6 +191,9 @@ impl MandatoryAction {
                 "priority fix-forward ticket blocking the next merge in this area"
             }
             Self::FullRevert => "full PR revert (compile, safety, security, or durability break)",
+            Self::ManualQuarantineTriage => {
+                "review or file a flaky-test issue and run the manual quarantine-triage command (same-tree pass+fail history recorded in local results store)"
+            }
         }
     }
 }
@@ -954,7 +964,28 @@ fn not_reproduced_report(
     count: u32,
     passed: u32,
     failed: u32,
+    has_same_tree_flake_history: bool,
 ) -> TriageReport {
+    let quarantine_cmd = format!(
+        "just quarantine-triage {} {:?} <flaky-test-issue-number> --evidence \"failed in T3, {passed}/{count} passed in isolated replay\" --write",
+        runner.name(),
+        test.as_str()
+    );
+    let (mandatory_action, note) = if has_same_tree_flake_history {
+        (
+            Some(MandatoryAction::ManualQuarantineTriage),
+            format!(
+                "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and automatic quarantine skipped, but the local results store already holds same-tree pass+fail history for this test; run the manual quarantine-triage command after reviewing or filing a flaky-test issue"
+            ),
+        )
+    } else {
+        (
+            None,
+            format!(
+                "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and automatic quarantine skipped; if this test recurs, run the manual quarantine-triage command after reviewing or filing a flaky-test issue"
+            ),
+        )
+    };
     TriageReport {
         runner: runner.name().to_owned(),
         test_id: test.to_string(),
@@ -965,17 +996,42 @@ fn not_reproduced_report(
         inconclusive: 0,
         bisect_skipped: true,
         flaky_issue_action: None,
-        quarantine_command: None,
+        quarantine_command: Some(quarantine_cmd),
         good_commit: None,
         bad_commit: None,
         culprit_commit: None,
         culprit_subject: None,
         introducing_pr: None,
-        mandatory_action: None,
+        mandatory_action,
         bisect_steps: 0,
-        note: Some(format!(
-            "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and quarantine skipped"
-        )),
+        note: Some(note),
+    }
+}
+
+fn has_same_tree_flake_history(
+    root: &Path,
+    runner: Runner,
+    test: &TestId,
+    environment: &Environment,
+) -> bool {
+    let store = if let Some(dir) = &environment.results_dir {
+        environment.path(dir)
+    } else {
+        let common = git::line(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map_or_else(|_| root.join(".git"), PathBuf::from);
+        common.join("goodfetch-test-results")
+    };
+    if !store.join("runs").is_dir() {
+        return false;
+    }
+    match scan::scan_local(&store, None, scan::ScanWindow::current_two_months()) {
+        Ok(report) => report.flaky.iter().any(|candidate| {
+            candidate.runner == runner.name() && candidate.test_id == test.as_str()
+        }),
+        Err(_) => false,
     }
 }
 
@@ -1051,12 +1107,15 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
         ));
     }
     if summary.passed == count {
+        let has_flake_history =
+            has_same_tree_flake_history(root, arguments.runner, &test, environment);
         return Ok(not_reproduced_report(
             arguments.runner,
             &test,
             count,
             summary.passed,
             summary.failed,
+            has_flake_history,
         ));
     }
     if summary.passed > 0 {

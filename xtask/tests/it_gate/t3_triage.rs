@@ -134,7 +134,8 @@ fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() 
     let records = records_dir.path();
 
     // Every replay passes -> must classify as `not-reproduced`, NOT `flaky`,
-    // and must emit no quarantine-triage command or flaky-test issue.
+    // emit no flaky-test issue and leave quarantine.toml untouched, while
+    // populating a ready-to-run manual quarantine-triage hint (`X-23`, #4527).
     let phase_env_path = workspace.path().join("phase-env.json");
     std::fs::write(&phase_env_path, r#"{"order_seed": 123456789}"#).unwrap();
     let seed_probe = "test \"$GOODFETCH_FLAKE_CHECK_ITERATION\" != 1 || test \"$GOODFETCH_ORDER_SEED\" = 123456789";
@@ -160,14 +161,98 @@ fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() 
     assert_eq!(report["bisect_skipped"], true);
     assert_eq!(report["passed"], 5);
     assert_eq!(report["failed"], 0);
-    assert!(report["quarantine_command"].is_null());
+    assert_eq!(
+        report["quarantine_command"],
+        "just quarantine-triage nextest \"goodfetch-engine::it env_only::passes_isolated\" <flaky-test-issue-number> --evidence \"failed in T3, 5/5 passed in isolated replay\" --write"
+    );
     assert!(report["flaky_issue_action"].is_null());
+    assert!(report["mandatory_action"].is_null());
+    assert!(
+        !workspace.path().join("quarantine.toml").exists(),
+        "NotReproduced must never mutate quarantine.toml automatically"
+    );
     assert!(
         report["note"]
             .as_str()
             .is_some_and(|note| note.contains("environment mismatch")),
         "expected environment mismatch warning in note: {report}"
     );
+}
+
+#[test]
+fn not_reproduced_surfaces_mandatory_action_when_results_store_has_same_tree_flake() {
+    let (workspace, records_dir, _good_sha, _culprit) = synthetic_merge_history();
+    let records = records_dir.path();
+
+    // Seed local results store with both a pass and a fail on the same tree.
+    let results_store = workspace.path().join("results-store");
+    let junit_pass = workspace.path().join("junit-pass/nextest.xml");
+    let junit_fail = workspace.path().join("junit-fail/nextest.xml");
+    std::fs::create_dir_all(junit_pass.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(junit_fail.parent().unwrap()).unwrap();
+    std::fs::write(
+        &junit_pass,
+        "<testsuites tests=\"1\" failures=\"0\"><testsuite name=\"goodfetch-engine::it\"><testcase name=\"env_only::passes_isolated\" time=\"0.01\"/></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &junit_fail,
+        "<testsuites tests=\"1\" failures=\"1\"><testsuite name=\"goodfetch-engine::it\"><testcase name=\"env_only::passes_isolated\" time=\"0.01\"><failure message=\"boom\"/></testcase></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    for (status, junit) in [("pass", &junit_pass), ("fail", &junit_fail)] {
+        let ingest = workspace.xtask(&[
+            "results",
+            "ingest",
+            "--local",
+            "--store",
+            results_store.to_str().unwrap(),
+            "--form",
+            "t3",
+            "--status",
+            status,
+            "--junit",
+            junit.to_str().unwrap(),
+        ]);
+        assert_eq!(ingest.code, 0, "ingest {status} failed: {}", ingest.stderr);
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "t3-triage",
+            "--runner",
+            "nextest",
+            "--test",
+            "goodfetch-engine::it env_only::passes_isolated",
+            "--records",
+            records.to_str().unwrap(),
+            "--test-command",
+            "true",
+            "--local-only",
+            "--json",
+        ])
+        .env("GOODFETCH_RESULTS_DIR", &results_store)
+        .current_dir(workspace.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON report for historical flake");
+    assert_eq!(report["outcome"], "not-reproduced");
+    assert_eq!(report["bisect_skipped"], true);
+    assert_eq!(report["passed"], 5);
+    assert_eq!(report["failed"], 0);
+    assert_eq!(
+        report["quarantine_command"],
+        "just quarantine-triage nextest \"goodfetch-engine::it env_only::passes_isolated\" <flaky-test-issue-number> --evidence \"failed in T3, 5/5 passed in isolated replay\" --write"
+    );
+    assert_eq!(report["mandatory_action"], "manual-quarantine-triage");
+    assert!(report["flaky_issue_action"].is_null());
 }
 
 #[test]

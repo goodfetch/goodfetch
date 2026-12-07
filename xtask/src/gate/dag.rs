@@ -410,7 +410,15 @@ pub(crate) fn step_demand(
             if matches!(Step::from_name(name), Some(Step::DocsSiteAxe)) {
                 let grants = derive_runner_grants(total_cpu, total_memory_gib);
                 return ResourceDemand {
-                    cpu_tokens: grants.docs_axe_concurrency.max(2).min(total_cpu),
+                    // `execute_docs_site_axe` inherits `PLAYWRIGHT_WORKERS` (`cores / 2`),
+                    // so reserve the Playwright worker count (at least `docs_axe_concurrency`
+                    // and 2) to prevent a third heavy step such as `miri` from oversubscribing
+                    // the cgroup alongside `t2-suite` + `docs-site-axe`.
+                    cpu_tokens: grants
+                        .playwright_workers
+                        .max(grants.docs_axe_concurrency)
+                        .max(2)
+                        .min(total_cpu),
                     memory_gib_tokens: (total_memory_gib / 4).clamp(1, 8).min(total_memory_gib),
                     exclusive: None,
                 };
@@ -3532,6 +3540,25 @@ smoke-journeys.action=run\n";
         assert!(
             exec_impl.overlapped.load(Ordering::SeqCst),
             "docs-site-axe and t2-suite must execute concurrently"
+        );
+    }
+
+    #[test]
+    fn docs_site_axe_reserves_playwright_workers_preventing_three_way_overlap_with_miri() {
+        let axe = step_demand("docs-site-axe", Kind::Step, 12, 46);
+        let t2 = step_demand("t2-suite", Kind::Step, 12, 46);
+        let miri = step_demand("miri", Kind::Beside, 12, 46);
+
+        assert_eq!(axe.cpu_tokens, 6);
+        assert_eq!(t2.cpu_tokens, 6);
+        assert_eq!(miri.cpu_tokens, 3);
+        assert!(
+            axe.cpu_tokens + t2.cpu_tokens <= 12,
+            "docs-site-axe and t2-suite still fit together on 12 cores"
+        );
+        assert!(
+            axe.cpu_tokens + t2.cpu_tokens + miri.cpu_tokens > 12,
+            "miri must wait rather than 3-way oversubscribing 12 cores beside t2-suite + docs-site-axe"
         );
     }
 

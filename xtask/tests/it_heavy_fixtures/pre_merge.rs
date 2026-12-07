@@ -115,7 +115,9 @@ const STAGE2_RECORD_ANCHORS: [&str; 13] = [
 
 /// Normalizes concurrent non-Cargo steps (`audit` inside `Stage::PreFilter`,
 /// `docs-site-build` -> `docs-site-links` inside `Stage::QuickAndLint`, and
-/// `docs-site-axe` after `docs-site-links`) without masking stage violations.
+/// post-`docs-site-build` non-Cargo consumers `docs-site-links` and
+/// `docs-site-axe` immediately after `docs-site-build`) without masking stage
+/// or dependency violations.
 fn normalize_concurrent_stage_steps<T: AsRef<str>>(items: &mut Vec<T>, stage2_anchors: &[&str]) {
     let pos_of = |list: &[T], target: &str| list.iter().position(|item| item.as_ref() == target);
     let max_anchor = |list: &[T]| {
@@ -181,18 +183,29 @@ fn normalize_concurrent_stage_steps<T: AsRef<str>>(items: &mut Vec<T>, stage2_an
         }
     }
 
-    // 3. Normalize `docs-site-axe` after `docs-site-links`.
-    if let (Some(build_pos), Some(links_pos), Some(axe_pos)) = (
-        pos_of(items, "docs-site-build"),
-        pos_of(items, "docs-site-links"),
-        pos_of(items, "docs-site-axe"),
-    ) && axe_pos > build_pos
-        && links_pos > build_pos
-        && axe_pos != links_pos + 1
-    {
-        let axe = items.remove(axe_pos);
-        let new_links_pos = pos_of(items, "docs-site-links").unwrap();
-        items.insert(new_links_pos + 1, axe);
+    // 3. Normalize concurrent non-Cargo post-`docs-site-build` consumers
+    //    (`docs-site-links`, `docs-site-axe`) in canonical order immediately
+    //    after `docs-site-build`, so any concurrent ordering with
+    //    `docs-samples-changed` or later Stage 3 steps stays canonical without
+    //    moving `docs-samples-changed` or masking dependency violations.
+    if let Some(build_pos) = pos_of(items, "docs-site-build") {
+        let mut insert_at = build_pos + 1;
+        for step in ["docs-site-links", "docs-site-axe"] {
+            if let Some(pos) = pos_of(items, step)
+                && pos > build_pos
+            {
+                if pos != insert_at {
+                    let item = items.remove(pos);
+                    let target = if pos < insert_at {
+                        insert_at - 1
+                    } else {
+                        insert_at
+                    };
+                    items.insert(target, item);
+                }
+                insert_at += 1;
+            }
+        }
     }
 }
 
@@ -3365,29 +3378,29 @@ fn docs_form_enforces_narrowing_vars_records_steps_ingests_junit_and_honors_not_
         normalize_non_rust_order(full_docs.calls),
         calls_between(HOST_SETUP, &DOCS_CALLS, &["_skips-report"])
     );
-    let expected_recorded: Vec<String> = [
-        "dco",
-        "commit-messages",
-        "floor-guard",
-        "commit-leaks",
-        "lint-documents",
-        "docs-site-build",
-        "docs-site-links",
-        "docs-site-axe",
-        "docs-samples-changed",
-    ]
-    .iter()
-    .map(|step| format!("_gate-record merge planned {step} pass"))
-    .collect();
     assert_eq!(full_docs.gate[0], "_gate-plan docs merge");
-    let mut actual_recorded = full_docs.gate[1..].to_vec();
-    if let Some(pos) = actual_recorded.windows(2).position(|w| {
-        w[0] == "_gate-record merge planned docs-site-axe pass"
-            && w[1] == "_gate-record merge planned docs-site-links pass"
-    }) {
-        actual_recorded.swap(pos, pos + 1);
-    }
-    assert_eq!(actual_recorded, expected_recorded);
+    let actual_recorded: Vec<&str> = full_docs.gate[1..]
+        .iter()
+        .map(|line| {
+            line.strip_prefix("_gate-record merge planned ")
+                .and_then(|rest| rest.strip_suffix(" pass"))
+                .unwrap_or_else(|| panic!("unexpected gate record line: {line}"))
+        })
+        .collect();
+    assert_eq!(
+        normalize_recorded_steps(actual_recorded),
+        [
+            "dco",
+            "commit-messages",
+            "floor-guard",
+            "commit-leaks",
+            "lint-documents",
+            "docs-site-build",
+            "docs-site-links",
+            "docs-site-axe",
+            "docs-samples-changed",
+        ]
+    );
     let raw_calls = std::fs::read_to_string(stand_in.join("calls")).unwrap();
     assert!(
         raw_calls

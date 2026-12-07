@@ -140,15 +140,6 @@ expires = "2027-01-30"
 removed_by = "#1933"
 
 [[exception]]
-id = "X40"
-rules = ["drift.reference"]
-path = "all"
-reason = "four figures across `goodfetch-frontier` sit over 1.10 times the pinned reference `5d900125e`, measured on quiet-host `9b77b38647`: `frontier::enqueue/hundred_thousand_urls` (773662 global-maximum bytes vs 659708; 481489972 total bytes vs 391467115) and `admission::admit/one_heavy_domain_and_a_thousand_small` (1444210 global-maximum bytes vs 1240274; 1732307 total bytes vs 1488723) removed by #3488. Each is held to its measured figure by an `[[accepted]]` entry in `ci/perf-reference.toml` under the X40 precedent ratified by the owner on 2026-12-04"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "#3488"
-
-[[exception]]
 id = "X41"
 rules = ["E1.instructions", "E1.bytes_allocated"]
 path = "E1"
@@ -2764,7 +2755,6 @@ scaling = "marginal_slope"
 contract = { max = 1.1, text = "≤ 1.10 (#1577's tuned build, then each release tag), or a figure's `[[accepted]]` value in `ci/perf-reference.toml` (ADR 0140's note of 2026-11-13)" }
 today = { note = "pinned at `5d900125e`, #1577's tuned build (`ci/perf-reference.toml`, #2281); first compared on #2281's full gate" }
 tolerance = 0
-exception = "X40"
 benchmark = "xtask perf"
 checked_by = "`xtask perf`"
 

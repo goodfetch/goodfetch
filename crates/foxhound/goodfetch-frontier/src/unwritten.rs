@@ -76,7 +76,7 @@ use rusqlite::Connection;
 pub use self::budget::{SharedBudget, hash_table_bytes};
 pub(crate) use self::counts::Counts;
 use self::counts::CountsBefore;
-use self::entries::{Before, Entries, Id, State};
+use self::entries::{Before, Entries, Id, JournalEntry, State, push_journal_entry};
 pub(crate) use self::learned::{EVERY_LEARNED, LEARNED_WITHIN};
 pub use self::lookups::Lookup;
 use self::lookups::Lookups;
@@ -126,8 +126,9 @@ struct Held {
     /// The Bounds' counts, as the file holds them with the writes not
     /// committed yet, once an admission that writes read them.
     counts: Option<Counts>,
-    /// The learned rules, once an admission that writes read them.
-    rules: Option<LearnedRules>,
+    /// The learned rules, once an admission that writes read them (boxed lazily
+    /// because zero-budget crawls never load them, #3488).
+    rules: Option<Box<LearnedRules>>,
     /// The lowest ID of a rule the writer changed since memory read them,
     /// or [`i64::MAX`]: told by the writer's connection as it changes one.
     rules_changed: Arc<AtomicI64>,
@@ -137,6 +138,10 @@ struct Held {
     /// The most bytes kept of what the file holds, less what the Run
     /// state's pending work items hold.
     budget: SharedBudget,
+    /// The budget room observed on the last [`Held::fit`] check, so shrinking
+    /// re-runs when pending holds tighten room without thrashing mid-batch at
+    /// zero budget (#3488).
+    last_room: u64,
     /// The commits acknowledged as a seed last widened the scope.
     widened: Option<u64>,
     /// Whether memory holds every visit the file holds.
@@ -185,7 +190,7 @@ impl Whole {
 struct Journal {
     /// The commits acknowledged as it noted its first change.
     tag: u64,
-    changes: Vec<(Id, Before)>,
+    changes: Vec<JournalEntry>,
     counts: CountsBefore,
     /// The lowest ID of the learned rules it read, which its failure has
     /// memory read again.
@@ -200,7 +205,7 @@ struct Undone {
     rules_from: Option<i64>,
     learned_read: bool,
     counts: CountsBefore,
-    changes: Vec<(Id, Before)>,
+    changes: Vec<JournalEntry>,
 }
 
 impl Journal {
@@ -208,17 +213,18 @@ impl Journal {
     /// job notes a change under `tag`.
     fn under(&mut self, tag: u64) -> &mut Self {
         if self.tag != tag {
-            *self = Self {
-                tag,
-                ..Self::default()
-            };
+            self.clear();
+            self.tag = tag;
+            if self.changes.capacity() > 4 {
+                self.changes = Vec::new();
+            }
         }
         self
     }
 
     /// Notes an entry change under `tag`.
     fn record_change(&mut self, tag: u64, id: Id, before: Before) {
-        self.under(tag).changes.push((id, before));
+        push_journal_entry(&mut self.under(tag).changes, id, before);
     }
 
     /// Notes that every learned identity was read under `tag`.
@@ -249,8 +255,8 @@ impl Journal {
     }
 
     /// Shrinks `entries`, updating any recorded journal IDs.
-    fn shrink_entries(&mut self, entries: &mut Entries) {
-        entries.shrink(&mut self.changes);
+    fn shrink_entries(&mut self, entries: &mut Entries, force_compact: bool) {
+        entries.shrink(&mut self.changes, force_compact);
     }
 
     /// Takes everything noted for the current job so [`Held::undo`] can roll
@@ -328,12 +334,18 @@ impl Held {
             CountsBefore::Unread => self.counts = None,
             CountsBefore::Held(counts) => self.counts = Some(counts),
         }
-        for (id, before) in undone.changes.into_iter().rev() {
-            match before {
+        for entry in undone.changes.into_iter().rev() {
+            match entry {
                 // Added by the job, or a chain's end its job visited: the
                 // file holds neither, and the chain's job is over.
-                Before::Absent => self.entries.remove(id),
-                Before::Placed(..) => self.entries.restore(id, before),
+                JournalEntry::AbsentRun { start, len } => {
+                    for id in (start..start + len).rev() {
+                        self.entries.remove(id);
+                    }
+                }
+                JournalEntry::Placed { id, state, at } => {
+                    self.entries.restore(id, Before::Placed(state, at));
+                }
             }
         }
     }
@@ -343,8 +355,20 @@ impl Held {
     /// out of what the file does not hold: each is kept while what is held
     /// is within the budget, the oldest leaving first.
     fn prune(&mut self, committed: u64) {
-        self.entries.prune(committed);
-        self.fit();
+        let untracked_evicted = if self.budget.room() == 0 {
+            let every_visit = &mut self.every_visit;
+            let every_learned = &mut self.every_learned;
+            let every_seed = &mut self.every_seed;
+            self.entries.prune_evicting(committed, |space| match space {
+                Space::Visited => every_visit.spilled = true,
+                Space::Learned => every_learned.spilled = true,
+                Space::Seed => every_seed.spilled = true,
+            })
+        } else {
+            self.entries.prune(committed);
+            false
+        };
+        self.fit_after(untracked_evicted);
     }
 
     /// Brings what is held within the budget: takes what the file holds
@@ -354,19 +378,35 @@ impl Held {
     /// Room grows by doubling, so a table can outgrow the budget while its
     /// entries fit.
     fn fit(&mut self) {
-        if self.bytes() <= self.budget.room() {
+        self.fit_after(false);
+    }
+
+    fn fit_after(&mut self, untracked_evicted: bool) {
+        let room = self.budget.room();
+        let room_dropped = room < self.last_room;
+        self.last_room = room;
+        if self.bytes() <= room {
+            if untracked_evicted {
+                self.journal.shrink_entries(&mut self.entries, true);
+            }
             return;
         }
-        self.evict();
-        if self.bytes() > self.budget.room() {
-            self.journal.shrink_entries(&mut self.entries);
+        let evicted = self.evict() || untracked_evicted;
+        if (self.bytes() > room
+            && (evicted || room_dropped || self.entries.has_free_slots() || !self.past(0)))
+            || untracked_evicted
+        {
+            self.journal
+                .shrink_entries(&mut self.entries, untracked_evicted);
         }
     }
 
     /// Takes what the file holds out of memory, the oldest first, until
     /// what is held would be within the budget in containers keeping only
     /// the room they need, or memory holds nothing the file holds.
-    fn evict(&mut self) {
+    /// Answers whether any entry was evicted.
+    fn evict(&mut self) -> bool {
+        let mut evicted_any = false;
         while self
             .entries
             .texts()
@@ -375,12 +415,14 @@ impl Held {
             > self.budget.room()
             && let Some(evicted) = self.entries.evict()
         {
+            evicted_any = true;
             match evicted {
                 Space::Visited => self.every_visit.spilled = true,
                 Space::Learned => self.every_learned.spilled = true,
                 Space::Seed => self.every_seed.spilled = true,
             }
         }
+        evicted_any
     }
 
     /// The bytes held: the entries' texts, the containers' and the
@@ -394,7 +436,7 @@ impl Held {
 
     /// The bytes the learned rules take, which never leave memory.
     fn kept(&self) -> u64 {
-        self.rules.as_ref().map_or(0, LearnedRules::bytes)
+        self.rules.as_deref().map_or(0, LearnedRules::bytes)
     }
 
     /// Whether what is held, with containers keeping only the room they
@@ -682,6 +724,7 @@ impl UnwrittenVisits {
         owner: goodfetch_engine::sync::StateOwner,
         entropy: Entropy,
     ) -> Self {
+        let last_room = budget.room();
         let state = Held {
             entries: Entries::new(entropy),
             counts: None,
@@ -689,6 +732,7 @@ impl UnwrittenVisits {
             rules_changed: rules::unchanged(),
             journal: Journal::default(),
             budget,
+            last_room,
             widened: None,
             every_visit: Whole::default(),
             every_seed: Whole::default(),

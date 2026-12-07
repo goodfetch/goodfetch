@@ -1262,3 +1262,57 @@ fn revisit_domain_share_caps_revisits_while_first_visits_wait() {
     ));
     assert_eq!(admit_all(&mut *queues_zero, now), vec!["f1", "f2", "r1"]);
 }
+
+/// First visits admitted on a continuous crawl before any revisit arrives
+/// still count toward `contested_starts`, so the first revisit arriving while
+/// another first visit waits sees its earned share immediately.
+#[test]
+fn revisit_domain_share_counts_first_visits_before_first_revisit_arrives() {
+    let now = Instant::now();
+    let run = json!({
+        "crawl": {
+            "continuous": { "enabled": true },
+            "revisit": {
+                "order": ["revisits", "first_visits", "sources"],
+                "domain_share": 0.5
+            }
+        }
+    });
+    let mut queues = queues_under(&settings(run), now);
+    let url = "https://monitor.test/page";
+
+    assert!(enqueue_lane(
+        &mut *queues,
+        "f1",
+        url,
+        0,
+        1,
+        false,
+        LANE_FIRST_VISIT
+    ));
+    assert!(enqueue_lane(
+        &mut *queues,
+        "f2",
+        url,
+        0,
+        2,
+        false,
+        LANE_FIRST_VISIT
+    ));
+    let first = queues.admit(now).expect("first visit admitted");
+    assert_eq!(first.id, "f1");
+    queues.ended(&first.key, now, Ended::Done);
+
+    // `r1` arrives after `f1` started while `f2` still waits: with
+    // `contested_starts == 1`, `(0 + 1) <= 0.5 * (1 + 1)` permits `r1` first.
+    assert!(enqueue_lane(
+        &mut *queues,
+        "r1",
+        url,
+        0,
+        3,
+        false,
+        LANE_REVISIT
+    ));
+    assert_eq!(admit_all(&mut *queues, now), vec!["r1", "f2"]);
+}

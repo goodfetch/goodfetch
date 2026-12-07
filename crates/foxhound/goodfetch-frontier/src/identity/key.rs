@@ -96,8 +96,11 @@ pub(crate) struct Fixed {
 impl Fixed {
     /// The fixed identity of a request at `url`, declared so.
     pub(crate) fn of(url: &Url, declared: Declared<'_>) -> Self {
-        let text = key_text(url, declared.keeps_fragment);
-        let keyed_url = Url::parse(&text).expect("invariant: a URL's key is a URL");
+        let text = key_text_cow(url, declared.keeps_fragment);
+        let keyed_url = match &text {
+            Cow::Borrowed(_) => url.clone(),
+            Cow::Owned(text) => Url::parse(text).expect("invariant: a URL's key is a URL"),
+        };
         let (plain, at) = identity_of_key(&text, declared);
         Self {
             plain,
@@ -116,7 +119,7 @@ impl Fixed {
     /// rules leave it, in place of its own; none for a declared key.
     pub(super) fn learned(&self, merged: &Url) -> Option<String> {
         let at = self.key.as_ref()?;
-        let key = key_text(merged, self.keeps_fragment);
+        let key = key_text_cow(merged, self.keeps_fragment);
         let mut learned = String::with_capacity(self.plain.len() - at.len() + key.len());
         learned.push_str(&self.plain[..at.start]);
         learned.push_str(&key);
@@ -151,7 +154,7 @@ pub fn canonical_identity(url: &Url, declared: Declared<'_>) -> String {
     if let Some(declared_key) = declared.key {
         return format!("{DECLARED}{declared_key}");
     }
-    let text = key_text(url, declared.keeps_fragment);
+    let text = key_text_cow(url, declared.keeps_fragment);
     identity_of_key(&text, declared).0
 }
 
@@ -164,20 +167,38 @@ pub fn declared_key_of(identity: &str) -> Option<&str> {
 
 /// `url`'s key, as a URL, without its fragment.
 pub(crate) fn keyed(url: &Url) -> Url {
-    let text = key_text(url, false);
-    Url::parse(&text).expect("invariant: a URL's key is a URL")
+    keyed_ref(url).into_owned()
+}
+
+/// `url`'s key without its fragment, borrowing `url` when it is already
+/// canonical (#3488).
+pub(crate) fn keyed_ref(url: &Url) -> Cow<'_, Url> {
+    match key_text_cow(url, false) {
+        Cow::Borrowed(_) => Cow::Borrowed(url),
+        Cow::Owned(text) => Cow::Owned(Url::parse(&text).expect("invariant: a URL's key is a URL")),
+    }
 }
 
 /// `url`'s key as [`url_key`] makes it, followed by its fragment when
 /// `keeps_fragment` is on and it has one (ADR 0120): a Label keeping
-/// fragments makes one request per fragment.
-fn key_text(url: &Url, keeps_fragment: bool) -> String {
-    let mut key = url_key(url);
-    if keeps_fragment && let Some(fragment) = url.fragment() {
+/// fragments makes one request per fragment. Returns `Cow::Borrowed(url.as_str())`
+/// only when `url` is already byte-for-byte identical to its key.
+fn key_text_cow(url: &Url, keeps_fragment: bool) -> Cow<'_, str> {
+    let raw_path = &url[Position::BeforePath..Position::AfterPath];
+    if url.query().is_none()
+        && (keeps_fragment || url.fragment().is_none())
+        && !raw_path.as_bytes().contains(&b'%')
+        && !raw_path.as_bytes().contains(&b';')
+    {
+        return Cow::Borrowed(url.as_str());
+    }
+    let fragment = keeps_fragment.then(|| url.fragment()).flatten();
+    let mut key = build_url_key(url, fragment.map_or(0, |fragment| 1 + fragment.len()));
+    if let Some(fragment) = fragment {
         key.push('#');
         key.push_str(fragment);
     }
-    key
+    Cow::Owned(key)
 }
 
 /// The identity of a request whose URL's key is `key`, declared so: the
@@ -190,11 +211,16 @@ fn identity_of_key(key: &str, declared: Declared<'_>) -> (String, Option<Range<u
     if let Some(declared_key) = declared.key {
         return (format!("{DECLARED}{declared_key}"), None);
     }
-    let mut identity = format!("{} ", declared.method);
+    let method = declared.method.as_str();
+    let body = declared.body.filter(|body| !body.is_empty());
+    let extra = body.map_or(0, |_| 1 + 64);
+    let mut identity = String::with_capacity(method.len() + 1 + key.len() + extra);
+    identity.push_str(method);
+    identity.push(' ');
     let start = identity.len();
     identity.push_str(key);
     let at = start..identity.len();
-    if let Some(body) = declared.body.filter(|body| !body.is_empty()) {
+    if let Some(body) = body {
         identity.push(' ');
         identity.push_str(&HEXLOWER.encode(&Sha256::digest(body)));
     }
@@ -214,26 +240,46 @@ fn identity_of_key(key: &str, declared: Declared<'_>) -> (String, Option<Range<u
 /// name's values, an empty query dropped. Nothing else changes: the
 /// path's case, `%2F` against `/` and `+` against `%20` stay apart.
 pub fn url_key(url: &Url) -> String {
-    let mut key = url[..Position::BeforePath].to_owned();
-    let path = normalize_encoding(&url[Position::BeforePath..Position::AfterPath]);
-    let mut segments = path.split('/').map(without_session);
-    if let Some(first) = segments.next() {
-        key.push_str(&first);
+    build_url_key(url, 0)
+}
+
+fn build_url_key(url: &Url, extra_capacity: usize) -> String {
+    let before_path = &url[..Position::BeforePath];
+    let raw_path = &url[Position::BeforePath..Position::AfterPath];
+    let raw_query = url.query();
+    let capacity = before_path.len()
+        + raw_path.len()
+        + raw_query.map_or(0, |query| 1 + query.len())
+        + extra_capacity;
+    let mut key = String::with_capacity(capacity);
+    key.push_str(before_path);
+    let path = normalize_encoding(raw_path);
+    if path.as_bytes().contains(&b';') {
+        let mut segments = path.split('/').map(without_session);
+        if let Some(first) = segments.next() {
+            key.push_str(&first);
+        }
+        for segment in segments {
+            key.push('/');
+            key.push_str(&segment);
+        }
+    } else {
+        key.push_str(&path);
     }
-    for segment in segments {
-        key.push('/');
-        key.push_str(&segment);
-    }
-    if let Some(query) = url.query() {
+    if let Some(query) = raw_query {
         let query = normalize_encoding(query);
         let mut pairs: Vec<&str> = query
             .split('&')
             .filter(|pair| !pair.is_empty() && !is_tracking(name(pair)))
             .collect();
         pairs.sort_by_key(|pair| name(pair));
-        if !pairs.is_empty() {
+        if let Some((first, rest)) = pairs.split_first() {
             key.push('?');
-            key.push_str(&pairs.join("&"));
+            key.push_str(first);
+            for pair in rest {
+                key.push('&');
+                key.push_str(pair);
+            }
         }
     }
     key
@@ -268,9 +314,23 @@ fn is_tracking(name: &str) -> bool {
 /// them would leave a dot segment, which the parser would then resolve:
 /// such a segment stays as written, so the key of a key is itself and
 /// `a/.;jsessionid=1/b` keeps apart from `a/b`.
-fn without_session(segment: &str) -> String {
+fn without_session(segment: &str) -> Cow<'_, str> {
+    if !segment.as_bytes().contains(&b';') {
+        return Cow::Borrowed(segment);
+    }
+    let has_session = segment.split(';').skip(1).any(|parameter| {
+        parameter
+            .split_once('=')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(SESSION_PARAMETER))
+    });
+    if !has_session {
+        return Cow::Borrowed(segment);
+    }
     let mut parameters = segment.split(';');
-    let mut kept = parameters.next().unwrap_or_default().to_owned();
+    let mut kept = String::with_capacity(segment.len());
+    if let Some(first) = parameters.next() {
+        kept.push_str(first);
+    }
     for parameter in parameters {
         let is_session = parameter
             .split_once('=')
@@ -281,9 +341,9 @@ fn without_session(segment: &str) -> String {
         }
     }
     if matches!(kept.as_str(), "." | "..") {
-        return segment.to_owned();
+        return Cow::Borrowed(segment);
     }
-    kept
+    Cow::Owned(kept)
 }
 
 /// `text` with each percent-encoded unreserved character decoded and every
@@ -294,8 +354,11 @@ fn without_session(segment: &str) -> String {
 /// it and one digit, stays encoded, so `%3%30` keeps apart from `%30` as
 /// the WHATWG URL Standard's percent-decoding keeps them, and the key of a
 /// key is itself.
-fn normalize_encoding(text: &str) -> String {
+fn normalize_encoding(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Cow::Borrowed(text);
+    }
     let mut normalized = String::with_capacity(text.len());
     let mut at = 0;
     while at < bytes.len() {
@@ -323,7 +386,7 @@ fn normalize_encoding(text: &str) -> String {
             at = next;
         }
     }
-    normalized
+    Cow::Owned(normalized)
 }
 
 /// Whether `normalized` ends in a `%` not followed by two hexadecimal

@@ -1,6 +1,10 @@
 // Modified by Goodfetch (2026-12-04): `clean_styles` is iterative and
 // `clean_conditionally` computes exact bottom-up subtree summaries in one O(N)
 // post-order pass instead of O(D^3) repeated subtree walks.
+// Modified by Goodfetch (2026-12-07): store `ShortText` inline with no heap
+// `String`, short-circuit when already `TooLong`, and check empty `<p>` nodes
+// via `MATCHER_P` + `descendants_it` instead of recompiling a CSS selector per
+// paragraph (#4439).
 use dom_query::{NodeData, NodeRef, Selection};
 use flagset::FlagSet;
 
@@ -116,16 +120,19 @@ impl NormText {
 
 /// Every entry in `AD_WORDS` and `LOADING_WORDS` has at most 13 Unicode scalar
 /// values and no whitespace, `'.'`, or `'…'`. Tracking up to 16 non-dot chars
-/// preserves `AD_WORDS` / `is_loading_word` semantics in O(1) space and time.
+/// inline on the stack preserves `AD_WORDS` / `is_loading_word` semantics in
+/// O(1) space and time with zero heap allocations.
 const MAX_SHORT_TEXT_CHARS: usize = 16;
+const MAX_SHORT_TEXT_BYTES: usize = MAX_SHORT_TEXT_CHARS * 4;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 enum ShortText {
     #[default]
     Empty,
     Word {
-        prefix: String,
-        prefix_chars: usize,
+        buf: [u8; MAX_SHORT_TEXT_BYTES],
+        len: u8,
+        chars: u8,
         has_trailing_dots: bool,
     },
     TooLong,
@@ -137,7 +144,7 @@ impl ShortText {
         if trimmed.is_empty() {
             return Self::Empty;
         }
-        let mut prefix = String::new();
+        let mut prefix_bytes = 0usize;
         let mut prefix_chars = 0usize;
         let mut has_trailing_dots = false;
         for c in trimmed.chars() {
@@ -151,12 +158,18 @@ impl ShortText {
             if has_trailing_dots || prefix_chars >= MAX_SHORT_TEXT_CHARS {
                 return Self::TooLong;
             }
-            prefix.push(c);
+            prefix_bytes += c.len_utf8();
             prefix_chars += 1;
         }
+        let (Ok(len), Ok(chars)) = (u8::try_from(prefix_bytes), u8::try_from(prefix_chars)) else {
+            return Self::TooLong;
+        };
+        let mut buf = [0u8; MAX_SHORT_TEXT_BYTES];
+        buf[..prefix_bytes].copy_from_slice(&trimmed.as_bytes()[..prefix_bytes]);
         Self::Word {
-            prefix,
-            prefix_chars,
+            buf,
+            len,
+            chars,
             has_trailing_dots,
         }
     }
@@ -168,24 +181,36 @@ impl ShortText {
             (Self::TooLong, _) | (_, Self::TooLong) => *self = Self::TooLong,
             (
                 Self::Word {
-                    prefix: lhs_prefix,
-                    prefix_chars: lhs_chars,
+                    buf: lhs_buf,
+                    len: lhs_len,
+                    chars: lhs_chars,
                     has_trailing_dots: lhs_dots,
                 },
                 Self::Word {
-                    prefix: rhs_prefix,
-                    prefix_chars: rhs_chars,
+                    buf: rhs_buf,
+                    len: rhs_len,
+                    chars: rhs_chars,
                     has_trailing_dots: rhs_dots,
                 },
             ) => {
-                if has_ws_between
-                    || (*lhs_dots && rhs_chars > 0)
-                    || *lhs_chars + rhs_chars > MAX_SHORT_TEXT_CHARS
-                {
+                let lhs_c = usize::from(*lhs_chars);
+                let rhs_c = usize::from(rhs_chars);
+                let total_c = lhs_c + rhs_c;
+                if has_ws_between || (*lhs_dots && rhs_c > 0) || total_c > MAX_SHORT_TEXT_CHARS {
                     *self = Self::TooLong;
                 } else {
-                    lhs_prefix.push_str(&rhs_prefix);
-                    *lhs_chars += rhs_chars;
+                    let l = usize::from(*lhs_len);
+                    let r = usize::from(rhs_len);
+                    let total_b = l + r;
+                    let (Ok(new_len), Ok(new_chars)) =
+                        (u8::try_from(total_b), u8::try_from(total_c))
+                    else {
+                        *self = Self::TooLong;
+                        return;
+                    };
+                    lhs_buf[l..total_b].copy_from_slice(&rhs_buf[..r]);
+                    *lhs_len = new_len;
+                    *lhs_chars = new_chars;
                     *lhs_dots |= rhs_dots;
                 }
             }
@@ -194,15 +219,31 @@ impl ShortText {
 
     fn is_ad_or_loading(&self) -> bool {
         let Self::Word {
-            prefix,
+            buf,
+            len,
             has_trailing_dots,
             ..
-        } = self
+        } = *self
         else {
             return false;
         };
-        let lower = prefix.to_lowercase();
-        (!has_trailing_dots && AD_WORDS.contains(lower.as_str())) || is_loading_word(&lower)
+        let byte_len = usize::from(len);
+        let Ok(prefix) = std::str::from_utf8(&buf[..byte_len]) else {
+            return false;
+        };
+        if prefix.is_ascii() {
+            let mut lower_buf = [0u8; MAX_SHORT_TEXT_BYTES];
+            for (dst, &src) in lower_buf[..byte_len].iter_mut().zip(&buf[..byte_len]) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let Ok(lower) = std::str::from_utf8(&lower_buf[..byte_len]) else {
+                return false;
+            };
+            (!has_trailing_dots && AD_WORDS.contains(lower)) || is_loading_word(lower)
+        } else {
+            let lower = prefix.to_lowercase();
+            (!has_trailing_dots && AD_WORDS.contains(lower.as_str())) || is_loading_word(&lower)
+        }
     }
 }
 
@@ -477,11 +518,16 @@ fn clean_conditionally(root: &NodeRef, tags: &[&str], flags: &FlagSet<GrabFlags>
             top.next_child = child.next_sibling();
             if child.is_text() {
                 let check_video = top.in_object && !top.summary.has_inner_video_url;
+                let need_short = !matches!(top.summary.short_text, ShortText::TooLong);
                 if let Some((norm, short, commas, has_video)) = child.query(|tree_node| {
                     if let NodeData::Text { ref contents } = tree_node.data {
                         (
                             NormText::from_str(contents),
-                            ShortText::from_str(contents),
+                            if need_short {
+                                ShortText::from_str(contents)
+                            } else {
+                                ShortText::TooLong
+                            },
                             contents.matches(',').count(),
                             check_video && is_video_url(contents),
                         )
@@ -751,11 +797,15 @@ pub(crate) fn prep_article(article_node: &NodeRef, flags: &FlagSet<GrabFlags>, c
 
     // At this point, nasty iframes have been removed; only embedded video
     // ones remain.
-    for p_node in article_sel.select("p").nodes() {
-        let p_sel = Selection::from(*p_node);
-        let content_el_count = p_sel.select("img,object,embed,iframe").length();
-        if content_el_count == 0 && p_node.normalized_char_count() == 0 {
-            p_sel.remove();
+    for p_node in article_sel.select_matcher(&MATCHER_P).nodes() {
+        let has_content = p_node.descendants_it().any(|desc| {
+            desc.is_nonempty_text()
+                || desc.qual_name_ref().is_some_and(|name| {
+                    matches!(name.local.as_ref(), "img" | "object" | "embed" | "iframe")
+                })
+        });
+        if !has_content {
+            p_node.remove_from_parent();
         }
     }
 

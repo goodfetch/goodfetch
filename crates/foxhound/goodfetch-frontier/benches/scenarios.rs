@@ -289,10 +289,16 @@ impl RunFile {
         let commits = Arc::new(AtomicU64::new(0));
         if let Some(bytes) = budget {
             let acknowledged = Arc::clone(&commits);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "benchmark scenario uses deterministic Entropy::seeded(1) (ADR 0059, #4481)"
+            )]
+            let entropy = Entropy::seeded(1);
             invariants.hold_unwritten(
                 SharedBudget::new(bytes),
                 move || acknowledged.load(Ordering::SeqCst),
                 metrics,
+                entropy,
             );
             invariants
                 .fill_memory(&connection)

@@ -67,6 +67,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::{Level, Metrics, Occurrences};
 use goodfetch_engine::run_state::WriteWatch;
 use goodfetch_protocol::ops::{RUN_STATE_MEMORY, RUN_STATE_SPILLED_LOOKUPS};
@@ -671,16 +672,18 @@ impl UnwrittenVisits {
     /// None held yet, keeping of what the file holds at most `budget`'s
     /// bytes less what the pending work items hold, against a writer that
     /// has acknowledged `committed` commits as it is called, measured on
-    /// `metrics`. Until it reads the file's seeds and visits
-    /// ([`Self::read`]), a miss reads the file.
+    /// `metrics`, with its in-memory hash tables keyed from `entropy`. Until
+    /// it reads the file's seeds and visits ([`Self::read`]), a miss reads
+    /// the file.
     pub(crate) fn owned(
         budget: SharedBudget,
         committed: impl Fn() -> u64 + Send + Sync + 'static,
         metrics: &Metrics,
         owner: goodfetch_engine::sync::StateOwner,
+        entropy: Entropy,
     ) -> Self {
         let state = Held {
-            entries: Entries::new(),
+            entries: Entries::new(entropy),
             counts: None,
             rules: None,
             rules_changed: rules::unchanged(),

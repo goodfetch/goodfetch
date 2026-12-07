@@ -69,6 +69,16 @@ const BASE_TREE: &str = "target/perf-base-tree";
 /// The reference build's target folder, inside the workspace's, for the
 /// base's reason.
 const REFERENCE_TARGET: &str = "perf-reference";
+/// Subdirectory inside each side's target directory holding isolated
+/// production-only (`--profile bench --features executable`, zero
+/// `[dev-dependencies]` feature unification) startup executables (#4437).
+const STARTUP_ISOLATED_TARGET: &str = "perf-startup-isolated";
+/// Environment variable pointing `goodfetch-collie/startup` at its isolated
+/// production-only executable built by `xtask perf build` (#4437).
+const STARTUP_COLLIE_BIN_ENV: &str = "GOODFETCH_PERF_STARTUP_COLLIE_BIN";
+/// Environment variable pointing `goodfetch-foxhound/startup` at its isolated
+/// production-only executable built by `xtask perf build` (#4437).
+const STARTUP_FOXHOUND_BIN_ENV: &str = "GOODFETCH_PERF_STARTUP_FOXHOUND_BIN";
 
 /// Environment variable overriding the core/token budget for `perf build` and
 /// `perf run`.
@@ -123,6 +133,10 @@ struct Plan {
     /// The resolved base commit (walked back to `perf.base` when gate records
     /// show an earlier last-green `perf` checkpoint).
     base: String,
+    /// `HEAD` commit observed during `xtask perf build` (`H3-D`); `perf run`
+    /// fails closed if the working tree's `HEAD` changed since `build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_commit: Option<String>,
     /// `<crate>/<bench target>`, as `xtask affected` selects them.
     head_targets: Vec<String>,
     /// The selected targets the base has too.
@@ -275,6 +289,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
     let granted_cores = budget.cores;
     let shadow = cache_shadow_enabled()?;
     let commit = resolve_perf_base(root, options.base, options.records)?;
+    let head_commit = git::commit(root, "HEAD").context("resolving HEAD commit for perf plan")?;
     let targets = options.targets;
     let ref_commit = reference::pinned(root)?
         .map(|revision| {
@@ -340,6 +355,7 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
 
     let plan = Plan {
         base: commit,
+        head_commit: Some(head_commit),
         head_targets: targets.to_vec(),
         base_targets,
         base_cached_targets,
@@ -1138,6 +1154,20 @@ fn build_batches(
         )?;
         captured.extend_from_slice(&chunk);
     }
+    for (label, mut command) in
+        cargo_startup_binary_builds(cargo, folder, target_directory, targets)
+    {
+        if let Some(jobs) = cargo_build_jobs {
+            command.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
+        let _ = run_side_command(
+            side,
+            &mut command,
+            &format!("building the {side}'s {label}"),
+            cancel,
+            false,
+        )?;
+    }
     Ok(captured)
 }
 
@@ -1275,6 +1305,19 @@ fn load_run_plan(
     Ok((plan, cache_path, fingerprint))
 }
 
+fn verify_plan_head_commit(root: &Path, plan: &Plan) -> Result<()> {
+    let Some(expected) = plan.head_commit.as_deref() else {
+        return Ok(());
+    };
+    let current = git::commit(root, "HEAD")
+        .context("resolving current HEAD commit before `xtask perf run`")?;
+    ensure!(
+        current == expected,
+        "working tree HEAD changed between `xtask perf build` ({expected}) and `xtask perf run` ({current}); rerun `xtask perf build`"
+    );
+    Ok(())
+}
+
 /// Measures all uncached base, head, and pinned reference targets in ONE
 /// bounded wait-any token pool (longest-first, `GUNGRAUN_PARALLEL` inside the
 /// global token budget, isolated per-target `GUNGRAUN_HOME`, zero `--baseline`
@@ -1285,6 +1328,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     let shadow = cache_shadow_enabled()?;
     let out = out(root);
     let (plan, cache_path, fingerprint) = load_run_plan(root, &out, options)?;
+    verify_plan_head_commit(root, &plan)?;
     reference_cache::purge_excluded_head_executables(&cache_path)?;
     let tree = base_tree(root);
 
@@ -2163,6 +2207,7 @@ fn make_bench_job(
     let gungraun_home = gungraun_root.join(format!("{}-{plan_index}", side.label()));
     let part = parts_dir.join(format!("{}-{plan_index}.jsonl", side.label()));
     let mut command = cargo_bench(cargo, folder, target_directory, target);
+    apply_startup_binary_env(&mut command, target, target_directory);
     command
         .env("GUNGRAUN_HOME", &gungraun_home)
         .env("GUNGRAUN_PARALLEL", tokens.to_string())
@@ -2367,6 +2412,23 @@ fn admission_filter(subject: &str) -> Option<(String, String)> {
     Some((format!("{package}/{file}"), filter))
 }
 
+fn admission_command(
+    cargo: &OsStr,
+    root: &Path,
+    target_directory: &Path,
+    target: &str,
+    filter: &str,
+    gungraun_home: &Path,
+) -> Command {
+    let mut command = cargo_bench(cargo, root, target_directory, target);
+    apply_startup_binary_env(&mut command, target, target_directory);
+    command
+        .env("GUNGRAUN_HOME", gungraun_home)
+        .env("GUNGRAUN_PARALLEL", "1")
+        .args(["--", filter]);
+    command
+}
+
 /// Runs each new benchmark (present in `head_report`, absent from `base_report`)
 /// 20 more times through the wait-any pool, filtered by exact benchmark module
 /// path (`--bench <name> -- <filter>`), returning the admission reports folder
@@ -2399,11 +2461,14 @@ fn admit(
         for (index, (target, filter)) in new_benchmarks.iter().enumerate() {
             let name = format!("run-{run:02}-{index}");
             let report = folder.join(format!("{name}.jsonl"));
-            let mut command = cargo_bench(cargo, root, &plan.target_directory, target);
-            command
-                .env("GUNGRAUN_HOME", gungraun_homes.join(&name))
-                .env("GUNGRAUN_PARALLEL", "1")
-                .args(["--", filter]);
+            let command = admission_command(
+                cargo,
+                root,
+                &plan.target_directory,
+                target,
+                filter,
+                &gungraun_homes.join(&name),
+            );
             jobs.push(PoolJob {
                 side: PoolSide::Admission,
                 target: target.clone(),
@@ -2546,7 +2611,94 @@ fn cargo_command(cargo: &OsStr, folder: &Path, target_directory: &Path) -> Comma
         .current_dir(folder)
         .env("CARGO_TARGET_DIR", target_directory)
         .env_remove(CALLGRIND_NAMES_ENV);
+    for spec in STARTUP_BINARIES {
+        command.env_remove(spec.env_var);
+    }
     command
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct StartupBinarySpec {
+    target: &'static str,
+    package: &'static str,
+    env_var: &'static str,
+}
+
+const STARTUP_BINARIES: [StartupBinarySpec; 2] = [
+    StartupBinarySpec {
+        target: "goodfetch-collie/startup",
+        package: COLLIE_PACKAGE,
+        env_var: STARTUP_COLLIE_BIN_ENV,
+    },
+    StartupBinarySpec {
+        target: "goodfetch-foxhound/startup",
+        package: FOXHOUND_PACKAGE,
+        env_var: STARTUP_FOXHOUND_BIN_ENV,
+    },
+];
+
+impl StartupBinarySpec {
+    fn isolated_target_directory(side_target_directory: &Path) -> PathBuf {
+        side_target_directory.join(STARTUP_ISOLATED_TARGET)
+    }
+
+    fn isolated_binary_path(self, side_target_directory: &Path) -> PathBuf {
+        let file_name = format!("{}{}", self.package, std::env::consts::EXE_SUFFIX);
+        let path = Self::isolated_target_directory(side_target_directory)
+            .join("release")
+            .join(file_name);
+        std::path::absolute(&path).unwrap_or(path)
+    }
+}
+
+fn startup_binary_for_target(target: &str) -> Option<StartupBinarySpec> {
+    STARTUP_BINARIES
+        .into_iter()
+        .find(|spec| spec.target == target)
+}
+
+fn apply_startup_binary_env(command: &mut Command, target: &str, side_target_directory: &Path) {
+    if let Some(spec) = startup_binary_for_target(target) {
+        command.env(
+            spec.env_var,
+            spec.isolated_binary_path(side_target_directory),
+        );
+    }
+}
+
+/// Builds isolated production-only `--profile bench` startup executables for
+/// any selected startup bench targets (`goodfetch-collie/startup`,
+/// `goodfetch-foxhound/startup`) into `<side_target>/perf-startup-isolated`,
+/// one separate `cargo build` per binary without [`BENCH_FEATURE_UNIFIER_PACKAGE`]
+/// or `[dev-dependencies]` feature unification (#4437).
+fn cargo_startup_binary_builds(
+    cargo: &OsStr,
+    folder: &Path,
+    side_target_directory: &Path,
+    targets: &[String],
+) -> Vec<(String, Command)> {
+    let isolated_target = StartupBinarySpec::isolated_target_directory(side_target_directory);
+    let mut builds = Vec::new();
+    for spec in STARTUP_BINARIES {
+        if !targets.iter().any(|target| target == spec.target) {
+            continue;
+        }
+        let mut command = cargo_command(cargo, folder, &isolated_target);
+        command.args([
+            "build",
+            "--locked",
+            "--profile",
+            "bench",
+            "--package",
+            spec.package,
+            "--bin",
+            spec.package,
+            "--features",
+            "executable",
+        ]);
+        builds.push((format!("isolated {} binary", spec.package), command));
+    }
+    builds
 }
 
 /// Packages whose feature sets diverge from the workspace's library bench

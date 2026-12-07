@@ -1393,3 +1393,407 @@ fn shadow_mode_fails_loudly_on_reference_cache_drift() {
         shadow_run.stderr
     );
 }
+
+/// Post-R8 `H3-D`: `xtask perf build` records `head_commit` in `plan.json` and
+/// `xtask perf run` fails closed if the working tree's `HEAD` changed since
+/// `perf build`.
+#[cfg(unix)]
+#[test]
+fn perf_run_fails_closed_when_head_changes_after_perf_build() {
+    let workspace = Workspace::from_fixture("empty");
+    crate_with_bench(&workspace, "instructions");
+    let c0 = workspace.commit_all();
+    let (cargo, _) = reference_cache_cargo(&workspace);
+
+    let build = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            "goodfetch-frontier/instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+    assert_eq!(build.code, 0, "{}", build.stderr);
+
+    let plan: Value =
+        serde_json::from_slice(&workspace.read("target/perf/plan.json").unwrap()).unwrap();
+    assert_eq!(
+        plan["head_commit"].as_str(),
+        Some(c0.as_str()),
+        "plan.json must record head_commit: {plan:#}"
+    );
+
+    // Advance HEAD after `perf build` without rebuilding.
+    workspace.write(
+        "crates/foxhound/goodfetch-frontier/src/lib.rs",
+        b"// moved\n",
+    );
+    let c1 = workspace.commit_all();
+    assert_ne!(c0, c1);
+
+    let run = workspace.xtask_with_env(&["perf", "run"], &[("CARGO", cargo.as_os_str())]);
+    assert_ne!(run.code, 0, "perf run must fail closed when HEAD changed");
+    assert!(
+        run.stderr.contains(&c0) && run.stderr.contains(&c1),
+        "error must name both built and current HEAD commits:\n{}",
+        run.stderr
+    );
+}
+
+#[cfg(unix)]
+fn startup_isolated_workspace(workspace: &Workspace) {
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\nresolver = \"3\"\nmembers = [\"crates/goodfetch-collie\", \"crates/foxhound/goodfetch-foxhound\", \"crates/foxhound/goodfetch-crawl\"]\n",
+    );
+    workspace.write(
+        "Cargo.lock",
+        b"version = 4\n\n[[package]]\nname = \"goodfetch-collie\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"goodfetch-crawl\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"goodfetch-foxhound\"\nversion = \"0.0.0\"\n",
+    );
+    workspace.write(
+        "crates/goodfetch-collie/Cargo.toml",
+        b"[package]\nname = \"goodfetch-collie\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[features]\nexecutable = []\n\n[[bin]]\nname = \"goodfetch-collie\"\npath = \"src/main.rs\"\nrequired-features = [\"executable\"]\n\n[[bench]]\nname = \"startup\"\nharness = false\n",
+    );
+    workspace.write("crates/goodfetch-collie/src/lib.rs", b"");
+    workspace.write("crates/goodfetch-collie/src/main.rs", b"fn main() {}\n");
+    workspace.write(
+        "crates/goodfetch-collie/benches/startup.rs",
+        b"fn main() {}\n",
+    );
+
+    workspace.write(
+        "crates/foxhound/goodfetch-foxhound/Cargo.toml",
+        b"[package]\nname = \"goodfetch-foxhound\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[features]\nexecutable = []\n\n[[bin]]\nname = \"goodfetch-foxhound\"\npath = \"src/main.rs\"\nrequired-features = [\"executable\"]\n\n[[bench]]\nname = \"startup\"\nharness = false\n\n[[bench]]\nname = \"heap\"\nharness = false\n",
+    );
+    workspace.write("crates/foxhound/goodfetch-foxhound/src/lib.rs", b"");
+    workspace.write(
+        "crates/foxhound/goodfetch-foxhound/src/main.rs",
+        b"fn main() {}\n",
+    );
+    workspace.write(
+        "crates/foxhound/goodfetch-foxhound/benches/startup.rs",
+        b"fn main() {}\n",
+    );
+    workspace.write(
+        "crates/foxhound/goodfetch-foxhound/benches/heap.rs",
+        b"fn main() {}\n",
+    );
+
+    workspace.write(
+        "crates/foxhound/goodfetch-crawl/Cargo.toml",
+        b"[package]\nname = \"goodfetch-crawl\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    workspace.write("crates/foxhound/goodfetch-crawl/src/lib.rs", b"");
+}
+
+#[cfg(unix)]
+fn startup_isolated_cargo(workspace: &Workspace) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::common::helpers::{bench_summary, metric};
+
+    let folder = workspace.path().join("stand-in-startup-iso");
+    std::fs::create_dir_all(&folder).unwrap();
+    let log = folder.join("calls.tsv");
+    let collie_base = bench_summary(
+        "crates/goodfetch-collie",
+        "startup::startup::version",
+        None,
+        &[metric("Ir", None, Some(5_000_000))],
+    );
+    let collie_new = bench_summary(
+        "crates/goodfetch-collie",
+        "startup::startup::new_probe",
+        None,
+        &[metric("Ir", None, Some(5_000_000))],
+    );
+    let foxhound_ver = bench_summary(
+        "crates/foxhound/goodfetch-foxhound",
+        "startup::startup::version",
+        None,
+        &[metric("Ir", None, Some(8_000_000))],
+    );
+    let foxhound_heap = bench_summary(
+        "crates/foxhound/goodfetch-foxhound",
+        "heap::crawl::in_memory",
+        None,
+        &[metric("Total bytes", None, Some(100_000))],
+    );
+    std::fs::write(folder.join("collie-base.jsonl"), format!("{collie_base}\n")).unwrap();
+    std::fs::write(
+        folder.join("collie-head.jsonl"),
+        format!("{collie_base}\n{collie_new}\n"),
+    )
+    .unwrap();
+    std::fs::write(folder.join("collie-new.jsonl"), format!("{collie_new}\n")).unwrap();
+    std::fs::write(
+        folder.join("foxhound-startup.jsonl"),
+        format!("{foxhound_ver}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("foxhound-heap.jsonl"),
+        format!("{foxhound_heap}\n"),
+    )
+    .unwrap();
+
+    let real = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  build | bench) ;;
+  *) exec "{real}" "$@" ;;
+esac
+printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$CARGO_TARGET_DIR" "${{GOODFETCH_PERF_STARTUP_COLLIE_BIN:-}}" "${{GOODFETCH_PERF_STARTUP_FOXHOUND_BIN:-}}" "$*" >> "{log}"
+if [ "$1" = build ]; then
+  exit 0
+fi
+case "$*" in
+  *--no-run*) exit 0 ;;
+  *startup::startup::new_probe*)
+    cat "{folder}/collie-new.jsonl"
+    exit 0
+    ;;
+esac
+case "$*" in
+  *"--package goodfetch-collie"*)
+    case "$CARGO_TARGET_DIR" in
+      */perf-base | */perf-reference) cat "{folder}/collie-base.jsonl" ;;
+      *) cat "{folder}/collie-head.jsonl" ;;
+    esac
+    ;;
+  *"--bench startup"*)
+    cat "{folder}/foxhound-startup.jsonl"
+    ;;
+  *)
+    cat "{folder}/foxhound-heap.jsonl"
+    ;;
+esac
+"#,
+        folder = folder.display(),
+        log = log.display(),
+    );
+    let cargo = folder.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (cargo, log)
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct StartupCargoCall {
+    cmd: String,
+    target_dir: String,
+    collie_env: String,
+    foxhound_env: String,
+    args: String,
+}
+
+#[cfg(unix)]
+fn parse_startup_cargo_calls(log_path: &std::path::Path) -> Vec<StartupCargoCall> {
+    std::fs::read_to_string(log_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let [cmd, target_dir, collie_env, foxhound_env, args] =
+                line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+            StartupCargoCall {
+                cmd: cmd.to_owned(),
+                target_dir: target_dir.to_owned(),
+                collie_env: collie_env.to_owned(),
+                foxhound_env: foxhound_env.to_owned(),
+                args: args.to_owned(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_isolated_startup_builds(rows: &[StartupCargoCall], side_targets: &[String]) {
+    let build_rows: Vec<&StartupCargoCall> = rows.iter().filter(|r| r.cmd == "build").collect();
+    assert_eq!(
+        build_rows.len(),
+        6,
+        "expected 2 isolated startup builds per side (head, base, reference): {build_rows:#?}"
+    );
+    for side in side_targets {
+        let iso_target = format!("{side}/perf-startup-isolated");
+        for pkg in ["goodfetch-collie", "goodfetch-foxhound"] {
+            let expected_args = format!(
+                "build --locked --profile bench --package {pkg} --bin {pkg} --features executable"
+            );
+            assert!(
+                build_rows.iter().any(|row| {
+                    row.target_dir == iso_target
+                        && row.collie_env.is_empty()
+                        && row.foxhound_env.is_empty()
+                        && row.args == expected_args
+                }),
+                "missing isolated build for {pkg} in {iso_target}: {build_rows:#?}"
+            );
+        }
+    }
+    assert!(
+        build_rows
+            .iter()
+            .all(|row| !row.args.contains("goodfetch-crawl")),
+        "isolated startup builds must never include goodfetch-crawl: {build_rows:#?}"
+    );
+}
+
+#[cfg(unix)]
+fn assert_isolated_startup_runs(
+    rows: &[StartupCargoCall],
+    side_targets: &[String],
+    head_target_dir: &str,
+) {
+    let run_rows: Vec<&StartupCargoCall> = rows
+        .iter()
+        .filter(|r| r.cmd == "bench" && !r.args.contains("--no-run"))
+        .collect();
+    for side in side_targets {
+        let collie_bin = format!(
+            "{side}/perf-startup-isolated/release/goodfetch-collie{}",
+            std::env::consts::EXE_SUFFIX
+        );
+        let foxhound_bin = format!(
+            "{side}/perf-startup-isolated/release/goodfetch-foxhound{}",
+            std::env::consts::EXE_SUFFIX
+        );
+        assert!(
+            run_rows.iter().any(|row| {
+                row.target_dir == *side
+                    && row.args.contains("--package goodfetch-collie")
+                    && !row.args.contains("new_probe")
+                    && row.collie_env == collie_bin
+                    && row.foxhound_env.is_empty()
+            }),
+            "collie startup run on {side} must pass {collie_bin}: {run_rows:#?}"
+        );
+        assert!(
+            run_rows.iter().any(|row| {
+                row.target_dir == *side
+                    && row.args.contains("--package goodfetch-foxhound")
+                    && row.args.contains("--bench startup")
+                    && row.collie_env.is_empty()
+                    && row.foxhound_env == foxhound_bin
+            }),
+            "foxhound startup run on {side} must pass {foxhound_bin}: {run_rows:#?}"
+        );
+        assert!(
+            run_rows.iter().any(|row| {
+                row.target_dir == *side
+                    && row.args.contains("--bench heap")
+                    && row.collie_env.is_empty()
+                    && row.foxhound_env.is_empty()
+            }),
+            "non-startup heap run on {side} must clear stale startup envs: {run_rows:#?}"
+        );
+    }
+
+    let head_collie_bin = format!(
+        "{head_target_dir}/perf-startup-isolated/release/goodfetch-collie{}",
+        std::env::consts::EXE_SUFFIX
+    );
+    let admission_rows: Vec<&StartupCargoCall> = run_rows
+        .iter()
+        .copied()
+        .filter(|row| row.args.contains("startup::startup::new_probe"))
+        .collect();
+    assert_eq!(
+        admission_rows.len(),
+        20,
+        "expected 20 admission runs for new startup benchmark: {admission_rows:#?}"
+    );
+    assert!(
+        admission_rows.iter().all(|row| {
+            row.target_dir == head_target_dir
+                && row.collie_env == head_collie_bin
+                && row.foxhound_env.is_empty()
+        }),
+        "every admission run for goodfetch-collie/startup must pass {head_collie_bin}: {admission_rows:#?}"
+    );
+}
+
+/// `#4437`: `xtask perf build` compiles `goodfetch-collie` and
+/// `goodfetch-foxhound` via separate `cargo build --locked --profile bench
+/// --package <pkg> --bin <pkg> --features executable` calls into
+/// `<side_target>/perf-startup-isolated` (without `goodfetch-crawl` feature
+/// unification) for head, base, and reference; `xtask perf run` and `admit`
+/// pass those absolute paths via `GOODFETCH_PERF_STARTUP_*_BIN` while clearing
+/// stale outer env values on every Cargo invocation.
+#[cfg(unix)]
+#[test]
+fn perf_build_and_run_isolate_startup_binaries_per_side_and_in_admission() {
+    let workspace = Workspace::from_fixture("empty");
+    startup_isolated_workspace(&workspace);
+    let c0 = workspace.commit_all();
+    workspace.write(
+        "ci/perf-reference.toml",
+        format!("revision = \"{c0}\"\n").as_bytes(),
+    );
+    let _c1 = workspace.commit_all();
+
+    let (cargo, log_path) = startup_isolated_cargo(&workspace);
+    let cache_file = workspace.path().join("local-cache/ref.json");
+    let fp = r#"{"cpu_model":"AMD EPYC 7763","kernel":"Linux 6.8.0","rustc_version":"rustc 1.99.0","ci_image_digest":"goodfetch-ci:aaaa1111bbbb2222"}"#;
+    let stale_env = [
+        ("CARGO", cargo.as_os_str()),
+        ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("4")),
+        (
+            "GOODFETCH_PERF_STARTUP_COLLIE_BIN",
+            std::ffi::OsStr::new("/stale/collie"),
+        ),
+        (
+            "GOODFETCH_PERF_STARTUP_FOXHOUND_BIN",
+            std::ffi::OsStr::new("/stale/foxhound"),
+        ),
+    ];
+
+    let built = workspace.xtask_with_env(
+        &[
+            "perf",
+            "build",
+            "--base",
+            &c0,
+            "--bench-targets",
+            "goodfetch-collie/startup goodfetch-foxhound/startup goodfetch-foxhound/heap",
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &stale_env,
+    );
+    assert_eq!(built.code, 0, "{}", built.stderr);
+
+    let plan: Value =
+        serde_json::from_slice(&workspace.read("target/perf/plan.json").unwrap()).unwrap();
+    let target_dir = plan["target_directory"].as_str().unwrap().to_owned();
+
+    let ran = workspace.xtask_with_env(
+        &[
+            "perf",
+            "run",
+            "--reference-cache",
+            cache_file.to_str().unwrap(),
+            "--host-fingerprint",
+            fp,
+        ],
+        &stale_env,
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+
+    let rows = parse_startup_cargo_calls(&log_path);
+    let side_targets = [
+        target_dir.clone(),
+        format!("{target_dir}/perf-base"),
+        format!("{target_dir}/perf-reference"),
+    ];
+    assert_isolated_startup_builds(&rows, &side_targets);
+    assert_isolated_startup_runs(&rows, &side_targets, &target_dir);
+}

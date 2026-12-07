@@ -543,8 +543,8 @@ impl Invariants {
         if let Some(work) = work {
             work.count(Row::PageLearning);
         }
-        let (key, from) = fixed.admitted_urls(from);
-        rules::admitted(connection, &key, from.as_ref(), work)
+        let (key, from) = fixed.admitted_url_refs(from);
+        rules::admitted(connection, key, from.as_deref(), work)
     }
 
     /// The visits the Run's writer has not committed, once the Run holds

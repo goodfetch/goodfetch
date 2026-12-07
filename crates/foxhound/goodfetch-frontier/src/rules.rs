@@ -59,6 +59,7 @@
 //! and what it teaches; every rule reads the same pages, pairs and rule
 //! rows, so their thresholds stay side by side.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -733,9 +734,10 @@ pub(crate) fn refuses(
     }
     let trap = connection
         .prepare_cached("SELECT id FROM learned_rules WHERE kind = ?1 AND host = ?2 AND path = ?3")?
-        .query_row((TRAP_PATH, parts.host, pattern(parts.path)), |row| {
-            row.get::<_, i64>(0)
-        })
+        .query_row(
+            (TRAP_PATH, parts.host, pattern(parts.path).as_ref()),
+            |row| row.get::<_, i64>(0),
+        )
         .optional()?;
     if let Some(rule) = trap {
         return Ok(Some((NotAddedReason::TrapPath, rule)));
@@ -976,7 +978,7 @@ fn teach(
         touched.add(
             connection
                 .prepare_cached(STREAK_ENDED)?
-                .execute((parent.host, from_pattern))?,
+                .execute((parent.host, from_pattern.as_ref()))?,
         );
     }
     Ok(())
@@ -1698,7 +1700,7 @@ fn trap(
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM learned_rules WHERE kind = ?1 AND host = ?2 AND path = ?3)",
         )?
-        .query_row((TRAP_PATH, parts.host, &pattern), |row| row.get(0))?;
+        .query_row((TRAP_PATH, parts.host, pattern.as_ref()), |row| row.get(0))?;
     if closed {
         return Ok(());
     }
@@ -1711,9 +1713,10 @@ fn trap(
                  first = CASE WHEN ?3 THEN NULL ELSE coalesce(first, ?4) END
              RETURNING streak, first",
         )?
-        .query_row((parts.host, &pattern, new_signature, key.as_str()), |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+        .query_row(
+            (parts.host, pattern.as_ref(), new_signature, key.as_str()),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
     if streak >= TRAP_PAGES {
         let evidence = format!(
             "{TRAP_PAGES} pages under `{pattern}` in a row, from {} to {key}, brought no new page signature and no URL outside it.",
@@ -1721,7 +1724,7 @@ fn trap(
         );
         learn_rule(
             connection,
-            (TRAP_PATH, parts.host, &pattern),
+            (TRAP_PATH, parts.host, pattern.as_ref()),
             ("", ""),
             &evidence,
         )?;
@@ -1818,22 +1821,40 @@ impl Evidence<'_> {
 }
 
 /// The path pattern of `path`: each segment that is a number, a date or a
-/// hexadecimal token written `{number}`, `{date}` or `{hex}`.
-pub(crate) fn pattern(path: &str) -> String {
-    path.split('/')
-        .map(|segment| {
-            if is_number(segment) {
-                "{number}"
-            } else if is_date(segment) {
-                "{date}"
-            } else if is_hexadecimal(segment) {
-                "{hex}"
-            } else {
-                segment
+/// hexadecimal token written `{number}`, `{date}` or `{hex}`. Borrows `path`
+/// unchanged when no segment generalizes (#3488).
+pub(crate) fn pattern(path: &str) -> Cow<'_, str> {
+    let mut owned: Option<String> = None;
+    let mut offset = 0;
+    for segment in path.split('/') {
+        let replacement = if is_number(segment) {
+            Some("{number}")
+        } else if is_date(segment) {
+            Some("{date}")
+        } else if is_hexadecimal(segment) {
+            Some("{hex}")
+        } else {
+            None
+        };
+        if let Some(replacement) = replacement {
+            let out = owned.get_or_insert_with(|| {
+                let mut out = String::with_capacity(path.len() + replacement.len());
+                out.push_str(&path[..offset]);
+                out
+            });
+            out.push_str(replacement);
+        } else if let Some(out) = owned.as_mut() {
+            out.push_str(segment);
+        }
+        offset += segment.len();
+        if offset < path.len() {
+            if let Some(out) = owned.as_mut() {
+                out.push('/');
             }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+            offset += 1;
+        }
+    }
+    owned.map_or(Cow::Borrowed(path), Cow::Owned)
 }
 
 fn is_number(segment: &str) -> bool {
@@ -1844,14 +1865,19 @@ fn is_number(segment: &str) -> bool {
 /// year of 4 digits then a month and maybe a day, or a day and a month
 /// then the year.
 fn is_date(segment: &str) -> bool {
-    let parts: Vec<&str> = segment.split(['-', '_', '.']).collect();
-    let widths: Vec<usize> = parts.iter().map(|part| part.len()).collect();
-    let numeric = parts.len() > 1 && parts.iter().all(|part| is_number(part));
-    numeric
-        && matches!(
-            widths.as_slice(),
-            [4, 1 | 2] | [4, 1 | 2, 1 | 2] | [1 | 2, 1 | 2, 4]
-        )
+    let mut widths = [0usize; 3];
+    let mut count = 0;
+    for part in segment.split(['-', '_', '.']) {
+        if count == widths.len() || !is_number(part) {
+            return false;
+        }
+        widths[count] = part.len();
+        count += 1;
+    }
+    matches!(
+        &widths[..count],
+        [4, 1 | 2] | [4, 1 | 2, 1 | 2] | [1 | 2, 1 | 2, 4]
+    )
 }
 
 /// Whether `segment` is a hexadecimal token: 6 or more hexadecimal digits,

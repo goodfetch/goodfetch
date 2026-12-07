@@ -115,7 +115,7 @@ impl Holding<'_> {
     pub(crate) fn rules(&self) -> Option<&LearnedRules> {
         self.held
             .rules
-            .as_ref()
+            .as_deref()
             .filter(|_| self.held.rules_changed.load(Ordering::SeqCst) == i64::MAX)
     }
 

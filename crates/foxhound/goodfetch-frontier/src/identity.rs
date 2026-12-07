@@ -32,7 +32,7 @@ mod merging;
 
 pub use chain_end::{PendingVisit, Reached};
 pub use key::{Declared, canonical_identity, declared_key_of, fuzz_url_key, url_key};
-pub(crate) use key::{Fixed, Identities, Seen, keyed};
+pub(crate) use key::{Fixed, Identities, Seen, keyed, keyed_ref};
 #[cfg(test)]
 pub(crate) use merging::SLICE;
 pub(crate) use merging::{FIRST_VISITED, keep_learned, rekey_learned};
@@ -91,6 +91,15 @@ impl Fixed {
     /// `from`, ready for admission-evidence learning or deferred batch noting.
     pub(crate) fn admitted_urls(&self, from: Option<&Url>) -> (Url, Option<Url>) {
         (self.url.clone(), from.map(keyed))
+    }
+
+    /// Returns this request's keyed URL borrowed alongside the keyed referring
+    /// URL `from`, borrowing `from` as well when already canonical (#3488).
+    pub(crate) fn admitted_url_refs<'a>(
+        &'a self,
+        from: Option<&'a Url>,
+    ) -> (&'a Url, Option<Cow<'a, Url>>) {
+        (&self.url, from.map(keyed_ref))
     }
 
     /// The learned identity of this request, with the rules that changed it,

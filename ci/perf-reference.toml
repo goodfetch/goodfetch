@@ -46,30 +46,6 @@ cause = "#2489 rules_cursors/rules_ended tables and intentional schema setup cre
 decision = "ADR 0140, notes of 2026-11-13 and 2026-12-04"
 
 [[accepted]]
-figure = "goodfetch-frontier/heap::frontier::enqueue/hundred_thousand_urls global-maximum-bytes"
-up_to = 773662
-cause = "frontier drift measured on 9b77b38647 (leads: Slot buffers and Held::write); removed by #3488"
-decision = "TESTING.md Exception X40: coordinator update of 2026-12-04 under ADR 0140 note of 2026-12-04; removed by issue 3488"
-
-[[accepted]]
-figure = "goodfetch-frontier/heap::frontier::enqueue/hundred_thousand_urls total-bytes"
-up_to = 481489972
-cause = "frontier drift measured on 9b77b38647 (leads: Slot buffers and Held::write); removed by #3488"
-decision = "TESTING.md Exception X40: coordinator update of 2026-12-04 under ADR 0140 note of 2026-12-04; removed by issue 3488"
-
-[[accepted]]
-figure = "goodfetch-frontier/heap::admission::admit/one_heavy_domain_and_a_thousand_small global-maximum-bytes"
-up_to = 1444210
-cause = "frontier admission heap drift measured on 9b77b38647, undiagnosed; #3488 bisects and fixes it"
-decision = "TESTING.md Exception X40: coordinator update of 2026-12-04 under ADR 0140 note of 2026-12-04; removed by issue 3488"
-
-[[accepted]]
-figure = "goodfetch-frontier/heap::admission::admit/one_heavy_domain_and_a_thousand_small total-bytes"
-up_to = 1732307
-cause = "frontier admission heap drift measured on 9b77b38647, undiagnosed; #3488 bisects and fixes it"
-decision = "TESTING.md Exception X40: coordinator update of 2026-12-04 under ADR 0140 note of 2026-12-04; removed by issue 3488"
-
-[[accepted]]
 figure = "goodfetch-collie/startup::startup::version instructions"
 up_to = 6686524
 cause = "genuine PIE _dl_relocate_object relocation cost (91.2% of startup Ir) from shipping binary growth since 5d900125ec, measured on isolated production binary in gungraun Sandbox (#4437)"

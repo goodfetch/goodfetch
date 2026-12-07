@@ -1296,6 +1296,7 @@ mod tests {
         let entries = Entries::new(Entropy::seeded(7));
         let identity = "GET https://shop.test/aisle-42/item-98765?sort=asc";
         let whole = entries.slab.hash(identity);
+        assert_eq!(whole, entries.slab.hasher.hash_one(identity));
         for split in 0..=identity.len() {
             let (prefix, suffix) = identity.split_at(split);
             assert_eq!(

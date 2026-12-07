@@ -1610,12 +1610,15 @@ fn non_crate_package_exit(
     phase: DeterministicPhase,
     phase_exit: i32,
     interrupted: bool,
+    exit_one_explained: bool,
 ) -> i32 {
     if pkg_failed {
         1
     } else if interrupted {
         143
-    } else if phase_exit == 0 || (phase != DeterministicPhase::HeavyStress && phase_exit == 1) {
+    } else if phase_exit == 0
+        || (phase != DeterministicPhase::HeavyStress && phase_exit == 1 && exit_one_explained)
+    {
         0
     } else {
         phase_exit
@@ -1643,7 +1646,8 @@ fn record_one_crate_nextest(
     junit_dir: Option<&Path>,
 ) -> Result<(usize, usize, usize)> {
     let cases = junit::test_case_outcomes("nextest", crate_xml)?;
-    let crate_failed = cases.iter().any(|c| c.ending == Ending::Failed);
+    let suite_failed = junit::has_suite_level_failure(crate_xml)?;
+    let crate_failed = suite_failed || cases.iter().any(|c| c.ending == Ending::Failed);
     let crate_exit = nextest_crate_exit(crate_failed, args.exit_status, args.interrupted);
 
     let stage_xml =
@@ -1758,6 +1762,53 @@ fn combine_junit_docs(runner: &str, docs: &[String]) -> Result<String> {
     Ok(junit::merge_attempt_junits(runner, &attempts)?.xml)
 }
 
+struct SplitNextestPhaseJunits {
+    by_crate: BTreeMap<String, Vec<String>>,
+    by_binary: BTreeMap<String, Vec<String>>,
+    parsed_any: bool,
+    any_input_suite_failure: bool,
+}
+
+fn split_phase_nextest_xmls(
+    junit_dir: Option<&Path>,
+    has_crate_specs: bool,
+    has_binary_specs: bool,
+) -> Result<SplitNextestPhaseJunits> {
+    let mut by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_binary: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut parsed_any = false;
+    let mut any_input_suite_failure = false;
+    if let Some(dir) = junit_dir {
+        let by_runner = collect_fresh_junits_by_runner(dir)?;
+        if let Some(nextest_files) = by_runner.get(&JournalRunner::Nextest) {
+            for xml_path in nextest_files {
+                let text = std::fs::read_to_string(xml_path)
+                    .with_context(|| format!("reading {}", xml_path.display()))?;
+                if junit::has_suite_level_failure(&text)? {
+                    any_input_suite_failure = true;
+                }
+                if has_crate_specs {
+                    for (krate, crate_xml) in junit::split_nextest_by_crate(&text)? {
+                        by_crate.entry(krate).or_default().push(crate_xml);
+                    }
+                }
+                if has_binary_specs {
+                    for (binary_id, binary_xml) in junit::split_nextest_by_binary(&text)? {
+                        by_binary.entry(binary_id).or_default().push(binary_xml);
+                    }
+                }
+                parsed_any = true;
+            }
+        }
+    }
+    Ok(SplitNextestPhaseJunits {
+        by_crate,
+        by_binary,
+        parsed_any,
+        any_input_suite_failure,
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "records per-crate nextest L2 journal attempts and eligible L1 cache entries"
@@ -1783,32 +1834,7 @@ fn record_crate_nextest_phase(
     let has_binary_specs = specs
         .iter()
         .any(|spec| matches!(nextest_target_of(spec), Some((_, Some(_)))));
-    let mut split_by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut split_by_binary: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut parsed_any_nextest_xml = false;
-    if let Some(dir) = junit_dir {
-        let by_runner = collect_fresh_junits_by_runner(dir)?;
-        if let Some(nextest_files) = by_runner.get(&JournalRunner::Nextest) {
-            for xml_path in nextest_files {
-                let text = std::fs::read_to_string(xml_path)
-                    .with_context(|| format!("reading {}", xml_path.display()))?;
-                if has_crate_specs {
-                    for (krate, crate_xml) in junit::split_nextest_by_crate(&text)? {
-                        split_by_crate.entry(krate).or_default().push(crate_xml);
-                    }
-                }
-                if has_binary_specs {
-                    for (binary_id, binary_xml) in junit::split_nextest_by_binary(&text)? {
-                        split_by_binary
-                            .entry(binary_id)
-                            .or_default()
-                            .push(binary_xml);
-                    }
-                }
-                parsed_any_nextest_xml = true;
-            }
-        }
-    }
+    let split = split_phase_nextest_xmls(junit_dir, has_crate_specs, has_binary_specs)?;
 
     let mut l1_recorded = 0_usize;
     let mut l2_recorded = 0_usize;
@@ -1823,9 +1849,9 @@ fn record_crate_nextest_phase(
         let matched_xmls = match binary {
             Some(bin) => {
                 let binary_id = junit::nextest_binary_id(krate, bin);
-                split_by_binary.get(&binary_id)
+                split.by_binary.get(&binary_id)
             }
-            None => split_by_crate.get(krate),
+            None => split.by_crate.get(krate),
         };
         if let Some(target_xmls) = matched_xmls {
             let target_xml = combine_junit_docs("nextest", target_xmls)?;
@@ -1848,7 +1874,11 @@ fn record_crate_nextest_phase(
             l1_recorded += l1;
             l2_recorded += l2;
             fail_to_pass += ftp;
-        } else if args.exit_status == 0 && !args.interrupted && parsed_any_nextest_xml {
+        } else if args.exit_status == 0
+            && !args.interrupted
+            && split.parsed_any
+            && !split.any_input_suite_failure
+        {
             let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
             if l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed) {
                 continue;
@@ -1996,6 +2026,8 @@ fn record_non_crate_package_spec(
     runner: JournalRunner,
     pkg_xmls: Option<&Vec<String>>,
     parsed_runner: bool,
+    exit_one_explained: bool,
+    runner_has_unowned_failure: bool,
     computed: &super::subblock_key::ComputedSubblockKey,
     key: &Key,
     l1_store: &SubblockStore,
@@ -2020,8 +2052,13 @@ fn record_non_crate_package_spec(
         let combined_xml = combine_junit_docs(runner.as_str(), docs)?;
         let cases = junit::test_case_outcomes(runner.as_str(), &combined_xml)?;
         let pkg_failed = suite_level_failure || cases.iter().any(|c| c.ending == Ending::Failed);
-        let pkg_exit =
-            non_crate_package_exit(pkg_failed, args.phase, args.exit_status, args.interrupted);
+        let pkg_exit = non_crate_package_exit(
+            pkg_failed,
+            args.phase,
+            args.exit_status,
+            args.interrupted,
+            exit_one_explained,
+        );
         let stage_dir = tempfile::tempdir().context("creating per-package JUnit stage dir")?;
         let pkg_xml_path = stage_dir.path().join(format!("{}.xml", runner.as_str()));
         std::fs::write(&pkg_xml_path, &combined_xml)?;
@@ -2059,6 +2096,7 @@ fn record_non_crate_package_spec(
     if args.exit_status == 0
         && !args.interrupted
         && parsed_runner
+        && !runner_has_unowned_failure
         && !l2_journal_blocks_l1(l2_store, key, &jkey, &computed.content_key, order_seed)
     {
         let l1 = record_l1_stage_entry(
@@ -2104,17 +2142,31 @@ fn record_whole_runner_spec(
         && !runner_xmls.is_empty()
     {
         let jkey = JournalKey::new(head, host_fp, T3_STEP_NAME, computed.subblock_id.clone())?;
+        let mut docs = Vec::with_capacity(runner_xmls.len());
+        let mut any_xml_failure = false;
+        for xml_path in &runner_xmls {
+            let text = std::fs::read_to_string(xml_path)
+                .with_context(|| format!("reading {}", xml_path.display()))?;
+            let cases = junit::test_case_outcomes(runner.as_str(), &text)?;
+            if junit::has_suite_level_failure(&text)?
+                || cases.iter().any(|c| c.ending == Ending::Failed)
+            {
+                any_xml_failure = true;
+            }
+            docs.push(text);
+        }
+        if any_xml_failure {
+            allow_l1 = false;
+        }
+        let attempt_exit = if any_xml_failure && args.exit_status == 0 {
+            1
+        } else {
+            args.exit_status
+        };
         let _combined_guard;
         let attempt_xml_path = if runner_xmls.len() == 1 {
             runner_xmls[0].clone()
         } else {
-            let mut docs = Vec::with_capacity(runner_xmls.len());
-            for xml_path in &runner_xmls {
-                docs.push(
-                    std::fs::read_to_string(xml_path)
-                        .with_context(|| format!("reading {}", xml_path.display()))?,
-                );
-            }
             let combined = combine_junit_docs(runner.as_str(), &docs)?;
             let dir = tempfile::tempdir().context("creating combined runner JUnit dir")?;
             let path = dir.path().join(format!("{}.xml", runner.as_str()));
@@ -2130,7 +2182,7 @@ fn record_whole_runner_spec(
                 tree,
                 order_seed,
                 runner,
-                exit_status: args.exit_status,
+                exit_status: attempt_exit,
                 interrupted: args.interrupted,
                 source: AttemptOutcomeSource::JunitFile(&attempt_xml_path),
                 side_fragments: AttemptSideFragments::default(),
@@ -2176,6 +2228,62 @@ fn record_whole_runner_spec(
     Ok((l1_count, l2_count, ftp_count))
 }
 
+/// For each runner with package-scoped specs, computes
+/// `(exit_one_explained_by_concrete_pkg, runner_has_unowned_failure)` (`X-02`).
+fn compute_runner_exit_accounting(
+    specs: &[SubblockSpec],
+    split: &SplitRunnerJunits,
+) -> Result<BTreeMap<JournalRunner, (bool, bool)>> {
+    let mut listed_concrete_by_runner: BTreeMap<JournalRunner, BTreeSet<String>> = BTreeMap::new();
+    for spec in specs {
+        if let (NonCrateScope::Package(Some(pkg)), Some(runner)) =
+            (non_crate_scope_of(spec), journal_runner_of(spec))
+        {
+            listed_concrete_by_runner
+                .entry(runner)
+                .or_default()
+                .insert(pkg);
+        }
+    }
+    let mut accounting = BTreeMap::new();
+    for &runner in &split.parsed_runners {
+        let mut concrete_listed_failed = false;
+        let mut unowned_failed = false;
+        let listed = listed_concrete_by_runner.get(&runner);
+        for ((r, pkg_opt), docs) in &split.by_runner_pkg {
+            if *r != runner {
+                continue;
+            }
+            let mut doc_failed = false;
+            for doc in docs {
+                if junit::has_suite_level_failure(doc)?
+                    || junit::test_case_outcomes(runner.as_str(), doc)?
+                        .iter()
+                        .any(|c| c.ending == Ending::Failed)
+                {
+                    doc_failed = true;
+                    break;
+                }
+            }
+            if doc_failed {
+                match pkg_opt.as_deref() {
+                    Some(pkg) if listed.is_some_and(|set| set.contains(pkg)) => {
+                        concrete_listed_failed = true;
+                    }
+                    _ => {
+                        unowned_failed = true;
+                    }
+                }
+            }
+        }
+        accounting.insert(
+            runner,
+            (concrete_listed_failed && !unowned_failed, unowned_failed),
+        );
+    }
+    Ok(accounting)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "records non-crate deterministic T3 phase attempts into L2 and L1 stores"
@@ -2207,6 +2315,10 @@ fn record_non_crate_phase(
     } else {
         None
     };
+    let runner_exit_accounting = match split_junits.as_ref() {
+        Some(split) => compute_runner_exit_accounting(specs, split)?,
+        None => BTreeMap::new(),
+    };
 
     let mut l1_count = 0_usize;
     let mut l2_count = 0_usize;
@@ -2222,10 +2334,16 @@ fn record_non_crate_phase(
         ) {
             let pkg_xmls = split.by_runner_pkg.get(&(runner, package));
             let parsed_runner = split.parsed_runners.contains(&runner);
+            let (exit_one_explained, runner_has_unowned_failure) = runner_exit_accounting
+                .get(&runner)
+                .copied()
+                .unwrap_or((false, false));
             record_non_crate_package_spec(
                 runner,
                 pkg_xmls,
                 parsed_runner,
+                exit_one_explained,
+                runner_has_unowned_failure,
                 &computed,
                 key,
                 l1_store,
@@ -2748,42 +2866,49 @@ mod tests {
         assert_eq!(nextest_crate_exit(false, 137, false), 137);
         assert_eq!(nextest_crate_exit(false, 1, false), 1);
 
-        // Non-crate package exit: strict allowlist (0, or 1 on non-HeavyStress)
-        // so pytest 2/3/4/5, panic 101, timeout 124/125, shell 126/127, signals >=128,
-        // interruption, and any HeavyStress non-zero never promote to L1.
+        // Non-crate package exit: strict allowlist (0, or 1 on non-HeavyStress
+        // ONLY when explained by a concrete listed package failure with zero
+        // ::unowned failures) so pytest 2/3/4/5, panic 101, timeout 124/125,
+        // shell 126/127, signals >=128, interruption, unexplained exit 1, and
+        // any HeavyStress non-zero never promote to L1.
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, false),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, false, false),
             0
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false, true),
             0
         );
         assert_eq!(
-            non_crate_package_exit(true, DeterministicPhase::TsPython, 1, false),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 1, false, false),
+            1,
+            "unexplained TsPython exit=1 (e.g. ::unowned failure) must block L1 promotion"
+        );
+        assert_eq!(
+            non_crate_package_exit(true, DeterministicPhase::TsPython, 1, false, true),
             1
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, true),
+            non_crate_package_exit(false, DeterministicPhase::TsPython, 0, true, true),
             143
         );
         for blocked in [2, 3, 4, 5, 101, 124, 125, 126, 127, 128, 137] {
             assert_eq!(
-                non_crate_package_exit(false, DeterministicPhase::TsPython, blocked, false),
+                non_crate_package_exit(false, DeterministicPhase::TsPython, blocked, false, true),
                 blocked,
                 "expected TsPython phase_exit={blocked} to block L1 promotion"
             );
         }
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 1, false),
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 1, false, true),
             1
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 100, false),
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 100, false, true),
             100
         );
         assert_eq!(
-            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 0, false),
+            non_crate_package_exit(false, DeterministicPhase::HeavyStress, 0, false, false),
             0
         );
     }
@@ -2963,6 +3088,8 @@ mod tests {
             JournalRunner::Pytest,
             Some(&docs),
             true,
+            false,
+            false,
             &computed,
             &key,
             &l1_store,
@@ -2994,6 +3121,8 @@ mod tests {
             JournalRunner::Pytest,
             None,
             true,
+            false,
+            false,
             &computed,
             &key,
             &l1_store,
@@ -3057,6 +3186,8 @@ mod tests {
             JournalRunner::Pytest,
             Some(&multi_docs),
             true,
+            false,
+            false,
             &computed_multi,
             &key,
             &l1_store,
@@ -3073,5 +3204,89 @@ mod tests {
         .expect("record multi-doc empty failure testsuite");
         assert_eq!(l1_multi, 0);
         assert_eq!(l2_multi, 1);
+    }
+
+    #[test]
+    fn t3_crate_nextest_and_whole_runner_refuse_suite_level_failure_with_exit_zero() {
+        use crate::gate::subblock_key::{ComputedSubblockKey, ContentKey, SubblockId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = dir.path().join("records");
+        let junit_dir = dir.path().join("junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        let key =
+            Key::new(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec());
+        let l1_store = SubblockStore::new(records.clone());
+        let l2_store = JournalStore::new(records.clone());
+        let policy = SubblockCachePolicy::standard(Layer::Merge);
+        let head = "1111111111111111111111111111111111111111";
+        let tree = "2222222222222222222222222222222222222222";
+        let host_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let zero_args = test_phase_record_args(&records, &junit_dir, head, host_fp, 0);
+        let suite_fail_xml = r#"<testsuites tests="0" failures="1" errors="0"><testsuite name="crate-a::it" tests="0" failures="1" errors="0"/></testsuites>"#;
+
+        let computed_nextest = ComputedSubblockKey {
+            subblock_id: SubblockId::parse("t3-nextest:crate-a").expect("id"),
+            content_key: ContentKey::parse(&"6".repeat(64)).expect("ck"),
+            pinned_to_tree: false,
+            pin_reason: None,
+        };
+        let (l1_nx, l2_nx, _) = record_one_crate_nextest(
+            "crate-a",
+            suite_fail_xml,
+            &computed_nextest,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &zero_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_000,
+            Some(&junit_dir),
+        )
+        .expect("record_one_crate_nextest");
+        assert_eq!(
+            l1_nx, 0,
+            "suite-level failure must never produce T3 nextest L1 entry"
+        );
+        assert_eq!(l2_nx, 1);
+
+        let whole_xml = dir.path().join("playwright.xml");
+        std::fs::write(&whole_xml, suite_fail_xml).expect("write whole xml");
+        let computed_whole = ComputedSubblockKey {
+            subblock_id: SubblockId::parse("t3-journeys:playwright").expect("id"),
+            content_key: ContentKey::parse(&"7".repeat(64)).expect("ck"),
+            pinned_to_tree: false,
+            pin_reason: None,
+        };
+        let (l1_w, l2_w, _) = record_whole_runner_spec(
+            Some(JournalRunner::Playwright),
+            vec![whole_xml],
+            &computed_whole,
+            &key,
+            &l1_store,
+            &l2_store,
+            policy,
+            &zero_args,
+            head,
+            tree,
+            host_fp,
+            None,
+            1_800_000_000,
+            Some(&junit_dir),
+        )
+        .expect("record_whole_runner_spec");
+        assert_eq!(
+            l1_w, 0,
+            "suite-level failure must never produce T3 whole-runner L1 entry"
+        );
+        assert_eq!(l2_w, 1);
+        let jkey =
+            JournalKey::new(head, host_fp, T3_STEP_NAME, computed_whole.subblock_id).unwrap();
+        let j = l2_store.read_strict(&key, &jkey).unwrap();
+        assert_ne!(j.attempts[0].exit_status, 0);
     }
 }

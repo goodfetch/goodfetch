@@ -663,6 +663,14 @@ impl SubblockSession {
 
         let nextest_paths =
             crate::junit::manifest::resolved_nextest_junit_paths(chunk_ev_dir, &manifest)?;
+        let mut any_input_suite_failure = false;
+        for xml_path in &nextest_paths {
+            let text = std::fs::read_to_string(xml_path)
+                .with_context(|| format!("reading {}", xml_path.display()))?;
+            if junit::has_suite_level_failure(&text)? {
+                any_input_suite_failure = true;
+            }
+        }
         let split_xmls =
             split_nextest_xmls_unique(&nextest_paths, needs_crate_split, needs_binary_split)?;
         let refs_text = chunk_refs_file.and_then(|p| std::fs::read_to_string(p).ok());
@@ -694,11 +702,12 @@ impl SubblockSession {
                     if junit::test_case_outcomes("nextest", xml)?
                         .iter()
                         .any(|c| c.ending == Ending::Failed)
+                        || junit::has_suite_level_failure(xml)?
                     {
                         continue;
                     }
                     xml.clone()
-                } else if manifest.exit_status == 0 {
+                } else if manifest.exit_status == 0 && !any_input_suite_failure {
                     empty_junit_xml()
                 } else {
                     continue;
@@ -812,9 +821,20 @@ impl SubblockSession {
         }
 
         // Single explicit concrete package: cache `ev_dir` directly under that
-        // package. Skip the shortcut for unowned sentinels because running
-        // unowned executes the full runner and must split cleanly below.
+        // package only after verifying the XML contains zero failed test cases
+        // and zero suite-level failures/errors. Skip the shortcut for unowned
+        // sentinels because running unowned executes the full runner and must
+        // split cleanly below.
+        let xml_path = ev_dir.join(&runner_ev.junit_paths[0]);
+        let xml_text = std::fs::read_to_string(&xml_path)
+            .with_context(|| format!("reading {}", xml_path.display()))?;
         if let Some(pkg_name) = single_concrete_non_rust_package(packages) {
+            let cases = junit::test_case_outcomes(runner_name, &xml_text)?;
+            if cases.iter().any(|c| c.ending == Ending::Failed)
+                || junit::has_suite_level_failure(&xml_text)?
+            {
+                return Ok(0);
+            }
             let pkg_opt = Some(pkg_name);
             let stage = tempfile::tempdir().context("creating non-rust sub-block stage dir")?;
             let mut sides = SideFragments::default();
@@ -835,9 +855,6 @@ impl SubblockSession {
         }
 
         // Multiple packages or ShuffledAll: split `<runner>.xml` by owning package.
-        let xml_path = ev_dir.join(&runner_ev.junit_paths[0]);
-        let xml_text = std::fs::read_to_string(&xml_path)
-            .with_context(|| format!("reading {}", xml_path.display()))?;
         let split = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace)?;
         let mut target_pkgs: BTreeSet<Option<String>> = split.keys().cloned().collect();
         if let Some(explicit) = packages {
@@ -925,7 +942,9 @@ impl SubblockSession {
             let xml_text = std::fs::read_to_string(&xml_path)
                 .with_context(|| format!("reading {}", xml_path.display()))?;
             let cases = junit::test_case_outcomes(runner.name(), &xml_text)?;
-            if cases.iter().any(|c| c.ending == Ending::Failed) {
+            if cases.iter().any(|c| c.ending == Ending::Failed)
+                || junit::has_suite_level_failure(&xml_text)?
+            {
                 continue;
             }
             let stage = tempfile::tempdir().context("creating smoke sub-block stage dir")?;
@@ -1229,7 +1248,11 @@ impl SubblockSession {
                 l1_promotion_allowed: prior.allows_l1_promotion(),
             });
         }
-        if sets.passed.is_empty() && sets.failed.is_empty() {
+        if !sets.unexpected_failed.is_empty()
+            || sets.blocked_by_unexplained_non_zero
+            || sets.remaining.is_empty()
+            || (sets.passed.is_empty() && sets.failed.is_empty())
+        {
             return Ok(L2Plan::RunFresh);
         }
         std::fs::create_dir_all(filter_dir)
@@ -1292,6 +1315,15 @@ impl SubblockSession {
         )
     }
 
+    pub(super) fn prior_journal_blocks_empty_expected(
+        &self,
+        jkey: &JournalKey,
+        prior: &super::journal::Journal,
+    ) -> bool {
+        self.journal_store
+            .journal_has_empty_expected_blocker(jkey, prior)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "journaling one nextest target binds step coordinates, target identity, XML/side inputs, exit/interrupt state, and clock"
@@ -1313,7 +1345,8 @@ impl SubblockSession {
         let Ok(cases) = junit::test_case_outcomes("nextest", crate_xml) else {
             return Ok(false);
         };
-        if cases.is_empty() {
+        let suite_failed = junit::has_suite_level_failure(crate_xml).unwrap_or(true);
+        if cases.is_empty() && !suite_failed {
             return Ok(false);
         }
         let stage = tempfile::tempdir().context("creating nextest journal stage dir")?;
@@ -1345,13 +1378,8 @@ impl SubblockSession {
             rec_stage = Some(dir);
         }
 
-        let crate_exit = if cases.iter().any(|c| c.ending == Ending::Failed) {
-            if exit_status != 0 { exit_status } else { 100 }
-        } else if interrupted {
-            exit_status
-        } else {
-            0
-        };
+        let target_failed = suite_failed || cases.iter().any(|c| c.ending == Ending::Failed);
+        let crate_exit = nextest_target_exit(target_failed, exit_status, interrupted);
         let spec = self.spec_for(
             step,
             SubblockKind::Nextest {
@@ -1553,23 +1581,48 @@ impl SubblockSession {
         let Ok(split) = split_non_rust_junit_by_package(runner, &xml_text, &self.workspace) else {
             return Ok(0);
         };
-        let mut recorded = 0_usize;
+        let listed_concrete_pkgs: BTreeSet<String> = match packages {
+            Some(explicit) => explicit
+                .iter()
+                .filter(|p| !is_unowned_sentinel(p))
+                .map(|p| strip_runner_prefix(p).to_owned())
+                .collect(),
+            None => self.ecosystem_packages(runner).into_iter().collect(),
+        };
+        let mut parsed_entries: Vec<(Option<String>, String, bool)> =
+            Vec::with_capacity(split.len());
+        let mut concrete_listed_failed = false;
+        let mut unowned_failed = false;
         for (pkg_opt, pkg_xml) in split {
             let Ok(cases) = junit::test_case_outcomes(runner.name(), &pkg_xml) else {
                 continue;
             };
-            let suite_failed = junit::has_suite_level_failure(&pkg_xml).unwrap_or(false);
+            let suite_failed = junit::has_suite_level_failure(&pkg_xml).unwrap_or(true);
             if cases.is_empty() && !suite_failed {
                 continue;
             }
+            let pkg_failed = suite_failed || cases.iter().any(|c| c.ending == Ending::Failed);
+            if pkg_failed {
+                match pkg_opt.as_deref() {
+                    Some(pkg) if listed_concrete_pkgs.contains(pkg) => {
+                        concrete_listed_failed = true;
+                    }
+                    _ => {
+                        unowned_failed = true;
+                    }
+                }
+            }
+            parsed_entries.push((pkg_opt, pkg_xml, pkg_failed));
+        }
+        let exit_one_explained = concrete_listed_failed && !unowned_failed;
+
+        let mut recorded = 0_usize;
+        for (pkg_opt, pkg_xml, pkg_failed) in parsed_entries {
             let stage = tempfile::tempdir().context("creating split non-rust journal stage dir")?;
             let tmp_xml = stage.path().join("attempt.xml");
             std::fs::write(&tmp_xml, &pkg_xml)?;
-            let pkg_exit = non_rust_package_exit(
-                suite_failed || cases.iter().any(|c| c.ending == Ending::Failed),
-                exit_status,
-                interrupted,
-            );
+            let pkg_exit =
+                non_rust_package_exit(pkg_failed, exit_status, interrupted, exit_one_explained);
             self.record_one_non_rust_package_journal(
                 step,
                 suite,
@@ -1679,7 +1732,11 @@ impl SubblockSession {
                 l1_promotion_allowed: prior.allows_l1_promotion(),
             });
         }
-        if sets.passed.is_empty() && sets.failed.is_empty() {
+        if !sets.unexpected_failed.is_empty()
+            || sets.blocked_by_unexplained_non_zero
+            || sets.remaining.is_empty()
+            || (sets.passed.is_empty() && sets.failed.is_empty())
+        {
             return Ok(L2Plan::RunFresh);
         }
         let filter_plan = journal::build_rustdoc_filters(
@@ -2694,17 +2751,43 @@ fn infer_member_from_test_id(
     }
 }
 
+/// Maps a T2 nextest chunk exit code onto one split crate/binary's journal
+/// attempt exit status (`R-6a` strict allowlist): only clean pass (`0`) or
+/// normal sibling test failure (`100`) yields `0` for an all-passing target;
+/// abnormal chunk exits (compiler/metadata failure `101`/`102`, setup failure
+/// `105`, deadline `124`, OOM `137`, etc.) stay non-zero verbatim so L1
+/// promotion and merged-evidence verdicts remain fail-closed.
+fn nextest_target_exit(target_failed: bool, chunk_exit: i32, interrupted: bool) -> i32 {
+    if target_failed {
+        if chunk_exit != 0 { chunk_exit } else { 100 }
+    } else if interrupted {
+        chunk_exit
+    } else if chunk_exit == 0 || chunk_exit == 100 {
+        0
+    } else {
+        chunk_exit
+    }
+}
+
 /// Maps a non-Rust multi-package runner exit code onto one split package's
-/// journal attempt exit status (`L-05` strict allowlist): only normal pass (`0`)
-/// or normal sibling test failure (`1`) yields `0` for an all-passing package;
-/// fatal/abnormal runner exits (e.g. pytest `2..=5`, panic `101`, timeout `124`,
-/// OOM `137`) stay non-zero so partial passing XML is never masked as `0`.
-fn non_rust_package_exit(pkg_failed: bool, exit_status: i32, interrupted: bool) -> i32 {
+/// journal attempt exit status (`L-05` + `X-02` strict allowlist): only normal
+/// pass (`0`) or normal sibling test failure (`1`) *explained* by at least one
+/// failure owned by a concrete listed package with zero `::unowned` failures
+/// yields `0` for an all-passing package; unexplained exit `1` (e.g. Vitest
+/// `::unowned` unhandled errors) and fatal/abnormal runner exits (e.g. pytest
+/// `2..=5`, panic `101`, timeout `124`, OOM `137`) stay non-zero so partial
+/// passing XML is never masked as `0`.
+fn non_rust_package_exit(
+    pkg_failed: bool,
+    exit_status: i32,
+    interrupted: bool,
+    exit_one_explained: bool,
+) -> i32 {
     if pkg_failed {
         if exit_status != 0 { exit_status } else { 1 }
     } else if interrupted {
         exit_status
-    } else if exit_status == 0 || exit_status == 1 {
+    } else if exit_status == 0 || (exit_status == 1 && exit_one_explained) {
         0
     } else {
         exit_status
@@ -2713,13 +2796,15 @@ fn non_rust_package_exit(pkg_failed: bool, exit_status: i32, interrupted: bool) 
 
 /// Splits a non-Rust (`vitest`, `playwright`, `pytest`) JUnit XML document by
 /// owning workspace package (`Some(pkg)` vs `None` for unowned tests),
-/// verifying round-trip test-case count and `(test, suite, ending)` parity.
+/// verifying round-trip test-case count, `(test, suite, ending)` parity, and
+/// exact aggregate suite-level `failures` and `errors` parity (`X-10`).
 pub(super) fn split_non_rust_junit_by_package(
     runner: Runner,
     xml_text: &str,
     workspace: &WorkspaceMembers,
 ) -> Result<BTreeMap<Option<String>, String>> {
     let input_cases = junit::test_case_outcomes(runner.name(), xml_text)?;
+    let input_suite_totals = junit::suite_failure_error_totals(xml_text)?;
     let mut by_pkg: BTreeMap<Option<String>, NonRustSplitAcc> = BTreeMap::new();
     let mut reader = Reader::from_str(xml_text);
     let mut active_suite: Option<ActiveNonRustSuite> = None;
@@ -2746,7 +2831,7 @@ pub(super) fn split_non_rust_junit_by_package(
         )?;
     }
 
-    finalize_non_rust_split(runner, &input_cases, by_pkg)
+    finalize_non_rust_split(runner, &input_cases, input_suite_totals, by_pkg)
 }
 
 fn process_non_rust_split_event(
@@ -2859,14 +2944,20 @@ fn process_non_rust_split_event(
 fn finalize_non_rust_split(
     runner: Runner,
     input_cases: &[junit::TestCaseOutcome],
+    (input_suite_failures, input_suite_errors): (usize, usize),
     by_pkg: BTreeMap<Option<String>, NonRustSplitAcc>,
 ) -> Result<BTreeMap<Option<String>, String>> {
     let mut out = BTreeMap::new();
     let mut split_total = 0_usize;
+    let mut split_suite_failures = 0_usize;
+    let mut split_suite_errors = 0_usize;
     let mut split_outcomes: BTreeMap<(String, String, Ending), usize> = BTreeMap::new();
     for (pkg, acc) in by_pkg {
         let xml = wrap_testsuites_xml(acc.tests, acc.failures, acc.errors, &acc.suites_xml)?;
         let cases = junit::test_case_outcomes(runner.name(), &xml)?;
+        let (f, e) = junit::suite_failure_error_totals(&xml)?;
+        split_suite_failures += f;
+        split_suite_errors += e;
         split_total += cases.len();
         for case in cases {
             *split_outcomes
@@ -2886,6 +2977,11 @@ fn finalize_non_rust_split(
         "split {} JUnit XML lost/duplicated or altered test cases: input={}, split={split_total}",
         runner.name(),
         input_cases.len()
+    );
+    ensure!(
+        split_suite_failures == input_suite_failures && split_suite_errors == input_suite_errors,
+        "split {} JUnit XML altered suite-level failure/error totals: input=({input_suite_failures}/{input_suite_errors}), split=({split_suite_failures}/{split_suite_errors})",
+        runner.name()
     );
     Ok(out)
 }
@@ -3046,6 +3142,15 @@ impl PytestSuiteSplit {
             }
             return Ok(());
         }
+        let attributed_failures: usize = self.by_pkg.values().map(|acc| acc.failures).sum();
+        let attributed_errors: usize = self.by_pkg.values().map(|acc| acc.errors).sum();
+        ensure!(
+            self.suite_failures <= attributed_failures && self.suite_errors <= attributed_errors,
+            "refusing to split mixed pytest testsuite `{}`: suite-level failures/errors ({}/{}) exceed attributed testcase counts ({attributed_failures}/{attributed_errors})",
+            self.suite_name,
+            self.suite_failures,
+            self.suite_errors
+        );
         for (pkg, pkg_acc) in self.by_pkg {
             let dest = out.entry(pkg).or_default();
             dest.tests += pkg_acc.tests;
@@ -4031,19 +4136,201 @@ reason = "different runner must not exclude nextest"
 
     #[test]
     fn non_rust_package_exit_blocks_fatal_codes_from_zero() {
-        assert_eq!(non_rust_package_exit(false, 0, false), 0);
-        assert_eq!(non_rust_package_exit(false, 1, false), 0);
-        assert_eq!(non_rust_package_exit(true, 0, false), 1);
-        assert_eq!(non_rust_package_exit(true, 1, false), 1);
-        assert_eq!(non_rust_package_exit(true, 2, false), 2);
-        assert_eq!(non_rust_package_exit(false, 143, true), 143);
+        assert_eq!(non_rust_package_exit(false, 0, false, false), 0);
+        assert_eq!(non_rust_package_exit(false, 1, false, true), 0);
+        assert_eq!(
+            non_rust_package_exit(false, 1, false, false),
+            1,
+            "unexplained exit=1 (e.g. ::unowned failure) must NOT downgrade to 0"
+        );
+        assert_eq!(non_rust_package_exit(true, 0, false, false), 1);
+        assert_eq!(non_rust_package_exit(true, 1, false, true), 1);
+        assert_eq!(non_rust_package_exit(true, 2, false, false), 2);
+        assert_eq!(non_rust_package_exit(false, 143, true, true), 143);
         for blocked in [2, 3, 4, 5, 101, 124, 125, 126, 127, 137] {
             assert_eq!(
-                non_rust_package_exit(false, blocked, false),
+                non_rust_package_exit(false, blocked, false, true),
                 blocked,
                 "fatal non-Rust exit={blocked} must not be masked as 0"
             );
         }
+    }
+
+    #[test]
+    fn nextest_target_exit_preserves_abnormal_chunk_exit_codes() {
+        assert_eq!(nextest_target_exit(false, 0, false), 0);
+        assert_eq!(nextest_target_exit(false, 100, false), 0);
+        assert_eq!(nextest_target_exit(true, 0, false), 100);
+        assert_eq!(nextest_target_exit(true, 100, false), 100);
+        assert_eq!(nextest_target_exit(false, 143, true), 143);
+        for abnormal in [1, 101, 102, 105, 124, 137] {
+            assert_eq!(
+                nextest_target_exit(false, abnormal, false),
+                abnormal,
+                "abnormal nextest chunk exit={abnormal} must be preserved verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn split_non_rust_junit_rejects_mixed_pytest_excess_suite_errors_and_failures() {
+        let (_dir, workspace) = make_pytest_split_fixture_workspace();
+        let mixed_errors_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" tests="2" errors="1" failures="0" skipped="0" time="0.2">
+    <testcase classname="sdks.python.collie.tests.test_a" name="test_one" time="0.1"/>
+    <testcase classname="sdks.python.collie.tests.test_a" name="test_two" time="0.1"/>
+  </testsuite>
+</testsuites>
+"#;
+        let err = split_non_rust_junit_by_package(Runner::Pytest, mixed_errors_xml, &workspace)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mixed pytest testsuite"),
+            "mixed pytest excess errors must be rejected, got: {err:#}"
+        );
+
+        let mixed_failures_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" tests="2" errors="0" failures="1" skipped="0" time="0.2">
+    <testcase classname="sdks.python.collie.tests.test_a" name="test_one" time="0.1"/>
+    <testcase classname="sdks.python.collie.tests.test_a" name="test_two" time="0.1"/>
+  </testsuite>
+</testsuites>
+"#;
+        let err2 = split_non_rust_junit_by_package(Runner::Pytest, mixed_failures_xml, &workspace)
+            .unwrap_err();
+        assert!(
+            format!("{err2:#}").contains("mixed pytest testsuite"),
+            "mixed pytest excess failures must be rejected, got: {err2:#}"
+        );
+    }
+
+    #[test]
+    fn record_nextest_chunk_journal_preserves_abnormal_exit_and_blocks_l1_promotion() {
+        let (dir, session) = make_pytest_subblock_session();
+        let xml_path = dir.path().join("nextest.xml");
+        let passing_crate_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0" errors="0" time="0.100">
+  <testsuite name="goodfetch-engine::unit" tests="1" failures="0" errors="0" time="0.100">
+    <testcase classname="goodfetch-engine::unit" name="ok" time="0.100"/>
+  </testsuite>
+</testsuites>
+"#;
+        std::fs::write(&xml_path, passing_crate_xml).expect("write nextest.xml");
+
+        for abnormal_exit in [101, 102, 124] {
+            let step = format!("t2-suite-{abnormal_exit}");
+            let recorded = session
+                .record_nextest_chunk_journal(
+                    &step,
+                    SubblockSuite::T2,
+                    "t2",
+                    &["goodfetch-engine".to_owned()],
+                    &xml_path,
+                    abnormal_exit,
+                    false,
+                    None,
+                    None,
+                    1_800_000_000,
+                )
+                .expect("record_nextest_chunk_journal");
+            assert_eq!(recorded, 1);
+
+            let spec = session.spec_for(
+                &step,
+                SubblockKind::Nextest {
+                    krate: "goodfetch-engine".to_owned(),
+                    binary: None,
+                },
+                SubblockSuite::T2,
+                Some("t2"),
+            );
+            let computed =
+                compute_subblock_key_detailed(&session.key_context(), &spec).expect("key");
+            let jkey = JournalKey::new(&session.head, &session.host, &step, computed.subblock_id)
+                .expect("jkey");
+            let journal = session
+                .journal_store
+                .read_strict(&session.key, &jkey)
+                .expect("journal");
+            assert_eq!(journal.attempts[0].exit_status, abnormal_exit);
+            assert!(
+                !journal.allows_l1_promotion(),
+                "abnormal nextest chunk exit={abnormal_exit} must block L1 promotion"
+            );
+        }
+    }
+
+    #[test]
+    fn record_non_rust_journal_blocks_concrete_packages_when_vitest_unowned_fails() {
+        let (dir, session) = make_pytest_subblock_session();
+        let xml_path = dir.path().join("vitest.xml");
+        let vitest_unowned_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1" errors="0">
+  <testsuite name="sdks/python/collie/tests/ok.test.ts" tests="1" failures="0" errors="0">
+    <testcase classname="sdks/python/collie/tests/ok.test.ts" name="passes" time="0.1"/>
+  </testsuite>
+  <testsuite name="vitest unhandled errors" tests="1" failures="1" errors="0">
+    <testcase classname="vitest unhandled errors" name="unhandled rejection" time="0.0">
+      <failure message="boom">boom</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#;
+        std::fs::write(&xml_path, vitest_unowned_xml).expect("write vitest.xml");
+        let docs_counts_dir = dir.path().join("docs-counts");
+        std::fs::create_dir_all(&docs_counts_dir).expect("create docs-counts");
+
+        let recorded = session
+            .record_non_rust_journal(
+                "t2-suite",
+                SubblockSuite::T2,
+                "t2",
+                Runner::Vitest,
+                Some(&[
+                    "vitest:sdks/python/collie".to_owned(),
+                    "vitest::unowned".to_owned(),
+                ]),
+                Some(false),
+                &xml_path,
+                1,
+                false,
+                &docs_counts_dir,
+                1_800_000_000,
+            )
+            .expect("record_non_rust_journal");
+        assert_eq!(recorded, 2);
+
+        let concrete_spec = session
+            .spec_for(
+                "t2-suite",
+                non_rust_kind(Runner::Vitest, Some("sdks/python/collie".to_owned())),
+                SubblockSuite::T2,
+                Some("t2"),
+            )
+            .with_docs_site_prebuilt(Some(false));
+        let computed =
+            compute_subblock_key_detailed(&session.key_context(), &concrete_spec).expect("key");
+        let jkey = JournalKey::new(
+            &session.head,
+            &session.host,
+            "t2-suite",
+            computed.subblock_id,
+        )
+        .expect("jkey");
+        let concrete_journal = session
+            .journal_store
+            .read_strict(&session.key, &jkey)
+            .expect("concrete journal");
+        assert_eq!(
+            concrete_journal.attempts[0].exit_status, 1,
+            "concrete package must keep exit_status=1 when ::unowned fails"
+        );
+        assert!(
+            !concrete_journal.allows_l1_promotion(),
+            "concrete package must be barred from L1 promotion when ::unowned fails"
+        );
     }
 
     fn make_pytest_subblock_session() -> (tempfile::TempDir, SubblockSession) {

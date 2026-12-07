@@ -302,16 +302,39 @@ pub(crate) fn test_case_outcomes(runner: &str, text: &str) -> Result<Vec<TestCas
     Ok(cases)
 }
 
-/// Returns `true` when any `<testsuites>` or `<testsuite>` element declares a
-/// non-zero `failures` or `errors` attribute. Used alongside
-/// [`test_case_outcomes`] so suite-level runner failures with zero `<testcase>`
-/// children (e.g. pytest fatal startup/collection errors) are never mistaken
-/// for passing runs.
-pub(crate) fn has_suite_level_failure(text: &str) -> Result<bool> {
+/// Returns `(failures, errors)` declared at the `<testsuites>`/`<testsuite>`
+/// level without double-counting nested `<testsuite>` summaries against their
+/// enclosing `<testsuites>` or parent `<testsuite>`.
+///
+/// Fails closed on malformed XML, files with no `<testsuites>`/`<testsuite>`
+/// element, or non-numeric `failures`/`errors` attribute values.
+pub(crate) fn suite_failure_error_totals(text: &str) -> Result<(usize, usize)> {
     let mut reader = Reader::from_str(text);
     let mut has_suite = false;
-    let mut failed = false;
+    let mut root_failures = 0_usize;
+    let mut root_errors = 0_usize;
+    let mut top_suites_failures = 0_usize;
+    let mut top_suites_errors = 0_usize;
+    // Stack of open `<testsuite>` elements: `(declared_failures, declared_errors, child_failures_sum, child_errors_sum)`.
+    let mut open_suites: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut depth = 0_usize;
+
+    let parse_count = |element: &BytesStart<'_>, attr_name: &str| -> Result<usize> {
+        match attribute(element, attr_name)? {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(0)
+                } else {
+                    trimmed.parse::<usize>().with_context(|| {
+                        format!("invalid JUnit `{attr_name}` attribute value {raw:?}")
+                    })
+                }
+            }
+            None => Ok(0),
+        }
+    };
+
     loop {
         let event = reader.read_event().context("parsing the JUnit XML")?;
         match &event {
@@ -321,14 +344,40 @@ pub(crate) fn has_suite_level_failure(text: &str) -> Result<bool> {
         }
         match event {
             Event::Start(element) | Event::Empty(element)
-                if matches!(element.local_name().as_ref(), b"testsuite" | b"testsuites") =>
+                if element.local_name().as_ref() == b"testsuites" =>
             {
                 has_suite = true;
-                for attr_name in ["failures", "errors"] {
-                    if let Some(raw) = attribute(&element, attr_name)?
-                        && raw.trim().parse::<usize>().unwrap_or(0) > 0
-                    {
-                        failed = true;
+                root_failures += parse_count(&element, "failures")?;
+                root_errors += parse_count(&element, "errors")?;
+            }
+            Event::Start(element) if element.local_name().as_ref() == b"testsuite" => {
+                has_suite = true;
+                let f = parse_count(&element, "failures")?;
+                let e = parse_count(&element, "errors")?;
+                open_suites.push((f, e, 0, 0));
+            }
+            Event::Empty(element) if element.local_name().as_ref() == b"testsuite" => {
+                has_suite = true;
+                let f = parse_count(&element, "failures")?;
+                let e = parse_count(&element, "errors")?;
+                if let Some(parent) = open_suites.last_mut() {
+                    parent.2 += f;
+                    parent.3 += e;
+                } else {
+                    top_suites_failures += f;
+                    top_suites_errors += e;
+                }
+            }
+            Event::End(element) if element.local_name().as_ref() == b"testsuite" => {
+                if let Some((f, e, child_f, child_e)) = open_suites.pop() {
+                    let eff_f = f.max(child_f);
+                    let eff_e = e.max(child_e);
+                    if let Some(parent) = open_suites.last_mut() {
+                        parent.2 += eff_f;
+                        parent.3 += eff_e;
+                    } else {
+                        top_suites_failures += eff_f;
+                        top_suites_errors += eff_e;
                     }
                 }
             }
@@ -342,7 +391,20 @@ pub(crate) fn has_suite_level_failure(text: &str) -> Result<bool> {
     if !has_suite {
         bail!("the file holds no <testsuites> or <testsuite> element");
     }
-    Ok(failed)
+    Ok((
+        top_suites_failures.max(root_failures),
+        top_suites_errors.max(root_errors),
+    ))
+}
+
+/// Returns `true` when any `<testsuites>` or `<testsuite>` element declares a
+/// non-zero `failures` or `errors` attribute. Used alongside
+/// [`test_case_outcomes`] so suite-level runner failures with zero `<testcase>`
+/// children (e.g. pytest fatal startup/collection errors) are never mistaken
+/// for passing runs.
+pub(crate) fn has_suite_level_failure(text: &str) -> Result<bool> {
+    let (failures, errors) = suite_failure_error_totals(text)?;
+    Ok(failures > 0 || errors > 0)
 }
 
 /// How many test cases the file's `<testsuites>` element declares, its
@@ -1006,6 +1068,8 @@ struct MergeAccumulator {
     last_failed_attempt: BTreeMap<String, u32>,
     fail_to_pass: BTreeMap<String, MergedFailToPass>,
     raw_failure_records: Vec<RawFailureRecord>,
+    unattributed_suite_failures: usize,
+    unattributed_suite_errors: usize,
 }
 
 /// Deterministically merges chronological JUnit XML attempts for `runner`
@@ -1080,6 +1144,18 @@ fn ingest_merge_attempt(
         parsed.len()
     );
 
+    let (declared_failures, declared_errors) = suite_failure_error_totals(attempt.xml)
+        .with_context(|| {
+            format!(
+                "checking suite-level failure totals for attempt {}",
+                attempt.attempt_n
+            )
+        })?;
+    let case_failures = captured.iter().filter(|c| c.has_failure).count();
+    let case_errors = captured.iter().filter(|c| c.has_error).count();
+    acc.unattributed_suite_failures += declared_failures.saturating_sub(case_failures);
+    acc.unattributed_suite_errors += declared_errors.saturating_sub(case_errors);
+
     let mut grouped: BTreeMap<String, Vec<CapturedCase>> = BTreeMap::new();
     for case in captured {
         grouped.entry(case.test.clone()).or_default().push(case);
@@ -1134,6 +1210,9 @@ fn render_merged_junit(runner: &str, acc: MergeAccumulator) -> Result<MergedJuni
             by_suite.entry(case.suite.clone()).or_default().push(case);
         }
     }
+
+    total_failures += acc.unattributed_suite_failures;
+    total_errors += acc.unattributed_suite_errors;
 
     let mut suites_xml = Vec::new();
     for (suite_name, cases) in &by_suite {

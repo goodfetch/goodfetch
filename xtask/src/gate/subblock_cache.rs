@@ -1125,6 +1125,18 @@ fn verify_green_evidence(dir: &Path, manifest: &junit_manifest::EvidenceManifest
                     failed.test
                 );
             }
+            let suite_failed = junit::has_suite_level_failure(&text).with_context(|| {
+                format!(
+                    "checking suite-level failures in JUnit XML {}",
+                    full.display()
+                )
+            })?;
+            ensure!(
+                !suite_failed,
+                "refusing to cache evidence {}: JUnit {} declares suite-level failures or errors",
+                dir.display(),
+                full.display()
+            );
         }
     }
     Ok(())
@@ -2073,5 +2085,66 @@ crates/goodfetch-engine/tests/snapshots/b.snap\n"
             "original-content",
             "existing dest must be restored when staging rename fails"
         );
+    }
+
+    #[test]
+    fn verify_green_evidence_rejects_suite_level_failures_with_zero_cases_and_exit_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SubblockStore::new(tmp.path().join("records"));
+        let key = test_key();
+        for (label, xml) in [
+            (
+                "failures",
+                r#"<testsuites tests="0" failures="1" errors="0"><testsuite name="s" tests="0" failures="1" errors="0"/></testsuites>"#,
+            ),
+            (
+                "errors",
+                r#"<testsuites tests="0" failures="0" errors="1"><testsuite name="s" tests="0" failures="0" errors="1"/></testsuites>"#,
+            ),
+        ] {
+            let ev_dir = tmp.path().join(format!("ev-{label}"));
+            std::fs::create_dir_all(&ev_dir).unwrap();
+            std::fs::write(ev_dir.join("pytest.xml"), xml).unwrap();
+            let manifest = junit_manifest::EvidenceManifest {
+                schema_version: junit_manifest::MANIFEST_SCHEMA_VERSION,
+                invocation_id: format!("inv-{label}"),
+                step: "t2-suite".to_owned(),
+                chunk: None,
+                exit_status: 0,
+                runners: vec![junit_manifest::RunnerEvidence {
+                    runner: "pytest".to_owned(),
+                    exit_status: 0,
+                    junit_paths: vec!["pytest.xml".to_owned()],
+                }],
+                non_test_failures: Vec::new(),
+            };
+            std::fs::write(
+                ev_dir.join(junit_manifest::MANIFEST_FILE),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let err = store
+                .record(
+                    &key,
+                    &RecordInput {
+                        step: "t2-suite",
+                        subblock_id: &SubblockId::parse("pytest:sdks/python/collie").unwrap(),
+                        content_key: &content_key('7'),
+                        host: HOST,
+                        origin: ORIGIN,
+                        tree: TREE,
+                        at: NOW,
+                        by: Layer::Merge,
+                        policy: SubblockCachePolicy::standard(Layer::Merge),
+                        evidence_dir: Some(&ev_dir),
+                        side_fragments: &SideFragments::default(),
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("suite-level"),
+                "verify_green_evidence must refuse {label}-bearing empty suite, got: {err:#}"
+            );
+        }
     }
 }

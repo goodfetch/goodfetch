@@ -4916,6 +4916,56 @@ impl NonRustSubExecutor {
         }
     }
 
+    fn non_rust_l2_spec(
+        &self,
+        session: &SubblockSession,
+        runner: Runner,
+        pkg_opt: Option<String>,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+    ) -> super::subblock_key::SubblockSpec {
+        session
+            .spec_for(
+                &self.step_name,
+                non_rust_kind(runner, pkg_opt),
+                suite,
+                Some(nextest_profile),
+            )
+            .with_docs_site_prebuilt(Some(self.docs_site_prebuilt))
+    }
+
+    fn empty_expected_prior_journal_blocks_resume(
+        &self,
+        session: &SubblockSession,
+        runner: Runner,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        inspect_pkgs: &[Option<String>],
+        listing: &super::subblock_exec::RunnerListing,
+    ) -> bool {
+        let jrunner = JournalRunner::from(runner);
+        for pkg_opt in inspect_pkgs {
+            if listing
+                .by_member
+                .get(pkg_opt)
+                .is_none_or(BTreeSet::is_empty)
+            {
+                let spec =
+                    self.non_rust_l2_spec(session, runner, pkg_opt.clone(), suite, nextest_profile);
+                match session.load_valid_prior_journal(&spec, jrunner) {
+                    Ok(Some((jkey, _, prior)))
+                        if session.prior_journal_blocks_empty_expected(&jkey, &prior) =>
+                    {
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return true,
+                }
+            }
+        }
+        false
+    }
+
     fn plan_non_rust_l2(&self, runner: Runner) -> Option<Vec<(Option<String>, L2Plan)>> {
         let suite = subblock_suite_for(&self.step_name, self.parent.form, self.parent.layer_enum());
         let nextest_profile = if self.step_name == "t2-suite" {
@@ -4927,15 +4977,13 @@ impl NonRustSubExecutor {
         let guard = self.parent.subblock.lock().ok()?;
         let session = guard.as_ref()?;
         let target_pkgs = self.non_rust_target_packages(session, runner);
-        let any_prior = target_pkgs.iter().any(|pkg_opt| {
-            let spec = session
-                .spec_for(
-                    &self.step_name,
-                    non_rust_kind(runner, pkg_opt.clone()),
-                    suite,
-                    Some(nextest_profile),
-                )
-                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
+        let mut inspect_pkgs = target_pkgs.clone();
+        if !inspect_pkgs.iter().any(Option::is_none) {
+            inspect_pkgs.push(None);
+        }
+        let any_prior = inspect_pkgs.iter().any(|pkg_opt| {
+            let spec =
+                self.non_rust_l2_spec(session, runner, pkg_opt.clone(), suite, nextest_profile);
             session
                 .load_valid_prior_journal(&spec, jrunner)
                 .ok()
@@ -4961,6 +5009,16 @@ impl NonRustSubExecutor {
                 return None;
             }
         };
+        if self.empty_expected_prior_journal_blocks_resume(
+            session,
+            runner,
+            suite,
+            nextest_profile,
+            &inspect_pkgs,
+            &listing,
+        ) {
+            return None;
+        }
         let mut out = Vec::with_capacity(target_pkgs.len());
         for pkg_opt in target_pkgs {
             if listing
@@ -4970,14 +5028,8 @@ impl NonRustSubExecutor {
             {
                 continue;
             }
-            let spec = session
-                .spec_for(
-                    &self.step_name,
-                    non_rust_kind(runner, pkg_opt.clone()),
-                    suite,
-                    Some(nextest_profile),
-                )
-                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
+            let spec =
+                self.non_rust_l2_spec(session, runner, pkg_opt.clone(), suite, nextest_profile);
             let pkg_slug = pkg_opt.as_deref().unwrap_or("unowned").replace('/', "_");
             let filter_dir = self
                 .parent

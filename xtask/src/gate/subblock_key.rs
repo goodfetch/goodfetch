@@ -40,11 +40,11 @@ use crate::affected::{self, Job, RepoPath, WorkspaceMembers, strip_runner_prefix
 use crate::git;
 use crate::runners::Runner;
 
-/// Domain prefix for Level 1/2 sub-block content keys (`goodfetch-subblock-v1`).
-const CONTENT_KEY_DOMAIN: &[u8] = b"goodfetch-subblock-v1\n";
+/// Domain prefix for Level 1/2 sub-block content keys (`goodfetch-subblock-v2`).
+const CONTENT_KEY_DOMAIN: &[u8] = b"goodfetch-subblock-v2\n";
 
 /// Shared test harness and runtime inputs hashed into every sub-block key.
-const SHARED_HARNESS_INPUTS: [&str; 20] = [
+const SHARED_HARNESS_INPUTS: [&str; 23] = [
     ".config/nextest.toml",
     ".cargo",
     "rust-toolchain.toml",
@@ -55,6 +55,9 @@ const SHARED_HARNESS_INPUTS: [&str; 20] = [
     "ci/just/test.just",
     "ci/just/gate.just",
     "justfile",
+    "ci/pre-merge.sh",
+    "ci/keep-going.sh",
+    "ci/os-services.sh",
     "ci/nextest-skips.sh",
     "ci/quick-nextest.sh",
     "ci/insta-nextest-wrapper.sh",
@@ -69,7 +72,7 @@ const SHARED_HARNESS_INPUTS: [&str; 20] = [
 
 /// Runner-affecting `xtask` files and module folders hashed into every
 /// sub-block key (sub-blocks owning `xtask` additionally hash all of `xtask/`).
-const XTASK_RUNNER_INPUTS: [&str; 17] = [
+const XTASK_RUNNER_INPUTS: [&str; 26] = [
     "xtask/Cargo.toml",
     "xtask/src/quarantine.rs",
     "xtask/src/quarantine",
@@ -87,6 +90,15 @@ const XTASK_RUNNER_INPUTS: [&str; 17] = [
     "xtask/src/runners",
     "xtask/src/known_failures.rs",
     "xtask/src/known_failures",
+    "xtask/src/junit.rs",
+    "xtask/src/junit",
+    "xtask/src/gate/subblock_key.rs",
+    "xtask/src/gate/subblock_cache.rs",
+    "xtask/src/gate/subblock_exec.rs",
+    "xtask/src/gate/journal.rs",
+    "xtask/src/gate/verdict.rs",
+    "xtask/src/gate/inventory.rs",
+    "xtask/src/gate/t3.rs",
 ];
 
 /// Core test-tools binary crates whose `built_from` closures are hashed into
@@ -5030,5 +5042,77 @@ edition = "2021"
             k1, k2,
             "stress:t2:vitest::unowned must invalidate when an unowned test file changes"
         );
+    }
+
+    #[test]
+    fn v2_content_key_domain_and_expanded_harness_inputs_invalidate_on_edits_not_t3_sched() {
+        assert_eq!(CONTENT_KEY_DOMAIN, b"goodfetch-subblock-v2\n");
+        let (dir, workspace, _head, _tree, _idx) = make_fixture_repo();
+        let root = dir.path();
+        write(root, "ci/pre-merge.sh", "#!/usr/bin/env bash\n# v1\n");
+        write(root, "xtask/src/junit.rs", "// junit v1\n");
+        write(root, "xtask/src/gate/verdict.rs", "// verdict v1\n");
+        write(root, "xtask/src/gate/t3_sched.rs", "// t3_sched v1\n");
+        let (h1, t1, idx1) = commit_all(root, "seed expanded harness inputs");
+        let empty = BTreeSet::new();
+        let spec = SubblockSpec {
+            step: "t2-suite".to_owned(),
+            kind: SubblockKind::Vitest {
+                package: Some("sdks/typescript/a".to_owned()),
+            },
+            suite: SubblockSuite::T2,
+            layer: Layer::Merge,
+            nextest_profile: Some("t2".to_owned()),
+            cargo_profile: Some("test".to_owned()),
+            vitest_t2_tags_filter: None,
+            pytest_t2_attached: false,
+            mcp_conformance_t2: false,
+            docs_samples_expected_products: None,
+            docs_axe_separate: None,
+            docs_links_separate: None,
+            docs_site_prebuilt: None,
+        };
+
+        let ctx1 = make_ctx(root, &h1, &t1, &idx1, &workspace, None, &empty);
+        let d1 = compute_subblock_key_detailed(&ctx1, &spec).unwrap();
+        assert!(
+            !d1.pinned_to_tree,
+            "vitest sub-block must not be pinned to HEAD^{{tree}}"
+        );
+        let k1 = d1.content_key;
+
+        // Editing unrelated T3 scheduler module must NOT churn sub-block keys.
+        write(root, "xtask/src/gate/t3_sched.rs", "// t3_sched v2\n");
+        let (h2, t2, idx2) = commit_all(root, "edit unrelated t3_sched");
+        let ctx2 = make_ctx(root, &h2, &t2, &idx2, &workspace, None, &empty);
+        assert_eq!(
+            k1,
+            compute_subblock_key(&ctx2, &spec).unwrap(),
+            "unrelated t3_sched edit must not change sub-block key"
+        );
+
+        // Editing newly registered shell wrapper, junit, and verdict modules MUST invalidate.
+        for (path, content) in [
+            ("ci/pre-merge.sh", "#!/usr/bin/env bash\n# v2\n"),
+            ("xtask/src/junit.rs", "// junit v2\n"),
+            ("xtask/src/gate/verdict.rs", "// verdict v2\n"),
+        ] {
+            write(root, path, content);
+            let (head_after, tree_after, index_after) = commit_all(root, &format!("edit {path}"));
+            let ctx_after = make_ctx(
+                root,
+                &head_after,
+                &tree_after,
+                &index_after,
+                &workspace,
+                None,
+                &empty,
+            );
+            let key_after = compute_subblock_key(&ctx_after, &spec).unwrap();
+            assert_ne!(
+                k1, key_after,
+                "editing registered harness input {path} must invalidate sub-block key"
+            );
+        }
     }
 }

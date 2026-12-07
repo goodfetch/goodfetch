@@ -24,6 +24,7 @@ use anyhow::{Context as _, Result, anyhow};
 
 use crate::check::{self, Finding};
 use crate::known_failures;
+use crate::quarantine;
 use crate::register::{MANIFEST, TESTING_FILE};
 
 /// Runs `git <args>` in `root` and answers its standard output, a byte that
@@ -196,10 +197,17 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
     let ratchet = known_failures::check_diff(base_known.as_deref(), head_known.as_deref());
     lowered.extend(ratchet.added);
 
+    let base_quarantine = file_at(root, &merge_base, quarantine::LIST)?;
+    let head_quarantine = file_at(root, head, quarantine::LIST)?;
+    let quarantine_ratchet =
+        quarantine::check_diff(base_quarantine.as_deref(), head_quarantine.as_deref());
+    lowered.extend(quarantine_ratchet.added);
+
     let trailers = Trailers::read(root, &format!("{merge_base}..{head}"))?;
     let (accepted, refused) = trailers.judge(lowered);
     let mut findings = trailers.invalid;
     findings.extend(ratchet.invalid);
+    findings.extend(quarantine_ratchet.invalid);
     findings.extend(refused);
     check::note(&accepted);
     Ok(check::report(&findings))

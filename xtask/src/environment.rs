@@ -59,6 +59,16 @@ impl TrackedBuildEnv {
     }
 }
 
+/// Whether `xtask counts --strace` / `--deep` fails closed when `strace` is
+/// absent on Linux (`GOODFETCH_COUNTS_REQUIRE_STRACE=1`, or Linux
+/// `quiet-window` T3 without `--allow-partial`; `X-09`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StraceRequirement {
+    #[default]
+    Optional,
+    RequiredOnLinux,
+}
+
 /// Gate resume and cache bypass flags read once from the process environment
 /// (`GOODFETCH_GATE_NO_RESUME`, `GOODFETCH_GATE_FULL`; ADR 0059, `#4374`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,6 +173,8 @@ pub(crate) struct Environment {
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
+    /// Strict `strace` enforcement policy for `xtask counts --strace` / `--deep` (`X-09`).
+    pub(crate) strace_requirement: StraceRequirement,
     /// The folders of `PATH`, where a tool a command runs is looked for.
     pub(crate) programs: Vec<PathBuf>,
 }
@@ -240,11 +252,21 @@ impl Environment {
                 full: variable("GOODFETCH_GATE_FULL").is_some_and(|value| !value.is_empty()),
             },
             tracked_build_env: TrackedBuildEnv::from_lookup(&variable),
-            target_pool_env: TargetPoolEnv::from_lookup(variable),
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
+            strace_requirement: if is_truthy_flag(
+                variable("GOODFETCH_COUNTS_REQUIRE_STRACE").as_deref(),
+            ) || (variable("GOODFETCH_T3_MODE")
+                .is_some_and(|value| value == "quiet-window")
+                && !is_truthy_flag(variable("GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL").as_deref()))
+            {
+                StraceRequirement::RequiredOnLinux
+            } else {
+                StraceRequirement::Optional
+            },
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())
                 .unwrap_or_default(),
+            target_pool_env: TargetPoolEnv::from_lookup(variable),
             goodfetch_variables: variables
                 .iter()
                 .map(|(name, _)| name)

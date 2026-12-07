@@ -25,14 +25,27 @@ use crate::common::workspace::Workspace;
 /// - Merge #102 (introduces deterministic regression: `state.txt = broken`)
 /// - Merge #103 (unrelated follow-up, still broken)
 ///
-/// Returns `(workspace, good_sha, culprit_merge_sha)`.
-fn synthetic_merge_history() -> (Workspace, String, String) {
+/// Returns `(workspace, records_dir, good_sha, culprit_merge_sha)` where
+/// `records_dir` sits outside `workspace` and already holds a canonical
+/// `record-green` entry recorded while `HEAD == good_sha` on a clean tree.
+fn synthetic_merge_history() -> (Workspace, tempfile::TempDir, String, String) {
     let workspace = repository();
     workspace.git(&["switch", "--quiet", "main"]);
     workspace.write("state.txt", b"ok\n");
     workspace.git(&["add", "state.txt"]);
     workspace.git(&["commit", "--quiet", "-m", "baseline green T3"]);
     let good_sha = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let records_dir = tempfile::tempdir().unwrap();
+    let record_out = workspace.xtask(&[
+        "gate",
+        "t3",
+        "record-green",
+        "--records",
+        records_dir.path().to_str().unwrap(),
+        "--commit",
+        &good_sha,
+    ]);
+    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
 
     // Helper: create a side branch with 1 commit, then merge --no-ff onto main.
     let merge_pr = |ws: &Workspace, branch: &str, file: &str, content: &[u8], pr: u64| -> String {
@@ -56,24 +69,13 @@ fn synthetic_merge_history() -> (Workspace, String, String) {
     let merge_102 = merge_pr(&workspace, "pr-102", "state.txt", b"broken\n", 102);
     let _merge_103 = merge_pr(&workspace, "pr-103", "unrelated-b.txt", b"b\n", 103);
 
-    (workspace, good_sha, merge_102)
+    (workspace, records_dir, good_sha, merge_102)
 }
 
 #[test]
 fn nondeterministic_fixture_is_classified_flaky_files_issue_and_skips_bisect() {
-    let (workspace, good_sha, _culprit) = synthetic_merge_history();
-    let records = workspace.path().join("gate-records");
-    std::fs::create_dir_all(&records).unwrap();
-    let record_out = workspace.xtask(&[
-        "gate",
-        "t3",
-        "record-green",
-        "--records",
-        records.to_str().unwrap(),
-        "--commit",
-        &good_sha,
-    ]);
-    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+    let (workspace, records_dir, _good_sha, _culprit) = synthetic_merge_history();
+    let records = records_dir.path();
 
     let github = GitHub::serving(&[
         (
@@ -128,22 +130,12 @@ fn nondeterministic_fixture_is_classified_flaky_files_issue_and_skips_bisect() {
 
 #[test]
 fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() {
-    let (workspace, good_sha, _culprit) = synthetic_merge_history();
-    let records = workspace.path().join("gate-records");
-    std::fs::create_dir_all(&records).unwrap();
-    let record_out = workspace.xtask(&[
-        "gate",
-        "t3",
-        "record-green",
-        "--records",
-        records.to_str().unwrap(),
-        "--commit",
-        &good_sha,
-    ]);
-    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+    let (workspace, records_dir, _good_sha, _culprit) = synthetic_merge_history();
+    let records = records_dir.path();
 
     // Every replay passes -> must classify as `not-reproduced`, NOT `flaky`,
-    // and must emit no quarantine-triage command or flaky-test issue.
+    // emit no flaky-test issue and leave quarantine.toml untouched, while
+    // populating a ready-to-run manual quarantine-triage hint (`X-23`, #4527).
     let phase_env_path = workspace.path().join("phase-env.json");
     std::fs::write(&phase_env_path, r#"{"order_seed": 123456789}"#).unwrap();
     let seed_probe = "test \"$GOODFETCH_FLAKE_CHECK_ITERATION\" != 1 || test \"$GOODFETCH_ORDER_SEED\" = 123456789";
@@ -169,8 +161,16 @@ fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() 
     assert_eq!(report["bisect_skipped"], true);
     assert_eq!(report["passed"], 5);
     assert_eq!(report["failed"], 0);
-    assert!(report["quarantine_command"].is_null());
+    assert_eq!(
+        report["quarantine_command"],
+        "just quarantine-triage nextest \"goodfetch-engine::it env_only::passes_isolated\" <flaky-test-issue-number> --evidence \"failed in T3, 5/5 passed in isolated replay\" --write"
+    );
     assert!(report["flaky_issue_action"].is_null());
+    assert!(report["mandatory_action"].is_null());
+    assert!(
+        !workspace.path().join("quarantine.toml").exists(),
+        "NotReproduced must never mutate quarantine.toml automatically"
+    );
     assert!(
         report["note"]
             .as_str()
@@ -180,20 +180,85 @@ fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() 
 }
 
 #[test]
+fn not_reproduced_surfaces_mandatory_action_when_results_store_has_same_tree_flake() {
+    let (workspace, records_dir, _good_sha, _culprit) = synthetic_merge_history();
+    let records = records_dir.path();
+
+    // Seed local results store with both a pass and a fail on the same tree.
+    let results_store = workspace.path().join("results-store");
+    let junit_pass = workspace.path().join("junit-pass/nextest.xml");
+    let junit_fail = workspace.path().join("junit-fail/nextest.xml");
+    std::fs::create_dir_all(junit_pass.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(junit_fail.parent().unwrap()).unwrap();
+    std::fs::write(
+        &junit_pass,
+        "<testsuites tests=\"1\" failures=\"0\"><testsuite name=\"goodfetch-engine::it\"><testcase name=\"env_only::passes_isolated\" time=\"0.01\"/></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &junit_fail,
+        "<testsuites tests=\"1\" failures=\"1\"><testsuite name=\"goodfetch-engine::it\"><testcase name=\"env_only::passes_isolated\" time=\"0.01\"><failure message=\"boom\"/></testcase></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    for (status, junit) in [("pass", &junit_pass), ("fail", &junit_fail)] {
+        let ingest = workspace.xtask(&[
+            "results",
+            "ingest",
+            "--local",
+            "--store",
+            results_store.to_str().unwrap(),
+            "--form",
+            "t3",
+            "--status",
+            status,
+            "--junit",
+            junit.to_str().unwrap(),
+        ]);
+        assert_eq!(ingest.code, 0, "ingest {status} failed: {}", ingest.stderr);
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "t3-triage",
+            "--runner",
+            "nextest",
+            "--test",
+            "goodfetch-engine::it env_only::passes_isolated",
+            "--records",
+            records.to_str().unwrap(),
+            "--test-command",
+            "true",
+            "--local-only",
+            "--json",
+        ])
+        .env("GOODFETCH_RESULTS_DIR", &results_store)
+        .current_dir(workspace.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON report for historical flake");
+    assert_eq!(report["outcome"], "not-reproduced");
+    assert_eq!(report["bisect_skipped"], true);
+    assert_eq!(report["passed"], 5);
+    assert_eq!(report["failed"], 0);
+    assert_eq!(
+        report["quarantine_command"],
+        "just quarantine-triage nextest \"goodfetch-engine::it env_only::passes_isolated\" <flaky-test-issue-number> --evidence \"failed in T3, 5/5 passed in isolated replay\" --write"
+    );
+    assert_eq!(report["mandatory_action"], "manual-quarantine-triage");
+    assert!(report["flaky_issue_action"].is_null());
+}
+
+#[test]
 fn deterministic_regression_bisects_to_exact_introducing_first_parent_merge_commit() {
-    let (workspace, good_sha, culprit_sha) = synthetic_merge_history();
-    let records = workspace.path().join("gate-records");
-    std::fs::create_dir_all(&records).unwrap();
-    let record_out = workspace.xtask(&[
-        "gate",
-        "t3",
-        "record-green",
-        "--records",
-        records.to_str().unwrap(),
-        "--commit",
-        &good_sha,
-    ]);
-    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+    let (workspace, records_dir, _good_sha, culprit_sha) = synthetic_merge_history();
+    let records = records_dir.path();
 
     // Deterministic single-test probe: passes iff `state.txt` equals `ok`.
     let deterministic_probe = "test \"$(cat state.txt)\" = ok";
@@ -549,14 +614,20 @@ fn t3_run_script_dry_run_honors_no_resume_flag_and_env() {
 
     let run = |extra_args: &[&str], env_no_resume: Option<&str>| {
         let mut cmd = Command::new(&script);
-        cmd.args(["--dry-run", "--allow-non-main", "--records"])
-            .arg(&records)
-            .args(extra_args)
-            .current_dir(repo_root)
-            .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
-            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-            .env_remove("GOODFETCH_GATE_NO_RESUME");
+        cmd.args([
+            "--dry-run",
+            "--allow-non-main",
+            "--stress-base",
+            "HEAD~1",
+            "--records",
+        ])
+        .arg(&records)
+        .args(extra_args)
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .env_remove("GOODFETCH_GATE_NO_RESUME");
         if let Some(val) = env_no_resume {
             cmd.env("GOODFETCH_GATE_NO_RESUME", val);
         }
@@ -772,6 +843,194 @@ fn t3_verify_conformance_checks_phases_1_2_junits_and_case_logs() {
     .unwrap();
     let red = ws.xtask(&verify_args);
     assert_ne!(red.code, 0, "failed case-log check must fail verification");
+}
+
+#[test]
+fn t3_verify_conformance_rejects_skipped_rust_conformance_tests_and_all_skipped_buckets() {
+    let ws = Workspace::from_fixture("empty");
+    seed_conformance_verify_fixture(&ws);
+
+    let verify_args = [
+        "gate",
+        "t3",
+        "verify-conformance",
+        "--listings",
+        "target/t3-listings",
+        "--junit",
+        "target/t3-junit/nextest-t3",
+        "--junit",
+        "target/t3-junit/ts-python",
+        "--case-logs",
+        "target/case-logs",
+        "--require-case-logs",
+    ];
+
+    // Control #6a (X-08): a Rust conformance bucket containing only Skipped tests
+    // must emit `skipped-conformance-test` AND fail bucket satisfaction (`missing-conformance-suite`).
+    std::fs::write(
+        ws.path().join("target/t3-junit/nextest-t3/nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"5\" failures=\"0\">\n",
+            "  <testsuite name=\"goodfetch-conformance::it\"><testcase name=\"gate::skipped_only\" time=\"0.01\"><skipped/></testcase></testsuite>\n",
+            "  <testsuite name=\"goodfetch-mcp\"><testcase name=\"revisions::ok\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie::it\"><testcase name=\"client_conformance::hello\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-foxhound::it\"><testcase name=\"client_conformance::crawl\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie-client::it\"><testcase name=\"start::connects\" time=\"0.01\"/></testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let all_skipped = ws.xtask(&verify_args);
+    assert_ne!(
+        all_skipped.code, 0,
+        "all-skipped Rust conformance bucket must fail:\nstdout:\n{}\nstderr:\n{}",
+        all_skipped.stdout, all_skipped.stderr
+    );
+    let combined = format!("{}\n{}", all_skipped.stdout, all_skipped.stderr);
+    assert!(
+        combined.contains("skipped-conformance-test")
+            && combined.contains("goodfetch-conformance::it gate::skipped_only"),
+        "expected skipped-conformance-test finding:\n{combined}"
+    );
+    assert!(
+        combined.contains("missing-conformance-suite")
+            && combined.contains("goodfetch-conformance::it"),
+        "expected missing-conformance-suite finding when zero tests passed:\n{combined}"
+    );
+    assert!(
+        all_skipped.stdout.contains("verified_conformance_tests=8"),
+        "skipped test must not count toward verified_conformance_tests:\n{}",
+        all_skipped.stdout
+    );
+
+    // Even when a bucket also has a passing test, any skipped Rust conformance test
+    // still produces a `skipped-conformance-test` finding and fails verification.
+    std::fs::write(
+        ws.path().join("target/t3-junit/nextest-t3/nextest-t3.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"6\" failures=\"0\">\n",
+            "  <testsuite name=\"goodfetch-conformance::it\">\n",
+            "    <testcase name=\"gate::passes\" time=\"0.01\"/>\n",
+            "    <testcase name=\"gate::skipped_sibling\" time=\"0.01\"><skipped/></testcase>\n",
+            "  </testsuite>\n",
+            "  <testsuite name=\"goodfetch-mcp\"><testcase name=\"revisions::ok\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie::it\"><testcase name=\"client_conformance::hello\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-foxhound::it\"><testcase name=\"client_conformance::crawl\" time=\"0.01\"/></testsuite>\n",
+            "  <testsuite name=\"goodfetch-collie-client::it\"><testcase name=\"start::connects\" time=\"0.01\"/></testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let partial_skipped = ws.xtask(&verify_args);
+    assert_ne!(
+        partial_skipped.code, 0,
+        "skipped Rust conformance test alongside a passing test must fail:\nstdout:\n{}\nstderr:\n{}",
+        partial_skipped.stdout, partial_skipped.stderr
+    );
+    let partial_combined = format!("{}\n{}", partial_skipped.stdout, partial_skipped.stderr);
+    assert!(
+        partial_combined.contains("skipped-conformance-test")
+            && partial_combined.contains("goodfetch-conformance::it gate::skipped_sibling"),
+        "expected skipped-conformance-test finding:\n{partial_combined}"
+    );
+    assert!(
+        !partial_combined.contains("missing-conformance-suite"),
+        "bucket with a passing test should not emit missing-conformance-suite:\n{partial_combined}"
+    );
+}
+
+#[test]
+fn t3_verify_conformance_requires_exact_vitest_id_and_preserves_quarantine_lookup() {
+    let ws = Workspace::from_fixture("empty");
+    seed_conformance_verify_fixture(&ws);
+
+    let verify_args = [
+        "gate",
+        "t3",
+        "verify-conformance",
+        "--listings",
+        "target/t3-listings",
+        "--junit",
+        "target/t3-junit/nextest-t3",
+        "--junit",
+        "target/t3-junit/ts-python",
+        "--case-logs",
+        "target/case-logs",
+        "--require-case-logs",
+    ];
+
+    // Control #6b (X-08): missing required Vitest conformance test fails with
+    // `missing-conformance-test` even when a passing test with the identical
+    // bare title exists in another Vitest file, and empty classnames never match.
+    std::fs::write(
+        ws.path().join("target/t3-junit/ts-python/vitest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"2\" failures=\"0\">\n",
+            "  <testsuite name=\"sdks/typescript/other/tests/unrelated.test.ts\">\n",
+            "    <testcase classname=\"sdks/typescript/other/tests/unrelated.test.ts\" name=\"MCP conformance &gt; checks protocol\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "  <testsuite name=\"sdks/typescript/collie/tests/start.test.ts\">\n",
+            "    <testcase classname=\"\" name=\"Client SDK &gt; starts engine\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let red = ws.xtask(&verify_args);
+    assert_ne!(
+        red.code, 0,
+        "bare-name collision and empty classname must fail verify-conformance:\nstdout:\n{}\nstderr:\n{}",
+        red.stdout, red.stderr
+    );
+    let combined = format!("{}\n{}", red.stdout, red.stderr);
+    assert!(
+        combined.contains("missing-conformance-test")
+            && combined.contains(
+                "conformance/mcp/tests/conformance.test.ts > MCP conformance > checks protocol"
+            ),
+        "expected missing-conformance-test for bare-name collision:\n{combined}"
+    );
+    assert!(
+        combined
+            .contains("sdks/typescript/collie/tests/start.test.ts > Client SDK > starts engine"),
+        "expected missing-conformance-test for empty classname:\n{combined}"
+    );
+
+    // Existing quarantine.toml compatibility: bare Vitest title in quarantine.toml
+    // still exempts the quarantined conformance test while non-quarantined normalized
+    // paths (e.g. leading `./` or Windows backslashes) match cleanly.
+    std::fs::write(
+        ws.path().join("quarantine.toml"),
+        concat!(
+            "[[test]]\n",
+            "runner = \"vitest\"\n",
+            "id = \"MCP conformance > checks protocol\"\n",
+            "issue = 9999\n",
+            "date = 2026-12-07\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("target/t3-junit/ts-python/vitest.xml"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"1\" failures=\"0\">\n",
+            "  <testsuite name=\"sdks/typescript/collie/tests/start.test.ts\">\n",
+            "    <testcase classname=\"./sdks\\typescript\\collie\\tests\\start.test.ts\" name=\"Client SDK &gt; starts engine\" time=\"0.01\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+    let ok = ws.xtask(&verify_args);
+    assert_eq!(
+        ok.code, 0,
+        "quarantined bare Vitest title and normalized classname should pass:\nstdout:\n{}\nstderr:\n{}",
+        ok.stdout, ok.stderr
+    );
 }
 
 fn synthetic_multi_binary_xtask_workspace() -> (Workspace, String, String, String) {
@@ -1333,4 +1592,175 @@ exit 1"#,
     );
     assert_proof4_combined_assertions(&out.stdout, &out.stderr, &probe_log);
     assert_proof4_ingest_and_direct_unhandled(&ws, &junit_root);
+}
+
+fn write_sample_fuzz_receipt(junit_root: &Path) {
+    let fuzz_dir = junit_root.join("fuzz-run");
+    std::fs::create_dir_all(&fuzz_dir).unwrap();
+    std::fs::write(
+        fuzz_dir.join("fuzz-receipt.json"),
+        r#"{
+  "schema_version": 1,
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "deep",
+  "stage": "run",
+  "status": "fail",
+  "targets_expected": 33,
+  "targets_with_receipt": 33,
+  "failures": [
+    {
+      "target_key": "crates_goodfetch-page_fuzz__stream_differential",
+      "crate_dir": "crates/goodfetch-page/fuzz",
+      "target_name": "stream_differential",
+      "failure_class": "crash",
+      "exit_status": 77,
+      "artifact_path": "/var/fuzz/crashes/stream_differential/crash-deadbeef",
+      "replay_command": "cargo +nightly fuzz run --fuzz-dir crates/goodfetch-page/fuzz stream_differential /var/fuzz/crashes/stream_differential/crash-deadbeef",
+      "log_path": "/var/fuzz/logs/stream_differential.log"
+    }
+  ]
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn triage_from_junit_ingests_fuzz_failure_receipt_alone_and_alongside_junit() {
+    let ws = Workspace::from_fixture("empty");
+    let junit_root = ws.path().join("target/t3-junit-fuzz");
+    write_sample_fuzz_receipt(&junit_root);
+
+    let probe_log = ws.path().join("fuzz-probe.log");
+    let probe = format!("echo invoked >>\"{}\"; exit 1", probe_log.display());
+
+    // 1) Fuzz receipt alone (zero JUnit XML files): must surface fuzz failure
+    //    in inventory + NonReplayable report without invoking any JUnit replay.
+    let alone = ws.xtask(&[
+        "triage-from-junit",
+        "--junit",
+        junit_root.to_str().unwrap(),
+        "--no-bisect",
+        "--local-only",
+        "--test-command",
+        &probe,
+    ]);
+    assert_eq!(alone.code, 0, "stderr: {}", alone.stderr);
+    for needle in [
+        "0 canonical failing test(s), 1 fuzz failure(s)",
+        "crates_goodfetch-page_fuzz__stream_differential",
+        "/var/fuzz/crashes/stream_differential/crash-deadbeef",
+        "cargo +nightly fuzz run --fuzz-dir crates/goodfetch-page/fuzz stream_differential",
+        "T3 triage (fuzz) crates_goodfetch-page_fuzz__stream_differential: 0/0 passed, 0/0 failed [outcome=NonReplayable]",
+    ] {
+        assert!(
+            alone.stdout.contains(needle),
+            "missing `{needle}` in fuzz-only triage output:\n{}",
+            alone.stdout
+        );
+    }
+    assert!(
+        !probe_log.exists(),
+        "fuzz failure must never invoke JUnit replay probe"
+    );
+
+    // 2) Fuzz receipt alongside a JUnit XML failure: both appear in inventory,
+    //    only the JUnit failure invokes replay.
+    let nextest_dir = junit_root.join("nextest-t3");
+    std::fs::create_dir_all(&nextest_dir).unwrap();
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        "<testsuites tests=\"1\" failures=\"1\"><testsuite name=\"goodfetch-engine::it\"><testcase name=\"parser::regression\" time=\"0.01\"><failure message=\"boom\">trace</failure></testcase></testsuite></testsuites>\n",
+    )
+    .unwrap();
+    let combined = ws.xtask(&[
+        "triage-from-junit",
+        "--junit",
+        junit_root.to_str().unwrap(),
+        "--no-bisect",
+        "--local-only",
+        "--test-command",
+        &probe,
+    ]);
+    assert_eq!(combined.code, 0, "stderr: {}", combined.stderr);
+    assert!(
+        combined
+            .stdout
+            .contains("1 canonical failing test(s), 1 fuzz failure(s)")
+            && combined
+                .stdout
+                .contains("goodfetch-engine::it parser::regression")
+            && combined
+                .stdout
+                .contains("crates_goodfetch-page_fuzz__stream_differential"),
+        "expected combined JUnit + fuzz inventory:\n{}",
+        combined.stdout
+    );
+    let log_lines: Vec<String> = std::fs::read_to_string(&probe_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        log_lines.len(),
+        5,
+        "only the 1 JUnit failure should run 5x replay, never the fuzz failure: {log_lines:?}"
+    );
+}
+
+#[test]
+fn bisect_unavailable_and_debt_status_emit_actionable_null_anchor_guidance() {
+    let ws = repository();
+    let records = ws.path().join("gate-records");
+    std::fs::create_dir_all(&records).unwrap();
+    let junit_root = ws.path().join("target/t3-junit-null-anchor");
+    let nextest_dir = junit_root.join("nextest-t3");
+    std::fs::create_dir_all(&nextest_dir).unwrap();
+    std::fs::write(
+        nextest_dir.join("nextest-t3.xml"),
+        concat!(
+            "<testsuites tests=\"1\" failures=\"1\">\n",
+            "  <testsuite name=\"goodfetch-engine::it\">\n",
+            "    <testcase name=\"parser::null_anchor\" time=\"0.01\">\n",
+            "      <failure message=\"boom\">trace</failure>\n",
+            "    </testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        ),
+    )
+    .unwrap();
+
+    // `triage-from-junit` with bisect enabled (no `--no-bisect`) when
+    // `last_green_commit` is null must emit explicit `BisectUnavailable`
+    // guidance naming `--good <sha>` and `t3-state.json`.
+    let out = ws.xtask(&[
+        "triage-from-junit",
+        "--junit",
+        junit_root.to_str().unwrap(),
+        "--records",
+        records.to_str().unwrap(),
+        "--local-only",
+        "--test-command",
+        "exit 1",
+    ]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stdout.contains("[outcome=BisectUnavailable]")
+            && out.stdout.contains("--good <sha>")
+            && out.stdout.contains("t3-state.json")
+            && out.stdout.contains("quiet-window"),
+        "expected actionable BisectUnavailable guidance:\n{}",
+        out.stdout
+    );
+
+    // `xtask gate t3 debt` with null `last_green_commit` prints the same guidance.
+    let debt = ws.xtask(&["gate", "t3", "debt", "--records", records.to_str().unwrap()]);
+    assert_eq!(debt.code, 0, "stderr: {}", debt.stderr);
+    assert!(
+        debt.stdout.contains("BisectUnavailable")
+            && debt.stdout.contains("--good <sha>")
+            && debt.stdout.contains("t3-state.json"),
+        "expected actionable null-anchor guidance in debt status:\n{}",
+        debt.stdout
+    );
 }

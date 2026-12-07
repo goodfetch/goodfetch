@@ -315,6 +315,9 @@ pub(crate) struct GcReport {
     pub(crate) remaining_dirs: usize,
     pub(crate) remaining_bytes: u64,
     pub(crate) compacted_entries: Option<usize>,
+    pub(crate) compacted_docs_axe_entries: Option<usize>,
+    pub(crate) evicted_journal_dirs: usize,
+    pub(crate) journal_freed_bytes: u64,
 }
 
 /// CLI arguments for `xtask gate cache-gc`.
@@ -362,13 +365,15 @@ pub(crate) fn run_gc(arguments: &GcArguments, environment: &Environment) -> Resu
         },
     )?;
     output::line(&format!(
-        "evicted_dirs={} evicted_expired={} evicted_over_quota={} freed_bytes={} remaining_dirs={} remaining_bytes={}",
+        "evicted_dirs={} evicted_expired={} evicted_over_quota={} freed_bytes={} remaining_dirs={} remaining_bytes={} evicted_journal_dirs={} journal_freed_bytes={}",
         report.evicted_dirs,
         report.evicted_expired,
         report.evicted_over_quota,
         report.freed_bytes,
         report.remaining_dirs,
         report.remaining_bytes,
+        report.evicted_journal_dirs,
+        report.journal_freed_bytes,
     ));
     Ok(ExitCode::SUCCESS)
 }
@@ -848,6 +853,20 @@ impl SubblockStore {
             )?);
         }
 
+        // Compact `records/docs-axe.tsv` under its companion exclusive lock
+        // (fail-closed on tamper, pruning expired > MAX_AGE and superseded
+        // entries via atomic write-and-rename, `X-37`, `#4530`).
+        if let Some(k) = key {
+            report.compacted_docs_axe_entries =
+                super::docs_axe::compact_ledger(&self.records, k, options.now)?;
+        }
+
+        // Prune expired Level 2 journal commit directories while leaving
+        // `<records>/resume-audit.tsv` strictly untouched (`X-36` x `R-9a`).
+        let journal_gc = super::journal::gc_journals(&self.records, options.now, max_age_secs)?;
+        report.evicted_journal_dirs = journal_gc.evicted_dirs;
+        report.journal_freed_bytes = journal_gc.freed_bytes;
+
         Ok(report)
     }
 }
@@ -1125,6 +1144,18 @@ fn verify_green_evidence(dir: &Path, manifest: &junit_manifest::EvidenceManifest
                     failed.test
                 );
             }
+            let suite_failed = junit::has_suite_level_failure(&text).with_context(|| {
+                format!(
+                    "checking suite-level failures in JUnit XML {}",
+                    full.display()
+                )
+            })?;
+            ensure!(
+                !suite_failed,
+                "refusing to cache evidence {}: JUnit {} declares suite-level failures or errors",
+                dir.display(),
+                full.display()
+            );
         }
     }
     Ok(())
@@ -1371,6 +1402,7 @@ fn validate_safe_rel_path(rel: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::gate::plan::MAX_AGE;
+    use rstest::rstest;
 
     const ORIGIN: &str = "1111111111111111111111111111111111111111";
     const TREE: &str = "2222222222222222222222222222222222222222";
@@ -2073,5 +2105,262 @@ crates/goodfetch-engine/tests/snapshots/b.snap\n"
             "original-content",
             "existing dest must be restored when staging rename fails"
         );
+    }
+
+    #[rstest]
+    #[case::failures(
+        "failures",
+        r#"<testsuites tests="0" failures="1" errors="0"><testsuite name="s" tests="0" failures="1" errors="0"/></testsuites>"#
+    )]
+    #[case::errors(
+        "errors",
+        r#"<testsuites tests="0" failures="0" errors="1"><testsuite name="s" tests="0" failures="0" errors="1"/></testsuites>"#
+    )]
+    fn verify_green_evidence_rejects_suite_level_failures_with_zero_cases_and_exit_zero(
+        #[case] label: &str,
+        #[case] xml: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SubblockStore::new(tmp.path().join("records"));
+        let key = test_key();
+        let ev_dir = tmp.path().join(format!("ev-{label}"));
+        std::fs::create_dir_all(&ev_dir).unwrap();
+        std::fs::write(ev_dir.join("pytest.xml"), xml).unwrap();
+        let manifest = junit_manifest::EvidenceManifest {
+            schema_version: junit_manifest::MANIFEST_SCHEMA_VERSION,
+            invocation_id: format!("inv-{label}"),
+            step: "t2-suite".to_owned(),
+            chunk: None,
+            exit_status: 0,
+            runners: vec![junit_manifest::RunnerEvidence {
+                runner: "pytest".to_owned(),
+                exit_status: 0,
+                junit_paths: vec!["pytest.xml".to_owned()],
+            }],
+            phases: Vec::new(),
+            non_test_failures: Vec::new(),
+        };
+        std::fs::write(
+            ev_dir.join(junit_manifest::MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = store
+            .record(
+                &key,
+                &RecordInput {
+                    step: "t2-suite",
+                    subblock_id: &SubblockId::parse("pytest:sdks/python/collie").unwrap(),
+                    content_key: &content_key('7'),
+                    host: HOST,
+                    origin: ORIGIN,
+                    tree: TREE,
+                    at: NOW,
+                    by: Layer::Merge,
+                    policy: SubblockCachePolicy::standard(Layer::Merge),
+                    evidence_dir: Some(&ev_dir),
+                    side_fragments: &SideFragments::default(),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("suite-level"),
+            "verify_green_evidence must refuse {label}-bearing empty suite, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn gc_prunes_expired_journal_dirs_removes_empty_host_dirs_and_preserves_resume_audit() {
+        use crate::gate::journal::{
+            AttemptOutcomeSource, AttemptSideFragments, JOURNALS_DIR, JournalKey, JournalRunner,
+            JournalStore, RESUME_AUDIT_FILE, RecordAttemptInput, ResumeAuditEntry,
+            append_resume_audit,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let records = tmp.path().join("records");
+        let store = SubblockStore::new(records.clone());
+        let jstore = JournalStore::new(records.clone());
+        let key = test_key();
+        let xml_path = tmp.path().join("ok.xml");
+        std::fs::write(
+            &xml_path,
+            r#"<testsuites tests="1" failures="0"><testsuite name="crate::it" tests="1" failures="0"><testcase classname="crate::it" name="ok" time="0.01"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+
+        let old_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fresh_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mk_id = |head, host, sub| {
+            JournalKey::new(head, host, "t2-suite", SubblockId::parse(sub).unwrap()).unwrap()
+        };
+        let old_id = mk_id(old_head, HOST, "nextest:crate-old");
+        let fresh_id = mk_id(fresh_head, HOST, "nextest:crate-fresh");
+        let other_old_id = mk_id(
+            old_head,
+            "other-host-fingerprint-0123456789",
+            "nextest:crate-other",
+        );
+
+        for (id, ckey, at) in [
+            (&old_id, content_key('1'), NOW - 49 * 3600),
+            (&fresh_id, content_key('2'), NOW - 10 * 3600),
+            (&other_old_id, content_key('3'), NOW - 60 * 3600),
+        ] {
+            let input = RecordAttemptInput {
+                id,
+                content_key: &ckey,
+                tree: TREE,
+                order_seed: None,
+                runner: JournalRunner::Nextest,
+                exit_status: 0,
+                interrupted: false,
+                source: AttemptOutcomeSource::JunitFile(&xml_path),
+                side_fragments: AttemptSideFragments::default(),
+                at,
+            };
+            jstore.record_attempt(&key, &input).unwrap();
+        }
+
+        append_resume_audit(
+            &records,
+            &key,
+            &[ResumeAuditEntry {
+                head: old_head.to_owned(),
+                host: HOST.to_owned(),
+                step: "t2-suite".to_owned(),
+                subblock_id: "nextest:crate-old".to_owned(),
+                runner: JournalRunner::Nextest,
+                test_id: "crate::it ok".to_owned(),
+                content_key: content_key('1').as_str().to_owned(),
+                prev_attempt: 1,
+                curr_attempt: 2,
+                at: NOW - 72 * 3600,
+            }],
+        )
+        .unwrap();
+        let audit_before = std::fs::read_to_string(records.join(RESUME_AUDIT_FILE)).unwrap();
+
+        let opts = GcOptions {
+            max_age_hours: 48,
+            max_bytes: u64::MAX,
+            now: NOW,
+        };
+        let report = store.gc(Some(&key), opts).unwrap();
+        assert_eq!(report.evicted_journal_dirs, 2);
+        assert!(report.journal_freed_bytes > 0);
+        assert!(!jstore.journal_path(&old_id).parent().unwrap().exists());
+        assert!(jstore.journal_path(&fresh_id).is_file());
+        assert!(
+            !records
+                .join(JOURNALS_DIR)
+                .join(&other_old_id.host_tag)
+                .exists()
+        );
+        assert_eq!(
+            audit_before,
+            std::fs::read_to_string(records.join(RESUME_AUDIT_FILE)).unwrap(),
+            "resume-audit.tsv must never be truncated or deleted by 48h journal GC"
+        );
+    }
+
+    #[test]
+    fn gc_compacts_docs_axe_ledger_and_fails_closed_on_tampered_docs_axe_ledger() {
+        use crate::gate::docs_axe::{
+            LedgerEntry, PageEntry, SiteEntry, append_page_entries, append_site_entry, ledger_file,
+            read_ledger_entries, verify_signed_entry,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let records = tmp.path().join("records");
+        let store = SubblockStore::new(records.clone());
+        let key = test_key();
+
+        let expired_site = SiteEntry {
+            content_key: "1".repeat(64),
+            host: HOST.to_owned(),
+            origin: ORIGIN.to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - MAX_AGE - 10,
+            by: Layer::Merge,
+        };
+        let superseded_site = SiteEntry {
+            content_key: "2".repeat(64),
+            host: HOST.to_owned(),
+            origin: "3333333333333333333333333333333333333333".to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - 3600,
+            by: Layer::Merge,
+        };
+        let fresh_site = SiteEntry {
+            content_key: "2".repeat(64),
+            host: HOST.to_owned(),
+            origin: "3333333333333333333333333333333333333333".to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - 60,
+            by: Layer::Merge,
+        };
+        let expired_page = PageEntry {
+            page_id: "/collie/expired".to_owned(),
+            audit_key: "4".repeat(64),
+            host: HOST.to_owned(),
+            origin: ORIGIN.to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - MAX_AGE - 5,
+            by: Layer::Merge,
+        };
+        let fresh_page = PageEntry {
+            page_id: "/collie/fresh".to_owned(),
+            audit_key: "5".repeat(64),
+            host: HOST.to_owned(),
+            origin: ORIGIN.to_owned(),
+            tree: TREE.to_owned(),
+            at: NOW - 120,
+            by: Layer::Merge,
+        };
+
+        append_site_entry(&records, &expired_site, &key).unwrap();
+        append_site_entry(&records, &superseded_site, &key).unwrap();
+        append_site_entry(&records, &fresh_site, &key).unwrap();
+        append_page_entries(&records, &[expired_page, fresh_page.clone()], &key).unwrap();
+
+        let report = store
+            .gc(
+                Some(&key),
+                GcOptions {
+                    max_age_hours: 48,
+                    max_bytes: u64::MAX,
+                    now: NOW,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.compacted_docs_axe_entries, Some(2));
+        let remaining = read_ledger_entries(&records, &key).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&LedgerEntry::Site(fresh_site.clone())));
+        assert!(remaining.contains(&LedgerEntry::Page(fresh_page)));
+        verify_signed_entry(&records, &key, &fresh_site, NOW).unwrap();
+
+        // Tamper docs-axe.tsv: cache-gc must fail closed and leave file intact.
+        let axe_path = ledger_file(&records);
+        let mut tampered = std::fs::read_to_string(&axe_path).unwrap();
+        tampered.push_str("tampered\tdocs-axe\n");
+        std::fs::write(&axe_path, &tampered).unwrap();
+
+        let err = store
+            .gc(
+                Some(&key),
+                GcOptions {
+                    max_age_hours: 48,
+                    max_bytes: u64::MAX,
+                    now: NOW,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("docs-axe.tsv"),
+            "cache-gc must fail closed on tampered docs-axe.tsv, got: {err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&axe_path).unwrap(), tampered);
     }
 }

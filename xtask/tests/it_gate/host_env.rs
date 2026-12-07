@@ -462,3 +462,109 @@ printf 'FINAL_SOFT=%s\n' "$_soft"
     assert!(out.contains("FINAL_SOFT=131072\n"), "{out}");
     assert!(err.is_empty(), "unexpected warning: {err}");
 }
+
+fn run_narrowing_guard(extra_env: &[(&str, &str)]) -> String {
+    let gate_host = repo_root().join("ci/gate-host.sh");
+    let mut cmd = Command::new("bash");
+    cmd.args([
+        "-euo",
+        "pipefail",
+        "-c",
+        &format!(
+            "source '{}'\ngate_find_narrowing_variables\n",
+            gate_host.display()
+        ),
+    ])
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    for &(key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn nextest_no_pager_is_allowed_by_narrowing_guard_and_excluded_from_host_fingerprint() {
+    let gate_vars = repo_root().join("ci/gate-variables.sh");
+
+    // 1. Narrowing guard permits `NEXTEST_NO_PAGER=1` while still rejecting `NEXTEST_FILTER`.
+    assert_eq!(
+        run_narrowing_guard(&[("NEXTEST_NO_PAGER", "1")]),
+        "",
+        "NEXTEST_NO_PAGER must be permitted by gate_find_narrowing_variables"
+    );
+    assert_eq!(
+        run_narrowing_guard(&[
+            ("NEXTEST_NO_PAGER", "1"),
+            ("NEXTEST_FILTER", "test(only_one)")
+        ]),
+        "NEXTEST_FILTER",
+        "NEXTEST_FILTER must remain rejected alongside NEXTEST_NO_PAGER"
+    );
+
+    // 2. `ci/gate-variables.sh` and `xtask gate plan` produce identical host fingerprints
+    //    whether `NEXTEST_NO_PAGER` is unset or set to `1`.
+    let run_vars = |with_no_pager: bool| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&gate_vars)
+            .current_dir(repo_root())
+            .env_remove("NEXTEST_NO_PAGER");
+        if with_no_pager {
+            cmd.env("NEXTEST_NO_PAGER", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(
+        run_vars(false),
+        run_vars(true),
+        "ci/gate-variables.sh must exclude NEXTEST_NO_PAGER"
+    );
+
+    let workspace = crate::affected::repository();
+    let records_dir = tempfile::tempdir().unwrap();
+    let records = records_dir.path().join("gate-runs");
+    let target = records_dir.path().join("target");
+    let plan_host_tag = |env_arg: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args([
+                "gate",
+                "plan",
+                "--records",
+                &records.to_string_lossy(),
+                "--now",
+                "1800000000",
+                "--target-dir",
+                &target.to_string_lossy(),
+                "--environment",
+                env_arg,
+                "--form",
+                "quick",
+            ])
+            .current_dir(workspace.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("host.tag="))
+            .expect("host.tag line")
+            .to_owned()
+    };
+    assert_eq!(
+        plan_host_tag("CI="),
+        plan_host_tag("CI=\nNEXTEST_NO_PAGER=1"),
+        "host fingerprint must match with and without NEXTEST_NO_PAGER=1"
+    );
+}

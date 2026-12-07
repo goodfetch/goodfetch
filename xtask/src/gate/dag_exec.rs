@@ -764,15 +764,7 @@ impl ProcessStepExecutor {
                 let _ = std::fs::remove_dir_all(target.join("t2-metadata"));
                 let _ = std::fs::remove_dir_all(target.join("docs-samples-counts"));
                 let _ = std::fs::remove_file(target.join("nextest/t2/junit.xml"));
-                for xml in sorted_xml_files(&target.join("junit")) {
-                    if matches!(
-                        xml.file_name().and_then(|name| name.to_str()),
-                        Some("playwright-docs-axe.xml" | "playwright-docs-links.xml")
-                    ) {
-                        continue;
-                    }
-                    let _ = std::fs::remove_file(xml);
-                }
+                clear_non_rust_junit_dir(&target.join("junit"));
                 let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
             }
             "docs-site-links" => {
@@ -1666,6 +1658,7 @@ impl ProcessStepExecutor {
             match session.plan_l2_rustdoc(step_name, suite, nextest_profile, krate) {
                 Ok(L2Plan::Complete {
                     l1_promotion_allowed,
+                    earliest_at,
                     ..
                 }) => {
                     self.emit_line(
@@ -1676,6 +1669,11 @@ impl ProcessStepExecutor {
                     );
                     if l1_promotion_allowed {
                         l1_state.ran_rustdoc_crates.push(krate.clone());
+                        l1_state
+                            .reused_rustdoc_ats
+                            .entry(krate.clone())
+                            .and_modify(|ts| *ts = (*ts).min(earliest_at))
+                            .or_insert(earliest_at);
                     }
                 }
                 Ok(L2Plan::Resume(plan)) => {
@@ -1726,6 +1724,7 @@ impl ProcessStepExecutor {
         };
         let mut crate_failed = false;
         let mut l1_allowed = true;
+        let mut earliest_at: Option<u64> = None;
         for (idx, extra) in invocations.iter().enumerate() {
             if self.interrupted() {
                 break;
@@ -1761,9 +1760,11 @@ impl ProcessStepExecutor {
                     interrupted,
                     SubblockSession::current_unix_secs(),
                 )
-                && !rep.l1_promotion_allowed
             {
-                l1_allowed = false;
+                earliest_at = Some(earliest_at.map_or(rep.earliest_at, |t| t.min(rep.earliest_at)));
+                if !rep.l1_promotion_allowed {
+                    l1_allowed = false;
+                }
             }
             if interrupted {
                 return Ok(true);
@@ -1792,6 +1793,13 @@ impl ProcessStepExecutor {
         }
         if !crate_failed && l1_allowed {
             l1_state.ran_rustdoc_crates.push(krate.to_owned());
+            if let Some(at) = earliest_at {
+                l1_state
+                    .reused_rustdoc_ats
+                    .entry(krate.to_owned())
+                    .and_modify(|ts| *ts = (*ts).min(at))
+                    .or_insert(at);
+            }
         }
         Ok(true)
     }
@@ -2298,6 +2306,7 @@ impl ProcessStepExecutor {
                 only_binaries: BTreeMap::new(),
                 ev_dir: ev_rel,
                 refs_file: refs_out,
+                reused_at: Some(merge_report.earliest_at),
             });
         }
         Ok(())
@@ -2564,6 +2573,7 @@ impl ProcessStepExecutor {
                 only_binaries: BTreeMap::new(),
                 ev_dir: merged_ev_rel.clone(),
                 refs_file: refs_out,
+                reused_at: Some(merge_report.earliest_at),
             });
         }
         self.record_chunk_outcome(
@@ -3848,6 +3858,7 @@ impl ProcessStepExecutor {
                     only_binaries: BTreeMap::new(),
                     ev_dir: ev_rel,
                     refs_file: None,
+                    reused_at: None,
                 });
             }
         }
@@ -4034,6 +4045,7 @@ impl ProcessStepExecutor {
                 only_binaries,
                 ev_dir: chunk_ev_dir.to_owned(),
                 refs_file,
+                reused_at: None,
             });
         }
     }
@@ -4136,9 +4148,7 @@ impl ProcessStepExecutor {
         isolated_retry_budget: Arc<AtomicUsize>,
     ) -> Result<NonRustOutcome, FatalGateError> {
         let target = self.root.join("target");
-        for xml in sorted_xml_files(&target.join("junit")) {
-            let _ = std::fs::remove_file(xml);
-        }
+        clear_non_rust_junit_dir(&target.join("junit"));
         let _ = std::fs::remove_file(target.join("non-junit-failure.txt"));
 
         if scope.has_runners() && suite_name != "quick" && !tools_already_built {
@@ -4665,12 +4675,17 @@ struct RanNextestChunk {
     only_binaries: BTreeMap<String, BTreeSet<String>>,
     ev_dir: String,
     refs_file: Option<PathBuf>,
+    /// Earliest contributing timestamp from an L2 journal promotion (`X-36`),
+    /// clamped via `clamp_reused_at` so L2 -> L1 promotion never resets `MAX_AGE`.
+    reused_at: Option<u64>,
 }
 
 struct RanNonRustUnit {
     runner: Runner,
     packages: Option<Vec<String>>,
     ev_dir: String,
+    /// Earliest contributing timestamp from an L2 journal promotion (`X-36`).
+    reused_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -4681,6 +4696,7 @@ struct SuiteL1State {
     partial_crate_binaries: BTreeMap<String, Vec<String>>,
     ran_nextest_chunks: Vec<RanNextestChunk>,
     ran_rustdoc_crates: Vec<String>,
+    reused_rustdoc_ats: BTreeMap<String, u64>,
     ran_non_rust: Arc<Mutex<Vec<RanNonRustUnit>>>,
 }
 
@@ -4725,7 +4741,10 @@ struct NonRustSubExecutor {
 enum NonRustL1Record {
     Skip,
     Scope,
-    Explicit(Option<Vec<String>>),
+    Explicit {
+        packages: Option<Vec<String>>,
+        reused_at: Option<u64>,
+    },
 }
 
 impl NonRustSubExecutor {
@@ -4810,16 +4829,20 @@ impl NonRustSubExecutor {
         {
             let packages_opt = match l1_record {
                 NonRustL1Record::Skip => None,
-                NonRustL1Record::Scope => Some(self.scope_packages_for(runner)),
-                NonRustL1Record::Explicit(explicit) => Some(explicit),
+                NonRustL1Record::Scope => Some((self.scope_packages_for(runner), None)),
+                NonRustL1Record::Explicit {
+                    packages,
+                    reused_at,
+                } => Some((packages, reused_at)),
             };
-            if let Some(packages) = packages_opt
+            if let Some((packages, reused_at)) = packages_opt
                 && let Ok(mut guard) = self.ran_non_rust.lock()
             {
                 guard.push(RanNonRustUnit {
                     runner,
                     packages,
                     ev_dir: dir.to_owned(),
+                    reused_at,
                 });
             }
         }
@@ -4916,6 +4939,56 @@ impl NonRustSubExecutor {
         }
     }
 
+    fn non_rust_l2_spec(
+        &self,
+        session: &SubblockSession,
+        runner: Runner,
+        pkg_opt: Option<String>,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+    ) -> super::subblock_key::SubblockSpec {
+        session
+            .spec_for(
+                &self.step_name,
+                non_rust_kind(runner, pkg_opt),
+                suite,
+                Some(nextest_profile),
+            )
+            .with_docs_site_prebuilt(Some(self.docs_site_prebuilt))
+    }
+
+    fn empty_expected_prior_journal_blocks_resume(
+        &self,
+        session: &SubblockSession,
+        runner: Runner,
+        suite: super::subblock_key::SubblockSuite,
+        nextest_profile: &str,
+        inspect_pkgs: &[Option<String>],
+        listing: &super::subblock_exec::RunnerListing,
+    ) -> bool {
+        let jrunner = JournalRunner::from(runner);
+        for pkg_opt in inspect_pkgs {
+            if listing
+                .by_member
+                .get(pkg_opt)
+                .is_none_or(BTreeSet::is_empty)
+            {
+                let spec =
+                    self.non_rust_l2_spec(session, runner, pkg_opt.clone(), suite, nextest_profile);
+                match session.load_valid_prior_journal(&spec, jrunner) {
+                    Ok(Some((jkey, _, prior)))
+                        if session.prior_journal_blocks_empty_expected(&jkey, &prior) =>
+                    {
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return true,
+                }
+            }
+        }
+        false
+    }
+
     fn plan_non_rust_l2(&self, runner: Runner) -> Option<Vec<(Option<String>, L2Plan)>> {
         let suite = subblock_suite_for(&self.step_name, self.parent.form, self.parent.layer_enum());
         let nextest_profile = if self.step_name == "t2-suite" {
@@ -4927,15 +5000,13 @@ impl NonRustSubExecutor {
         let guard = self.parent.subblock.lock().ok()?;
         let session = guard.as_ref()?;
         let target_pkgs = self.non_rust_target_packages(session, runner);
-        let any_prior = target_pkgs.iter().any(|pkg_opt| {
-            let spec = session
-                .spec_for(
-                    &self.step_name,
-                    non_rust_kind(runner, pkg_opt.clone()),
-                    suite,
-                    Some(nextest_profile),
-                )
-                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
+        let mut inspect_pkgs = target_pkgs.clone();
+        if !inspect_pkgs.iter().any(Option::is_none) {
+            inspect_pkgs.push(None);
+        }
+        let any_prior = inspect_pkgs.iter().any(|pkg_opt| {
+            let spec =
+                self.non_rust_l2_spec(session, runner, pkg_opt.clone(), suite, nextest_profile);
             session
                 .load_valid_prior_journal(&spec, jrunner)
                 .ok()
@@ -4961,6 +5032,16 @@ impl NonRustSubExecutor {
                 return None;
             }
         };
+        if self.empty_expected_prior_journal_blocks_resume(
+            session,
+            runner,
+            suite,
+            nextest_profile,
+            &inspect_pkgs,
+            &listing,
+        ) {
+            return None;
+        }
         let mut out = Vec::with_capacity(target_pkgs.len());
         for pkg_opt in target_pkgs {
             if listing
@@ -4970,14 +5051,8 @@ impl NonRustSubExecutor {
             {
                 continue;
             }
-            let spec = session
-                .spec_for(
-                    &self.step_name,
-                    non_rust_kind(runner, pkg_opt.clone()),
-                    suite,
-                    Some(nextest_profile),
-                )
-                .with_docs_site_prebuilt(Some(self.docs_site_prebuilt));
+            let spec =
+                self.non_rust_l2_spec(session, runner, pkg_opt.clone(), suite, nextest_profile);
             let pkg_slug = pkg_opt.as_deref().unwrap_or("unowned").replace('/', "_");
             let filter_dir = self
                 .parent
@@ -5071,6 +5146,7 @@ impl NonRustSubExecutor {
                 runner,
                 packages: Some(vec![pkg_opt.unwrap_or_else(|| "::unowned".to_owned())]),
                 ev_dir: ev_rel,
+                reused_at: Some(report.earliest_at),
             });
         }
         Ok(())
@@ -5247,7 +5323,10 @@ impl NonRustSubExecutor {
             1
         };
         let l1_record = if report.l1_promotion_allowed && !did_isolated_retry {
-            NonRustL1Record::Explicit(Some(vec![pkg_opt.unwrap_or("::unowned").to_owned()]))
+            NonRustL1Record::Explicit {
+                packages: Some(vec![pkg_opt.unwrap_or("::unowned").to_owned()]),
+                reused_at: Some(report.earliest_at),
+            }
         } else {
             NonRustL1Record::Skip
         };
@@ -5571,12 +5650,15 @@ impl NonRustSubExecutor {
             let l1_record = if sibling.had_failure {
                 NonRustL1Record::Skip
             } else {
-                NonRustL1Record::Explicit(Some(vec![
-                    sibling
-                        .package
-                        .clone()
-                        .unwrap_or_else(|| "::unowned".to_owned()),
-                ]))
+                NonRustL1Record::Explicit {
+                    packages: Some(vec![
+                        sibling
+                            .package
+                            .clone()
+                            .unwrap_or_else(|| "::unowned".to_owned()),
+                    ]),
+                    reused_at: None,
+                }
             };
             let sib_res = self.finalize_unit(
                 request,
@@ -5839,7 +5921,10 @@ impl NonRustSubExecutor {
             junit_abs,
             raw_status,
             elapsed,
-            NonRustL1Record::Explicit(pkg_slice),
+            NonRustL1Record::Explicit {
+                packages: pkg_slice,
+                reused_at: None,
+            },
         )
         .map(Some)
     }
@@ -6222,16 +6307,7 @@ impl ProcessStepExecutor {
             }
         }
         let mut pairs: Vec<String> = std::env::vars()
-            .filter(|(k, _)| {
-                !k.starts_with("GOODFETCH_GATE_RUNTIME_")
-                    && (k == "CI"
-                        || k.starts_with("GOODFETCH_")
-                        || k.starts_with("NEXTEST_")
-                        || k.starts_with("CARGO_")
-                        || k.starts_with("RUST")
-                        || k.starts_with("UV_")
-                        || k.starts_with("NODE_"))
-            })
+            .filter(|(k, _)| is_fallback_gate_variable(k))
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         pairs.sort();
@@ -6944,6 +7020,7 @@ impl ProcessStepExecutor {
         let records_opt = (step_name == "pre-merge" && test_records_dir.is_dir())
             .then_some(test_records_dir.as_path());
         for chunk in &l1_state.ran_nextest_chunks {
+            let chunk_at = super::subblock_cache::clamp_reused_at(chunk.reused_at, now);
             if let Err(err) = session.record_passing_nextest_chunk(
                 step_name,
                 suite,
@@ -6953,39 +7030,44 @@ impl ProcessStepExecutor {
                 &self.root.join(&chunk.ev_dir),
                 chunk.refs_file.as_deref(),
                 records_opt,
-                now,
+                chunk_at,
             ) {
                 output::error(&format!(
                     "warning: failed recording Level 1 nextest sub-blocks for {step_name}: {err:#}"
                 ));
             }
         }
-        if !state.doctests_failed
-            && state.overall == 0
-            && !l1_state.ran_rustdoc_crates.is_empty()
-            && let Err(err) = session.record_passing_rustdoc_crates(
-                step_name,
-                suite,
-                nextest_profile,
-                &l1_state.ran_rustdoc_crates,
-                paths.docs_counts_dir,
-                now,
-            )
-        {
-            output::error(&format!(
-                "warning: failed recording Level 1 rustdoc sub-blocks for {step_name}: {err:#}"
-            ));
+        if !state.doctests_failed && state.overall == 0 && !l1_state.ran_rustdoc_crates.is_empty() {
+            for krate in &l1_state.ran_rustdoc_crates {
+                let crate_at = super::subblock_cache::clamp_reused_at(
+                    l1_state.reused_rustdoc_ats.get(krate).copied(),
+                    now,
+                );
+                if let Err(err) = session.record_passing_rustdoc_crates(
+                    step_name,
+                    suite,
+                    nextest_profile,
+                    std::slice::from_ref(krate),
+                    paths.docs_counts_dir,
+                    crate_at,
+                ) {
+                    output::error(&format!(
+                        "warning: failed recording Level 1 rustdoc sub-blocks for {step_name}: {err:#}"
+                    ));
+                }
+            }
         }
         let non_rust_units = l1_state
             .ran_non_rust
             .lock()
             .map(|g| {
                 g.iter()
-                    .map(|u| (u.runner, u.packages.clone(), u.ev_dir.clone()))
+                    .map(|u| (u.runner, u.packages.clone(), u.ev_dir.clone(), u.reused_at))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        for (runner, packages, ev_dir) in non_rust_units {
+        for (runner, packages, ev_dir, reused_at) in non_rust_units {
+            let unit_at = super::subblock_cache::clamp_reused_at(reused_at, now);
             if let Err(err) = session.record_passing_non_rust(
                 step_name,
                 suite,
@@ -6995,7 +7077,7 @@ impl ProcessStepExecutor {
                 Some(docs_site_prebuilt),
                 &self.root.join(&ev_dir),
                 paths.docs_counts_dir,
-                now,
+                unit_at,
             ) {
                 output::error(&format!(
                     "warning: failed recording Level 1 {} sub-blocks for {step_name}: {err:#}",
@@ -8613,6 +8695,46 @@ fn interrupted_result(
     }
 }
 
+/// Whether a JUnit XML filename under `target/junit/` belongs to a concurrent
+/// sibling docs-site step (`docs-site-axe` / `docs-site-links`) and must not be
+/// deleted by `t2-suite` / `pre-merge` or `run_non_rust_dag` cleanup.
+fn is_preserved_sibling_junit(name: &str) -> bool {
+    matches!(
+        name,
+        "playwright-docs-axe.xml" | "playwright-docs-links.xml"
+    )
+}
+
+/// Clears stale non-Rust runner JUnit XML files under `junit_dir` while
+/// preserving sibling docs-site JUnit files (`playwright-docs-axe.xml` and
+/// `playwright-docs-links.xml`) that may be written concurrently.
+fn clear_non_rust_junit_dir(junit_dir: &Path) {
+    for xml in sorted_xml_files(junit_dir) {
+        if xml
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_preserved_sibling_junit)
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(xml);
+    }
+}
+
+/// Fallback environment-variable filter matching `ci/gate-variables.sh` when
+/// the script is absent or fails to execute.
+fn is_fallback_gate_variable(key: &str) -> bool {
+    !key.starts_with("GOODFETCH_GATE_RUNTIME_")
+        && (key == "CI"
+            || key.starts_with("GOODFETCH_")
+            || key.starts_with("NEXTEST_")
+            || key.starts_with("CARGO_")
+            || key.starts_with("RUST")
+            || key.starts_with("UV_")
+            || key.starts_with("NODE_")
+            || key == "PROPTEST_CASES")
+}
+
 fn sorted_xml_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -9461,5 +9583,116 @@ mod tests {
             env_true.contains(&("GOODFETCH_DOCS_SITE_PREBUILT".to_owned(), "1".to_owned())),
             "build_non_rust_extra_env(..., true) must emit GOODFETCH_DOCS_SITE_PREBUILT=1: {env_true:?}"
         );
+    }
+
+    fn test_process_executor(root: PathBuf) -> ProcessStepExecutor {
+        ProcessStepExecutor {
+            records: root.join("records").display().to_string(),
+            root,
+            form: Form::T2,
+            run_mode: RunMode::Unplanned,
+            layer: "local".to_owned(),
+            planned_head: "deadbeef".to_owned(),
+            host_tag: None,
+            fail_fast: false,
+            observe_t2: false,
+            cache_env: crate::environment::GateCacheEnv::default(),
+            t2_chunk_size: 4,
+            budget_cores: 4,
+            budget_memory_gib: 16,
+            timing_file: None,
+            min_free_gb: 0,
+            xtask_bin: None,
+            active_groups: Arc::new(ActiveProcessGroups::new()),
+            output_lock: Arc::new(Mutex::new(())),
+            shared_pool: Arc::new(Mutex::new(TokenPool::new(4, 16))),
+            evidence_seq: Arc::new(AtomicUsize::new(0)),
+            dirty_worktree_halted: Arc::new(Mutex::new(None)),
+            t2_smoke_evidence: Arc::new(Mutex::new(None)),
+            docs_site_build_reused: true,
+            t2_flags: T2SelectionFlags::default(),
+            stress_tier: None,
+            head_oid: None,
+            subblock: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[test]
+    fn run_non_rust_dag_preserves_docs_playwright_junits_while_removing_stale_runner_xmls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let junit_dir = dir.path().join("target/junit");
+        std::fs::create_dir_all(&junit_dir).expect("create junit dir");
+        for name in [
+            "playwright-docs-axe.xml",
+            "playwright-docs-links.xml",
+            "vitest.xml",
+            "pytest.xml",
+        ] {
+            std::fs::write(junit_dir.join(name), "<testsuite/>").expect("write junit xml");
+        }
+        std::fs::write(dir.path().join("target/non-junit-failure.txt"), "stale")
+            .expect("write stale marker");
+
+        let exec = test_process_executor(dir.path().to_path_buf());
+        let step_evidence_dirs = Arc::new(Mutex::new(Vec::new()));
+        let paths = ChunkedPaths {
+            t2_junit_dir: dir.path(),
+            t2_refs_dir: dir.path(),
+            t2_metadata_dir: dir.path(),
+            docs_counts_dir: dir.path(),
+            docs_run_id: "run-1",
+            quarantine_file: dir.path(),
+            tools_manifest: dir.path(),
+            step_evidence_dirs: &step_evidence_dirs,
+        };
+        let empty_scope = NonRustScope::Members {
+            vitest: Vec::new(),
+            playwright: Vec::new(),
+            pytest: Vec::new(),
+        };
+
+        let outcome = exec
+            .run_non_rust_dag(
+                "t2-suite",
+                "t2",
+                &empty_scope,
+                &[],
+                true,
+                ResourceDemand {
+                    cpu_tokens: 1,
+                    memory_gib_tokens: 1,
+                    exclusive: None,
+                },
+                true,
+                true,
+                &paths,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .expect("run_non_rust_dag");
+        assert_eq!(outcome.status, 0);
+
+        assert!(junit_dir.join("playwright-docs-axe.xml").is_file());
+        assert!(junit_dir.join("playwright-docs-links.xml").is_file());
+        assert!(!junit_dir.join("vitest.xml").exists());
+        assert!(!junit_dir.join("pytest.xml").exists());
+        assert!(!dir.path().join("target/non-junit-failure.txt").exists());
+
+        // Re-seed stale runner XMLs and confirm `clear_evidence("t2-suite")`
+        // shares the same sibling-XML guard.
+        std::fs::write(junit_dir.join("vitest.xml"), "<testsuite/>").expect("write vitest.xml");
+        exec.clear_evidence("t2-suite");
+        assert!(junit_dir.join("playwright-docs-axe.xml").is_file());
+        assert!(junit_dir.join("playwright-docs-links.xml").is_file());
+        assert!(!junit_dir.join("vitest.xml").exists());
+    }
+
+    #[test]
+    fn fallback_gate_variable_filter_includes_proptest_cases() {
+        assert!(is_fallback_gate_variable("PROPTEST_CASES"));
+        assert!(is_fallback_gate_variable("CI"));
+        assert!(is_fallback_gate_variable("GOODFETCH_FOO"));
+        assert!(!is_fallback_gate_variable("GOODFETCH_GATE_RUNTIME_FOO"));
+        assert!(!is_fallback_gate_variable("HOME"));
     }
 }

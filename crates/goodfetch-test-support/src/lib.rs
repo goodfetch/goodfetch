@@ -58,6 +58,7 @@ mod claude_code;
 mod cli;
 mod colour;
 mod command_tree;
+mod container;
 mod counting_vfs;
 mod crash_dumps;
 mod crash_vfs;
@@ -172,6 +173,13 @@ pub use cli::{
 pub use colour::{ColourError, ColourProperty};
 pub use command_tree::{
     certificate_verification_switches, command_help, command_paths, long_flags, unknown_options,
+};
+pub use container::{
+    CONTAINER_STOP_TIMEOUT_SECS, ContainerStartFailure, ContainerState,
+    MAX_CONTAINER_BIND_ATTEMPTS, TEST_CONTAINER_LABEL, container_engine, container_logs,
+    container_state, detached_run_args, force_remove_container, foreground_run_args,
+    is_bind_conflict_text, parse_container_state, parse_published_port, published_port,
+    retry_on_bind_conflict,
 };
 pub use counting_vfs::CountingVfs;
 pub use crash_dumps::{CRASH_DUMP_VARIABLE, CrashDumps};

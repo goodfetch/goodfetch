@@ -2128,6 +2128,44 @@ fn without_strace_the_cell_lists_itself_as_skipped(#[case] ci: Option<&str>, #[c
     }
 }
 
+/// Control #7 (`X-09`): in Linux `quiet-window` T3 (or when
+/// `GOODFETCH_COUNTS_REQUIRE_STRACE=1` is set), missing `strace` must fail
+/// closed instead of silently skipping with exit 0.
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::explicit_require("GOODFETCH_COUNTS_REQUIRE_STRACE", "1")]
+#[case::t3_quiet_window("GOODFETCH_T3_MODE", "quiet-window")]
+fn without_strace_strict_t3_enforcement_fails_closed_on_linux(
+    #[case] env_key: &str,
+    #[case] env_val: &str,
+) {
+    let (workspace, executable) = traced_workspace(false);
+    let empty = workspace.path().join("no-tools");
+    std::fs::create_dir(&empty).unwrap();
+    let variables = vec![
+        ("PATH", empty.as_os_str()),
+        (env_key, std::ffi::OsStr::new(env_val)),
+    ];
+
+    let outcome = workspace.xtask_with_env(
+        &["counts", "--strace", "--executable", &executable],
+        &variables,
+    );
+
+    assert_ne!(
+        outcome.code, 0,
+        "missing strace under {env_key}={env_val} must fail closed:\n{}\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome
+            .stderr
+            .contains("strace is not installed on this host"),
+        "{}",
+        outcome.stderr
+    );
+}
+
 /// Off Linux there is no `strace`: the cell lists itself as skipped and
 /// passes; the merge gate runs it in the Linux CI image.
 #[cfg(not(target_os = "linux"))]

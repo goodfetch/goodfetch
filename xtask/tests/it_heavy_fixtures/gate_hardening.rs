@@ -3127,3 +3127,115 @@ fn gate_close_fails_closed_when_plan_file_is_missing() {
         close_out.stderr
     );
 }
+
+/// X-42 (#4527): `gate_acquire_quiet_share_lock` and `xtask gate host-check`
+/// retry up to 5 s when a transient `LOCK_SH` holds the lock with no `.holder`
+/// record, fail immediately when `.holder` is present, and fail closed after
+/// 5 s if contention persists.
+#[test]
+fn quiet_share_lock_backoff_retries_transient_lock_sh_and_fails_fast_on_holder() {
+    use std::io::BufRead as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let gate_host = repo_root.join("ci/gate-host.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let lock_path = dir.path().join("goodfetch-bench-host.lock");
+    let holder_path = dir.path().join("goodfetch-bench-host.lock.holder");
+    std::fs::write(&lock_path, "").unwrap();
+
+    let spawn_locker = |mode: &str, hold_us: u64| {
+        let mut child = Command::new("perl")
+            .args([
+                "-MFcntl=:flock",
+                "-MTime::HiRes=usleep",
+                "-e",
+                &format!(
+                    "open(my $fh, '+<', $ARGV[0]) or die $!; flock($fh, {mode}) or die $!; $| = 1; print \"LOCKED\\n\"; usleep({hold_us});"
+                ),
+            ])
+            .arg(&lock_path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn perl locker");
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "LOCKED");
+        child
+    };
+
+    let run_shell_acquire = || {
+        Command::new("bash")
+            .args([
+                "-euo",
+                "pipefail",
+                "-c",
+                &format!(
+                    "source '{}'\ngate_acquire_quiet_share_lock test-owner '{}'\ngate_release_quiet_share_lock\n",
+                    gate_host.display(),
+                    dir.path().display()
+                ),
+            ])
+            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+            .output()
+            .unwrap()
+    };
+
+    // 1. Transient LOCK_SH for 0.5 s with no .holder -> succeeds after backoff.
+    let mut transient = spawn_locker("LOCK_SH", 500_000);
+    let ok = run_shell_acquire();
+    let _ = transient.wait();
+    assert!(
+        ok.status.success(),
+        "transient LOCK_SH without .holder should succeed:\nstderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // 2. Active LOCK_EX with .holder -> fails immediately (< 2 s) naming holder.
+    std::fs::write(&holder_path, "pid=4242 owner=bench-strict-exclusive\n").unwrap();
+    let mut active = spawn_locker("LOCK_EX", 15_000_000);
+    let start_active = Instant::now();
+    let fast_fail = run_shell_acquire();
+    let elapsed_active = start_active.elapsed();
+    let _ = active.kill();
+    let _ = active.wait();
+    let _ = std::fs::remove_file(&holder_path);
+    assert!(
+        !fast_fail.status.success(),
+        "active holder must fail closed"
+    );
+    assert!(
+        elapsed_active < Duration::from_secs(2),
+        "active holder must fail immediately, took {elapsed_active:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&fast_fail.stderr).contains("bench-strict-exclusive"),
+        "expected holder name in stderr: {}",
+        String::from_utf8_lossy(&fast_fail.stderr)
+    );
+
+    // 3. Persistent LOCK_SH (> 5 s) with no .holder -> fails closed after ~5 s.
+    let mut persistent = spawn_locker("LOCK_SH", 15_000_000);
+    let start_persist = Instant::now();
+    let timed_out = run_shell_acquire();
+    let elapsed_persist = start_persist.elapsed();
+    let _ = persistent.kill();
+    let _ = persistent.wait();
+    assert!(
+        !timed_out.status.success(),
+        "persistent LOCK_SH (> 5 s) must fail closed"
+    );
+    assert!(
+        elapsed_persist >= Duration::from_millis(4_500),
+        "expected ~5 s backoff before failing closed, took {elapsed_persist:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&timed_out.stderr).contains("unknown holder"),
+        "expected unknown holder in stderr: {}",
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+}

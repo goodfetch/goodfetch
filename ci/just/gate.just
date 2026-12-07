@@ -113,7 +113,8 @@ preflight:
 # `stress`, and `smoke-journeys`; mutually exclusive with `--full` and
 # `--observe-t2`). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
 # to force fresh execution bypassing Level 1/Level 2 resume caches. It prints `N/10 merges since last green T3`
-# via `ci/t3-debt.sh` (alerting once `N >= 10` so `just t3-run` is run). It refuses to start a gate
+# via `ci/t3-debt.sh` (alerting once `N >= 10` so `just t3-run` is run; `--past-cap` is an advisory compatibility
+# note recorded in the merge message rather than an enforced merge cap). It refuses to start a gate
 # under GOODFETCH_GATE_MIN_FREE_GB (65) free on the file system of the gate's
 # `target/` or, on Linux, a full gate unless GOODFETCH_LAZYFS names the LazyFS
 # build `just stress` needs, keeps a failing gate's log and test results in the common Git

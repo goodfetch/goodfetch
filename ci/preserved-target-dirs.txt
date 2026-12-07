@@ -3,7 +3,7 @@
 #
 # One entry name per line; comments (`# ...`) and blank lines are ignored.
 # Ephemeral gate outputs (junit, nextest, tlc, steps, logs, skipped.txt,
-# clippy-excluded) and Miri/Loom target directories (miri, loom) are
+# clippy-excluded) and the Callgrind counts directory (counts) are
 # intentionally excluded so every gate starts from a clean slate for them.
 
 # Cargo's cache tag and host build profiles
@@ -13,13 +13,16 @@ release
 ci-test
 msrv
 
-# Perf and stress base builds / listings, reference cache, and local checkpoints
+# Perf and stress base builds / listings, reference cache, competitor release
+# builds, and local checkpoints
 perf-base
 perf-base-tree
 perf-reference
 perf-startup-isolated
 perf-reference-cache.json
+perf-reference-cache.json.lock
 perf-checkpoints.jsonl
+competitors
 stress-base
 stress-listings
 
@@ -27,11 +30,14 @@ stress-listings
 tmp
 tla-tools
 
-# Preserved cross-target Cargo build folders (invalidated via external-input
-# stamps in `ci/target-stamp.sh` when toolchain/container inputs change)
+# Preserved stamped target directories (invalidated via external-input stamps
+# in `ci/target-stamp.sh` when toolchain/container/flag inputs change; `counts`
+# stays excluded above)
 musl-check
 windows-check
 aarch64-apple-darwin
+miri
+loom
 
 # Extracted docs code samples (selectively updated in place to preserve mtimes;
 # per-run runner counts live separately in `target/docs-samples-counts`, which

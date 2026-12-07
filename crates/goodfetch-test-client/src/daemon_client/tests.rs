@@ -74,3 +74,20 @@ fn bytes_that_are_no_text_read_as_no_refusal() {
 
     let _ = DaemonClient::refuses(&endpoint, &hello());
 }
+
+/// When the engine closes before replying to an RPC, the panic names both
+/// the request's `method` and `id` so a test failure shows which call lost
+/// its connection.
+#[test]
+#[should_panic(expected = "the engine closed before replying to `daemon.health` (id 42)")]
+fn call_eof_panic_includes_method_and_id() {
+    let endpoint = engine(|stream| {
+        let mut line = String::new();
+        let _ = BufReader::new(stream)
+            .read_line(&mut line)
+            .expect("the call reads");
+    });
+
+    let mut client = DaemonClient::connect(&endpoint);
+    let _ = client.call(42, "daemon.health", &json!({}));
+}

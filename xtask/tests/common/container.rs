@@ -92,7 +92,7 @@ impl Drop for Container {
         // Removing it stops it; a failure leaves a container `--rm` removes
         // once it stops, and fails no test.
         let _removed = Command::new(self.engine)
-            .args(["rm", "--force", &self.id])
+            .args(["rm", "--force", "--volumes", &self.id])
             .output();
     }
 }

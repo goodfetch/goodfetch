@@ -385,7 +385,7 @@ impl RustFs {
 impl Drop for RustFs {
     fn drop(&mut self) {
         let _ = Command::new(self.engine)
-            .args(["rm", "-f", &self.container])
+            .args(["rm", "-f", "--volumes", &self.container])
             .output();
     }
 }

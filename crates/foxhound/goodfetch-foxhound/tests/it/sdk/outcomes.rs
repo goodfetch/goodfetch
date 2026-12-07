@@ -257,10 +257,10 @@ fn build_outcomes_crawl(
 fn outcomes_filter_stalled_reader_and_retry_failed_supersedes_by_request_id() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let ok_url = site.url("access.test", "/corpus/article/1");
-    let skip_url = site.url("access.test", "/corpus/article/2");
-    let fail_url = site.url("access.test", "/corpus/article/3");
-    let block_url = site.url("access.test", "/corpus/article/4");
+    let ok_url = site.url("access.test", "/corpus/article?n=1");
+    let skip_url = site.url("access.test", "/corpus/article?n=2");
+    let fail_url = site.url("access.test", "/corpus/article?n=3");
+    let block_url = site.url("access.test", "/corpus/article?n=4");
     let run_id = RunId::parse("rust-outcomes-retry").unwrap();
 
     let retry_entered = Arc::new(tokio::sync::Notify::new());

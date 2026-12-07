@@ -68,14 +68,6 @@ fn rows_toml(entries: &[(&str, &str, Option<&str>, &str)]) -> String {
 /// them.
 fn not_run_yet_toml() -> String {
     rows_toml(&[
-        (
-            "F5.messages_no_hook",
-            "B1",
-            Some("0"),
-            "not run yet (#1481)",
-        ),
-        ("F5.calls", "B1", Some("1"), "not run yet (#1481)"),
-        ("F5.builds", "B1", Some("0"), "not run yet (#1481)"),
         ("F6.opens", "B1", Some("0"), "not run yet (#1121)"),
         ("F6.transactions", "B1", Some("1"), "not run yet (#1121)"),
         ("F6.writer_reads", "B1", Some("0"), "not run yet (#1121)"),
@@ -330,13 +322,13 @@ fn a_row_left_in_the_measured_table_is_read_beside_the_promoted_ones() {
     let (workspace, _) = workspace("8", &benchmark(&[("default", 104)], false));
     workspace.write(MANIFEST, promoted_register("8").as_bytes());
 
-    let outcome = workspace.xtask(&["counts", "--path", "F5"]);
+    let outcome = workspace.xtask(&["counts", "--path", "F6"]);
 
     assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
     assert!(
         outcome
             .stdout
-            .contains("F5.calls: not run yet, limit 1, until #1481 builds its path"),
+            .contains("F6.transactions: not run yet, limit 1, until #1121 builds its path"),
         "{}",
         outcome.stdout
     );
@@ -802,7 +794,6 @@ fn proving_fails_a_valgrind_row_blind_to_its_plant() {
 /// counts`' own, so only their lines' shape is held here; the fixture tests
 /// hold their values.
 #[rstest]
-#[case::hook_stage("F5")]
 #[case::sink_delivery("F6")]
 fn a_path_not_built_yet_reports_its_rows_as_not_run(#[case] path: &str) {
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -923,112 +914,121 @@ fn other_b1_rows() -> String {
         ("E6.run_transactions", "B1", Some("4"), "4"),
         ("E6.origin_transactions", "B1", Some("2"), "2"),
         ("E6.shared_transactions", "B1", Some("3"), "3"),
+        ("F5.messages_no_hook", "B1", Some("0"), "0"),
+        ("F5.calls", "B1", Some("1"), "1"),
+        ("F5.builds", "B1", Some("0"), "0"),
     ])
 }
+
+/// Counts emitted by [`whole_b1`] for every B1 row other than `F1.parses`.
+const OTHER_B1_COUNTS: &[(&str, u64)] = &[
+    ("F1.selector_compilations", 0),
+    ("F1.selector_compilations.startup", 1),
+    ("F1.readability_runs", 13),
+    ("F1.file_opens", 0),
+    ("F1.locale_form_builds", 0),
+    ("F1.plugin_serializations", 0),
+    ("F1.plugin_answer_parses", 0),
+    ("F1.tree_copies", 0),
+    ("F1.share_readability_runs", 0),
+    ("F1.block_classifications", 13),
+    ("F1.analysis_handoffs", 26),
+    ("F1.analysis_handoffs.handler", 0),
+    ("F4.declaration_reads", 0),
+    ("F4.validator_builds", 0),
+    ("F4.validations", 13),
+    ("F4.serializations", 13),
+    ("F4.deep_copies", 0),
+    ("F4.constant_lookups", 0),
+    ("F4.transactions", 0),
+    ("F2.transactions", 1),
+    ("F2.transactions.run", 4),
+    ("F2.syncs", 1),
+    ("F2.syncs.run", 18),
+    ("F2.prepares", 0),
+    ("F2.writer_reads", 0),
+    ("F2.page_waits", 0),
+    ("F2.page_waits.full", 0),
+    ("F2.batches", 2),
+    ("F2.evidence_reads", 0),
+    ("F2.admission_evidence", 0),
+    ("F2.page_learning", 0),
+    ("F2.learning_off_evidence", 0),
+    ("F2.configuration_reads", 1),
+    ("F2.configuration_reads.engine", 1),
+    ("F2.prunes", 0),
+    ("F2.effect_syncs", 0),
+    ("F3.invariant_reads", 0),
+    ("F3.invariant_reads.hop", 0),
+    ("F3.invariant_reads.sitemap", 0),
+    ("F3.compilations", 0),
+    ("F3.compilations.hop", 0),
+    ("F3.compilations.sitemap", 0),
+    ("F3.compilations.payload", 0),
+    ("F3.prepares", 0),
+    ("F3.prepares.hop", 0),
+    ("F3.prepares.sitemap", 0),
+    ("F3.transactions", 0),
+    ("F3.transactions.hop", 0),
+    ("F3.transactions.sitemap", 0),
+    ("F3.payload_serializations", 1),
+    ("F3.validations", 1),
+    ("F3.actor_round_trips", 1),
+    ("F3.second_copy_round_trips", 0),
+    ("F3.politeness_read_round_trips", 0),
+    ("F3.hop_round_trips", 1),
+    ("F3.hop_round_trips.end", 1),
+    ("F3.in_flight_serializations", 0),
+    ("F3.lease_reads", 0),
+    ("F3.lease_reads.spilled", 0),
+    ("F3.state_reads", 0),
+    ("F3.revisits_due_window_reads", 0),
+    ("F3.counted_work_constructions", 0),
+    ("E5.file_opens", 0),
+    ("E5.spawns", 0),
+    ("E5.run_file_opens", 2),
+    ("E5.run_spawns", 1),
+    ("E5.formatting_off", 0),
+    ("E6.transactions", 2),
+    ("E6.opens", 0),
+    ("E6.script_sends", 0),
+    ("E6.robots_parses", 1),
+    ("E6.robots_reads", 1),
+    ("E6.off_work", 0),
+    ("E6.private_transactions", 0),
+    ("E6.undelegated_transactions", 0),
+    ("E6.delegations", 1),
+    ("E6.delegation_transactions", 1),
+    ("E6.run_transactions", 4),
+    ("E6.origin_transactions", 2),
+    ("E6.shared_transactions", 0),
+    ("F5.messages_no_hook", 0),
+    ("F5.calls", 1),
+    ("F5.builds", 0),
+];
 
 /// A workspace whose register holds every counted row of B1, and whose
 /// benchmark prints over 13 pages and their 13 Records `parses` parses, one
 /// readability run and two analysis hand-offs a page, one validation and one
 /// serialization a Record, one Payload serialized and validated over one links batch, one transaction,
 /// sync and configuration read over one attempt and one Run, two Politeness
-/// transactions an attempt and one robots.txt read and parse an origin, over 13
-/// Run-trace entries none of their rows' work, none of the other rows' work,
-/// then `extra` as it is, and 13 more of the row it is told to plant.
+/// transactions an attempt and one robots.txt read and parse an origin, one
+/// Hook call over one stage, over 13 Run-trace entries none of their rows'
+/// work, none of the other rows' work, then `extra` as it is, and 13 more of
+/// the row it is told to plant.
 fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
         MANIFEST,
         format!("{}{}", register("8"), other_b1_rows()).as_bytes(),
     );
-    let counts: Vec<String> = [
-        ("F1.parses", parses),
-        ("F1.selector_compilations", 0),
-        ("F1.selector_compilations.startup", 1),
-        ("F1.readability_runs", 13),
-        ("F1.file_opens", 0),
-        ("F1.locale_form_builds", 0),
-        ("F1.plugin_serializations", 0),
-        ("F1.plugin_answer_parses", 0),
-        ("F1.tree_copies", 0),
-        ("F1.share_readability_runs", 0),
-        ("F1.block_classifications", 13),
-        ("F1.analysis_handoffs", 26),
-        ("F1.analysis_handoffs.handler", 0),
-        ("F4.declaration_reads", 0),
-        ("F4.validator_builds", 0),
-        ("F4.validations", 13),
-        ("F4.serializations", 13),
-        ("F4.deep_copies", 0),
-        ("F4.constant_lookups", 0),
-        ("F4.transactions", 0),
-        ("F2.transactions", 1),
-        ("F2.transactions.run", 4),
-        ("F2.syncs", 1),
-        ("F2.syncs.run", 18),
-        ("F2.prepares", 0),
-        ("F2.writer_reads", 0),
-        ("F2.page_waits", 0),
-        ("F2.page_waits.full", 0),
-        ("F2.batches", 2),
-        ("F2.evidence_reads", 0),
-        ("F2.admission_evidence", 0),
-        ("F2.page_learning", 0),
-        ("F2.learning_off_evidence", 0),
-        ("F2.configuration_reads", 1),
-        ("F2.configuration_reads.engine", 1),
-        ("F2.prunes", 0),
-        ("F2.effect_syncs", 0),
-        ("F3.invariant_reads", 0),
-        ("F3.invariant_reads.hop", 0),
-        ("F3.invariant_reads.sitemap", 0),
-        ("F3.compilations", 0),
-        ("F3.compilations.hop", 0),
-        ("F3.compilations.sitemap", 0),
-        ("F3.compilations.payload", 0),
-        ("F3.prepares", 0),
-        ("F3.prepares.hop", 0),
-        ("F3.prepares.sitemap", 0),
-        ("F3.transactions", 0),
-        ("F3.transactions.hop", 0),
-        ("F3.transactions.sitemap", 0),
-        ("F3.payload_serializations", 1),
-        ("F3.validations", 1),
-        ("F3.actor_round_trips", 1),
-        ("F3.second_copy_round_trips", 0),
-        ("F3.politeness_read_round_trips", 0),
-        ("F3.hop_round_trips", 1),
-        ("F3.hop_round_trips.end", 1),
-        ("F3.in_flight_serializations", 0),
-        ("F3.lease_reads", 0),
-        ("F3.lease_reads.spilled", 0),
-        ("F3.state_reads", 0),
-        ("F3.revisits_due_window_reads", 0),
-        ("F3.counted_work_constructions", 0),
-        ("E5.file_opens", 0),
-        ("E5.spawns", 0),
-        ("E5.run_file_opens", 2),
-        ("E5.run_spawns", 1),
-        ("E5.formatting_off", 0),
-        ("E6.transactions", 2),
-        ("E6.opens", 0),
-        ("E6.script_sends", 0),
-        ("E6.robots_parses", 1),
-        ("E6.robots_reads", 1),
-        ("E6.off_work", 0),
-        ("E6.private_transactions", 0),
-        ("E6.undelegated_transactions", 0),
-        ("E6.delegations", 1),
-        ("E6.delegation_transactions", 1),
-        ("E6.run_transactions", 4),
-        ("E6.origin_transactions", 2),
-        ("E6.shared_transactions", 0),
-    ]
-    .iter()
-    .map(|(row, count)| format!("\"{row}\":'$(({count} + $(planted {row})))'"))
-    .collect();
+    let counts: Vec<String> = std::iter::once(("F1.parses", parses))
+        .chain(OTHER_B1_COUNTS.iter().copied())
+        .map(|(row, count)| format!("\"{row}\":'$(({count} + $(planted {row})))'"))
+        .collect();
     let script = format!(
         "#!/bin/sh\nplant=$2\nplanted() {{ if [ \"$1\" = \"$plant\" ]; then echo 13; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"pages\":13,\"added_pages\":13,\"records\":13,\"links_batches\":1,\"hops\":1,\"chains\":1,\"sitemaps\":1,\"payloads\":1,\"attempts\":1,\"attempts_ended\":1,\"second_copies\":0,\"runs\":1,\"engines\":1,\"effects\":0,\"entries\":13,\"permits\":1,\"requests\":1,\"origins\":1,\"off_attempts\":0,\"private_attempts\":0,\"undelegated_attempts\":0,\"delegations\":1,\"shared_attempts\":0,\"learning_off_pages\":0,\"batched_pages\":13,\"batched_leases\":1,\"spilled_leases\":0,\"held_links_batches\":1,\"revisits\":0,\"full_pages\":0}},\"counts\":{{{}{extra}}}}}'\n",
+         echo '{{\"cell\":\"default\",\"units\":{{\"pages\":13,\"added_pages\":13,\"records\":13,\"links_batches\":1,\"hops\":1,\"chains\":1,\"sitemaps\":1,\"payloads\":1,\"attempts\":1,\"attempts_ended\":1,\"second_copies\":0,\"runs\":1,\"engines\":1,\"effects\":0,\"entries\":13,\"permits\":1,\"requests\":1,\"origins\":1,\"off_attempts\":0,\"private_attempts\":0,\"undelegated_attempts\":0,\"delegations\":1,\"shared_attempts\":0,\"learning_off_pages\":0,\"batched_pages\":13,\"batched_leases\":1,\"spilled_leases\":0,\"held_links_batches\":1,\"revisits\":0,\"full_pages\":0,\"stages\":1,\"hook_calls\":1}},\"counts\":{{{}{extra}}}}}'\n",
         counts.join(",")
     );
     let path = executable_script(&workspace, "benchmark.sh", &script);
@@ -1056,10 +1056,16 @@ fn a_whole_run_holds_the_counted_rows_and_reports_the_rest_as_not_run() {
 fn a_row_not_run_yet_cannot_be_planted() {
     let (workspace, executable) = workspace("8", &benchmark(&[("default", 104)], false));
 
-    let outcome = workspace.xtask(&["counts", "--executable", &executable, "--plant", "F5.calls"]);
+    let outcome = workspace.xtask(&[
+        "counts",
+        "--executable",
+        &executable,
+        "--plant",
+        "F6.transactions",
+    ]);
 
     assert_eq!(outcome.code, 2, "{}", outcome.stdout);
-    assert!(outcome.stderr.contains("#1481"), "{}", outcome.stderr);
+    assert!(outcome.stderr.contains("#1121"), "{}", outcome.stderr);
 }
 
 #[test]
@@ -1077,13 +1083,13 @@ fn a_row_not_run_yet_missing_from_the_register_reaches_no_verdict() {
 /// The ticket that builds the path cannot leave its row saying it has not run.
 #[test]
 fn a_benchmark_that_does_the_work_of_a_row_not_run_yet_fails() {
-    let (workspace, executable) = whole_b1(104, ",\"F5.calls\":13");
+    let (workspace, executable) = whole_b1(104, ",\"F6.transactions\":13");
 
     let outcome = workspace.xtask(&["counts", "--executable", &executable]);
 
     assert_eq!(
         outcome.findings(),
-        vec![finding("row-listed-as-not-run", "F5.calls")]
+        vec![finding("row-listed-as-not-run", "F6.transactions")]
     );
 }
 
@@ -1100,7 +1106,7 @@ fn proving_leaves_a_row_not_run_yet_out() {
         outcome.stderr
     );
     assert!(
-        outcome.stdout.contains("F5.calls: not run yet"),
+        outcome.stdout.contains("F6.transactions: not run yet"),
         "{}",
         outcome.stdout
     );

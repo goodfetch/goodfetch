@@ -126,6 +126,7 @@ fn hook_settings(proving_ground: &ProvingGround, tier: &str, run_placeholders: &
         "crawl": {
             "scope": { "strategy": "all" },
             "content_types": ["text/html", "application/json"],
+            "handle_statuses": [401, 404, 409],
         },
         "site_preferences": { "respect_robots_txt": false },
         "secrets": { "placeholders": run_placeholders },

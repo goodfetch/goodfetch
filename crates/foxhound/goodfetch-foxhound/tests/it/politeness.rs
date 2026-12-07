@@ -280,7 +280,7 @@ fn two_engines_crawling_one_site_keep_its_429_halving_together() {
     let site = Site::start(&env);
     env.user_configuration("governor.http.floor = 4\ngovernor.http.ceiling = 4\n");
     let four = json!({
-        "crawl": { "handler": { "concurrency": 4 } },
+        "crawl": { "handler": { "concurrency": 4 }, "handle_statuses": [429] },
         "fetch": { "block_classification": false },
         "politeness": {
             "domain": { "concurrency": 4, "delay": 0 },

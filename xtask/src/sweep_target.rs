@@ -50,10 +50,15 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
+mod free_space;
+mod lock_holder;
 mod recency;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::fs::{File, FileTimes};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
@@ -62,7 +67,7 @@ use anyhow::{Context as _, Result, bail};
 
 use crate::environment::Environment;
 use crate::output;
-use recency::{Candidate, Times, least_read_first};
+pub(crate) use free_space::{sweep_to_line, sweep_to_line_with_free};
 
 /// The lock files Cargo takes in a profile folder while it builds there.
 const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
@@ -270,228 +275,6 @@ pub(crate) fn sweep(
     Ok(swept)
 }
 
-/// A unit's fingerprint folder and its files, which the sweep re-arms
-/// unless it removes the unit.
-struct Fingerprint {
-    target: usize,
-    folder: PathBuf,
-    files: Vec<(PathBuf, Times)>,
-    removed: bool,
-}
-
-/// Removes, from each of `targets`, while its file system has less than
-/// `line` bytes free as `free` reads them, the units, hashed files with no
-/// fingerprint and incremental folders no build has read since `since`, the
-/// least recently read first; then re-arms the units each kept. Each
-/// target's sweep comes with its free bytes once done (estimated, with
-/// `dry_run`, which removes and re-arms nothing), or none for a target that
-/// is no folder.
-pub(crate) fn sweep_to_line(
-    targets: &[PathBuf],
-    line: u64,
-    since: SystemTime,
-    leave: &[String],
-    dry_run: bool,
-) -> Result<Vec<(Swept, Option<u64>)>> {
-    sweep_to_line_with_free(targets, line, since, leave, dry_run, free_bytes)
-}
-
-/// Like [`sweep_to_line`], with an injected free-space reader so callers such
-/// as `gate::target_pool` can test low-disk multi-slot sweeping deterministically.
-pub(crate) fn sweep_to_line_with_free(
-    targets: &[PathBuf],
-    line: u64,
-    since: SystemTime,
-    leave: &[String],
-    dry_run: bool,
-    read_free_bytes: impl Fn(&Path) -> Result<u64>,
-) -> Result<Vec<(Swept, Option<u64>)>> {
-    let mut swept: Vec<Swept> = targets.iter().map(|_| Swept::default()).collect();
-    let mut held = Vec::new();
-    let mut candidates = Vec::new();
-    let mut fingerprints = Vec::new();
-    let mut devices = Vec::new();
-    let mut start = Vec::new();
-    for (index, target) in targets.iter().enumerate() {
-        if !target.is_dir() {
-            devices.push(None);
-            start.push(0);
-            continue;
-        }
-        records_access_times(target)?;
-        devices.push(Some(device(target)?));
-        start.push(read_free_bytes(target)?);
-        let mut profiles = Vec::new();
-        find_profiles(target, 0, leave, &mut profiles)?;
-        for profile in profiles {
-            match lock(&profile)? {
-                Ok(locks) => {
-                    held.push(locks);
-                    list_profile(&profile, index, since, &mut candidates, &mut fingerprints)?;
-                }
-                Err(reason) => swept[index].skipped.push((profile, reason)),
-            }
-        }
-    }
-    // A dry run removes nothing, so its free bytes are those it started
-    // with plus what it would have removed on the same file system.
-    let free_now = |target: usize, swept: &[Swept]| -> Result<u64> {
-        if !dry_run {
-            return read_free_bytes(&targets[target]);
-        }
-        let would = (0..targets.len())
-            .filter(|other| devices[*other] == devices[target])
-            .map(|other| swept[other].bytes)
-            .sum::<u64>();
-        Ok(start[target].saturating_add(would))
-    };
-    least_read_first(
-        &mut candidates,
-        |target, swept| Ok(free_now(target, swept)? < line),
-        |candidate, swept| {
-            let target = &mut swept[candidate.target];
-            for path in &candidate.paths {
-                remove(path, dry_run, target)?;
-            }
-            if let Some(unit) = candidate.unit {
-                let fingerprint = &mut fingerprints[unit];
-                remove(&fingerprint.folder, dry_run, target)?;
-                fingerprint.removed = true;
-                target.units += 1;
-            }
-            Ok(())
-        },
-        &mut swept,
-    )?;
-    for fingerprint in fingerprints.iter().filter(|unit| !unit.removed) {
-        let target = &mut swept[fingerprint.target];
-        target.kept += 1;
-        if fingerprint
-            .files
-            .iter()
-            .any(|(_, times)| times.needs_rearm())
-        {
-            target.rearmed += 1;
-            if !dry_run {
-                rearm(fingerprint)?;
-            }
-        }
-    }
-    drop(held);
-    let mut ended = Vec::new();
-    for (index, device) in devices.iter().enumerate() {
-        ended.push(match device {
-            Some(_) => Some(free_now(index, &swept)?),
-            None => None,
-        });
-    }
-    Ok(swept.into_iter().zip(ended).collect())
-}
-
-/// Lists the free-space sweep's candidates in `profile`, of target `target`,
-/// and every unit's fingerprint.
-fn list_profile(
-    profile: &Path,
-    target: usize,
-    since: SystemTime,
-    candidates: &mut Vec<Candidate>,
-    fingerprints: &mut Vec<Fingerprint>,
-) -> Result<()> {
-    // Each unit's hash, with its candidate's index when no build read it
-    // since `since`.
-    let mut units: BTreeMap<String, Option<usize>> = BTreeMap::new();
-    for folder in sorted_entries(&profile.join(".fingerprint"))? {
-        let Some(hash) = hash_of(&folder) else {
-            continue;
-        };
-        // The folder's own change too: Cargo makes it before the unit's
-        // compile and writes the fingerprint after.
-        let made = std::fs::symlink_metadata(&folder)
-            .with_context(|| format!("reading {}", folder.display()))?
-            .modified()?;
-        let mut last = made;
-        let mut unread = made < since;
-        let mut files = Vec::new();
-        for file in sorted_entries(&folder)? {
-            let times = Times::of(
-                &std::fs::symlink_metadata(&file)
-                    .with_context(|| format!("reading {}", file.display()))?,
-            )?;
-            last = last.max(times.accessed).max(times.modified);
-            unread &= times.unread_since(since);
-            files.push((file, times));
-        }
-        let hash = hash.to_owned();
-        fingerprints.push(Fingerprint {
-            target,
-            folder,
-            files,
-            removed: false,
-        });
-        let candidate = unread.then(|| {
-            candidates.push(Candidate {
-                last,
-                target,
-                paths: Vec::new(),
-                unit: Some(fingerprints.len() - 1),
-            });
-            candidates.len() - 1
-        });
-        units.insert(hash, candidate);
-    }
-    for folder in HASHED {
-        let folder = profile.join(folder);
-        if !folder.is_dir() {
-            continue;
-        }
-        for entry in sorted_entries(&folder)? {
-            let Some(hash) = hash_of(&entry) else {
-                continue;
-            };
-            match units.get(hash) {
-                Some(Some(candidate)) => candidates[*candidate].paths.push(entry),
-                Some(None) => {}
-                // Cargo never takes a file with no fingerprint as fresh.
-                None => candidates.push(Candidate {
-                    last: SystemTime::UNIX_EPOCH,
-                    target,
-                    paths: vec![entry],
-                    unit: None,
-                }),
-            }
-        }
-    }
-    let incremental = profile.join("incremental");
-    if incremental.is_dir() {
-        for folder in sorted_entries(&incremental)? {
-            let last = last_written(&folder)?;
-            if last < since {
-                candidates.push(Candidate {
-                    last,
-                    target,
-                    paths: vec![folder],
-                    unit: None,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Writes back the access time of each fingerprint file a read left
-/// unchanged since: the write moves the file's last change to now, so the
-/// next read moves the access time again.
-fn rearm(fingerprint: &Fingerprint) -> Result<()> {
-    for (file, times) in &fingerprint.files {
-        if times.needs_rearm() {
-            File::open(file)
-                .and_then(|open| open.set_times(FileTimes::new().set_accessed(times.accessed)))
-                .with_context(|| format!("re-arming {}", file.display()))?;
-        }
-    }
-    Ok(())
-}
-
 /// The device of the file system holding `folder`.
 #[cfg(unix)]
 pub(crate) fn device(folder: &Path) -> Result<u64> {
@@ -613,7 +396,7 @@ fn lock(profile: &Path) -> Result<Result<Vec<File>, String>> {
         match file.try_lock() {
             Ok(()) => held.push(file),
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Ok(Err(format!("a Cargo process holds its {name}")));
+                return Ok(Err(lock_holder::describe_holder(&path, name)));
             }
             Err(std::fs::TryLockError::Error(error)) => {
                 return Err(error).with_context(|| format!("locking {}", path.display()));
@@ -692,6 +475,30 @@ fn last_written(path: &Path) -> Result<SystemTime> {
     Ok(last)
 }
 
+/// Like [`last_written`], returning `Ok(None)` when `path` vanished concurrently.
+fn last_written_if_present(path: &Path) -> Result<Option<SystemTime>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut last = metadata.modified()?;
+    if metadata.is_dir()
+        && let Some(entries) = sorted_entries_if_present(path)?
+    {
+        for entry in entries {
+            match std::fs::symlink_metadata(&entry) {
+                Ok(meta) => last = last.max(meta.modified()?),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", entry.display()));
+                }
+            }
+        }
+    }
+    Ok(Some(last))
+}
+
 /// The unit hash in an entry's name: `<name>-<16 hex digits>`, then nothing
 /// or an extension.
 fn hash_of(path: &Path) -> Option<&str> {
@@ -717,6 +524,31 @@ fn remove(path: &Path, dry_run: bool, swept: &mut Swept) -> Result<()> {
     .with_context(|| format!("removing {}", path.display()))
 }
 
+/// Like [`remove`], ignoring entries that disappeared before the profile lock
+/// was acquired.
+fn remove_if_present(path: &Path, dry_run: bool, swept: &mut Swept) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    swept.bytes += size(path)?;
+    swept.removed.push(path.to_path_buf());
+    if dry_run {
+        return Ok(());
+    }
+    let outcome = if metadata.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
 /// The bytes of the files at or under `path`, links not followed.
 fn size(path: &Path) -> Result<u64> {
     let metadata =
@@ -739,4 +571,24 @@ fn sorted_entries(folder: &Path) -> Result<Vec<PathBuf>> {
         .with_context(|| format!("reading {}", folder.display()))?;
     entries.sort();
     Ok(entries)
+}
+
+fn sorted_entries_if_present(folder: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let read_dir = match std::fs::read_dir(folder) {
+        Ok(read_dir) => read_dir,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", folder.display())),
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => entries.push(entry.path()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", folder.display()));
+            }
+        }
+    }
+    entries.sort();
+    Ok(Some(entries))
 }

@@ -168,7 +168,7 @@ impl Container {
 impl Drop for Container {
     fn drop(&mut self) {
         let _ = Command::new(self.engine)
-            .args(["rm", "-f", &self.id])
+            .args(["rm", "-f", "--volumes", &self.id])
             .output();
     }
 }

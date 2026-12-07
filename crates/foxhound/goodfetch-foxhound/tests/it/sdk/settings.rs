@@ -186,7 +186,11 @@ fn crawl_max_requests_refuses_excess_enqueues_and_none_turns_it_off() {
         answers.lock().unwrap().clear();
         let uncapped = foxhound
             .start_crawl(&crawl, [Seed::new(base("/archive/"), &page, true)])
-            .settings(Settings::new().set(crawl::MAX_REQUESTS, None))
+            .settings(
+                Settings::new()
+                    .set(crawl::MAX_REQUESTS, None)
+                    .set(crawl::HANDLE_STATUSES, vec![404_u64]),
+            )
             .await
             .unwrap();
         let uncapped_report = crawl.serve(&uncapped).await.unwrap();
@@ -291,6 +295,7 @@ fn crawl_url_caps_refuse_with_not_added_reasons_and_none_turns_them_off() {
             .settings(
                 Settings::new()
                     .set(crawl::scope::EXCLUDE, vec!["**/skip/**".to_owned()])
+                    .set(crawl::HANDLE_STATUSES, vec![404_u64])
                     .set(crawl::MAX_URL_LENGTH, None)
                     .set(crawl::MAX_PATH_SEGMENTS, None)
                     .set(crawl::MAX_SEGMENT_REPEATS, None),

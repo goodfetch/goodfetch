@@ -1038,7 +1038,7 @@ fn assert_post_retry_and_effect_bypass(
         &json!({ "article": {} }),
         &pacing_backend_settings(
             proving_ground,
-            &json!({ "crawl": { "handler": { "concurrency": 1 } } }),
+            &json!({ "crawl": { "handler": { "concurrency": 1 }, "handle_statuses": [404] } }),
         ),
         &mut |inside: &mut Inside<'_>, handle: &Value| {
             attempt_count += 1;

@@ -2246,7 +2246,7 @@ fn assert_shorter(cell: &Cell, ran: &Crawl) {
     let expected = if cell.handler {
         shorter_pages
     } else {
-        shorter_pages / passes(cell.name)
+        shorter_pages / passes(cell.name) - usize::from(cell.name == ESCALATING_403_CELL)
     };
     assert_eq!(
         served,

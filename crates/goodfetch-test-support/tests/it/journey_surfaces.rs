@@ -138,3 +138,48 @@ fn rust_mcp_stdio_helper_rejects_stray_stdout_via_strict_stdout() {
     );
     let _ = run.finish().unwrap();
 }
+
+#[test]
+fn rust_mcp_stdio_helper_reaps_live_child_after_strict_stdout_failure() {
+    let collie = tools().unwrap().path(Tool::Collie).unwrap().to_owned();
+    let run = JourneyRun::start_file(
+        &fixture_journey("J-964.toml"),
+        "mcp-stdio",
+        &collie,
+        identity_doc,
+    )
+    .unwrap();
+    let (program, args) = if cfg!(windows) {
+        let shell = run
+            .env()
+            .env()
+            .get("ComSpec")
+            .cloned()
+            .unwrap_or_else(|| "cmd.exe".to_owned());
+        (
+            shell,
+            vec!["/C".to_owned(), "echo stray stdout & more".to_owned()],
+        )
+    } else {
+        (
+            "/bin/sh".to_owned(),
+            vec![
+                "-c".to_owned(),
+                "printf 'stray stdout\\n'; while IFS= read -r _; do :; done".to_owned(),
+            ],
+        )
+    };
+    let opts = McpJourneyOptions {
+        executable: Some(PathBuf::from(program)),
+        args: Some(args),
+        ..McpJourneyOptions::default()
+    };
+    let Err(err) = McpStdioJourneyClient::start(&run, &opts) else {
+        panic!("stray stdout must fail StrictStdout");
+    };
+    assert!(
+        matches!(err, JourneySurfaceError::StrictStdout(_)),
+        "expected StrictStdout error, got {err:?}"
+    );
+    let _ = run.finish().unwrap();
+}

@@ -137,9 +137,13 @@ impl McpStdioJourneyClient {
                 Stdio::piped(),
             )
             .map_err(|err| JourneySurfaceError::Setup(format!("spawn MCP stdio: {err}")))?;
-        let stdout = StrictStdout::of(&process)
-            .map_err(|err| JourneySurfaceError::StrictStdout(err.to_string()))?
-            .within(Duration::from_secs(30));
+        let stdout = match StrictStdout::of(&process) {
+            Ok(stdout) => stdout.within(Duration::from_secs(30)),
+            Err(err) => {
+                stop_and_reap(&process);
+                return Err(JourneySurfaceError::StrictStdout(err.to_string()));
+            }
+        };
 
         let mut client = Self {
             process,
@@ -366,6 +370,24 @@ impl McpStdioJourneyClient {
     }
 }
 
+impl Drop for McpStdioJourneyClient {
+    fn drop(&mut self) {
+        stop_and_reap(&self.process);
+    }
+}
+
+/// Ensures a spawned MCP stdio child process has exited and been reaped before
+/// `TestEnv::drop` inspects live processes (ADR 0069).
+fn stop_and_reap(process: &Process) {
+    let _ = process.child().stdin.take();
+    if matches!(process.wait_within(Duration::from_secs(2)), Ok(Some(_))) {
+        return;
+    }
+    let mut child = process.child();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Lightweight Streamable HTTP MCP client for `mcp-http` Journey variants.
 pub struct McpHttpJourneyClient {
     process: Process,
@@ -417,26 +439,13 @@ impl McpHttpJourneyClient {
                 Stdio::null(),
             )
             .map_err(|err| JourneySurfaceError::Setup(format!("spawn MCP HTTP: {err}")))?;
-        let stdout =
-            process.child().stdout.take().ok_or_else(|| {
-                JourneySurfaceError::Setup("MCP HTTP stdout not piped".to_owned())
-            })?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|err| {
-            JourneySurfaceError::Setup(format!("read MCP HTTP startup JSON: {err}"))
-        })?;
-        let record: Value = serde_json::from_str(line.trim()).map_err(|err| {
-            JourneySurfaceError::Setup(format!("invalid MCP HTTP startup JSON {line:?}: {err}"))
-        })?;
-        let address = record["address"]
-            .as_str()
-            .ok_or_else(|| JourneySurfaceError::Setup("startup JSON missing address".to_owned()))?
-            .to_owned();
-        let token = record["token"]
-            .as_str()
-            .ok_or_else(|| JourneySurfaceError::Setup("startup JSON missing token".to_owned()))?
-            .to_owned();
+        let (address, token) = match read_http_startup_record(&process) {
+            Ok(record) => record,
+            Err(err) => {
+                let _ = process.interrupt_and_wait(Duration::from_secs(2));
+                return Err(err);
+            }
+        };
 
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -627,6 +636,31 @@ impl Drop for McpHttpJourneyClient {
     fn drop(&mut self) {
         let _ = self.process.interrupt_and_wait(Duration::from_secs(2));
     }
+}
+
+fn read_http_startup_record(process: &Process) -> Result<(String, String), JourneySurfaceError> {
+    let stdout = process
+        .child()
+        .stdout
+        .take()
+        .ok_or_else(|| JourneySurfaceError::Setup("MCP HTTP stdout not piped".to_owned()))?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|err| JourneySurfaceError::Setup(format!("read MCP HTTP startup JSON: {err}")))?;
+    let record: Value = serde_json::from_str(line.trim()).map_err(|err| {
+        JourneySurfaceError::Setup(format!("invalid MCP HTTP startup JSON {line:?}: {err}"))
+    })?;
+    let address = record["address"]
+        .as_str()
+        .ok_or_else(|| JourneySurfaceError::Setup("startup JSON missing address".to_owned()))?
+        .to_owned();
+    let token = record["token"]
+        .as_str()
+        .ok_or_else(|| JourneySurfaceError::Setup("startup JSON missing token".to_owned()))?
+        .to_owned();
+    Ok((address, token))
 }
 
 /// Discovers and reads all skills a host would install from the Journey's

@@ -677,51 +677,57 @@ fn assert_composed_waits_and_has_not(page: &mut OnTask) {
 }
 
 fn assert_composed_prevalidation_and_regex(page: &mut OnTask) {
-    // F3: invalid nested CSS fails immediately with invalid_params even when
+    // F3: Playwright `>>` chains fail with `selector_invalid` (ADR 0085) and
+    // unparseable nested CSS fails immediately with `invalid_params` even when
     // current is empty or an earlier filter predicate short-circuits.
-    let empty_has_invalid = json!([{ "kind": "filter", "has": { "selector": "div >> span" } }]);
-    let short_circuit_has_not = json!([
-        {
-            "kind": "filter",
-            "has_text": "no-such-text",
-            "has_not": { "selector": "div >> span" },
-        }
-    ]);
-    let empty_nested_invalid =
-        json!([{ "kind": "locator", "locator": { "selector": "div >> span" } }]);
-    for (method, selector, steps, extra) in [
-        ("locator.click", "#absent", &empty_has_invalid, json!({})),
-        (
-            "locator.wait_for",
-            "#absent",
-            &empty_has_invalid,
-            json!({ "state": "detached" }),
-        ),
-        (
-            "locator.evaluate_all",
-            "#absent",
-            &empty_has_invalid,
-            json!({ "function": "(els) => els.length" }),
-        ),
-        (
-            "locator.evaluate_all",
-            "li",
-            &short_circuit_has_not,
-            json!({ "function": "(els) => els.length" }),
-        ),
-        (
-            "locator.evaluate_all",
-            "#absent",
-            &empty_nested_invalid,
-            json!({ "function": "(els) => els.length" }),
-        ),
+    for (bad_selector, expected_code) in [
+        ("div >> span", "selector_invalid"),
+        ("div[", "invalid_params"),
     ] {
-        let reply = page.call_locator(method, selector, steps, &extra);
-        assert_eq!(
-            reply["error"]["data"]["code"],
-            json!("invalid_params"),
-            "expected invalid_params for {method} on {selector} {steps}: {reply}"
-        );
+        let empty_has_invalid = json!([{ "kind": "filter", "has": { "selector": bad_selector } }]);
+        let short_circuit_has_not = json!([
+            {
+                "kind": "filter",
+                "has_text": "no-such-text",
+                "has_not": { "selector": bad_selector },
+            }
+        ]);
+        let empty_nested_invalid =
+            json!([{ "kind": "locator", "locator": { "selector": bad_selector } }]);
+        for (method, selector, steps, extra) in [
+            ("locator.click", "#absent", &empty_has_invalid, json!({})),
+            (
+                "locator.wait_for",
+                "#absent",
+                &empty_has_invalid,
+                json!({ "state": "detached" }),
+            ),
+            (
+                "locator.evaluate_all",
+                "#absent",
+                &empty_has_invalid,
+                json!({ "function": "(els) => els.length" }),
+            ),
+            (
+                "locator.evaluate_all",
+                "li",
+                &short_circuit_has_not,
+                json!({ "function": "(els) => els.length" }),
+            ),
+            (
+                "locator.evaluate_all",
+                "#absent",
+                &empty_nested_invalid,
+                json!({ "function": "(els) => els.length" }),
+            ),
+        ] {
+            let reply = page.call_locator(method, selector, steps, &extra);
+            assert_eq!(
+                reply["error"]["data"]["code"],
+                json!(expected_code),
+                "expected {expected_code} for {method} on {selector} {steps}: {reply}"
+            );
+        }
     }
 
     // F4: ADR 0081 regex syntax & flag enforcement.

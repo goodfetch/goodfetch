@@ -25,14 +25,27 @@ use crate::common::workspace::Workspace;
 /// - Merge #102 (introduces deterministic regression: `state.txt = broken`)
 /// - Merge #103 (unrelated follow-up, still broken)
 ///
-/// Returns `(workspace, good_sha, culprit_merge_sha)`.
-fn synthetic_merge_history() -> (Workspace, String, String) {
+/// Returns `(workspace, records_dir, good_sha, culprit_merge_sha)` where
+/// `records_dir` sits outside `workspace` and already holds a canonical
+/// `record-green` entry recorded while `HEAD == good_sha` on a clean tree.
+fn synthetic_merge_history() -> (Workspace, tempfile::TempDir, String, String) {
     let workspace = repository();
     workspace.git(&["switch", "--quiet", "main"]);
     workspace.write("state.txt", b"ok\n");
     workspace.git(&["add", "state.txt"]);
     workspace.git(&["commit", "--quiet", "-m", "baseline green T3"]);
     let good_sha = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let records_dir = tempfile::tempdir().unwrap();
+    let record_out = workspace.xtask(&[
+        "gate",
+        "t3",
+        "record-green",
+        "--records",
+        records_dir.path().to_str().unwrap(),
+        "--commit",
+        &good_sha,
+    ]);
+    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
 
     // Helper: create a side branch with 1 commit, then merge --no-ff onto main.
     let merge_pr = |ws: &Workspace, branch: &str, file: &str, content: &[u8], pr: u64| -> String {
@@ -56,24 +69,13 @@ fn synthetic_merge_history() -> (Workspace, String, String) {
     let merge_102 = merge_pr(&workspace, "pr-102", "state.txt", b"broken\n", 102);
     let _merge_103 = merge_pr(&workspace, "pr-103", "unrelated-b.txt", b"b\n", 103);
 
-    (workspace, good_sha, merge_102)
+    (workspace, records_dir, good_sha, merge_102)
 }
 
 #[test]
 fn nondeterministic_fixture_is_classified_flaky_files_issue_and_skips_bisect() {
-    let (workspace, good_sha, _culprit) = synthetic_merge_history();
-    let records = workspace.path().join("gate-records");
-    std::fs::create_dir_all(&records).unwrap();
-    let record_out = workspace.xtask(&[
-        "gate",
-        "t3",
-        "record-green",
-        "--records",
-        records.to_str().unwrap(),
-        "--commit",
-        &good_sha,
-    ]);
-    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+    let (workspace, records_dir, _good_sha, _culprit) = synthetic_merge_history();
+    let records = records_dir.path();
 
     let github = GitHub::serving(&[
         (
@@ -128,19 +130,8 @@ fn nondeterministic_fixture_is_classified_flaky_files_issue_and_skips_bisect() {
 
 #[test]
 fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() {
-    let (workspace, good_sha, _culprit) = synthetic_merge_history();
-    let records = workspace.path().join("gate-records");
-    std::fs::create_dir_all(&records).unwrap();
-    let record_out = workspace.xtask(&[
-        "gate",
-        "t3",
-        "record-green",
-        "--records",
-        records.to_str().unwrap(),
-        "--commit",
-        &good_sha,
-    ]);
-    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+    let (workspace, records_dir, _good_sha, _culprit) = synthetic_merge_history();
+    let records = records_dir.path();
 
     // Every replay passes -> must classify as `not-reproduced`, NOT `flaky`,
     // and must emit no quarantine-triage command or flaky-test issue.
@@ -181,19 +172,8 @@ fn all_passing_replays_classify_as_not_reproduced_without_quarantine_or_issue() 
 
 #[test]
 fn deterministic_regression_bisects_to_exact_introducing_first_parent_merge_commit() {
-    let (workspace, good_sha, culprit_sha) = synthetic_merge_history();
-    let records = workspace.path().join("gate-records");
-    std::fs::create_dir_all(&records).unwrap();
-    let record_out = workspace.xtask(&[
-        "gate",
-        "t3",
-        "record-green",
-        "--records",
-        records.to_str().unwrap(),
-        "--commit",
-        &good_sha,
-    ]);
-    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+    let (workspace, records_dir, _good_sha, culprit_sha) = synthetic_merge_history();
+    let records = records_dir.path();
 
     // Deterministic single-test probe: passes iff `state.txt` equals `ok`.
     let deterministic_probe = "test \"$(cat state.txt)\" = ok";
@@ -549,14 +529,20 @@ fn t3_run_script_dry_run_honors_no_resume_flag_and_env() {
 
     let run = |extra_args: &[&str], env_no_resume: Option<&str>| {
         let mut cmd = Command::new(&script);
-        cmd.args(["--dry-run", "--allow-non-main", "--records"])
-            .arg(&records)
-            .args(extra_args)
-            .current_dir(repo_root)
-            .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
-            .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
-            .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
-            .env_remove("GOODFETCH_GATE_NO_RESUME");
+        cmd.args([
+            "--dry-run",
+            "--allow-non-main",
+            "--stress-base",
+            "HEAD~1",
+            "--records",
+        ])
+        .arg(&records)
+        .args(extra_args)
+        .current_dir(repo_root)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "1")
+        .env("GOODFETCH_QUIET_SHARE_LOCK", &lock_path)
+        .env_remove("GOODFETCH_QUIET_SHARE_LOCK_HELD")
+        .env_remove("GOODFETCH_GATE_NO_RESUME");
         if let Some(val) = env_no_resume {
             cmd.env("GOODFETCH_GATE_NO_RESUME", val);
         }

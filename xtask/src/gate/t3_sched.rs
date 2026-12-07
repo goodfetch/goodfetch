@@ -986,7 +986,7 @@ fn phase_meta(name: &'static str) -> PhaseMeta {
         "constrained-shuffled" => {
             meta_spec(name, &[T::TargetDebug, T::JunitShared], 8, 2, 4200, 30)
         }
-        "junit-scan" => meta_spec(name, &[T::ExclusiveHost], 2, 0, 300, 30),
+        "junit-scan" => meta_spec(name, &[T::ExclusiveHost], 2, 0, 900, 30),
         other => unreachable!("unknown T3 phase metadata: {other}"),
     }
 }

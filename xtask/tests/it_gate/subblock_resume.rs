@@ -1784,6 +1784,14 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
             "-m",
             "base",
         ],
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "head",
+        ],
     ] {
         let status = Command::new("git")
             .current_dir(&root)
@@ -1792,6 +1800,7 @@ fn setup_t3_harness_fixture() -> T3HarnessFixture {
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
     }
+    std::fs::write(root.join(".git/info/exclude"), "/ci\n/target\n").unwrap();
 
     T3HarnessFixture {
         _dir: dir,
@@ -1829,6 +1838,8 @@ fn run_real_t3_script(fx: &T3HarnessFixture, extra_env: &[(&str, &str)]) -> std:
             "--allow-non-main",
             "--allow-partial",
             "--no-resume",
+            "--stress-base",
+            "HEAD~1",
             "--records",
         ])
         .arg(&fx.records)

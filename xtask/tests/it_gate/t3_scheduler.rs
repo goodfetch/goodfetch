@@ -1450,6 +1450,8 @@ fn t3_run_sh_closes_fd8_lock_before_spawning_scheduler() {
             "off",
             "--allow-non-main",
             "--no-resume",
+            "--stress-base",
+            "HEAD",
             "--records",
         ])
         .arg(&fx.records)

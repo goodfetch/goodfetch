@@ -62,7 +62,9 @@ dry_run=false
 no_resume=false
 allow_non_main=false
 allow_partial=false
-stress_base="${GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE:-}"
+cli_allow_partial=false
+stress_base=""
+cli_stress_base_set=false
 print_plan=false
 run_phase_only=""
 records=""
@@ -71,10 +73,6 @@ target_dir="target"
 case "${GOODFETCH_GATE_NO_RESUME:-}" in
   "" | 0 | false | FALSE | no | NO) ;;
   *) no_resume=true ;;
-esac
-case "${GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL:-}" in
-  "" | 0 | false | FALSE | no | NO) ;;
-  *) allow_partial=true ;;
 esac
 
 usage="usage: ci/t3-run.sh [--mode quiet-window|disjoint-cores] [--schedule serial|lanes|lanes-fold] [--serial] [--print-plan] [--run-phase <name>] [--fuzz off|replay|quick|deep] [--skip-fuzz] [--perf quick|full] [--stress-base <ref>] [--dry-run] [--no-resume] [--allow-non-main] [--allow-partial] [--records <dir>] [--target-dir <dir>]"
@@ -147,14 +145,17 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-partial)
       allow_partial=true
+      cli_allow_partial=true
       shift
       ;;
     --stress-base)
       stress_base=${2:?$usage}
+      cli_stress_base_set=true
       shift 2
       ;;
     --stress-base=*)
       stress_base=${1#--stress-base=}
+      cli_stress_base_set=true
       shift
       ;;
     --records)
@@ -212,6 +213,49 @@ case "$perf_mode" in
     exit 2
     ;;
 esac
+
+# E4: Parse CLI flags before reading or scrubbing internal runtime variables.
+# Scheduler-spawned `--run-phase` children keep their full internal runtime
+# plumbing; top-level invocations scrub every ambient
+# `GOODFETCH_GATE_RUNTIME_T3_*` and `GOODFETCH_GATE_RUNTIME_CONSTRAINED_*`
+# variable (preserving only intentional `disjoint-cores` cgroup self-re-exec
+# worker capture keyed to `GOODFETCH_GATE_IN_CGROUP=1`).
+if [[ -n $run_phase_only ]]; then
+  if ! $cli_stress_base_set && [[ -n ${GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE:-} ]]; then
+    stress_base="$GOODFETCH_GATE_RUNTIME_T3_STRESS_BASE"
+  fi
+  if ! $cli_allow_partial; then
+    case "${GOODFETCH_GATE_RUNTIME_T3_ALLOW_PARTIAL:-}" in
+      "" | 0 | false | FALSE | no | NO) ;;
+      *) allow_partial=true ;;
+    esac
+  fi
+else
+  scrubbed_runtime_vars=()
+  while IFS= read -r runtime_var; do
+    [[ -n $runtime_var ]] || continue
+    if [[ $mode == disjoint-cores && ${GOODFETCH_GATE_IN_CGROUP:-} == 1 ]]; then
+      case "$runtime_var" in
+        GOODFETCH_GATE_RUNTIME_T3_CALLER_CAPTURED | \
+        GOODFETCH_GATE_RUNTIME_T3_CALLER_PLAYWRIGHT_WORKERS | \
+        GOODFETCH_GATE_RUNTIME_T3_CALLER_VITEST_WORKERS | \
+        GOODFETCH_GATE_RUNTIME_T3_CALLER_PYTEST_WORKERS)
+          continue
+          ;;
+      esac
+    fi
+    unset "$runtime_var"
+    scrubbed_runtime_vars+=("$runtime_var")
+  done < <(
+    {
+      compgen -v GOODFETCH_GATE_RUNTIME_T3_ || true
+      compgen -v GOODFETCH_GATE_RUNTIME_CONSTRAINED_ || true
+    } | LC_ALL=C sort -u
+  )
+  if ((${#scrubbed_runtime_vars[@]} > 0)); then
+    echo "warning: scrubbed leaked ambient T3 runtime variable(s) on top-level invocation: ${scrubbed_runtime_vars[*]}" >&2
+  fi
+fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -355,13 +399,6 @@ if [[ -n $run_phase_only ]]; then
   fi
   t3_timings_file="${GOODFETCH_T3_TIMINGS_FILE:-$common/goodfetch-t3-timings.jsonl}"
 else
-  # E4 defense-in-depth: a top-level `ci/t3-run.sh` (without `--run-phase`)
-  # must never inherit an enclosing scheduler's deferred-record sink, phase
-  # metadata file, or prior verdict.
-  unset GOODFETCH_GATE_RUNTIME_T3_DEFER_RECORD_FILE \
-    GOODFETCH_GATE_RUNTIME_T3_PHASE_META_FILE \
-    GOODFETCH_GATE_RUNTIME_T3_PRIOR_VERDICT
-
   # 1. Fail closed on < 65 GB free disk (GOODFETCH_GATE_MIN_FREE_GB).
   gate_check_free_disk "$target_dir" "The T3 target/"
 
@@ -437,11 +474,46 @@ else
     echo "warning: running T3 on non-main commit $commit (--allow-non-main); t3-state.json will NOT be updated" >&2
   fi
 
+  # X-05: Refuse dirty worktrees (ignoring `rnd/`, matching `resolve_clean_head_and_tree`)
+  # at canonical top-level T3 startup unless `--allow-non-main` was passed.
+  worktree_dirty=""
+  if ! worktree_dirty=$(git status --porcelain -- . ':(exclude)rnd'); then
+    echo "error: failed to inspect git worktree status" >&2
+    exit 1
+  fi
+  if [[ -n $worktree_dirty ]]; then
+    if ! $allow_non_main; then
+      echo "error: worktree has uncommitted changes outside rnd/; commit or stash them before running canonical T3, or pass --allow-non-main (never updates t3-state.json)" >&2
+      exit 2
+    fi
+    echo "warning: running T3 on a dirty worktree (--allow-non-main); t3-state.json will NOT be updated" >&2
+  fi
+
   # N-04a: Missing `t3-state.json` yields empty `last_green` with exit 0; an
   # unreadable or corrupt JSON file fails loudly instead of being treated as empty.
   if ! last_green=$("$here/t3-debt.sh" last-green --records "$records"); then
     echo "error: failed to read T3 state in $records/t3-state.json (refusing to treat corrupt/unreadable state as empty)" >&2
     exit 1
+  fi
+
+  # X-06: Refuse silent `HEAD~1` fallback when `last_green_commit` is null and
+  # `--stress-base` was omitted; mark partial scope when an explicit
+  # `--stress-base` is narrower than an existing non-null `last_green_commit`.
+  narrow_stress_base_reason=""
+  if [[ -z $last_green && -z $stress_base ]]; then
+    echo "error: t3-state.json has no last_green_commit and --stress-base was not provided; refusing silent HEAD~1 fallback for heavy-stress (pass --stress-base <ref> to anchor the bootstrap range)" >&2
+    exit 2
+  fi
+  if [[ -n $stress_base ]]; then
+    if ! resolved_stress_base=$(git rev-parse --verify "${stress_base}^{commit}" 2>/dev/null); then
+      echo "error: --stress-base \`$stress_base\` does not resolve to a valid commit" >&2
+      exit 2
+    fi
+    if [[ -n $last_green && $resolved_stress_base != "$last_green" ]] &&
+      ! git merge-base --is-ancestor "$resolved_stress_base" "$last_green" 2>/dev/null; then
+      narrow_stress_base_reason="explicit --stress-base ($stress_base -> $resolved_stress_base) is narrower than last_green_commit ($last_green)"
+      echo "warning: $narrow_stress_base_reason; marking partial scope (t3-state.json will NOT be updated)" >&2
+    fi
   fi
 
   # Build ordered phase list for the selected mode (legacy serial schedule).
@@ -505,6 +577,9 @@ else
     rm -rf "$xtask_target_root/nextest"
   fi
   mkdir -p "$t3_junit_dir" "$t3_meta_dir" "$root/target/result-documents" "$root/target/case-logs"
+  if [[ -n ${narrow_stress_base_reason:-} ]]; then
+    printf '%s\n' "$narrow_stress_base_reason" >>"$t3_meta_dir/partial-scope.reasons"
+  fi
   : > "$root/target/case-logs/nextest.jsonl"
   export GOODFETCH_TEST_RESULT_DOCUMENTS="$root/target/result-documents"
   export GOODFETCH_TEST_CASE_LOGS="$root/target/case-logs"
@@ -866,7 +941,8 @@ phase_timeout_seconds() {
   case "$phase" in
     nextest-t3) printf '2400\n' ;;
     ts-python) printf '1800\n' ;;
-    journeys | conformance | junit-scan) printf '300\n' ;;
+    journeys | conformance) printf '300\n' ;;
+    junit-scan) printf '900\n' ;;
     visual-docs) printf '1200\n' ;;
     docker-sinks | swarm-dst-proptest | fuzz-build) printf '1800\n' ;;
     lazyfs-smoke) printf '600\n' ;;
@@ -1347,15 +1423,36 @@ checkpoint_extra_env() {
       resolved_perf_base=$(resolve_perf_base)
       printf 'GOODFETCH_T3_PERF_MODE=%s\nGOODFETCH_PERF_BASE=%s' "$perf_mode" "$resolved_perf_base"
       ;;
+    swarm-dst-proptest)
+      printf 'PROPTEST_CASES=%s' "${PROPTEST_CASES:-256}"
+      ;;
     *) ;;
   esac
 }
 
 checkpoint_env() {
-  local extra
+  local extra filtered_vars line key extra_keys nl=$'\n'
   extra=$(checkpoint_extra_env "$1")
   if [[ -n $extra && -n $gate_vars ]]; then
-    printf '%s\n%s\n' "$gate_vars" "$extra"
+    extra_keys=$nl
+    while IFS= read -r line; do
+      [[ -n $line ]] || continue
+      extra_keys="${extra_keys}${line%%=*}${nl}"
+    done <<<"$extra"
+    filtered_vars=""
+    while IFS= read -r line; do
+      [[ -n $line ]] || continue
+      key=${line%%=*}
+      if [[ $extra_keys == *"${nl}${key}${nl}"* ]]; then
+        continue
+      fi
+      filtered_vars="${filtered_vars:+$filtered_vars$nl}$line"
+    done <<<"$gate_vars"
+    if [[ -n $filtered_vars ]]; then
+      printf '%s\n%s\n' "$filtered_vars" "$extra"
+    else
+      printf '%s\n' "$extra"
+    fi
   elif [[ -n $extra ]]; then
     printf '%s\n' "$extra"
   else
@@ -1991,13 +2088,19 @@ require_valgrind_for_phase() {
   local missing=()
   command -v valgrind >/dev/null 2>&1 || missing+=("valgrind")
   command -v gungraun-runner >/dev/null 2>&1 || missing+=("gungraun-runner")
+  if [[ $phase == counts-deep && $(uname -s) == Linux ]]; then
+    command -v strace >/dev/null 2>&1 || missing+=("strace")
+  fi
   if ((${#missing[@]} == 0)); then
     return 0
   fi
-  local missing_desc
+  local missing_desc required_desc="valgrind and gungraun-runner"
   missing_desc=$(IFS=, ; printf '%s' "${missing[*]}")
+  if [[ $phase == counts-deep && $(uname -s) == Linux ]]; then
+    required_desc="valgrind, gungraun-runner, and strace"
+  fi
   if [[ $mode == quiet-window && $(uname -s) == Linux ]] && ! $allow_partial; then
-    echo "error: T3 phase $phase requires valgrind and gungraun-runner in Linux quiet-window mode (missing: $missing_desc; pass --allow-partial to skip — partial runs never update t3-state.json)" >&2
+    echo "error: T3 phase $phase requires $required_desc in Linux quiet-window mode (missing: $missing_desc; pass --allow-partial to skip — partial runs never update t3-state.json)" >&2
     return 1
   fi
   phase_was_skipped=true
@@ -2014,7 +2117,11 @@ run_counts_deep() {
   elif ((vg_rc != 0)); then
     return "$vg_rc"
   fi
-  t3_run_cmd "$(phase_timeout_seconds "counts-deep")" "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" counts --deep
+  local strict_strace_env=()
+  if [[ $mode == quiet-window && $(uname -s) == Linux ]] && ! $allow_partial; then
+    strict_strace_env=(env GOODFETCH_COUNTS_REQUIRE_STRACE=1)
+  fi
+  t3_run_cmd "$(phase_timeout_seconds "counts-deep")" ${strict_strace_env[@]+"${strict_strace_env[@]}"} "$just_bin" xtask_bin="$GOODFETCH_XTASK_BIN" counts --deep
 }
 
 run_perf() {
@@ -2153,7 +2260,11 @@ run_swarm_dst_proptest() {
 }
 
 run_heavy_stress() {
-  local raw_base=${stress_base:-${last_green:-HEAD~1}}
+  local raw_base=${stress_base:-$last_green}
+  if [[ -z $raw_base ]]; then
+    echo "error: T3 heavy-stress has neither --stress-base nor last_green_commit; refusing silent HEAD~1 fallback (pass --stress-base <ref>)" >&2
+    return 2
+  fi
   local base
   base=$(git rev-parse --verify "${raw_base}^{commit}" 2>/dev/null || printf '%s' "$raw_base")
   local dest="$t3_junit_dir/heavy-stress"
@@ -2532,6 +2643,16 @@ else
   print_phase_summary_table
 fi
 
+# Verifies worktree cleanliness (ignoring `rnd/`) and that `HEAD` still matches
+# `$commit` before writing `t3-state.json` (`X-05`).
+t3_worktree_matches_commit() {
+  local dirty_now live_head_now
+  dirty_now=$(git status --porcelain -- . ':(exclude)rnd' 2>/dev/null) || return 1
+  [[ -z $dirty_now ]] || return 1
+  live_head_now=$(git rev-parse --verify HEAD 2>/dev/null) || return 1
+  [[ $live_head_now == "$commit" ]]
+}
+
 # Records a green fuzzing pass (`last_green_fuzz_*` and
 # `merges_since_last_green_fuzz = 0`) through the single locked `xtask` state
 # writer even when another phase failed or overall `record-green` was skipped
@@ -2540,6 +2661,10 @@ record_fuzz_green_if_eligible() {
   if [[ -f "$t3_meta_dir/fuzz_passed.flag" ]] &&
     ! $allow_non_main && $on_main_first_parent && ! $allow_partial &&
     [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then
+    if ! t3_worktree_matches_commit; then
+      echo "REFUSING t3-debt record-fuzz-green: worktree is dirty outside rnd/ or HEAD moved away from $commit" >&2
+      return 0
+    fi
     "$here/t3-debt.sh" record-fuzz-green "$commit" \
       --fuzz-mode "$fuzz_mode" \
       --records "$records" \
@@ -2577,6 +2702,10 @@ if ((verdict == 0)); then
   if $allow_non_main || ! $on_main_first_parent; then
     refuse_record_green=true
     scope_notes+=("non-main commit (--allow-non-main; t3-state.json NOT updated)")
+  fi
+  if ! t3_worktree_matches_commit; then
+    refuse_record_green=true
+    scope_notes+=("worktree is dirty outside rnd/ or HEAD no longer matches $commit (t3-state.json NOT updated)")
   fi
   if $refuse_record_green; then
     echo "REFUSING t3-debt record-green: partial or non-canonical T3 scope ($mode @ $commit)"

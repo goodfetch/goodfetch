@@ -1057,6 +1057,44 @@ mod tests {
         assert_eq!(baseline, with_excluded);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn gate_variables_captures_proptest_cases_when_set_and_zero_churn_when_unset() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let run_script = |proptest_cases: Option<&str>| -> String {
+            let mut cmd = Process::new("bash");
+            cmd.arg(repo_root.join("ci/gate-variables.sh"))
+                .current_dir(repo_root)
+                .env_remove("PROPTEST_CASES");
+            if let Some(val) = proptest_cases {
+                cmd.env("PROPTEST_CASES", val);
+            }
+            let out = cmd.output().expect("run ci/gate-variables.sh");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let unset = run_script(None);
+        assert!(
+            !unset
+                .lines()
+                .any(|line| line.starts_with("PROPTEST_CASES=")),
+            "unset PROPTEST_CASES must emit no line (zero churn): {unset}"
+        );
+        let set_one = run_script(Some("1"));
+        assert!(
+            set_one.lines().any(|line| line == "PROPTEST_CASES=1"),
+            "set PROPTEST_CASES=1 must be captured: {set_one}"
+        );
+        assert_ne!(
+            step_variables(&unset, Path::new("/worktree")),
+            step_variables(&set_one, Path::new("/worktree")),
+            "step_variables must preserve PROPTEST_CASES in host fingerprint"
+        );
+    }
+
     #[test]
     fn dpkg_probe_ignores_unrelated_packages_and_tracks_declared_dependencies() {
         let base_packages = concat!(

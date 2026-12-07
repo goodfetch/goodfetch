@@ -959,13 +959,7 @@ impl SystemdPhaseRunner {
                 junit_dir,
                 extra_env,
             } => {
-                let ck_env = match extra_env {
-                    Some(extra) if !extra.is_empty() && !self.gate_vars.is_empty() => {
-                        format!("{}\n{extra}\n", self.gate_vars)
-                    }
-                    Some(extra) if !extra.is_empty() => format!("{extra}\n"),
-                    _ => self.gate_vars.clone(),
-                };
+                let ck_env = merge_checkpoint_env(&self.gate_vars, extra_env.as_deref());
                 cmd.args([
                     "gate",
                     "phase-checkpoint",
@@ -996,7 +990,41 @@ impl SystemdPhaseRunner {
         }
         cmd
     }
+}
 
+/// Merges `extra_env` over `gate_vars`, stripping any key in `gate_vars` that
+/// `extra_env` overrides so explicit default values (such as `PROPTEST_CASES=256`
+/// vs unset) produce byte-identical checkpoint environment strings matching
+/// `ci/t3-run.sh#checkpoint_env` (`X-03`).
+fn merge_checkpoint_env(gate_vars: &str, extra_env: Option<&str>) -> String {
+    let Some(extra) = extra_env.filter(|e| !e.is_empty()) else {
+        return gate_vars.to_owned();
+    };
+    if gate_vars.is_empty() {
+        return format!("{extra}\n");
+    }
+    let extra_keys: std::collections::BTreeSet<&str> = extra
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_once('=').map_or(line, |(k, _)| k))
+        .collect();
+    let filtered: Vec<&str> = gate_vars
+        .lines()
+        .filter(|line| {
+            !line.is_empty() && {
+                let key = line.split_once('=').map_or(*line, |(k, _)| k);
+                !extra_keys.contains(key)
+            }
+        })
+        .collect();
+    if filtered.is_empty() {
+        format!("{extra}\n")
+    } else {
+        format!("{}\n{extra}\n", filtered.join("\n"))
+    }
+}
+
+impl SystemdPhaseRunner {
     fn append_timing_line(&self, rec: &TimingRecord<'_>) {
         let cgroup = serde_json::from_str::<serde_json::Value>(&rec.meta.cgroup_json)
             .unwrap_or(serde_json::Value::Null);

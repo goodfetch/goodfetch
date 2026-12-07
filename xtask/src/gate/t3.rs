@@ -44,7 +44,8 @@ use super::subblock_key::{
     SubblockSuite, compute_subblock_key_detailed, crate_split_binaries,
 };
 use super::t3_common::{
-    T3Mode, no_resume_enabled, resolve_clean_head_and_tree, resolve_host_fingerprint,
+    T3Mode, ensure_clean_worktree_at_commit, no_resume_enabled, resolve_clean_head_and_tree,
+    resolve_host_fingerprint,
 };
 use crate::affected::{self, WorkspaceMembers};
 use crate::environment::Environment;
@@ -694,6 +695,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             now,
             threshold,
         } => {
+            ensure_clean_worktree_at_commit(root, &commit, "t3 record-green")?;
             let state_path = state_path_in(&environment.path(&records));
             let timestamp = now.unwrap_or_else(utc_now_iso);
             let fuzz_tier = fuzz_mode.and_then(FuzzMode::green_tier);
@@ -719,6 +721,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
                     }
                 );
             };
+            ensure_clean_worktree_at_commit(root, &commit, "t3 record-fuzz-green")?;
             let state_path = state_path_in(&environment.path(&records));
             let timestamp = now.unwrap_or_else(utc_now_iso);
             let report = record_fuzz_green(&state_path, &commit, tier, &timestamp, threshold)?;
@@ -775,10 +778,11 @@ fn resolve_order_seed(explicit: Option<&str>, environment: &Environment) -> Opti
 }
 
 fn resolve_stress_base_oid(root: &Path, stress_base: Option<&str>) -> Result<String> {
-    let raw = stress_base
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("HEAD~1");
+    let Some(raw) = stress_base.map(str::trim).filter(|s| !s.is_empty()) else {
+        anyhow::bail!(
+            "T3 heavy-stress requires an explicit --stress-base <ref> when last_green_commit is absent (refusing silent HEAD~1 fallback)"
+        );
+    };
     let spec = format!("{raw}^{{commit}}");
     let oid = git::line(root, &["rev-parse", "--verify", &spec])
         .with_context(|| format!("resolving T3 heavy-stress base `{raw}` to a commit OID"))?;
@@ -2851,13 +2855,15 @@ mod tests {
     #[test]
     fn record_green_cli_fuzz_only_rejects_off_and_replay_and_preserves_t3_debt() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let (c1, c2) = init_clean_git_repo(&repo);
         let records = dir.path().join("records");
         let state_path = state_path_in(&records);
         let mut env = Environment::of(&[]);
-        env.root = dir.path().to_path_buf();
+        env.root = repo;
         let _ = record_green(
             &state_path,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &c1,
             T3Mode::QuietWindow,
             None,
             "2026-12-01T00:00:00Z",
@@ -2870,7 +2876,7 @@ mod tests {
             let err = run(
                 Command::RecordFuzzGreen {
                     records: records.clone(),
-                    commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                    commit: c2.clone(),
                     fuzz_mode: invalid_mode,
                     now: Some("2026-12-04T00:00:00Z".to_owned()),
                     threshold: 10,
@@ -2887,7 +2893,7 @@ mod tests {
         let code = run(
             Command::RecordFuzzGreen {
                 records: records.clone(),
-                commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                commit: c2.clone(),
                 fuzz_mode: FuzzMode::Quick,
                 now: Some("2026-12-04T00:00:00Z".to_owned()),
                 threshold: 10,
@@ -2898,15 +2904,9 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
 
         let state = load_state(&state_path).expect("load state");
-        assert_eq!(
-            state.last_green_commit.as_deref(),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
+        assert_eq!(state.last_green_commit.as_deref(), Some(c1.as_str()));
         assert_eq!(state.merges_since_last_green, 1);
-        assert_eq!(
-            state.last_green_fuzz_commit.as_deref(),
-            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-        );
+        assert_eq!(state.last_green_fuzz_commit.as_deref(), Some(c2.as_str()));
         assert_eq!(state.last_green_fuzz_tier, Some(FuzzTier::Quick));
         assert_eq!(state.merges_since_last_green_fuzz, 0);
     }
@@ -3765,5 +3765,158 @@ mod tests {
             "promoted L1 entry must clamp timestamp <= t0 ({t0}), got {}",
             entries[0].at
         );
+    }
+
+    fn init_clean_git_repo(root: &Path) -> (String, String) {
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        std::fs::create_dir_all(root).expect("create repo dir");
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@goodfetch.dev"]);
+        run_git(&["config", "user.name", "Test User"]);
+        std::fs::write(root.join("file.txt"), b"v1\n").expect("write v1");
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-q", "--no-verify", "-m", "c1"]);
+        let c1 = run_git(&["rev-parse", "HEAD"]);
+        std::fs::write(root.join("file.txt"), b"v2\n").expect("write v2");
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-q", "--no-verify", "-m", "c2"]);
+        let c2 = run_git(&["rev-parse", "HEAD"]);
+        (c1, c2)
+    }
+
+    #[test]
+    fn record_green_and_fuzz_green_refuse_dirty_worktree_outside_rnd_and_mismatched_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let records = dir.path().join("records");
+        let state_path = state_path_in(&records);
+        let (c1, c2) = init_clean_git_repo(&repo);
+        let mut env = Environment::of(&[]);
+        env.root = repo.clone();
+
+        // Mismatched HEAD (`c1` while HEAD is `c2`) must be refused on both commands.
+        let err = run(
+            Command::RecordGreen {
+                records: records.clone(),
+                commit: c1.clone(),
+                mode: T3Mode::QuietWindow,
+                fuzz_mode: Some(FuzzMode::Deep),
+                now: Some("2026-12-07T00:00:00Z".to_owned()),
+                threshold: 10,
+            },
+            &env,
+        )
+        .expect_err("record-green must refuse commit != HEAD");
+        assert!(err.to_string().contains("HEAD"), "unexpected err: {err}");
+
+        let err = run(
+            Command::RecordFuzzGreen {
+                records: records.clone(),
+                commit: c1,
+                fuzz_mode: FuzzMode::Deep,
+                now: Some("2026-12-07T00:00:00Z".to_owned()),
+                threshold: 10,
+            },
+            &env,
+        )
+        .expect_err("record-fuzz-green must refuse commit != HEAD");
+        assert!(err.to_string().contains("HEAD"), "unexpected err: {err}");
+        assert!(
+            !state_path.exists(),
+            "refused updates must leave t3-state.json untouched"
+        );
+
+        // Uncommitted changes strictly under `rnd/` are allowed.
+        std::fs::create_dir_all(repo.join("rnd")).expect("create rnd");
+        std::fs::write(repo.join("rnd/scratch.md"), b"ok\n").expect("write rnd");
+        assert_eq!(
+            run(
+                Command::RecordGreen {
+                    records: records.clone(),
+                    commit: c2.clone(),
+                    mode: T3Mode::QuietWindow,
+                    fuzz_mode: Some(FuzzMode::Quick),
+                    now: Some("2026-12-07T00:00:00Z".to_owned()),
+                    threshold: 10,
+                },
+                &env,
+            )
+            .expect("dirty rnd/ must remain allowed"),
+            ExitCode::SUCCESS
+        );
+        let after_rnd = std::fs::read_to_string(&state_path).expect("state exists");
+
+        // Control #8 (X-05): dirty file outside `rnd/` refuses both commands and preserves state.
+        std::fs::write(repo.join("dirty.txt"), b"uncommitted\n").expect("write dirty");
+        let err = run(
+            Command::RecordGreen {
+                records: records.clone(),
+                commit: c2.clone(),
+                mode: T3Mode::QuietWindow,
+                fuzz_mode: Some(FuzzMode::Deep),
+                now: Some("2026-12-07T01:00:00Z".to_owned()),
+                threshold: 10,
+            },
+            &env,
+        )
+        .expect_err("record-green must refuse dirty worktree outside rnd/");
+        assert!(
+            err.to_string().contains("uncommitted changes"),
+            "unexpected err: {err}"
+        );
+
+        let err = run(
+            Command::RecordFuzzGreen {
+                records: records.clone(),
+                commit: c2,
+                fuzz_mode: FuzzMode::Deep,
+                now: Some("2026-12-07T01:00:00Z".to_owned()),
+                threshold: 10,
+            },
+            &env,
+        )
+        .expect_err("record-fuzz-green must refuse dirty worktree outside rnd/");
+        assert!(
+            err.to_string().contains("uncommitted changes"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state_path).expect("state preserved"),
+            after_rnd,
+            "dirty refusal must not modify t3-state.json"
+        );
+    }
+
+    #[test]
+    fn resolve_stress_base_oid_refuses_absent_or_blank_base_instead_of_head_tilde_1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let (c1, _c2) = init_clean_git_repo(&repo);
+
+        for missing in [None, Some(""), Some("   ")] {
+            let err = resolve_stress_base_oid(&repo, missing).expect_err(
+                "missing --stress-base must fail closed instead of falling back to HEAD~1",
+            );
+            assert!(
+                err.to_string().contains("--stress-base"),
+                "expected --stress-base guidance: {err}"
+            );
+        }
+
+        let resolved =
+            resolve_stress_base_oid(&repo, Some(&c1)).expect("explicit --stress-base resolves");
+        assert_eq!(resolved, c1);
     }
 }

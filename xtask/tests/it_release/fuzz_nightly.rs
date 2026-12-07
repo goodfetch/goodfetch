@@ -170,27 +170,20 @@ fn stand_ins(workspace: &Workspace) -> PathBuf {
     folder
 }
 
-fn write_cargo_stand_in(folder: &Path, lock: &Path) {
-    let cargo = format!(
-        r#"#!/bin/sh
+const CARGO_STAND_IN_TEMPLATE: &str = r#"#!/bin/sh
 token=none
-if [ -n "${{GITHUB_TOKEN:-}}${{GH_TOKEN:-}}" ]; then token=token; fi
-echo "cargo $*|$token|$HOME|$PWD|${{RUSTFLAGS:-}}|${{TMPDIR:-}}" >>"{calls}"
+if [ -n "${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]; then token=token; fi
+echo "cargo $*|$token|$HOME|$PWD|${RUSTFLAGS:-}|${TMPDIR:-}" >>"__CALLS__"
 [ "$2" = fuzz ] || exit 0
 command=$3
 shift 3
-target=""
-corpus=""
-artifacts=""
-exact=""
-target_dir=""
-is_replay=0
+target="" corpus="" artifacts="" exact="" target_dir="" is_replay=0
 while [ $# -gt 0 ]; do
   case $1 in
     --fuzz-dir) shift ;;
     --target-dir) shift; target_dir=$1 ;;
-    -artifact_prefix=*) artifacts=${{1#-artifact_prefix=}} ;;
-    -exact_artifact_path=*) exact=${{1#-exact_artifact_path=}} ;;
+    -artifact_prefix=*) artifacts=${1#-artifact_prefix=} ;;
+    -exact_artifact_path=*) exact=${1#-exact_artifact_path=} ;;
     -runs=0) is_replay=1 ;;
     -*) ;;
     *) if [ -z "$target" ]; then target=$1; elif [ -z "$corpus" ]; then corpus=$1; fi ;;
@@ -199,77 +192,118 @@ while [ $# -gt 0 ]; do
 done
 case $command in
   build)
-    if [ -f "{failing_build}" ] && grep -qxF "$(basename "$PWD")" "{failing_build}"; then
-      exit 1
-    fi
-    if [ -f "{emit_engine_rlibs}" ] && [ -n "$target_dir" ]; then
+    if [ -f "__FAILING_BUILD__" ] && grep -qxF "$(basename "$PWD")" "__FAILING_BUILD__"; then exit 1; fi
+    if [ -f "__EMIT_ENGINE_RLIBS__" ] && [ -n "$target_dir" ]; then
       mkdir -p "$target_dir/release/deps"
-      crate_tag=$(basename "$PWD")
-      : >"$target_dir/release/deps/libgoodfetch_engine-$crate_tag.rlib"
+      : >"$target_dir/release/deps/libgoodfetch_engine-$(basename "$PWD").rlib"
     fi
-    if [ -f "{emit_engine_rlib_fixed}" ] && [ -n "$target_dir" ]; then
+    if [ -f "__EMIT_ENGINE_RLIB_FIXED__" ] && [ -n "$target_dir" ]; then
       mkdir -p "$target_dir/release/deps"
-      fixed_tag=$(cat "{emit_engine_rlib_fixed}")
-      : >"$target_dir/release/deps/libgoodfetch_engine-$fixed_tag.rlib"
+      : >"$target_dir/release/deps/libgoodfetch_engine-$(cat "__EMIT_ENGINE_RLIB_FIXED__").rlib"
     fi
     ;;
   run)
     mkdir -p "$corpus"
-    if [ "$is_replay" -eq 0 ]; then
-      : >"$corpus/grown-1"
-      : >"$corpus/grown-2"
-    fi
-    if [ -f "{slow_unit}" ] && grep -qxF "$target" "{slow_unit}"; then
+    if [ "$is_replay" -eq 0 ]; then : >"$corpus/grown-1"; : >"$corpus/grown-2"; fi
+    if [ -f "__SLOW_UNIT__" ] && grep -qxF "$target" "__SLOW_UNIT__"; then
       mkdir -p "$artifacts"
-      printf 'slow-input-payload' >"${{artifacts}}slow-unit-deadbeef"
+      printf 'slow-input-payload' >"${artifacts}slow-unit-deadbeef"
     fi
-    if [ -f "{holding}" ] && grep -qxF "$target" "{holding}"; then
-      trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{stopped}"; echo $held >"{stopped}-$target"; exit 143' TERM
-      echo $$ >"{held}"
-      echo $$ >"{held}-$target"
+    if [ -f "__HOLDING__" ] && grep -qxF "$target" "__HOLDING__"; then
+      trap 'held=free; if [ -f "__LOCK__/pid" ]; then held=locked; fi; echo $held >"__STOPPED__"; echo $held >"__STOPPED__-$target"; exit 143' TERM
+      echo $$ >"__HELD__"; echo $$ >"__HELD__-$target"
       ticks=0
-      while [ -f "{hold}" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
+      while [ -f "__HOLD__" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
     fi
-    if [ -f "{crashing}" ] && grep -qxF "$target" "{crashing}"; then
+    if [ -f "__BLOCK_STATUS__" ] && grep -qxF "$target" "__BLOCK_STATUS__"; then
+      night_dir=$(dirname "$(dirname "$(dirname "$artifacts")")")
+      rel_key="$(basename "$(dirname "$artifacts")")/$target"
+      rm -rf "$night_dir/status/$rel_key" && mkdir -p "$night_dir/status/$rel_key"
+      exit 0
+    fi
+    if [ -f "__CRASHING__" ] && grep -qxF "$target" "__CRASHING__"; then
+      i=1
+      while [ "$i" -le 70 ]; do echo "crash-log-line-$i for $target"; i=$((i + 1)); done
       mkdir -p "$artifacts"
-      printf 'the crashing input' >"${{artifacts}}crash-0a1b"
+      printf 'the crashing input' >"${artifacts}crash-0a1b"
       exit 1
     fi
     ;;
   cmin)
-    if [ -f "{cmin_ignore_term}" ] && grep -qxF "$target" "{cmin_ignore_term}"; then
+    if [ -f "__CMIN_IGNORE_TERM__" ] && grep -qxF "$target" "__CMIN_IGNORE_TERM__"; then
       trap '' TERM
-      echo $$ >"{cmin_held}-$target"
+      echo $$ >"__CMIN_HELD__-$target"
       ticks=0
-      while [ -f "{cmin_hold}" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
-    elif [ -f "{cmin_holding}" ] && grep -qxF "$target" "{cmin_holding}"; then
-      trap 'held=free; if [ -f "{lock}/pid" ]; then held=locked; fi; echo $held >"{cmin_stopped}-$target"; exit 143' TERM
-      echo $$ >"{cmin_held}-$target"
+      while [ -f "__CMIN_HOLD__" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
+    elif [ -f "__CMIN_HOLDING__" ] && grep -qxF "$target" "__CMIN_HOLDING__"; then
+      trap 'held=free; if [ -f "__LOCK__/pid" ]; then held=locked; fi; echo $held >"__CMIN_STOPPED__-$target"; exit 143' TERM
+      echo $$ >"__CMIN_HELD__-$target"
       ticks=0
-      while [ -f "{cmin_hold}" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
+      while [ -f "__CMIN_HOLD__" ] && [ "$ticks" -lt 6000 ]; do sleep 0.02; ticks=$((ticks + 1)); done
     fi
     ;;
-  tmin) printf '{shrunk}' >"$exact" ;;
+  tmin) printf '__SHRUNK__' >"$exact" ;;
 esac
-"#,
-        calls = folder.join("calls").display(),
-        failing_build = folder.join("failing-build").display(),
-        emit_engine_rlibs = folder.join("emit-engine-rlibs").display(),
-        emit_engine_rlib_fixed = folder.join("emit-engine-rlib-fixed").display(),
-        slow_unit = folder.join("slow-unit").display(),
-        holding = folder.join("holding").display(),
-        held = folder.join("held").display(),
-        hold = folder.join("hold").display(),
-        cmin_ignore_term = folder.join("cmin-ignore-term").display(),
-        cmin_holding = folder.join("cmin-holding").display(),
-        cmin_held = folder.join("cmin-held").display(),
-        cmin_hold = folder.join("cmin-hold").display(),
-        cmin_stopped = folder.join("cmin-stopped").display(),
-        stopped = folder.join("stopped").display(),
-        crashing = folder.join("crashing").display(),
-        lock = lock.display(),
-        shrunk = SHRUNK,
-    );
+"#;
+
+fn write_cargo_stand_in(folder: &Path, lock: &Path) {
+    let replacements = [
+        ("__CALLS__", folder.join("calls").display().to_string()),
+        (
+            "__FAILING_BUILD__",
+            folder.join("failing-build").display().to_string(),
+        ),
+        (
+            "__EMIT_ENGINE_RLIBS__",
+            folder.join("emit-engine-rlibs").display().to_string(),
+        ),
+        (
+            "__EMIT_ENGINE_RLIB_FIXED__",
+            folder.join("emit-engine-rlib-fixed").display().to_string(),
+        ),
+        (
+            "__SLOW_UNIT__",
+            folder.join("slow-unit").display().to_string(),
+        ),
+        ("__HOLDING__", folder.join("holding").display().to_string()),
+        ("__HELD__", folder.join("held").display().to_string()),
+        ("__HOLD__", folder.join("hold").display().to_string()),
+        (
+            "__CMIN_IGNORE_TERM__",
+            folder.join("cmin-ignore-term").display().to_string(),
+        ),
+        (
+            "__CMIN_HOLDING__",
+            folder.join("cmin-holding").display().to_string(),
+        ),
+        (
+            "__CMIN_HELD__",
+            folder.join("cmin-held").display().to_string(),
+        ),
+        (
+            "__CMIN_HOLD__",
+            folder.join("cmin-hold").display().to_string(),
+        ),
+        (
+            "__CMIN_STOPPED__",
+            folder.join("cmin-stopped").display().to_string(),
+        ),
+        ("__STOPPED__", folder.join("stopped").display().to_string()),
+        (
+            "__BLOCK_STATUS__",
+            folder.join("block-status").display().to_string(),
+        ),
+        (
+            "__CRASHING__",
+            folder.join("crashing").display().to_string(),
+        ),
+        ("__LOCK__", lock.display().to_string()),
+        ("__SHRUNK__", SHRUNK.to_owned()),
+    ];
+    let mut cargo = CARGO_STAND_IN_TEMPLATE.to_owned();
+    for (needle, value) in replacements {
+        cargo = cargo.replace(needle, &value);
+    }
     write_executable(&folder.join("cargo"), &cargo);
 }
 
@@ -3166,4 +3200,248 @@ fn fuzz_nightly_prints_per_target_corpus_delta_summary_to_stdout() {
             .contains("corpus_delta target=alpha/parse_b units=0->2 (+2) bytes=0->0 (+0) status=0"),
         "expected parse_b corpus delta line in stdout:\n{stdout}"
     );
+}
+
+#[test]
+fn fuzz_nightly_fails_closed_when_worker_misses_status_receipt() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("block-status"), "two\n").unwrap();
+    let receipt_path = workspace.path().join("t3-receipt/fuzz-receipt.json");
+
+    let out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_MODE", "quick"),
+            ("GOODFETCH_FUZZ_TARGET_SECONDS", "1"),
+            (
+                "GOODFETCH_FUZZ_RECEIPT_PATH",
+                &receipt_path.display().to_string(),
+            ),
+        ],
+    )
+    .output()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let night = night_ended(&workspace, &stand_in, out.status.code());
+    assert_eq!(
+        night.code,
+        Some(1),
+        "missing worker status receipt must fail closed, never pass:\nresults:\n{}\nstdout:\n{stdout}\nlog:\n{}",
+        night.results,
+        night.log
+    );
+    assert!(
+        !night.results.contains("fuzz=pass"),
+        "must never record fuzz=pass when a target receipt is missing:\n{}",
+        night.results
+    );
+    assert!(
+        night.results.contains("fuzz=fail"),
+        "expected fuzz=fail in results:\n{}",
+        night.results
+    );
+    assert!(
+        stdout.contains("a/two") && stdout.contains("missing-receipt"),
+        "expected fd 3 failure summary for missing receipt:\n{stdout}"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["schema_version"], 1);
+    assert_eq!(receipt["status"], "fail");
+    let failures = receipt["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "expected 1 failure receipt: {receipt}");
+    assert_eq!(failures[0]["target_key"], "a/two");
+    assert_eq!(failures[0]["failure_class"], "missing-receipt");
+}
+
+#[test]
+fn stage_run_rejects_incomplete_or_truncated_built_state() {
+    let workspace = fuzz_repository();
+    let stand_in = stand_ins(&workspace);
+
+    let build_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_STAGE", "build"),
+            ("GOODFETCH_FUZZ_MODE", "quick"),
+            ("GOODFETCH_FUZZ_TARGET_SECONDS", "1"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let build_night = night_ended(&workspace, &stand_in, build_out.status.code());
+    assert_eq!(build_night.code, Some(0), "{}", build_night.log);
+
+    let state_dir = workspace
+        .path()
+        .join(".claude/worktrees/fuzz-nightly/target/fuzz/state");
+    let built_state = std::fs::read_dir(&state_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "built-state"))
+        .expect("expected .built-state file");
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&state_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "atomic write must not leave temp files: {leftover_tmps:?}"
+    );
+
+    let original = std::fs::read_to_string(&built_state).unwrap();
+    let incomplete = original
+        .lines()
+        .map(|line| {
+            if line.starts_with("built=") {
+                "built= crates/a/fuzz "
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&built_state, &incomplete).unwrap();
+    let _ = std::fs::remove_file(stand_in.join("calls"));
+
+    let run_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_STAGE", "run"),
+            ("GOODFETCH_FUZZ_MODE", "quick"),
+            ("GOODFETCH_FUZZ_TARGET_SECONDS", "1"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let run_night = night_ended(&workspace, &stand_in, run_out.status.code());
+    assert_eq!(run_night.code, Some(1), "{}", run_night.log);
+    assert!(
+        run_night.calls_of("cargo").is_empty(),
+        "incomplete .built-state must fail closed before running targets: {:?}",
+        run_night.calls
+    );
+
+    // Truncated .built-state (missing built= line) must also fail closed.
+    let truncated = original
+        .lines()
+        .filter(|line| !line.starts_with("built="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&built_state, &truncated).unwrap();
+    let _ = std::fs::remove_file(stand_in.join("calls"));
+    let trunc_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_STAGE", "run"),
+            ("GOODFETCH_FUZZ_MODE", "quick"),
+            ("GOODFETCH_FUZZ_TARGET_SECONDS", "1"),
+        ],
+    )
+    .output()
+    .unwrap();
+    let trunc_night = night_ended(&workspace, &stand_in, trunc_out.status.code());
+    assert_eq!(trunc_night.code, Some(1), "{}", trunc_night.log);
+    assert_eq!(trunc_night.calls_of("cargo"), [] as [&str; 0]);
+}
+
+fn assert_t3_crash_fd3_and_receipt(stdout: &str, receipt_path: &Path) {
+    let toolchain = pinned_toolchain();
+    assert!(
+        stdout.contains("target=a/one") && stdout.contains("class=crash"),
+        "expected target key and failure class on fd 3:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("cargo +{toolchain} fuzz run --fuzz-dir fuzz one")),
+        "expected exact replay command on fd 3:\n{stdout}"
+    );
+    assert!(stdout.contains("crash-log-line-70 for one"), "{stdout}");
+    assert!(!stdout.contains("crash-log-line-1 for one"), "{stdout}");
+
+    let receipt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["schema_version"], 1);
+    assert_eq!(receipt["status"], "fail");
+    let failures = receipt["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["target_key"], "a/one");
+    assert_eq!(failures[0]["failure_class"], "crash");
+    let artifact_path = failures[0]["artifact_path"].as_str().unwrap();
+    assert!(
+        Path::new(artifact_path).is_file(),
+        "missing {artifact_path}"
+    );
+    assert!(stdout.contains(artifact_path), "{stdout}");
+    assert!(
+        failures[0]["replay_command"]
+            .as_str()
+            .unwrap()
+            .contains(artifact_path)
+    );
+}
+
+#[test]
+fn fuzz_nightly_in_t3_emits_fd3_crash_summary_receipt_and_skips_publish_until_opted_in() {
+    let workspace = fuzz_repository();
+    let (bare, clone) = fuzzing_clone(&workspace);
+    let stand_in = stand_ins(&workspace);
+    std::fs::write(stand_in.join("crashing"), "one\n").unwrap();
+    let receipt_path = workspace.path().join("t3-receipt/fuzz-receipt.json");
+    let before_bare_head = workspace.git(&["-C", &bare.display().to_string(), "rev-parse", "main"]);
+
+    let out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_IN_T3", "1"),
+            ("GOODFETCH_FUZZ_MODE", "quick"),
+            ("GOODFETCH_FUZZ_TARGET_SECONDS", "1"),
+            ("GOODFETCH_FUZZ_REPOSITORY", &clone.display().to_string()),
+            (
+                "GOODFETCH_FUZZ_RECEIPT_PATH",
+                &receipt_path.display().to_string(),
+            ),
+        ],
+    )
+    .output()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let night = night_ended(&workspace, &stand_in, out.status.code());
+    assert_eq!(night.code, Some(1), "{}", night.log);
+    assert_eq!(night.calls_of("gh"), [] as [&str; 0]);
+    let after_bare_head = workspace.git(&["-C", &bare.display().to_string(), "rev-parse", "main"]);
+    assert_eq!(before_bare_head.trim(), after_bare_head.trim());
+    assert!(night.results.contains("corpora=local (t3 no-publish)"));
+    assert!(night.results.contains("not filed (t3 no-publish)"));
+    assert_t3_crash_fd3_and_receipt(&stdout, &receipt_path);
+
+    let _ = std::fs::remove_file(stand_in.join("calls"));
+    let pub_out = job(
+        &workspace,
+        &stand_in,
+        &[
+            ("GOODFETCH_FUZZ_IN_T3", "1"),
+            ("GOODFETCH_FUZZ_PUBLISH", "1"),
+            ("GOODFETCH_FUZZ_MODE", "quick"),
+            ("GOODFETCH_FUZZ_TARGET_SECONDS", "1"),
+            ("GOODFETCH_FUZZ_REPOSITORY", &clone.display().to_string()),
+        ],
+    )
+    .output()
+    .unwrap();
+    let pub_night = night_ended(&workspace, &stand_in, pub_out.status.code());
+    assert_eq!(pub_night.code, Some(1), "{}", pub_night.log);
+    assert_ne!(pub_night.calls_of("gh"), [] as [&str; 0]);
+    let published_bare_head =
+        workspace.git(&["-C", &bare.display().to_string(), "rev-parse", "main"]);
+    assert_ne!(before_bare_head.trim(), published_bare_head.trim());
 }

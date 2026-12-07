@@ -35,11 +35,11 @@ use super::{
     Lane, MemoryHighLimit, PERF_TAIL_ACTIVE_MARKER, PERF_TAIL_CORES, PerfScope, PhaseExecOutput,
     PhaseRunner, PlanInput, ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleArguments,
     ScheduleMode, T3NodeSpec, T3SchedulePlan, T3ScheduledExecutor, build_t3_plan,
-    check_print_plan_or_records, collect_per_phase_timeout_overrides, ensure_valid_commit_label,
-    estimate_phase_duration_from_timings, execute_t3_plan, exit_code_from_status,
-    format_realized_order, parse_mem_available_gib, parse_optional_pos_u64_env,
-    parse_optional_u64_env, read_lane_m_override, read_memory_high_env, read_veto_policy,
-    render_plan,
+    check_print_plan_or_records, collect_per_phase_timeout_overrides, discover_fuzz_target_count,
+    ensure_valid_commit_label, estimate_phase_duration_from_timings, execute_t3_plan,
+    exit_code_from_status, format_realized_order, parse_mem_available_gib,
+    parse_optional_pos_u64_env, parse_optional_u64_env, read_lane_m_override, read_memory_high_env,
+    read_veto_policy, render_plan,
 };
 use crate::child_cargo;
 use crate::environment::Environment;
@@ -1921,7 +1921,7 @@ fn utc_now_iso() -> String {
     Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
+fn resolve_plan_input(args: &ScheduleArguments, root: &Path) -> Result<PlanInput> {
     let requested_schedule = if args.serial {
         ScheduleMode::Serial
     } else {
@@ -1965,6 +1965,7 @@ fn resolve_plan_input(args: &ScheduleArguments) -> Result<PlanInput> {
         lane_m_memory_high: mem_high_lane_m,
         caller_fuzz_target_seconds,
         caller_fuzz_seconds,
+        fuzz_target_count: discover_fuzz_target_count(root),
         global_timeout_override_s,
         per_phase_timeout_overrides_s,
         slice: args.slice.clone(),
@@ -1977,7 +1978,7 @@ pub(super) fn run_schedule_cli(
     started: Instant,
 ) -> Result<ExitCode> {
     check_print_plan_or_records(args)?;
-    let input = resolve_plan_input(args)?;
+    let input = resolve_plan_input(args, &environment.root)?;
     let plan = build_t3_plan(&input)?;
     if args.print_plan {
         output::line(render_plan(&plan).trim_end_matches('\n'));

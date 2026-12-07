@@ -2054,8 +2054,13 @@ run_fuzz_stage() {
       "GOODFETCH_FUZZ_MODE=$fuzz_mode" \
       "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
       "GOODFETCH_FUZZ_CORES=${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
+      "GOODFETCH_FUZZ_RECEIPT_PATH=$t3_junit_dir/$phase_name/fuzz-receipt.json" \
       "$here/fuzz-nightly.sh" "$commit" || rc=$?
   else
+    local receipt_env=()
+    if [[ $stage == run ]]; then
+      receipt_env=("GOODFETCH_FUZZ_RECEIPT_PATH=$t3_junit_dir/$phase_name/fuzz-receipt.json")
+    fi
     T3_CMD_KILL_AFTER_S="$(phase_kill_after_seconds "$phase_name")" \
       t3_run_cmd "$(phase_timeout_seconds "$phase_name")" env \
       GOODFETCH_FUZZ_IN_T3=1 \
@@ -2063,6 +2068,7 @@ run_fuzz_stage() {
       "GOODFETCH_FUZZ_STAGE=$stage" \
       "GOODFETCH_FUZZ_LOG=${GOODFETCH_FUZZ_LOG:-$common/goodfetch-fuzz-corpora}" \
       "GOODFETCH_FUZZ_CORES=${GOODFETCH_FUZZ_CORES:-$gate_cores}" \
+      ${receipt_env[@]+"${receipt_env[@]}"} \
       "$here/fuzz-nightly.sh" --stage "$stage" "$commit" || rc=$?
   fi
   if ((rc == 0)) && ! $interrupted && [[ $stage != build ]] && [[ $fuzz_mode == quick || $fuzz_mode == deep ]]; then

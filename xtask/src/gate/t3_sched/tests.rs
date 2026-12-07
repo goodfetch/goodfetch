@@ -7,15 +7,16 @@ use rstest::rstest;
 
 use super::{
     CpuSet, DEFAULT_FUZZ_DEEP_TOTAL_SECS, DEFAULT_FUZZ_QUICK_TARGET_SECS,
-    DEFAULT_FUZZ_TARGET_COUNT, DEFAULT_MIN_TWO_LANE_MEM_GIB, DemandDowngradeEvent, FuzzScope, Lane,
-    LaneMOverride, MemoryHighLimit, PerfScope, PhaseExecOutput, PhaseRunner, PlanInput,
+    DEFAULT_MIN_TWO_LANE_MEM_GIB, DemandDowngradeEvent, FALLBACK_FUZZ_TARGET_COUNT, FuzzScope,
+    Lane, LaneMOverride, MemoryHighLimit, PerfScope, PhaseExecOutput, PhaseRunner, PlanInput,
     ResolvedNodeGrant, ResourceProbe, ResourceSample, ScheduleMode, T3NodeSpec,
     T3ScheduledExecutor, VetoOutcome, VetoPolicy, VetoTracker, base_fuzz_target_seconds,
-    build_t3_plan, constrained_target_cpus, default_lane_m_count,
+    build_t3_plan, constrained_target_cpus, default_lane_m_count, discover_fuzz_target_count,
     estimate_phase_duration_from_timings, execute_t3_plan, fuzz_runs_shared_single_round,
     legacy_serial_phases, parse_hundredths, parse_mem_available_gib,
     parse_psi_some_avg10_hundredths, populate_phase_env, render_plan, resolve_runtime_grant,
     scale_fuzz_target_seconds, scale_lane_m_timeout_seconds, should_hold_fuzz_run_for_constrained,
+    try_discover_fuzz_target_count,
 };
 use crate::gate::dag::{
     DagNode, ExclusiveToken, FailureClass, FatalGateError, HaltKind, RawExecutionResult,
@@ -39,6 +40,7 @@ fn base_input(cpus: usize, schedule: ScheduleMode) -> PlanInput {
         lane_m_memory_high: MemoryHighLimit::Unbounded,
         caller_fuzz_target_seconds: None,
         caller_fuzz_seconds: None,
+        fuzz_target_count: FALLBACK_FUZZ_TARGET_COUNT,
         global_timeout_override_s: None,
         per_phase_timeout_overrides_s: BTreeMap::new(),
         slice: "goodfetch-gate.slice".to_owned(),
@@ -150,8 +152,15 @@ fn proportional_lanes_fold_split_and_deep_scaling(
         if expected_single_round {
             let scaled = fuzz_node.fuzz_target_seconds.unwrap();
             let fuzz_cores = u64::try_from(cpus - 8).unwrap();
-            let ref_cpus = u64::try_from(cpus.min(DEFAULT_FUZZ_TARGET_COUNT)).unwrap();
-            let base = base_fuzz_target_seconds(FuzzScope::Deep, cpus, None, None).unwrap();
+            let ref_cpus = u64::try_from(cpus.min(FALLBACK_FUZZ_TARGET_COUNT)).unwrap();
+            let base = base_fuzz_target_seconds(
+                FuzzScope::Deep,
+                cpus,
+                FALLBACK_FUZZ_TARGET_COUNT,
+                None,
+                None,
+            )
+            .unwrap();
             let total_cpu_s = base * ref_cpus;
             assert!(scaled * fuzz_cores >= total_cpu_s);
             assert!((scaled - 1) * fuzz_cores < total_cpu_s);
@@ -187,12 +196,12 @@ fn fuzz_target_seconds_ceil_invariant(
         base_secs,
         total_cpus,
         fuzz_cpus,
-        DEFAULT_FUZZ_TARGET_COUNT,
+        FALLBACK_FUZZ_TARGET_COUNT,
         allow_single_round,
     );
     assert_eq!(scaled, expected_secs);
-    if fuzz_runs_shared_single_round(fuzz_cpus, DEFAULT_FUZZ_TARGET_COUNT, allow_single_round) {
-        let ref_cpus = u64::try_from(total_cpus.min(DEFAULT_FUZZ_TARGET_COUNT)).unwrap();
+    if fuzz_runs_shared_single_round(fuzz_cpus, FALLBACK_FUZZ_TARGET_COUNT, allow_single_round) {
+        let ref_cpus = u64::try_from(total_cpus.min(FALLBACK_FUZZ_TARGET_COUNT)).unwrap();
         let lhs = scaled * u64::try_from(fuzz_cpus).unwrap();
         let rhs = base_secs * ref_cpus;
         assert!(lhs >= rhs, "lost CPU-seconds: {lhs} < {rhs}");
@@ -1696,59 +1705,151 @@ fn fold_wait_releases_fuzz_run_after_600s_cap_when_constrained_overruns() {
 
 #[test]
 fn base_fuzz_target_seconds_matches_fuzz_nightly_formula() {
-    // Off & Replay always return None regardless of overrides.
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Off, 32, Some(900), Some(7200)),
-        None
-    );
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Replay, 32, Some(900), Some(7200)),
-        None
-    );
+    let n = FALLBACK_FUZZ_TARGET_COUNT;
+    let cases = [
+        (FuzzScope::Off, 32, Some(900), Some(7200), None),
+        (FuzzScope::Replay, 32, Some(900), Some(7200), None),
+        (FuzzScope::Quick, 32, None, Some(7200), Some(600)),
+        (FuzzScope::Quick, 16, Some(450), Some(7200), Some(450)),
+        (FuzzScope::Deep, 32, None, None, Some(1800)),
+        (FuzzScope::Deep, 16, None, None, Some(1200)),
+        (FuzzScope::Deep, 48, None, None, Some(3600)),
+        (FuzzScope::Deep, 32, None, Some(7200), Some(3600)),
+        (FuzzScope::Deep, 32, None, Some(20), Some(10)),
+        (FuzzScope::Deep, 32, Some(900), Some(7200), Some(900)),
+        (FuzzScope::Deep, 32, None, Some(1), None),
+        (FuzzScope::Deep, 16, None, Some(2), None),
+    ];
+    for (mode, cpus, target_s, total_s, expected) in cases {
+        assert_eq!(
+            base_fuzz_target_seconds(mode, cpus, n, target_s, total_s),
+            expected,
+            "mode={mode:?} cpus={cpus} target_s={target_s:?} total_s={total_s:?}"
+        );
+    }
+}
 
-    // Quick ignores GOODFETCH_FUZZ_SECONDS and defaults to 600s unless TARGET_SECONDS is set.
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Quick, 32, None, Some(7200)),
-        Some(600)
-    );
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Quick, 16, Some(450), Some(7200)),
-        Some(450)
-    );
+#[test]
+fn discover_fuzz_target_count_tracks_workspace_manifests_and_adjusts_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "--quiet"]);
+    // Non-git or empty repo falls back safely.
+    assert_eq!(try_discover_fuzz_target_count(root), None);
+    assert_eq!(discover_fuzz_target_count(root), FALLBACK_FUZZ_TARGET_COUNT);
 
-    // Deep matches `ci/fuzz-nightly.sh`: TARGET_SECONDS wins, else total / ceil(33 / total_cpus).
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 32, None, None),
-        Some(1800)
+    std::fs::create_dir_all(root.join("crates/alpha/fuzz")).unwrap();
+    std::fs::create_dir_all(root.join("crates/ignored/fuzz")).unwrap();
+    std::fs::write(
+        root.join("crates/alpha/fuzz/Cargo.toml"),
+        "[package]\nname = \"alpha-fuzz\"\n[package.metadata]\ncargo-fuzz = true\n[[bin]]\nname = \"t1\"\n[[bin]]\nname = \"t2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/ignored/fuzz/Cargo.toml"),
+        "[package]\nname = \"ignored-fuzz\"\n[[bin]]\nname = \"not_fuzz\"\n",
+    )
+    .unwrap();
+    run_git(&[
+        "add",
+        "crates/alpha/fuzz/Cargo.toml",
+        "crates/ignored/fuzz/Cargo.toml",
+    ]);
+    assert_eq!(try_discover_fuzz_target_count(root), Some(2));
+
+    // Adding a synthetic target changes discovered count immediately.
+    std::fs::write(
+        root.join("crates/alpha/fuzz/Cargo.toml"),
+        "[package]\nname = \"alpha-fuzz\"\n[package.metadata]\ncargo-fuzz = true\n[[bin]]\nname = \"t1\"\n[[bin]]\nname = \"t2\"\n[[bin]]\nname = \"t3\"\n",
+    )
+    .unwrap();
+    assert_eq!(discover_fuzz_target_count(root), 3);
+
+    // Verify dynamic target count alters scheduled rounds, single-round oversub, and target seconds.
+    let mut small = base_input(32, ScheduleMode::LanesFold);
+    small.fuzz_target_count = 32; // fits in 1 round on 32c (base=3600) and <= 36 on 24c fold
+    let small_plan = build_t3_plan(&small).unwrap();
+    let small_fuzz = small_plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "fuzz-run")
+        .unwrap();
+    assert!(small_fuzz.fuzz_allow_single_round);
+    assert_eq!(small_fuzz.fuzz_target_seconds, Some(4800));
+
+    let mut large = base_input(32, ScheduleMode::LanesFold);
+    large.fuzz_target_count = 37; // exceeds 1.5x of 24c (36), so single-round disables
+    let large_plan = build_t3_plan(&large).unwrap();
+    let large_fuzz = large_plan
+        .nodes
+        .iter()
+        .find(|n| n.name == "fuzz-run")
+        .unwrap();
+    assert!(!large_fuzz.fuzz_allow_single_round);
+    assert_eq!(large_fuzz.fuzz_target_seconds, Some(1800));
+}
+
+#[test]
+fn discovered_fuzz_target_count_matches_fuzz_nightly_dry_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let discovered = try_discover_fuzz_target_count(repo_root)
+        .expect("workspace must have tracked cargo-fuzz manifests");
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let sudo = bin_dir.join("sudo");
+    std::fs::write(
+        &sudo,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n[ \"$1\" = -- ] && shift\nfor arg in \"$@\"; do case \"$arg\" in *hosts.yml|*git-credentials|*.env) exit 1 ;; esac; done\nexec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
     );
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 16, None, None),
-        Some(1200)
+    let out = std::process::Command::new("bash")
+        .arg(repo_root.join("ci/fuzz-nightly.sh"))
+        .arg("--dry-run")
+        .current_dir(repo_root)
+        .env("PATH", path_env)
+        .env("GOODFETCH_FUZZ_USER", "goodfetch-fuzz")
+        .env("GH_CONFIG_DIR", dir.path().join("gh"))
+        .env_remove("GOODFETCH_FUZZ_MODE")
+        .env_remove("GOODFETCH_FUZZ_STAGE")
+        .env_remove("GOODFETCH_FUZZ_TARGET_SECONDS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fuzz-nightly.sh --dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let dry_run_targets: usize = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("targets="))
+        .expect("expected targets=<N> in dry-run output")
+        .trim()
+        .parse()
+        .unwrap();
     assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 48, None, None),
-        Some(3600)
-    );
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 32, None, Some(7200)),
-        Some(3600)
-    );
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 32, None, Some(20)),
-        Some(10)
-    );
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 32, Some(900), Some(7200)),
-        Some(900)
-    );
-    // share == 0 returns None so fuzz-nightly.sh fails loudly instead of clamping or clobbering.
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 32, None, Some(1)),
-        None
-    );
-    assert_eq!(
-        base_fuzz_target_seconds(FuzzScope::Deep, 16, None, Some(2)),
-        None
+        discovered, dry_run_targets,
+        "t3_sched dynamic discovery must match ci/fuzz-nightly.sh --dry-run"
     );
 }
 

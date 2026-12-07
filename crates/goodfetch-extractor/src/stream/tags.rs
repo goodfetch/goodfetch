@@ -1,4 +1,61 @@
-//! HTML5 tag predicates used by the streaming pass's element-stack guard.
+//! HTML5 tag predicates and tag-syntax helpers used by the streaming pass's
+//! element-stack guard.
+
+/// Whether `byte` is HTML ASCII whitespace (`lol_html`'s `whitespace` arm).
+pub(super) const fn is_html_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0C' | b'\r')
+}
+
+/// Whether `name` is an HTML element whose start tag switches the HTML5
+/// tokenizer out of the data state (RCDATA, RAWTEXT, script data, or
+/// PLAINTEXT).
+///
+/// In `lol_html` 3.0.2, `before_attribute_value_state` transitions to
+/// `data_state` instead of `next_text_parsing_state` on `>` (for example
+/// `<xmp f=>` or `<script defer= >`), leaving the tokenizer in data state
+/// inside these elements and diverging from `html5ever` (issue 4514).
+pub(super) fn is_non_data_text_element(name: &str) -> bool {
+    matches!(
+        name,
+        "title"
+            | "textarea"
+            | "style"
+            | "script"
+            | "iframe"
+            | "xmp"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "plaintext"
+    )
+}
+
+/// Returns `true` when the start tag ending at absolute byte offset `tag_end`
+/// (immediately past its closing `>`) has `=` as the last non-HTML-whitespace
+/// byte before `>`, or fails closed if `tag_end` lies outside `chunk`.
+pub(super) fn tag_ended_with_equals(
+    chunk: &[u8],
+    chunk_offset: usize,
+    prev_non_ws: u8,
+    tag_end: usize,
+) -> bool {
+    let Some(gt_offset) = tag_end.checked_sub(1) else {
+        return true;
+    };
+    let Some(rel) = gt_offset.checked_sub(chunk_offset) else {
+        return true;
+    };
+    if rel >= chunk.len() || chunk[rel] != b'>' {
+        return true;
+    }
+    let last = chunk[..rel]
+        .iter()
+        .rev()
+        .copied()
+        .find(|&byte| !is_html_whitespace(byte))
+        .unwrap_or(prev_non_ws);
+    last == b'='
+}
 
 /// Whether `name` is an element a `<head>` holds before `<body>`.
 pub(super) fn is_head_content(name: &str) -> bool {

@@ -126,7 +126,7 @@ impl SessionSpares {
 pub(super) fn close_spare_parts(spare: &SparePage) {
     spare.cancel.cancel();
     let owner = &spare.page.owner;
-    owner.consent_walls().new_document();
+    owner.consent_walls().close();
     owner.events().close();
     owner.dialogs().close();
     owner.interception().close();

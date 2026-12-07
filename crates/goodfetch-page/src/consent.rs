@@ -210,9 +210,13 @@ impl Consent {
             .counted_work()
             .count(Row::RunnerRegistrations);
         prepare(&shared, &shared.cdp).await?;
+        let attached = shared
+            .driver
+            .is_main_session(&session)
+            .then(|| RunnerGuard::new(shared.walls.clone()));
         shared
             .identity
-            .spawn(listen(Arc::clone(&shared), session, events));
+            .spawn(listen(Arc::clone(&shared), session, events, attached));
         Ok(Arc::new(move |child: &Child| {
             let frame = (child.kind == ChildKind::Frame).then(|| {
                 (
@@ -277,11 +281,55 @@ async fn prepare(shared: &Shared, cdp: &CdpPage) -> Result<(), CallError> {
         .await
 }
 
+/// Keeps [`Walls`] marked with an active main-session Consent prompt runner
+/// listener for the lifetime of [`listen`], detaching and waking waiters on
+/// every exit path (target gone, cancellation, or drop before first poll).
+struct RunnerGuard(Walls);
+
+impl RunnerGuard {
+    fn new(walls: Walls) -> Self {
+        walls.attach_runner();
+        Self(walls)
+    }
+}
+
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Signals [`Walls::runner_started`] when a main-frame [`begin`] task exits
+/// for any reason (success, absent bundle, CDP error, cancellation, or drop
+/// before first poll), so `recovery::detect` never stalls waiting on `START`.
+struct StartedGuard {
+    walls: Walls,
+    loader: String,
+}
+
+impl StartedGuard {
+    fn new(walls: Walls, loader: String) -> Self {
+        Self { walls, loader }
+    }
+}
+
+impl Drop for StartedGuard {
+    fn drop(&mut self) {
+        self.walls.runner_started(&self.loader);
+    }
+}
+
 /// Reads `session`'s events until its connection ends or the owner its
 /// tasks start on, the page's, is cancelled, which takes every wall with it
 /// (ADR 0146), handing each one that asks something to a task of its own, so
 /// the connection never waits on this page.
-async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: ConsentEvents) {
+async fn listen(
+    shared: Arc<Shared>,
+    session: TargetSession,
+    mut events: ConsentEvents,
+    attached: Option<RunnerGuard>,
+) {
+    let _attached = attached;
     let owner = shared.identity.owner().clone();
     loop {
         let event = tokio::select! {
@@ -297,10 +345,6 @@ async fn listen(shared: Arc<Shared>, session: TargetSession, mut events: Consent
             () = react(&shared, &session, event) => {}
         }
     }
-    // The page's own target is gone: so is any wall it left.
-    if shared.driver.is_main_session(&session) {
-        shared.walls.new_document();
-    }
 }
 
 /// What `event` of `session` asks of the runner.
@@ -314,19 +358,33 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             shared
                 .sheets
                 .navigated(session, &navigated.frame, &navigated.loader);
-            // A new document in the page's main frame leaves the last one's
-            // wall behind.
-            if shared.driver.is_main_session(session) && navigated.main {
-                shared.walls.new_document();
+            let is_new_load =
+                shared
+                    .frames
+                    .lock()
+                    .await
+                    .navigated(session, &navigated.frame, &navigated.loader);
+            if !is_new_load {
+                return;
             }
+            // A new document in the page's main frame leaves the last one's
+            // wall behind, guarded by loader ID so a late `Navigated` for the
+            // same document cannot wipe a detected first pass (#4553).
+            let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
+            if is_main {
+                shared.walls.navigated(&navigated.loader);
+            }
+            let started =
+                is_main.then(|| StartedGuard::new(shared.walls.clone(), navigated.loader.clone()));
             let shared = Arc::clone(shared);
             let session = session.clone();
             let stopping = shared.identity.owner().child_token();
             shared.identity.clone().spawn(async move {
+                let _started = started;
                 tokio::select! {
                     biased;
                     () = stopping.cancelled() => {}
-                    () = begin(&shared, &session, navigated.frame, navigated.loader) => {}
+                    () = begin(&shared, &session, &navigated.frame, &navigated.loader) => {}
                 }
             });
         }
@@ -413,7 +471,7 @@ async fn attach(
         Ok(()) => shared
             .identity
             .clone()
-            .spawn(listen(shared, session, events)),
+            .spawn(listen(shared, session, events, None)),
         Err(failure) => {
             tracing::debug!(%failure, "an out-of-process iframe was not prepared for the Consent prompt runner");
         }
@@ -422,19 +480,30 @@ async fn attach(
 
 /// Starts the runner in the guard's world of `frame`'s new document on
 /// `session`, the document of `loader`, once its binding is there.
-async fn begin(shared: &Shared, session: &TargetSession, frame: String, loader: String) {
-    let made = shared.cdp.guard_world_on((session, &frame)).await;
+async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &str) {
+    let made = shared.cdp.guard_world_on((session, frame)).await;
     let Ok(context) = made else { return };
-    shared
+    if !shared
         .frames
         .lock()
         .await
-        .document(session, frame.clone(), context, loader);
+        .document(session, frame, context, loader)
+    {
+        return;
+    }
     if shared
         .cdp
         .bind(session, BINDING, GUARD_WORLD)
         .await
         .is_err()
+    {
+        return;
+    }
+    if !shared
+        .frames
+        .lock()
+        .await
+        .is_current(session, frame, context, loader)
     {
         return;
     }
@@ -455,7 +524,7 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: String, loader: 
             );
         }
         Err(unanswered) if unanswered.is_world_gone() => {
-            shared.cdp.forget_guard_world_on((session, &frame), context);
+            shared.cdp.forget_guard_world_on((session, frame), context);
         }
         _ => {}
     }
@@ -680,17 +749,32 @@ async fn left_wall(shared: &Shared, frame: &Frame, outcome: &Outcome) {
 /// calls wait for the pass's end; the pass's end lets them go, and starts
 /// live hiding on the document, which waited for it (ADR 0048).
 async fn first_pass(shared: &Shared, frame: &Frame, message: &Message) {
-    if !current(shared, frame).await {
+    let (current, loader) = {
+        let frames = shared.frames.lock().await;
+        (
+            frames.context(&frame.session, &frame.id) == Some(frame.context),
+            frames.loader(&frame.session, &frame.id),
+        )
+    };
+    if !current {
         return;
     }
     let main = main(shared, frame);
     match message {
-        Message::Detected if main => shared.walls.detected(),
-        Message::Settled => {
-            if main {
-                shared.walls.settled();
+        Message::Detected if main => {
+            if let Some(loader) = loader {
+                shared.walls.detected_for(&loader);
             }
-            if let Err(failure) = shared.sheets.release(&frame.session, &frame.id, None).await {
+        }
+        Message::Settled => {
+            if main && let Some(loader) = loader.as_deref() {
+                shared.walls.settled_for(loader);
+            }
+            if let Err(failure) = shared
+                .sheets
+                .release(&frame.session, &frame.id, loader.as_deref())
+                .await
+            {
                 tracing::debug!(%failure, "live hiding did not start on a document after the Consent prompt runner's first pass");
             }
         }
@@ -821,3 +905,6 @@ async fn main_world(shared: &Shared, frame: &Frame, code: &str) -> Result<bool, 
         .true_in_main_world((&frame.session, frame.context), code)
         .await
 }
+
+#[cfg(test)]
+mod tests;

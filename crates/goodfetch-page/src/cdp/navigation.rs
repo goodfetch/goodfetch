@@ -184,7 +184,7 @@ impl CdpPage {
             .follow(command, &mut events.0, &call, WaitUntil::Load, &|| false)
             .await?
         {
-            Ok(Arrived::Document(response)) => Ok(response.map(|response| *response)),
+            Ok(Arrived::Document(doc)) => Ok(doc.map(|doc| doc.response)),
             Ok(Arrived::Download { .. }) => Ok(None),
             Err(ended) => Err(CallError::new(
                 &goodfetch_protocol::page::NAVIGATION_FAILED,

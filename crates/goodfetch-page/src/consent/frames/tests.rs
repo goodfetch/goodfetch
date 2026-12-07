@@ -57,3 +57,34 @@ fn a_frame_of_a_detached_target_has_no_way_up() {
     frames.forget_session(&session("child"));
     assert_eq!(frames.owner_chain(&frame("child", "child-main")), None);
 }
+
+/// Recording a new loader clears the previous document's guard-world context
+/// and rejects a late `document` registration from an older in-flight `begin`.
+#[test]
+fn navigated_rejects_stale_document_registration_from_prior_loader() {
+    let mut frames = page();
+    let main_session = session("page");
+    let main_frame = "main".to_owned();
+
+    assert!(frames.navigated(&main_session, &main_frame, "loader-1"));
+    assert!(frames.document(&main_session, &main_frame, 10, "loader-1"));
+    assert_eq!(frames.context(&main_session, &main_frame), Some(10));
+
+    // A newer document commits before a slower `begin("loader-1")` finishes.
+    assert!(frames.navigated(&main_session, &main_frame, "loader-2"));
+    assert_eq!(frames.context(&main_session, &main_frame), None);
+    assert!(frames.document(&main_session, &main_frame, 20, "loader-2"));
+    assert!(!frames.document(&main_session, &main_frame, 11, "loader-1"));
+    assert_eq!(frames.context(&main_session, &main_frame), Some(20));
+    assert_eq!(
+        frames.loader(&main_session, &main_frame).as_deref(),
+        Some("loader-2")
+    );
+    assert!(frames.is_current(&main_session, &main_frame, 20, "loader-2"));
+    assert!(!frames.is_current(&main_session, &main_frame, 20, "loader-1"));
+
+    // A duplicate `navigated` for the current loader keeps its context and
+    // reports `false` so `consent::react` does not spawn a second `begin`.
+    assert!(!frames.navigated(&main_session, &main_frame, "loader-2"));
+    assert_eq!(frames.context(&main_session, &main_frame), Some(20));
+}

@@ -98,11 +98,21 @@ pub(crate) enum Expected {
     Failed(LoaderId, NetError),
 }
 
+/// A document a navigation arrived at: its HTTP response and the browser's
+/// `loaderId` of the committed main-frame document (`Some` whenever
+/// `Page.frameNavigated` fired for it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArrivedDocument {
+    pub(crate) response: PageResponse,
+    pub(crate) loader: Option<LoaderId>,
+}
+
 /// Where a navigation arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Arrived {
-    /// At a document, whose response it holds when a server answered it.
-    Document(Option<Box<PageResponse>>),
+    /// At a document, whose response and committed loader it holds when a
+    /// server answered it.
+    Document(Option<Box<ArrivedDocument>>),
     /// At a file the browser downloads.
     Download {
         /// The file's URL.
@@ -546,7 +556,7 @@ impl Navigation {
             if *error == NetError::HttpResponseCodeFailure
                 && let Some(response) = self.responses.get(loader)
             {
-                return Some(Ok(Arrived::Document(Some(Box::new(response.clone())))));
+                return Some(Ok(self.arrived_document(loader, response.clone())));
             }
             return Some(Err(self.ended(loader, error, superseded)));
         }
@@ -555,7 +565,7 @@ impl Navigation {
             && self.committed.contains(loader)
             && let Some(response) = response
         {
-            return Some(Ok(Arrived::Document(Some(Box::new(response.clone())))));
+            return Some(Ok(self.arrived_document(loader, response.clone())));
         }
         if let Some(error) = self.failed.get(loader) {
             return Some(Err(self.ended(loader, error, superseded)));
@@ -573,8 +583,29 @@ impl Navigation {
             return overtaken.then_some(Err(Ended::Interrupted));
         }
         let current = self.committed.last()?;
-        self.reached(current, wait_until)
-            .then(|| Ok(Arrived::Document(response.cloned().map(Box::new))))
+        self.reached(current, wait_until).then(|| {
+            Ok(Arrived::Document(response.cloned().map(|response| {
+                Box::new(ArrivedDocument {
+                    response,
+                    loader: Some(current.clone()),
+                })
+            })))
+        })
+    }
+
+    /// Pairs `response` with the latest committed main-frame `loaderId` when
+    /// `loader` itself committed (`None` if the navigation stopped before
+    /// `Page.frameNavigated` fired).
+    fn arrived_document(&self, loader: &LoaderId, response: PageResponse) -> Arrived {
+        let committed = self
+            .committed
+            .contains(loader)
+            .then(|| self.committed.last().cloned())
+            .flatten();
+        Arrived::Document(Some(Box::new(ArrivedDocument {
+            response,
+            loader: committed,
+        })))
     }
 
     /// Where the navigation of `loader` is among those the main frame

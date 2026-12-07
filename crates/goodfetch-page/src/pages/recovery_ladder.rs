@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 
 use super::{Pages, arrival, in_call};
 use crate::browser_fetch;
-use crate::cdp::driver::Arrived;
+use crate::cdp::driver::{Arrived, ArrivedDocument, PageDriver};
 use crate::page_navigation::{self, Destination};
 use crate::recovery;
 use crate::sessions::{EngineWork, OpenPage, PageEvent};
@@ -692,31 +692,15 @@ impl Pages {
         // If `login` already navigated the page off the login URL to the
         // target destination, judge that page directly; otherwise re-navigate
         // to the original destination.
-        let reload_target = if allow_current_page {
-            let current = crate::page_reads::document_url(&crate::cdp::CdpPage::of(&page.driver))
-                .await
-                .unwrap_or_default();
-            if let Destination::Url(target) = destination
-                && current == target
-            {
-                let response = PageResponse {
-                    url: current,
-                    status: 200,
-                    status_text: "OK".to_owned(),
-                    headers: BTreeMap::new(),
-                    encoding: None,
-                    from_service_worker: false,
-                    request_id: format!("recovery-{}", page_id.0),
-                    redirect_chain: Vec::new(),
-                };
-                return self
-                    .detect_and_judge_recovered(page, page_id, destination, response, false)
-                    .await;
-            }
-            destination
-        } else {
-            destination
-        };
+        if allow_current_page
+            && let Some((response, loader)) =
+                current_page_for_rejudge(&page.driver, page_id, destination).await
+        {
+            return self
+                .detect_and_judge_recovered(page, page_id, destination, response, loader, false)
+                .await;
+        }
+        let reload_target = destination;
         let page_navigation::NavigationArrived {
             arrived,
             read_encoding,
@@ -740,21 +724,28 @@ impl Pages {
                     RejudgeError::StepFailed(error.to_string())
                 }
             })?;
-        let response = match events {
+        let arrived = match events {
             Some(events) => arrival::arrived(page_id, arrived, events).await,
             None => match arrived {
-                Arrived::Document(response) => response.map(|response| *response),
+                Arrived::Document(doc) => doc.map(|doc| *doc),
                 Arrived::Download { .. } => None,
             },
         };
-        let Some(response) = response else {
+        let Some(ArrivedDocument { response, loader }) = arrived else {
             return Ok(Navigated { response: None });
         };
         if let Ok(page_events) = self.events(page_id) {
             page_events.judged(&response.request_id);
         }
-        self.detect_and_judge_recovered(page, page_id, reload_target, response, read_encoding)
-            .await
+        self.detect_and_judge_recovered(
+            page,
+            page_id,
+            reload_target,
+            response,
+            loader,
+            read_encoding,
+        )
+        .await
     }
 
     async fn detect_and_judge_recovered(
@@ -763,16 +754,27 @@ impl Pages {
         page_id: &PageId,
         destination: Destination<'_>,
         mut response: PageResponse,
+        loader: Option<String>,
         read_encoding: bool,
     ) -> Result<Navigated, RejudgeError> {
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let consent = if crate::interception::ConsentHandling::of(&page.run.identity)
+            == crate::interception::ConsentHandling::Off
+        {
+            recovery::ConsentCheck::Off
+        } else {
+            let (_, wait_limit) = page.action_timeout;
+            recovery::ConsentCheck::On {
+                loader: loader.as_deref(),
+                wait_limit,
+            }
+        };
         let mut detected = Box::pin(recovery::detect(
             &judging,
             &response,
             recovery::DetectionPlan {
                 markers: &[],
-                check_consent: crate::interception::ConsentHandling::of(&page.run.identity)
-                    != crate::interception::ConsentHandling::Off,
+                consent,
                 read_encoding,
             },
         ))
@@ -782,7 +784,10 @@ impl Pages {
             response.encoding = detected.take_encoding();
         }
         if detected.consent_detected() {
-            page.owner.consent_walls().detected();
+            match loader.as_deref() {
+                Some(loader) => page.owner.consent_walls().detected_for(loader),
+                None => page.owner.consent_walls().detected(),
+            }
         }
         match Box::pin(recovery::judge_with_read(&judging, &response, detected)).await {
             Ok(()) => Ok(Navigated {
@@ -812,3 +817,38 @@ async fn record_recovery_success(
     }
     trace::counted_provenance(&page.run, Row::NavigationProvenanceEntries, entry).await;
 }
+
+/// Reads the live main-frame URL (including any `#fragment`) and `loaderId`
+/// directly from Chromium in one `Page.getFrameTree` round trip so the
+/// `allow_current_page` recovery branch never trusts a stale `PageEvents`
+/// document loader after a same-URL reload or misses a `#fragment` match.
+async fn current_page_for_rejudge(
+    driver: &PageDriver,
+    page_id: &PageId,
+    destination: Destination<'_>,
+) -> Option<(PageResponse, Option<String>)> {
+    let Destination::Url(target) = destination else {
+        return None;
+    };
+    let Ok(current) = crate::page_reads::current_document(&crate::cdp::CdpPage::of(driver)).await
+    else {
+        return None;
+    };
+    if current.url != target {
+        return None;
+    }
+    let response = PageResponse {
+        url: current.url,
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: BTreeMap::new(),
+        encoding: None,
+        from_service_worker: false,
+        request_id: format!("recovery-{}", page_id.0),
+        redirect_chain: Vec::new(),
+    };
+    Some((response, current.loader))
+}
+
+#[cfg(test)]
+mod tests;

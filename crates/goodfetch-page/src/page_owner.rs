@@ -558,7 +558,7 @@ impl PageOwners {
             pages.iter().filter_map(|page| held.remove(page)).collect()
         };
         for owner in &ended {
-            owner.consent_walls().new_document();
+            owner.consent_walls().close();
             owner.events().close();
             owner.dialogs().close();
             owner.interception().close();

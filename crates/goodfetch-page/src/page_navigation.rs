@@ -167,8 +167,8 @@ impl Navigating {
         drop((waiting, events));
         let (followed, stopped) = self.as_the_site_sent(followed?);
         match followed {
-            Ok(Ok(Arrived::Document(Some(response))))
-                if let Some(failed) = self.answered_by_proxy(&url, &response) =>
+            Ok(Ok(Arrived::Document(Some(doc))))
+                if let Some(failed) = self.answered_by_proxy(&url, &doc.response) =>
             {
                 Err(failed)
             }
@@ -199,16 +199,16 @@ impl Navigating {
         followed: Result<Result<Arrived, Ended>, CallError>,
     ) -> (Result<Result<Arrived, Ended>, CallError>, bool) {
         match followed {
-            Ok(Ok(Arrived::Document(Some(mut response)))) => {
+            Ok(Ok(Arrived::Document(Some(mut doc)))) => {
                 let site = self
                     .page
                     .reader()
-                    .and_then(|reader| reader.site(&response.request_id));
+                    .and_then(|reader| reader.site(&doc.response.request_id));
                 let stopped = site.as_ref().is_some_and(|site| site.stopped);
                 if let Some(site) = site {
-                    response.headers = site.headers;
+                    doc.response.headers = site.headers;
                 }
-                (Ok(Ok(Arrived::Document(Some(response)))), stopped)
+                (Ok(Ok(Arrived::Document(Some(doc)))), stopped)
             }
             other => (other, false),
         }

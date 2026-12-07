@@ -193,6 +193,8 @@ impl Step {
         Self::JourneysTasks,
         Self::FeaturesTests,
         Self::CodegenTests,
+        Self::DocsSiteBuild,
+        Self::DocsSiteLinks,
         // Stage 3: t2-integration
         Self::Perf,
         Self::Counts,
@@ -202,8 +204,6 @@ impl Step {
         Self::Miri,
         Self::Loom,
         Self::Simulation,
-        Self::DocsSiteBuild,
-        Self::DocsSiteLinks,
         Self::DocsSiteAxe,
         Self::DocsSamplesChanged,
         Self::PreMerge,
@@ -236,7 +236,9 @@ impl Step {
             | Self::CountsFast
             | Self::JourneysTasks
             | Self::FeaturesTests
-            | Self::CodegenTests => Stage::QuickAndLint,
+            | Self::CodegenTests
+            | Self::DocsSiteBuild
+            | Self::DocsSiteLinks => Stage::QuickAndLint,
             Self::Perf
             | Self::Counts
             | Self::Linux
@@ -245,8 +247,6 @@ impl Step {
             | Self::Miri
             | Self::Loom
             | Self::Simulation
-            | Self::DocsSiteBuild
-            | Self::DocsSiteLinks
             | Self::DocsSiteAxe
             | Self::DocsSamplesChanged
             | Self::PreMerge

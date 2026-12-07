@@ -273,13 +273,16 @@ fi
 
 # Extract docs samples once before Stage 2 (`quick-and-lint` / `cross-compile`)
 # so Collie and Foxhound `build.rs` compile against up-to-date `include.rs`
-# files on the first build and `lint` causes zero mid-gate mtime invalidation
-# (Spec #4301 / #4304).
+# files on the first build, `lint` causes zero mid-gate mtime invalidation
+# (Spec #4301 / #4304), and `docs-site-build` can skip redundant extraction
+# without breaking standalone or `gate=docs` runs (`R-7`, #4529).
 if [[ $form != docs && -z ${GOODFETCH_GATE_ONLY:-} && -d docs ]]; then
   if [[ -n $gate_xtask_bin ]]; then
     "$gate_xtask_bin" docs-samples extract 8>&-
+    export GOODFETCH_DOCS_SAMPLES_EXTRACTED=1
   elif command -v cargo >/dev/null 2>&1 && [[ -f xtask/Cargo.toml ]]; then
     cargo run --quiet --bin xtask -- docs-samples extract 8>&-
+    export GOODFETCH_DOCS_SAMPLES_EXTRACTED=1
   fi
 fi
 

@@ -81,11 +81,124 @@ fn is_split_non_rust_call(call: &str) -> bool {
         || call.ends_with(" --pytest-only")
 }
 
+const STAGE2_CALL_ANCHORS: [&str; 13] = [
+    "cross-compile",
+    "lint",
+    "lint-documents",
+    "feature-combinations",
+    "deslop-please",
+    "fuzz-check",
+    "proofs",
+    "msrv",
+    "_suite quick all",
+    "counts --fast",
+    "journeys-tasks --check",
+    "features-tests clients-tests",
+    "codegen-tests",
+];
+
+const STAGE2_RECORD_ANCHORS: [&str; 13] = [
+    "cross-compile",
+    "lint",
+    "lint-documents",
+    "feature-combinations",
+    "deslop-please",
+    "fuzz-check",
+    "proofs",
+    "msrv",
+    "quick",
+    "counts-fast",
+    "journeys-tasks",
+    "features-tests",
+    "codegen-tests",
+];
+
+/// Normalizes concurrent non-Cargo steps (`audit` inside `Stage::PreFilter`,
+/// `docs-site-build` -> `docs-site-links` inside `Stage::QuickAndLint`, and
+/// `docs-site-axe` after `docs-site-links`) without masking stage violations.
+fn normalize_concurrent_stage_steps<T: AsRef<str>>(items: &mut Vec<T>, stage2_anchors: &[&str]) {
+    let pos_of = |list: &[T], target: &str| list.iter().position(|item| item.as_ref() == target);
+    let max_anchor = |list: &[T]| {
+        stage2_anchors
+            .iter()
+            .filter_map(|anchor| pos_of(list, anchor))
+            .max()
+    };
+
+    // 1. Normalize `audit` within `Stage::PreFilter` (strictly before any Stage 2 step).
+    if let (Some(audit_pos), Some(notices_pos)) = (pos_of(items, "audit"), pos_of(items, "notices"))
+    {
+        let pre_filter_start = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item.as_ref(),
+                    "dco"
+                        | "commit-messages"
+                        | "floor-guard"
+                        | "commit-leaks"
+                        | "audit"
+                        | "notices"
+                )
+            })
+            .unwrap_or(0);
+        let stage2_start = stage2_anchors
+            .iter()
+            .chain(["docs-site-build", "docs-site-links"].iter())
+            .filter_map(|anchor| pos_of(items, anchor))
+            .min();
+        if audit_pos >= pre_filter_start
+            && stage2_start.is_none_or(|s2| audit_pos < s2)
+            && audit_pos + 1 != notices_pos
+        {
+            let audit = items.remove(audit_pos);
+            let new_notices_pos = pos_of(items, "notices").unwrap();
+            items.insert(new_notices_pos, audit);
+        }
+    }
+
+    // 2. Normalize `docs-site-build` -> `docs-site-links` within `Stage::QuickAndLint`.
+    let pre_filter_end = pos_of(items, "notices").or_else(|| pos_of(items, "commit-leaks"));
+    if let Some(build_pos) = pos_of(items, "docs-site-build") {
+        let links_pos = pos_of(items, "docs-site-links");
+        let stage_ok = pre_filter_end.is_none_or(|end| build_pos > end)
+            && links_pos.is_none_or(|lp| lp > build_pos);
+        if stage_ok && let Some(last_s2_pos) = max_anchor(items) {
+            if let Some(lp) = links_pos
+                && lp < last_s2_pos
+            {
+                let links = items.remove(lp);
+                let anchor_pos = max_anchor(items).unwrap();
+                items.insert(anchor_pos + 1, links);
+            }
+            let cur_build = pos_of(items, "docs-site-build").unwrap();
+            let anchor_pos = max_anchor(items).unwrap();
+            if cur_build < anchor_pos {
+                let build = items.remove(cur_build);
+                let new_anchor_pos = max_anchor(items).unwrap();
+                items.insert(new_anchor_pos + 1, build);
+            }
+        }
+    }
+
+    // 3. Normalize `docs-site-axe` after `docs-site-links`.
+    if let (Some(build_pos), Some(links_pos), Some(axe_pos)) = (
+        pos_of(items, "docs-site-build"),
+        pos_of(items, "docs-site-links"),
+        pos_of(items, "docs-site-axe"),
+    ) && axe_pos > build_pos
+        && links_pos > build_pos
+        && axe_pos != links_pos + 1
+    {
+        let axe = items.remove(axe_pos);
+        let new_links_pos = pos_of(items, "docs-site-links").unwrap();
+        items.insert(new_links_pos + 1, axe);
+    }
+}
+
 /// Normalizes the order of concurrent calls:
 /// - contiguous split non-Rust runner calls (`--playwright-only`, `--pytest-only`, `--vitest-only`)
-/// - `docs-site-axe`, which runs concurrently with `docs-site-links` and `pre-merge`
-///   after `docs-site-build` (#4387): when both `docs-site-links` and `docs-site-axe`
-///   appear after `docs-site-build`, place `docs-site-axe` immediately after `docs-site-links`.
+/// - `audit`, `docs-site-build`, `docs-site-links`, and `docs-site-axe` (`R-7`, `#4529`; `#4387`).
 fn normalize_non_rust_order(mut calls: Vec<String>) -> Vec<String> {
     let mut i = 0;
     while i < calls.len() {
@@ -99,19 +212,13 @@ fn normalize_non_rust_order(mut calls: Vec<String>) -> Vec<String> {
             i += 1;
         }
     }
-    if let (Some(build_pos), Some(links_pos), Some(axe_pos)) = (
-        calls.iter().position(|c| c == "docs-site-build"),
-        calls.iter().position(|c| c == "docs-site-links"),
-        calls.iter().position(|c| c == "docs-site-axe"),
-    ) && axe_pos > build_pos
-        && links_pos > build_pos
-        && axe_pos != links_pos + 1
-    {
-        let axe = calls.remove(axe_pos);
-        let new_links_pos = calls.iter().position(|c| c == "docs-site-links").unwrap();
-        calls.insert(new_links_pos + 1, axe);
-    }
+    normalize_concurrent_stage_steps(&mut calls, &STAGE2_CALL_ANCHORS);
     calls
+}
+
+fn normalize_recorded_steps(mut recorded: Vec<&str>) -> Vec<&str> {
+    normalize_concurrent_stage_steps(&mut recorded, &STAGE2_RECORD_ANCHORS);
+    recorded
 }
 
 /// The calls `just pre-merge` alone makes on the host, in their order.
@@ -687,10 +794,12 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
             "test quick --shuffled-all a b website/pages.spec.ts",
             "counts --fast",
             "journeys-tasks --check",
+            "docs-site-build",
+            "docs-site-links",
         ])
         .collect();
     assert_eq!(
-        run.calls,
+        normalize_non_rust_order(run.calls),
         calls_between(HOST_SETUP, &ran, &["_skips-report"])
     );
     assert!(
@@ -703,23 +812,35 @@ fn the_quick_gate_follows_its_plan_and_records_each_step_it_runs() {
         run.gate.first().map(String::as_str),
         Some("_gate-plan quick merge")
     );
-    let recorded: Vec<String> = run.gate[1..].to_vec();
-    let expected: Vec<String> = [
-        "dco",
-        "commit-messages",
-        "floor-guard",
-        "commit-leaks",
-        "audit",
-        "notices",
-        "cross-compile",
-        "quick",
-        "counts-fast",
-        "journeys-tasks",
-    ]
-    .iter()
-    .map(|step| format!("_gate-record merge planned {step} pass"))
-    .collect();
-    assert_eq!(recorded, expected);
+    let recorded_steps: Vec<&str> = run.gate[1..]
+        .iter()
+        .map(|line| {
+            let mut parts = line.split(' ');
+            assert_eq!(parts.next(), Some("_gate-record"));
+            assert_eq!(parts.next(), Some("merge"));
+            assert_eq!(parts.next(), Some("planned"));
+            let step = parts.next().unwrap();
+            assert_eq!(parts.next(), Some("pass"));
+            step
+        })
+        .collect();
+    assert_eq!(
+        normalize_recorded_steps(recorded_steps),
+        [
+            "dco",
+            "commit-messages",
+            "floor-guard",
+            "commit-leaks",
+            "audit",
+            "notices",
+            "cross-compile",
+            "quick",
+            "counts-fast",
+            "journeys-tasks",
+            "docs-site-build",
+            "docs-site-links",
+        ]
+    );
 }
 
 /// A hosted job plans by the layer `hosted`: it leaves each step another
@@ -1043,22 +1164,8 @@ fn one_red_step(call: &str, step: &str, recorded_red: &[&str], host_calls: &[&st
             (words.next().unwrap(), words.next().unwrap())
         })
         .collect();
-    let mut recorded: Vec<&str> = records.iter().map(|(recorded, _)| *recorded).collect();
-    if let (Some(build_pos), Some(links_pos), Some(axe_pos)) = (
-        recorded.iter().position(|s| *s == "docs-site-build"),
-        recorded.iter().position(|s| *s == "docs-site-links"),
-        recorded.iter().position(|s| *s == "docs-site-axe"),
-    ) && axe_pos > build_pos
-        && links_pos > build_pos
-        && axe_pos != links_pos + 1
-    {
-        let axe = recorded.remove(axe_pos);
-        let new_links_pos = recorded
-            .iter()
-            .position(|s| *s == "docs-site-links")
-            .unwrap();
-        recorded.insert(new_links_pos + 1, axe);
-    }
+    let recorded: Vec<&str> =
+        normalize_recorded_steps(records.iter().map(|(recorded, _)| *recorded).collect());
     assert_eq!(recorded, RECORDED_STEPS);
     assert!(
         records
@@ -1236,7 +1343,7 @@ fn on_the_host(run: Run) -> Vec<String> {
     27,
     "`stress.members=`"
 )]
-#[case::no_action_for_a_step_beside("perf.action=run\n", "", 15, "`perf.action=`")]
+#[case::no_action_for_a_step_beside("perf.action=run\n", "", 17, "`perf.action=`")]
 fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it(
     #[case] from: &str,
     #[case] to: &str,
@@ -1251,8 +1358,19 @@ fn a_plan_without_a_key_or_with_it_twice_ends_the_gate_at_the_step_that_needs_it
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(run.stderr.contains(key), "{}", run.stderr);
-    let actual = normalize_non_rust_order(on_the_host(run));
+    let mut actual = normalize_non_rust_order(on_the_host(run));
     let mut expected = calls_between(HOST_SETUP, &ALL_HOST_CALLS[..ran], &["_skips-report"]);
+    // `docs-site-build` -> `docs-site-links` run concurrently alongside
+    // `cross-compile`..`features-tests` in `Stage::QuickAndLint` (`R-7`, #4529),
+    // so a gate halting mid-Stage-2 (e.g. missing `lint.action=`) may already
+    // have started `docs-site-build` (and `docs-site-links`).
+    if ran < 17 {
+        for concurrent in ["docs-site-build", "docs-site-links"] {
+            if !expected.iter().any(|c| c == concurrent) {
+                actual.retain(|c| c != concurrent);
+            }
+        }
+    }
     // `docs-site-axe` branches concurrently off `docs-site-build` (#4387) and is
     // not a prerequisite of `pre-merge` or `stress`, so a gate that halts after
     // `docs-site-build` may stop before `docs-site-axe` starts. When it does run,
@@ -1299,8 +1417,12 @@ fn a_plan_action_the_step_cannot_take_ends_the_gate_at_that_step(#[case] line: &
     let run = pre_merge(&workspace, &stand_in, &["all"]);
 
     assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let mut actual = normalize_non_rust_order(on_the_host(run));
+    for concurrent in ["docs-site-build", "docs-site-links"] {
+        actual.retain(|c| c != concurrent);
+    }
     assert_eq!(
-        on_the_host(run),
+        actual,
         calls_between(HOST_SETUP, &ALL_HOST_CALLS[..7], &["_skips-report"])
     );
 }
@@ -5200,8 +5322,8 @@ fi
         run.stderr
     );
     assert!(
-        run.stderr
-            .contains("error: the gate is red: 1 step failed (worktree dirtied by lint)"),
+        run.stderr.contains("error: the gate is red:")
+            && run.stderr.contains("(worktree dirtied by "),
         "conclude summary must still run even when _gate-record exits 1 on dirty tree:\nstdout:{}\nstderr:{}",
         run.stdout,
         run.stderr

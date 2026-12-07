@@ -1,5 +1,7 @@
 // Modified by Goodfetch (2026-11-14): `grab_article` prepares each
 // attempt's copy of the document, so the document is left untouched (#2639).
+// Modified by Goodfetch (2026-12-07): iterate `ancestors_it(Some(5))` in
+// `score_elements` without allocating a `Vec` per scored element (#4439).
 use dom_query::Tree;
 use foldhash::{HashMap, HashSet};
 use std::vec;
@@ -248,14 +250,12 @@ fn score_elements<'a>(
         if content_len < 25 {
             continue;
         }
-        // these elements have at least one ancestor -- their parent.
-        let ancestors = element.ancestors(Some(5));
-
         // Count commas in the element's text content without allocating a new StrTendril.
         // Equivalent to `1 + element.text().split(COMMAS).count()`, but more efficient.
         let mut content_score = 2 + score_text_content(element);
         content_score += std::cmp::min(content_len / 100, 3);
-        for (level, ancestor) in ancestors.iter().enumerate() {
+        // these elements have at least one ancestor -- their parent.
+        for (level, ancestor) in element.ancestors_it(Some(5)).enumerate() {
             if !ancestor.is_element() || ancestor.parent().is_none() {
                 continue;
             }
@@ -273,7 +273,7 @@ fn score_elements<'a>(
                 .or_insert_with(|| {
                     candidate_order.push(ancestor.id);
                     extra_score
-                        + determine_node_score(ancestor, flags.contains(GrabFlags::WeightClasses))
+                        + determine_node_score(&ancestor, flags.contains(GrabFlags::WeightClasses))
                 });
 
             if ancestor.has_name("body") {

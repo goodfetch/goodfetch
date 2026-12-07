@@ -552,21 +552,33 @@ fn collect_playwright(
     }
 }
 
+/// Positive empty-suite receipt written to `pytest.txt` when `pytest`
+/// legitimately collects zero tests (`R-6c`, `#4526`). Strictly contains no
+/// `::` substring so `pytest` parsers and `xtask gate inventory` always parse
+/// it as zero tests while saved-listing readers can distinguish an explicit
+/// empty suite from a 0-byte truncated file.
+pub(crate) const PYTEST_EMPTY_RECEIPT: &str = "# goodfetch-pytest-listing-empty";
+
+/// Returns `true` when `output` carries the explicit [`PYTEST_EMPTY_RECEIPT`]
+/// marker line.
+pub(crate) fn is_pytest_empty_receipt(output: &[u8]) -> bool {
+    std::str::from_utf8(output)
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == PYTEST_EMPTY_RECEIPT))
+}
+
 fn pytest(output: &[u8]) -> Result<Vec<Listed>> {
     let listing = std::str::from_utf8(output).context("reading pytest's listing")?;
     Ok(listing
         .lines()
-        .filter(|line| line.contains("::"))
-        .map(|line| {
-            let id = line.trim();
-            Listed {
-                test: TestId(id.to_owned()),
-                location: Location::File {
-                    path: id.split_once("::").map(|(file, _)| file.to_owned()),
-                    line: None,
-                },
-                tags: Vec::new(),
-            }
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && line.contains("::"))
+        .map(|id| Listed {
+            test: TestId(id.to_owned()),
+            location: Location::File {
+                path: id.split_once("::").map(|(file, _)| file.to_owned()),
+                line: None,
+            },
+            tags: Vec::new(),
         })
         .collect())
 }
@@ -1137,5 +1149,35 @@ echo "tests/test_shared.py::test_ok"
                 && VITEST_LISTING_SCRIPT.contains("test.location?.line"),
             "vitest-listing.mjs must enable includeTaskLocation and emit test.location?.line"
         );
+    }
+
+    #[test]
+    fn pytest_parser_ignores_comment_lines_and_empty_receipt_contains_no_double_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !PYTEST_EMPTY_RECEIPT.contains("::"),
+            "PYTEST_EMPTY_RECEIPT must never contain `::`"
+        );
+
+        let receipt_bytes = format!("{PYTEST_EMPTY_RECEIPT}\n");
+        assert!(is_pytest_empty_receipt(receipt_bytes.as_bytes()));
+        assert!(!is_pytest_empty_receipt(b""));
+        assert!(!is_pytest_empty_receipt(b"tests/test_a.py::test_ok\n"));
+        assert!(
+            parse(Runner::Pytest, dir.path(), receipt_bytes.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_executable(Runner::Pytest, dir.path(), receipt_bytes.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+
+        let with_comments =
+            b"# goodfetch-pytest-listing-empty\n# comment::with::colons\n  # indented::comment\ntests/test_ok.py::test_one\n";
+        let listed = parse_executable(Runner::Pytest, dir.path(), with_comments).unwrap();
+        let names: Vec<&str> = listed.iter().map(|t| t.test.as_str()).collect();
+        assert_eq!(names, vec!["tests/test_ok.py::test_one"]);
     }
 }

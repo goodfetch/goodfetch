@@ -35,7 +35,7 @@ use anyhow::{Context as _, Result, bail};
 
 use super::{Arguments, Cell, Family};
 use crate::check::{self, Finding};
-use crate::environment::Environment;
+use crate::environment::{Environment, StraceRequirement};
 use crate::output;
 
 /// A raw open of a Run-trace file.
@@ -116,10 +116,19 @@ pub(super) fn run(
 }
 
 /// Lists the cell as skipped for `reason`, as `ci/tool.sh` does; CI runs
-/// every part, so there it fails.
+/// every part, so there it fails, and Linux `quiet-window` T3 /
+/// `GOODFETCH_COUNTS_REQUIRE_STRACE=1` fails closed when `strace` is missing
+/// (`X-09`).
 fn skip(environment: &Environment, reason: &str) -> Result<ExitCode> {
     if environment.ci {
         bail!("{reason}, and CI runs every part");
+    }
+    if environment.strace_requirement == StraceRequirement::RequiredOnLinux
+        && cfg!(target_os = "linux")
+    {
+        bail!(
+            "{reason}, and strict strace enforcement is active (Linux quiet-window T3 / GOODFETCH_COUNTS_REQUIRE_STRACE=1)"
+        );
     }
     let target = environment.root.join("target");
     std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;

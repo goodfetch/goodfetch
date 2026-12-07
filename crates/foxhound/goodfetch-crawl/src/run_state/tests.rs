@@ -238,6 +238,7 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
                 (
                     Keys::new(|_| KEY.to_owned()),
                     Clock::paused(env.start_time()),
+                    Entropy::seeded(env.seed()),
                 ),
                 &metrics,
             );

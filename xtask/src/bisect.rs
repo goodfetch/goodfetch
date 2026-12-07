@@ -4,7 +4,10 @@
 //! 1. Runs 5 isolated targeted replays of **only** the failing test (reusing
 //!    `flake_check::run_once` under locked `retries = 0`).
 //! 2. If all replays pass (`not-reproduced`), warns about possible environment
-//!    mismatch and skips both quarantine and bisect.
+//!    mismatch, skips bisect and automatic quarantine, and emits an actionable
+//!    manual `quarantine-triage` command hint (plus a mandatory manual-triage
+//!    action when the local results store already holds same-tree pass+fail
+//!    history; `X-23`, `#4527`).
 //! 3. If some replays pass and some fail (`flaky`), files or updates a
 //!    `flaky-test` issue for same-day `quarantine.toml` entry and skips bisect.
 //! 4. If all 5 replays fail deterministically (`0/5` passed), runs
@@ -175,6 +178,10 @@ pub(crate) enum MandatoryAction {
     PriorityFixForward,
     /// Full PR revert on compile, safety, security, or durability break.
     FullRevert,
+    /// Review or file a flaky-test issue and run the manual quarantine-triage
+    /// command when a `NotReproduced` test already has same-tree pass+fail
+    /// history in the local results store (`X-23`, `#4527`).
+    ManualQuarantineTriage,
 }
 
 impl MandatoryAction {
@@ -184,6 +191,9 @@ impl MandatoryAction {
                 "priority fix-forward ticket blocking the next merge in this area"
             }
             Self::FullRevert => "full PR revert (compile, safety, security, or durability break)",
+            Self::ManualQuarantineTriage => {
+                "review or file a flaky-test issue and run the manual quarantine-triage command (same-tree pass+fail history recorded in local results store)"
+            }
         }
     }
 }
@@ -520,13 +530,178 @@ fn collect_phase_failures(
     Ok(by_bucket)
 }
 
-fn render_failure_inventory(selection: &FailureSelection, max_failures: usize) -> String {
+const FUZZ_RECEIPT_FILE: &str = "fuzz-receipt.json";
+const FUZZ_RECEIPT_SCHEMA_VERSION: u32 = 1;
+
+/// Structured fuzz phase receipt emitted by `ci/fuzz-nightly.sh` (`T03`, `X-40`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FuzzReceipt {
+    schema_version: u32,
+    #[serde(rename = "commit")]
+    _commit: String,
+    #[serde(rename = "mode")]
+    _mode: String,
+    #[serde(rename = "stage")]
+    _stage: String,
+    status: String,
+    targets_expected: usize,
+    targets_with_receipt: usize,
+    #[serde(default)]
+    failures: Vec<FuzzReceiptFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FuzzReceiptFailure {
+    target_key: String,
+    #[serde(rename = "crate_dir")]
+    _crate_dir: String,
+    #[serde(rename = "target_name")]
+    _target_name: String,
+    failure_class: String,
+    exit_status: Option<i32>,
+    artifact_path: Option<String>,
+    replay_command: String,
+    log_path: String,
+}
+
+/// One fuzz target failure ingested from a `fuzz-receipt.json` under the T3
+/// evidence directory (`X-40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FuzzPhaseFailure {
+    phase_key: String,
+    target_key: String,
+    failure_class: String,
+    exit_status: Option<i32>,
+    artifact_path: Option<String>,
+    replay_command: String,
+    log_path: String,
+}
+
+fn collect_fuzz_receipt_paths(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_file() {
+        if path
+            .file_name()
+            .is_some_and(|name| name == FUZZ_RECEIPT_FILE)
+        {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+        .with_context(|| format!("reading fuzz receipt directory `{}`", path.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry
+            .file_name()
+            .is_some_and(|name| name == manifest::RAW_ATTEMPTS_DIR || name == manifest::MERGED_DIR)
+        {
+            continue;
+        }
+        collect_fuzz_receipt_paths(&entry, out)?;
+    }
+    Ok(())
+}
+
+fn collect_fuzz_receipt_failures(
+    arguments: &TriageFromJunitArguments,
+    environment: &Environment,
+) -> Result<Vec<FuzzPhaseFailure>> {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut failures = Vec::new();
+    for raw_path in &arguments.junit {
+        let root_path = environment.path(raw_path);
+        let mut receipt_paths = Vec::new();
+        collect_fuzz_receipt_paths(&root_path, &mut receipt_paths)?;
+        receipt_paths.sort();
+        receipt_paths.dedup();
+        for receipt_path in receipt_paths {
+            let raw = std::fs::read_to_string(&receipt_path)
+                .with_context(|| format!("reading fuzz receipt `{}`", receipt_path.display()))?;
+            let receipt: FuzzReceipt = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing fuzz receipt `{}`", receipt_path.display()))?;
+            if receipt.schema_version != FUZZ_RECEIPT_SCHEMA_VERSION {
+                bail!(
+                    "unsupported fuzz receipt schema_version {} in `{}` (expected {FUZZ_RECEIPT_SCHEMA_VERSION})",
+                    receipt.schema_version,
+                    receipt_path.display()
+                );
+            }
+            let (phase_key, _) = phase_dir_for_junit(&root_path, &receipt_path);
+            let receipt_has_items = !receipt.failures.is_empty();
+            for item in receipt.failures {
+                if seen.insert((phase_key.clone(), item.target_key.clone())) {
+                    failures.push(FuzzPhaseFailure {
+                        phase_key: phase_key.clone(),
+                        target_key: item.target_key,
+                        failure_class: item.failure_class,
+                        exit_status: item.exit_status,
+                        artifact_path: item.artifact_path,
+                        replay_command: item.replay_command,
+                        log_path: item.log_path,
+                    });
+                }
+            }
+            if !receipt_has_items
+                && (receipt.status != "pass"
+                    || receipt.targets_with_receipt != receipt.targets_expected)
+            {
+                let target_key = format!("fuzz-receipt:{phase_key}");
+                if seen.insert((phase_key.clone(), target_key.clone())) {
+                    let failure_class = if receipt.targets_with_receipt == receipt.targets_expected
+                    {
+                        "phase-failed".to_owned()
+                    } else {
+                        "receipt-count-mismatch".to_owned()
+                    };
+                    failures.push(FuzzPhaseFailure {
+                        phase_key: phase_key.clone(),
+                        target_key,
+                        failure_class,
+                        exit_status: None,
+                        artifact_path: None,
+                        replay_command: format!(
+                            "inspect {} (status={}, targets_with_receipt={}/{})",
+                            receipt_path.display(),
+                            receipt.status,
+                            receipt.targets_with_receipt,
+                            receipt.targets_expected
+                        ),
+                        log_path: receipt_path.display().to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(failures)
+}
+
+fn render_failure_inventory(
+    selection: &FailureSelection,
+    fuzz_failures: &[FuzzPhaseFailure],
+    max_failures: usize,
+) -> String {
     let mut out = String::new();
     let total = selection.all.len();
-    let _ = writeln!(
-        out,
-        "t3-triage: failure inventory ({total} canonical failing test(s)):"
-    );
+    if fuzz_failures.is_empty() {
+        let _ = writeln!(
+            out,
+            "t3-triage: failure inventory ({total} canonical failing test(s)):"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "t3-triage: failure inventory ({total} canonical failing test(s), {} fuzz failure(s)):",
+            fuzz_failures.len()
+        );
+    }
     for (idx, failure) in selection.all.iter().enumerate() {
         let status = if idx < selection.selected.len() {
             if failure.non_replayable_reason.is_some() {
@@ -552,6 +727,26 @@ fn render_failure_inventory(selection: &FailureSelection, max_failures: usize) -
             status
         );
     }
+    for (idx, fuzz) in fuzz_failures.iter().enumerate() {
+        let exit_str = fuzz
+            .exit_status
+            .map_or_else(|| "none".to_owned(), |code| code.to_string());
+        let artifact_str = fuzz.artifact_path.as_deref().unwrap_or("none");
+        let _ = writeln!(
+            out,
+            "  F{}. [{}] (fuzz) {} [class={}, exit={}, artifact={}] (non-replayable)",
+            idx + 1,
+            fuzz.phase_key,
+            fuzz.target_key,
+            fuzz.failure_class,
+            exit_str,
+            artifact_str
+        );
+        let _ = writeln!(out, "      replay: {}", fuzz.replay_command);
+        if !fuzz.log_path.is_empty() {
+            let _ = writeln!(out, "      log: {}", fuzz.log_path);
+        }
+    }
     if !selection.omitted.is_empty() {
         let _ = writeln!(
             out,
@@ -571,20 +766,60 @@ fn render_failure_inventory(selection: &FailureSelection, max_failures: usize) -
     out.trim_end().to_owned()
 }
 
+fn fuzz_failure_report(failure: &FuzzPhaseFailure) -> TriageReport {
+    let exit_str = failure
+        .exit_status
+        .map_or_else(|| "none".to_owned(), |code| code.to_string());
+    let artifact_str = failure.artifact_path.as_deref().unwrap_or("none");
+    let mut note = format!(
+        "fuzz {} failure (phase={}, exit={exit_str}); artifact={artifact_str}; replay: {}",
+        failure.failure_class, failure.phase_key, failure.replay_command
+    );
+    if !failure.log_path.is_empty() {
+        let _ = write!(note, "; log: {}", failure.log_path);
+    }
+    TriageReport {
+        runner: "fuzz".to_owned(),
+        test_id: failure.target_key.clone(),
+        outcome: TriageOutcome::NonReplayable,
+        count: 0,
+        passed: 0,
+        failed: 0,
+        inconclusive: 0,
+        bisect_skipped: true,
+        flaky_issue_action: None,
+        quarantine_command: None,
+        good_commit: None,
+        bad_commit: None,
+        culprit_commit: None,
+        culprit_subject: None,
+        introducing_pr: None,
+        mandatory_action: None,
+        bisect_steps: 0,
+        note: Some(note),
+    }
+}
+
 pub(crate) fn run_from_junit(
     arguments: &TriageFromJunitArguments,
     environment: &Environment,
 ) -> Result<ExitCode> {
     let by_bucket = collect_phase_failures(arguments, environment)?;
     let selection = select_balanced_failures(by_bucket, arguments.max_failures);
-    if selection.all.is_empty() {
+    let fuzz_failures = collect_fuzz_receipt_failures(arguments, environment)?;
+    if selection.all.is_empty() && fuzz_failures.is_empty() {
         output::line("t3-triage: no failing test cases found in provided JUnit file(s)");
         return Ok(ExitCode::SUCCESS);
     }
     output::line(&render_failure_inventory(
         &selection,
+        &fuzz_failures,
         arguments.max_failures,
     ));
+    for fuzz in &fuzz_failures {
+        let report = fuzz_failure_report(fuzz);
+        output::line(&render_report(&report));
+    }
     for failure in selection.selected {
         if let Some(reason) = &failure.non_replayable_reason {
             let report = non_replayable_report(failure.runner, &failure.test_id, reason);
@@ -721,6 +956,7 @@ fn bisect_unavailable_report(
     passed: u32,
     failed: u32,
     bad_commit: String,
+    state_path: &Path,
 ) -> TriageReport {
     TriageReport {
         runner: arguments.runner.name().to_owned(),
@@ -740,10 +976,12 @@ fn bisect_unavailable_report(
         introducing_pr: None,
         mandatory_action: Some(classify_action(arguments.severity, test.as_str(), "")),
         bisect_steps: 0,
-        note: Some(
-            "no last green T3 commit recorded; pass `--good <commit>` to run `git bisect --first-parent`"
-                .to_owned(),
-        ),
+        note: Some(format!(
+            "BisectUnavailable: `last_green_commit` is null in {}; pass `--good <sha>` (for example `just t3-triage {} {:?} --good <sha>`) to run `git bisect --first-parent`, or complete a canonical green `quiet-window` `just t3-run` to anchor `last_green_commit`",
+            state_path.display(),
+            arguments.runner.name(),
+            test.as_str(),
+        )),
     }
 }
 
@@ -753,7 +991,28 @@ fn not_reproduced_report(
     count: u32,
     passed: u32,
     failed: u32,
+    has_same_tree_flake_history: bool,
 ) -> TriageReport {
+    let quarantine_cmd = format!(
+        "just quarantine-triage {} {:?} <flaky-test-issue-number> --evidence \"failed in T3, {passed}/{count} passed in isolated replay\" --write",
+        runner.name(),
+        test.as_str()
+    );
+    let (mandatory_action, note) = if has_same_tree_flake_history {
+        (
+            Some(MandatoryAction::ManualQuarantineTriage),
+            format!(
+                "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and automatic quarantine skipped, but the local results store already holds same-tree pass+fail history for this test; run the manual quarantine-triage command after reviewing or filing a flaky-test issue"
+            ),
+        )
+    } else {
+        (
+            None,
+            format!(
+                "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and automatic quarantine skipped; if this test recurs, run the manual quarantine-triage command after reviewing or filing a flaky-test issue"
+            ),
+        )
+    };
     TriageReport {
         runner: runner.name().to_owned(),
         test_id: test.to_string(),
@@ -764,17 +1023,42 @@ fn not_reproduced_report(
         inconclusive: 0,
         bisect_skipped: true,
         flaky_issue_action: None,
-        quarantine_command: None,
+        quarantine_command: Some(quarantine_cmd),
         good_commit: None,
         bad_commit: None,
         culprit_commit: None,
         culprit_subject: None,
         introducing_pr: None,
-        mandatory_action: None,
+        mandatory_action,
         bisect_steps: 0,
-        note: Some(format!(
-            "warning: all {count} targeted replays passed (not reproduced); possible environment mismatch (cgroup CPU/memory pressure or order seed) — bisect and quarantine skipped"
-        )),
+        note: Some(note),
+    }
+}
+
+fn has_same_tree_flake_history(
+    root: &Path,
+    runner: Runner,
+    test: &TestId,
+    environment: &Environment,
+) -> bool {
+    let store = if let Some(dir) = &environment.results_dir {
+        environment.path(dir)
+    } else {
+        let common = git::line(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map_or_else(|_| root.join(".git"), PathBuf::from);
+        common.join("goodfetch-test-results")
+    };
+    if !store.join("runs").is_dir() {
+        return false;
+    }
+    match scan::scan_local(&store, None, scan::ScanWindow::current_two_months()) {
+        Ok(report) => report.flaky.iter().any(|candidate| {
+            candidate.runner == runner.name() && candidate.test_id == test.as_str()
+        }),
+        Err(_) => false,
     }
 }
 
@@ -850,12 +1134,15 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
         ));
     }
     if summary.passed == count {
+        let has_flake_history =
+            has_same_tree_flake_history(root, arguments.runner, &test, environment);
         return Ok(not_reproduced_report(
             arguments.runner,
             &test,
             count,
             summary.passed,
             summary.failed,
+            has_flake_history,
         ));
     }
     if summary.passed > 0 {
@@ -879,7 +1166,8 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
     }
 
     let bad_commit = git::commit(root, &arguments.bad)?;
-    let good_commit = resolve_good_commit(root, arguments, environment)?;
+    let state_path = resolve_t3_state_path(root, arguments, environment);
+    let good_commit = resolve_good_commit(root, arguments, &state_path)?;
     let Some(good_commit) = good_commit else {
         return Ok(bisect_unavailable_report(
             arguments,
@@ -888,6 +1176,7 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
             summary.passed,
             summary.failed,
             bad_commit,
+            &state_path,
         ));
     };
 
@@ -1134,15 +1423,12 @@ fn maybe_file_flaky_issue(
     Ok(issues.actions().first().cloned())
 }
 
-fn resolve_good_commit(
+fn resolve_t3_state_path(
     root: &Path,
     arguments: &T3TriageArguments,
     environment: &Environment,
-) -> Result<Option<String>> {
-    if let Some(explicit) = &arguments.good {
-        return Ok(Some(git::commit(root, explicit)?));
-    }
-    let state_path = if let Some(dir) = &arguments.records {
+) -> PathBuf {
+    if let Some(dir) = &arguments.records {
         environment.path(dir).join(t3::STATE_FILE_NAME)
     } else if let Some(path) = &environment.t3_state {
         environment.path(path)
@@ -1155,8 +1441,18 @@ fn resolve_good_commit(
         )
         .map_or_else(|_| root.join(".git"), PathBuf::from);
         common.join("goodfetch-gate-runs").join(t3::STATE_FILE_NAME)
-    };
-    let state = t3::load_state(&state_path)?;
+    }
+}
+
+fn resolve_good_commit(
+    root: &Path,
+    arguments: &T3TriageArguments,
+    state_path: &Path,
+) -> Result<Option<String>> {
+    if let Some(explicit) = &arguments.good {
+        return Ok(Some(git::commit(root, explicit)?));
+    }
+    let state = t3::load_state(state_path)?;
     match state.last_green_commit {
         Some(commit) => Ok(Some(git::commit(root, &commit)?)),
         None => Ok(None),
@@ -1498,10 +1794,14 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::path::Path;
 
+    use rstest::rstest;
+
     use super::{
-        PhaseFailure, is_swarm_t3_simulation, parse_simulation_seed_from_junit,
+        PhaseFailure, TriageFromJunitArguments, TriageOutcome, collect_fuzz_receipt_failures,
+        fuzz_failure_report, is_swarm_t3_simulation, parse_simulation_seed_from_junit,
         select_balanced_failures,
     };
+    use crate::Environment;
     use crate::runners::Runner;
 
     fn failure_for(phase: &str, runner: Runner, test_id: &str) -> PhaseFailure {
@@ -1642,7 +1942,7 @@ mod tests {
             ]
         );
         assert_eq!(selection.omitted.len(), 2);
-        let inventory = super::render_failure_inventory(&selection, 3);
+        let inventory = super::render_failure_inventory(&selection, &[], 3);
         assert!(inventory.contains("2 omitted of 5"), "{inventory}");
     }
 
@@ -1745,6 +2045,107 @@ mod tests {
                 false,
             ),
             "skip"
+        );
+    }
+
+    #[rstest]
+    #[case::status_fail_empty_failures("fail", 10, 10)]
+    #[case::receipt_count_mismatch_with_fail("fail", 10, 8)]
+    #[case::receipt_count_mismatch_with_pass("pass", 10, 8)]
+    fn collect_fuzz_receipt_failures_surfaces_non_replayable_finding_when_failed_or_incomplete_without_items(
+        #[case] status: &str,
+        #[case] targets_expected: usize,
+        #[case] targets_with_receipt: usize,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fuzz_dir = dir.path().join("fuzz-run");
+        std::fs::create_dir_all(&fuzz_dir).expect("create fuzz-run dir");
+        std::fs::write(
+            fuzz_dir.join("fuzz-receipt.json"),
+            format!(
+                r#"{{
+  "schema_version": 1,
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "deep",
+  "stage": "run",
+  "status": "{status}",
+  "targets_expected": {targets_expected},
+  "targets_with_receipt": {targets_with_receipt},
+  "failures": []
+}}"#
+            ),
+        )
+        .expect("write fuzz-receipt.json");
+
+        let args = TriageFromJunitArguments {
+            junit: vec![dir.path().to_path_buf()],
+            records: Some(dir.path().join("records")),
+            max_failures: 5,
+            no_bisect: true,
+            local_only: true,
+            test_command: None,
+            require_replay_junit: false,
+            github: crate::github::Arguments {
+                repository: "goodfetch/goodfetch".to_owned(),
+                api_url: crate::github::API_URL.to_owned(),
+            },
+        };
+        let mut env = Environment::of(&[]);
+        env.root = dir.path().to_path_buf();
+
+        let failures =
+            collect_fuzz_receipt_failures(&args, &env).expect("collect_fuzz_receipt_failures");
+        assert_eq!(
+            failures.len(),
+            1,
+            "failed or incomplete fuzz receipt with empty failures[] must surface 1 finding"
+        );
+        let report = fuzz_failure_report(&failures[0]);
+        assert_eq!(report.outcome, TriageOutcome::NonReplayable);
+        assert_eq!(report.runner, "fuzz");
+    }
+
+    #[test]
+    fn collect_fuzz_receipt_failures_ignores_passing_complete_receipt_without_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fuzz_dir = dir.path().join("fuzz-run");
+        std::fs::create_dir_all(&fuzz_dir).expect("create fuzz-run dir");
+        std::fs::write(
+            fuzz_dir.join("fuzz-receipt.json"),
+            r#"{
+  "schema_version": 1,
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "deep",
+  "stage": "run",
+  "status": "pass",
+  "targets_expected": 10,
+  "targets_with_receipt": 10,
+  "failures": []
+}"#,
+        )
+        .expect("write fuzz-receipt.json");
+
+        let args = TriageFromJunitArguments {
+            junit: vec![dir.path().to_path_buf()],
+            records: Some(dir.path().join("records")),
+            max_failures: 5,
+            no_bisect: true,
+            local_only: true,
+            test_command: None,
+            require_replay_junit: false,
+            github: crate::github::Arguments {
+                repository: "goodfetch/goodfetch".to_owned(),
+                api_url: crate::github::API_URL.to_owned(),
+            },
+        };
+        let mut env = Environment::of(&[]);
+        env.root = dir.path().to_path_buf();
+
+        let failures =
+            collect_fuzz_receipt_failures(&args, &env).expect("collect_fuzz_receipt_failures");
+        assert!(
+            failures.is_empty(),
+            "clean passing fuzz receipt with matching counts must emit 0 failures"
         );
     }
 }

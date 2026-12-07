@@ -20,6 +20,8 @@
 use std::collections::BTreeMap;
 use std::io::Read as _;
 #[cfg(target_os = "linux")]
+use std::io::Write as _;
+#[cfg(target_os = "linux")]
 use std::net::TcpStream;
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -40,7 +42,10 @@ use goodfetch_sink::{
 #[cfg(target_os = "linux")]
 use goodfetch_sink::{ObjectStoreBackend, ObjectStoreDestination};
 #[cfg(target_os = "linux")]
-use goodfetch_test_support::unicode_record;
+use goodfetch_test_support::{
+    ContainerState, container_engine, container_logs, container_state, detached_run_args,
+    force_remove_container, published_port, unicode_record,
+};
 #[cfg(target_os = "linux")]
 use object_store::ObjectStoreExt as _;
 use serde_json::{Value, json};
@@ -285,15 +290,7 @@ impl RustFs {
     ));
 
     fn start(bucket: &str) -> Self {
-        let engine = ["docker", "podman"]
-            .into_iter()
-            .find(|c| {
-                Command::new(c)
-                    .arg("info")
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-            })
-            .expect("no container engine (docker/podman) answers; install podman or docker");
+        let engine = container_engine();
         let pin: toml::Table =
             toml::from_str(Self::IMAGE_FILE).expect("ci/rustfs/image.toml is valid TOML");
         let repo = pin["repository"].as_str().unwrap();
@@ -312,10 +309,8 @@ impl RustFs {
         std::fs::set_permissions(data_dir.path().join(bucket), bperms).unwrap();
 
         let out = Command::new(engine)
+            .args(detached_run_args(false))
             .args([
-                "run",
-                "--detach",
-                "--rm",
                 "--user",
                 "0:0",
                 "-p",
@@ -343,33 +338,32 @@ impl RustFs {
             endpoint: String::new(),
             _data_dir: data_dir,
         };
-        let port_out = Command::new(engine)
-            .args(["port", &guard.container, "9000/tcp"])
-            .output()
-            .unwrap();
-        let host_port = String::from_utf8_lossy(&port_out.stdout)
-            .lines()
-            .next()
-            .unwrap()
-            .trim()
-            .to_owned();
+        let port = published_port(engine, &guard.container, "9000/tcp");
+        let host_port = format!("127.0.0.1:{port}");
+        guard.endpoint = format!("http://{host_port}");
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut ready = false;
         while Instant::now() < deadline {
-            if TcpStream::connect(&host_port).is_ok() {
+            if rustfs_http_ready(&host_port, bucket) {
                 ready = true;
                 break;
+            }
+            if let ContainerState::Exited { exit_code } = container_state(engine, &guard.container)
+            {
+                panic!(
+                    "RustFS container {} exited early (code {exit_code:?}) before serving {host_port}:\n{}",
+                    guard.container,
+                    container_logs(engine, &guard.container)
+                );
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(
             ready,
-            "RustFS container did not listen on {host_port} within 20s"
+            "RustFS container did not serve HTTP on {host_port} within 20s:\n{}",
+            container_logs(engine, &guard.container)
         );
-        // Allow RustFS to finish bucket initialization after opening its listener.
-        std::thread::sleep(Duration::from_millis(500));
-        guard.endpoint = format!("http://{host_port}");
         guard
     }
 
@@ -382,11 +376,33 @@ impl RustFs {
 }
 
 #[cfg(target_os = "linux")]
+fn rustfs_http_ready(host_port: &str, bucket: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect(host_port) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let req = format!("HEAD /{bucket} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0_u8; 128];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (200..500).contains(&code))
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for RustFs {
     fn drop(&mut self) {
-        let _ = Command::new(self.engine)
-            .args(["rm", "-f", "--volumes", &self.container])
-            .output();
+        force_remove_container(self.engine, &self.container);
     }
 }
 

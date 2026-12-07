@@ -485,3 +485,82 @@ fn clean_conditionally_and_clean_styles_preserve_readability_semantics() {
         "svg style preserved by clean_styles: {main_html:?}"
     );
 }
+
+/// Inline `ShortText`, zero-allocation empty-`<p>` pruning, and lazy-stack
+/// `is_phrasing_content` preserve non-ASCII ad/loading matching, long single
+/// words, nested media inside otherwise-empty paragraphs, and single-cell
+/// table rewriting (#4439).
+///
+/// Covers: story:6-11
+#[test]
+fn inline_short_text_empty_paragraphs_and_phrasing_tables_preserve_semantics() {
+    let html = concat!(
+        r#"<!doctype html>
+<html>
+<head><title>Article Title</title></head>
+<body>
+<article>
+  <p>First long paragraph of the main article, with enough prose and commas, to clearly establish the primary body content of this page for readability scoring and exceed the character threshold on the strict pass.</p>
+  <p>Second long paragraph of the main article, also containing plenty of normal words and punctuation, so the article container is unambiguously selected as the top candidate without triggering fallback retries.</p>
+  <p>Third long paragraph of the main article, bringing the total body length well past five hundred characters so that prep_article runs on the first strict pass.</p>
+  <div id="unicode-ad"><p>PUBLICITÉ</p><p></p></div>
+  <div id="unicode-loading"><div><span>ЗАГР</span><span>УЗКА…</span></div></div>
+  <div id="long-word"><p>Supercalifragilisticexpialidocious</p><p></p></div>
+  <p id="empty-ws">"#,
+        "   \n\t ",
+        r#"</p>
+  <p id="img-only"><img src="https://example.com/photo.jpg" alt="photo"></p>
+  <p id="nested-video"><span><iframe src="https://www.youtube.com/embed/vid999"></iframe></span></p>
+  <table><tr><td>Ordinary prose context long enough to keep link density below twenty percent beside <a href="/a"><em>a</em> <b>b</b></a> words.</td></tr></table>
+  <table><tr><td>Ordinary prose context long enough to keep link density below twenty percent beside <a href="/b"><em>lead</em> <div><p>block</p></div></a> words.</td></tr></table>
+</article>
+</body>
+</html>"#,
+    );
+
+    let read = formats(
+        &Document {
+            html,
+            url: URL,
+            base_url: URL,
+            serialization: Serialization::Served,
+        },
+        &serde_json::from_value(json!({ "html": true, "text": true })).unwrap(),
+        &Context::default(),
+    );
+
+    let main_html = read.html.as_deref().unwrap();
+    let main_text = read.text.as_deref().unwrap();
+    assert!(
+        !main_text.contains("PUBLICITÉ"),
+        "uppercase non-ASCII ad word should be cleaned: {main_text:?}"
+    );
+    assert!(
+        !main_text.contains("ЗАГРУЗКА"),
+        "split non-ASCII loading word with ellipsis should be cleaned: {main_text:?}"
+    );
+    assert!(
+        main_text.contains("Supercalifragilisticexpialidocious"),
+        "long single word past MAX_SHORT_TEXT_CHARS must survive: {main_text:?}"
+    );
+    assert!(
+        !main_html.contains("empty-ws"),
+        "whitespace-only paragraph should be pruned: {main_html:?}"
+    );
+    assert!(
+        main_html.contains("example.com/photo.jpg"),
+        "image-only paragraph must survive: {main_html:?}"
+    );
+    assert!(
+        main_html.contains("youtube.com/embed/vid999"),
+        "paragraph with nested video iframe must survive: {main_html:?}"
+    );
+    assert!(
+        main_html.contains("<p>Ordinary prose context long enough to keep link density below twenty percent beside <a href=\"https://kites.test/a\"><em>a</em> <b>b</b></a> words.</p>"),
+        "single-cell table with multi-child phrasing link becomes <p>: {main_html:?}"
+    );
+    assert!(
+        main_html.contains("<div>Ordinary prose context long enough to keep link density below twenty percent beside <a href=\"https://kites.test/b\"><em>lead</em> <p>block</p></a> words.</div>"),
+        "single-cell table with block after phrasing child inside link becomes <div>: {main_html:?}"
+    );
+}

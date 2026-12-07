@@ -669,6 +669,24 @@ fi
 compute_fuzz_schedule || exit 1
 echo "== $count targets, $lanes at once ($rounds round(s)), mode=$fuzz_mode, stage=$fuzz_stage, $share seconds each, on $toolchain"
 
+# Writes stdin to `$1` atomically via a same-directory temporary file and rename
+# so concurrent readers or interrupted runs never observe truncated state files.
+atomic_write_file() {
+  local dest=$1 tmp dir base
+  dir=$(dirname "$dest")
+  base=$(basename "$dest")
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "$dir/.$base.tmp.XXXXXX") || return 1
+  if ! cat >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 # Lists unique regular (non-symlink) `libgoodfetch_engine-*.rlib` paths under
 # `$1`, byte-sorted.
 list_engine_rlibs() {
@@ -712,6 +730,7 @@ failed=()
 built=" "
 built_state="$state_dir/$cache_key.built-state"
 manifest_state="$state_dir/$cache_key.manifest-hash"
+expected_crates_norm=$(printf '%s\n' "${crates[@]}" | sort -u)
 if [[ $fuzz_stage == run ]]; then
   if [[ ! -f $built_state || -L $built_state ]]; then
     echo "== error: --stage run requires a prior --stage build ($built_state not found)"
@@ -726,12 +745,18 @@ if [[ $fuzz_stage == run ]]; then
       built=*) state_built=${state_line#built=} ;;
     esac
   done <"$built_state"
-  if [[ $state_commit != "$commit" || $state_cache_key != "$cache_key" || -z $state_built ]]; then
+  state_built_norm=$(printf '%s\n' "$state_built" | tr '[:space:]' '\n' | sed '/^$/d' | sort -u)
+  if [[ $state_commit != "$commit" || $state_cache_key != "$cache_key" || -z $state_built_norm ]]; then
     echo "== error: --stage run .built-state does not match commit=$commit cache_key=$cache_key"
     result "fail (stale .built-state for --stage run)"
     exit 1
   fi
-  built=$state_built
+  if [[ $state_built_norm != "$expected_crates_norm" ]]; then
+    echo "== error: --stage run .built-state built crates do not match discovered crates"
+    result "fail (incomplete .built-state for --stage run)"
+    exit 1
+  fi
+  built=" $(printf '%s\n' "$state_built_norm" | tr '\n' ' ')"
   echo "== $(date -u +%FT%TZ) skipping fuzz build (--stage run; reusing .built-state)"
 else
   prev_manifest_hash=""
@@ -740,9 +765,9 @@ else
   fi
   if [[ $prev_manifest_hash != "$manifest_hash" ]]; then
     clean_engine_rlibs "$shared_target_dir"
-    printf '%s\n' "$manifest_hash" >"$manifest_state"
+    printf '%s\n' "$manifest_hash" | atomic_write_file "$manifest_state"
   fi
-  for crate in $(printf '%s\n' "${crates[@]}" | sort -u); do
+  for crate in $expected_crates_norm; do
     echo "== $(date -u +%FT%TZ) building $crate"
     if CARGO_BUILD_JOBS=$cores step "$(dirname "$crate")" "$night/build-${crate//\//-}.log" \
       untrusted cargo "+$toolchain" fuzz build --fuzz-dir fuzz --target-dir "$shared_target_dir"; then
@@ -769,7 +794,7 @@ else
       printf 'commit=%s\n' "$commit"
       printf 'cache_key=%s\n' "$cache_key"
       printf 'built=%s\n' "$built"
-    } >"$built_state"
+    } | atomic_write_file "$built_state"
   else
     rm -f "$built_state"
   fi
@@ -818,7 +843,7 @@ run_target() {
   (cd "$(dirname "$crate")" && untrusted cargo "+$toolchain" fuzz run --fuzz-dir fuzz \
     --target-dir "$shared_target_dir" "$name" "${inputs[@]}" -- "${options[@]}") \
     >"$night/logs/$key.log" 2>&1 || status=$?
-  echo "$before $status $before_bytes" >"$night/status/$key"
+  printf '%s %s %s\n' "$before" "$status" "$before_bytes" | atomic_write_file "$night/status/$key"
 }
 
 # Prunes target `$1`'s corpus with `cargo fuzz cmin` using an isolated temp dir.
@@ -933,17 +958,35 @@ reap_finished_cmin_watchdogs() {
   fi
 }
 
+# Records the wait exit status `$2` for fuzz worker PID `$1` when tracked in
+# `fuzz_worker_pairs` (`<pid>:<target_index>`).
+record_fuzz_worker_exit() {
+  local pid=$1 rc=$2 pair p idx
+  for pair in ${fuzz_worker_pairs[@]+"${fuzz_worker_pairs[@]}"}; do
+    p=${pair%%:*}
+    if [[ $p == "$pid" ]]; then
+      idx=${pair#*:}
+      worker_rc[idx]=$rc
+      return 0
+    fi
+  done
+}
+
 # Drops finished PIDs (and optional `$1` reported by `wait -n -p`) from
 # `active_groups`, reaps finished `cmin` watchdogs while finished `$cpid`s
 # stay in `groups`, then synchronizes `groups` for `stop()` PGID signaling.
 prune_active_groups() {
-  local finished=${1:-} kept=() pid
+  local finished=${1:-} kept=() pid rc
   for pid in ${active_groups[@]+"${active_groups[@]}"}; do
     if [[ -n $finished && $pid == "$finished" ]]; then
       continue
     fi
     if kill -0 "$pid" 2>/dev/null; then
       kept+=("$pid")
+    else
+      rc=0
+      wait "$pid" 2>/dev/null || rc=$?
+      record_fuzz_worker_exit "$pid" "$rc"
     fi
   done
   if ((${#kept[@]} > 0)); then
@@ -962,11 +1005,15 @@ prune_active_groups() {
 # Blocks until fewer than `max_active` (default `lanes`) background worker
 # process groups are active.
 wait_for_pool_slot() {
-  local max_active=${1:-$lanes} finished_pid running_jobs pid
+  local max_active=${1:-$lanes} finished_pid running_jobs pid rc
   while ((${#active_groups[@]} >= max_active)); do
     finished_pid=""
     if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
-      wait -n -p finished_pid "${active_groups[@]}" || true
+      rc=0
+      wait -n -p finished_pid "${active_groups[@]}" || rc=$?
+      if [[ -n $finished_pid ]]; then
+        record_fuzz_worker_exit "$finished_pid" "$rc"
+      fi
     elif ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3))); then
       wait -n || true
     else
@@ -975,7 +1022,9 @@ wait_for_pool_slot() {
       running_jobs=" ${running_jobs//$'\n'/ } "
       for pid in "${active_groups[@]}"; do
         if [[ $running_jobs != *" $pid "* ]]; then
-          wait "$pid" 2>/dev/null || true
+          rc=0
+          wait "$pid" 2>/dev/null || rc=$?
+          record_fuzz_worker_exit "$pid" "$rc"
           finished_pid=$pid
         fi
       done
@@ -986,34 +1035,86 @@ wait_for_pool_slot() {
 
 echo "== $(date -u +%FT%TZ) fuzzing ($fuzz_mode)"
 active_groups=()
+fuzz_worker_pairs=()
+worker_rc=()
 for ((i = 0; i < count; i++)); do
-  [[ $built == *" ${crates[$i]} "* ]] || continue
+  worker_rc[i]=0
+done
+for ((i = 0; i < count; i++)); do
+  if [[ $built != *" ${crates[$i]} "* ]]; then
+    continue
+  fi
   wait_for_pool_slot
   run_target "$i" &
-  active_groups+=("$!")
+  worker_pid=$!
+  fuzz_worker_pairs+=("$worker_pid:$i")
+  active_groups+=("$worker_pid")
   groups=("${active_groups[@]}")
 done
 for group in ${active_groups[@]+"${active_groups[@]}"}; do
-  wait "$group" || true
+  rc=0
+  wait "$group" || rc=$?
+  record_fuzz_worker_exit "$group" "$rc"
 done
 active_groups=()
 groups=()
+fuzz_worker_pairs=()
+
+# Parses `<night>/status/<key>` strictly as three non-negative integers
+# (`before status before_bytes`). Sets `parsed_before`, `parsed_status`, and
+# `parsed_before_bytes`. Returns non-zero if missing, symlinked, unreadable, or
+# malformed.
+read_status_receipt() {
+  local file=$1 extra=""
+  parsed_before=""
+  parsed_status=""
+  parsed_before_bytes=""
+  [[ -f $file && ! -L $file && -r $file ]] || return 1
+  IFS=' ' read -r parsed_before parsed_status parsed_before_bytes extra <"$file" || return 1
+  [[ -z $extra ]] || return 1
+  [[ $parsed_before =~ ^[0-9]+$ && $parsed_status =~ ^[0-9]+$ && $parsed_before_bytes =~ ^[0-9]+$ ]] || return 1
+}
 
 # What each target left: a crash (`crash-`, `leak-`, `timeout-` or `oom-`
-# artifact), a run that failed without one, a corpus that grew, and any
-# `slow-unit-*` artifacts (kept separately under `$logs/slow-units/` without
-# marking the target crashed).
-crashed=() grew=0
+# artifact), a run that failed without one, a missing/malformed status receipt,
+# a corpus that grew, and any `slow-unit-*` artifacts (kept separately under
+# `$logs/slow-units/` without marking the target crashed).
+crashed=()
+grew=0
+expected_receipts=0
+valid_receipts=0
+# Structured non-crash failure records: `<idx>|<class>|<exit_status>`
+failure_records=()
 for ((i = 0; i < count; i++)); do
   key=${keys[$i]}
-  [[ -f $night/status/$key ]] || continue
-  read -r before status _before_bytes <"$night/status/$key"
+  if [[ $built != *" ${crates[$i]} "* ]]; then
+    if [[ $fuzz_stage == run ]]; then
+      failed+=("${names[$i]} (unbuilt crate)")
+      failure_records+=("$i|missing-receipt|1")
+    fi
+    continue
+  fi
+  expected_receipts=$((expected_receipts + 1))
+  if ! read_status_receipt "$night/status/$key"; then
+    failed+=("${names[$i]} (missing receipt)")
+    failure_records+=("$i|missing-receipt|${worker_rc[$i]}")
+    continue
+  fi
+  if ((worker_rc[i] != 0)); then
+    failed+=("${names[$i]} (worker exit ${worker_rc[$i]})")
+    failure_records+=("$i|missing-receipt|${worker_rc[$i]}")
+    continue
+  fi
+  valid_receipts=$((valid_receipts + 1))
+  before=$parsed_before
+  status=$parsed_status
   artifact=$(find "$night/artifacts/$key" -type f \( -name 'crash-*' -o -name 'leak-*' \
     -o -name 'timeout-*' -o -name 'oom-*' \) 2>/dev/null | sort | head -n 1)
   if [[ -n $artifact ]]; then
     crashed+=("$i:$artifact")
   elif ((status != 0)); then
     failed+=("${names[$i]}")
+    failure_records+=("$i|fail|$status")
   fi
   while IFS= read -r slow_unit; do
     [[ -n $slow_unit ]] || continue
@@ -1022,6 +1123,9 @@ for ((i = 0; i < count; i++)); do
   done < <(find "$night/artifacts/$key" -type f -name 'slow-unit-*' 2>/dev/null | sort)
   if (($(files "$logs/corpus/$key") > before)); then grew=$((grew + 1)); fi
 done
+if ((valid_receipts != expected_receipts)) && ((${#failed[@]} == 0)); then
+  failed+=("receipt count mismatch ($valid_receipts/$expected_receipts)")
+fi
 
 if [[ $fuzz_mode == deep ]]; then
   echo "== $(date -u +%FT%TZ) pruning the corpora ($lanes at once, ${cmin_target_seconds}s watchdog per target)"
@@ -1104,12 +1208,13 @@ emit_corpus_delta_line() {
 emit_corpus_delta_line "== corpus delta summary (units, bytes)"
 for ((i = 0; i < count; i++)); do
   key=${keys[$i]}
-  [[ -f $night/status/$key ]] || continue
-  before=0
-  status=0
-  before_bytes=0
-  read -r before status before_bytes <"$night/status/$key"
-  before_bytes=${before_bytes:-0}
+  if ! read_status_receipt "$night/status/$key"; then
+    emit_corpus_delta_line "corpus_delta target=$key status=missing-receipt"
+    continue
+  fi
+  before=$parsed_before
+  status=$parsed_status
+  before_bytes=$parsed_before_bytes
   after=$(files "$logs/corpus/$key")
   after_bytes=$(corpus_bytes "$logs/corpus/$key")
   delta_units=$((after - before))
@@ -1137,10 +1242,124 @@ for entry in ${crashed[@]+"${crashed[@]}"}; do
   kept+=("$i:$input")
 done
 
+# X-39 & X-40: Emit self-contained failure diagnostics to both `$logs/$day.log`
+# and caller stdout (fd 3, i.e. `fuzz-run.log`) plus a structured per-run JSON
+# receipt consumable by `xtask triage-from-junit`.
+receipt_tsv=$(mktemp "$night/receipt-rows.XXXXXX")
+emit_fuzz_failure_summary() {
+  local idx=$1 fclass=$2 fexit=$3 fart=$4
+  local fkey=${keys[$idx]} fname=${names[$idx]} fcrate=${crates[$idx]}
+  local fdir flog freplay tail_line
+  fdir=$(dirname "$fcrate")
+  flog="$night/logs/$fkey.log"
+  if [[ -n $fart ]]; then
+    freplay="(cd $fdir && cargo +$toolchain fuzz run --fuzz-dir fuzz $fname $fart)"
+  else
+    freplay="(cd $fdir && cargo +$toolchain fuzz run --fuzz-dir fuzz $fname)"
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$fkey" "$fdir" "$fname" "$fclass" "$fexit" "$fart" "$freplay" "$flog" >>"$receipt_tsv"
+  emit_corpus_delta_line "== fuzz failure summary target=$fkey class=$fclass exit=${fexit:-unknown}"
+  emit_corpus_delta_line "fuzz_failure target=$fkey class=$fclass artifact=${fart:-none} log=$flog"
+  emit_corpus_delta_line "fuzz_replay target=$fkey cmd=$freplay"
+  emit_corpus_delta_line "--- log tail (last 60 lines): $flog ---"
+  if [[ -f $flog && -r $flog ]]; then
+    while IFS= read -r tail_line; do
+      emit_corpus_delta_line "$tail_line"
+    done < <(tail -n 60 "$flog")
+  else
+    emit_corpus_delta_line "(target log not found)"
+  fi
+  emit_corpus_delta_line "--- end log tail: $fkey ---"
+}
+for entry in ${kept[@]+"${kept[@]}"}; do
+  i=${entry%%:*} input=${entry#*:}
+  key=${keys[$i]}
+  crash_exit=1
+  if read_status_receipt "$night/status/$key"; then
+    crash_exit=$parsed_status
+  fi
+  emit_fuzz_failure_summary "$i" "crash" "$crash_exit" "$input"
+done
+for rec in ${failure_records[@]+"${failure_records[@]}"}; do
+  IFS='|' read -r i fclass fexit <<<"$rec"
+  emit_fuzz_failure_summary "$i" "$fclass" "$fexit" ""
+done
+
+receipt_status="pass"
+if ((${#kept[@]} > 0 || ${#failed[@]} > 0)); then
+  receipt_status="fail"
+fi
+render_fuzz_receipt_json() {
+  perl -e '
+    use strict;
+    use warnings;
+    my ($commit, $mode, $stage, $status, $expected, $valid, $tsv_path) = @ARGV;
+    sub jstr {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/"/\\"/g;
+      $s =~ s/\t/\\t/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+      return "\"$s\"";
+    }
+    my @rows;
+    if (open my $fh, "<", $tsv_path) {
+      while (my $line = <$fh>) {
+        chomp $line;
+        next if $line eq "";
+        my ($key, $dir, $name, $fclass, $fexit, $art, $replay, $log) = split /\t/, $line, 8;
+        my $exit_json = (defined($fexit) && $fexit =~ /^[0-9]+$/) ? $fexit : "null";
+        my $art_json = (defined($art) && $art ne "") ? jstr($art) : "null";
+        push @rows, join("",
+          "    {\n",
+          "      \"target_key\": ", jstr($key), ",\n",
+          "      \"crate_dir\": ", jstr($dir), ",\n",
+          "      \"target_name\": ", jstr($name), ",\n",
+          "      \"failure_class\": ", jstr($fclass), ",\n",
+          "      \"exit_status\": ", $exit_json, ",\n",
+          "      \"artifact_path\": ", $art_json, ",\n",
+          "      \"replay_command\": ", jstr($replay), ",\n",
+          "      \"log_path\": ", jstr($log), "\n",
+          "    }"
+        );
+      }
+      close $fh;
+    }
+    print "{\n";
+    print "  \"schema_version\": 1,\n";
+    print "  \"commit\": ", jstr($commit), ",\n";
+    print "  \"mode\": ", jstr($mode), ",\n";
+    print "  \"stage\": ", jstr($stage), ",\n";
+    print "  \"status\": ", jstr($status), ",\n";
+    print "  \"targets_expected\": ", int($expected), ",\n";
+    print "  \"targets_with_receipt\": ", int($valid), ",\n";
+    if (@rows) {
+      print "  \"failures\": [\n", join(",\n", @rows), "\n  ]\n";
+    } else {
+      print "  \"failures\": []\n";
+    }
+    print "}\n";
+  ' -- "$commit" "$fuzz_mode" "$fuzz_stage" "$receipt_status" "$expected_receipts" "$valid_receipts" "$receipt_tsv"
+}
+render_fuzz_receipt_json | atomic_write_file "$night/fuzz-receipt.json"
+if [[ -n ${GOODFETCH_FUZZ_RECEIPT_PATH:-} ]]; then
+  render_fuzz_receipt_json | atomic_write_file "$GOODFETCH_FUZZ_RECEIPT_PATH"
+fi
+rm -f "$receipt_tsv"
+
 # From here on the job holds the user's environment: it files and pushes. A
 # stop asked now waits for the filing, so no private issue is left without
 # its ticket and the line says what was filed; each network call is bounded,
-# so that wait is too.
+# so that wait is too. Under T3 (`GOODFETCH_FUZZ_IN_T3=1`), remote corpus push
+# and GitHub issue creation/commenting are skipped unless explicitly opted in
+# with `GOODFETCH_FUZZ_PUBLISH=1`.
+publish_enabled=true
+if $in_t3 && [[ ${GOODFETCH_FUZZ_PUBLISH:-0} != 1 ]]; then
+  publish_enabled=false
+fi
 stop_asked=""
 trap 'stop_asked=yes' TERM HUP INT
 bounded=()
@@ -1166,6 +1385,8 @@ push_corpora() {
 }
 if [[ $fuzz_mode == replay ]]; then
   corpora="local (replay mode)"
+elif ! $publish_enabled; then
+  corpora="local (t3 no-publish)"
 else
   corpora="local (no clone of the fuzzing repository)"
   if [[ -n $have_clone ]]; then
@@ -1185,6 +1406,10 @@ crashes=()
 for entry in ${kept[@]+"${kept[@]}"}; do
   i=${entry%%:*} input=${entry#*:}
   name=${names[$i]} key=${keys[$i]} crate=${crates[$i]}
+  if ! $publish_enabled; then
+    crashes+=("$name: not filed (t3 no-publish)")
+    continue
+  fi
   title="Fuzz crash in $name"
   links=() private=""
   if [[ -n $have_clone ]]; then

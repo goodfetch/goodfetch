@@ -374,6 +374,10 @@ mod pid_one {
     }
 }
 
+/// While a foreground Daemon drains on `SIGTERM`, an open Effect holds
+/// `send_window.settle()` so `daemon.health` deterministically reports
+/// `draining` in `unready`; closing the Effect lets the Daemon checkpoint the
+/// run and exit cleanly without waiting out `daemon.drain_grace`.
 #[cfg(unix)]
 #[test]
 fn daemon_health_reports_draining_while_foreground_daemon_drains_on_sigterm() {
@@ -386,12 +390,25 @@ fn daemon_health_reports_draining_while_foreground_daemon_drains_on_sigterm() {
     let mut client = opened(&env, &endpoint);
     let started = client.call(1, "run.start", &json!({ "run_id": "draining" }));
     assert!(started.get("result").is_some(), "{started}");
+    // Hold an open Effect across SIGTERM so `send_window.settle()` keeps the
+    // Daemon in `Draining` until `daemon.health` observes it (`drain_grace` is
+    // only an upper bound when no Effects are open).
+    let effect = client.call(
+        2,
+        "effect.open",
+        &json!({ "run_id": "draining", "key": "hold-drain" }),
+    );
+    assert_eq!(effect["result"]["answer"], json!("perform"), "{effect}");
+    let entry = effect["result"]["entry"]
+        .as_str()
+        .expect("effect.open perform includes entry")
+        .to_owned();
 
     daemon.signal();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut saw_draining = false;
-    let mut seq = 2;
+    let mut seq = 3;
     while std::time::Instant::now() < deadline {
         let health = client.call(seq, "daemon.health", &json!({}));
         seq += 1;
@@ -405,11 +422,38 @@ fn daemon_health_reports_draining_while_foreground_daemon_drains_on_sigterm() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    let _ = client.call(seq, "run.finish", &json!({ "run_id": "draining" }));
+    let closed = client.call(
+        seq,
+        "effect.close",
+        &json!({
+            "run_id": "draining",
+            "entry": entry,
+            "outcome": { "ended": "returned", "output": 1 },
+        }),
+    );
     drop(client);
-    assert!(daemon.exited());
-    assert!(
-        saw_draining,
-        "expected daemon.health unready to include draining"
+    let exited = daemon.exited();
+    let drained_cleanly = daemon.logged.iter().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|record| {
+            record["fields"]["message"] == json!("the Daemon drained every run")
+        })
+    });
+
+    assert_eq!(
+        (
+            saw_draining,
+            &closed["result"]["judged"],
+            exited,
+            drained_cleanly,
+            run_row(&env, "draining"),
+        ),
+        (
+            true,
+            &json!("done"),
+            true,
+            true,
+            json!({ "lifecycle": "stopped", "stop_reason": { "kind": "drain" }, "epoch": 1 }),
+        ),
+        "closed={closed}"
     );
 }

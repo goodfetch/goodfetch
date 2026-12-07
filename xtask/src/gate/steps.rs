@@ -58,7 +58,10 @@ pub(crate) enum Step {
     FeatureCombinations,
     /// cargo-semver-checks on the Rust crates under semver against the
     /// previous release (ADR 0030, issue 148): minutes of rustdoc builds of
-    /// both trees, too long for the Quick suite's `just lint`.
+    /// both trees, too long for the Quick suite's `just lint`. Runs in the
+    /// local release check (`just release`) during `pre-release 0.0.0`
+    /// (Known-failure ratchet entries tracked under `#4261`) and is wired into
+    /// the hosted Release suite workflow when `T4` is revived for `0.1.0` (`D7`).
     SemverChecks,
     /// deslop-please's module structure check (`ci/deslop-please.sh`, ADR
     /// 0126's note of 2026-11-26): it indexes the whole workspace again
@@ -193,6 +196,8 @@ impl Step {
         Self::JourneysTasks,
         Self::FeaturesTests,
         Self::CodegenTests,
+        Self::DocsSiteBuild,
+        Self::DocsSiteLinks,
         // Stage 3: t2-integration
         Self::Perf,
         Self::Counts,
@@ -202,8 +207,6 @@ impl Step {
         Self::Miri,
         Self::Loom,
         Self::Simulation,
-        Self::DocsSiteBuild,
-        Self::DocsSiteLinks,
         Self::DocsSiteAxe,
         Self::DocsSamplesChanged,
         Self::PreMerge,
@@ -236,7 +239,9 @@ impl Step {
             | Self::CountsFast
             | Self::JourneysTasks
             | Self::FeaturesTests
-            | Self::CodegenTests => Stage::QuickAndLint,
+            | Self::CodegenTests
+            | Self::DocsSiteBuild
+            | Self::DocsSiteLinks => Stage::QuickAndLint,
             Self::Perf
             | Self::Counts
             | Self::Linux
@@ -245,8 +250,6 @@ impl Step {
             | Self::Miri
             | Self::Loom
             | Self::Simulation
-            | Self::DocsSiteBuild
-            | Self::DocsSiteLinks
             | Self::DocsSiteAxe
             | Self::DocsSamplesChanged
             | Self::PreMerge
@@ -621,8 +624,10 @@ pub(crate) struct Entry {
 }
 
 /// The workspace version while the repository is `pre-release 0.0.0`, during
-/// which `cargo-semver-checks` is restricted strictly to `T4` release
-/// certification (`D7`, spec `#4187` / `#4210`).
+/// which `cargo-semver-checks` is excluded from `T1`–`T3`, runs in the local
+/// release check (`just release`, with Known-failure ratchet entries tracked
+/// under `#4261`), and is wired into the hosted Release suite workflow when
+/// `T4` is revived for `0.1.0` (`D7`, spec `#4187` / `#4210`, `#4528`).
 pub(crate) const PRE_RELEASE_ZERO: &str = "0.0.0";
 
 /// The entries `form` runs, in their order, for the current `pre-release 0.0.0`
@@ -665,8 +670,10 @@ pub(crate) const fn runs_in(step: Step, form: Form) -> bool {
 }
 
 /// Whether `form` runs `step` for `product_version`: while the workspace
-/// version is `0.0.0`, `Step::SemverChecks` is restricted to `T4` release
-/// certification and excluded from `T1`–`T3` (`D7`, spec `#4187` / `#4210`).
+/// version is `0.0.0`, `Step::SemverChecks` is excluded from `T1`–`T3`—it
+/// runs in the local release check (`just release`, `#4261`) during
+/// `pre-release 0.0.0` and is wired into the hosted Release suite workflow
+/// when `T4` is revived for `0.1.0` (`D7`, spec `#4187` / `#4210`, `#4528`).
 pub(crate) fn runs_in_version(step: Step, form: Form, product_version: &str) -> bool {
     if step == Step::SemverChecks && product_version == PRE_RELEASE_ZERO {
         return false;

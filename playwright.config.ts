@@ -133,6 +133,7 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   outputDir: "target/junit/playwright",
   retries: 0,
   failOnFlakyTests: true,
+  forbidOnly: true,
   fullyParallel: true,
   // Honor explicit budget-derived worker grants inside a gate
   // (`GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS`, #4329) while keeping

@@ -71,11 +71,36 @@ pub(crate) struct VerifyConformanceArguments {
 #[derive(Default)]
 struct JunitIndex {
     nextest: BTreeMap<String, Ending>,
-    vitest_by_full: BTreeMap<String, Ending>,
-    vitest_by_name: BTreeMap<String, Ending>,
+    vitest: BTreeMap<String, Ending>,
     pytest: BTreeMap<String, Ending>,
     playwright: BTreeMap<String, Ending>,
     xml_files: usize,
+}
+
+fn workspace_roots(root: &Path) -> [PathBuf; 2] {
+    [
+        root.to_path_buf(),
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+    ]
+}
+
+fn normalize_vitest_file(raw: &str, roots: &[PathBuf]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let rel = roots
+        .iter()
+        .find_map(|r| path.strip_prefix(r).ok())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut normalized = rel.as_str();
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped;
+    }
+    (!normalized.is_empty()).then(|| normalized.to_owned())
 }
 
 impl JunitIndex {
@@ -83,40 +108,66 @@ impl JunitIndex {
         self.xml_files > 0
     }
 
-    fn verify_rust_conformance(&self, findings: &mut Vec<Finding>) -> usize {
+    fn verify_rust_conformance(
+        &self,
+        quarantined: &BTreeSet<(Runner, String)>,
+        findings: &mut Vec<Finding>,
+    ) -> usize {
         let mut verified = 0_usize;
         for bucket in &RUST_CONFORMANCE_BUCKETS {
-            let mut matched = 0_usize;
+            let mut seen = 0_usize;
+            let mut passed = 0_usize;
             for (test_id, &ending) in &self.nextest {
                 if !(bucket.matches)(test_id) {
                     continue;
                 }
-                matched += 1;
-                if ending == Ending::Failed {
-                    findings.push(Finding::new(
+                if is_quarantined(quarantined, "nextest", test_id) {
+                    continue;
+                }
+                seen += 1;
+                match ending {
+                    Ending::Passed => passed += 1,
+                    Ending::Failed => findings.push(Finding::new(
                         "failed-conformance-test",
                         test_id.clone(),
                         format!(
                             "Rust conformance test in `{}` failed in Phase 1 JUnit",
                             bucket.label
                         ),
-                    ));
+                    )),
+                    Ending::Skipped => findings.push(Finding::new(
+                        "skipped-conformance-test",
+                        test_id.clone(),
+                        format!(
+                            "Rust conformance test in `{}` was skipped in Phase 1 JUnit",
+                            bucket.label
+                        ),
+                    )),
                 }
             }
-            if matched == 0 {
+            if passed == 0 {
+                let detail = if seen == 0 {
+                    format!("no tests from `{}` appeared in Phase 1 JUnit", bucket.label)
+                } else {
+                    format!(
+                        "no passing tests from `{}` appeared in Phase 1 JUnit ({seen} matched, 0 passed)",
+                        bucket.label
+                    )
+                };
                 findings.push(Finding::new(
                     "missing-conformance-suite",
                     bucket.label,
-                    format!("no tests from `{}` appeared in Phase 1 JUnit", bucket.label),
+                    detail,
                 ));
             }
-            verified += matched;
+            verified += passed;
         }
         verified
     }
 
-    fn load(dirs: &[PathBuf]) -> Result<Self> {
+    fn load(root: &Path, dirs: &[PathBuf]) -> Result<Self> {
         let mut index = Self::default();
+        let roots = workspace_roots(root);
         for dir in dirs {
             if !dir.is_dir() {
                 continue;
@@ -147,11 +198,10 @@ impl JunitIndex {
                     match runner {
                         "nextest" => merge_ending(&mut index.nextest, case.test, case.ending),
                         "vitest" => {
-                            if !case.classname.is_empty() {
-                                let full_id = format!("{} > {}", case.classname, case.test);
-                                merge_ending(&mut index.vitest_by_full, full_id, case.ending);
+                            if let Some(file) = normalize_vitest_file(&case.classname, &roots) {
+                                let full_id = format!("{file} > {}", case.test);
+                                merge_ending(&mut index.vitest, full_id, case.ending);
                             }
-                            merge_ending(&mut index.vitest_by_name, case.test, case.ending);
                         }
                         "pytest" => merge_ending(&mut index.pytest, case.test, case.ending),
                         "playwright" => merge_ending(&mut index.playwright, case.test, case.ending),
@@ -166,11 +216,7 @@ impl JunitIndex {
     fn lookup(&self, runner: &str, test_id: &str) -> Option<Ending> {
         match runner {
             "nextest" => self.nextest.get(test_id).copied(),
-            "vitest" => self
-                .vitest_by_full
-                .get(test_id)
-                .or_else(|| self.vitest_by_name.get(test_id))
-                .copied(),
+            "vitest" => self.vitest.get(test_id).copied(),
             "pytest" => self.pytest.get(test_id).copied(),
             "playwright" => self.playwright.get(test_id).copied(),
             _ => None,
@@ -237,7 +283,7 @@ pub(crate) fn run_verify_journeys(
         .map(|j| (j.id.as_str(), j))
         .collect();
     let carriers = journeys::variant_tests(root, &listings)?;
-    let index = JunitIndex::load(&junit_dirs)?;
+    let index = JunitIndex::load(root, &junit_dirs)?;
     let quarantined = quarantined_ids(root);
 
     let mut findings = Vec::new();
@@ -408,13 +454,13 @@ pub(crate) fn run_verify_conformance(
     let junit_dirs: Vec<PathBuf> = args.junit.iter().map(|p| environment.path(p)).collect();
     let case_logs_dir = args.case_logs.as_ref().map(|p| environment.path(p));
 
-    let index = JunitIndex::load(&junit_dirs)?;
+    let index = JunitIndex::load(root, &junit_dirs)?;
     let quarantined = quarantined_ids(root);
     let mut findings = Vec::new();
     let mut verified_tests = 0_usize;
 
     if index.has_xml_files() {
-        verified_tests += index.verify_rust_conformance(&mut findings);
+        verified_tests += index.verify_rust_conformance(&quarantined, &mut findings);
         verified_tests +=
             verify_vitest_conformance(root, &listings, &index, &quarantined, &mut findings)?;
         verified_tests +=
@@ -451,22 +497,15 @@ fn verify_vitest_conformance(
         .with_context(|| format!("reading {}", vitest_path.display()))?;
     let vitest_listed: Vec<ListedVitest> = serde_json::from_slice(&vitest_bytes)
         .with_context(|| format!("parsing {}", vitest_path.display()))?;
-    let roots = [
-        root.to_path_buf(),
-        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-    ];
+    let roots = workspace_roots(root);
     let mut verified = 0_usize;
     for item in vitest_listed {
         if matches!(item.mode.as_deref(), Some("skip" | "todo")) {
             continue;
         }
-        let file_path = Path::new(&item.file);
-        let rel = roots
-            .iter()
-            .find_map(|r| file_path.strip_prefix(r).ok())
-            .unwrap_or(file_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let Some(rel) = normalize_vitest_file(&item.file, &roots) else {
+            continue;
+        };
         let is_mcp = rel.starts_with("conformance/mcp/tests/");
         let is_client_case = rel.starts_with("sdks/typescript/")
             && item.tags.iter().any(|t| t.starts_with("client_case/"));
@@ -480,10 +519,7 @@ fn verify_vitest_conformance(
             continue;
         }
         verified += 1;
-        match index
-            .lookup("vitest", &full_id)
-            .or_else(|| index.lookup("vitest", &item.name))
-        {
+        match index.lookup("vitest", &full_id) {
             Some(Ending::Passed) => {}
             Some(Ending::Failed) => findings.push(Finding::new(
                 "failed-conformance-test",
@@ -613,4 +649,113 @@ fn verify_case_logs(
         total_entries += entries;
     }
     Ok(total_entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{JunitIndex, normalize_vitest_file, workspace_roots};
+    use crate::junit::Ending;
+
+    #[test]
+    fn junit_index_vitest_requires_non_empty_normalized_classname_without_bare_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let junit_dir = dir.path().join("ts-python");
+        std::fs::create_dir_all(&junit_dir).unwrap();
+        std::fs::write(
+            junit_dir.join("vitest.xml"),
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<testsuites tests=\"3\" failures=\"0\">\n",
+                "  <testsuite name=\"other\">\n",
+                "    <testcase classname=\"./sdks\\typescript\\other.test.ts\" name=\"handles ping\" time=\"0.01\"/>\n",
+                "    <testcase classname=\"   \" name=\"empty class\" time=\"0.01\"/>\n",
+                "    <testcase classname=\"./\" name=\"dot slash class\" time=\"0.01\"/>\n",
+                "  </testsuite>\n",
+                "</testsuites>\n",
+            ),
+        )
+        .unwrap();
+
+        let index = JunitIndex::load(dir.path(), &[junit_dir]).unwrap();
+        assert_eq!(
+            index.lookup("vitest", "sdks/typescript/other.test.ts > handles ping"),
+            Some(Ending::Passed)
+        );
+        assert_eq!(index.lookup("vitest", "handles ping"), None);
+        assert_eq!(
+            index.lookup("vitest", "conformance/mcp/tests/a.test.ts > handles ping"),
+            None
+        );
+        assert_eq!(index.lookup("vitest", "empty class"), None);
+        assert_eq!(index.lookup("vitest", "dot slash class"), None);
+        assert_eq!(index.vitest.len(), 1);
+
+        let roots = workspace_roots(dir.path());
+        assert_eq!(normalize_vitest_file("", &roots), None);
+        assert_eq!(normalize_vitest_file("./", &roots), None);
+        assert_eq!(
+            normalize_vitest_file("./conformance\\mcp\\tests\\a.test.ts", &roots).as_deref(),
+            Some("conformance/mcp/tests/a.test.ts")
+        );
+    }
+
+    #[test]
+    fn rust_conformance_requires_passed_test_and_flags_any_skipped_test() {
+        let mut index = JunitIndex::default();
+        index.nextest.insert(
+            "goodfetch-conformance::it gate::skipped".to_owned(),
+            Ending::Skipped,
+        );
+        index
+            .nextest
+            .insert("goodfetch-mcp revisions::ok".to_owned(), Ending::Passed);
+        index.nextest.insert(
+            "goodfetch-mcp revisions::skipped".to_owned(),
+            Ending::Skipped,
+        );
+        index.nextest.insert(
+            "goodfetch-collie::it client_conformance::hello".to_owned(),
+            Ending::Passed,
+        );
+        index.nextest.insert(
+            "goodfetch-foxhound::it client_conformance::crawl".to_owned(),
+            Ending::Passed,
+        );
+        index.nextest.insert(
+            "goodfetch-collie-client::it start::connects".to_owned(),
+            Ending::Passed,
+        );
+
+        let mut findings = Vec::new();
+        let verified = index.verify_rust_conformance(&BTreeSet::new(), &mut findings);
+        let summary: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|f| (f.kind, f.subject.as_str()))
+            .collect();
+        assert_eq!(verified, 4);
+        assert!(
+            summary.contains(&(
+                "skipped-conformance-test",
+                "goodfetch-conformance::it gate::skipped"
+            )),
+            "{summary:?}"
+        );
+        assert!(
+            summary.contains(&("missing-conformance-suite", "goodfetch-conformance::it")),
+            "{summary:?}"
+        );
+        assert!(
+            summary.contains(&(
+                "skipped-conformance-test",
+                "goodfetch-mcp revisions::skipped"
+            )),
+            "{summary:?}"
+        );
+        assert!(
+            !summary.contains(&("missing-conformance-suite", "goodfetch-mcp")),
+            "{summary:?}"
+        );
+    }
 }

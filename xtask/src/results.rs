@@ -15,10 +15,10 @@ pub(crate) use artifact::{Arch, Os};
 pub(crate) use ingest::{Platform, Source, failed, ingest, pending, tested_commit};
 pub(crate) use live_check::write as write_live_checks;
 #[cfg(test)]
-pub(crate) use local::OutcomeIndexKey;
+pub(crate) use local::{INDEX_ARCHIVE_DIR, INDEX_FILE, OutcomeIndexKey};
 pub(crate) use local::{
-    INDEX_FILE, IndexedOutcome, LocalGateStatus, LocalIngest, ingest_local, read_index,
-    resolve_store_dir,
+    IndexWindow, IndexedOutcome, LocalGateStatus, LocalIngest, ingest_local, resolve_store_dir,
+    stream_index,
 };
 pub(crate) use release::{CHROMIUM_BUILD_TIER, MAIN, RELEASE_SUITE, latest_on_main};
 pub(crate) use store::{

@@ -9,6 +9,11 @@
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use goodfetch_test_support::{
+    ContainerState, container_engine, container_logs, container_state, detached_run_args,
+    force_remove_container, published_port,
+};
+
 /// How long the server may take to answer.
 const START_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -23,19 +28,13 @@ impl Container {
     /// `arguments` after it, its `port` published on loopback, and waits
     /// until `ready`, a path on it, answers 200.
     pub(crate) fn start(pin: &str, port: u16, ready: &str, arguments: &[&str]) -> Self {
-        let engine = engine();
+        let engine = container_engine();
         let image = image(pin);
         let output = run(Command::new(engine)
             // A server run as PID 1 may ignore SIGTERM: Podman's removal
             // then waits for its stop timeout before it kills it.
-            .args([
-                "run",
-                "--detach",
-                "--rm",
-                "--stop-timeout",
-                "1",
-                "--publish",
-            ])
+            .args(detached_run_args(false))
+            .arg("--publish")
             .arg(format!("127.0.0.1::{port}"))
             .arg(&image)
             .args(arguments));
@@ -45,20 +44,13 @@ impl Container {
             String::from_utf8_lossy(&output.stderr).trim()
         );
         let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let published = run(Command::new(engine).args(["port", &id, &format!("{port}/tcp")]));
         let mut container = Self {
             engine,
             id,
             url: String::new(),
         };
-        let address = String::from_utf8_lossy(&published.stdout)
-            .lines()
-            .next()
-            .map_or_else(
-                || panic!("{engine} publishes no port {port}: {}", container.logs()),
-                str::to_owned,
-            );
-        container.url = format!("http://{address}");
+        let host_port = published_port(engine, &container.id, &format!("{port}/tcp"));
+        container.url = format!("http://127.0.0.1:{host_port}");
         container.wait_answering(ready);
         container
     }
@@ -71,6 +63,13 @@ impl Container {
         let started = Instant::now();
         let url = format!("{}{ready}", self.url);
         while ureq::get(&url).call().is_err() {
+            if let ContainerState::Exited { exit_code } = container_state(self.engine, &self.id) {
+                panic!(
+                    "container {} exited early (code {exit_code:?}) before {url} answered: {}",
+                    self.id,
+                    self.logs()
+                );
+            }
             assert!(
                 started.elapsed() < START_DEADLINE,
                 "{url} did not answer within {START_DEADLINE:?}: {}",
@@ -81,34 +80,14 @@ impl Container {
     }
 
     fn logs(&self) -> String {
-        let output = run(Command::new(self.engine).args(["logs", &self.id]));
-        String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr)
+        container_logs(self.engine, &self.id)
     }
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
-        // Removing it stops it; a failure leaves a container `--rm` removes
-        // once it stops, and fails no test.
-        let _removed = Command::new(self.engine)
-            .args(["rm", "--force", "--volumes", &self.id])
-            .output();
+        force_remove_container(self.engine, &self.id);
     }
-}
-
-/// The container engine that answers on this host, Docker or Podman, as
-/// `ci/container.sh` picks it.
-fn engine() -> &'static str {
-    ["docker", "podman"]
-        .into_iter()
-        .find(|engine| {
-            Command::new(engine)
-                .arg("info")
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
-        .expect("Docker or Podman answers, to run a test's image")
 }
 
 /// `repository@digest` from a pin file's text.

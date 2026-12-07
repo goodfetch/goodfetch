@@ -204,6 +204,33 @@ print_debt() {
   fi
 }
 
+# Enforces clean worktree (ignoring `rnd/`, matching `resolve_clean_head_and_tree`)
+# and confirms worktree `HEAD` matches the commit being recorded (`X-05`).
+require_clean_worktree_at_commit() {
+  local action=$1 expected_commit=$2
+  local dirty_status live_head resolved_commit
+  if ! dirty_status=$(git status --porcelain -- . ':(exclude)rnd'); then
+    echo "error: refusing $action for commit $expected_commit: unable to inspect git worktree status" >&2
+    exit 1
+  fi
+  if [[ -n $dirty_status ]]; then
+    echo "error: refusing $action for commit $expected_commit: worktree has uncommitted changes outside rnd/" >&2
+    exit 1
+  fi
+  if ! live_head=$(git rev-parse --verify HEAD 2>/dev/null); then
+    echo "error: refusing $action for commit $expected_commit: unable to resolve worktree HEAD" >&2
+    exit 1
+  fi
+  if ! resolved_commit=$(git rev-parse --verify "${expected_commit}^{commit}" 2>/dev/null); then
+    echo "error: refusing $action for commit $expected_commit: commit does not resolve in this repository (worktree HEAD is $live_head)" >&2
+    exit 1
+  fi
+  if [[ $resolved_commit != "$live_head" ]]; then
+    echo "error: refusing $action for commit $expected_commit: worktree HEAD is $live_head" >&2
+    exit 1
+  fi
+}
+
 case "$cmd" in
   status)
     validate_state_file "$state_file"
@@ -221,6 +248,9 @@ case "$cmd" in
       fuzz_merges=$(git rev-list --count --first-parent "$fuzz_commit..$git_ref" 2>/dev/null || echo "$fuzz_merges")
     fi
     print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
+    if [[ -z $last_commit ]]; then
+      echo "note: last_green_commit is null in $state_file — automated bisect reports BisectUnavailable until a canonical green \`quiet-window\` \`just t3-run\` anchors it (or pass \`--good <sha>\` to \`just t3-triage\`)"
+    fi
     ;;
   record-merge)
     acquire_state_lock
@@ -243,6 +273,7 @@ case "$cmd" in
     print_debt "$merges" "$fuzz_merges" "$fuzz_tier"
     ;;
   record-green)
+    require_clean_worktree_at_commit "record-green" "$commit"
     acquire_state_lock
     trap release_state_lock EXIT
     validate_state_file "$state_file"
@@ -278,6 +309,7 @@ case "$cmd" in
       echo "error: record-fuzz-green requires --fuzz-mode \`quick\` or \`deep\`" >&2
       exit 2
     fi
+    require_clean_worktree_at_commit "record-fuzz-green" "$commit"
     acquire_state_lock
     trap release_state_lock EXIT
     validate_state_file "$state_file"

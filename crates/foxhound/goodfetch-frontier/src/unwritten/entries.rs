@@ -14,9 +14,11 @@
 //! begins, so the job's journal never names another entry's slot.
 
 use std::collections::VecDeque;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::BuildHasher;
 
+use goodfetch_engine::entropy::Entropy;
 use hashbrown::HashTable;
+use siphasher::sip::SipHasher13;
 
 use super::Space;
 use super::budget::hash_table_bytes;
@@ -95,6 +97,35 @@ pub(super) enum Before {
     Placed(State, u32),
 }
 
+/// Keyed SipHash-1-3 hasher seeded from [`Entropy`] (ADR 0059, #4481):
+/// OS-random keys in production crawls preserve `HashDoS` resistance on
+/// untrusted crawled URLs, while [`Entropy::seeded`] makes `SwissTable`
+/// placement deterministic in benchmarks and simulation tests.
+#[derive(Clone, Copy, Debug)]
+struct KeyedSipHash13 {
+    k0: u64,
+    k1: u64,
+}
+
+const _: () = assert!(size_of::<KeyedSipHash13>() == 16);
+
+impl KeyedSipHash13 {
+    fn from_entropy(entropy: &mut Entropy) -> Self {
+        Self {
+            k0: entropy.next_u64(),
+            k1: entropy.next_u64(),
+        }
+    }
+}
+
+impl BuildHasher for KeyedSipHash13 {
+    type Hasher = SipHasher13;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        SipHasher13::new_with_keys(self.k0, self.k1)
+    }
+}
+
 /// The slots, in chunks.
 #[derive(Debug)]
 struct Slab {
@@ -109,7 +140,7 @@ struct Slab {
     live: usize,
     /// The bytes the entries' texts allocate.
     texts: usize,
-    hasher: RandomState,
+    hasher: KeyedSipHash13,
 }
 
 impl Slab {
@@ -262,7 +293,7 @@ pub(super) struct Entries {
 }
 
 impl Entries {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(mut entropy: Entropy) -> Self {
         Self {
             slab: Slab {
                 chunks: Vec::new(),
@@ -271,7 +302,7 @@ impl Entries {
                 freed: Vec::new(),
                 live: 0,
                 texts: 0,
-                hasher: RandomState::new(),
+                hasher: KeyedSipHash13::from_entropy(&mut entropy),
             },
             visited: HashTable::new(),
             learned: HashTable::new(),
@@ -669,5 +700,45 @@ fn room(len: usize) -> usize {
         buckets - 1
     } else {
         buckets / 8 * 7
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test verifies deterministic Entropy::seeded(1) against Entropy::from_os() (ADR 0059)"
+    )]
+    fn keyed_siphash13_matches_same_seed_and_differs_across_os_instances() {
+        let seeded_a = KeyedSipHash13::from_entropy(&mut Entropy::seeded(1));
+        let seeded_b = KeyedSipHash13::from_entropy(&mut Entropy::seeded(1));
+        let seeded_other = KeyedSipHash13::from_entropy(&mut Entropy::seeded(2));
+        let os_a = KeyedSipHash13::from_entropy(&mut Entropy::from_os().unwrap());
+        let os_b = KeyedSipHash13::from_entropy(&mut Entropy::from_os().unwrap());
+
+        let sample = [
+            "https://shop.test/aisle-0/item-0",
+            "https://shop.test/aisle-1/item-1",
+            "https://shop.test/aisle-2/item-2",
+            "https://shop.test/aisle-3/item-3",
+        ];
+        for identity in sample {
+            assert_eq!(seeded_a.hash_one(identity), seeded_b.hash_one(identity));
+        }
+        assert!(
+            sample
+                .iter()
+                .any(|identity| seeded_a.hash_one(identity) != seeded_other.hash_one(identity)),
+            "different Entropy seeds must produce different hash keys"
+        );
+        assert!(
+            sample
+                .iter()
+                .any(|identity| os_a.hash_one(identity) != os_b.hash_one(identity)),
+            "independent Entropy::from_os() instances must produce different hash keys"
+        );
     }
 }

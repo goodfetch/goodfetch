@@ -26,9 +26,9 @@ use opentelemetry::metrics::Counter;
 use rusqlite::Connection;
 use tokio::sync::mpsc;
 
-use super::{Durability, RunStateOptions};
+use super::RunStateOptions;
 use crate::metrics::{Level, Metrics};
-use crate::sqlite_store::{Access, File, Synchronous};
+use crate::sqlite_store::{self, Access, Durability as StoreDurability, File, Synchronous};
 use crate::tasks::TaskOwner;
 
 /// The run file's page size, SQLite's default, which ADR 0138 keeps.
@@ -72,6 +72,22 @@ fn blocked(connection: &Connection, mode: &str) -> rusqlite::Result<bool> {
         })
 }
 
+/// Applies `durability` once before the checkpointer connection's first
+/// `PASSIVE` checkpoint, then runs it. Deferring `PRAGMA synchronous` avoids
+/// SQLite's eager `sqlite_schema` parse (`PragFlg_NeedSchema`) on runs whose
+/// WAL never passes the checkpoint threshold (#4438).
+fn passive_checkpoint(
+    connection: &Connection,
+    durability: StoreDurability,
+    configured: &mut bool,
+) -> rusqlite::Result<bool> {
+    if !*configured {
+        durability.apply(connection)?;
+        *configured = true;
+    }
+    blocked(connection, "PASSIVE")
+}
+
 /// The writer's side of its checkpointer: an actor of the writer's owner,
 /// which runs each checkpoint on a connection of its own, opened with the
 /// writer's, and ends once the writer is gone (ADR 0138).
@@ -112,18 +128,25 @@ impl WalCheckpointer {
             .with_description(RUN_STATE_BLOCKED_CHECKPOINTS.description)
             .with_unit(RUN_STATE_BLOCKED_CHECKPOINTS.unit)
             .build();
+        let checkpoint_durability = {
+            let synchronous = options.durability.checkpoint_synchronous();
+            super::connection_durability(synchronous, synchronous)
+        };
+        let mut configured = false;
         let counted = blocked_checkpoints.clone();
         owner.actor(
             "run-state-wal-checkpointer",
             mailbox,
-            move |_: Vec<()>| match blocked(&connection, "PASSIVE") {
-                Ok(false) => {}
-                Ok(true) => {
-                    counted.add(1, &[]);
-                    tracing::debug!(path = %path.display(), "a reader's snapshot kept a WAL checkpoint of the run file from copying the whole log");
-                }
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "a WAL checkpoint of the run file failed");
+            move |_: Vec<()>| {
+                match passive_checkpoint(&connection, checkpoint_durability, &mut configured) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        counted.add(1, &[]);
+                        tracing::debug!(path = %path.display(), "a reader's snapshot kept a WAL checkpoint of the run file from copying the whole log");
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "a WAL checkpoint of the run file failed");
+                    }
                 }
             },
         )?;
@@ -194,16 +217,17 @@ impl WalCheckpointer {
 }
 
 /// Opens the run file at `path` through `vfs` for its checkpointer, which
-/// syncs as `durability` says, never waits on a lock, as a `PASSIVE`
-/// checkpoint takes none it would wait on, and copies nothing as it closes.
+/// never waits on a lock, as a `PASSIVE` checkpoint takes none it would wait
+/// on, and copies nothing as it closes. Durability pragmas (`synchronous`, and
+/// `fullfsync` / `checkpoint_fullfsync` on macOS) are applied once before the
+/// first `PASSIVE` checkpoint so openings whose WAL stays under the threshold
+/// skip SQLite's eager `sqlite_schema` parse on `PRAGMA synchronous` (#4438).
 pub(super) fn open_wal_checkpointer(
     path: &Path,
     vfs: Option<&str>,
-    durability: Durability,
 ) -> rusqlite::Result<Connection> {
     let connection = File::new(path, vfs).connect(Access::ReadWrite)?;
     connection.busy_timeout(std::time::Duration::ZERO)?;
-    let synchronous = durability.checkpoint_synchronous();
-    super::connection_durability(synchronous, synchronous).apply(&connection)?;
+    sqlite_store::no_checkpoint_on_close(&connection)?;
     Ok(connection)
 }

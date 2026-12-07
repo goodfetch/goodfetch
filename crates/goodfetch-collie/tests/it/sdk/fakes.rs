@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use goodfetch_collie::settings::{Settings, network};
 use goodfetch_collie::testing::{FakeError, ReconciliationAnswer, TestEngine, TestEngineOptions};
 use goodfetch_collie::{BoxError, EffectResult, Error, ErrorCode, FieldValues, RunId, StoredBytes};
-use goodfetch_protocol::catalog::{ErrorGroup, Product};
+use goodfetch_protocol::catalog::{ErrorGroup, Product, Reach};
 use goodfetch_protocol::entries::operations_of;
 use goodfetch_protocol::mcp_projection::{ProfileName, profile_tools};
 use goodfetch_protocol::page::read::{UnreadField, UnreadReason};
@@ -315,7 +315,12 @@ fn test_util_feature_builds_only_test_values_and_no_capability() {
         ),
         (
             "crates/foxhound/goodfetch-foxhound/Cargo.toml",
-            &["goodfetch-collie-client/test-util"],
+            &[
+                "dep:data-encoding",
+                "dep:tempfile",
+                "goodfetch-collie/test-util",
+                "goodfetch-collie-client/test-util",
+            ],
         ),
     ];
     for &(rel_path, allowed) in expected_feature_deps {
@@ -333,38 +338,8 @@ fn test_util_feature_builds_only_test_values_and_no_capability() {
         );
     }
 
-    // 2. Check no `testing` manifest member binds to any catalog operation/capability.
-    let catalog_ops: std::collections::BTreeSet<&str> =
-        operations_of(Product::Foxhound).map(|op| op.name).collect();
-    for rel_manifest in [
-        "crates/goodfetch-collie-client/manifest.toml",
-        "crates/goodfetch-collie/manifest.toml",
-        "crates/foxhound/goodfetch-foxhound/manifest.toml",
-    ] {
-        let content = fs::read_to_string(root.join(rel_manifest)).unwrap();
-        let doc: toml::Value = toml::from_str(&content).unwrap();
-        let members = doc["member"].as_array().unwrap();
-        for member in members {
-            let receiver = member["receiver"].as_str().unwrap_or("");
-            let name = member["member"].as_str().unwrap_or("");
-            let is_test_util_item = receiver == "testing"
-                || receiver.starts_with("testing::")
-                || name == "fake"
-                || name == "fake_with_details"
-                || name == "with_unread";
-            if is_test_util_item {
-                let entry = member["entry"].as_str().unwrap_or("none");
-                assert_eq!(
-                    entry, "none",
-                    "`test-util` item {receiver}::{name} in {rel_manifest} must not wrap a catalog operation ({entry})"
-                );
-                assert!(
-                    !catalog_ops.contains(name),
-                    "`test-util` item {receiver}::{name} matches a catalog capability"
-                );
-            }
-        }
-    }
+    // 2. Check no `testing` manifest member binds to any non-testing-kit catalog operation.
+    assert_testing_manifest_entries(root);
 
     // 3. Verify `testing` module and `fake` constructors are gated behind `#[cfg(feature = "test-util")]`.
     for (rel_src, required_gate) in [
@@ -394,5 +369,63 @@ fn test_util_feature_builds_only_test_values_and_no_capability() {
             src.contains(required_gate),
             "{rel_src} must gate test values behind `#[cfg(feature = \"test-util\")]`"
         );
+    }
+}
+
+/// Verifies every `testing` / fake manifest entry binds to no production
+/// capability; only ADR 0105's SDK-only Foxhound testing-kit operations
+/// (`crawl.run_handler`, `crawl.run_hook`) may carry an operation entry.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test inspecting SDK manifest TOML files on disk"
+)]
+fn assert_testing_manifest_entries(root: &Path) {
+    let ops_by_name: BTreeMap<&str, Reach> = operations_of(Product::Foxhound)
+        .map(|op| (op.name, op.reach))
+        .collect();
+    let allowed_testing_kit_ops: &[(&str, &str, &str)] = &[
+        ("testing::TestEngine", "run_handler", "crawl.run_handler"),
+        ("testing::TestEngine", "run_hook", "crawl.run_hook"),
+    ];
+    for &(_, _, op_name) in allowed_testing_kit_ops {
+        assert_eq!(
+            ops_by_name.get(op_name).copied(),
+            Some(Reach::SdkOnly),
+            "testing-kit operation `{op_name}` must remain Reach::SdkOnly"
+        );
+    }
+
+    for rel_manifest in [
+        "crates/goodfetch-collie-client/manifest.toml",
+        "crates/goodfetch-collie/manifest.toml",
+        "crates/foxhound/goodfetch-foxhound/manifest.toml",
+    ] {
+        let content = fs::read_to_string(root.join(rel_manifest)).unwrap();
+        let doc: toml::Value = toml::from_str(&content).unwrap();
+        let members = doc["member"].as_array().unwrap();
+        for member in members {
+            let receiver = member["receiver"].as_str().unwrap_or("");
+            let name = member["member"].as_str().unwrap_or("");
+            let is_test_util_item = receiver == "testing"
+                || receiver.starts_with("testing::")
+                || name == "fake"
+                || name == "fake_with_details"
+                || name == "with_unread";
+            if !is_test_util_item {
+                continue;
+            }
+            let entry = member["entry"].as_str().unwrap_or("none");
+            let is_allowed_kit_op = rel_manifest
+                == "crates/foxhound/goodfetch-foxhound/manifest.toml"
+                && allowed_testing_kit_ops.contains(&(receiver, name, entry));
+            assert!(
+                entry == "none" || is_allowed_kit_op,
+                "`test-util` item {receiver}::{name} in {rel_manifest} must not wrap a catalog operation ({entry})"
+            );
+            assert!(
+                !ops_by_name.contains_key(name),
+                "`test-util` item {receiver}::{name} matches a catalog capability"
+            );
+        }
     }
 }

@@ -72,18 +72,17 @@ fn blocked(connection: &Connection, mode: &str) -> rusqlite::Result<bool> {
         })
 }
 
-/// Applies `durability` once before the checkpointer connection's first
+/// Applies `pending_durability` once before the checkpointer connection's first
 /// `PASSIVE` checkpoint, then runs it. Deferring `PRAGMA synchronous` avoids
 /// SQLite's eager `sqlite_schema` parse (`PragFlg_NeedSchema`) on runs whose
 /// WAL never passes the checkpoint threshold (#4438).
 fn passive_checkpoint(
     connection: &Connection,
-    durability: StoreDurability,
-    configured: &mut bool,
+    pending_durability: &mut Option<StoreDurability>,
 ) -> rusqlite::Result<bool> {
-    if !*configured {
+    if let Some(durability) = *pending_durability {
         durability.apply(connection)?;
-        *configured = true;
+        *pending_durability = None;
     }
     blocked(connection, "PASSIVE")
 }
@@ -128,25 +127,22 @@ impl WalCheckpointer {
             .with_description(RUN_STATE_BLOCKED_CHECKPOINTS.description)
             .with_unit(RUN_STATE_BLOCKED_CHECKPOINTS.unit)
             .build();
-        let checkpoint_durability = {
+        let mut pending_durability = {
             let synchronous = options.durability.checkpoint_synchronous();
-            super::connection_durability(synchronous, synchronous)
+            Some(super::connection_durability(synchronous, synchronous))
         };
-        let mut configured = false;
         let counted = blocked_checkpoints.clone();
         owner.actor(
             "run-state-wal-checkpointer",
             mailbox,
-            move |_: Vec<()>| {
-                match passive_checkpoint(&connection, checkpoint_durability, &mut configured) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        counted.add(1, &[]);
-                        tracing::debug!(path = %path.display(), "a reader's snapshot kept a WAL checkpoint of the run file from copying the whole log");
-                    }
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "a WAL checkpoint of the run file failed");
-                    }
+            move |_: Vec<()>| match passive_checkpoint(&connection, &mut pending_durability) {
+                Ok(false) => {}
+                Ok(true) => {
+                    counted.add(1, &[]);
+                    tracing::debug!(path = %path.display(), "a reader's snapshot kept a WAL checkpoint of the run file from copying the whole log");
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "a WAL checkpoint of the run file failed");
                 }
             },
         )?;
@@ -231,3 +227,6 @@ pub(super) fn open_wal_checkpointer(
     sqlite_store::no_checkpoint_on_close(&connection)?;
     Ok(connection)
 }
+
+#[cfg(test)]
+mod tests;

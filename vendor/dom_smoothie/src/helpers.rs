@@ -4,6 +4,8 @@
 // Modified by Goodfetch (2026-12-04): `is_phrasing_content` is iterative so
 // deeply nested `<a>`/`<del>`/`<ins>` trees cannot overflow the stack; unused
 // `text_density` replaced by `prep_article`'s linear bottom-up summary pass.
+// Modified by Goodfetch (2026-12-07): avoid allocating `Vec` in
+// `is_phrasing_content` on the common single-node and single-child paths (#4439).
 use std::collections::HashSet;
 
 use foldhash::HashMap;
@@ -43,8 +45,9 @@ pub(crate) fn text_similarity(text_a: &str, text_b: &str) -> f64 {
 }
 
 pub(crate) fn is_phrasing_content(node: &NodeRef) -> bool {
-    let mut stack = vec![*node];
-    while let Some(curr) = stack.pop() {
+    let mut stack = Vec::new();
+    let mut current = Some(*node);
+    while let Some(curr) = current.take().or_else(|| stack.pop()) {
         if curr.is_text() {
             continue;
         }
@@ -60,14 +63,12 @@ pub(crate) fn is_phrasing_content(node: &NodeRef) -> bool {
 
         if matches!(node_name, "a" | "del" | "ins") {
             // There is no big sense to consider link content as phrasing content if they don't have children.
-            let mut has_child = false;
-            for child in curr.children_it(false) {
-                has_child = true;
-                stack.push(child);
-            }
-            if !has_child {
+            let mut children = curr.children_it(false);
+            let Some(first) = children.next() else {
                 return false;
-            }
+            };
+            current = Some(first);
+            stack.extend(children);
             continue;
         }
         return false;

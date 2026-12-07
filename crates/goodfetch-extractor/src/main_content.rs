@@ -13,7 +13,7 @@
 //! as the step was handed it, which a built-in keeps and any other step
 //! copies first (#2639).
 
-use dom_query::{Matcher, NodeRef};
+use dom_query::{Matcher, NodeData, NodeRef};
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 
 use crate::extractor::{Article, Extractor, Found};
@@ -149,7 +149,11 @@ fn text_outside_landmarks(tree: &ParsedHtml, work: &CountedWork) -> String {
     let mut next: Vec<NodeRef<'_>> = body.nodes().iter().rev().copied().collect();
     while let Some(node) = next.pop() {
         if node.is_text() {
-            text.push_str(&node.text());
+            node.query(|tree_node| {
+                if let NodeData::Text { ref contents } = tree_node.data {
+                    text.push_str(contents);
+                }
+            });
         } else if node.is_element() && !is_landmark(&node, (&not_content, &landmarks, &sectioning))
         {
             next.extend(node.children_it(true));

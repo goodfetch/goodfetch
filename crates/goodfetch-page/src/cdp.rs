@@ -170,7 +170,7 @@ pub(crate) use self::paused::{
     AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,
     NotTaken, PausedRequest, RedirectHop,
 };
-pub(crate) use self::reads::SerializedDocument;
+pub(crate) use self::reads::{CurrentDocument, SerializedDocument};
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};
 use crate::errors::Call;
 

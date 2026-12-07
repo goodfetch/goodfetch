@@ -36,6 +36,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
@@ -319,13 +320,28 @@ struct Read {
     encoding: Option<String>,
 }
 
+/// How a navigation's composed detection read checks the Consent prompt runner
+/// (ADR 0048, ADR 0140's C4): skipped when `consent.handling` is `off` or for
+/// unjudged reads; otherwise waits for `consent::begin` to finish `START` on
+/// `loader` (when a committed loader is known) before invoking `page_check.js`
+/// so `pageCheck` cannot overtake `START` (#4553).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ConsentCheck<'a> {
+    #[default]
+    Off,
+    On {
+        loader: Option<&'a str>,
+        wait_limit: Duration,
+    },
+}
+
 /// What a navigation asks its composed detection read for (ADR 0140's C4):
 /// Block markers, Consent first-pass state, and `document.characterSet`
 /// alongside the Page check, built-in detector and Wall detection.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DetectionPlan<'a> {
     pub(crate) markers: &'a [&'a str],
-    pub(crate) check_consent: bool,
+    pub(crate) consent: ConsentCheck<'a>,
     pub(crate) read_encoding: bool,
 }
 
@@ -407,16 +423,33 @@ pub(crate) async fn detect(
     };
     let needs_wall_read = wall_detection_active(judging.run)
         && (judging.checking.declared.is_some() || !login_path(&response.url));
+    let check_consent = matches!(plan.consent, ConsentCheck::On { .. });
     let needs_detection = !plan.markers.is_empty()
         || !in_document.is_empty()
         || check_password
         || needs_wall_read
-        || plan.check_consent;
+        || check_consent;
     if !needs_detection && !plan.read_encoding {
         return Ok(NavigationRead {
             read: Read::default(),
             ran: false,
         });
+    }
+    if let ConsentCheck::On {
+        loader: Some(loader),
+        wait_limit,
+    } = plan.consent
+        && !judging
+            .owner
+            .consent_walls()
+            .wait_started(loader, wait_limit, judging.run.identity.clock())
+            .await
+    {
+        tracing::debug!(
+            page_id = %judging.page_id.0,
+            loader,
+            "the Consent prompt runner did not start before the action deadline"
+        );
     }
     if needs_detection {
         judging
@@ -438,7 +471,7 @@ pub(crate) async fn detect(
         matches: in_document,
         check_password,
         wall_rules,
-        check_consent: plan.check_consent,
+        check_consent,
         read_encoding: plan.read_encoding,
     };
     // A navigation's judgement, the Page's own work: no call's read.

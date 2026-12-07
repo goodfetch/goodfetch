@@ -30,6 +30,18 @@ pub(crate) struct SerializedDocument {
     pub(crate) base_url: String,
 }
 
+/// The URL and load ID of the main frame's current document, read in one
+/// `Page.getFrameTree` round trip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CurrentDocument {
+    /// The URL of the document the main frame holds, including any
+    /// `#fragment`, or the URL it could not reach when showing an error page.
+    pub(crate) url: String,
+    /// The browser's `loaderId` for the main frame's current document, if
+    /// non-empty.
+    pub(crate) loader: Option<String>,
+}
+
 /// What a function called in a world threw, as the browser words it.
 pub(crate) struct Thrown(pub(crate) String);
 
@@ -417,6 +429,29 @@ impl CdpPage {
             .await?;
         let frame = tree.frame_tree.frame;
         Ok(frame.unreachable_url.unwrap_or(frame.url))
+    }
+
+    /// The URL (including any `#fragment`) and `loaderId` of the document the
+    /// main frame currently holds, read in one `Page.getFrameTree` round trip.
+    ///
+    /// # Errors
+    ///
+    /// The code of `call` when the browser refuses.
+    pub(crate) async fn current_document(&self, call: &Call) -> Result<CurrentDocument, CallError> {
+        let tree = self
+            .page
+            .command_for(&page::GetFrameTreeParams {}, call)
+            .await?;
+        let frame = tree.frame_tree.frame;
+        let url = match frame.unreachable_url {
+            Some(unreachable) => unreachable,
+            None => match frame.url_fragment {
+                Some(fragment) if !fragment.is_empty() => format!("{}{}", frame.url, fragment),
+                _ => frame.url,
+            },
+        };
+        let loader = (!frame.loader_id.is_empty()).then_some(frame.loader_id);
+        Ok(CurrentDocument { url, loader })
     }
 
     /// Inserts `text` where the focused element's selection is, as an

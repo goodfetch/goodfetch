@@ -473,7 +473,9 @@ fn a_document_sent_again_without_a_redirect_keeps_its_request_id() {
     assert!(
         matches!(
             &arrived,
-            Some(Ok(Arrived::Document(Some(response)))) if response.request_id == DOCUMENT_REQUEST
+            Some(Ok(Arrived::Document(Some(doc))))
+                if doc.response.request_id == DOCUMENT_REQUEST
+                    && doc.loader.as_deref() == Some(LOADER)
         ),
         "{arrived:?}"
     );

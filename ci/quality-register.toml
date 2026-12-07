@@ -143,10 +143,10 @@ removed_by = "#1933"
 id = "X40"
 rules = ["drift.reference"]
 path = "all"
-reason = "eight figures across `goodfetch-frontier`, `goodfetch-collie`, `goodfetch-foxhound`, and `goodfetch-engine` sit over 1.10 times the pinned reference `5d900125e`, measured on quiet-host `9b77b38647`: `frontier::enqueue/hundred_thousand_urls` (773662 global-maximum bytes vs 659708; 481489972 total bytes vs 391467115) and `admission::admit/one_heavy_domain_and_a_thousand_small` (1444210 global-maximum bytes vs 1240274; 1732307 total bytes vs 1488723) removed by #3488; `startup::version` instructions on Collie (6653400 vs 5027183) and Foxhound (10799222 vs 8007172) pending production feature diff, removed by #4437; `engine::run_state_writes/hundred_records` instructions (5848624 vs 5256177) removed by #4438; and `crawl::in_memory_pages` total allocations (468318 vs 346574) removed by #4439. Each is held to its measured figure by an `[[accepted]]` entry in `ci/perf-reference.toml` under the X40 precedent ratified by the owner on 2026-12-04"
+reason = "six figures across `goodfetch-frontier`, `goodfetch-engine`, and `goodfetch-foxhound` sit over 1.10 times the pinned reference `5d900125e`, measured on quiet-host `9b77b38647`: `frontier::enqueue/hundred_thousand_urls` (773662 global-maximum bytes vs 659708; 481489972 total bytes vs 391467115) and `admission::admit/one_heavy_domain_and_a_thousand_small` (1444210 global-maximum bytes vs 1240274; 1732307 total bytes vs 1488723) removed by #3488; `engine::run_state_writes/hundred_records` instructions (5848624 vs 5256177) removed by #4438; and `crawl::in_memory_pages` total allocations (468318 vs 346574) removed by #4439. Each is held to its measured figure by an `[[accepted]]` entry in `ci/perf-reference.toml` under the X40 precedent ratified by the owner on 2026-12-04"
 owner = "Jean-Baptiste Manillier"
 expires = "2027-01-30"
-removed_by = "#3488, #4437, #4438, #4439"
+removed_by = "#3488, #4438, #4439"
 
 [[exception]]
 id = "X41"

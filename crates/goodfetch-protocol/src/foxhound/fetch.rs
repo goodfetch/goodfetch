@@ -15,6 +15,7 @@ use crate::catalog::{
     Authority, Entries, ErrorCodeDefinition, ErrorGroup, PluginKind, PluginMethod, ProtocolVersion,
     Setting, Stability, ValueKind, ValueShape, Yielding, schema_of,
 };
+use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::open_value::UnknownValue;
 use crate::page::access_mode::BROWSER_ACCESS_MODE;
 use crate::page::route::UrlMatcher;
@@ -189,9 +190,26 @@ pub const HTTP_FROM_YIELDS_TO_A_LOGIN: Yielding = Yielding {
     reason: "its Sessions hold a login, so their HTTP leaves from the browser",
 };
 
+/// `fetch.http_from` away from `browser` yields to the Run's
+/// `session.pool.sources`: a pool whose Sessions rotate across Session
+/// sources holds logins, so its HTTP leaves from the browser (#1081, #2418).
+pub const HTTP_FROM_YIELDS_TO_POOL_SOURCES: Yielding = Yielding {
+    key: &FETCH_HTTP_FROM,
+    when: not_from_the_browser,
+    to: &SESSION_POOL_SOURCES,
+    to_values: non_empty_list,
+    unless: None,
+    reason: "its Sessions hold a login, so their HTTP leaves from the browser",
+};
+
 /// Whether a `session.source` is set: any value but `null`.
 fn set(source: &Value) -> bool {
     !source.is_null()
+}
+
+/// Whether `session.pool.sources` lists at least one Session source.
+fn non_empty_list(sources: &Value) -> bool {
+    sources.as_array().is_some_and(|items| !items.is_empty())
 }
 
 /// `fetch.encoding` (ADR 0119).

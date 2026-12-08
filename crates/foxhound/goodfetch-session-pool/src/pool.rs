@@ -85,6 +85,9 @@ pub enum Effect {
     TransportRefused,
     /// Its page failed its Page check.
     PageCheckFailed,
+    /// Its Session's login was lost and not recovered (`logged_out`, ADR 0006):
+    /// retires a non-exempt Session so its replacement opens fresh.
+    LoggedOut,
     /// A Wall allowance refetch was refused by the site (ADR 0052): never
     /// scores down, retires, rotates, or escalates the Session. Wired once
     /// Wall allowance refetch lands (issue 757).
@@ -123,6 +126,8 @@ enum Retirement {
     /// A handler attached raw CDP (`page.lend()`), so the Session stays out
     /// of every Session pool thereafter (ADR 0003).
     RawCdpAttached,
+    /// Its login was lost and not recovered (`logged_out`, ADR 0006).
+    LoggedOut,
 }
 
 impl Retirement {
@@ -135,6 +140,7 @@ impl Retirement {
             Self::Blocked => "blocked",
             Self::PoolFull => "pool_full",
             Self::RawCdpAttached => "raw_cdp_attached",
+            Self::LoggedOut => "logged_out",
         }
     }
 }
@@ -145,6 +151,10 @@ struct Open {
     stored: StoredSession,
     /// Whether its next page is its first since the crawl resumed.
     revalidate: bool,
+    /// Its 0-based ordinal among browser Sessions opened in its pool, used to
+    /// pick its source from `session.pool.sources` (#1081); `None` for
+    /// transport-only Sessions.
+    source_ordinal: Option<u64>,
     /// The host its last request went to, which `session.pool.affinity:
     /// host` prefers; in memory only.
     last_host: Option<String>,
@@ -154,10 +164,11 @@ struct Open {
 }
 
 impl Open {
-    fn new(stored: StoredSession, revalidate: bool) -> Self {
+    fn new(stored: StoredSession, revalidate: bool, source_ordinal: Option<u64>) -> Self {
         Self {
             stored,
             revalidate,
+            source_ordinal,
             last_host: None,
             holds_page: false,
         }
@@ -194,6 +205,9 @@ struct Sessions {
     open: BTreeMap<u64, Open>,
     /// How many it ever opened.
     opened: u64,
+    /// How many browser Sessions it ever opened, for round-robin
+    /// `session.pool.sources` rotation (#1081).
+    browser_opened: u64,
 }
 
 /// How a crawl's Sessions take local addresses (ADR 0044): the Run's
@@ -310,6 +324,10 @@ pub struct SessionPool {
     /// (`page.lend()`, ADR 0003); receives no new work items and refuses a
     /// second attach until the reservation ends.
     reserved: BTreeSet<SessionId>,
+    /// Pools whose browser Sessions are exempt from rotation, retirement,
+    /// and proxy-tier escalation (ADR 0056: a Profile directory used in place
+    /// or a Borrowed browser); in memory only.
+    exempt: BTreeSet<PoolKey>,
 }
 
 impl SessionPool {
@@ -326,12 +344,19 @@ impl SessionPool {
         for (pool, opened) in stored.opened {
             pools.entry(pool).or_default().opened = opened;
         }
-        for ((pool, position), stored) in stored.open {
+        for (pool, browser_opened) in stored.browser_opened {
+            pools.entry(pool).or_default().browser_opened = browser_opened;
+        }
+        for ((pool, position), session) in stored.open {
+            let source_ordinal = stored
+                .browser_ordinals
+                .get(&(pool.clone(), position))
+                .copied();
             pools
                 .entry(pool)
                 .or_default()
                 .open
-                .insert(position, Open::new(stored, true));
+                .insert(position, Open::new(session, true, source_ordinal));
         }
         Ok(Self {
             entropy,
@@ -353,7 +378,31 @@ impl SessionPool {
             next_trial_at: BTreeMap::new(),
             trial_sessions: BTreeMap::new(),
             reserved: BTreeSet::new(),
+            exempt: BTreeSet::new(),
         })
+    }
+
+    /// Marks `exempt` pools as exempt from rotation, retirement, and
+    /// proxy-tier escalation (ADR 0056: a Profile directory used in place
+    /// or a Borrowed browser).
+    #[must_use]
+    pub fn with_exempt_pools(self, exempt: BTreeSet<PoolKey>) -> Self {
+        Self { exempt, ..self }
+    }
+
+    /// Whether `pool` is exempt from rotation, retirement, and proxy-tier
+    /// escalation (ADR 0056).
+    #[must_use]
+    pub fn is_exempt(&self, pool: &PoolKey) -> bool {
+        self.exempt.contains(pool)
+    }
+
+    /// Whether a browser Session in `pool` is exempt from rotation and
+    /// retirement (ADR 0056); transport-only site-file readers on `PoolKey::Run`
+    /// stay outside the exemption while never evicting the exempt browser
+    /// Session.
+    fn is_exempt_session(&self, pool: &PoolKey, sends_from: SendsFrom) -> bool {
+        sends_from == SendsFrom::Browser && self.exempt.contains(pool)
     }
 
     /// The pools, climbing `ladder` on a 401, 403 or 429 without a
@@ -416,6 +465,15 @@ impl SessionPool {
             .address_ordinal
     }
 
+    /// The 0-based ordinal of the open browser Session `session` among
+    /// browser Sessions opened in its pool, used for round-robin
+    /// `session.pool.sources` rotation (#1081); `None` for transport-only
+    /// Sessions or closed Sessions.
+    pub fn source_ordinal(&self, session: &SessionId) -> Option<u64> {
+        let (pool, position) = key(session);
+        self.pools.get(&pool)?.open.get(&position)?.source_ordinal
+    }
+
     /// The Session of `pool` that serves a request `wanted` at `now`, as
     /// `settings.growth` draws it, which counts as one of its uses, and as
     /// one attempt it serves until [`SessionPool::settle`]. It is never a
@@ -431,11 +489,43 @@ impl SessionPool {
         now: SystemTime,
         place: impl FnOnce() -> bool,
     ) -> Option<ServingSession> {
+        if self.is_exempt_session(pool, wanted.sends_from) {
+            let position = self.draw_exempt(pool, wanted, settings, now, place)?;
+            return Some(self.serving(pool, position, Some(wanted.host)));
+        }
         let position = match settings.growth {
             Growth::Eager => self.eager(pool, wanted, settings, now),
             Growth::OnDemand => self.on_demand(pool, wanted, settings, now, place)?,
         };
         Some(self.serving(pool, position, Some(wanted.host)))
+    }
+
+    /// The single browser Session of an exempt pool (ADR 0056): reuses the
+    /// open browser Session whenever one exists, never opening a second or
+    /// retiring on uses/age/concurrency/eager/owed; opens one at the ladder's
+    /// base tier on first draw.
+    fn draw_exempt(
+        &mut self,
+        pool: &PoolKey,
+        wanted: &Wanted<'_>,
+        settings: &PoolSettings,
+        now: SystemTime,
+        place: impl FnOnce() -> bool,
+    ) -> Option<u64> {
+        if let Some(position) = self.pools.get(pool).and_then(|sessions| {
+            sessions
+                .open
+                .iter()
+                .find(|(_, open)| open.stored.sends_from == SendsFrom::Browser)
+                .map(|(position, _)| *position)
+        }) {
+            return (!self.reserved.contains(&id(pool, position))).then_some(position);
+        }
+        if settings.growth == Growth::OnDemand && !place() {
+            return None;
+        }
+        let tier = self.ladder.base_tier();
+        Some(self.open_session(pool, tier, SendsFrom::Browser, now, wanted.domain_key))
     }
 
     /// The position an eager draw takes (#920): a new Session while the
@@ -528,7 +618,7 @@ impl SessionPool {
             if sends_from == SendsFrom::Browser && !place() {
                 return None;
             }
-            if !room {
+            if !room && !every.is_empty() {
                 let making_room = self.pick(&every);
                 self.retire(pool, making_room, Retirement::PoolFull);
             }
@@ -654,6 +744,7 @@ impl SessionPool {
         (settings, now): (&PoolSettings, SystemTime),
     ) -> Drawable {
         self.retire_spent(pool, settings, now);
+        let pool_exempt = self.exempt.contains(pool);
         let sessions = self.pools.entry(pool.clone()).or_default();
         let at_tier = sessions
             .open
@@ -667,9 +758,12 @@ impl SessionPool {
             .collect();
         let every = sessions
             .open
-            .keys()
-            .copied()
-            .filter(|position| !self.reserved.contains(&id(pool, *position)))
+            .iter()
+            .filter(|(position, open)| {
+                let is_exempt = pool_exempt && open.stored.sends_from == SendsFrom::Browser;
+                !(is_exempt || self.reserved.contains(&id(pool, **position)))
+            })
+            .map(|(position, _)| *position)
             .collect();
         Drawable {
             tier,
@@ -781,6 +875,15 @@ impl SessionPool {
         now: SystemTime,
     ) -> SettleOutcome {
         let (pool, position) = key(&session.id);
+        let exempt = self
+            .pools
+            .get(&pool)
+            .and_then(|sessions| sessions.open.get(&position))
+            .is_some_and(|open| self.is_exempt_session(&pool, open.stored.sends_from));
+        if exempt {
+            self.released(&session.id);
+            return SettleOutcome::Unchanged;
+        }
         let was_trial = self
             .trial_sessions
             .get(domain_key)
@@ -792,24 +895,7 @@ impl SessionPool {
             .retiring
             .get(&session.id)
             .is_some_and(|(_, by_block)| *by_block);
-        let settle_cause = match &effect {
-            Effect::Success => SettleCause::Success,
-            Effect::Blocked(BlockCause::RateLimit | BlockCause::IpBlock) => {
-                SettleCause::BlockWithoutChallenge {
-                    session_tier: session.proxy_tier,
-                    retired_by_block: already_retired_by_block,
-                }
-            }
-            Effect::Blocked(
-                BlockCause::PaymentRequired | BlockCause::ConsentRequired | BlockCause::Decoy,
-            )
-            | Effect::WallRefetchRefused => SettleCause::StoppingCause,
-            Effect::Blocked(BlockCause::Challenge | BlockCause::Captcha) => SettleCause::Challenge,
-            Effect::Neutral
-            | Effect::PageCheckFailed
-            | Effect::TransportRefused
-            | Effect::Blocked(_) => SettleCause::Other,
-        };
+        let settle_cause = settle_cause_of(&effect, session.proxy_tier, already_retired_by_block);
         let decision = decide_settle(
             self.domain_escalation(domain_key),
             settle_cause,
@@ -834,6 +920,7 @@ impl SessionPool {
             Effect::PageCheckFailed => self
                 .scored_down(&pool, position, settings)
                 .then_some(Retirement::ErrorScore),
+            Effect::LoggedOut => Some(Retirement::LoggedOut),
             Effect::TransportRefused => {
                 self.scored_down(&pool, position, settings);
                 Some(Retirement::Blocked)
@@ -1040,6 +1127,7 @@ impl SessionPool {
         let spent: Vec<(u64, Retirement)> = sessions
             .open
             .iter()
+            .filter(|(_, open)| !self.is_exempt_session(pool, open.stored.sends_from))
             .filter_map(|(position, open)| {
                 let age = now
                     .duration_since(open.stored.opened_at)
@@ -1072,6 +1160,14 @@ impl SessionPool {
         let address_ordinal = self.opening_ordinal(&id(pool, position), domain_key);
         let sessions = self.pools.entry(pool.clone()).or_default();
         sessions.opened = position;
+        let source_ordinal = match sends_from {
+            SendsFrom::Browser => {
+                let ordinal = sessions.browser_opened;
+                sessions.browser_opened += 1;
+                Some(ordinal)
+            }
+            SendsFrom::Transport => None,
+        };
         let stored = StoredSession {
             proxy_tier: tier,
             sends_from,
@@ -1081,7 +1177,9 @@ impl SessionPool {
             retired_because: None,
             address_ordinal,
         };
-        sessions.open.insert(position, Open::new(stored, false));
+        sessions
+            .open
+            .insert(position, Open::new(stored, false, source_ordinal));
         position
     }
 
@@ -1172,6 +1270,14 @@ impl SessionPool {
     /// one already retired stays as it was. It is closable at once unless
     /// an attempt holds it.
     fn retire(&mut self, pool: &PoolKey, position: u64, retirement: Retirement) {
+        let is_exempt = self
+            .pools
+            .get(pool)
+            .and_then(|sessions| sessions.open.get(&position))
+            .is_some_and(|open| self.is_exempt_session(pool, open.stored.sends_from));
+        if is_exempt {
+            return;
+        }
         let Some(mut open) = self
             .pools
             .get_mut(pool)
@@ -1192,6 +1298,33 @@ impl SessionPool {
         } else {
             self.closable.push(session);
         }
+    }
+}
+
+/// Maps a Session's attempt [`Effect`] to the domain escalation [`SettleCause`].
+fn settle_cause_of(
+    effect: &Effect,
+    session_tier: ProxyTier,
+    retired_by_block: bool,
+) -> SettleCause {
+    match effect {
+        Effect::Success => SettleCause::Success,
+        Effect::Blocked(BlockCause::RateLimit | BlockCause::IpBlock) => {
+            SettleCause::BlockWithoutChallenge {
+                session_tier,
+                retired_by_block,
+            }
+        }
+        Effect::Blocked(
+            BlockCause::PaymentRequired | BlockCause::ConsentRequired | BlockCause::Decoy,
+        )
+        | Effect::WallRefetchRefused => SettleCause::StoppingCause,
+        Effect::Blocked(BlockCause::Challenge | BlockCause::Captcha) => SettleCause::Challenge,
+        Effect::Neutral
+        | Effect::PageCheckFailed
+        | Effect::LoggedOut
+        | Effect::TransportRefused
+        | Effect::Blocked(_) => SettleCause::Other,
     }
 }
 

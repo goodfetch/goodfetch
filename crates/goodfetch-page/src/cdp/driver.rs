@@ -2317,6 +2317,10 @@ pub(crate) struct LocalBrowser {
     /// When this dedicated browser launches on a user's Profile directory in
     /// place (ADR 0056, ticket #737).
     profile: Option<crate::profile_directory::ProfileDirectory>,
+    /// When this dedicated browser launches with a Session-specific
+    /// `--user-agent` template (refreshed to the browser's version at launch)
+    /// so shared and service workers match its `basic` identity (#4001).
+    user_agent: Option<String>,
 }
 
 impl LocalBrowser {
@@ -2326,7 +2330,11 @@ impl LocalBrowser {
         pins: Pins,
         (number, window): (u64, Window),
         authority: Option<Arc<Authority>>,
-        (gpc, profile): (bool, Option<crate::profile_directory::ProfileDirectory>),
+        (gpc, profile, user_agent): (
+            bool,
+            Option<crate::profile_directory::ProfileDirectory>,
+            Option<String>,
+        ),
     ) -> Self {
         let owner = run.identity.owner().child();
         let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
@@ -2345,6 +2353,7 @@ impl LocalBrowser {
             authority,
             gpc,
             profile,
+            user_agent,
         }
     }
 
@@ -2473,6 +2482,7 @@ impl Connect for LocalBrowser {
                         self.authority.as_deref().map(Authority::spki_sha256),
                         self.gpc,
                         self.profile.as_ref(),
+                        self.user_agent.as_deref(),
                     ),
                     attempt.clone(),
                 )
@@ -2512,7 +2522,8 @@ impl Connect for LocalBrowser {
                         .await?;
                 }
                 if launched.headless {
-                    let identity = identity::read(&browser, &version.user_agent).await?;
+                    let identity =
+                        identity::read(&browser, &version.user_agent, &version.product).await?;
                     browser.set_identity(identity);
                 }
                 crate::version_check::check(

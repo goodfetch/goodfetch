@@ -77,6 +77,7 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime) -> Ended {
         Why::Blocked(_)
         | Why::Unavailable(_)
         | Why::PageCheckFailed { .. }
+        | Why::LoggedOut
         | Why::Proxy
         | Why::Handler
         | Why::Hook

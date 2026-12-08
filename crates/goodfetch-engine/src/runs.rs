@@ -211,6 +211,23 @@ const MACHINE_FILE: &str = "machine-id";
 /// How many commands wait for the registry before their senders wait.
 const COMMANDS: usize = 256;
 
+/// Lightweight check inputs passed to [`RunEndHandler::has_work`] before
+/// deciding whether to keep the Run's [`RunState`] writer open past the end
+/// record (ADRs 0027 and 0140).
+pub struct RunEndCheck<'a> {
+    /// The engine's shared context (machine settings, clock).
+    pub engine: &'a EngineContext,
+    /// The Product running this engine.
+    pub product: Product,
+    /// The Run's tags (for matching `notifications.channels.<name>.runs`).
+    pub tags: &'a Tags,
+    /// The Run's ending Lifecycle (for skipping observers whose events cannot
+    /// fire for this ending).
+    pub lifecycle: Lifecycle,
+    /// The Run's resolved settings when its start resolved them.
+    pub settings: Option<&'a Resolved>,
+}
+
 /// Facts passed to a [`RunEndObserver`] once a Run's end has been recorded,
 /// while its [`RunState`] writer is still open so durable per-Run tables (such
 /// as the Notification delivery ledger, ADR 0027) can commit before close.
@@ -223,16 +240,52 @@ pub struct RunEndedContext<'a> {
     pub engine: &'a EngineContext,
     /// The Product running this engine.
     pub product: Product,
+    /// The Run's tags (for matching `notifications.channels.<name>.runs`).
+    pub tags: &'a Tags,
+    /// The Run's resolved settings when its start resolved them.
+    pub settings: Option<&'a Resolved>,
+    /// The Run's Secrets resolver, kept alive until run-end observers finish.
+    pub secrets: &'a RunSecrets,
+    /// The SDK handlers declared by the Run's owning Connection, if any.
+    pub sdk_handlers: Option<&'a SdkHandlers>,
+}
+
+impl RunEndedContext<'_> {
+    /// Creates a scoped [`RunPlugins`] bound to a child [`TaskOwner`] of the
+    /// engine's owner for post-Run Notification channel Plugins (ADR 0027).
+    /// Callers stop the returned [`TaskOwner`] once delivery finishes.
+    #[must_use]
+    pub fn notification_plugins(&self) -> (Arc<TaskOwner>, Arc<RunPlugins>) {
+        let owner = Arc::new(self.engine.owner().child_for(OwnerKind::Run));
+        let plugins = Arc::new(
+            RunPlugins::new(
+                self.engine.home(),
+                self.engine.places().cloned(),
+                self.product,
+                self.report.run_id.clone(),
+                (Arc::clone(&owner), self.engine.clock()),
+            )
+            .with_audit(self.engine.audit().clone())
+            .with_shim(self.engine.plugin_shim().clone())
+            .with_sdk_handlers(self.sdk_handlers.cloned())
+            .with_sandbox_probe(self.engine.sandbox_probe().clone()),
+        );
+        (owner, plugins)
+    }
 }
 
 /// Callback invoked once a Run's end is recorded and while its [`RunState`] is
 /// still open (ADR 0027).
 pub trait RunEndHandler: Send + Sync + 'static {
     /// Whether this handler currently has active work (such as registered
-    /// webhook subscriptions) that needs the [`RunState`] writer to stay open
-    /// after the end record is written. Returning `false` lets Run close use a
-    /// single `write_last` transaction without advancing the journal position.
-    fn has_work(&self) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+    /// webhook subscriptions or configured `notifications.channels`) that
+    /// needs the [`RunState`] writer to stay open after the end record is
+    /// written. Returning `false` lets Run close use a single `write_last`
+    /// transaction without advancing the journal position.
+    fn has_work<'a>(
+        &'a self,
+        _check: &'a RunEndCheck<'a>,
+    ) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
     }
 
@@ -254,8 +307,8 @@ impl RunEndObserver {
     }
 
     /// Whether the underlying handler has work for a Run's end.
-    pub(crate) async fn has_work(&self) -> bool {
-        self.0.has_work().await
+    pub(crate) async fn has_work(&self, check: &RunEndCheck<'_>) -> bool {
+        self.0.has_work(check).await
     }
 
     /// Invokes the underlying handler for `context`.
@@ -6432,6 +6485,7 @@ impl Registry {
         let closing = Closing {
             run,
             kind: live.kind,
+            tags: live.tags.clone(),
             writer: Arc::clone(&live.writer),
             lock: Arc::clone(&live.lock),
             started_at: live.started_at,
@@ -8243,46 +8297,24 @@ struct Recording {
 impl Recording {
     /// Ends `closing`'s Run, then records its end; a stop its run file could
     /// not record goes to the registry alone, its Run index row left as it
-    /// was, as after a crash (ADR 0122). A critical storage stop raises ADR
-    /// 0027's `run_incomplete` Notification once per stop.
+    /// was, as after a crash (ADR 0122). Recorded stops deliver ADR 0027's
+    /// `run_stopped` / `run_incomplete` Notifications through the Run-end
+    /// observers and delivery ledger inside `closing.end()`; only an
+    /// unrecorded critical storage stop (where observers did not run)
+    /// dispatches `storage_critical_stop_notification` directly.
     async fn end(self, closing: Closing) {
         let run_id = closing.run.identity.id().clone();
         let ended = Box::pin(closing.end()).await;
-        match &ended {
-            Ended::Report(report)
-                if matches!(
-                    &report.stop_reason,
-                    Some(StopReason::Resources {
-                        resource: goodfetch_protocol::run::Resource::Storage,
-                        ..
-                    })
-                ) =>
-            {
-                let folder = match &report.stop_reason {
-                    Some(StopReason::Resources { folder, .. }) => folder.as_deref(),
-                    _ => None,
-                };
-                let notification = crate::notification::storage_critical_stop_notification(
-                    &run_id,
-                    self.epoch,
-                    self.product,
-                    folder,
-                    report.ended_at,
-                );
-                self.engine.dispatch_notification(notification).await;
-            }
-            Ended::Unrecorded(exhausted, _) => {
-                let folder = exhausted.folder.display().to_string();
-                let notification = crate::notification::storage_critical_stop_notification(
-                    &run_id,
-                    self.epoch,
-                    self.product,
-                    Some(folder.as_str()),
-                    self.clock.point_in_time(),
-                );
-                self.engine.dispatch_notification(notification).await;
-            }
-            _ => {}
+        if let Ended::Unrecorded(exhausted, _) = &ended {
+            let folder = exhausted.folder.display().to_string();
+            let notification = crate::notification::storage_critical_stop_notification(
+                &run_id,
+                self.epoch,
+                self.product,
+                Some(folder.as_str()),
+                self.clock.point_in_time(),
+            );
+            self.engine.dispatch_notification(notification).await;
         }
         let Some(report) = ended.report() else {
             if matches!(ended, Ended::Interrupted(_)) {
@@ -8353,6 +8385,7 @@ fn kept_settings(run: &LiveRun) -> Option<Vec<ExplainedSetting>> {
 struct Closing {
     run: LiveRun,
     kind: RunKind,
+    tags: Tags,
     writer: Arc<TaskOwner>,
     lock: Arc<File>,
     started_at: SystemTime,
@@ -8573,9 +8606,12 @@ impl Closing {
         let facts = self.build_end_facts(no_trace).await;
         let state = self.run.state.clone();
         let rolled_back = state.rolled_back();
-        // The Run's values stay in the engine's masks until its report,
-        // which its error and warnings may hold, is masked and kept.
-        let mask = self.run.shared.keys.secrets().mask().clone();
+        // Keep the Run's resolved settings, Secrets (and its Mask), and SDK
+        // handlers alive through report masking and run-end observers (ADR 0027).
+        let run_settings = self.run.identity.settings().map(|s| s.resolved().clone());
+        let secrets = self.run.shared.keys.secrets().clone();
+        let sdk_handlers = self.run.shared.plugins.sdk_handlers().cloned();
+        let mask = secrets.mask().clone();
         drop(self.run);
         let Some(unwritten) =
             report::masked_if_live(report::unwritten(&facts, &self.parts), mask.masks())
@@ -8594,8 +8630,14 @@ impl Closing {
             mask,
             (!rolled_back.is_empty()).then_some(rolled_back),
             &self.run_end_observers,
-            &self.engine,
-            self.product,
+            RunEndNotificationInputs {
+                engine: &self.engine,
+                product: self.product,
+                tags: &self.tags,
+                settings: run_settings.as_ref(),
+                secrets: &secrets,
+                sdk_handlers: sdk_handlers.as_ref(),
+            },
             &run_id,
         )
         .await;
@@ -8790,6 +8832,15 @@ enum WriteEnd {
     Failed(RunStateError),
 }
 
+struct RunEndNotificationInputs<'a> {
+    engine: &'a EngineContext,
+    product: Product,
+    tags: &'a Tags,
+    settings: Option<&'a Resolved>,
+    secrets: &'a RunSecrets,
+    sdk_handlers: Option<&'a SdkHandlers>,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper splitting `end()` so run-end observation stays readable"
@@ -8801,13 +8852,19 @@ async fn write_end_and_notify(
     mask: crate::mask::Mask,
     pending_redone: Option<goodfetch_protocol::run::RedoneReport>,
     observers: &[RunEndObserver],
-    engine: &EngineContext,
-    product: Product,
+    inputs: RunEndNotificationInputs<'_>,
     run_id: &RunId,
 ) -> WriteEnd {
+    let check = RunEndCheck {
+        engine: inputs.engine,
+        product: inputs.product,
+        tags: inputs.tags,
+        lifecycle: facts.lifecycle,
+        settings: inputs.settings,
+    };
     let mut active_observers = Vec::new();
     for observer in observers {
-        if observer.has_work().await {
+        if observer.has_work(&check).await {
             active_observers.push(observer);
         }
     }
@@ -8853,8 +8910,12 @@ async fn write_end_and_notify(
         let context = RunEndedContext {
             report,
             state,
-            engine,
-            product,
+            engine: inputs.engine,
+            product: inputs.product,
+            tags: inputs.tags,
+            settings: inputs.settings,
+            secrets: inputs.secrets,
+            sdk_handlers: inputs.sdk_handlers,
         };
         for observer in active_observers {
             observer.on_run_end(&context).await;

@@ -1197,7 +1197,9 @@ async fn deliver(
     (settings, choices): (&RunSettings, TierChoices),
     (fetching, handing): (&Fetching<'_>, &std::sync::Arc<RunHandOver>),
 ) {
-    let Some((mut admission, mut state)) = opened(run, settings, choices, arrivals).await else {
+    let Some((mut admission, mut state)) =
+        opened(run, settings, choices, arrivals, &fetching.labels).await
+    else {
         return;
     };
     state.configure_analysis_budget(handing.pending_bytes.clone());
@@ -2396,6 +2398,8 @@ async fn lease_to_servers(
                         in_browser,
                         local,
                         sends_from,
+                        exempt,
+                        holds_login,
                     },
                 chosen,
                 transport,
@@ -2418,6 +2422,7 @@ async fn lease_to_servers(
                 (transport, site_files),
                 (&copies, pooled.settings, admission.permits_after_hooks()),
             );
+            let tiering = tiering.session_flags(exempt, holds_login);
             let (tiering, reader) = attach_warc(run, tiering, reader);
             let (tiering, conditional_revisit) =
                 plan_revisit_for_lease(run, fetching, pooled.state, &leased, tiering).await;
@@ -3647,8 +3652,9 @@ async fn opened(
     settings: &RunSettings,
     choices: TierChoices,
     arrivals: &Opened,
+    labels: &labels::Declared,
 ) -> Option<(Admission, RunState)> {
-    match open(run, settings, arrivals).await {
+    match open(run, settings, arrivals, labels).await {
         Ok((admission, (pool, opening), stored)) => Some((
             admission,
             RunState::owned(
@@ -3677,6 +3683,7 @@ async fn open(
     run: &CrawlRun,
     settings: &RunSettings,
     arrivals: &Opened,
+    labels: &labels::Declared,
 ) -> Result<(Admission, (SessionPool, Opening), Stored), String> {
     let resolved = settings.resolved();
     let mut admission = run
@@ -3732,7 +3739,9 @@ async fn open(
         None => pool,
     };
     let ladder = proxy_ladder(resolved)?;
-    let pool = pool.with_ladder(ladder);
+    let pool = pool
+        .with_ladder(ladder)
+        .with_exempt_pools(labels.exempt_pools(resolved));
     Ok((admission, (pool, opening), stored))
 }
 

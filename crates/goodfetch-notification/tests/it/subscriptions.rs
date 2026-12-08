@@ -462,3 +462,6 @@ async fn drive_subscription_and_run_client(
     drop(reader);
     (secret1, secret2)
 }
+
+mod run_end;
+mod run_end_hardening;

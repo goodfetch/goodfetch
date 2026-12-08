@@ -12,7 +12,8 @@ use goodfetch_engine::pinned_download::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, Chromiu
 use super::shared_memory_of;
 use super::{
     Arguments, Disposition, GlobalPrivacyControl, Launch, PLAYWRIGHT_SWITCHES, ProfileMode,
-    SwitchKind, Warning, arguments,
+    SwitchKind, Warning, arguments, host_window_user_agent, host_window_user_agent_for,
+    is_host_window_user_agent,
 };
 
 const MEBIBYTE: u64 = 1024 * 1024;
@@ -30,6 +31,7 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         data_folder: Path::new("/runs/r/browser-data/1"),
         headless,
         headless_shell: false,
+        user_agent: None,
         resolve: Box::leak(Box::default()),
         shared_memory,
         proxy_script: None,
@@ -109,6 +111,66 @@ fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
         ),
         (false, true)
     );
+}
+
+#[test]
+fn only_a_launch_with_a_user_agent_passes_user_agent_flag() {
+    let user_agent = host_window_user_agent(156);
+    let with_user_agent = arguments(&Launch {
+        user_agent: Some(&user_agent),
+        ..launch(true, None)
+    });
+    let without_user_agent = arguments(&launch(true, None));
+    let blank_user_agent = arguments(&Launch {
+        user_agent: Some("   "),
+        ..launch(true, None)
+    });
+
+    assert!(has(&with_user_agent, &format!("--user-agent={user_agent}")));
+    assert!(
+        !without_user_agent
+            .command_line
+            .iter()
+            .any(|arg| arg.starts_with("--user-agent="))
+    );
+    assert!(
+        !blank_user_agent
+            .command_line
+            .iter()
+            .any(|arg| arg.starts_with("--user-agent="))
+    );
+}
+
+#[test]
+fn host_window_user_agent_for_keeps_edge_token_and_chrome_default() {
+    let chrome = host_window_user_agent(156);
+    assert_eq!(
+        host_window_user_agent_for("chrome_for_testing", 156),
+        chrome
+    );
+    assert_eq!(host_window_user_agent_for("chrome", 156), chrome);
+    assert_eq!(host_window_user_agent_for("chromium", 156), chrome);
+    assert_eq!(host_window_user_agent_for("brave", 156), chrome);
+    assert_eq!(
+        host_window_user_agent_for("edge", 156),
+        format!("{chrome} Edg/156.0.0.0")
+    );
+}
+
+#[test]
+fn host_window_user_agent_matches_only_standard_chrome_on_this_os() {
+    let own = host_window_user_agent(156);
+    assert!(own.contains("Chrome/156.0.0.0 Safari/537.36"), "{own}");
+    assert!(!own.contains("HeadlessChrome"), "{own}");
+    assert!(is_host_window_user_agent(&own));
+    assert!(is_host_window_user_agent(&host_window_user_agent(131)));
+    assert!(!is_host_window_user_agent(&format!("{own} Edg/156.0.0.0")));
+    assert!(!is_host_window_user_agent(
+        "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+    ));
+    assert!(!is_host_window_user_agent(
+        &own.replace("Chrome/", "HeadlessChrome/")
+    ));
 }
 
 #[test]

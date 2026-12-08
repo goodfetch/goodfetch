@@ -1355,6 +1355,10 @@ mod tests {
             });
     }
 
+    #[expect(
+        clippy::doc_markdown,
+        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+    )]
     /// Covers: story:3-114, setting:group.kubernetes.api_url,
     /// setting:group.kubernetes.ca_path,
     /// setting:group.kubernetes.join_token_path,

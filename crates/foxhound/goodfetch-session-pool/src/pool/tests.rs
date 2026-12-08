@@ -1740,4 +1740,300 @@ fn raw_cdp_attach_reservation_excludes_session_and_retires_permanently_on_grant(
     assert_ne!(s3.id, s1.id);
 }
 
+/// Browser Sessions receive contiguous 0-based `source_ordinal`s for
+/// `session.pool.sources` rotation, skipping transport-only Sessions and
+/// preserving ordinals across run-state reopen (#1081).
+///
+/// Covers: story:6-252
+#[test]
+fn source_ordinal_counts_only_browser_sessions_and_survives_resume() {
+    let file = run_file();
+    let mut pool = SessionPool::open(&file, Entropy::seeded(42)).unwrap();
+    let eager = PoolSettings {
+        max_size: 4,
+        growth: Growth::Eager,
+        ..ONE
+    };
+    let b1 = pool.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Browser,
+        &eager,
+        start(),
+    );
+    let t1 = pool.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Transport,
+        &eager,
+        start(),
+    );
+    let b2 = pool.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Browser,
+        &eager,
+        start(),
+    );
+    assert_eq!(
+        (
+            pool.source_ordinal(&b1.id),
+            pool.source_ordinal(&t1.id),
+            pool.source_ordinal(&b2.id),
+        ),
+        (Some(0), None, Some(1))
+    );
+    pool.changes().write(&file).unwrap();
+
+    let mut resumed = SessionPool::open(&file, Entropy::seeded(42)).unwrap();
+    let b3 = resumed.drawn(
+        &PoolKey::Run,
+        "shop.test",
+        SendsFrom::Browser,
+        &eager,
+        start(),
+    );
+    assert_eq!(
+        (
+            resumed.source_ordinal(&b1.id),
+            resumed.source_ordinal(&t1.id),
+            resumed.source_ordinal(&b2.id),
+            resumed.source_ordinal(&b3.id),
+        ),
+        (Some(0), None, Some(1), Some(2))
+    );
+}
+
+/// An exempt pool (Profile directory used in place or Borrowed browser, ADR
+/// 0056) keeps one browser Session and never rotates, retires, or escalates it
+/// on `max_uses`, `max_age`, `max_error_score`, blocks, `Growth::Eager`, or
+/// `PoolFull` (even when a transport site-file reader opens under `max_size: 1`),
+/// while non-exempt pools in the same crawl still rotate, retire, and escalate.
+///
+/// Covers: story:6-254
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies exempt pool non-rotation across every retiring effect alongside a rotating sibling pool"
+)]
+fn exempt_pool_never_rotates_retires_or_escalates_while_other_pools_still_rotate() {
+    use std::collections::BTreeSet;
+
+    use crate::escalation::LadderRung;
+
+    let exempt_pool = PoolKey::Run;
+    let rotating_pool = PoolKey::Label("public".to_owned());
+    let ladder = Ladder::build(
+        &[
+            LadderRung {
+                kind: ProxyKind::Datacenter,
+                rotatable: true,
+            },
+            LadderRung {
+                kind: ProxyKind::Residential,
+                rotatable: true,
+            },
+        ],
+        Some(ProxyKind::Datacenter),
+        None,
+    );
+    let mut pool = pool(7)
+        .with_ladder(ladder)
+        .with_exempt_pools(BTreeSet::from([exempt_pool.clone()]));
+    assert!(pool.is_exempt(&exempt_pool));
+    assert!(!pool.is_exempt(&rotating_pool));
+    let settings = PoolSettings {
+        max_size: 1,
+        max_uses: 1,
+        max_age: Duration::from_secs(60),
+        max_error_score: 1,
+        growth: Growth::Eager,
+        session_concurrency: Some(1),
+        affinity: Affinity::Host,
+        trial_interval: Some(Duration::from_mins(10)),
+    };
+
+    let t0 = start();
+    let first = pool.drawn(&exempt_pool, "shop.test", SendsFrom::Browser, &settings, t0);
+    // Blocks that would normally retire/escalate never retire or escalate the exempt Session.
+    for effect in [
+        Effect::Blocked(BlockCause::IpBlock),
+        Effect::Blocked(BlockCause::RateLimit),
+        Effect::Blocked(BlockCause::Challenge),
+        Effect::Blocked(BlockCause::Captcha),
+        Effect::PageCheckFailed,
+        Effect::PageCheckFailed,
+    ] {
+        let served = pool.drawn(
+            &exempt_pool,
+            "shop.test",
+            SendsFrom::Browser,
+            &settings,
+            t0 + Duration::from_hours(5),
+        );
+        assert_eq!(served.id, first.id);
+        assert_eq!(served.proxy_tier, ProxyTier::Datacenter);
+        let outcome = pool.settle(
+            &served,
+            "shop.test",
+            effect,
+            &settings,
+            t0 + Duration::from_hours(5),
+        );
+        assert_eq!(outcome, SettleOutcome::Unchanged);
+        assert_eq!(pool.escalation_state("shop.test"), State::Base);
+        assert_eq!(pool.drain_notices().closable, Vec::<SessionId>::new());
+    }
+    // A transport site-file reader on the same pool under max_size: 1 must not evict the exempt browser Session.
+    let reader = pool.drawn(
+        &exempt_pool,
+        "shop.test",
+        SendsFrom::Transport,
+        &settings,
+        t0,
+    );
+    assert_ne!(reader.id, first.id);
+    assert_eq!(pool.drain_notices().closable, Vec::<SessionId>::new());
+    pool.settle(&reader, "shop.test", Effect::Neutral, &settings, t0);
+    let still_first = pool.drawn(
+        &exempt_pool,
+        "shop.test",
+        SendsFrom::Browser,
+        &settings,
+        t0 + Duration::from_hours(10),
+    );
+    assert_eq!(still_first.id, first.id);
+
+    // Non-exempt Label in the same crawl still rotates, retires, and escalates normally.
+    let pub1 = pool.drawn(
+        &rotating_pool,
+        "shop.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    let outcome = pool.settle(
+        &pub1,
+        "shop.test",
+        Effect::Blocked(BlockCause::IpBlock),
+        &settings,
+        t0,
+    );
+    assert!(matches!(outcome, SettleOutcome::Escalated { .. }));
+    assert_eq!(pool.drain_notices().closable, vec![pub1.id.clone()]);
+    let pub2 = pool.drawn(
+        &rotating_pool,
+        "shop.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_ne!(pub2.id, pub1.id);
+    assert_eq!(pub2.proxy_tier, ProxyTier::Residential);
+
+    // Even after the domain escalated for the non-exempt Label, the exempt pool keeps its 1 Session!
+    let still_exempt = pool.drawn(
+        &exempt_pool,
+        "shop.test",
+        SendsFrom::Browser,
+        &settings,
+        t0 + Duration::from_hours(12),
+    );
+    assert_eq!(still_exempt.id, first.id);
+}
+
+/// Settling `Effect::LoggedOut` retires a non-exempt Session with
+/// `retired_because = "logged_out"` without escalating its domain's proxy tier
+/// so the next draw opens a fresh replacement, while an exempt Session never
+/// retires (ADR 0006, ADR 0056; #2393).
+///
+/// Covers: story:6-255
+#[test]
+fn logged_out_retires_non_exempt_session_and_opens_replacement_while_exempt_stays_open() {
+    use std::collections::BTreeSet;
+
+    use crate::escalation::LadderRung;
+
+    let connection = run_file();
+    let exempt_pool = PoolKey::Label("mine".to_owned());
+    let ladder = Ladder::build(
+        &[
+            LadderRung {
+                kind: ProxyKind::Datacenter,
+                rotatable: true,
+            },
+            LadderRung {
+                kind: ProxyKind::Residential,
+                rotatable: true,
+            },
+        ],
+        Some(ProxyKind::Datacenter),
+        None,
+    );
+    let mut pool = SessionPool::open(&connection, Entropy::seeded(7))
+        .unwrap()
+        .with_ladder(ladder)
+        .with_exempt_pools(BTreeSet::from([exempt_pool.clone()]));
+    let settings = PoolSettings { max_size: 2, ..ONE };
+    let t0 = start();
+
+    let first = pool.drawn(
+        &PoolKey::Run,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(first.id.0, "session-1");
+    let outcome = pool.settle(&first, "login.test", Effect::LoggedOut, &settings, t0);
+    assert_eq!(outcome, SettleOutcome::Unchanged);
+    assert_eq!(pool.escalation_state("login.test"), State::Base);
+    assert_eq!(pool.drain_notices().closable, vec![first.id.clone()]);
+    pool.changes().write(&connection).unwrap();
+    let retired_because: Option<String> = connection
+        .query_row(
+            "SELECT retired_because FROM pool_sessions WHERE pool = '' AND position = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retired_because.as_deref(), Some("logged_out"));
+
+    let replacement = pool.drawn(
+        &PoolKey::Run,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(replacement.id.0, "session-2");
+    assert_eq!(replacement.proxy_tier, first.proxy_tier);
+
+    // An exempt Session never retires on `Effect::LoggedOut`.
+    let exempt_first = pool.drawn(
+        &exempt_pool,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    let exempt_outcome = pool.settle(
+        &exempt_first,
+        "login.test",
+        Effect::LoggedOut,
+        &settings,
+        t0,
+    );
+    assert_eq!(exempt_outcome, SettleOutcome::Unchanged);
+    assert_eq!(pool.drain_notices().closable, Vec::<SessionId>::new());
+    let exempt_next = pool.drawn(
+        &exempt_pool,
+        "login.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(exempt_next.id, exempt_first.id);
+}
+
 mod on_demand;

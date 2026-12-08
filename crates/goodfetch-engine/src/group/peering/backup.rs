@@ -906,6 +906,10 @@ mod tests {
 
     use super::ReReportingGate;
 
+    #[expect(
+        clippy::doc_markdown,
+        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+    )]
     /// Covers: story:3-113, error:group_re_reporting
     #[test]
     fn re_reporting_gate_blocks_slices_until_every_expected_member_reports() {

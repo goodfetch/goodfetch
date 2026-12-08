@@ -2688,6 +2688,15 @@ fn extract_placement_request(
         .unwrap_or_default();
     let session_source = setting_value(&hint.settings, connection_settings, "session", "source")
         .and_then(|v| serde_json::from_value::<SessionSource>(v.clone()).ok());
+    let session_sources = lookup_session_pool_sources(&hint.settings, connection_settings)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value::<SessionSource>(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let required_local_addresses = setting_value(
         &hint.settings,
         connection_settings,
@@ -2731,11 +2740,29 @@ fn extract_placement_request(
         receiving_member,
         group_member: hint.group_member,
         session_source,
+        session_sources,
         required_browsers,
         required_plugins,
         required_local_addresses,
         ..PlacementRequest::default()
     }
+}
+
+fn lookup_session_pool_sources<'a>(
+    run: &'a Map<String, Value>,
+    connection: Option<&'a Map<String, Value>>,
+) -> Option<&'a Value> {
+    let lookup = |map: &'a Map<String, Value>| {
+        map.get("session.pool.sources")
+            .or_else(|| map.get("session.pool").and_then(|v| v.get("sources")))
+            .or_else(|| {
+                map.get("session").and_then(Value::as_object).and_then(|s| {
+                    s.get("pool.sources")
+                        .or_else(|| s.get("pool").and_then(|p| p.get("sources")))
+                })
+            })
+    };
+    lookup(run).or_else(|| connection.and_then(lookup))
 }
 
 #[expect(

@@ -168,6 +168,12 @@ pub(crate) struct DrawnSession {
     pub(crate) local: Local,
     /// The client it sends from.
     pub(crate) sends_from: SendsFrom,
+    /// Whether this Session's pool is exempt from rotation and retirement
+    /// (ADR 0056: a Profile directory used in place or a Borrowed browser).
+    pub(crate) exempt: bool,
+    /// Whether this Session's pool holds a login (from `session.source`,
+    /// `session.pool.sources`, or a Label's `login` step).
+    pub(crate) holds_login: bool,
 }
 
 /// A work item leased, with the Session drawn for its attempt, how its
@@ -1704,20 +1710,29 @@ impl RunState {
         session: ServingSession,
         (sends_from, place): (SendsFrom, HeldPlace),
     ) -> DrawnSession {
+        let source = labels.pool_source_at(key, self.pool.source_ordinal(&session.id));
+        let source_origin = (*key == PoolKey::Run && source.as_ref().is_some_and(Option::is_some))
+            .then(|| labels.run_pool_sources_origin())
+            .flatten();
         let in_browser = PooledSession {
             id: session.id.clone(),
-            source: labels.pool_source(key),
+            source,
+            source_origin,
             address_ordinal: self.pool.address_ordinal(&session.id),
             proxy_kind: session.proxy_tier.kind(),
             place,
             local_cdp: None,
         };
         let local = self.pool.local_addresses(&session.id);
+        let exempt = sends_from == SendsFrom::Browser && self.pool.is_exempt(key);
+        let holds_login = labels.pool_holds_login(key);
         DrawnSession {
             session,
             in_browser,
             local,
             sends_from,
+            exempt,
+            holds_login,
         }
     }
 

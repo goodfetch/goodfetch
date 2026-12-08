@@ -1914,6 +1914,8 @@ pub struct Runs {
     metrics: Metrics,
     /// What the composition's areas add to `config.explain` for a live Run.
     explain_parts: Arc<[Arc<dyn ExplainPart>]>,
+    /// Readers that recover extra [`LimitScope`]s stored in a Run's run file.
+    limit_scope_readers: Arc<[crate::run_state::LimitScopeReader]>,
     /// The gates the composition passes in, if any.
     gates: Option<Arc<dyn Gates>>,
     /// The owner of the registry's own task, whose panic stops the engine
@@ -2308,6 +2310,7 @@ impl Runs {
             controls: Arc::new(setup.controls.clone()),
             metrics: setup.metrics.clone(),
             explain_parts: Arc::from(setup.explain_parts.clone()),
+            limit_scope_readers: Arc::clone(&setup.limit_scope_readers),
             gates: setup.gates.clone(),
             registry: Arc::new(owner.part("Run registry")),
             live,
@@ -2626,6 +2629,11 @@ impl Runs {
     /// Usage ledger names it.
     pub(crate) fn connection_scope(&self) -> LimitScope {
         self.limits.connection(self.connection)
+    }
+
+    /// Readers that recover extra [`LimitScope`]s stored in a Run's run file.
+    pub(crate) fn limit_scope_readers(&self) -> Arc<[crate::run_state::LimitScopeReader]> {
+        Arc::clone(&self.limit_scope_readers)
     }
 
     /// The parts of the live Run `run_id`, as its driver holds them.
@@ -5796,6 +5804,7 @@ impl Registry {
             run_state: self.setup.run_state.clone(),
             tables: self.setup.tables.clone(),
             clock: self.setup.engine.clock(),
+            audit: self.setup.engine.audit().clone(),
             entropy: self.setup.entropy.fork(),
             owner: self.for_one_run.child(),
         };
@@ -6768,6 +6777,7 @@ impl Registry {
             run_state: self.setup.run_state.clone(),
             tables: self.setup.tables.clone(),
             clock: self.setup.engine.clock(),
+            audit: self.setup.engine.audit().clone(),
             entropy: self.setup.entropy.fork(),
             index: self.setup.engine.run_index().clone(),
             events: self.setup.events.clone(),

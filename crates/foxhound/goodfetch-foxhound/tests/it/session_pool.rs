@@ -23,6 +23,8 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
+mod raw_cdp_lease;
+
 use std::io::{Read as _, Write as _};
 use std::time::Duration;
 

@@ -179,7 +179,7 @@ pub(super) fn deprecated_fields(layer: &Layer) -> (String, BTreeMap<String, Vec<
     (format!("{}.settings", own_package(layer.product)), fields)
 }
 
-pub(super) fn generate(layer: &Layer) -> Result<Generated> {
+pub(super) fn generate(layer: &Layer, include_mcp_tools: bool) -> Result<Generated> {
     // Collie's client package holds the handles (ADR 0117), as in
     // TypeScript; what Foxhound's operations add to them joins with its own
     // package's ticket.
@@ -245,13 +245,15 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
         Product::Foxhound => settings::foxhound_settings_module(&layer.settings)?,
     };
     files.push(("settings.py", settings_module));
-    files.push((
-        "mcp_tools.py",
-        match layer.product {
-            Product::Collie => mcp_tools::collie_file()?,
-            Product::Foxhound => mcp_tools::foxhound_file()?,
-        },
-    ));
+    if include_mcp_tools {
+        files.push((
+            "mcp_tools.py",
+            match layer.product {
+                Product::Collie => mcp_tools::collie_file()?,
+                Product::Foxhound => mcp_tools::foxhound_file()?,
+            },
+        ));
+    }
     Ok(Generated {
         files,
         types: TypesFile {

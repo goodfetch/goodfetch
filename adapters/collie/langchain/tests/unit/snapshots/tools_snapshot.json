@@ -825,6 +825,20 @@
       "read_only": true
     },
     {
+      "description": "Writes a consistent Group backup of the Lead Daemon's control stores to `destination` (or `group.backup.destination`), with the group's certificate authority key wrapped by the shared Secret provider's key-encryption key, and announces the covering backup to every Group member. A Daemon that is not a confirmed Lead Daemon fails with `not_lead_daemon` or `lead_unconfirmed`; a local-only key provider fails with `secret_provider_not_shared`.",
+      "has_object_schema": true,
+      "name": "group_backup",
+      "operation_class": "effect",
+      "read_only": false
+    },
+    {
+      "description": "Demotes a reachable Lead Daemon into an ordinary Group member: drops its local CA authority, stops granting Slices and single-writer control actions, optionally records the replacement Lead Daemon's name, peer address and higher lead epoch, and switches to following the new Lead Daemon.",
+      "has_object_schema": true,
+      "name": "group_demote",
+      "operation_class": "effect",
+      "read_only": false
+    },
+    {
       "description": "Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.",
       "has_object_schema": true,
       "name": "group_init",
@@ -849,6 +863,13 @@
       "description": "Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still.",
       "has_object_schema": true,
       "name": "group_leave",
+      "operation_class": "effect",
+      "read_only": false
+    },
+    {
+      "description": "Promotes this Group member to Lead Daemon from the Group backup at `from_backup`, only once the former Lead Daemon is confirmed stopped (`former_lead_stopped` and unreachable or already demoted). Unwraps the group CA key through the shared Secret provider, restores the group's stores at a strictly higher lead epoch, appends a promotion record to the Audit log, asks Group members to re-report before granting any Slice, and blocks membership changes until a majority of the previous membership has recorded its lead epoch.",
+      "has_object_schema": true,
+      "name": "group_promote",
       "operation_class": "effect",
       "read_only": false
     },

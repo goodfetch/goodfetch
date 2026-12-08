@@ -10,10 +10,12 @@
 
 use goodfetch_protocol::daemon::{DRAIN_GRACE, DaemonToken};
 use goodfetch_protocol::group::{
-    GROUP_EXISTS, GROUP_INIT, GROUP_JOIN, GROUP_LEAD, GROUP_LEAVE, GROUP_REVOKE, GROUP_TOKEN,
-    GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus,
-    GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams,
-    JoinTokenMinted, NOT_IN_A_GROUP,
+    GROUP_BACKUP, GROUP_DEMOTE, GROUP_EXISTS, GROUP_INIT, GROUP_JOIN, GROUP_LEAD, GROUP_LEAVE,
+    GROUP_PROMOTE, GROUP_REVOKE, GROUP_TOKEN, GroupBackupParams, GroupBackupTaken,
+    GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined,
+    GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked,
+    GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, JoinTokenMinted,
+    NOT_IN_A_GROUP,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use secrecy::ExposeSecret;
@@ -42,6 +44,9 @@ pub fn contribution() -> Contribution {
         .with_handler(Handler::new(&GROUP_LEAVE, leave))
         .with_handler(Handler::new(&GROUP_REVOKE, revoke))
         .with_handler(Handler::new(&GROUP_LEAD, lead))
+        .with_handler(Handler::new(&GROUP_BACKUP, backup))
+        .with_handler(Handler::new(&GROUP_PROMOTE, promote))
+        .with_handler(Handler::new(&GROUP_DEMOTE, demote))
         .guarded(&kept_by_the_daemon())
 }
 
@@ -113,6 +118,53 @@ async fn token(_: GroupTokenParams, context: CallContext) -> Result<JoinTokenMin
     })
 }
 
+async fn read_kubernetes_join_token(
+    params: &GroupJoinParams,
+    context: &CallContext,
+) -> Result<Option<DaemonToken>, CallError> {
+    if params.token.is_some() {
+        return Ok(None);
+    }
+    let token_path = match params.kubernetes_token_file.as_deref() {
+        Some(explicit) if !explicit.trim().is_empty() => std::path::PathBuf::from(explicit),
+        _ => {
+            let snap = context.engine().settings().snapshot().await;
+            let default_path = get_or_default::<&str>(
+                snap.resolved().ok(),
+                &goodfetch_protocol::group::GROUP_KUBERNETES_JOIN_TOKEN_PATH,
+            );
+            std::path::PathBuf::from(default_path)
+        }
+    };
+    let display = token_path.display().to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads projected Kubernetes ServiceAccount token inside owner.blocking, never on an async worker"
+    )]
+    let raw = context
+        .engine()
+        .owner()
+        .blocking_threads()
+        .run(move || std::fs::read_to_string(&token_path))
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "No `--token` given and could not read projected Kubernetes ServiceAccount token at `{display}`: {error}"
+                ),
+            )
+        })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("Projected Kubernetes ServiceAccount token file `{display}` is empty."),
+        ));
+    }
+    Ok(Some(DaemonToken::new(trimmed.to_owned())))
+}
+
 async fn join(params: GroupJoinParams, context: CallContext) -> Result<GroupJoined, CallError> {
     let store = store_of(&context);
     if store::is_in_a_group(&store)
@@ -134,11 +186,13 @@ async fn join(params: GroupJoinParams, context: CallContext) -> Result<GroupJoin
     let (listener, peer_address) = listen(&params.peer_address).await?;
     let key = GroupMemberKey::generate().map_err(|error| internal(&error))?;
     let clock = context.engine().clock();
+    let kubernetes_token = read_kubernetes_join_token(&params, &context).await?;
     let admitted = peering::ask_to_join(
         &Asking {
             lead: &params.lead,
             pin,
-            token: &params.token,
+            token: params.token.as_ref(),
+            kubernetes_token: kubernetes_token.as_ref(),
             name: &name,
             public_key: &key.public_key(),
             peer_address: &peer_address,
@@ -228,7 +282,7 @@ async fn revoke(
 ) -> Result<GroupMemberRevoked, CallError> {
     let running = peering::running(context.engine());
     if let Some(peering) = &running {
-        let _ = peering.require_confirmed_lead()?;
+        let _ = peering.require_membership_change_allowed()?;
     }
     let store = store_of(&context);
     let name = member_name(&params.name)?;
@@ -263,6 +317,32 @@ async fn lead(params: GroupLeadParams, context: CallContext) -> Result<GroupLead
             .confirmed_by_operator
             .then(|| OPERATOR_CONFIRM_WARNING.to_owned()),
     })
+}
+
+async fn backup(
+    params: GroupBackupParams,
+    context: CallContext,
+) -> Result<GroupBackupTaken, CallError> {
+    let Some(peering) = peering::running(context.engine()) else {
+        return Err(not_lead());
+    };
+    peering.take_group_backup(params.destination).await
+}
+
+async fn promote(
+    params: GroupPromoteParams,
+    context: CallContext,
+) -> Result<GroupPromoted, CallError> {
+    let store = store_of(&context);
+    peering::promote_from_backup(context.engine(), context.identity().clone(), store, params).await
+}
+
+async fn demote(
+    params: GroupDemoteParams,
+    context: CallContext,
+) -> Result<GroupDemoted, CallError> {
+    let store = store_of(&context);
+    peering::demote_lead(context.engine(), context.identity().clone(), store, params).await
 }
 
 /// The refusal of a Daemon in no group.

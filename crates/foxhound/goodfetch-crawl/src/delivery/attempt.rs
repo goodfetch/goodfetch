@@ -91,7 +91,7 @@ use goodfetch_engine::admission::SecondCopies;
 use goodfetch_engine::client::{ClientRequestError, Sent};
 use goodfetch_engine::deadline::Enclosing;
 use goodfetch_engine::egress::Policy;
-use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
+use goodfetch_engine::lease::{AttachReservation, LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::metrics::Counted;
 use goodfetch_engine::response_cache::WallAllowance;
 use goodfetch_engine::response_limits::Limits;
@@ -124,7 +124,10 @@ use goodfetch_protocol::foxhound::provenance::{
 };
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::{LOGGED_OUT, NAVIGATION_FAILED, PageId, PageResponse};
+use goodfetch_protocol::page::lend::{
+    ATTACH_ENDED, AttachEndReason, AttachEndedDetails, SESSION_RESERVED, SessionReservedDetails,
+};
+use goodfetch_protocol::page::{LOGGED_OUT, NAVIGATION_FAILED, PageId, PageResponse, SessionId};
 use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_session_pool::escalation::{self, Action, Met};
@@ -589,32 +592,30 @@ pub(crate) async fn run_hand_over(
 pub(super) fn handler_lease(
     run: &Arc<CrawlRun>,
     (leased, lease, watch): (&Leased, &WorkItemLease, &Watch),
+    pool_session_id: &SessionId,
     in_flight: &SharedInFlight,
+    asking: &Asking,
 ) -> Arc<dyn LeaseCheck> {
     Arc::new(HandlerLease {
         lease: lease.clone(),
         watch: watch.clone(),
         run: Arc::clone(run),
         request_id: leased.crawl_request.id.clone(),
+        pool_session_id: pool_session_id.clone(),
         in_flight: Arc::clone(in_flight),
+        asking: asking.clone(),
     })
 }
 
-/// The lease check of an attempt's handler pages: the attempt's lease,
-/// renewed while a page waits for a navigation gate's permit, the wait
-/// named in the Run's live status, so a handler waiting for a permit is not
-/// timed out meanwhile (ADR 0093), and the end of the handler call its
-/// pages' calls inherit (ADR 0080). A panic in the renewal ends the
-/// attempt ([`Watch`]). It shares the crawl's one record of its live Run
-/// rather than holding a clone of the Run's values, which the loop would
-/// build and the page's task drop once a page (#2243).
 #[derive(Clone)]
 struct HandlerLease {
     lease: WorkItemLease,
     watch: Watch,
     run: Arc<CrawlRun>,
     request_id: String,
+    pool_session_id: SessionId,
     in_flight: SharedInFlight,
+    asking: Asking,
 }
 
 impl std::fmt::Debug for HandlerLease {
@@ -625,8 +626,9 @@ impl std::fmt::Debug for HandlerLease {
             .field("watch", &self.watch)
             .field("run", self.run.identity().id())
             .field("request_id", &self.request_id)
+            .field("pool_session_id", &self.pool_session_id)
             .field("in_flight", &self.in_flight)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -651,6 +653,70 @@ impl HandlerLease {
         }));
         PermitWait::holding(stop)
     }
+}
+
+struct SessionAttachRelease {
+    asking: Asking,
+    owner: goodfetch_engine::tasks::TaskStarter,
+    session_id: SessionId,
+}
+
+impl Drop for SessionAttachRelease {
+    fn drop(&mut self) {
+        self.asking
+            .release_raw_cdp_attach_on(&self.owner, self.session_id.clone());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingAttachState {
+    Waiting,
+    Granted,
+}
+
+/// Drop guard that cancels or releases a Session reservation if
+/// `reserve_session_for_attach` is cancelled while awaiting drain or grant.
+struct PendingAttachGuard {
+    asking: Asking,
+    owner: goodfetch_engine::tasks::TaskStarter,
+    session_id: SessionId,
+    state: Option<PendingAttachState>,
+}
+
+impl PendingAttachGuard {
+    fn disarm(&mut self) {
+        self.state = None;
+    }
+}
+
+impl Drop for PendingAttachGuard {
+    fn drop(&mut self) {
+        match self.state {
+            Some(PendingAttachState::Waiting) => {
+                self.asking
+                    .cancel_raw_cdp_wait_on(&self.owner, self.session_id.clone());
+            }
+            Some(PendingAttachState::Granted) => {
+                self.asking
+                    .release_raw_cdp_attach_on(&self.owner, self.session_id.clone());
+            }
+            None => {}
+        }
+    }
+}
+
+fn attach_ended_error(reason: AttachEndReason, work_item_id: &str) -> CallError {
+    CallError::new(
+        &ATTACH_ENDED,
+        format!(
+            "the raw CDP attach ended because work item `{work_item_id}`'s lease ended ({})",
+            reason.as_str()
+        ),
+        &AttachEndedDetails {
+            reason,
+            work_item_id: Some(work_item_id.to_owned()),
+        },
+    )
 }
 
 impl LeaseCheck for HandlerLease {
@@ -710,6 +776,105 @@ impl LeaseCheck for HandlerLease {
 
     fn effect_attempt(&self) -> Option<EffectAttempt> {
         self.lease.effect_attempt()
+    }
+
+    fn reserve_session_for_attach(
+        &self,
+        _session_id: &str,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Option<AttachReservation>, CallError>> + Send + '_>,
+    > {
+        let session_id = self.pool_session_id.clone();
+        Box::pin(async move {
+            if let Err(ended) = self.lease.check() {
+                return Err(attach_ended_error(
+                    ended.as_attach_reason(),
+                    &self.request_id,
+                ));
+            }
+            let reserved = self
+                .asking
+                .reserve_raw_cdp_attach(session_id.clone())
+                .await
+                .map_err(|_| {
+                    attach_ended_error(AttachEndReason::LeaseReleased, &self.request_id)
+                })?;
+            let Ok(waiting) = reserved else {
+                return Err(CallError::new(
+                    &SESSION_RESERVED,
+                    format!(
+                        "Session `{}` is already reserved by another raw CDP attach (`page.lend()`).",
+                        session_id.0
+                    ),
+                    &SessionReservedDetails { session_id },
+                ));
+            };
+
+            let owner = self.run.identity().owner().clone();
+            let mut guard = PendingAttachGuard {
+                asking: self.asking.clone(),
+                owner: owner.clone(),
+                session_id: session_id.clone(),
+                state: Some(if waiting.is_some() {
+                    PendingAttachState::Waiting
+                } else {
+                    PendingAttachState::Granted
+                }),
+            };
+
+            if let Some(ready) = waiting {
+                let outcome = tokio::select! {
+                    biased;
+                    ended = self.lease.wait_ended() => Err(ended),
+                    _ = ready => Ok(()),
+                };
+                if let Err(ended) = outcome {
+                    self.asking.cancel_raw_cdp_wait(session_id).await;
+                    guard.disarm();
+                    return Err(attach_ended_error(
+                        ended.as_attach_reason(),
+                        &self.request_id,
+                    ));
+                }
+                if let Err(ended) = self.lease.check() {
+                    self.asking.cancel_raw_cdp_wait(session_id).await;
+                    guard.disarm();
+                    return Err(attach_ended_error(
+                        ended.as_attach_reason(),
+                        &self.request_id,
+                    ));
+                }
+                self.asking
+                    .grant_raw_cdp_attach(session_id.clone())
+                    .await
+                    .map_err(|_| {
+                        attach_ended_error(AttachEndReason::LeaseReleased, &self.request_id)
+                    })?;
+                guard.state = Some(PendingAttachState::Granted);
+            }
+
+            let signal = match self.lease.subscribe_attach(self.run.identity().owner()) {
+                Ok(signal) => signal,
+                Err(ended) => {
+                    self.asking.release_raw_cdp_attach(session_id).await;
+                    guard.disarm();
+                    return Err(attach_ended_error(
+                        ended.as_attach_reason(),
+                        &self.request_id,
+                    ));
+                }
+            };
+            guard.disarm();
+            Ok(Some(AttachReservation::new(
+                self.request_id.clone(),
+                signal,
+                SessionAttachRelease {
+                    asking: self.asking.clone(),
+                    owner,
+                    session_id,
+                },
+            )))
+        })
     }
 }
 

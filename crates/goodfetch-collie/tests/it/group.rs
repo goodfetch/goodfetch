@@ -1206,3 +1206,578 @@ fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_a
         "restarted worker-a keeps stay-on-a-1 assigned to it"
     );
 }
+
+/// Group backup refuses a local-only Secret provider with
+/// `secret_provider_not_shared`, writes a verified backup with a shared
+/// provider, `group demote` turns a reachable Lead Daemon into an ordinary
+/// Group member, and `group promote --from-backup` records `group_lead_promoted`
+/// in the Audit log and blocks membership changes until a majority of the
+/// previous membership has recorded its lead epoch (ADR 0055, issue 246).
+///
+/// Covers: story:3-113, command:group.backup, operation:group.backup,
+/// command:group.demote, operation:group.demote, command:group.promote,
+/// operation:group.promote, error:former_lead_running,
+/// error:membership_change_blocked, format:group-backup,
+/// setting:group.backup.destination, setting:group.backup.interval
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 3-daemon CLI test covering local-KEK refusal, backup, demote, promote, membership guard, and audit verify"
+)]
+fn group_backup_demote_promote_and_membership_change_guard_over_cli() {
+    const KEK_ENV: &str = "CLI_GROUP_KEK";
+    const KEK_VALUE: &str = "cli-group-backup-kek-for-test-only-not-a-secret";
+
+    let lead = TestEnv::new();
+    let worker_a = TestEnv::new();
+    let worker_b = TestEnv::new();
+    let _stop_lead = StopsTheDaemon::of(&lead, COLLIE);
+    let _stop_a = StopsTheDaemon::of(&worker_a, COLLIE);
+    let _stop_b = StopsTheDaemon::of(&worker_b, COLLIE);
+
+    // First verify local-only `keychain:` is refused for `group backup`.
+    let layout = HomeLayout::of(lead.home());
+    std::fs::create_dir_all(layout.per_major()).unwrap();
+    lead.user_configuration(
+        "daemon.idle_timeout = 60000\nrun_state.key_reference = \"keychain:goodfetch/local-group-kek\"\n",
+    );
+    allow_per_daemon_politeness(&lead);
+
+    let init = answered(
+        &lead,
+        &[
+            "group",
+            "init",
+            "--name",
+            "lead",
+            "--peer-address",
+            "127.0.0.1:0",
+        ],
+        "GroupFormed",
+    );
+    let lead_peer = init["peer_address"].as_str().unwrap().to_owned();
+    let auth_key = init["authority_key"].as_str().unwrap().to_owned();
+
+    let backup_path = lead.folder().join("backup.json");
+    assert_eq!(
+        refused(
+            &lead,
+            &[
+                "group",
+                "backup",
+                "--destination",
+                backup_path.to_str().unwrap()
+            ]
+        ),
+        json!("secret_provider_not_shared")
+    );
+
+    // Switch every member to a shared `env:` Secret provider KEK.
+    for (env, is_lead) in [(&lead, true), (&worker_a, false), (&worker_b, false)] {
+        let home_layout = HomeLayout::of(env.home());
+        std::fs::create_dir_all(home_layout.per_major()).unwrap();
+        env.user_configuration(&format!(
+            "daemon.idle_timeout = 60000\nrun_state.key_reference = \"env:{KEK_ENV}\"\n"
+        ));
+        if is_lead {
+            std::fs::write(
+                home_layout.operator_policy(),
+                format!(
+                    "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n\n[settings.run_state]\nkey_reference = \"env:{KEK_ENV}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
+    // Restart lead so it picks up the `env:` KEK in its environment.
+    let _ = answered(&lead, &["daemon", "stop"], "DaemonStatus");
+    let run_kek = |env: &TestEnv, args: &[&str], def: &str| -> Value {
+        let checked = cli(env, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .args(args)
+            .arg("--json")
+            .json(def)
+            .unwrap();
+        assert_eq!(checked.output.exit, Some(0), "{}", checked.output);
+        checked.documents[0].clone()
+    };
+    let refuse_kek = |env: &TestEnv, args: &[&str]| -> Value {
+        let checked = cli(env, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .args(args)
+            .arg("--json")
+            .json("CommandFailed")
+            .unwrap();
+        assert_ne!(checked.output.exit, Some(0), "{}", checked.output);
+        checked.documents[0]["error"]["code"].clone()
+    };
+
+    let _ = run_kek(&lead, &["daemon", "start"], "DaemonStatus");
+    let _ = run_kek(&lead, &["group", "lead", "--confirm"], "GroupLeadStatus");
+    let _ = run_kek(&lead, &["daemon", "status"], "DaemonStatus");
+
+    for (member, name) in [(&worker_a, "worker-a"), (&worker_b, "worker-b")] {
+        let minted = run_kek(&lead, &["group", "token"], "JoinTokenMinted");
+        let _ = run_kek(
+            member,
+            &[
+                "group",
+                "join",
+                "--lead",
+                &lead_peer,
+                "--token",
+                minted["token"].as_str().unwrap(),
+                "--authority-key",
+                &auth_key,
+                "--name",
+                name,
+                "--peer-address",
+                "127.0.0.1:0",
+            ],
+            "GroupJoined",
+        );
+    }
+
+    let backed = run_kek(
+        &lead,
+        &[
+            "group",
+            "backup",
+            "--destination",
+            backup_path.to_str().unwrap(),
+        ],
+        "GroupBackupTaken",
+    );
+    let backup_loc = backed["location"].as_str().unwrap().to_owned();
+    assert!(std::path::Path::new(&backup_loc).is_file(), "{backed}");
+
+    // Promotion without `--former-lead-stopped` is refused.
+    assert_eq!(
+        refuse_kek(
+            &worker_a,
+            &["group", "promote", "--from-backup", &backup_loc]
+        ),
+        json!("former_lead_running")
+    );
+
+    // Demote reachable Lead Daemon via `group demote`.
+    let demoted = run_kek(&lead, &["group", "demote"], "GroupDemoted");
+    assert_eq!(demoted["was_lead"], json!(true), "{demoted}");
+    assert_eq!(
+        refuse_kek(&lead, &["group", "lead"]),
+        json!("not_lead_daemon")
+    );
+
+    // Stop worker-b too so promoted worker-a cannot reach a majority of previous
+    // members `{lead, worker-a, worker-b}` yet, and hand-confirm with `--confirm`.
+    let _ = run_kek(&lead, &["daemon", "stop"], "DaemonStatus");
+    let _ = run_kek(&worker_b, &["daemon", "stop"], "DaemonStatus");
+
+    let promoted = run_kek(
+        &worker_a,
+        &[
+            "group",
+            "promote",
+            "--from-backup",
+            &backup_loc,
+            "--former-lead-stopped",
+            "--confirm",
+        ],
+        "GroupPromoted",
+    );
+    assert_eq!(promoted["name"], json!("worker-a"), "{promoted}");
+    assert_eq!(promoted["lead_epoch"], json!(2), "{promoted}");
+    assert_eq!(promoted["confirmed_by_operator"], json!(true), "{promoted}");
+
+    // Membership change (`group revoke`) is blocked until a majority of previous
+    // membership `{lead, worker-a, worker-b}` has recorded lead epoch 2!
+    assert_eq!(
+        refuse_kek(&worker_a, &["group", "revoke", "--name", "worker-b"]),
+        json!("membership_change_blocked")
+    );
+
+    // Audit log carries `group_lead_promoted` and verifies cleanly.
+    let exported = cli(&worker_a, COLLIE)
+        .env(KEK_ENV, KEK_VALUE)
+        .args(["audit", "export"])
+        .run()
+        .unwrap();
+    assert_eq!(exported.exit, Some(0), "{exported}");
+    assert!(
+        exported.stdout.contains("\"kind\":\"group_lead_promoted\""),
+        "expected group_lead_promoted in audit export: {}",
+        exported.stdout
+    );
+    let verified_out = cli(&worker_a, COLLIE)
+        .env(KEK_ENV, KEK_VALUE)
+        .args(["audit", "verify", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(verified_out.exit, Some(0), "{verified_out}");
+    let verified: Value = serde_json::from_str(&verified_out.stdout).unwrap();
+    assert_eq!(verified["intact"], json!(true), "{verified}");
+}
+
+/// Live end-to-end Kubernetes Daemon group test over Collie's CLI against a
+/// local loopback Kubernetes API stand-in (ADR 0055, issue 247):
+/// - Pod `goodfetch-1` joins via projected `ServiceAccount` token (`TokenReview`,
+///   audience `goodfetch-group`), with zero rows stored in `join_tokens`;
+/// - Lead Daemon `goodfetch-0` confirms from `StatefulSet.spec.template`,
+///   stops acting within `lease_period` when cut off from the API server,
+///   re-confirms when restored, and stops acting when `spec.template` changes
+///   `lead` to `goodfetch-1`;
+/// - Promoted pod `goodfetch-1` is refused while `goodfetch-0` still runs with
+///   the old template and succeeds once `goodfetch-0`'s pod is gone.
+///
+/// Covers: story:3-114
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Kubernetes group lifecycle test covering TokenReview join, self-fencing, and promotion across two live Collie Daemons"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "local loopback stand-in Kubernetes API server runs on a test thread (ADR 0062)"
+)]
+fn kubernetes_statefulset_join_self_fence_and_promotion_over_cli() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const KEK_ENV: &str = "K8S_CLI_GROUP_KEK";
+    const KEK_VALUE: &str = "k8s-cli-group-kek-for-test-only-not-a-secret";
+
+    #[derive(Clone)]
+    struct MockState {
+        template_lead: String,
+        former_lead_pod: Option<Value>,
+        cut_off: bool,
+    }
+
+    let state = Arc::new(StdMutex::new(MockState {
+        template_lead: "goodfetch-0".to_owned(),
+        former_lead_pod: Some(json!({
+            "metadata": {
+                "name": "goodfetch-0",
+                "uid": "uid-pod-0",
+                "annotations": { "goodfetch.io/lead": "goodfetch-0" },
+                "ownerReferences": [{ "kind": "StatefulSet", "name": "goodfetch" }]
+            },
+            "spec": { "containers": [] },
+            "status": { "phase": "Running" }
+        })),
+        cut_off: false,
+    }));
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let api_url = format!("http://{api_addr}");
+
+    let server_state = Arc::clone(&state);
+    let server_stop = Arc::clone(&stop_server);
+    let server_thread = std::thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0_u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_text.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let snap = server_state.lock().unwrap().clone();
+            let (status_line, body) = if snap.cut_off {
+                ("HTTP/1.1 503 Service Unavailable", "{}".to_owned())
+            } else if path == "/apis/authentication.k8s.io/v1/tokenreviews" {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "status": {
+                            "authenticated": true,
+                            "audiences": ["goodfetch-group"],
+                            "user": {
+                                "extra": {
+                                    "authentication.kubernetes.io/pod-name": ["goodfetch-1"],
+                                    "authentication.kubernetes.io/pod-uid": ["uid-pod-1"]
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if path == "/api/v1/namespaces/goodfetch-ns/pods/goodfetch-1" {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "metadata": {
+                            "name": "goodfetch-1",
+                            "uid": "uid-pod-1",
+                            "ownerReferences": [{ "kind": "StatefulSet", "name": "goodfetch" }]
+                        },
+                        "spec": { "containers": [] },
+                        "status": { "phase": "Running" }
+                    })
+                    .to_string(),
+                )
+            } else if path == "/api/v1/namespaces/goodfetch-ns/pods/goodfetch-0" {
+                if let Some(pod) = snap.former_lead_pod {
+                    ("HTTP/1.1 200 OK", pod.to_string())
+                } else {
+                    ("HTTP/1.1 404 Not Found", "{\"code\":404}".to_owned())
+                }
+            } else if path == "/apis/apps/v1/namespaces/goodfetch-ns/statefulsets/goodfetch" {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "spec": {
+                            "replicas": 2,
+                            "template": {
+                                "metadata": {
+                                    "annotations": { "goodfetch.io/lead": snap.template_lead }
+                                },
+                                "spec": { "containers": [] }
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("HTTP/1.1 404 Not Found", "{}".to_owned())
+            };
+            let reply = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let pod0 = TestEnv::new();
+    let pod1 = TestEnv::new();
+    let _stop0 = StopsTheDaemon::of(&pod0, COLLIE);
+    let _stop1 = StopsTheDaemon::of(&pod1, COLLIE);
+
+    let projected_token_file = pod1.folder().join("projected-sa-token");
+    std::fs::write(&projected_token_file, "synthetic-k8s-projected-sa-jwt").unwrap();
+    let api_token_file = pod0.folder().join("sa-api-token");
+    std::fs::write(&api_token_file, "synthetic-k8s-api-bearer-token").unwrap();
+
+    for (env, is_lead) in [(&pod0, true), (&pod1, false)] {
+        let layout = HomeLayout::of(env.home());
+        std::fs::create_dir_all(layout.per_major()).unwrap();
+        env.user_configuration(&format!(
+            concat!(
+                "daemon.idle_timeout = 60000\n",
+                "run_state.key_reference = \"env:{kek}\"\n",
+                "group.kubernetes.api_url = \"{api}\"\n",
+                "group.kubernetes.namespace = \"goodfetch-ns\"\n",
+                "group.kubernetes.statefulset = \"goodfetch\"\n",
+                "group.kubernetes.token_path = \"{token_path}\"\n",
+                "group.kubernetes.lease_period = 600\n",
+            ),
+            kek = KEK_ENV,
+            api = api_url,
+            token_path = api_token_file.display(),
+        ));
+        if is_lead {
+            std::fs::write(
+                layout.operator_policy(),
+                format!(
+                    "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n\n[settings.run_state]\nkey_reference = \"env:{KEK_ENV}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    let run_k8s = |env: &TestEnv, pod_name: &str, args: &[&str], def: &str| -> Value {
+        let checked = cli(env, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .env("POD_NAME", pod_name)
+            .args(args)
+            .arg("--json")
+            .json(def)
+            .unwrap();
+        assert_eq!(checked.output.exit, Some(0), "{}", checked.output);
+        checked.documents[0].clone()
+    };
+    let refuse_k8s = |env: &TestEnv, pod_name: &str, args: &[&str]| -> Value {
+        let checked = cli(env, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .env("POD_NAME", pod_name)
+            .args(args)
+            .arg("--json")
+            .json("CommandFailed")
+            .unwrap();
+        assert_ne!(checked.output.exit, Some(0), "{}", checked.output);
+        checked.documents[0]["error"]["code"].clone()
+    };
+
+    // 1. Pod 0 forms the group and confirms immediately from StatefulSet spec.template.
+    let formed = run_k8s(
+        &pod0,
+        "goodfetch-0",
+        &[
+            "group",
+            "init",
+            "--name",
+            "goodfetch-0",
+            "--peer-address",
+            "127.0.0.1:0",
+        ],
+        "GroupFormed",
+    );
+    let lead_peer = formed["peer_address"].as_str().unwrap().to_owned();
+    let auth_key = formed["authority_key"].as_str().unwrap().to_owned();
+
+    // 2. Pod 1 joins with projected SA token (`TokenReview`), NO join token!
+    let joined = run_k8s(
+        &pod1,
+        "goodfetch-1",
+        &[
+            "group",
+            "join",
+            "--lead",
+            &lead_peer,
+            "--authority-key",
+            &auth_key,
+            "--name",
+            "goodfetch-1",
+            "--peer-address",
+            "127.0.0.1:0",
+            "--kubernetes-token-file",
+            projected_token_file.to_str().unwrap(),
+        ],
+        "GroupJoined",
+    );
+    assert_eq!(joined["lead_epoch"], json!(1), "{joined}");
+
+    // Verify ZERO join tokens were stored in the Lead Daemon's group store!
+    let version = ProductVersion::parse(VERSION).unwrap();
+    let group_db = Home::new(pod0.home().to_path_buf())
+        .per_major(&version)
+        .join(GROUP_STORE);
+    let conn = rusqlite::Connection::open(group_db).unwrap();
+    let token_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM join_tokens", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        token_count, 0,
+        "Kubernetes TokenReview join must store no join token"
+    );
+
+    // Take a backup while pod 0 is confirmed.
+    let backup_path = pod0.folder().join("k8s-backup.json");
+    let backed = run_k8s(
+        &pod0,
+        "goodfetch-0",
+        &[
+            "group",
+            "backup",
+            "--destination",
+            backup_path.to_str().unwrap(),
+        ],
+        "GroupBackupTaken",
+    );
+    let backup_loc = backed["location"].as_str().unwrap().to_owned();
+
+    // 3. Cut pod 0 off from the Kubernetes API server: it must self-fence within lease_period (600 ms).
+    state.lock().unwrap().cut_off = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = cli(&pod0, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .env("POD_NAME", "goodfetch-0")
+            .args(["group", "token", "--json"])
+            .run()
+            .unwrap();
+        if out.exit != Some(0) && out.stdout.contains("lead_unconfirmed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cut-off Kubernetes Lead Daemon did not self-fence with lead_unconfirmed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Restore API server: pod 0 re-confirms and acts again.
+    state.lock().unwrap().cut_off = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = cli(&pod0, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .env("POD_NAME", "goodfetch-0")
+            .args(["group", "lead", "--json"])
+            .run()
+            .unwrap();
+        if out.exit == Some(0)
+            && let Ok(doc) = serde_json::from_str::<Value>(&out.stdout)
+            && doc["confirmed"] == json!(true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pod 0 did not re-confirm after API server healed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 4. Update StatefulSet spec.template lead -> `goodfetch-1`:
+    //    - pod 0 stops acting once it re-reads the StatefulSet;
+    //    - pod 1 cannot promote while pod 0 still exists with old template;
+    //    - once pod 0 is gone (404), pod 1 promotes cleanly at epoch 2!
+    state.lock().unwrap().template_lead = "goodfetch-1".to_owned();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = cli(&pod0, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .env("POD_NAME", "goodfetch-0")
+            .args(["group", "token", "--json"])
+            .run()
+            .unwrap();
+        if out.exit != Some(0) && out.stdout.contains("lead_unconfirmed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pod 0 did not self-fence after template lead changed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(
+        refuse_k8s(
+            &pod1,
+            "goodfetch-1",
+            &["group", "promote", "--from-backup", &backup_loc]
+        ),
+        json!("former_lead_running"),
+        "promoted pod must wait while former lead pod still runs with old template"
+    );
+
+    // Stop pod 0 and mark it gone (404) in the API server, then promote pod 1.
+    let _ = run_k8s(&pod0, "goodfetch-0", &["daemon", "stop"], "DaemonStatus");
+    state.lock().unwrap().former_lead_pod = None;
+    let promoted = run_k8s(
+        &pod1,
+        "goodfetch-1",
+        &["group", "promote", "--from-backup", &backup_loc],
+        "GroupPromoted",
+    );
+    assert_eq!(promoted["name"], json!("goodfetch-1"), "{promoted}");
+    assert_eq!(promoted["lead_epoch"], json!(2), "{promoted}");
+    assert_eq!(promoted["confirmed"], json!(true), "{promoted}");
+
+    stop_server.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+}

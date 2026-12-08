@@ -697,6 +697,18 @@
           {
             "commands": [],
             "name": "lead"
+          },
+          {
+            "commands": [],
+            "name": "backup"
+          },
+          {
+            "commands": [],
+            "name": "promote"
+          },
+          {
+            "commands": [],
+            "name": "demote"
           }
         ],
         "name": "group"
@@ -1454,6 +1466,18 @@
           {
             "commands": [],
             "name": "lead"
+          },
+          {
+            "commands": [],
+            "name": "backup"
+          },
+          {
+            "commands": [],
+            "name": "promote"
+          },
+          {
+            "commands": [],
+            "name": "demote"
           }
         ],
         "name": "group"

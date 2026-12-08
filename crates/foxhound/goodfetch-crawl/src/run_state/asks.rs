@@ -55,6 +55,7 @@ use goodfetch_fetch_tier::{ChainHop, HopAnswer, HopChecks};
 use goodfetch_frontier::Hop;
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, SeedAttempt};
+use goodfetch_protocol::page::SessionId;
 use goodfetch_session_pool::{PoolKey, PoolSettings};
 use tokio::sync::{mpsc, oneshot};
 
@@ -104,6 +105,34 @@ pub(crate) enum Message {
     /// A Partition handoff command (fence/drain, hold incoming, install, or
     /// unfence domains, ADR 0054).
     Partition(PartitionCommand),
+    /// Reserves, grants, cancels, or releases a Session pool reservation for a
+    /// handler's raw CDP attach (`page.lend()`, ADR 0003).
+    RawCdpAttach(RawCdpAttachAsk),
+}
+
+/// What a handler's [`LeaseCheck::reserve_session_for_attach`] asks the
+/// delivery loop about its Session pool (ADR 0003).
+pub(crate) enum RawCdpAttachAsk {
+    /// Reserves `session_id` immediately so no new work item is drawn onto it.
+    /// Answers `Err(())` if already reserved (`session_reserved`), `Ok(None)`
+    /// if no other work item holds `session_id` (already retired for raw CDP),
+    /// or `Ok(Some(rx))` when other work items must finish first.
+    Reserve {
+        session_id: SessionId,
+        answer: oneshot::Sender<Result<Option<oneshot::Receiver<()>>, ()>>,
+    },
+    /// Releases a pending reservation because the requesting lease ended before
+    /// the attach was granted.
+    CancelWait { session_id: SessionId },
+    /// Permanently retires `session_id` out of its Session pool once the
+    /// waiting other work items finished and the attach is granted.
+    Grant {
+        session_id: SessionId,
+        answer: oneshot::Sender<()>,
+    },
+    /// Ends the reservation once the attach itself ended; `session_id` remains
+    /// permanently retired out of every Session pool.
+    Release { session_id: SessionId },
 }
 
 /// Partition handoff commands executed directly by the delivery loop that owns
@@ -545,6 +574,96 @@ impl Asking {
             .await
             .map_err(|_| StateError::Closed)?;
         answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Reserves `session_id` in the crawl's Session pool for a raw CDP attach
+    /// (`page.lend()`, ADR 0003).
+    pub(crate) async fn reserve_raw_cdp_attach(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Result<Option<oneshot::Receiver<()>>, ()>, StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::RawCdpAttach(RawCdpAttachAsk::Reserve {
+                session_id,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)
+    }
+
+    /// Cancels a pending raw CDP attach reservation when the requesting lease
+    /// ended before the attach was granted (ADR 0003).
+    pub(crate) async fn cancel_raw_cdp_wait(&self, session_id: SessionId) {
+        let _ = self
+            .mailbox
+            .send(Message::RawCdpAttach(RawCdpAttachAsk::CancelWait {
+                session_id,
+            }))
+            .await;
+    }
+
+    /// Non-blocking drop path for cancelling a pending raw CDP attach wait:
+    /// falls back to an owned delivery task on `owner` if the mailbox is full
+    /// so the Session reservation is never stranded (ADR 0003).
+    pub(crate) fn cancel_raw_cdp_wait_on(
+        &self,
+        owner: &goodfetch_engine::tasks::TaskStarter,
+        session_id: SessionId,
+    ) {
+        let msg = Message::RawCdpAttach(RawCdpAttachAsk::CancelWait { session_id });
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = self.mailbox.try_send(msg) {
+            let mailbox = self.mailbox.clone();
+            owner.spawn(async move {
+                let _ = mailbox.send(msg).await;
+            });
+        }
+    }
+
+    /// Confirms grant of a raw CDP attach after waiting for other work items
+    /// on `session_id`, retiring `session_id` out of its Session pool (ADR 0003).
+    pub(crate) async fn grant_raw_cdp_attach(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::RawCdpAttach(RawCdpAttachAsk::Grant {
+                session_id,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)
+    }
+
+    /// Releases the Session reservation once the raw CDP attach has ended
+    /// (keeping `session_id` permanently out of any Session pool, ADR 0003).
+    pub(crate) async fn release_raw_cdp_attach(&self, session_id: SessionId) {
+        let _ = self
+            .mailbox
+            .send(Message::RawCdpAttach(RawCdpAttachAsk::Release {
+                session_id,
+            }))
+            .await;
+    }
+
+    /// Non-blocking drop path for releasing a raw CDP attach Session
+    /// reservation: falls back to an owned delivery task on `owner` if the
+    /// mailbox is full so the Session reservation is never stranded (ADR 0003).
+    pub(crate) fn release_raw_cdp_attach_on(
+        &self,
+        owner: &goodfetch_engine::tasks::TaskStarter,
+        session_id: SessionId,
+    ) {
+        let msg = Message::RawCdpAttach(RawCdpAttachAsk::Release { session_id });
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) = self.mailbox.try_send(msg) {
+            let mailbox = self.mailbox.clone();
+            owner.spawn(async move {
+                let _ = mailbox.send(msg).await;
+            });
+        }
     }
 }
 

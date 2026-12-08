@@ -1691,6 +1691,55 @@ fn the_four_stopping_causes_never_escalate_rotate_or_retire(#[case] effect: Effe
     );
 }
 
+/// Reserving a Session for raw CDP stops new draws on it immediately, refuses
+/// a second reservation, restores it on cancel before grant, and keeps it
+/// permanently out of the pool after grant + finish (ADR 0003; issue 254).
+#[test]
+fn raw_cdp_attach_reservation_excludes_session_and_retires_permanently_on_grant() {
+    let settings = PoolSettings {
+        max_size: 2,
+        session_concurrency: Some(2),
+        growth: Growth::OnDemand,
+        ..ONE
+    };
+    let mut pool = pool(7);
+    let t0 = start();
+    let s1 = pool.drawn(&PoolKey::Run, "a.test", SendsFrom::Browser, &settings, t0);
+    assert_eq!(s1.id.0, "session-1");
+    assert_eq!(pool.serving_count(&s1.id), 1);
+
+    // Reserve `session-1`: stops new draws on it, refuses second reserve.
+    assert_eq!(pool.reserve_for_raw_cdp(&s1.id), Some(1));
+    assert_eq!(pool.reserve_for_raw_cdp(&s1.id), None);
+
+    // Another draw must open `session-2` instead of drawing reserved `session-1`.
+    let s2 = pool.drawn(&PoolKey::Run, "a.test", SendsFrom::Browser, &settings, t0);
+    assert_eq!(s2.id.0, "session-2");
+    pool.settle(&s2, "a.test", Effect::Success, &settings, t0);
+
+    // Cancelling before grant returns `session-1` to normal pool circulation.
+    pool.cancel_raw_cdp_reservation(&s1.id);
+    assert_eq!(pool.reserve_for_raw_cdp(&s1.id), Some(1));
+
+    // Granting retires `session-1` permanently while keeping it reserved until finish.
+    pool.grant_raw_cdp_attach(&s1.id);
+    assert!(
+        pool.drain_notices().closable.is_empty(),
+        "cannot close while serving + reserved"
+    );
+    pool.settle(&s1, "a.test", Effect::Success, &settings, t0);
+    assert!(
+        pool.drain_notices().closable.is_empty(),
+        "cannot close while still reserved"
+    );
+    pool.finish_raw_cdp_attach(&s1.id);
+    assert_eq!(pool.drain_notices().closable, vec![s1.id.clone()]);
+
+    // Subsequent draw never gets `session-1` again.
+    let s3 = pool.drawn(&PoolKey::Run, "a.test", SendsFrom::Browser, &settings, t0);
+    assert_ne!(s3.id, s1.id);
+}
+
 /// Browser Sessions receive contiguous 0-based `source_ordinal`s for
 /// `session.pool.sources` rotation, skipping transport-only Sessions and
 /// preserving ordinals across run-state reopen (#1081).

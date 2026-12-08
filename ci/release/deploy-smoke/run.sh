@@ -137,6 +137,10 @@ EOF
     --wait --timeout 120s
   # Delete a pod to verify graceful drain on SIGTERM (drain to resumable checkpoint).
   kubectl delete pod -l "app.kubernetes.io/instance=goodfetch-${product}" --grace-period=10 --wait=true
+  # Run the Kubernetes Daemon group lifecycle test on the same kind cluster (issue 247).
+  if [[ "$product" == "collie" ]]; then
+    bash "$root/ci/release/k8s-group/run.sh" --cluster "$cluster" --image "$image"
+  fi
 }
 
 run_systemd() {

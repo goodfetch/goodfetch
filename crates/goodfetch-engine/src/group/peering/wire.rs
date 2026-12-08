@@ -55,7 +55,8 @@ pub(in crate::group) struct Asking<'a> {
     pub(in crate::group) lead: &'a str,
     /// The SHA-256 of the group's certificate authority's public key.
     pub(in crate::group) pin: KeyHash,
-    pub(in crate::group) token: &'a DaemonToken,
+    pub(in crate::group) token: Option<&'a DaemonToken>,
+    pub(in crate::group) kubernetes_token: Option<&'a DaemonToken>,
     pub(in crate::group) name: &'a GroupMemberName,
     pub(in crate::group) public_key: &'a GroupMemberPublicKey,
     /// The `host:port` its own peer listener took.
@@ -145,7 +146,8 @@ async fn exchange(
         protocol_version: PEER_PROTOCOL_VERSION,
         product: identity.product,
         product_version: identity.product_version.clone(),
-        token: asking.token.clone(),
+        token: asking.token.cloned(),
+        kubernetes_token: asking.kubernetes_token.cloned(),
         name: asking.name.as_str().to_owned(),
         public_key: BASE64.encode(asking.public_key.raw()),
         peer_address: asking.peer_address.to_owned(),

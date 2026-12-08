@@ -12,6 +12,7 @@ export type CollieWireType =
   | "Approvals"
   | "ArtifactDownloadFailedDetails"
   | "ArtifactUnavailableOfflineDetails"
+  | "AttachEndedDetails"
   | "AuditExported"
   | "AuditVerified"
   | "AxisReason"
@@ -95,6 +96,9 @@ export type CollieWireType =
   | "FormatsParams"
   | "FullNotification"
   | "GotoParams"
+  | "GroupBackupTaken"
+  | "GroupDemoteParams"
+  | "GroupDemoted"
   | "GroupFormed"
   | "GroupInitParams"
   | "GroupJoinParams"
@@ -103,6 +107,8 @@ export type CollieWireType =
   | "GroupLeadStatus"
   | "GroupLeft"
   | "GroupMemberRevoked"
+  | "GroupPromoteParams"
+  | "GroupPromoted"
   | "HelloParams"
   | "HelloResult"
   | "HookFailedDetails"
@@ -238,6 +244,7 @@ export type CollieWireType =
   | "PrivateEndpoint"
   | "ProtocolVersionUnsupportedDetails"
   | "ProxyAcquireParams"
+  | "RawCdpAttachView"
   | "ReachedLimit"
   | "RecipeStartParams"
   | "RecordProvenance"
@@ -372,6 +379,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "Approvals": f("bridge_sinks", "page_script", "secret_values", "session_credentials", "target_connections"),
     "ArtifactDownloadFailedDetails": f("pinned_by"),
     "ArtifactUnavailableOfflineDetails": f("pinned_by"),
+    "AttachEndedDetails": f("work_item_id"),
     "AuditExported": f(["entries", i(t("ExportedAuditEntry"))]),
     "AuditVerified": f("first_broken"),
     "AxisReason": f("call_id"),
@@ -455,14 +463,19 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "FormatsParams": f("page_id"),
     "FullNotification": f("event_id", "run_id", "schedule_id"),
     "GotoParams": f("page_id", "wait_until"),
+    "GroupBackupTaken": f("audit_head_hash", "audit_head_sequence", "backup_id", ["created_at", "time"], "lead_epoch"),
+    "GroupDemoteParams": f("lead_epoch", "new_lead_address", "new_lead_name"),
+    "GroupDemoted": f("lead_epoch", "was_lead"),
     "GroupFormed": f("authority_key", "lead_epoch", "peer_address"),
     "GroupInitParams": f("peer_address"),
-    "GroupJoinParams": f("authority_key", "peer_address"),
+    "GroupJoinParams": f("authority_key", "kubernetes_token_file", "peer_address"),
     "GroupJoined": f(["certificate_expires_at", "time"], "lead_epoch", "peer_address"),
     "GroupLeadReachabilityChanged": f("lead_name"),
     "GroupLeadStatus": f("confirmed_by_operator", "lead_epoch"),
     "GroupLeft": f("handed_off", "left_checkpointed", "machine_bound"),
     "GroupMemberRevoked": f("revocation_list"),
+    "GroupPromoteParams": f("former_lead_force_deleted", "former_lead_stopped", "from_backup"),
+    "GroupPromoted": f("backup_id", "confirmed_by_operator", "lead_epoch", "re_reported_members", "re_reporting_complete"),
     "HelloParams": f("client_surface", "keep_daemon_alive", "log_level", "product_version", "protocol_version"),
     "HelloResult": f("engine_instance", "max_calls_in_flight", ["private_endpoint", t("PrivateEndpoint")], "product_version", "protocol_version"),
     "HookFailedDetails": f("exception_message", "exception_stack", "exception_type", "wrapped_code"),
@@ -598,6 +611,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PrivateEndpoint": f("token_file"),
     "ProtocolVersionUnsupportedDetails": f("client_protocol_version", "engine_protocol_version"),
     "ProxyAcquireParams": f("session_id"),
+    "RawCdpAttachView": f("attach_id", "cut_reason", "page_id", "session_id", "work_item_id"),
     "ReachedLimit": f(["period", t("Period")], ["resets_at", "time"], "usage_kind"),
     "RecipeStartParams": f("group_member", ["limits", i(t("RunLimit"))], "recording_bytes", "run_id"),
     "RecordProvenance": f(["certificate_exception", t("CertificateExceptionMark")], "clean_up_rules", ["origin", t("ResponseOrigin")], ["payment", t("PaymentMark")], "request_id", "robots_txt", ["tier", t("TierProvenance")], "unread_fields", ["value_transforms", i(t("TransformProvenance"))]),
@@ -637,7 +651,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunMigrating": f("run_id"),
     "RunOwner": f(["attached", t("PrivateEndpoint")], "group_member"),
     "RunParams": f("run_id"),
-    "RunProgress": f(["at", "time"], ["checkpoint_at", "time"], ["pauses", i(t("HumanPause"))], "run_id", ["stop_reason", t("StopReason")], ["storage", t("RunStorage")]),
+    "RunProgress": f(["at", "time"], ["checkpoint_at", "time"], ["pauses", i(t("HumanPause"))], ["raw_cdp_attaches", i(t("RawCdpAttachView"))], "run_id", ["stop_reason", t("StopReason")], ["storage", t("RunStorage")]),
     "RunProgressParams": f("run_id"),
     "RunReport": f("cache_mode", ["checkpoint", t("Checkpoint")], ["clean_up_rules", t("CleanUpRulesReport")], ["completeness_reasons", i(t("AxisReason"))], ["ended_at", "time"], ["nothing_done", t("NothingDone")], ["plan", t("PlanReport")], ["plugins", i(t("PluginRun"))], "policy_version", ["recording", t("RecordingReport")], ["redone", t("RedoneReport")], "run_id", ["settings", i(t("ExplainedSetting"))], ["started_at", "time"], ["stop_reason", t("StopReason")], ["uncertain_effects", i(t("UncertainEffect"))], ["usage", t("RunUsage")], ["verdict_reasons", i(t("AxisReason"))]),
     "RunResumeParams": f("group_member", "run_id"),
@@ -740,8 +754,10 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "effect.close": t("EffectCloseParams"),
     "effect.open": t("EffectOpenParams"),
     "events.subscribe": t("EventsSubscribeParams"),
+    "group.demote": t("GroupDemoteParams"),
     "group.init": t("GroupInitParams"),
     "group.join": t("GroupJoinParams"),
+    "group.promote": t("GroupPromoteParams"),
     "identity.export": t("IdentityExportParams"),
     "identity.import": t("IdentityImportParams"),
     "key_value_store.delete": t("KeyValueStoreKeyParams"),
@@ -877,10 +893,13 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "effect.close": t("EffectClosed"),
     "effect.open": t("EffectOpened"),
     "engine.info": t("EngineInfo"),
+    "group.backup": t("GroupBackupTaken"),
+    "group.demote": t("GroupDemoted"),
     "group.init": t("GroupFormed"),
     "group.join": t("GroupJoined"),
     "group.lead": t("GroupLeadStatus"),
     "group.leave": t("GroupLeft"),
+    "group.promote": t("GroupPromoted"),
     "group.revoke": t("GroupMemberRevoked"),
     "group.token": t("JoinTokenMinted"),
     "identity.export": t("IdentityExported"),

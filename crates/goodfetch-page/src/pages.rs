@@ -336,7 +336,15 @@ pub fn contribution_with(
     let interception = Interception::with_blocks(Arc::clone(&blocks));
     let dialogs = Dialogs::default();
     let approvals = Approvals::default();
-    let remote = Arc::new(RemoteSessions::default());
+    let remote_handler_pages = Arc::clone(&handler_pages);
+    let remote = Arc::new(RemoteSessions::new(Arc::new(
+        move |run_id, session_id, opening| {
+            remote_handler_pages
+                .value(run_id, session_id, opening)
+                .lease()
+                .cloned()
+        },
+    )));
     let identity_pins = pins.clone();
     let pages = Pages {
         sessions: Sessions::new(
@@ -433,7 +441,13 @@ pub fn contribution_with(
 /// Product whose pages a call may enclose is given it.
 fn enclosing_handler(pages: &Pages) -> Enclose {
     let found_in = Arc::new((pages.sessions.clone(), Arc::clone(&pages.product)));
-    Enclose::new(move |_, params, context, answer| {
+    Enclose::new(move |operation, params, context, answer| {
+        // `page.lend` waits against the requesting work item's lease itself
+        // and fails with `attach_ended` + the lease's reason if the lease ends
+        // first, never `deadline_exceeded` from `timeout.handler` (ADR 0003).
+        if operation.name == goodfetch_protocol::page::lend::PAGE_LEND.name {
+            return answer;
+        }
         let Some(page_id) = params.page() else {
             return answer;
         };

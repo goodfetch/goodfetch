@@ -265,7 +265,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 19638,
   },
   "full": {
-    "count": 125,
+    "count": 128,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -286,10 +286,13 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "dataset_query",
       "dataset_search",
       "engine_info",
+      "group_backup",
+      "group_demote",
       "group_init",
       "group_join",
       "group_lead",
       "group_leave",
+      "group_promote",
       "group_revoke",
       "group_token",
       "identity_delete",
@@ -393,7 +396,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 234245,
+    "wireBytes": 238052,
   },
   "run": {
     "count": 22,

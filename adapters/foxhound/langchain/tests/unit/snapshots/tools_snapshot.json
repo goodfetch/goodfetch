@@ -4989,6 +4989,44 @@
       "read_only": true
     },
     {
+      "description": "Writes a consistent Group backup of the Lead Daemon's control stores to `destination` (or `group.backup.destination`), with the group's certificate authority key wrapped by the shared Secret provider's key-encryption key, and announces the covering backup to every Group member. A Daemon that is not a confirmed Lead Daemon fails with `not_lead_daemon` or `lead_unconfirmed`; a local-only key provider fails with `secret_provider_not_shared`.",
+      "name": "group_backup",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "destination": {
+            "default": null,
+            "description": "Destination file path, local directory, or object-storage URL (`s3://`,\n`gs://`, `az://`); defaults to `group.backup.destination`."
+          }
+        },
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Demotes a reachable Lead Daemon into an ordinary Group member: drops its local CA authority, stops granting Slices and single-writer control actions, optionally records the replacement Lead Daemon's name, peer address and higher lead epoch, and switches to following the new Lead Daemon.",
+      "name": "group_demote",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "lead_epoch": {
+            "default": null,
+            "description": "Optional higher lead epoch to record durably on demotion."
+          },
+          "new_lead_address": {
+            "default": null,
+            "description": "Optional peer address of the replacement Lead Daemon."
+          },
+          "new_lead_name": {
+            "default": null,
+            "description": "Optional name of the replacement Lead Daemon."
+          }
+        },
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
       "description": "Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.",
       "name": "group_init",
       "operation_class": "effect",
@@ -5018,6 +5056,10 @@
             "description": "The SHA-256 of the group's certificate authority's public key, as\n`group token` answered it: `sha256/` and its standard base64.",
             "type": "string"
           },
+          "kubernetes_token_file": {
+            "default": null,
+            "description": "Path to a projected Kubernetes `ServiceAccount` token file with audience\n`goodfetch-group` (ADR 0055); used when `token` is omitted."
+          },
           "lead": {
             "description": "The `host:port` of the Lead Daemon's peer listener.",
             "type": "string"
@@ -5031,11 +5073,11 @@
             "type": "string"
           },
           "token": {
-            "description": "The join token `group token` minted on the Lead Daemon.",
-            "type": "string"
+            "default": null,
+            "description": "The join token `group token` minted on the Lead Daemon; omitted on\nKubernetes when joining with a projected `ServiceAccount` token\n(`kubernetes_token_file` or `group.kubernetes.join_token_path`)."
           }
         },
-        "required": ["authority_key", "lead", "name", "peer_address", "token"],
+        "required": ["authority_key", "lead", "name", "peer_address"],
         "type": "object"
       },
       "read_only": false
@@ -5069,6 +5111,58 @@
       "operation_class": "effect",
       "parameters": {
         "properties": {},
+        "type": "object"
+      },
+      "read_only": false
+    },
+    {
+      "description": "Promotes this Group member to Lead Daemon from the Group backup at `from_backup`, only once the former Lead Daemon is confirmed stopped (`former_lead_stopped` and unreachable or already demoted). Unwraps the group CA key through the shared Secret provider, restores the group's stores at a strictly higher lead epoch, appends a promotion record to the Audit log, asks Group members to re-report before granting any Slice, and blocks membership changes until a majority of the previous membership has recorded its lead epoch.",
+      "name": "group_promote",
+      "operation_class": "effect",
+      "parameters": {
+        "properties": {
+          "confirm": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Hand confirmation when no strict majority of the previous membership\ncan be reached (ADR 0055); warns that the former Lead Daemon must not\nrestart with its lead configuration."
+          },
+          "former_lead_force_deleted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "On Kubernetes, whether the former Lead Daemon's pod was force-deleted\nbecause its node was unreachable; when set, the promoted pod waits one\nlease period (`group.kubernetes.lease_period`) before taking the new\nlead epoch (ADR 0055)."
+          },
+          "former_lead_stopped": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Operator confirmation that the former Lead Daemon has been stopped (or\ndemoted via `group demote`). Promotion refuses when false or when the\nformer Lead Daemon still answers as Lead Daemon."
+          },
+          "from_backup": {
+            "description": "Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group\nbackup to promote from.",
+            "type": "string"
+          }
+        },
+        "required": ["from_backup"],
         "type": "object"
       },
       "read_only": false

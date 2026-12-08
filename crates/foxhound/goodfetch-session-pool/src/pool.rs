@@ -123,6 +123,9 @@ enum Retirement {
     /// It made room for a Session at another proxy tier, or of the other
     /// client.
     PoolFull,
+    /// A handler attached raw CDP (`page.lend()`), so the Session stays out
+    /// of every Session pool thereafter (ADR 0003).
+    RawCdpAttached,
     /// Its login was lost and not recovered (`logged_out`, ADR 0006).
     LoggedOut,
 }
@@ -136,6 +139,7 @@ impl Retirement {
             Self::Escalated => "escalated",
             Self::Blocked => "blocked",
             Self::PoolFull => "pool_full",
+            Self::RawCdpAttached => "raw_cdp_attached",
             Self::LoggedOut => "logged_out",
         }
     }
@@ -316,6 +320,10 @@ pub struct SessionPool {
     /// The active trial Session for each domain currently in
     /// [`State::Trialing`]; in memory only.
     trial_sessions: BTreeMap<String, SessionId>,
+    /// Sessions currently reserved for a pending or active raw CDP attach
+    /// (`page.lend()`, ADR 0003); receives no new work items and refuses a
+    /// second attach until the reservation ends.
+    reserved: BTreeSet<SessionId>,
     /// Pools whose browser Sessions are exempt from rotation, retirement,
     /// and proxy-tier escalation (ADR 0056: a Profile directory used in place
     /// or a Borrowed browser); in memory only.
@@ -369,6 +377,7 @@ impl SessionPool {
             ladder: Ladder::default(),
             next_trial_at: BTreeMap::new(),
             trial_sessions: BTreeMap::new(),
+            reserved: BTreeSet::new(),
             exempt: BTreeSet::new(),
         })
     }
@@ -510,7 +519,7 @@ impl SessionPool {
                 .find(|(_, open)| open.stored.sends_from == SendsFrom::Browser)
                 .map(|(position, _)| *position)
         }) {
-            return Some(position);
+            return (!self.reserved.contains(&id(pool, position))).then_some(position);
         }
         if settings.growth == Growth::OnDemand && !place() {
             return None;
@@ -603,6 +612,9 @@ impl SessionPool {
         } else if !(room || owed || at_tier.is_empty()) {
             self.prefer(pool, &at_tier, host, settings.affinity)
         } else {
+            if !room && every.is_empty() {
+                return None;
+            }
             if sends_from == SendsFrom::Browser && !place() {
                 return None;
             }
@@ -737,8 +749,19 @@ impl SessionPool {
         let at_tier = sessions
             .open
             .iter()
-            .filter(|(_, open)| {
-                open.stored.proxy_tier == tier && open.stored.sends_from == sends_from
+            .filter(|(position, open)| {
+                open.stored.proxy_tier == tier
+                    && open.stored.sends_from == sends_from
+                    && !self.reserved.contains(&id(pool, **position))
+            })
+            .map(|(position, _)| *position)
+            .collect();
+        let every = sessions
+            .open
+            .iter()
+            .filter(|(position, open)| {
+                let is_exempt = pool_exempt && open.stored.sends_from == SendsFrom::Browser;
+                !(is_exempt || self.reserved.contains(&id(pool, **position)))
             })
             .map(|(position, _)| *position)
             .collect();
@@ -746,12 +769,7 @@ impl SessionPool {
             tier,
             room: sessions.open.len() < settings.max_size,
             at_tier,
-            every: sessions
-                .open
-                .iter()
-                .filter(|(_, open)| !(pool_exempt && open.stored.sends_from == SendsFrom::Browser))
-                .map(|(position, _)| *position)
-                .collect(),
+            every,
         }
     }
 
@@ -1006,9 +1024,54 @@ impl SessionPool {
         };
         if left == 0 {
             self.serving.remove(session);
-            if self.retiring.remove(session).is_some() {
+            if !self.reserved.contains(session) && self.retiring.remove(session).is_some() {
                 self.closable.push(session.clone());
             }
+        }
+    }
+
+    /// Reserves `session` immediately for a raw CDP attach (`page.lend()`, ADR 0003).
+    ///
+    /// Returns `None` if `session` is already reserved (`session_reserved`).
+    /// Otherwise marks `session` reserved so no new work item is drawn onto it
+    /// and returns the number of work items currently serving on `session`.
+    pub fn reserve_for_raw_cdp(&mut self, session: &SessionId) -> Option<u64> {
+        if !self.reserved.insert(session.clone()) {
+            return None;
+        }
+        Some(self.serving_count(session))
+    }
+
+    /// How many active work items currently hold `session`.
+    #[must_use]
+    pub fn serving_count(&self, session: &SessionId) -> u64 {
+        self.serving.get(session).copied().unwrap_or_default()
+    }
+
+    /// Releases a pending raw CDP reservation when the requesting lease ended
+    /// before the attach was granted (ADR 0003).
+    pub fn cancel_raw_cdp_reservation(&mut self, session: &SessionId) {
+        self.reserved.remove(session);
+        if !self.serving.contains_key(session) && self.retiring.remove(session).is_some() {
+            self.closable.push(session.clone());
+        }
+    }
+
+    /// Permanently retires `session` out of its Session pool once its raw CDP
+    /// attach is granted, while keeping `session` reserved until the attach
+    /// ends (ADR 0003).
+    pub fn grant_raw_cdp_attach(&mut self, session: &SessionId) {
+        let (pool, position) = key(session);
+        self.retire(&pool, position, Retirement::RawCdpAttached);
+    }
+
+    /// Ends the raw CDP reservation on `session` once the attach has ended;
+    /// the Session remains permanently retired out of every Session pool and
+    /// becomes closable once no attempt holds it (ADR 0003).
+    pub fn finish_raw_cdp_attach(&mut self, session: &SessionId) {
+        self.reserved.remove(session);
+        if !self.serving.contains_key(session) && self.retiring.remove(session).is_some() {
+            self.closable.push(session.clone());
         }
     }
 
@@ -1227,7 +1290,7 @@ impl SessionPool {
         self.changed_sessions
             .insert((pool.clone(), position), open.stored);
         let session = id(pool, position);
-        if self.serving.contains_key(&session) {
+        if self.serving.contains_key(&session) || self.reserved.contains(&session) {
             self.retiring.insert(
                 session,
                 (address_ordinal, retirement == Retirement::Escalated),

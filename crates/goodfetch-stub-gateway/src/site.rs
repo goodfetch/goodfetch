@@ -7,13 +7,15 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 
+use goodfetch_engine::endpoint::same_token;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::transport::GatewayListener;
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde::Deserialize;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -22,6 +24,19 @@ use crate::relay::Gateway;
 
 /// Where a Client's WebSocket opens.
 const PROTOCOL: &str = "/protocol";
+/// Gateway operator endpoint for adding a domain to Goodfetch Cloud's
+/// revoked-domain kill switch (ADRs 0056 and 0150; ticket #4599).
+const REVOKED_DOMAINS: &str = "/admin/revoked-domains";
+/// Maximum request body accepted by `/admin/revoked-domains`.
+const MAX_ADMIN_BODY_BYTES: usize = 16 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeDomainRequest {
+    domain: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
 
 /// The gateway's listener.
 pub(crate) struct Site {
@@ -59,7 +74,7 @@ impl Site {
             owner.spawn(async move {
                 let service = hyper::service::service_fn(move |request: Request<Incoming>| {
                     let (site, connections) = (Arc::clone(&site), Arc::clone(&connections));
-                    async move { Ok::<_, Infallible>(site.answer(request, &connections)) }
+                    async move { Ok::<_, Infallible>(site.answer(request, &connections).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -70,11 +85,48 @@ impl Site {
     }
 
     /// What the gateway answers `request`.
-    fn answer(&self, request: Request<Incoming>, owner: &Arc<TaskOwner>) -> Response<Full<Bytes>> {
-        if request.uri().path() == PROTOCOL {
-            self.protocol(request, owner)
-        } else {
-            plain(StatusCode::NOT_FOUND)
+    async fn answer(
+        &self,
+        request: Request<Incoming>,
+        owner: &Arc<TaskOwner>,
+    ) -> Response<Full<Bytes>> {
+        match request.uri().path() {
+            PROTOCOL => self.protocol(request, owner),
+            REVOKED_DOMAINS => self.revoke_domain(request).await,
+            _ => plain(StatusCode::NOT_FOUND),
+        }
+    }
+
+    /// `POST /admin/revoked-domains`: adds a domain to Goodfetch Cloud's
+    /// revoked-domain kill switch (bearer-authenticated with the gateway's
+    /// configured token).
+    async fn revoke_domain(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+        if request.method() != Method::POST {
+            return plain(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let authorized = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|presented| same_token(presented, self.gateway.token()));
+        if !authorized {
+            return plain(StatusCode::UNAUTHORIZED);
+        }
+        let Ok(collected) = Limited::new(request.into_body(), MAX_ADMIN_BODY_BYTES)
+            .collect()
+            .await
+        else {
+            return plain(StatusCode::BAD_REQUEST);
+        };
+        let Ok(payload) = serde_json::from_slice::<RevokeDomainRequest>(&collected.to_bytes())
+        else {
+            return plain(StatusCode::BAD_REQUEST);
+        };
+        let reason = payload.reason.as_deref().unwrap_or("target revocation");
+        match self.gateway.revoke_domain(&payload.domain, reason).await {
+            Ok(body) => json_response(StatusCode::OK, &body),
+            Err(_) => plain(StatusCode::BAD_REQUEST),
         }
     }
 
@@ -129,5 +181,17 @@ fn plain(status: StatusCode) -> Response<Full<Bytes>> {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn json_response(status: StatusCode, body: &serde_json::Value) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     response
 }

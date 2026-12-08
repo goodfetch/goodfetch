@@ -225,6 +225,14 @@ pub(crate) enum ServiceWorkers {
     Block,
 }
 
+/// Suspends `timeout.navigation` and holds the crawl-handler lease while an
+/// operation excluded from both (such as the Challenge ladder, ADRs 0080 and
+/// 0093) runs.
+pub(crate) struct ExcludedWait {
+    _permit: Option<permit_waits::Waiting>,
+    _lease: Option<goodfetch_engine::lease::PermitWait>,
+}
+
 /// No bound of a command's own: its call's deadline bounds it, such as a
 /// navigation's, or none, as Playwright's `evaluate` has none, and then
 /// the call ends when its Client cancels it, or with its page or its
@@ -2309,6 +2317,10 @@ pub(crate) struct LocalBrowser {
     /// When this dedicated browser launches on a user's Profile directory in
     /// place (ADR 0056, ticket #737).
     profile: Option<crate::profile_directory::ProfileDirectory>,
+    /// When this dedicated browser launches with a Session-specific
+    /// `--user-agent` template (refreshed to the browser's version at launch)
+    /// so shared and service workers match its `basic` identity (#4001).
+    user_agent: Option<String>,
 }
 
 impl LocalBrowser {
@@ -2318,7 +2330,11 @@ impl LocalBrowser {
         pins: Pins,
         (number, window): (u64, Window),
         authority: Option<Arc<Authority>>,
-        (gpc, profile): (bool, Option<crate::profile_directory::ProfileDirectory>),
+        (gpc, profile, user_agent): (
+            bool,
+            Option<crate::profile_directory::ProfileDirectory>,
+            Option<String>,
+        ),
     ) -> Self {
         let owner = run.identity.owner().child();
         let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
@@ -2337,6 +2353,7 @@ impl LocalBrowser {
             authority,
             gpc,
             profile,
+            user_agent,
         }
     }
 
@@ -2465,6 +2482,7 @@ impl Connect for LocalBrowser {
                         self.authority.as_deref().map(Authority::spki_sha256),
                         self.gpc,
                         self.profile.as_ref(),
+                        self.user_agent.as_deref(),
                     ),
                     attempt.clone(),
                 )
@@ -2504,7 +2522,8 @@ impl Connect for LocalBrowser {
                         .await?;
                 }
                 if launched.headless {
-                    let identity = identity::read(&browser, &version.user_agent).await?;
+                    let identity =
+                        identity::read(&browser, &version.user_agent, &version.product).await?;
                     browser.set_identity(identity);
                 }
                 crate::version_check::check(
@@ -3696,6 +3715,17 @@ impl PageDriver {
     /// Whether a navigation call waits on the page now.
     pub(crate) fn navigation_waits(&self) -> bool {
         *self.navigating.borrow() > 0
+    }
+
+    /// Suspends the page's navigation deadline and holds its crawl-handler
+    /// lease while an operation excluded from `timeout.navigation` and
+    /// `timeout.handler` (such as the Challenge ladder, ADRs 0080 and 0093)
+    /// runs. Both resume when the returned guard drops.
+    pub(crate) fn begin_excluded_wait(&self, url: &str) -> ExcludedWait {
+        ExcludedWait {
+            _permit: self.waits.as_ref().map(PermitWaits::begin),
+            _lease: self.value().lease().map(|lease| lease.permit_wait(url)),
+        }
     }
 
     /// This page's driver for a call that spent `spent` of its own deadline

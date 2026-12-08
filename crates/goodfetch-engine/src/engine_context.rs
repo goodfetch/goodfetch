@@ -1453,6 +1453,12 @@ impl EngineContext {
             .and_then(|held| Arc::clone(held).downcast::<T>().ok())
     }
 
+    /// Whether this engine has a running Live view driver (true on a Daemon,
+    /// false on an Attached engine).
+    pub fn has_live_view(&self) -> bool {
+        self.held.live_view_handle.lock().is_some()
+    }
+
     /// Returns a shared slot handle for reading the Daemon's `LiveView` once
     /// `daemon::serve` initializes it, without creating an `Arc` cycle back to
     /// [`EngineContext`].

@@ -471,13 +471,16 @@ fn user_agent_platform(platform: Platform) -> BuildPlatform {
 
 /// What the browser at `executable` printed for `--version` before it
 /// exited with success within [`VERSION_READ`]; none otherwise. Its process
-/// group goes once it exited or its time ran out, every process it started
-/// with it.
+/// group goes once it exited, its time ran out, or the future is dropped,
+/// every process it started with it.
 ///
 /// # Errors
 ///
 /// When the executable could not be started.
-async fn printed_version(executable: &Path, clock: &Clock) -> std::io::Result<Option<String>> {
+pub(crate) async fn printed_version(
+    executable: &Path,
+    clock: &Clock,
+) -> std::io::Result<Option<String>> {
     let mut command = Command::new(executable);
     command
         .arg("--version")

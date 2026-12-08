@@ -1,0 +1,5 @@
+version = "0.1"
+lowest_minor = 0
+
+[group_member.member-a.session.pool]
+sources = [{ browser = "chrome", chromium_profile = "Default", domains = ["example.com"], kind = "profile_directory", path = "profile" }]

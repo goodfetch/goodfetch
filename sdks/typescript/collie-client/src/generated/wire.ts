@@ -40,6 +40,7 @@ export type CollieWireType =
   | "CertificatePin"
   | "CertsAcceptParams"
   | "CertsListed"
+  | "ChallengeUnsolvedDetails"
   | "Checkpoint"
   | "CheckpointBehindDetails"
   | "CheckpointSaveAsParams"
@@ -399,6 +400,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "CertificatePin": f("changed_spki_sha256", ["pinned_at", "time"], "run_id", "spki_sha256"),
     "CertsAcceptParams": f("spki_sha256"),
     "CertsListed": f(["pins", i(t("CertificatePin"))]),
+    "ChallengeUnsolvedDetails": f("block_cause"),
     "Checkpoint": f("journal_position", "run_epoch", "run_id", ["time", "time"]),
     "CheckpointBehindDetails": f(["checkpoint", t("RunStatePosition")], ["run_file", t("RunStatePosition")]),
     "CheckpointSaveAsParams": f("run_id"),

@@ -66,6 +66,7 @@ use goodfetch_protocol::page::{
     SessionId, SitePreference,
 };
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use serde_json::Value;
@@ -778,6 +779,16 @@ pub enum FetchedBody {
     Pending(PendingBody),
 }
 
+/// Who supplied a pooled Session's source: the settings layer that set it and
+/// whether a Client acting for a model supplied it (ADR 0056).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PooledSourceOrigin {
+    /// The settings layer that named the source.
+    pub layer: SettingsLayer,
+    /// Whether a Client acting for a model supplied the setting value.
+    pub for_model: bool,
+}
+
 /// A Session of a Product's Session pool, as a browser page opens in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PooledSession {
@@ -786,6 +797,10 @@ pub struct PooledSession {
     /// The Session source it opens from: `None` for the Run's
     /// `session.source`, `Some(None)` for a fresh Session (ADR 0083).
     pub source: Option<Option<SessionSource>>,
+    /// The layer and model-origin of `source` when it came from Run-level
+    /// `session.pool.sources`: `None` defaults to `(SettingsLayer::Run, false)`
+    /// for Label-level sources.
+    pub source_origin: Option<PooledSourceOrigin>,
     /// The position of the Run's `egress.local_addresses` rotation the pool
     /// gave it, which its browser context's egress relay binds, so its
     /// browser requests leave from the address its HTTP requests do (ADR

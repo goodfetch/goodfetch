@@ -18,11 +18,14 @@ use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::home::{POLITENESS_FILE, RUN_TRACE_CDP_COMMANDS};
+use goodfetch_protocol::page::challenge::ChallengeUnsolvedDetails;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::request::PAGE_REQUEST;
 use goodfetch_protocol::page::session_pages::SESSION_PAGES;
 use goodfetch_protocol::page::waits::{PAGE_WAIT_FOR_FUNCTION, PAGE_WAIT_FOR_URL};
-use goodfetch_protocol::page::{BLOCKED, BlockedDetails, LOCATOR_CLICK, PageOpened};
+use goodfetch_protocol::page::{
+    BLOCKED, BlockedDetails, CHALLENGE_UNSOLVED, LOCATOR_CLICK, PageOpened,
+};
 use serde_json::{Value, json};
 
 use super::navigation::url_on;
@@ -113,12 +116,54 @@ fn blocked(answer: &Value) -> Option<BlockedDetails> {
     serde_json::from_value(data.clone()).ok()
 }
 
+/// The details of `answer` when it raised `challenge_unsolved` (ADRs 0035,
+/// 0079, 0088, 0092; spec #599).
+fn challenge_unsolved(answer: &Value) -> Option<ChallengeUnsolvedDetails> {
+    let data = &answer["error"]["data"];
+    if data["code"] != json!(CHALLENGE_UNSOLVED.name) {
+        return None;
+    }
+    serde_json::from_value(data.clone()).ok()
+}
+
 /// Whether `answer` raised `blocked` for `cause` on the document at a URL
 /// ending with `path`, answered with `status`.
 pub(super) fn raised(answer: &Value, cause: &BlockCause, path: &str, status: u16) -> bool {
     blocked(answer).is_some_and(|details| {
         details.cause == *cause && details.url.ends_with(path) && details.status == Some(status)
     })
+}
+
+/// Whether `answer` raised `challenge_unsolved` for `cause` on the document at
+/// a URL ending with `path`, answered with `status`, with at least one ladder
+/// step recorded (ADRs 0035, 0092).
+fn raised_challenge_unsolved(answer: &Value, cause: &BlockCause, path: &str, status: u16) -> bool {
+    challenge_unsolved(answer).is_some_and(|details| {
+        details.block_cause == *cause
+            && details.url.ends_with(path)
+            && details.status == status
+            && !details.steps.is_empty()
+    })
+}
+
+/// Whether `cause` is a Challenge that enters the Challenge ladder and raises
+/// `challenge_unsolved` when it cannot be passed (ADRs 0035, 0079, 0088, 0092).
+const fn is_challenge(cause: &BlockCause) -> bool {
+    matches!(cause, BlockCause::Challenge | BlockCause::Captcha)
+}
+
+/// Adds short `timeout.challenge_wait` and `session.recovery.human_pause: false`
+/// to `settings` so Challenge corpus cases do not spend 15 s waiting for a
+/// static challenge page to self-clear.
+fn with_fast_challenge_wait(mut settings: Value) -> Value {
+    if let Some(map) = settings.as_object_mut() {
+        map.insert("timeout".to_owned(), json!({ "challenge_wait": 100 }));
+        map.insert(
+            "session".to_owned(),
+            json!({ "recovery": { "human_pause": false } }),
+        );
+    }
+    settings
 }
 
 /// The wall time now, which a `retry_after` is measured against.
@@ -245,7 +290,13 @@ fn rate_limit(
 ) -> Result<(), Gone> {
     let run_id = "conformance-blocked-rate-limit";
     let mark = "rate-limit";
-    start_run(connection, site, run_id, &commands_logged(), checks)?;
+    start_run(
+        connection,
+        site,
+        run_id,
+        &with_fast_challenge_wait(commands_logged()),
+        checks,
+    )?;
     let Some(page) = new_page(connection, run_id, checks)? else {
         return finish_run(connection, run_id);
     };
@@ -322,7 +373,13 @@ fn next_call(
         );
         return Ok(());
     };
-    start_run(connection, site, run_id, &commands_logged(), checks)?;
+    start_run(
+        connection,
+        site,
+        run_id,
+        &with_fast_challenge_wait(commands_logged()),
+        checks,
+    )?;
     let Some(page) = new_page(connection, run_id, checks)? else {
         return finish_run(connection, run_id);
     };
@@ -421,7 +478,8 @@ const CORPUS: [(&str, Option<BlockCause>, u16); 12] = [
 ];
 
 /// Every page of the block-detection corpus a Session meets raises
-/// `blocked` with the cause its corpus records, or answers its response when
+/// `challenge_unsolved` for a Challenge/CAPTCHA or `blocked` for a rate limit
+/// or IP block with the cause its corpus records, or answers its response when
 /// it is no block: a vendor's script on an ordinary page, an article and a
 /// 404 are none (the in-process corpus cases' pages, met in the engine).
 fn corpus(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result<(), Gone> {
@@ -433,7 +491,13 @@ fn corpus(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resu
         );
         return Ok(());
     }
-    start_run(connection, site, run_id, &json!({}), checks)?;
+    start_run(
+        connection,
+        site,
+        run_id,
+        &with_fast_challenge_wait(json!({})),
+        checks,
+    )?;
     let Some(page) = new_page(connection, run_id, checks)? else {
         return finish_run(connection, run_id);
     };
@@ -442,6 +506,13 @@ fn corpus(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Resu
             .expect("invariant: the case checked that the Proving ground serves the task");
         let went = connection.goto(&page, &url)?;
         match cause {
+            Some(cause) if is_challenge(&cause) => checks.check(
+                format!(
+                    "`{path}` raises `challenge_unsolved` with `{}` and {status}",
+                    cause.as_str()
+                ),
+                raised_challenge_unsolved(&went, &cause, path, status),
+            ),
             Some(cause) => checks.check(
                 format!(
                     "`{path}` raises `blocked` with `{}` and {status}",
@@ -540,7 +611,13 @@ fn meets_blocks(
     checks: &mut Checks,
 ) -> Result<(), Gone> {
     let run_id = format!("conformance-blocked-{owner}");
-    start_run(connection, site, &run_id, &commands_logged(), checks)?;
+    start_run(
+        connection,
+        site,
+        &run_id,
+        &with_fast_challenge_wait(commands_logged()),
+        checks,
+    )?;
     let Some(page) = new_page(connection, &run_id, checks)? else {
         return finish_run(connection, &run_id);
     };
@@ -552,13 +629,23 @@ fn meets_blocks(
         let url = url_on(site, CORPUS_TASK, path)
             .expect("invariant: the case checked that the Proving ground serves the task");
         let went = connection.goto(&page, &url)?;
-        checks.check(
-            format!(
-                "on the {owner}'s Session, `{path}` raises `blocked` with `{}` from its `goto`",
-                cause.as_str()
-            ),
-            raised(&went, &cause, path, status),
-        );
+        if is_challenge(&cause) {
+            checks.check(
+                format!(
+                    "on the {owner}'s Session, `{path}` raises `challenge_unsolved` with `{}` from its `goto`",
+                    cause.as_str()
+                ),
+                raised_challenge_unsolved(&went, &cause, path, status),
+            );
+        } else {
+            checks.check(
+                format!(
+                    "on the {owner}'s Session, `{path}` raises `blocked` with `{}` from its `goto`",
+                    cause.as_str()
+                ),
+                raised(&went, &cause, path, status),
+            );
+        }
     }
     let rate_limited = url_on(site, CORPUS_TASK, "/corpus/rate-limit")
         .expect("invariant: the case checked that the Proving ground serves the task");
@@ -607,7 +694,13 @@ fn access_policy(
         checks.check("the Proving ground serves the access-policy shelves", false);
         return Ok(());
     }
-    start_run(connection, site, run_id, &commands_logged(), checks)?;
+    start_run(
+        connection,
+        site,
+        run_id,
+        &with_fast_challenge_wait(commands_logged()),
+        checks,
+    )?;
     let Some(page) = new_page(connection, run_id, checks)? else {
         return finish_run(connection, run_id);
     };

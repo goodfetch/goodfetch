@@ -844,6 +844,7 @@ async fn execute_attempt(
         let pooled = PooledSession {
             id: session_id.clone(),
             source: None,
+            source_origin: None,
             address_ordinal: None,
             proxy_kind: None,
             place: HeldPlace::default(),

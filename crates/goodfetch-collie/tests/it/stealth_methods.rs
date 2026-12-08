@@ -346,9 +346,10 @@ fn stealth_methods_warn_once_mask_js_injection_and_share_one_browser_process() {
 
 /// A page whose response carries a Block cause never enters the Response
 /// cache: under `cache.mode: "replay"`, a normal page is served from the
-/// cache on the second Run without reaching the site, whereas a blocked
+/// cache on the second Run without reaching the site, whereas a challenged
 /// page (`/corpus/captcha`, 200 OK with a captcha widget) still reaches the
-/// site and raises `blocked` again (ADR 0046, #871).
+/// site and raises `challenge_unsolved` again (ADRs 0035, 0046, 0092; #871,
+/// #1058).
 ///
 /// Covers: story:8-65
 #[test]
@@ -359,6 +360,11 @@ fn blocked_page_never_enters_response_cache_and_replay_reaches_site() {
     let replay_settings = Map::from_iter([
         ("cache".to_owned(), json!({ "mode": "replay" })),
         ("egress".to_owned(), json!({ "offline": true })),
+        (
+            "session".to_owned(),
+            json!({ "recovery": { "human_pause": false } }),
+        ),
+        ("timeout".to_owned(), json!({ "challenge_wait": 100 })),
     ]);
     let ok_url = proving_ground.url("access.test", "/identity");
     let blocked_url = proving_ground.url("access.test", "/corpus/captcha");
@@ -386,13 +392,19 @@ fn blocked_page_never_enters_response_cache_and_replay_reaches_site() {
         );
         assert_eq!(
             blocked["error"]["data"]["code"],
-            json!("blocked"),
+            json!("challenge_unsolved"),
             "{run_id}: {blocked}"
         );
         assert_eq!(
-            blocked["error"]["data"]["cause"],
+            blocked["error"]["data"]["block_cause"],
             json!("captcha"),
             "{run_id}: {blocked}"
+        );
+        assert!(
+            blocked["error"]["data"]["steps"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty()),
+            "{run_id}: expected non-empty ladder steps: {blocked}"
         );
         let _ = engine.ask(5, "run.finish", &json!({ "run_id": run_id }));
         let _ = engine.finish();

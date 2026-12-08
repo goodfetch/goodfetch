@@ -774,12 +774,14 @@ async fn attempt(
                 dy,
                 width,
                 height,
+                anchor,
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
                     return Err(deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
+                let anchor = anchor.unwrap_or((width / 2.0, height / 2.0));
                 human_scrolled = true;
                 if let Some(input) = &request.human_input {
                     request.sent.mark(request.operation).await?;
@@ -788,7 +790,7 @@ async fn attempt(
                             &turn,
                             input,
                             (dx, dy),
-                            Viewport { width, height },
+                            anchor,
                             (clock, step_end),
                         ))
                         .await?;
@@ -1778,6 +1780,16 @@ pub(crate) async fn ask(
     else {
         return Ok(question.when_missing());
     };
+    interpret_answer(seen, form, locator)
+}
+
+/// Converts a guard question check outcome (`is_visible` / `is_hidden`) into
+/// its boolean answer or immediate protocol error.
+pub(super) fn interpret_answer(
+    seen: Seen,
+    form: Form,
+    locator: LocatorRef<'_>,
+) -> Result<bool, CallError> {
     match seen {
         Seen::Answer { value } => Ok(value),
         Seen::Waiting {
@@ -1834,7 +1846,11 @@ pub(crate) async fn count(
     }
 }
 
-fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
+pub(crate) fn target_not_unique_now(
+    form: Form,
+    locator: LocatorRef<'_>,
+    matches: Vec<String>,
+) -> CallError {
     let target = locator::render(form, locator, None);
     let matches: Vec<TargetMatch> = matches
         .into_iter()

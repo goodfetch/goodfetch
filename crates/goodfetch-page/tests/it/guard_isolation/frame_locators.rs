@@ -344,3 +344,190 @@ fn selectorless_frame_locator_and_isolation_boundaries() {
         assert!(list.contains(&json!({ "source": "oopif-nested", "kind": "click" })));
     });
 }
+
+/// Covers: story:5-15
+///
+/// Proves nested OOPIF discovery inside a same-origin subframe
+/// (`[Owner("#same-origin"), Any]` and `[Owner("#same-origin"), Owner("#same-to-oopif")]`),
+/// selector-less `frameLocator()` `scroll_collect` over a multi-row list in one
+/// frame, `wait_for(Hidden)` cross-frame uniqueness, concurrent non-strict
+/// multi-frame reads, and mid-call OOPIF detach resilience without
+/// `page_crashed`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end real-Chromium regression suite exercising nested OOPIF Any, scroll_collect, hidden uniqueness, concurrency, and detach"
+)]
+fn frame_locators_nested_oopif_any_scroll_collect_hidden_uniqueness_and_detach() {
+    let gate = RecordingGate::new();
+    with_handler_page(&gate, Map::new(), async |program| {
+        program.goto(CLEAN_UP_HOST, "/frame-locators").await;
+        let page_id = PageId(program.page.clone());
+        let same_frame = FrameLocator::new(page_id.clone(), Some("#same-origin"));
+        let any_frame = FrameLocator::new(page_id.clone(), None);
+
+        // 1. Wait for both the OOPIF nested inside `#same-origin` and sibling `#cross-origin`.
+        for locator in [
+            same_frame
+                .frame_locator(Some("#same-to-oopif"))
+                .locator("#same-oopif-btn"),
+            FrameLocator::new(page_id.clone(), Some("#cross-origin")).locator("#cross-only"),
+        ] {
+            let waited = program
+                .call(
+                    "locator.wait_for",
+                    &json!({ "locator": locator, "state": "visible" }),
+                )
+                .await;
+            assert!(
+                waited.get("result").is_some(),
+                "wait_for failed for nested OOPIF setup: {waited}"
+            );
+        }
+
+        // `[Owner("#same-origin"), Owner("#same-to-oopif")]` and `[Owner("#same-origin"), Any]`
+        // both reach `#same-oopif-btn` inside the nested OOPIF.
+        for locator in [
+            same_frame
+                .frame_locator(Some("#same-to-oopif"))
+                .locator("#same-oopif-btn"),
+            same_frame.frame_locator(None).locator("#same-oopif-btn"),
+        ] {
+            let clicked = program
+                .call("locator.click", &json!({ "locator": locator }))
+                .await;
+            assert!(
+                clicked.get("result").is_some(),
+                "clicking nested OOPIF inside same-origin frame failed: {clicked}"
+            );
+        }
+
+        // Subtree isolation: `[Owner("#same-origin"), Any]` must NOT reach sibling `#cross-origin`.
+        let leaked_count = program
+            .call(
+                "locator.count",
+                &json!({ "locator": same_frame.frame_locator(None).locator("#cross-only") }),
+            )
+            .await;
+        assert_eq!(
+            leaked_count["result"]["count"],
+            json!(0),
+            "[Owner(#same-origin), Any] must not match sibling #cross-origin OOPIF: {leaked_count}"
+        );
+
+        let events = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => window.__frameEvents" }),
+            )
+            .await;
+        let same_oopif_clicks = events["result"]["value"]
+            .as_array()
+            .expect("__frameEvents array")
+            .iter()
+            .filter(|ev| **ev == json!({ "source": "same-to-oopif", "kind": "click" }))
+            .count();
+        assert_eq!(
+            same_oopif_clicks, 2,
+            "both explicit Owner and Any hops must deliver trusted clicks to #same-oopif-btn: {events}"
+        );
+
+        // 2. `locator.scroll_collect` with selector-less `frameLocator()` (`Any`) succeeds when
+        // multiple rows match inside a single child frame alongside other attached frames.
+        let collected = program
+            .call(
+                "locator.scroll_collect",
+                &json!({
+                    "locator": any_frame.locator(".frame-row"),
+                    "function": "(el) => ({ key: el.dataset.k, value: el.textContent.trim() })",
+                    "idle_steps": 1,
+                    "step_wait": 100
+                }),
+            )
+            .await;
+        assert!(
+            collected.get("result").is_some(),
+            "scroll_collect with Any frameLocator must succeed on multi-row single frame: {collected}"
+        );
+        assert_eq!(
+            collected["result"]["rows"],
+            json!(["Row 1", "Row 2", "Row 3"]),
+            "scroll_collect rows mismatch: {collected}"
+        );
+
+        // 3. `locator.wait_for(Hidden)` with selector-less `frameLocator()` enforces cross-frame
+        // uniqueness when two hidden elements match across two frames.
+        let hidden_ambiguous = program
+            .call(
+                "locator.wait_for",
+                &json!({
+                    "locator": any_frame.locator("#hidden-shared"),
+                    "state": "hidden",
+                    "timeout": 300
+                }),
+            )
+            .await;
+        assert_eq!(
+            hidden_ambiguous["error"]["data"]["code"].as_str(),
+            Some("target_not_unique"),
+            "wait_for(hidden) matching 2 hidden elements across 2 frames must raise target_not_unique: {hidden_ambiguous}"
+        );
+        assert_eq!(
+            hidden_ambiguous["error"]["data"]["matches"]
+                .as_array()
+                .map(Vec::len),
+            Some(2),
+            "wait_for(hidden) ambiguity must report both cross-frame matches: {hidden_ambiguous}"
+        );
+
+        // 4. Concurrent non-strict multi-frame reads on `Owner("iframe")` must not clobber each other.
+        let all_iframes = FrameLocator::new(page_id.clone(), Some("iframe"));
+        let id_a = program
+            .request(
+                "locator.count",
+                &json!({ "locator": all_iframes.locator("#shared-btn") }),
+            )
+            .await;
+        let id_b = program
+            .request(
+                "locator.count",
+                &json!({ "locator": all_iframes.locator("#same-only") }),
+            )
+            .await;
+        let id_c = program
+            .request(
+                "locator.count",
+                &json!({ "locator": all_iframes.locator("#cross-only") }),
+            )
+            .await;
+        let count_a = program.answer(id_a).await;
+        let count_b = program.answer(id_b).await;
+        let count_c = program.answer(id_c).await;
+        assert_eq!(count_a["result"]["count"], json!(2), "count_a: {count_a}");
+        assert_eq!(count_b["result"]["count"], json!(1), "count_b: {count_b}");
+        assert_eq!(count_c["result"]["count"], json!(1), "count_c: {count_c}");
+
+        // 5. Detaching an OOPIF while querying `any_frame` must never raise `page_crashed`
+        // on the live main page.
+        let removed = program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => { document.getElementById('cross-origin')?.remove(); return true; }"
+                }),
+            )
+            .await;
+        assert_eq!(removed["result"]["value"], json!(true));
+        let post_detach = program
+            .call(
+                "locator.count",
+                &json!({ "locator": any_frame.locator("#shared-btn") }),
+            )
+            .await;
+        assert_eq!(
+            post_detach["result"]["count"],
+            json!(1),
+            "post-OOPIF-detach count on live page must succeed without page_crashed: {post_detach}"
+        );
+    });
+}

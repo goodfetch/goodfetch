@@ -59,12 +59,24 @@ pub(crate) enum RawHandleOutcome {
 
 impl NotTaken {
     /// Whether the command failed as the document it ran in went away, by
-    /// a navigation.
+    /// a navigation or frame detach.
     pub(crate) fn context_gone(&self) -> bool {
         matches!(
             self.0,
             goodfetch_cdp::Failure::Refused {
                 refusal: goodfetch_cdp::Refusal::ContextGone,
+                ..
+            }
+        )
+    }
+
+    /// Whether the command failed because the targeted session or target went
+    /// away (such as a detached out-of-process iframe session or a closed page).
+    pub(crate) fn target_gone(&self) -> bool {
+        matches!(
+            self.0,
+            goodfetch_cdp::Failure::Refused {
+                refusal: goodfetch_cdp::Refusal::TargetGone,
                 ..
             }
         )
@@ -95,6 +107,24 @@ impl CdpPage {
     /// The page's main frame.
     pub(crate) fn main_frame(&self) -> &str {
         self.page.main_frame()
+    }
+
+    /// Whether `session` is the page's own main target session.
+    pub(crate) fn is_main_session(&self, session: &super::TargetSession) -> bool {
+        self.page.is_main_session(session)
+    }
+
+    /// Whether `not_taken` means the targeted frame or its document went away
+    /// rather than the main page crashing: `ContextGone` on any frame, or
+    /// `TargetGone` on a non-main out-of-process iframe session.
+    pub(crate) fn is_frame_gone(
+        &self,
+        target: Option<&super::TargetSession>,
+        not_taken: &NotTaken,
+    ) -> bool {
+        not_taken.context_gone()
+            || (target.is_some_and(|session| !self.is_main_session(session))
+                && not_taken.target_gone())
     }
 
     /// The isolated worlds registry for this page and its out-of-process
@@ -410,12 +440,15 @@ impl CdpPage {
         }
         // For an OOPIF target's root frame, `Runtime.evaluate` on that session
         // with no `contextId` already runs in that OOPIF's main world.
-        let is_session_root = !self.page.is_main_session(session)
-            && self
+        let is_session_root = if self.page.is_main_session(session) {
+            false
+        } else {
+            let tree = self
                 .page
                 .command_on(session, &page::GetFrameTreeParams {})
-                .await
-                .is_ok_and(|tree| tree.frame_tree.frame.id == frame_id);
+                .await?;
+            tree.frame_tree.frame.id == frame_id
+        };
         if is_session_root {
             return Ok(Some(returned(
                 self.page
@@ -426,10 +459,20 @@ impl CdpPage {
         // Same-origin subframe on `session`: resolve its `document` into its
         // main world without enabling `Runtime`.
         let isolated_ctx = self.guard_world_on((session, frame_id)).await?;
-        let doc = self
+        let doc = match self
             .page
             .command_on(session, &world::evaluate_handle("document", isolated_ctx))
-            .await?;
+            .await
+        {
+            Ok(doc) => doc,
+            Err(failure) => {
+                let not_taken = NotTaken(failure);
+                if self.is_frame_gone(Some(session), &not_taken) {
+                    self.forget_guard_world_on((session, frame_id), isolated_ctx);
+                }
+                return Err(not_taken);
+            }
+        };
         let Some(isolated_doc_id) = doc.result.object_id else {
             return Ok(None);
         };
@@ -455,13 +498,23 @@ impl CdpPage {
                 },
             )
             .await;
+        let described = match described {
+            Ok(described) => described,
+            Err(failure) => {
+                let not_taken = NotTaken(failure);
+                if self.is_frame_gone(Some(session), &not_taken) {
+                    self.forget_guard_world_on((session, frame_id), isolated_ctx);
+                }
+                return Err(not_taken);
+            }
+        };
         let resolved = self
             .page
             .command_on(
                 session,
                 &dom::ResolveNodeParams {
                     node_id: None,
-                    backend_node_id: Some(described?.node.backend_node_id),
+                    backend_node_id: Some(described.node.backend_node_id),
                     object_group: None,
                     execution_context_id: None,
                 },

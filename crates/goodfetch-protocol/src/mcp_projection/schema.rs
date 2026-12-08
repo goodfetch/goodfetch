@@ -373,9 +373,10 @@ fn break_ref_cycles(schema: &mut Map<String, Value>) {
     let depths = bfs_def_depths(schema, &defs);
     let mut active = BTreeMap::new();
     let mut visited = BTreeSet::new();
-    // Visit shallower `$defs` first so every cycle breaks at its deepest back-edge
-    // (e.g. `LocatorQuery -> LocatorStep` rather than `LocatorStep -> LocatorQuery`)
-    // regardless of alphabetical property order on parent structs.
+    // Visit cyclic `$defs` first, ordered by shallowest BFS depth from the root,
+    // so every cycle breaks at its deepest back-edge (e.g. `LocatorQuery -> LocatorStep`
+    // rather than `LocatorStep -> LocatorQuery`) regardless of alphabetical property
+    // order on parent structs like `Locator` (`frames` before `steps`).
     let mut ordered: Vec<(usize, String)> = defs
         .keys()
         .map(|name| {
@@ -385,11 +386,6 @@ fn break_ref_cycles(schema: &mut Map<String, Value>) {
             )
         })
         .collect();
-    ordered.sort();
-    // Visit cyclic `$defs` first, ordered by shallowest BFS depth from the root,
-    // so every cycle breaks at its deepest back-edge (e.g. `LocatorQuery -> LocatorStep`
-    // rather than `LocatorStep -> LocatorQuery`) regardless of alphabetical property
-    // order on parent structs like `Locator` (`frames` before `steps`).
     let in_cycle = cyclic_defs(&defs);
     ordered.sort_by_key(|(depth, name)| (!in_cycle.contains(name), *depth, name.clone()));
 

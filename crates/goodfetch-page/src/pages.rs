@@ -3732,6 +3732,7 @@ async fn evaluate_locator_in_frames(
     let reads = page.owner.reads(cdp.clone()).await?;
     let frames = match guard::frames::resolve(
         &cdp,
+        &reads,
         locator_ref.frames,
         &page.test_id_attribute,
         operation,
@@ -3756,6 +3757,7 @@ async fn evaluate_locator_in_frames(
     }
     let matched = guard::frames::matching_frames(
         &cdp,
+        &reads,
         &frames,
         locator_ref,
         &page.test_id_attribute,
@@ -3779,7 +3781,7 @@ async fn evaluate_locator_in_frames(
         _ => {
             let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
             Err(guard::frames::target_not_unique_across(
-                &cdp,
+                &reads,
                 &matching_list,
                 locator_ref,
                 &page.test_id_attribute,

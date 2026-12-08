@@ -29,12 +29,12 @@ pub(crate) const DISARM: &str = include_str!("disarm.js");
 /// The fill of an input whose value a person picks rather than types.
 pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
 
-const FRAME_OWNER_HELPER: &str = r#"function frameOwner({selector,by,steps,test_id_attribute}){
-  const KEY=Symbol.for("goodfetch.guard.frameMatches");
+const FRAME_OWNER_HELPER: &str = r#"const frameMatches=new Map();
+let nextFrameToken=1;
+function frameOwner({selector,by,steps,test_id_attribute,keep_matches}){
   let found;
   try{found=resolveLocator(document,selector,steps,undefined,by,test_id_attribute);}
   catch(error){return JSON.stringify({state:"invalid",selector:error?.goodfetchSelector??null,message:String(error?.message??error)});}
-  globalThis[KEY]=found;
   if(found.length===0)return null;
   if(found.length===1)return found[0];
   const clip=(t,n)=>(t.length>n?`${t.slice(0,n-1)}…`:t);
@@ -42,10 +42,20 @@ const FRAME_OWNER_HELPER: &str = r#"function frameOwner({selector,by,steps,test_
     const attrs=[...el.attributes].filter((a)=>a.name!=="style").map((a)=>a.value?` ${a.name}="${clip(a.value,50)}"`:` ${a.name}`).join("");
     return `<${el.localName}${attrs}>`;
   };
-  return JSON.stringify({state:"many",count:found.length,matches:found.map(desc)});
+  let token=null;
+  if(keep_matches){
+    token=nextFrameToken++;
+    const timer=setTimeout(()=>frameMatches.delete(token),30000);
+    frameMatches.set(token,{found,timer});
+  }
+  return JSON.stringify({state:"many",count:found.length,token,matches:found.map(desc)});
 }
-function frameMatchAt(index){
-  return globalThis[Symbol.for("goodfetch.guard.frameMatches")]?.[index]??null;
+function frameMatchAt({token,index,release}){
+  const entry=frameMatches.get(token);
+  if(!entry)return null;
+  const el=entry.found[index]??null;
+  if(release){clearTimeout(entry.timer);frameMatches.delete(token);}
+  return el;
 }"#;
 
 const BUNDLE_PARTS: [&str; 7] = [
@@ -91,9 +101,10 @@ pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
 /// inside the current frame's kept guard bundle (`returnByValue: false`).
 pub(crate) const CALL_FRAME_OWNER: &str = "function(arg){return this.frameOwner(arg)}";
 
-/// Short invocation stub returning the `i`-th element of the last multi-match
-/// `frameOwner` call (`returnByValue: false`).
-pub(crate) const CALL_FRAME_MATCH_AT: &str = "function(i){return this.frameMatchAt(i)}";
+/// Short invocation stub returning one element of a tokenized multi-match
+/// `frameOwner` call (`returnByValue: false`), releasing the token on the last
+/// index.
+pub(crate) const CALL_FRAME_MATCH_AT: &str = "function(arg){return this.frameMatchAt(arg)}";
 
 /// The events of a click/dblclick/right-click the interception listener checks.
 pub(crate) const CLICK_EVENTS: [&str; 7] = [
@@ -203,6 +214,17 @@ pub(crate) struct FrameOwnerArgument<'a> {
     steps: Option<&'a [LocatorStep]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     test_id_attribute: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keep_matches: bool,
+}
+
+/// Wire payload for `frameMatchAt` on the guard bundle.
+#[derive(Serialize)]
+pub(crate) struct FrameMatchAtArgument {
+    pub(crate) token: u64,
+    pub(crate) index: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) release: bool,
 }
 
 /// Builds the argument for resolving a frame owner element (`LocatorQuery`) in
@@ -210,6 +232,7 @@ pub(crate) struct FrameOwnerArgument<'a> {
 pub(crate) fn frame_owner_argument<'a>(
     (selector, by, steps): (&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
     test_id_attribute: &'a str,
+    keep_matches: bool,
 ) -> FrameOwnerArgument<'a> {
     FrameOwnerArgument {
         selector,
@@ -218,6 +241,7 @@ pub(crate) fn frame_owner_argument<'a>(
         test_id_attribute: (test_id_attribute
             != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
             .then_some(test_id_attribute),
+        keep_matches,
     }
 }
 
@@ -333,6 +357,10 @@ pub(crate) enum Seen {
         width: f64,
         #[serde(default = "default_height")]
         height: f64,
+        /// Main-viewport wheel anchor `(x, y)` when scrolling inside a child
+        /// frame; defaults to `(width / 2.0, height / 2.0)` for the main frame.
+        #[serde(skip)]
+        anchor: Option<(f64, f64)>,
     },
     /// A text action's target is ready and has the focus, its text
     /// selected for `fill`/`clear`.

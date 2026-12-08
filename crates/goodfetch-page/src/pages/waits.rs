@@ -432,7 +432,16 @@ async fn evaluate_function_in_frames(
     prepared: &page_functions::Prepared,
     operation: &'static str,
 ) -> Result<page_functions::Returned, CallError> {
-    match guard::frames::resolve(cdp, locator.frames, test_id_attribute, operation, true).await? {
+    match guard::frames::resolve(
+        cdp,
+        reads,
+        locator.frames,
+        test_id_attribute,
+        operation,
+        true,
+    )
+    .await?
+    {
         guard::frames::FrameTargets::Invalid { selector, message } => {
             Err(crate::locator::unparsed(selector.as_deref(), &message))
         }
@@ -446,9 +455,15 @@ async fn evaluate_function_in_frames(
                 .await
         }
         guard::frames::FrameTargets::Frames(frames) => {
-            let matched =
-                guard::frames::matching_frames(cdp, &frames, locator, test_id_attribute, operation)
-                    .await?;
+            let matched = guard::frames::matching_frames(
+                cdp,
+                reads,
+                &frames,
+                locator,
+                test_id_attribute,
+                operation,
+            )
+            .await?;
             let total: u64 = matched.iter().map(|(_, count)| *count).sum();
             if total != 1 {
                 return Ok(page_functions::Returned::Walked(

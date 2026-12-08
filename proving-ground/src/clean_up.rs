@@ -525,7 +525,7 @@ const FRAME_LOCATORS: &str = r#"<!DOCTYPE html>
 <h1>Frame locators</h1>
 <button id="shared-btn">Main button</button>
 <div id="not-a-frame">Not a frame</div>
-<iframe id="same-origin" data-frame="same" src="/frame-locators/same-origin" width="380" height="190" style="border:1px solid #888"></iframe>
+<iframe id="same-origin" data-frame="same" src="/frame-locators/same-origin" width="380" height="260" style="border:1px solid #888"></iframe>
 <iframe id="cross-origin" data-frame="cross" width="380" height="190" style="border:1px solid #888"></iframe>
 <script>
 window.__frameEvents = [];
@@ -554,9 +554,17 @@ const FRAME_LOCATORS_SAME_ORIGIN: &str = r#"<!DOCTYPE html>
 <button id="shared-btn">Same-origin button</button>
 <button id="same-only">Same only</button>
 <input id="same-input" type="text">
-<iframe id="nested" data-frame="nested" src="/frame-locators/nested" width="340" height="90" style="border:1px solid #aaa"></iframe>
+<div id="hidden-shared" style="display:none">Same hidden</div>
+<div id="frame-list" style="height:48px;overflow:auto">
+  <div class="frame-row" data-k="1">Row 1</div>
+  <div class="frame-row" data-k="2">Row 2</div>
+  <div class="frame-row" data-k="3">Row 3</div>
+</div>
+<iframe id="nested" data-frame="nested" src="/frame-locators/nested" width="340" height="70" style="border:1px solid #aaa"></iframe>
+<iframe id="same-to-oopif" data-frame="same-to-oopif" width="340" height="70" style="border:1px solid #aaa"></iframe>
 <script>
 window.__frameMarker = "same-origin-main-world";
+document.getElementById("same-to-oopif").src = `http://clean-up-frame.test:${location.port}/frame-locators-same-oopif`;
 document.getElementById("shared-btn").addEventListener("click", (e) => {
   if (e.isTrusted) window.top.postMessage({ source: "same", kind: "click" }, "*");
 });
@@ -603,6 +611,7 @@ const FRAME_LOCATORS_OOPIF: &str = r#"<!DOCTYPE html>
 <button id="shared-btn">Cross-origin button</button>
 <button id="cross-only">Cross only</button>
 <input id="cross-input" type="text">
+<div id="hidden-shared" style="display:none">Cross hidden</div>
 <iframe id="oopif-nested" data-frame="oopif-nested" src="/frame-locators-oopif-nested" width="340" height="90" style="border:1px solid #aaa"></iframe>
 <script>
 window.__frameMarker = "oopif-main-world";
@@ -640,6 +649,26 @@ document.getElementById("oopif-nested-btn").addEventListener("click", (e) => {
 </html>
 "#;
 
+/// `/frame-locators-same-oopif` on `clean-up-frame.test`: cross-origin OOPIF
+/// nested inside the same-origin `/frame-locators/same-origin` iframe.
+const FRAME_LOCATORS_SAME_OOPIF: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Same-origin nested OOPIF frame</title>
+</head>
+<body>
+<button id="same-oopif-btn">Same-origin nested OOPIF button</button>
+<script>
+window.__frameMarker = "same-to-oopif-main-world";
+document.getElementById("same-oopif-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.top.postMessage({ source: "same-to-oopif", kind: "click" }, "*");
+});
+</script>
+</body>
+</html>
+"#;
+
 /// Answers a request to the pages' host; `None` for any other host.
 #[expect(
     clippy::case_sensitive_file_extension_comparisons,
@@ -666,6 +695,9 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
             "/frame-locators-oopif" => return Some(Reply::html(FRAME_LOCATORS_OOPIF.to_owned())),
             "/frame-locators-oopif-nested" => {
                 return Some(Reply::html(FRAME_LOCATORS_OOPIF_NESTED.to_owned()));
+            }
+            "/frame-locators-same-oopif" => {
+                return Some(Reply::html(FRAME_LOCATORS_SAME_OOPIF.to_owned()));
             }
             _ => {}
         }

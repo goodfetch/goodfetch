@@ -108,18 +108,25 @@ impl Collection<'_> {
         let reads = self.page.owner.reads(cdp.clone()).await?;
         let frames = match crate::guard::frames::resolve(
             &cdp,
+            &reads,
             locator_ref.frames,
             &self.page.test_id_attribute,
             operation,
-            false,
+            true,
         )
         .await?
         {
             crate::guard::frames::FrameTargets::Invalid { selector, message } => {
                 return Err(crate::locator::unparsed(selector.as_deref(), &message));
             }
-            crate::guard::frames::FrameTargets::Empty(_)
-            | crate::guard::frames::FrameTargets::Ambiguous(_) => {
+            crate::guard::frames::FrameTargets::Ambiguous(matches) => {
+                return Err(crate::guard::target_not_unique_now(
+                    self.form,
+                    locator_ref,
+                    matches,
+                ));
+            }
+            crate::guard::frames::FrameTargets::Empty(_) => {
                 return Ok(None);
             }
             crate::guard::frames::FrameTargets::Frames(frames) => frames,
@@ -133,6 +140,7 @@ impl Collection<'_> {
         }
         let matched = crate::guard::frames::matching_frames(
             &cdp,
+            &reads,
             &frames,
             locator_ref,
             &self.page.test_id_attribute,
@@ -151,7 +159,7 @@ impl Collection<'_> {
             _ => {
                 let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
                 Err(crate::guard::frames::target_not_unique_across(
-                    &cdp,
+                    &reads,
                     &matching_list,
                     locator_ref,
                     &self.page.test_id_attribute,

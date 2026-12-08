@@ -104,7 +104,7 @@ pub enum Failure {
 
 /// The messages the browser refuses with, each with its meaning. Chromium's
 /// texts, as its protocol handlers word them.
-const REFUSALS: [(&str, Refusal); 9] = [
+const REFUSALS: [(&str, Refusal); 10] = [
     ("Target closed", Refusal::TargetGone),
     ("Session with given id not found", Refusal::TargetGone),
     ("No target with given id found", Refusal::TargetGone),
@@ -117,6 +117,7 @@ const REFUSALS: [(&str, Refusal); 9] = [
     ("Execution context was destroyed", Refusal::ContextGone),
     ("Inspected target navigated or closed", Refusal::ContextGone),
     ("Could not find object with given id", Refusal::ContextGone),
+    ("No frame for given id found", Refusal::ContextGone),
 ];
 
 impl Failure {

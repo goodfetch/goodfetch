@@ -8,9 +8,10 @@
 //! touching the page's main world (`element.shadowRoot` remains `null` and
 //! `attachShadow` remains native), and user-agent shadow roots are skipped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use goodfetch_cdp::generated::{dom, input, page, runtime};
+use goodfetch_cdp::{Failure, Refusal};
 use goodfetch_engine::CallError;
 
 use super::{CdpPage, TargetSession};
@@ -261,79 +262,141 @@ impl CdpPage {
         }
     }
 
-    /// Lists all descendant frames (same-origin subframes and cross-origin
-    /// OOPIFs, recursively) under `root`.
-    pub(crate) async fn descendant_frames(&self, root: &ChildFrameTarget) -> Vec<ChildFrameTarget> {
-        if self.page.is_main_frame(&root.session, &root.frame_id) {
-            return self.child_frames().await;
-        }
+    /// Builds a map of currently attached out-of-process iframe sessions
+    /// keyed by their CDP session ID, querying each live OOPIF's frame tree
+    /// once and skipping any session that already detached (`TargetGone`).
+    async fn oopif_map(&self) -> BTreeMap<String, OopifInfo> {
         let oopifs = self.page.worlds().oopifs();
-        let mut oopif_map: BTreeMap<String, OopifInfo> = BTreeMap::new();
+        let mut map: BTreeMap<String, OopifInfo> = BTreeMap::new();
         for entry in &oopifs {
             let child_session = TargetSession(entry.session.clone());
             let parent_session = TargetSession(entry.parent.clone());
-            let (frame_id, child_frames) = self
+            let (frame_id, parent_frame_id, child_frames) = match self
                 .page
                 .command_on(&child_session, &page::GetFrameTreeParams {})
                 .await
-                .map_or_else(
-                    |_| (entry.target.clone(), None),
-                    |tree| (tree.frame_tree.frame.id, tree.frame_tree.child_frames),
-                );
-            oopif_map.insert(
+            {
+                Ok(tree) => (
+                    tree.frame_tree.frame.id,
+                    tree.frame_tree.frame.parent_id,
+                    tree.frame_tree.child_frames,
+                ),
+                Err(Failure::Refused {
+                    refusal: Refusal::TargetGone,
+                    ..
+                }) => continue,
+                Err(_) => (entry.target.clone(), None, None),
+            };
+            map.insert(
                 entry.session.clone(),
                 OopifInfo {
                     child_session,
                     parent_session,
                     frame_id,
+                    parent_frame_id,
                     child_frames,
                 },
             );
         }
+        map
+    }
+
+    /// Lists all descendant frames (same-origin subframes and cross-origin
+    /// OOPIFs, recursively) under `root`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolves same-origin subtrees, parent-frame OOPIF ownership, and nested OOPIF BFS in one pass"
+    )]
+    pub(crate) async fn descendant_frames(&self, root: &ChildFrameTarget) -> Vec<ChildFrameTarget> {
+        if self.page.is_main_frame(&root.session, &root.frame_id) {
+            return self.child_frames().await;
+        }
+        let oopif_map = self.oopif_map().await;
         let oopif_by_frame: BTreeMap<&str, &str> = oopif_map
             .iter()
             .map(|(session_key, info)| (info.frame_id.as_str(), session_key.as_str()))
             .collect();
-        let oopif_frame_ids: std::collections::BTreeSet<&str> =
-            oopif_by_frame.keys().copied().collect();
+        let oopif_frame_ids: BTreeSet<&str> = oopif_by_frame.keys().copied().collect();
 
         let mut targets = Vec::new();
-        let mut matched_oopif_sessions: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
+        let mut matched_oopif_sessions: BTreeSet<String> = BTreeSet::new();
+        let mut subtree_frame_ids: BTreeSet<String> = BTreeSet::new();
+        subtree_frame_ids.insert(root.frame_id.clone());
+        let mut session_root_frame_id: Option<String> = None;
+
         if let Ok(tree) = self
             .page
             .command_on(&root.session, &page::GetFrameTreeParams {})
             .await
-            && let Some(subtree) = find_frame_subtree(&tree.frame_tree, &root.frame_id)
-            && let Some(children) = &subtree.child_frames
         {
-            for child in children {
-                collect_descendant_subtree(
-                    &root.session,
-                    child,
-                    &root.owner_chain,
-                    &oopif_frame_ids,
-                    &oopif_by_frame,
-                    &mut targets,
-                    &mut matched_oopif_sessions,
-                );
+            session_root_frame_id = Some(tree.frame_tree.frame.id.clone());
+            if let Some(subtree) = find_frame_subtree(&tree.frame_tree, &root.frame_id)
+                && let Some(children) = &subtree.child_frames
+            {
+                for child in children {
+                    collect_descendant_subtree(
+                        &root.session,
+                        child,
+                        &root.owner_chain,
+                        &oopif_frame_ids,
+                        &oopif_by_frame,
+                        &mut targets,
+                        &mut matched_oopif_sessions,
+                        &mut subtree_frame_ids,
+                    );
+                }
             }
         }
-        // Also collect OOPIFs whose `parent_session == root.session` when
-        // `root` is that session's root frame, plus any OOPIFs nested inside
-        // already-matched OOPIF sessions.
-        let root_is_session_root = oopif_map
-            .get(&root.session.0)
-            .is_some_and(|info| info.frame_id == root.frame_id);
-        let mut queue: std::collections::VecDeque<String> =
-            matched_oopif_sessions.iter().cloned().collect();
-        if root_is_session_root {
-            for (session_key, info) in &oopif_map {
-                if info.parent_session == root.session
-                    && matched_oopif_sessions.insert(session_key.clone())
-                {
-                    queue.push_back(session_key.clone());
-                }
+        // Collect OOPIFs attached directly under `root.session` whose owning
+        // frame belongs to `root` or its same-origin descendant subtree (for
+        // `Main -> same-origin -> OOPIF` and `OOPIF -> same-origin -> OOPIF`),
+        // plus any OOPIFs nested inside already-matched OOPIF sessions.
+        let root_is_session_root = session_root_frame_id
+            .as_deref()
+            .is_some_and(|id| id == root.frame_id)
+            || oopif_map
+                .get(&root.session.0)
+                .is_some_and(|info| info.frame_id == root.frame_id);
+        let needs_dom_owner_lookup = !root_is_session_root
+            && oopif_map
+                .values()
+                .any(|info| info.parent_session == root.session && info.parent_frame_id.is_none());
+        let dom_frame_parents = if needs_dom_owner_lookup
+            && let Some(session_root) = session_root_frame_id.as_deref()
+            && let Ok(doc) = self
+                .page
+                .command_on(
+                    &root.session,
+                    &dom::GetDocumentParams {
+                        depth: Some(-1),
+                        pierce: Some(true),
+                    },
+                )
+                .await
+        {
+            let mut parents = BTreeMap::new();
+            collect_dom_frame_parents(&doc.root, session_root, &mut parents);
+            parents
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut queue: VecDeque<String> = matched_oopif_sessions.iter().cloned().collect();
+        for (session_key, info) in &oopif_map {
+            if info.parent_session != root.session {
+                continue;
+            }
+            let owned_by_subtree = if root_is_session_root {
+                true
+            } else {
+                let parent_id = info
+                    .parent_frame_id
+                    .as_deref()
+                    .or_else(|| dom_frame_parents.get(&info.frame_id).map(String::as_str));
+                parent_id.is_some_and(|pid| subtree_frame_ids.contains(pid))
+            };
+            if owned_by_subtree && matched_oopif_sessions.insert(session_key.clone()) {
+                queue.push_back(session_key.clone());
             }
         }
         while let Some(session_key) = queue.pop_front() {
@@ -372,34 +435,10 @@ impl CdpPage {
     /// subframes in the main session's frame tree and cross-origin OOPIFs
     /// tracked in [`PageWorlds`].
     pub(crate) async fn child_frames(&self) -> Vec<ChildFrameTarget> {
-        let oopifs = self.page.worlds().oopifs();
-        let mut oopif_map: BTreeMap<String, OopifInfo> = BTreeMap::new();
-        for entry in &oopifs {
-            let child_session = TargetSession(entry.session.clone());
-            let parent_session = TargetSession(entry.parent.clone());
-            // Query the OOPIF's frame tree once (root frame ID + nested child
-            // frames); fall back to its target ID when the query fails.
-            let (frame_id, child_frames) = self
-                .page
-                .command_on(&child_session, &page::GetFrameTreeParams {})
-                .await
-                .map_or_else(
-                    |_| (entry.target.clone(), None),
-                    |tree| (tree.frame_tree.frame.id, tree.frame_tree.child_frames),
-                );
-            oopif_map.insert(
-                entry.session.clone(),
-                OopifInfo {
-                    child_session,
-                    parent_session,
-                    frame_id,
-                    child_frames,
-                },
-            );
-        }
+        let oopif_map = self.oopif_map().await;
 
         let mut targets = Vec::new();
-        let oopif_frame_ids: std::collections::BTreeSet<&str> = oopif_map
+        let oopif_frame_ids: BTreeSet<&str> = oopif_map
             .values()
             .map(|info| info.frame_id.as_str())
             .collect();
@@ -441,6 +480,19 @@ impl CdpPage {
         }
 
         targets
+    }
+
+    /// Reads the main page's CSS layout viewport `(width, height)` in CSS
+    /// pixels via `Page.getLayoutMetrics`.
+    pub(crate) async fn main_viewport_size(&self) -> Option<(f64, f64)> {
+        let metrics = self
+            .page
+            .command(&page::GetLayoutMetricsParams {})
+            .await
+            .ok()?;
+        let width = f64::from(i32::try_from(metrics.css_layout_viewport.client_width).ok()?);
+        let height = f64::from(i32::try_from(metrics.css_layout_viewport.client_height).ok()?);
+        (width > 0.0 && height > 0.0).then_some((width, height))
     }
 
     /// Computes the cumulative `(x, y)` viewport offset of a child frame in the
@@ -541,14 +593,19 @@ fn find_frame_subtree<'a>(
     None
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive tree walk accumulating descendant targets, matched OOPIFs, and subtree frame IDs"
+)]
 fn collect_descendant_subtree(
     session: &TargetSession,
     tree: &page::FrameTree,
     prefix: &[(TargetSession, String)],
-    oopif_frame_ids: &std::collections::BTreeSet<&str>,
+    oopif_frame_ids: &BTreeSet<&str>,
     oopif_by_frame: &BTreeMap<&str, &str>,
     out: &mut Vec<ChildFrameTarget>,
-    matched_oopif_sessions: &mut std::collections::BTreeSet<String>,
+    matched_oopif_sessions: &mut BTreeSet<String>,
+    subtree_frame_ids: &mut BTreeSet<String>,
 ) {
     let frame_id = tree.frame.id.clone();
     if let Some(&oopif_session) = oopif_by_frame.get(frame_id.as_str()) {
@@ -558,6 +615,7 @@ fn collect_descendant_subtree(
     if oopif_frame_ids.contains(frame_id.as_str()) {
         return;
     }
+    subtree_frame_ids.insert(frame_id.clone());
     let chain = push_owner_hop(prefix, session, frame_id.clone());
     out.push(ChildFrameTarget {
         session: session.clone(),
@@ -574,8 +632,40 @@ fn collect_descendant_subtree(
                 oopif_by_frame,
                 out,
                 matched_oopif_sessions,
+                subtree_frame_ids,
             );
         }
+    }
+}
+
+/// Maps each child `frameId` encountered in a pierced DOM document tree to its
+/// enclosing local frame ID (fallback when `Page.getFrameTree` omits an OOPIF
+/// root frame's `parentId`).
+fn collect_dom_frame_parents(
+    node: &dom::Node,
+    current_frame: &str,
+    out: &mut BTreeMap<String, String>,
+) {
+    if let Some(child_frame) = node.frame_id.as_deref()
+        && child_frame != current_frame
+    {
+        out.insert(child_frame.to_owned(), current_frame.to_owned());
+        if let Some(content_doc) = node.content_document.as_deref() {
+            collect_dom_frame_parents(content_doc, child_frame, out);
+        }
+    }
+    if let Some(roots) = &node.shadow_roots {
+        for root in roots {
+            collect_dom_frame_parents(root, current_frame, out);
+        }
+    }
+    if let Some(children) = &node.children {
+        for child in children {
+            collect_dom_frame_parents(child, current_frame, out);
+        }
+    }
+    if let Some(template) = &node.template_content {
+        collect_dom_frame_parents(template, current_frame, out);
     }
 }
 
@@ -583,7 +673,7 @@ fn collect_same_origin_children(
     session: &TargetSession,
     tree: &page::FrameTree,
     prefix: &[(TargetSession, String)],
-    oopif_frame_ids: &std::collections::BTreeSet<&str>,
+    oopif_frame_ids: &BTreeSet<&str>,
     out: &mut Vec<ChildFrameTarget>,
 ) {
     let frame_id = tree.frame.id.clone();
@@ -607,6 +697,7 @@ struct OopifInfo {
     child_session: TargetSession,
     parent_session: TargetSession,
     frame_id: String,
+    parent_frame_id: Option<String>,
     child_frames: Option<Vec<page::FrameTree>>,
 }
 
@@ -631,7 +722,71 @@ fn build_oopif_owner_chain(
 
 #[cfg(test)]
 mod tests {
-    use super::{TargetSession, push_owner_hop};
+    use std::collections::BTreeMap;
+
+    use goodfetch_cdp::generated::dom;
+
+    use super::{TargetSession, collect_dom_frame_parents, push_owner_hop};
+
+    fn test_node(
+        node_id: i64,
+        frame_id: Option<&str>,
+        content_document: Option<dom::Node>,
+        children: Vec<dom::Node>,
+    ) -> dom::Node {
+        dom::Node {
+            node_id,
+            parent_id: None,
+            backend_node_id: node_id,
+            node_type: 1,
+            node_name: "IFRAME".to_owned(),
+            local_name: "iframe".to_owned(),
+            node_value: String::new(),
+            child_node_count: None,
+            children: (!children.is_empty()).then_some(children),
+            attributes: None,
+            document_url: None,
+            base_url: None,
+            public_id: None,
+            system_id: None,
+            internal_subset: None,
+            xml_version: None,
+            name: None,
+            value: None,
+            pseudo_type: None,
+            pseudo_identifier: None,
+            shadow_root_type: None,
+            frame_id: frame_id.map(str::to_owned),
+            content_document: content_document.map(Box::new),
+            shadow_roots: None,
+            template_content: None,
+            pseudo_elements: None,
+            imported_document: None,
+            distributed_nodes: None,
+            is_svg: None,
+            compatibility_mode: None,
+            assigned_slot: None,
+            is_scrollable: None,
+            affected_by_starting_styles: None,
+            adopted_style_sheets: None,
+            ad_provenance: None,
+        }
+    }
+
+    #[test]
+    fn collect_dom_frame_parents_maps_nested_oopif_to_enclosing_same_origin_frame() {
+        let nested_oopif = test_node(4, Some("O_NESTED"), None, Vec::new());
+        let same_doc = test_node(3, None, None, vec![nested_oopif]);
+        let same_iframe = test_node(2, Some("S1"), Some(same_doc), Vec::new());
+        let sibling_oopif = test_node(5, Some("O_SIBLING"), None, Vec::new());
+        let main_doc = test_node(1, None, None, vec![same_iframe, sibling_oopif]);
+
+        let mut parents = BTreeMap::new();
+        collect_dom_frame_parents(&main_doc, "MAIN", &mut parents);
+        assert_eq!(parents.get("S1").map(String::as_str), Some("MAIN"));
+        assert_eq!(parents.get("O_NESTED").map(String::as_str), Some("S1"));
+        assert_eq!(parents.get("O_SIBLING").map(String::as_str), Some("MAIN"));
+    }
 
     #[test]
     fn push_owner_hop_avoids_double_counting_same_origin_ancestors() {

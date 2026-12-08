@@ -7,6 +7,10 @@
 //! out-of-process iframe registry, then runs guard checks, waits, questions,
 //! and counts strictly inside those frames without falling back to the main
 //! frame or unrelated sibling frames.
+//!
+//! Size: one concern — frame-locator hop resolution and frame-scoped guard
+//! check/wait/ask/count dispatch sharing one `FrameTargets` resolution model
+//! and bounded deadline handling.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -20,12 +24,12 @@ use goodfetch_protocol::page::LocatorFrame;
 use serde::Serialize;
 
 use super::check::{
-    self, CALL_CHECK, CALL_FRAME_MATCH_AT, CALL_FRAME_OWNER, CheckExtras, GUARD_BUNDLE, Seen, Step,
-    Target, frame_owner_argument,
+    self, CALL_CHECK, CALL_FRAME_MATCH_AT, CALL_FRAME_OWNER, CheckExtras, FrameMatchAtArgument,
+    GUARD_BUNDLE, Seen, Step, Target, frame_owner_argument,
 };
 use super::{
-    ActionBudget, CheckOutcome, Landed, Question, RECHECK, SLICE, Wait, mismatched, sleep_window,
-    target_not_unique_now, wait_deadline_error,
+    ActionBudget, CheckOutcome, Landed, Question, RECHECK, SLICE, Wait, interpret_answer,
+    mismatched, sleep_window, target_not_unique_now, wait_deadline_error,
 };
 use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, ChildFrameTarget, RawHandleOutcome};
@@ -62,6 +66,8 @@ enum OwnerMeta {
     },
     Many {
         count: usize,
+        #[serde(default)]
+        token: Option<u64>,
         matches: Vec<String>,
     },
 }
@@ -79,12 +85,12 @@ enum OwnerMeta {
 )]
 pub(crate) async fn resolve(
     cdp: &CdpPage,
+    reads: &Reads,
     frames: &[LocatorFrame],
     test_id_attribute: &str,
     operation: &'static str,
     strict: bool,
 ) -> Result<FrameTargets, CallError> {
-    let reads = Reads::of(cdp.clone());
     let mut current = vec![cdp.main_frame_target()];
 
     for hop in frames {
@@ -111,6 +117,7 @@ pub(crate) async fn resolve(
                 let arg = frame_owner_argument(
                     (&owner.selector, owner.by.as_ref(), &owner.steps),
                     test_id_attribute,
+                    !strict,
                 );
                 let mut next = Vec::new();
                 let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -175,18 +182,27 @@ pub(crate) async fn resolve(
                                 OwnerMeta::Invalid { selector, message } => {
                                     return Ok(FrameTargets::Invalid { selector, message });
                                 }
-                                OwnerMeta::Many { count, matches } => {
+                                OwnerMeta::Many {
+                                    count,
+                                    token,
+                                    matches,
+                                } => {
                                     if strict {
                                         ambiguous.extend(matches);
-                                    } else {
+                                    } else if let Some(token) = token {
                                         for index in 0..count {
+                                            let match_arg = FrameMatchAtArgument {
+                                                token,
+                                                index,
+                                                release: index + 1 == count,
+                                            };
                                             let Some((_, RawHandleOutcome::Node(object_id))) =
                                                 reads
                                                     .call_guard_raw_in_frame(
                                                         (&parent.session, &parent.frame_id),
                                                         &GUARD_BUNDLE,
                                                         CALL_FRAME_MATCH_AT,
-                                                        &index,
+                                                        &match_arg,
                                                         operation,
                                                     )
                                                     .await?
@@ -240,12 +256,12 @@ pub(crate) async fn resolve(
 /// selector parse error or browser failure.
 pub(crate) async fn matching_frames(
     cdp: &CdpPage,
+    reads: &Reads,
     candidates: &[ChildFrameTarget],
     locator: LocatorRef<'_>,
     test_id_attribute: &str,
     operation: &'static str,
 ) -> Result<Vec<(ChildFrameTarget, u64)>, CallError> {
-    let reads = Reads::of(cdp.clone());
     let arg = check::wait_argument(
         (locator.selector, locator.by, locator.steps),
         "count_now",
@@ -303,13 +319,12 @@ pub(crate) async fn matching_frames(
 /// Collects formatted HTML element descriptions for all matches of `locator`
 /// across `frames`, for `target_not_unique` error details.
 async fn describe_across(
-    cdp: &CdpPage,
+    reads: &Reads,
     frames: &[ChildFrameTarget],
     locator: LocatorRef<'_>,
     test_id_attribute: &str,
     operation: &'static str,
 ) -> Result<Vec<String>, CallError> {
-    let reads = Reads::of(cdp.clone());
     let arg = check::wait_argument(
         (locator.selector, locator.by, locator.steps),
         "describe_matches",
@@ -338,14 +353,15 @@ async fn describe_across(
 /// Builds a `target_not_unique` error listing every element matched across
 /// `frames` for `locator`, spelled in `form`.
 pub(crate) async fn target_not_unique_across(
-    cdp: &CdpPage,
+    reads: &Reads,
     frames: &[ChildFrameTarget],
     locator: LocatorRef<'_>,
     test_id_attribute: &str,
     operation: &'static str,
     form: Form,
 ) -> Result<CallError, CallError> {
-    let descriptions = describe_across(cdp, frames, locator, test_id_attribute, operation).await?;
+    let descriptions =
+        describe_across(reads, frames, locator, test_id_attribute, operation).await?;
     Ok(target_not_unique_now(form, locator, descriptions))
 }
 
@@ -374,9 +390,11 @@ pub(super) async fn check_action<A: Serialize + Sync>(
     answered: &mut bool,
 ) -> Result<CheckOutcome, CallError> {
     let cdp = CdpPage::of(page);
+    let reads = Reads::of(cdp.clone());
     let Some(resolved) = budget
         .run_before_deadline(resolve(
             &cdp,
+            &reads,
             locator.frames,
             test_id_attribute,
             operation,
@@ -416,6 +434,7 @@ pub(super) async fn check_action<A: Serialize + Sync>(
             let Some(matched_res) = budget
                 .run_before_deadline(matching_frames(
                     &cdp,
+                    &reads,
                     &frames,
                     locator,
                     test_id_attribute,
@@ -437,12 +456,27 @@ pub(super) async fn check_action<A: Serialize + Sync>(
                     "no element matches in any frame",
                 )));
             }
-            if total > 1 {
+            let ambiguous_match = if kind == "scroll" {
+                matched.len() > 1
+            } else {
+                total > 1
+            };
+            if ambiguous_match {
                 let matching_list: Vec<ChildFrameTarget> =
                     matched.into_iter().map(|(frame, _)| frame).collect();
-                let descriptions =
-                    describe_across(&cdp, &matching_list, locator, test_id_attribute, operation)
-                        .await?;
+                let Some(descriptions) = budget
+                    .run_before_deadline(describe_across(
+                        &reads,
+                        &matching_list,
+                        locator,
+                        test_id_attribute,
+                        operation,
+                    ))
+                    .await
+                else {
+                    return Ok(CheckOutcome::TimedOut);
+                };
+                let descriptions = descriptions?;
                 *answered = true;
                 let _ = budget
                     .run_before_deadline(sleep_window(clock, progress, RECHECK.min(remaining)))
@@ -456,7 +490,7 @@ pub(super) async fn check_action<A: Serialize + Sync>(
             matched
                 .into_iter()
                 .next()
-                .expect("invariant: total == 1 implies one matching frame")
+                .expect("invariant: total > 0 implies at least one matching frame")
                 .0
         }
     };
@@ -510,47 +544,124 @@ pub(super) async fn check_action<A: Serialize + Sync>(
             step: Step::Attached,
             ..
         }
-    ) && cdp.sync_closed_shadow_roots(&target.session, ctx).await
-    {
-        let probe_arg = check::argument(
-            Target::Locator(locator.selector, locator.by, locator.steps),
-            kind,
-            Duration::ZERO,
-            human_scroll,
-            test_id_attribute,
-            extras,
-        );
-        if let Ok(Some((_, retried))) = turn
-            .check_in_frame::<_, Seen>(
-                (&target.session, &target.frame_id),
-                &GUARD_BUNDLE,
-                CALL_CHECK,
-                &probe_arg,
-            )
+    ) {
+        let Some(synced) = budget
+            .run_before_deadline(cdp.sync_closed_shadow_roots(&target.session, ctx))
             .await
-        {
-            seen = retried;
+        else {
+            return Ok(CheckOutcome::TimedOut);
+        };
+        if synced {
+            let probe_arg = check::argument(
+                Target::Locator(locator.selector, locator.by, locator.steps),
+                kind,
+                Duration::ZERO,
+                human_scroll,
+                test_id_attribute,
+                extras,
+            );
+            let Some(retried_res) = budget
+                .run_before_deadline(turn.check_in_frame::<_, Seen>(
+                    (&target.session, &target.frame_id),
+                    &GUARD_BUNDLE,
+                    CALL_CHECK,
+                    &probe_arg,
+                ))
+                .await
+            else {
+                return Ok(CheckOutcome::TimedOut);
+            };
+            if let Ok(Some((_, retried))) = retried_res {
+                seen = retried;
+            }
         }
     }
 
-    if let Seen::Armed {
-        ref mut x,
-        ref mut y,
-        ..
-    } = seen
-    {
-        let Some((ox, oy)) = cdp.child_frame_offset(&target.owner_chain).await else {
-            turn.focus_child_frame(target.session, target.frame_id, ctx);
-            let _ = turn
-                .call_guard_no_args::<Landed>(&GUARD_BUNDLE, super::CALL_DISARM, false)
-                .await;
-            return Ok(CheckOutcome::Seen(Seen::waiting(
-                Step::Visible,
-                "the frame's owner element is not visible",
-            )));
-        };
-        *x += ox;
-        *y += oy;
+    match seen {
+        Seen::Armed {
+            ref mut x,
+            ref mut y,
+            ref mut width,
+            ref mut height,
+            ..
+        } => {
+            let Some(offset) = budget
+                .run_before_deadline(cdp.child_frame_offset(&target.owner_chain))
+                .await
+            else {
+                turn.focus_child_frame(target.session, target.frame_id, ctx);
+                let _ = turn
+                    .call_guard_no_args::<Landed>(&GUARD_BUNDLE, super::CALL_DISARM, false)
+                    .await;
+                return Ok(CheckOutcome::TimedOut);
+            };
+            let Some((ox, oy)) = offset else {
+                turn.focus_child_frame(target.session, target.frame_id, ctx);
+                let _ = turn
+                    .call_guard_no_args::<Landed>(&GUARD_BUNDLE, super::CALL_DISARM, false)
+                    .await;
+                let _ = budget
+                    .run_before_deadline(sleep_window(clock, progress, RECHECK.min(remaining)))
+                    .await;
+                return Ok(CheckOutcome::Seen(Seen::waiting(
+                    Step::Visible,
+                    "the frame's owner element is not visible",
+                )));
+            };
+            *x += ox;
+            *y += oy;
+            let Some(main_viewport) = budget.run_before_deadline(cdp.main_viewport_size()).await
+            else {
+                turn.focus_child_frame(target.session, target.frame_id, ctx);
+                let _ = turn
+                    .call_guard_no_args::<Landed>(&GUARD_BUNDLE, super::CALL_DISARM, false)
+                    .await;
+                return Ok(CheckOutcome::TimedOut);
+            };
+            if let Some((mw, mh)) = main_viewport {
+                *width = mw;
+                *height = mh;
+            } else {
+                *width = (*width + ox).max(*x + 1.0);
+                *height = (*height + oy).max(*y + 1.0);
+            }
+        }
+        Seen::Scroll {
+            ref mut width,
+            ref mut height,
+            ref mut anchor,
+            ..
+        } => {
+            let Some(offset) = budget
+                .run_before_deadline(cdp.child_frame_offset(&target.owner_chain))
+                .await
+            else {
+                return Ok(CheckOutcome::TimedOut);
+            };
+            let Some((ox, oy)) = offset else {
+                let _ = budget
+                    .run_before_deadline(sleep_window(clock, progress, RECHECK.min(remaining)))
+                    .await;
+                return Ok(CheckOutcome::Seen(Seen::waiting(
+                    Step::Visible,
+                    "the frame's owner element is not visible",
+                )));
+            };
+            let Some(main_viewport) = budget.run_before_deadline(cdp.main_viewport_size()).await
+            else {
+                return Ok(CheckOutcome::TimedOut);
+            };
+            *anchor = Some(visible_frame_center(
+                (ox, oy),
+                (*width, *height),
+                main_viewport,
+            ));
+            if let Some((mw, mh)) = main_viewport {
+                *width = mw;
+                *height = mh;
+            }
+        }
+        _ => {}
     }
 
     turn.focus_child_frame(target.session, target.frame_id, ctx);
@@ -598,7 +709,7 @@ pub(super) async fn wait(
         }
         let resolved = tokio::select! {
             biased;
-            res = resolve(&cdp, wait.locator.frames, wait.test_id_attribute, wait.operation, strict) => res?,
+            res = resolve(&cdp, &checking, wait.locator.frames, wait.test_id_attribute, wait.operation, strict) => res?,
             () = &mut expired => return Err(wait_deadline_error(wait, last)),
         };
 
@@ -630,7 +741,7 @@ pub(super) async fn wait(
             FrameTargets::Frames(frames) if step == Step::Count => {
                 let matched = tokio::select! {
                     biased;
-                    res = matching_frames(&cdp, &frames, wait.locator, wait.test_id_attribute, wait.operation) => res?,
+                    res = matching_frames(&cdp, &checking, &frames, wait.locator, wait.test_id_attribute, wait.operation) => res?,
                     () = &mut expired => return Err(wait_deadline_error(wait, last)),
                 };
                 let total: u64 = matched.iter().map(|(_, count)| *count).sum();
@@ -646,7 +757,7 @@ pub(super) async fn wait(
                     }
                 }
             }
-            FrameTargets::Frames(frames) if matches!(step, Step::Hidden | Step::Detached) => {
+            FrameTargets::Frames(frames) if step == Step::Detached => {
                 let arg = check::wait_argument(
                     (wait.locator.selector, wait.locator.by, wait.locator.steps),
                     step.as_str(),
@@ -668,19 +779,28 @@ pub(super) async fn wait(
                         () = &mut expired => return Err(wait_deadline_error(wait, last)),
                     };
                     if let Some((ctx, mut s)) = check_res {
-                        if matches!(s, Seen::Ready { .. })
-                            && cdp.sync_closed_shadow_roots(&frame.session, ctx).await
-                            && let Some((_, retried)) = checking
-                                .call_guard_in_frame::<_, Seen>(
-                                    (&frame.session, &frame.frame_id),
-                                    &GUARD_BUNDLE,
-                                    CALL_CHECK,
-                                    &arg,
-                                    wait.operation,
-                                )
-                                .await?
-                        {
-                            s = retried;
+                        if matches!(s, Seen::Ready { .. }) {
+                            let synced = tokio::select! {
+                                biased;
+                                synced = cdp.sync_closed_shadow_roots(&frame.session, ctx) => synced,
+                                () = &mut expired => return Err(wait_deadline_error(wait, last)),
+                            };
+                            if synced {
+                                let retried = tokio::select! {
+                                    biased;
+                                    res = checking.call_guard_in_frame::<_, Seen>(
+                                        (&frame.session, &frame.frame_id),
+                                        &GUARD_BUNDLE,
+                                        CALL_CHECK,
+                                        &arg,
+                                        wait.operation,
+                                    ) => res?,
+                                    () = &mut expired => return Err(wait_deadline_error(wait, last)),
+                                };
+                                if let Some((_, retried)) = retried {
+                                    s = retried;
+                                }
+                            }
                         }
                         match s {
                             Seen::Invalid { selector, message } => {
@@ -702,7 +822,11 @@ pub(super) async fn wait(
                     (wait.locator.selector, wait.locator.by, wait.locator.steps),
                     step.as_str(),
                     bounds,
-                    slice,
+                    if step == Step::Hidden {
+                        Duration::ZERO
+                    } else {
+                        slice
+                    },
                     wait.test_id_attribute,
                 );
                 let checked = tokio::select! {
@@ -718,59 +842,80 @@ pub(super) async fn wait(
                 };
                 match checked {
                     Some((ctx, mut s)) => {
-                        if matches!(
-                            s,
-                            Seen::Waiting {
-                                step: Step::Attached,
-                                ..
-                            }
-                        ) && cdp.sync_closed_shadow_roots(&frame.session, ctx).await
-                        {
-                            let probe = check::wait_argument(
-                                (wait.locator.selector, wait.locator.by, wait.locator.steps),
-                                step.as_str(),
-                                bounds,
-                                Duration::ZERO,
-                                wait.test_id_attribute,
-                            );
-                            if let Some((_, retried)) = checking
-                                .call_guard_in_frame::<_, Seen>(
-                                    (&frame.session, &frame.frame_id),
-                                    &GUARD_BUNDLE,
-                                    CALL_CHECK,
-                                    &probe,
-                                    wait.operation,
-                                )
-                                .await?
-                            {
-                                s = retried;
+                        let needs_shadow_sync = if step == Step::Hidden {
+                            matches!(s, Seen::Ready { .. })
+                        } else {
+                            matches!(
+                                s,
+                                Seen::Waiting {
+                                    step: Step::Attached,
+                                    ..
+                                }
+                            )
+                        };
+                        if needs_shadow_sync {
+                            let synced = tokio::select! {
+                                biased;
+                                synced = cdp.sync_closed_shadow_roots(&frame.session, ctx) => synced,
+                                () = &mut expired => return Err(wait_deadline_error(wait, last)),
+                            };
+                            if synced {
+                                let probe = check::wait_argument(
+                                    (wait.locator.selector, wait.locator.by, wait.locator.steps),
+                                    step.as_str(),
+                                    bounds,
+                                    Duration::ZERO,
+                                    wait.test_id_attribute,
+                                );
+                                let retried = tokio::select! {
+                                    biased;
+                                    res = checking.call_guard_in_frame::<_, Seen>(
+                                        (&frame.session, &frame.frame_id),
+                                        &GUARD_BUNDLE,
+                                        CALL_CHECK,
+                                        &probe,
+                                        wait.operation,
+                                    ) => res?,
+                                    () = &mut expired => return Err(wait_deadline_error(wait, last)),
+                                };
+                                if let Some((_, retried)) = retried {
+                                    s = retried;
+                                }
                             }
                         }
                         s
                     }
+                    None if step == Step::Hidden => Seen::Ready { count: None },
                     None => Seen::waiting(Step::Attached, "frame document is loading"),
                 }
             }
             FrameTargets::Frames(frames) => {
                 let matched = tokio::select! {
                     biased;
-                    res = matching_frames(&cdp, &frames, wait.locator, wait.test_id_attribute, wait.operation) => res?,
+                    res = matching_frames(&cdp, &checking, &frames, wait.locator, wait.test_id_attribute, wait.operation) => res?,
                     () = &mut expired => return Err(wait_deadline_error(wait, last)),
                 };
                 let total: u64 = matched.iter().map(|(_, count)| *count).sum();
                 if total == 0 {
-                    Seen::waiting(Step::Attached, "no element matches in any frame")
+                    if step == Step::Hidden {
+                        Seen::Ready { count: None }
+                    } else {
+                        Seen::waiting(Step::Attached, "no element matches in any frame")
+                    }
                 } else if total > 1 {
                     let matching_list: Vec<ChildFrameTarget> =
                         matched.into_iter().map(|(frame, _)| frame).collect();
-                    let descriptions = describe_across(
-                        &cdp,
-                        &matching_list,
-                        wait.locator,
-                        wait.test_id_attribute,
-                        wait.operation,
-                    )
-                    .await?;
+                    let descriptions = tokio::select! {
+                        biased;
+                        res = describe_across(
+                            &checking,
+                            &matching_list,
+                            wait.locator,
+                            wait.test_id_attribute,
+                            wait.operation,
+                        ) => res?,
+                        () = &mut expired => return Err(wait_deadline_error(wait, last)),
+                    };
                     Seen::Waiting {
                         step: Step::Unique,
                         observed: format!("{total} elements match"),
@@ -785,17 +930,20 @@ pub(super) async fn wait(
                         Duration::ZERO,
                         wait.test_id_attribute,
                     );
-                    match checking
-                        .call_guard_in_frame::<_, Seen>(
+                    let checked = tokio::select! {
+                        biased;
+                        res = checking.call_guard_in_frame::<_, Seen>(
                             (&frame.session, &frame.frame_id),
                             &GUARD_BUNDLE,
                             CALL_CHECK,
                             &arg,
                             wait.operation,
-                        )
-                        .await?
-                    {
+                        ) => res?,
+                        () = &mut expired => return Err(wait_deadline_error(wait, last)),
+                    };
+                    match checked {
                         Some((_, s)) => s,
+                        None if step == Step::Hidden => Seen::Ready { count: None },
                         None => Seen::waiting(Step::Attached, "frame document went"),
                     }
                 }
@@ -842,7 +990,16 @@ pub(super) async fn ask(
 ) -> Result<bool, CallError> {
     let cdp = CdpPage::of(page);
     let reads = owner.reads(cdp.clone()).await?;
-    let frames = match resolve(&cdp, locator.frames, test_id_attribute, operation, true).await? {
+    let frames = match resolve(
+        &cdp,
+        &reads,
+        locator.frames,
+        test_id_attribute,
+        operation,
+        true,
+    )
+    .await?
+    {
         FrameTargets::Invalid { selector, message } => {
             return Err(locator::unparsed(selector.as_deref(), &message));
         }
@@ -853,7 +1010,8 @@ pub(super) async fn ask(
         FrameTargets::Frames(frames) => frames,
     };
 
-    let matched = matching_frames(&cdp, &frames, locator, test_id_attribute, operation).await?;
+    let matched =
+        matching_frames(&cdp, &reads, &frames, locator, test_id_attribute, operation).await?;
     let total: u64 = matched.iter().map(|(_, count)| *count).sum();
     if total == 0 {
         return Ok(question.when_missing());
@@ -861,8 +1019,14 @@ pub(super) async fn ask(
     if total > 1 {
         let matching_list: Vec<ChildFrameTarget> =
             matched.into_iter().map(|(frame, _)| frame).collect();
-        let descriptions =
-            describe_across(&cdp, &matching_list, locator, test_id_attribute, operation).await?;
+        let descriptions = describe_across(
+            &reads,
+            &matching_list,
+            locator,
+            test_id_attribute,
+            operation,
+        )
+        .await?;
         return Err(target_not_unique_now(form, locator, descriptions));
     }
 
@@ -886,18 +1050,7 @@ pub(super) async fn ask(
     else {
         return Ok(question.when_missing());
     };
-    match seen {
-        Seen::Answer { value } => Ok(value),
-        Seen::Waiting {
-            step: Step::Unique,
-            matches,
-            ..
-        } => Err(target_not_unique_now(form, locator, matches)),
-        Seen::Invalid { selector, message } => {
-            Err(locator::unparsed(selector.as_deref(), &message))
-        }
-        other => Err(mismatched(&other)),
-    }
+    interpret_answer(seen, form, locator)
 }
 
 /// Frame-scoped non-waiting element count (`locator.count`) when
@@ -910,16 +1063,78 @@ pub(super) async fn count(
     test_id_attribute: &str,
 ) -> Result<u64, CallError> {
     let cdp = CdpPage::of(page);
-    let _reads = owner.reads(cdp.clone()).await?;
-    let frames = match resolve(&cdp, locator.frames, test_id_attribute, operation, false).await? {
+    let reads = owner.reads(cdp.clone()).await?;
+    let frames = match resolve(
+        &cdp,
+        &reads,
+        locator.frames,
+        test_id_attribute,
+        operation,
+        false,
+    )
+    .await?
+    {
         FrameTargets::Invalid { selector, message } => {
             return Err(locator::unparsed(selector.as_deref(), &message));
         }
         FrameTargets::Empty(_) | FrameTargets::Ambiguous(_) => return Ok(0),
         FrameTargets::Frames(frames) => frames,
     };
-    let matched = matching_frames(&cdp, &frames, locator, test_id_attribute, operation).await?;
+    let matched =
+        matching_frames(&cdp, &reads, &frames, locator, test_id_attribute, operation).await?;
     Ok(matched
         .iter()
         .fold(0u64, |acc, (_, count)| acc.saturating_add(*count)))
+}
+
+/// Computes the wheel-scroll anchor in main-viewport CSS pixels over a child
+/// frame's visible region.
+fn visible_frame_center(
+    (ox, oy): (f64, f64),
+    (fw, fh): (f64, f64),
+    main_viewport: Option<(f64, f64)>,
+) -> (f64, f64) {
+    let Some((mw, mh)) = main_viewport else {
+        return (ox + fw / 2.0, oy + fh / 2.0);
+    };
+    let left = ox.clamp(0.0, mw);
+    let right = (ox + fw).clamp(0.0, mw);
+    let top = oy.clamp(0.0, mh);
+    let bottom = (oy + fh).clamp(0.0, mh);
+    let ax = if right > left {
+        (left + right) / 2.0
+    } else {
+        (ox + fw / 2.0).clamp(0.0, (mw - 1.0).max(0.0))
+    };
+    let ay = if bottom > top {
+        (top + bottom) / 2.0
+    } else {
+        (oy + fh / 2.0).clamp(0.0, (mh - 1.0).max(0.0))
+    };
+    (ax, ay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_frame_center;
+
+    #[test]
+    fn visible_frame_center_translates_and_clamps_to_main_viewport() {
+        // Fully visible iframe at (400, 300) of size 300x200 inside 1280x720.
+        assert_eq!(
+            visible_frame_center((400.0, 300.0), (300.0, 200.0), Some((1280.0, 720.0))),
+            (550.0, 400.0)
+        );
+        // Iframe extending past the bottom-right edge of a 1000x600 viewport:
+        // visible intersection is [800..1000] x [500..600], center (900, 550).
+        assert_eq!(
+            visible_frame_center((800.0, 500.0), (400.0, 300.0), Some((1000.0, 600.0))),
+            (900.0, 550.0)
+        );
+        // Without main viewport metrics, falls back to offset + half frame size.
+        assert_eq!(
+            visible_frame_center((120.0, 80.0), (200.0, 100.0), None),
+            (220.0, 130.0)
+        );
+    }
 }

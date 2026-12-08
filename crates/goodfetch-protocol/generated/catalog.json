@@ -394,6 +394,9 @@
     {
       "arrived_in": "0.1",
       "description": "The page met a Challenge that every step of the ladder ended without passing: a timed wait for an invisible challenge, the Challenge solver when `challenge.solve` is on, and a Human pause when a person can answer and `session.recovery.human_pause` is on. Only the Page check declares a Challenge passed. The Session stays open with its cookies; an Agent's page gets it as its action's outcome. The details name the Block cause, `challenge` or `captcha`, the URL, the status and `steps`, each step tried with why it ended.",
+      "details": {
+        "$ref": "#/$defs/ChallengeUnsolvedDetails"
+      },
       "exit_code": null,
       "group": "page",
       "json_rpc_class": -32003,
@@ -21761,6 +21764,60 @@
       "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
+      "default": 180000,
+      "deprecated": null,
+      "description": "How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.",
+      "fixed_for_run": false,
+      "name": "timeout.challenge",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 15000,
+      "deprecated": null,
+      "description": "How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.",
+      "fixed_for_run": false,
+      "name": "timeout.challenge_wait",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
       "default": 30000,
       "deprecated": null,
       "description": "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
@@ -23100,6 +23157,13 @@
       "name": "human_input_fallback",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder).",
+      "name": "human_pause",
+      "product": "collie",
+      "type": "needs_you_kind"
     },
     {
       "arrived_in": "0.1",

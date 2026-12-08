@@ -26,6 +26,8 @@ agent = 30000
 ai = 30000
 model = 30000
 human_pause = 30000
+challenge_wait = 30000
+challenge = 30000
 handler = 30000
 dataset_query = 30000
 
@@ -663,6 +665,8 @@ agent = 30000
 ai = 30000
 model = 30000
 human_pause = 30000
+challenge_wait = 30000
+challenge = 30000
 handler = 30000
 dataset_query = 30000
 
@@ -1293,6 +1297,8 @@ agent = 30000
 ai = 30000
 model = 30000
 human_pause = 30000
+challenge_wait = 30000
+challenge = 30000
 handler = 30000
 dataset_query = 30000
 

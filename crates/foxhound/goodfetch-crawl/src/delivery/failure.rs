@@ -20,7 +20,7 @@ use goodfetch_protocol::foxhound::crawl::{HANDLER_FAILED, RESPONSE_UNAVAILABLE};
 use goodfetch_protocol::foxhound::fetch::FETCH_HANDLER_FAILED;
 use goodfetch_protocol::hook::HOOK_FAILED;
 use goodfetch_protocol::page::proxy::{PROXY_AUTH_FAILED, PROXY_UNAVAILABLE};
-use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED, PAGE_CHECK_FAILED};
+use goodfetch_protocol::page::{BLOCKED, CHALLENGE_UNSOLVED, NAVIGATION_FAILED, PAGE_CHECK_FAILED};
 use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
 use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use serde_json::{Map, Value};
@@ -227,6 +227,12 @@ fn read(code: &str, details: &Map<String, Value>) -> Why {
     if code == BLOCKED.name {
         return details
             .get("cause")
+            .and_then(|cause| serde_json::from_value(cause.clone()).ok())
+            .map_or(Why::Other, Why::Blocked);
+    }
+    if code == CHALLENGE_UNSOLVED.name {
+        return details
+            .get("block_cause")
             .and_then(|cause| serde_json::from_value(cause.clone()).ok())
             .map_or(Why::Other, Why::Blocked);
     }

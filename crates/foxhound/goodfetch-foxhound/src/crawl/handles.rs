@@ -12,7 +12,7 @@ use goodfetch_protocol::foxhound::dataset::{
     InvalidRecord, RECORD_INVALID, RecordData, RecordInvalidDetails, RecordIssue,
 };
 use goodfetch_protocol::foxhound::frontier::{
-    HttpBody, HttpMethod, PAYLOAD_INVALID, PayloadInvalidDetails, PayloadIssue,
+    HttpBody, HttpMethod, LinkPattern, PAYLOAD_INVALID, PayloadInvalidDetails, PayloadIssue,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -229,10 +229,11 @@ impl Seed {
 
     /// The sitemap at `url`, or the sitemaps the site's robots.txt at
     /// `url` names, each of whose entries is seeded with the Label of the
-    /// first of `rules` whose pattern, a glob as `crawl.scope.include`
-    /// takes them, matches the entry's URL, and no Payload; an entry no
-    /// rule matches is not added, with `no_rule`.
-    pub fn sitemap<'a, S: Into<String>>(
+    /// first of `rules` whose pattern ([`LinkPattern`], a glob or a regular
+    /// expression as `crawl.scope.include` takes them) matches the entry's
+    /// URL, and no Payload; an entry no rule matches is not added, with
+    /// `no_rule`.
+    pub fn sitemap<'a, S: Into<LinkPattern>>(
         url: impl Into<String>,
         rules: impl IntoIterator<Item = (S, &'a Label<()>)>,
     ) -> Self {
@@ -264,7 +265,7 @@ impl Seed {
     /// `rules` names its Label by name: a code-free crawl's sitemap seed
     /// (ADR 0093). A [`Crawl`](crate::Crawl) takes it when it declares
     /// each rule's Label.
-    pub fn named_sitemap<S: Into<String>, L: Into<String>>(
+    pub fn named_sitemap<S: Into<LinkPattern>, L: Into<String>>(
         url: impl Into<String>,
         rules: impl IntoIterator<Item = (S, L)>,
     ) -> Self {
@@ -291,7 +292,7 @@ impl Seed {
     /// whose entries' links is seeded with the Label of the first of `rules`
     /// whose pattern matches its URL, at depth 0 and with no Payload; an entry
     /// no rule matches is not added, with `no_rule` (ADRs 0093 and 0139).
-    pub fn syndication<'a, S: Into<String>>(
+    pub fn syndication<'a, S: Into<LinkPattern>>(
         url: impl Into<String>,
         rules: impl IntoIterator<Item = (S, &'a Label<()>)>,
     ) -> Self {
@@ -322,7 +323,7 @@ impl Seed {
     /// The syndication feed at `url` as [`Seed::syndication`] reads it, each
     /// of whose `rules` names its Label by name: a code-free crawl's
     /// syndication seed (ADRs 0093 and 0139).
-    pub fn named_syndication<S: Into<String>, L: Into<String>>(
+    pub fn named_syndication<S: Into<LinkPattern>, L: Into<String>>(
         url: impl Into<String>,
         rules: impl IntoIterator<Item = (S, L)>,
     ) -> Self {

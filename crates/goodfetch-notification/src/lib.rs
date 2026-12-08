@@ -15,6 +15,7 @@
 //! handler. The channels reached over an HTTP API share [`api`].
 
 pub mod api;
+pub mod channels;
 pub mod chat;
 pub mod dispatch;
 pub mod dispatcher;
@@ -32,10 +33,21 @@ mod sync;
 pub mod webhook;
 
 /// What `goodfetch-notification` contributes to an engine composition: its
-/// [`NotificationDispatcher`](goodfetch_engine::notification::NotificationDispatcher)
-/// and Integration Notification subscriptions (`notification.subscribe` /
+/// [`NotificationDispatcher`](goodfetch_engine::notification::NotificationDispatcher),
+/// Run-end Notification delivery for `notifications.channels`, and Integration
+/// Notification subscriptions (`notification.subscribe` /
 /// `notification.unsubscribe`, ADRs 0017, 0027 and 0087).
 #[must_use]
 pub fn contribution() -> goodfetch_engine::Contribution {
     subscriptions::contribution().with_notification_dispatcher(dispatcher::new_dispatcher())
+}
+
+/// Same as [`contribution`], with optional [`channels::ProviderEndpoints`]
+/// overrides for fixed-endpoint hosted providers (for local stand-ins).
+#[must_use]
+pub fn contribution_with_endpoints(
+    endpoints: channels::ProviderEndpoints,
+) -> goodfetch_engine::Contribution {
+    subscriptions::contribution_with(subscriptions::SubscriptionStore::new(), endpoints.clone())
+        .with_notification_dispatcher(dispatcher::new_dispatcher_with_endpoints(endpoints))
 }

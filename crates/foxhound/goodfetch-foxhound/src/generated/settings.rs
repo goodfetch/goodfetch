@@ -203,7 +203,7 @@ pub mod crawl {
             ],
         );
 
-    /// Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
+    /// Budgets for sections of a site, each a table of `pattern` (`LinkPattern`: a glob string such as `"/shop?*"` or a regular expression matcher such as `{ "kind": "regex", "pattern": "^/shop\\?" }`, or in TOML `{ kind = "regex", pattern = "^/shop\\?" }`, matched in the engine against a URL's path and query) and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
     ///
     /// `crawl.path_budgets`.
     pub const PATH_BUDGETS: crate::settings::Setting<
@@ -587,10 +587,12 @@ pub mod crawl {
     /// The `crawl.scope.*` settings.
     pub mod scope {
 
-        /// URL patterns, each a glob read as Playwright reads one and matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.
+        /// URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `"**/admin/**"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ "kind": "regex", "pattern": "[?&](?:colour|sort)=" }`, or in TOML `{ kind = "regex", pattern = "[?&](?:colour|sort)=" }`), matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.
         ///
         /// `crawl.scope.exclude`.
-        pub const EXCLUDE: crate::settings::Setting<Vec<String>> = crate::settings::Setting::new(
+        pub const EXCLUDE: crate::settings::Setting<
+            Vec<::goodfetch_protocol::foxhound::frontier::LinkPattern>,
+        > = crate::settings::Setting::new(
             "crawl.scope.exclude",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,
@@ -598,10 +600,12 @@ pub mod crawl {
             ],
         );
 
-        /// URL patterns, each a glob read as Playwright reads one and matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.
+        /// URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `"**/products/**"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ "kind": "regex", "pattern": "/items/\\d+" }`, or in TOML `{ kind = "regex", pattern = "/items/\\d+" }`), matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.
         ///
         /// `crawl.scope.include`.
-        pub const INCLUDE: crate::settings::Setting<Vec<String>> = crate::settings::Setting::new(
+        pub const INCLUDE: crate::settings::Setting<
+            Vec<::goodfetch_protocol::foxhound::frontier::LinkPattern>,
+        > = crate::settings::Setting::new(
             "crawl.scope.include",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,
@@ -1942,6 +1946,20 @@ pub mod session {
                     ::goodfetch_protocol::catalog::SettingScope::Run,
                 ],
             );
+
+        /// Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+        ///
+        /// `session.pool.sources`. `None` clears it.
+        pub const SOURCES: crate::settings::Setting<
+            Option<Vec<::goodfetch_protocol::settings::session_source::SessionSource>>,
+        > = crate::settings::Setting::new(
+            "session.pool.sources",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
 
         /// A word a setting of this module takes, as the catalog spells it.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

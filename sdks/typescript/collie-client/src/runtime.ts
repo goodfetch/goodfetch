@@ -49,6 +49,7 @@ export {
   type Spelling,
   warnDeprecatedOnWire,
 } from "./settings.ts";
+export { linkPatternOnWire, translateRegExp, type WireLinkPattern } from "./url-pattern.ts";
 export { idOfLocator } from "./generated/handles.ts";
 export { settingsOnWire } from "./generated/settings.ts";
 export { collieOperationClasses, collieOperationNames } from "./generated/operations.ts";

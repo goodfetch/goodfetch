@@ -1,0 +1,5 @@
+version = "0.1"
+lowest_minor = 0
+
+[lock.crawl.scope]
+exclude = [{ kind = "regex", pattern = '/items/\d+' }]

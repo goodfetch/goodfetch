@@ -521,18 +521,14 @@ fn admit_measured(
     let id = add(url)?;
     count_admitted(connection, budget)?;
     let learned = visit_all(connection, &identities, &id)?;
+    let budget_key = budget.map(|budget| budget.storage_key.as_str());
     if let Some(holding) = &mut holding
         && admitting.writes()
     {
-        holding.counted(budget.map(|budget| budget.pattern.as_str()));
+        holding.counted(budget_key);
         holding.written(fixed.plain(), learned, &id);
     }
-    admitting.admitted(
-        &id,
-        fixed.plain(),
-        learned,
-        budget.map(|budget| budget.pattern.as_str()),
-    );
+    admitting.admitted(&id, fixed.plain(), learned, budget_key);
     invariants.admission_evidence(connection, (fixed, entering.from), admitting.writes())?;
     if asked.is_none() {
         invariants.widen(connection, url, admitting, holding.as_mut())?;

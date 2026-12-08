@@ -504,11 +504,11 @@ export interface FoxhoundSettings {
      */
     readonly onSinkFailure?: "continue" | "stop";
     /**
-     * Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
+     * Budgets for sections of a site, each a table of `pattern` (`LinkPattern`: a glob string such as `"/shop?*"` or a regular expression matcher such as `{ "kind": "regex", "pattern": "^/shop\\?" }`, or in TOML `{ kind = "regex", pattern = "^/shop\\?" }`, matched in the engine against a URL's path and query) and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
      *
      * `crawl.path_budgets`.
      */
-    readonly pathBudgets?: readonly ({ readonly maxRequests: number; readonly pattern: string })[];
+    readonly pathBudgets?: readonly ({ readonly maxRequests: number; readonly pattern: string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } })[];
     readonly payload?: {
       /**
        * The longest a crawl request's Payload may be, in bytes of its JSON as the engine writes it, compactly: a longer one is refused at its enqueue with `payload_invalid`, whose `limit` names this setting, since a Payload lives in the Frontier and in every Checkpoint. Large content goes to the Key-value store, and the Payload carries its key. 64 KiB (65,536 bytes) by default.
@@ -559,17 +559,17 @@ export interface FoxhoundSettings {
     readonly samplePages?: number;
     readonly scope?: {
       /**
-       * URL patterns, each a glob read as Playwright reads one and matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.
+       * URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `"**\/admin/**"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ "kind": "regex", "pattern": "[?&](?:colour|sort)=" }`, or in TOML `{ kind = "regex", pattern = "[?&](?:colour|sort)=" }`), matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.
        *
        * `crawl.scope.exclude`.
        */
-      readonly exclude?: readonly string[];
+      readonly exclude?: readonly (string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
       /**
-       * URL patterns, each a glob read as Playwright reads one and matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.
+       * URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `"**\/products/**"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ "kind": "regex", "pattern": "/items/\\d+" }`, or in TOML `{ kind = "regex", pattern = "/items/\\d+" }`), matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.
        *
        * `crawl.scope.include`.
        */
-      readonly include?: readonly string[];
+      readonly include?: readonly (string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
       /**
        * What a crawl's links are measured by against every seed, on every enqueue, redirect and Hook rewrite: `same_hostname` (Crawlee's default), `same_domain` (the registrable domain under the Public Suffix List), `same_origin` or `all`. One leading `www.` label is ignored, and under `same_origin` an `http` seed also admits its host's `https` origin on the same port. A link outside it is not added with `out_of_scope`. Fixed for a Run's life.
        *
@@ -923,7 +923,7 @@ export interface FoxhoundSettings {
        *
        * `fetch.kept_responses.urls`.
        */
-      readonly urls?: readonly (string | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
+      readonly urls?: readonly (string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
     };
     /**
      * Whether a crawl may fetch on the `light_browser` tier: Lightpanda, run out of process, its build downloaded on first use into the Browser cache with its pinned digest and never bundled, so its AGPL licence stays outside the distribution. It runs the page's scripts without layout, and its page is the document they leave, so a wait for scripted content is served from it while a call that needs layout, pixels, a script of the handler's or a navigation escalates under `auto` and fails with `browser_required` under a forced tier. Set for the Run only. Off by default: `fetch.tier: light_browser` then fails the crawl's start with `capability_unavailable` naming this key, as it does on a platform Lightpanda builds nothing for.
@@ -1674,6 +1674,12 @@ export interface FoxhoundSettings {
        * `session.pool.session_concurrency`.
        */
       readonly sessionConcurrency?: number | null;
+      /**
+       * Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+       *
+       * `session.pool.sources`.
+       */
+      readonly sources?: readonly ({ readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string })[] | null;
     };
     readonly recovery?: {
       /**
@@ -2488,11 +2494,11 @@ export interface CrawlSettings {
      */
     readonly onSinkFailure?: "continue" | "stop";
     /**
-     * Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
+     * Budgets for sections of a site, each a table of `pattern` (`LinkPattern`: a glob string such as `"/shop?*"` or a regular expression matcher such as `{ "kind": "regex", "pattern": "^/shop\\?" }`, or in TOML `{ kind = "regex", pattern = "^/shop\\?" }`, matched in the engine against a URL's path and query) and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
      *
      * `crawl.path_budgets`.
      */
-    readonly pathBudgets?: readonly ({ readonly maxRequests: number; readonly pattern: string })[];
+    readonly pathBudgets?: readonly ({ readonly maxRequests: number; readonly pattern: string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } })[];
     readonly payload?: {
       /**
        * The longest a crawl request's Payload may be, in bytes of its JSON as the engine writes it, compactly: a longer one is refused at its enqueue with `payload_invalid`, whose `limit` names this setting, since a Payload lives in the Frontier and in every Checkpoint. Large content goes to the Key-value store, and the Payload carries its key. 64 KiB (65,536 bytes) by default.
@@ -2543,17 +2549,17 @@ export interface CrawlSettings {
     readonly samplePages?: number;
     readonly scope?: {
       /**
-       * URL patterns, each a glob read as Playwright reads one and matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.
+       * URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `"**\/admin/**"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ "kind": "regex", "pattern": "[?&](?:colour|sort)=" }`, or in TOML `{ kind = "regex", pattern = "[?&](?:colour|sort)=" }`), matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.
        *
        * `crawl.scope.exclude`.
        */
-      readonly exclude?: readonly string[];
+      readonly exclude?: readonly (string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
       /**
-       * URL patterns, each a glob read as Playwright reads one and matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.
+       * URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `"**\/products/**"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ "kind": "regex", "pattern": "/items/\\d+" }`, or in TOML `{ kind = "regex", pattern = "/items/\\d+" }`), matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.
        *
        * `crawl.scope.include`.
        */
-      readonly include?: readonly string[];
+      readonly include?: readonly (string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
       /**
        * What a crawl's links are measured by against every seed, on every enqueue, redirect and Hook rewrite: `same_hostname` (Crawlee's default), `same_domain` (the registrable domain under the Public Suffix List), `same_origin` or `all`. One leading `www.` label is ignored, and under `same_origin` an `http` seed also admits its host's `https` origin on the same port. A link outside it is not added with `out_of_scope`. Fixed for a Run's life.
        *
@@ -2907,7 +2913,7 @@ export interface CrawlSettings {
        *
        * `fetch.kept_responses.urls`.
        */
-      readonly urls?: readonly (string | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
+      readonly urls?: readonly (string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
     };
     /**
      * Whether a crawl may fetch on the `light_browser` tier: Lightpanda, run out of process, its build downloaded on first use into the Browser cache with its pinned digest and never bundled, so its AGPL licence stays outside the distribution. It runs the page's scripts without layout, and its page is the document they leave, so a wait for scripted content is served from it while a call that needs layout, pixels, a script of the handler's or a navigation escalates under `auto` and fails with `browser_required` under a forced tier. Set for the Run only. Off by default: `fetch.tier: light_browser` then fails the crawl's start with `capability_unavailable` naming this key, as it does on a platform Lightpanda builds nothing for.
@@ -3658,6 +3664,12 @@ export interface CrawlSettings {
        * `session.pool.session_concurrency`.
        */
       readonly sessionConcurrency?: number | null;
+      /**
+       * Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+       *
+       * `session.pool.sources`.
+       */
+      readonly sources?: readonly ({ readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string })[] | null;
     };
     readonly recovery?: {
       /**
@@ -4059,7 +4071,7 @@ export interface LabelSettings {
        *
        * `fetch.kept_responses.urls`.
        */
-      readonly urls?: readonly (string | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
+      readonly urls?: readonly (string | RegExp | { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string })[];
     };
     /**
      * The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; `discovered_api` forces the discovered-API tier, taking one blocking-off browser sample for each Label on a domain to capture the replay plan and run the consent wall test, then replaying that plan for later requests; forced `http`, `browser_fetch` and `light_browser` take one blocking-off browser wall probe per Label on a domain when a browser is installed and `consent.handling` is not `off` (recording `no_wall_test` in the Run trace's Provenance when no browser is available).
@@ -4153,6 +4165,14 @@ export interface LabelSettings {
      * `session.page_check`.
      */
     readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly off?: boolean } | null;
+    readonly pool?: {
+      /**
+       * Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+       *
+       * `session.pool.sources`.
+       */
+      readonly sources?: readonly ({ readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string })[] | null;
+    };
     /**
      * Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
      *

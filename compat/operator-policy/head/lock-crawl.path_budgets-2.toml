@@ -1,0 +1,5 @@
+version = "0.1"
+lowest_minor = 0
+
+[lock.crawl]
+path_budgets = [{ max_requests = 100, pattern = { kind = "regex", pattern = '^/shop\?' } }]

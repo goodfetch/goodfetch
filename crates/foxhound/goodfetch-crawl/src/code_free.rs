@@ -478,7 +478,7 @@ fn sitemap_seeds<'a>(
         .map(|robots_txt| SitemapSeed {
             sitemap: robots_txt,
             rules: vec![SitemapRule {
-                pattern: EVERY_ENTRY.to_owned(),
+                pattern: EVERY_ENTRY.into(),
                 label: CODE_FREE_LABEL.to_owned(),
             }],
         })

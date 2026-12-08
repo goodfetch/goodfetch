@@ -21,7 +21,13 @@ import {
   type TypedSchema,
 } from "@goodfetch/collie-client";
 import type { SecretHeader, UrlMatcher } from "@goodfetch/collie-client/generated";
-import { nonJSON, parse, wireSchema, type SchemaIssue } from "@goodfetch/collie-client/runtime";
+import {
+  linkPatternOnWire,
+  nonJSON,
+  parse,
+  wireSchema,
+  type SchemaIssue,
+} from "@goodfetch/collie-client/runtime";
 import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
 import type {
   AttemptError,
@@ -388,12 +394,19 @@ export function isLinkPayload(payload: unknown): payload is LinkPayload<object> 
   return typeof payload === "function";
 }
 
+/**
+ * A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
+ * `"/shop?*"`), a JavaScript `RegExp` translated into the engine's
+ * `regex` crate syntax, or an explicit tagged `UrlMatcher`.
+ */
+export type LinkPattern = string | RegExp | UrlMatcher;
+
 /** What `context.enqueueLinks` takes besides the locator, the Label and the Payload. */
 export interface EnqueueLinksOptions {
-  /** URL patterns, globs as `crawl.scope.include`'s, of which a link must match one when there are any; they only narrow the crawl's scope. */
-  readonly include?: readonly string[] | undefined;
-  /** URL patterns a link must match none of. */
-  readonly exclude?: readonly string[] | undefined;
+  /** URL patterns (`LinkPattern`), globs or regular expressions as `crawl.scope.include`'s, of which a link must match one when there are any; they only narrow the crawl's scope. */
+  readonly include?: readonly LinkPattern[] | undefined;
+  /** URL patterns (`LinkPattern`) a link must match none of. */
+  readonly exclude?: readonly LinkPattern[] | undefined;
   /** At most this many links are added; each later one is not added, with `link_limit`. */
   readonly limit?: number | undefined;
   /** Their place in the Frontier, as `enqueue`'s: a higher priority is fetched first. */
@@ -1690,30 +1703,37 @@ export function seed<P extends object | undefined>(
  */
 export function sitemap(
   url: string,
-  rules: Iterable<readonly [pattern: string, label: Label]>,
+  rules: Iterable<readonly [pattern: LinkPattern, label: Label]>,
 ): SitemapSeed {
   return {
     sitemap: url,
-    rules: Array.from(rules, ([pattern, label]) => ({ pattern, label: label.name })),
+    rules: Array.from(rules, ([pattern, label]) => ({
+      pattern: linkPatternOnWire(pattern),
+      label: label.name,
+    })),
   };
 }
 
 /**
  * A syndication seed of a crawl: the entries of the RSS 2.0, RSS 1.0 or
  * Atom 1.0 feed at `url` (ADRs 0093, 0119 and 0139). Each `[pattern, label]`
- * of `rules`, in order, is a glob as `crawl.scope.include` takes one and the
- * Label it gives the entries it matches: the first that matches an entry picks
- * its Label, and an entry no rule matches is not added, with `no_rule`. A feed
- * entry carries no Payload, so a rule's Label takes none. The engine reads the
- * feed once the Run is running.
+ * of `rules`, in order, is a `LinkPattern` (a glob or regular expression) as
+ * `crawl.scope.include` takes one and the Label it gives the entries it
+ * matches: the first that matches an entry picks its Label, and an entry no
+ * rule matches is not added, with `no_rule`. A feed entry carries no Payload,
+ * so a rule's Label takes none. The engine reads the feed once the Run is
+ * running.
  */
 export function syndication(
   url: string,
-  rules: Iterable<readonly [pattern: string, label: Label]>,
+  rules: Iterable<readonly [pattern: LinkPattern, label: Label]>,
 ): SyndicationSeed {
   return {
     syndication: url,
-    rules: Array.from(rules, ([pattern, label]) => ({ pattern, label: label.name })),
+    rules: Array.from(rules, ([pattern, label]) => ({
+      pattern: linkPatternOnWire(pattern),
+      label: label.name,
+    })),
   };
 }
 
@@ -1799,8 +1819,8 @@ export function enqueueLinksOptions({
   "include" | "exclude" | "limit" | "priority"
 > {
   return {
-    ...(include === undefined ? {} : { include: [...include] }),
-    ...(exclude === undefined ? {} : { exclude: [...exclude] }),
+    ...(include === undefined ? {} : { include: include.map(linkPatternOnWire) }),
+    ...(exclude === undefined ? {} : { exclude: exclude.map(linkPatternOnWire) }),
     ...(limit === undefined ? {} : { limit }),
     ...(priority === undefined ? {} : { priority }),
   };

@@ -165,6 +165,17 @@ export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_bro
  */
 export type CertificateExceptionKind = "trust_on_first_use" | "any";
 /**
+ * A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
+ * `** /products/**`), kept as a plain string for readability in project and
+ * configuration files, or an explicit [`UrlMatcher`]
+ * (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
+ * matcher shape for regular expressions in the `regex` crate's syntax.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "LinkPattern".
+ */
+export type LinkPattern = string | UrlMatcher;
+/**
  * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
  * syndication seed, which seeds the entries of an RSS or Atom feed.
  *
@@ -1446,13 +1457,14 @@ export interface DeclaredExtract {
  */
 export interface FollowRule {
   /**
-   * URL patterns a link must match none of.
+   * URL patterns (`LinkPattern`) a link must match none of.
    */
-  exclude?: string[];
+  exclude?: LinkPattern[];
   /**
-   * URL patterns of which a link must match one when there are any.
+   * URL patterns (`LinkPattern`) of which a link must match one when there
+   * are any.
    */
-  include?: string[];
+  include?: LinkPattern[];
   /**
    * The Label of the requests it enqueues, one the declaration declares.
    */
@@ -1563,9 +1575,10 @@ export interface SitemapSeed {
   sitemap: string;
 }
 /**
- * One rule of a sitemap seed: a URL pattern, a glob as
- * `crawl.scope.include` takes them, matched in the engine, and the Label
- * it gives the entries it matches, which take no Payload.
+ * One rule of a sitemap seed: a URL pattern ([`LinkPattern`], a glob or a
+ * regular expression in the `regex` crate's syntax, as `crawl.scope.include`
+ * takes them), matched in the engine, and the Label it gives the entries it
+ * matches, which take no Payload.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "SitemapRule".
@@ -1578,7 +1591,7 @@ export interface SitemapRule {
   /**
    * The URL pattern.
    */
-  pattern: string;
+  pattern: LinkPattern;
 }
 /**
  * A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
@@ -1883,15 +1896,16 @@ export interface CrawlRequestEnqueueLinksByClickingElementsParams {
    */
   crawlRequestId: string;
   /**
-   * URL patterns a link must match none of, besides the crawl's scope.
+   * URL patterns (`LinkPattern`) a link must match none of, besides the
+   * crawl's scope.
    */
-  exclude?: string[];
+  exclude?: LinkPattern[];
   /**
-   * URL patterns, globs as `crawl.scope.include`'s, of which a link must
-   * match one when there are any, besides the crawl's scope, which they
-   * only narrow.
+   * URL patterns (`LinkPattern`, globs or regular expressions as
+   * `crawl.scope.include`'s), of which a link must match one when there are
+   * any, besides the crawl's scope, which they only narrow.
    */
-  include?: string[];
+  include?: LinkPattern[];
   /**
    * Their Label.
    */
@@ -1939,15 +1953,16 @@ export interface CrawlRequestEnqueueLinksParams {
    */
   crawlRequestId: string;
   /**
-   * URL patterns a link must match none of, besides the crawl's scope.
+   * URL patterns (`LinkPattern`) a link must match none of, besides the
+   * crawl's scope.
    */
-  exclude?: string[];
+  exclude?: LinkPattern[];
   /**
-   * URL patterns, globs as `crawl.scope.include`'s, of which a link must
-   * match one when there are any, besides the crawl's scope, which they
-   * only narrow.
+   * URL patterns (`LinkPattern`, globs or regular expressions as
+   * `crawl.scope.include`'s), of which a link must match one when there are
+   * any, besides the crawl's scope, which they only narrow.
    */
-  include?: string[];
+  include?: LinkPattern[];
   /**
    * Their Label.
    */

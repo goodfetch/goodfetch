@@ -3,6 +3,7 @@
 // and written in camelCase (ADR 0099), sent nested by the wire's
 // `snake_case` segments.
 import { warnDeprecatedSetting } from "./markers.ts";
+import { translateRegExpsInValue } from "./url-pattern.ts";
 import { toWire, type WirePath } from "./wire.ts";
 
 /**
@@ -62,10 +63,10 @@ function spelled(
       put(wire, segment, value);
     } else if (typeof known === "string") {
       warnIfDeprecated(deprecated, keyOf(area, known));
-      put(wire, known, value);
+      put(wire, known, translateRegExpsInValue(value));
     } else if ("setting" in known) {
       warnIfDeprecated(deprecated, keyOf(area, known.setting));
-      put(wire, known.setting, toWire(value, known.value, {}));
+      put(wire, known.setting, translateRegExpsInValue(toWire(value, known.value, {})));
     } else {
       const [name, inner] = known;
       put(

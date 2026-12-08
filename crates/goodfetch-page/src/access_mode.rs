@@ -325,18 +325,55 @@ pub fn run_signing_plan(
     settings: &Resolved,
     context: &CallContext,
 ) -> Result<Option<SigningPlan>, CallError> {
+    run_signing_plan_for_sources(settings, &[], context)
+}
+
+/// Like [`run_signing_plan`], also validating Run-level `session.pool.sources`
+/// entries (`pool_sources`): refuses `setting_not_applicable` when any source
+/// carries an identity under `browser.access_mode: identified`, and returns
+/// `Ok(None)` when any source is a Borrowed browser (which stays `standard`).
+pub fn run_signing_plan_for_sources(
+    settings: &Resolved,
+    pool_sources: &[SessionSource],
+    context: &CallContext,
+) -> Result<Option<SigningPlan>, CallError> {
+    resolve_signing_plan_for_sources(settings, pool_sources)
+        .map_err(|refusal| refusal.call_error(context))
+}
+
+pub(crate) fn resolve_signing_plan_for_sources(
+    settings: &Resolved,
+    pool_sources: &[SessionSource],
+) -> Result<Option<SigningPlan>, Refusal> {
     let source = settings.effective(&SESSION_SOURCE).and_then(|effective| {
         serde_json::from_value::<SessionSource>(effective.value.clone()).ok()
     });
     let own = Values::default();
     let session_settings = SessionSettings::new(&own, Some(settings));
-    let plan = resolve(
-        &session_settings,
-        source.as_ref(),
-        BrowserFamily::of(source.as_ref()),
-    )
-    .map_err(|refusal| refusal.call_error(context))?;
-    Ok(plan.signing)
+    if pool_sources.is_empty() {
+        return Ok(resolve(
+            &session_settings,
+            source.as_ref(),
+            BrowserFamily::of(source.as_ref()),
+        )?
+        .signing);
+    }
+    let mut signing = None;
+    let mut first = true;
+    for candidate in source.iter().chain(pool_sources) {
+        let plan = resolve(
+            &session_settings,
+            Some(candidate),
+            BrowserFamily::of(Some(candidate)),
+        )?;
+        if first {
+            signing = plan.signing;
+            first = false;
+        } else if plan.signing.is_none() {
+            signing = None;
+        }
+    }
+    Ok(signing)
 }
 
 /// The operating system this engine runs on, as `stealth.identity.os`

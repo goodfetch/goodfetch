@@ -7726,49 +7726,6 @@ class SitePreferencesRefusedDetails(BaseModel):
     """The preference that refused it."""
 
 
-class SitemapRule(BaseModel):
-    """
-    One rule of a sitemap seed: a URL pattern, a glob as
-    `crawl.scope.include` takes them, matched in the engine, and the Label
-    it gives the entries it matches, which take no Payload.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    label: str
-    """The Label of the entries it matches."""
-    pattern: str
-    """The URL pattern."""
-
-
-class SitemapSeed(BaseModel):
-    """
-    A sitemap seed (ADRs 0093 and 0120; CO-10): `sitemap` names a sitemap,
-    or a site's robots.txt (its path `/robots.txt`), whose `Sitemap:` lines
-    are read. The engine reads it, and every sitemap index it nests, once
-    the Run is running, through the domain policy, Politeness and robots.txt,
-    running no handler; each entry is checked as an enqueue is, at depth 0,
-    with the Label of the first rule whose pattern matches its URL and no
-    Payload, and one no rule matches is not added, with `no_rule`. The seed
-    widens the crawl's scope by the host of the URL it names, and an entry
-    outside the scope is not added, with `out_of_scope`, so a robots.txt
-    seed admits its own host's entries from a sitemap on another host it
-    names, and no other host's.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    rules: list[SitemapRule]
-    """
-    The rules that give each entry its Label, in order: the first whose
-    pattern matches the entry's URL wins.
-    """
-    sitemap: str
-    """The URL of the sitemap, or of the site's robots.txt."""
-
-
 class SocialNetwork(StrEnum):
     """A social network whose profiles the page links to."""
 
@@ -8174,30 +8131,6 @@ class Surface(StrEnum):
     (`POST /v1/rpc`, ADR 0027): its Runs outlive the HTTP request, and it
     is never a person surface.
     """
-
-
-class SyndicationSeed(BaseModel):
-    """
-    A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
-    RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
-    running, through the domain policy, Politeness and robots.txt, running no
-    handler; each entry's link is checked as an enqueue is, at depth 0, with
-    the Label of the first rule whose pattern matches its URL and no Payload,
-    and one no rule matches is not added, with `no_rule`, while one outside the
-    scope is not added, with `out_of_scope`. The seed widens the crawl's scope
-    by the host of the URL it names. In a batch crawl it is read once.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    rules: list[SitemapRule]
-    """
-    The rules that give each entry its Label, in order: the first whose
-    pattern matches the entry's URL wins.
-    """
-    syndication: str
-    """The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed."""
 
 
 class Table(BaseModel):
@@ -10820,6 +10753,17 @@ class LastRead(BaseModel):
     """The event's position."""
 
 
+class LinkPattern(RootModel[str | UrlMatcher]):
+    root: str | UrlMatcher
+    """
+    A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
+    `**/products/**`), kept as a plain string for readability in project and
+    configuration files, or an explicit [`UrlMatcher`]
+    (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
+    matcher shape for regular expressions in the `regex` crate's syntax.
+    """
+
+
 class ListField(BaseModel):
     """
     A list: the value field read from every element its locator finds, in
@@ -13109,34 +13053,6 @@ class SecretInputRefusedDetails(BaseModel):
     """The Secret reference."""
 
 
-class Seed(RootModel[RequestSeed | SitemapSeed | SyndicationSeed]):
-    root: RequestSeed | SitemapSeed | SyndicationSeed
-    """
-    What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
-    syndication seed, which seeds the entries of an RSS or Atom feed.
-    """
-
-
-class SeedBatch(BaseModel):
-    """
-    What `$/seeds` carries: the next seeds a Client streams to a
-    `run.add_seeds` call, never more than the credits the call granted.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    end: bool | None = None
-    """
-    Whether they are the stream's last: the call answers once it
-    answered them.
-    """
-    id: RequestId
-    """The id of the `run.add_seeds` call."""
-    seeds: Annotated[list[Seed] | None, Field(validate_default=True)] = []
-    """The seeds, in order."""
-
-
 class SessionCookiesParams(BaseModel):
     """
     What `session.cookies` takes: the Session and an optional list of URLs to
@@ -13323,6 +13239,50 @@ class SettingsFile(BaseModel):
     """Its path."""
 
 
+class SitemapRule(BaseModel):
+    """
+    One rule of a sitemap seed: a URL pattern ([`LinkPattern`], a glob or a
+    regular expression in the `regex` crate's syntax, as `crawl.scope.include`
+    takes them), matched in the engine, and the Label it gives the entries it
+    matches, which take no Payload.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    label: str
+    """The Label of the entries it matches."""
+    pattern: LinkPattern
+    """The URL pattern."""
+
+
+class SitemapSeed(BaseModel):
+    """
+    A sitemap seed (ADRs 0093 and 0120; CO-10): `sitemap` names a sitemap,
+    or a site's robots.txt (its path `/robots.txt`), whose `Sitemap:` lines
+    are read. The engine reads it, and every sitemap index it nests, once
+    the Run is running, through the domain policy, Politeness and robots.txt,
+    running no handler; each entry is checked as an enqueue is, at depth 0,
+    with the Label of the first rule whose pattern matches its URL and no
+    Payload, and one no rule matches is not added, with `no_rule`. The seed
+    widens the crawl's scope by the host of the URL it names, and an entry
+    outside the scope is not added, with `out_of_scope`, so a robots.txt
+    seed admits its own host's entries from a sitemap on another host it
+    names, and no other host's.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rules: list[SitemapRule]
+    """
+    The rules that give each entry its Label, in order: the first whose
+    pattern matches the entry's URL wins.
+    """
+    sitemap: str
+    """The URL of the sitemap, or of the site's robots.txt."""
+
+
 class StopReason1(BaseModel):
     """
     Its program, a person or a Client aborted it, a Connection's close
@@ -13419,6 +13379,30 @@ class StopReason(
         | StopReason12
     )
     """Why a Run stopped (ADRs 0029, 0080 and 0102)."""
+
+
+class SyndicationSeed(BaseModel):
+    """
+    A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+    RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+    running, through the domain policy, Politeness and robots.txt, running no
+    handler; each entry's link is checked as an enqueue is, at depth 0, with
+    the Label of the first rule whose pattern matches its URL and no Payload,
+    and one no rule matches is not added, with `no_rule`, while one outside the
+    scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+    by the host of the URL it names. In a batch crawl it is read once.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rules: list[SitemapRule]
+    """
+    The rules that give each entry its Label, in order: the first whose
+    pattern matches the entry's URL wins.
+    """
+    syndication: str
+    """The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed."""
 
 
 class SystemInfo(BaseModel):
@@ -14769,6 +14753,34 @@ class ScheduleCreateParams(BaseModel):
     How long the call may take, in milliseconds, at least 1: absent for
     `timeout.wait`, `null` for none (ADR 0080).
     """
+
+
+class Seed(RootModel[RequestSeed | SitemapSeed | SyndicationSeed]):
+    root: RequestSeed | SitemapSeed | SyndicationSeed
+    """
+    What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+    syndication seed, which seeds the entries of an RSS or Atom feed.
+    """
+
+
+class SeedBatch(BaseModel):
+    """
+    What `$/seeds` carries: the next seeds a Client streams to a
+    `run.add_seeds` call, never more than the credits the call granted.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    end: bool | None = None
+    """
+    Whether they are the stream's last: the call answers once it
+    answered them.
+    """
+    id: RequestId
+    """The id of the `run.add_seeds` call."""
+    seeds: Annotated[list[Seed] | None, Field(validate_default=True)] = []
+    """The seeds, in order."""
 
 
 class SettingsExplanation(BaseModel):

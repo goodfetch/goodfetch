@@ -3,26 +3,28 @@
 //!
 //! Each snapshot runs as one synchronous engine read in the guard's isolated
 //! world through [`crate::page_reads::Reads::in_page_typed`], never scrolling
-//! the page and masking returned text through the Run's [`goodfetch_engine::mask::Masks`]
-//! (`Scope::Returned`). On `locator.aria_snapshot`, a missing match falls back
-//! once to syncing closed author shadow roots into the isolated world (zero
-//! extra CDP commands on normal pages) and waits up to `timeout.action` for a
+//! the page and returning raw strings that Rust masks through the Run's
+//! [`goodfetch_engine::mask::Masks`] (`Scope::Returned`) before whitespace
+//! normalization and YAML 1.2 rendering. On `locator.aria_snapshot`, closed
+//! author shadow roots in the main frame are synced into the guard's isolated
+//! world so both closed-root subtrees and cross-boundary strictness
+//! (`target_not_unique`) work accurately, waiting up to `timeout.action` for a
 //! unique match (raising `target_not_unique` on persistent ambiguity or
 //! `deadline_exceeded` when absent).
 
 use std::time::Duration;
 
-use goodfetch_engine::mask::Scope;
+use goodfetch_engine::mask::Masks;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::aria_snapshot::{
-    AriaSnapshot, LOCATOR_ARIA_SNAPSHOT, LocatorAriaSnapshotParams, PAGE_ARIA_SNAPSHOT,
-    PageAriaSnapshotParams,
+    AriaSnapshot, AriaSnapshotMode, LOCATOR_ARIA_SNAPSHOT, LocatorAriaSnapshotParams,
+    PAGE_ARIA_SNAPSHOT, PageAriaSnapshotParams,
 };
 
 use super::{Pages, in_call};
-use crate::aria_snapshot::{self, LocatorAnswer, PageAnswer};
+use crate::aria_snapshot::{self, AmbiguousMatch, LocatorAnswer, PageAnswer};
 use crate::cdp::CdpPage;
 use crate::locator::{self, LocatorRef};
 use crate::sessions::PageEvent;
@@ -61,18 +63,20 @@ pub(super) fn with_aria_snapshot_handlers(
 /// Last unresolved locator observation kept for the deadline error.
 enum Pending {
     Missing,
-    Ambiguous(Vec<String>),
+    Ambiguous(Vec<AmbiguousMatch>),
 }
 
 impl Pages {
     /// Captures the page's default-mode accessibility snapshot in one engine
-    /// read through `page.owner.reads` (ADR 0140's C2) and masks Secret values.
+    /// read through `page.owner.reads` (ADR 0140's C2) and masks Secret values
+    /// before YAML rendering.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_ARIA_SNAPSHOT.name, run_id = tracing::field::Empty))]
     async fn page_aria_snapshot(
         &self,
         params: PageAriaSnapshotParams,
         context: &CallContext,
     ) -> Result<AriaSnapshot, CallError> {
+        let AriaSnapshotMode::Default = params.mode.unwrap_or_default();
         let (page, _) = self
             .open(
                 &params.page_id,
@@ -86,7 +90,7 @@ impl Pages {
             .life
             .call(read_event, page.owner.reads(CdpPage::of(&page.driver)))
             .await?;
-        let argument = aria_snapshot::page_argument(params.depth, params.boxes.unwrap_or(false));
+        let argument = aria_snapshot::page_argument(params.boxes.unwrap_or(false));
         let mut answer = None;
         for _ in 0..2 {
             answer = page
@@ -104,7 +108,7 @@ impl Pages {
                 break;
             }
         }
-        let PageAnswer::Ok { snapshot } = answer.ok_or_else(|| {
+        let PageAnswer::Ok { tree } = answer.ok_or_else(|| {
             CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!(
@@ -113,26 +117,21 @@ impl Pages {
                 ),
             )
         })?;
-        let masked = page
-            .run
-            .keys
-            .secrets()
-            .mask()
-            .masks()
-            .apply(&snapshot, Scope::Returned)
-            .into_owned();
-        Ok(AriaSnapshot { snapshot: masked })
+        let snapshot =
+            aria_snapshot::render(&tree, page.run.keys.secrets().mask().masks(), params.depth);
+        Ok(AriaSnapshot { snapshot })
     }
 
     /// Captures the accessibility subtree of the unique element matched by
     /// `params.locator`, waiting up to `timeout.action` for a unique match and
-    /// masking Secret values.
+    /// masking Secret values before YAML rendering.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.locator.page_id.0, operation = LOCATOR_ARIA_SNAPSHOT.name, run_id = tracing::field::Empty))]
     async fn locator_aria_snapshot(
         &self,
         params: LocatorAriaSnapshotParams,
         context: &CallContext,
     ) -> Result<AriaSnapshot, CallError> {
+        let AriaSnapshotMode::Default = params.mode.unwrap_or_default();
         let locator_ref = LocatorRef::of(&params.locator);
         locator::validate(locator_ref)?;
         let (page, spent) = self
@@ -152,81 +151,108 @@ impl Pages {
         let argument = aria_snapshot::locator_argument(
             locator_ref,
             &page.test_id_attribute,
-            params.depth,
             params.boxes.unwrap_or(false),
         );
-        let script = aria_snapshot::locator_script();
-        let mut expired = std::pin::pin!(page.run.progress.sleep_unpaused(&page.clock, remaining));
-        let mut closed_roots_synced = false;
-        let mut pending = Pending::Missing;
+        let masks = page.run.keys.secrets().mask().masks();
+        let tree = poll_locator_tree(
+            &page,
+            &reading,
+            read_event,
+            &argument,
+            remaining,
+            (form, locator_ref, &deadline, masks),
+        )
+        .await?;
+        let snapshot = aria_snapshot::render(&tree, masks, params.depth);
+        Ok(AriaSnapshot { snapshot })
+    }
+}
 
-        let snapshot = loop {
-            let result = tokio::select! {
-                biased;
-                res = page.life.call(
-                    read_event,
-                    reading.in_page_typed::<_, LocatorAnswer>(
-                        script,
-                        &argument,
-                        LOCATOR_ARIA_SNAPSHOT.name,
-                    ),
-                ) => res?,
-                () = &mut expired => {
-                    return Err(locator_deadline_error(form, locator_ref, &deadline, pending));
-                }
-            };
+/// Polls `locator_script` until the locator matches a unique element or the
+/// unpaused action deadline expires, syncing main-frame closed author shadow
+/// roots before the first probe and whenever the target is missing.
+async fn poll_locator_tree(
+    page: &crate::sessions::OpenPage,
+    reading: &crate::page_reads::Reads,
+    read_event: PageEvent,
+    argument: &serde_json::Value,
+    remaining: Duration,
+    error_ctx: (
+        Form,
+        LocatorRef<'_>,
+        &goodfetch_engine::deadline::Deadline,
+        &Masks,
+    ),
+) -> Result<aria_snapshot::AriaNode, CallError> {
+    let (form, locator_ref, deadline, masks) = error_ctx;
+    let script = aria_snapshot::locator_script();
+    let mut expired = std::pin::pin!(page.run.progress.sleep_unpaused(&page.clock, remaining));
+    let mut sync_closed_roots = true;
+    let mut pending = Pending::Missing;
 
-            match result {
-                Some(LocatorAnswer::Ok { snapshot }) => break snapshot,
-                Some(LocatorAnswer::Invalid { selector, message }) => {
-                    return Err(locator::unparsed(selector.as_deref(), &message));
-                }
-                Some(LocatorAnswer::Missing) => {
-                    pending = Pending::Missing;
-                    if !closed_roots_synced {
-                        closed_roots_synced = true;
-                        let cdp = CdpPage::of(&page.driver);
-                        if let (Some(ctx), _, _) = cdp.worlds().main_guard_bundle(cdp.main_frame())
-                            && cdp.sync_main_closed_shadow_roots(ctx).await
-                        {
-                            continue;
-                        }
-                    }
-                }
-                Some(LocatorAnswer::Ambiguous { matches }) => {
-                    pending = Pending::Ambiguous(matches);
-                }
-                None => {
-                    pending = Pending::Missing;
-                }
-            }
-
-            if remaining.is_zero() {
-                return Err(locator_deadline_error(
-                    form,
-                    locator_ref,
-                    &deadline,
-                    pending,
-                ));
-            }
+    loop {
+        if sync_closed_roots {
+            sync_closed_roots = false;
+            let cdp = CdpPage::of(&page.driver);
             tokio::select! {
                 biased;
-                () = page.clock.sleep(RECHECK.min(remaining)) => {}
+                res = page.life.call(read_event, async {
+                    if let Ok(ctx) = cdp.main_guard_world().await {
+                        let _ = cdp.sync_main_closed_shadow_roots(ctx).await;
+                    }
+                    Ok::<(), CallError>(())
+                }) => res?,
                 () = &mut expired => {
-                    return Err(locator_deadline_error(form, locator_ref, &deadline, pending));
+                    return Err(locator_deadline_error(form, locator_ref, deadline, pending, masks));
                 }
+            }
+        }
+
+        let result = tokio::select! {
+            biased;
+            res = page.life.call(
+                read_event,
+                reading.in_page_typed::<_, LocatorAnswer>(
+                    script,
+                    argument,
+                    LOCATOR_ARIA_SNAPSHOT.name,
+                ),
+            ) => res?,
+            () = &mut expired => {
+                return Err(locator_deadline_error(form, locator_ref, deadline, pending, masks));
             }
         };
 
-        let masked = page
-            .run
-            .keys
-            .secrets()
-            .mask()
-            .masks()
-            .apply(&snapshot, Scope::Returned)
-            .into_owned();
-        Ok(AriaSnapshot { snapshot: masked })
+        match result {
+            Some(LocatorAnswer::Ok { tree }) => return Ok(tree),
+            Some(LocatorAnswer::Invalid { selector, message }) => {
+                return Err(locator::unparsed(selector.as_deref(), &message));
+            }
+            Some(LocatorAnswer::Missing) | None => {
+                pending = Pending::Missing;
+                sync_closed_roots = true;
+            }
+            Some(LocatorAnswer::Ambiguous { matches }) => {
+                pending = Pending::Ambiguous(matches);
+            }
+        }
+
+        if remaining.is_zero() {
+            return Err(locator_deadline_error(
+                form,
+                locator_ref,
+                deadline,
+                pending,
+                masks,
+            ));
+        }
+        tokio::select! {
+            biased;
+            () = page.clock.sleep(RECHECK.min(remaining)) => {}
+            () = &mut expired => {
+                return Err(locator_deadline_error(form, locator_ref, deadline, pending, masks));
+            }
+        }
     }
 }
 
@@ -238,17 +264,21 @@ fn locator_deadline_error(
     locator: LocatorRef<'_>,
     deadline: &goodfetch_engine::deadline::Deadline,
     pending: Pending,
+    masks: &Masks,
 ) -> CallError {
     let limit = deadline.limit();
     let elapsed = u64::try_from(deadline.duration().as_millis()).unwrap_or(u64::MAX);
     match pending {
-        Pending::Ambiguous(matches) => crate::guard::target_not_unique_at_deadline(
-            form,
-            locator,
-            matches,
-            limit.clone(),
-            elapsed,
-        ),
+        Pending::Ambiguous(matches) => {
+            let formatted = aria_snapshot::format_ambiguous_matches(matches, masks);
+            crate::guard::target_not_unique_at_deadline(
+                form,
+                locator,
+                formatted,
+                limit.clone(),
+                elapsed,
+            )
+        }
         Pending::Missing => {
             let target = locator::render(form, locator, None);
             CallError::new(

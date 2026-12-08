@@ -1,7 +1,8 @@
-// Default-mode accessibility tree walk and Playwright-compatible YAML renderer
-// (ADRs 0091 and 0121, #2464). Runs synchronously in the guard's isolated world
-// in one DOM pass, never scrolls, never reads `document.cookie`, pierces open
-// and registered closed author shadow roots, and emits no `[ref=` annotations.
+// Default-mode accessibility tree walk (ADRs 0091 and 0121, #2464). Runs
+// synchronously in the guard's isolated world in one DOM pass, never scrolls,
+// never reads `document.cookie`, pierces open and registered closed author
+// shadow roots, and emits raw un-normalized strings so Rust masks Secrets
+// before whitespace normalization and YAML 1.2 rendering.
 /* oxlint-disable unicorn/consistent-function-scoping -- composed as one function expression by Rust */
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
 function ariaSnapshot(arg, resolveLocator) {
@@ -260,17 +261,19 @@ function ariaSnapshot(arg, resolveLocator) {
     return visibility === "hidden" || visibility === "collapse";
   };
 
+  const parentAcrossShadow = (node) => {
+    if (node.assignedSlot) return node.assignedSlot;
+    if (node.parentElement) return node.parentElement;
+    if (node.parentNode instanceof ShadowRoot) return node.parentNode.host;
+    return null;
+  };
+
   const isElementHiddenForAria = (element) => {
     if (isSubtreeHidden(element) || isVisibilityHidden(element)) return true;
-    let current = element.parentElement;
+    let current = parentAcrossShadow(element);
     while (current) {
       if (isSubtreeHidden(current)) return true;
-      if (current.parentElement) {
-        current = current.parentElement;
-      } else {
-        const root = current.getRootNode();
-        current = root instanceof ShadowRoot ? root.host : null;
-      }
+      current = parentAcrossShadow(current);
     }
     return false;
   };
@@ -315,7 +318,7 @@ function ariaSnapshot(arg, resolveLocator) {
       if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return;
       if (!includeHidden && (isSubtreeHidden(node) || isVisibilityHidden(node))) return;
       const ariaLabel = node.getAttribute("aria-label");
-      if (ariaLabel && ariaLabel.trim()) {
+      if (ariaLabel && normalizeWhiteSpace(ariaLabel)) {
         parts.push(" ", ariaLabel, " ");
         return;
       }
@@ -351,7 +354,7 @@ function ariaSnapshot(arg, resolveLocator) {
   const textOfElement = (element) => {
     const parts = [];
     collectAccessibleText(element, parts, false, null);
-    return normalizeWhiteSpace(parts.join(""));
+    return parts.join("");
   };
 
   const labelledByText = (element) => {
@@ -365,16 +368,16 @@ function ariaSnapshot(arg, resolveLocator) {
       const target = lookup.getElementById(id);
       if (!target) continue;
       const ariaLabel = target.getAttribute("aria-label");
-      if (ariaLabel && ariaLabel.trim()) {
-        parts.push(ariaLabel.trim());
+      if (ariaLabel && normalizeWhiteSpace(ariaLabel)) {
+        parts.push(ariaLabel);
       } else {
         const sub = [];
         collectAccessibleText(target, sub, true, null);
-        const joined = normalizeWhiteSpace(sub.join(""));
-        if (joined) parts.push(joined);
+        const joined = sub.join("");
+        if (normalizeWhiteSpace(joined)) parts.push(joined);
       }
     }
-    return parts.length > 0 ? normalizeWhiteSpace(parts.join(" ")) : null;
+    return parts.length > 0 ? parts.join(" ") : null;
   };
 
   const explicitRoleOf = (element) => {
@@ -397,8 +400,8 @@ function ariaSnapshot(arg, resolveLocator) {
     if (byId !== null) return byId;
 
     const ariaLabel = element.getAttribute("aria-label");
-    if (ariaLabel !== null && ariaLabel.trim() !== "") {
-      return normalizeWhiteSpace(ariaLabel);
+    if (ariaLabel !== null && normalizeWhiteSpace(ariaLabel) !== "") {
+      return ariaLabel;
     }
 
     const labels = labelsOf(element);
@@ -407,26 +410,26 @@ function ariaSnapshot(arg, resolveLocator) {
       for (const label of labels) {
         const sub = [];
         collectAccessibleText(label, sub, false, element);
-        const joined = normalizeWhiteSpace(sub.join(""));
-        if (joined) parts.push(joined);
+        const joined = sub.join("");
+        if (normalizeWhiteSpace(joined)) parts.push(joined);
       }
-      if (parts.length > 0) return normalizeWhiteSpace(parts.join(" "));
+      if (parts.length > 0) return parts.join(" ");
     }
 
     const tag = element.localName;
     if (tag === "img" || tag === "area") {
       const alt = element.getAttribute("alt");
-      if (alt !== null) return normalizeWhiteSpace(alt);
+      if (alt !== null) return alt;
     }
     if (tag === "input") {
       const type = (element.getAttribute("type") ?? "text").toLowerCase();
       if (type === "image") {
         const alt = element.getAttribute("alt");
-        if (alt !== null && alt !== "") return normalizeWhiteSpace(alt);
+        if (alt !== null && alt !== "") return alt;
       }
       if (type === "button" || type === "submit" || type === "reset") {
         const val = element.getAttribute("value");
-        if (val !== null) return normalizeWhiteSpace(val);
+        if (val !== null) return val;
         if (type === "submit") return "Submit";
         if (type === "reset") return "Reset";
       }
@@ -450,20 +453,20 @@ function ariaSnapshot(arg, resolveLocator) {
     if (allowContent) {
       const sub = [];
       collectAccessibleText(element, sub, false, null);
-      const content = normalizeWhiteSpace(sub.join(""));
-      if (content !== "") return content;
+      const content = sub.join("");
+      if (normalizeWhiteSpace(content) !== "") return content;
     }
 
     if (tag === "input" || tag === "textarea") {
       const placeholder = element.getAttribute("placeholder");
-      if (placeholder !== null && placeholder.trim() !== "") {
-        return normalizeWhiteSpace(placeholder);
+      if (placeholder !== null && normalizeWhiteSpace(placeholder) !== "") {
+        return placeholder;
       }
     }
 
     const title = element.getAttribute("title");
-    if (title !== null && title.trim() !== "") {
-      return normalizeWhiteSpace(title);
+    if (title !== null && normalizeWhiteSpace(title) !== "") {
+      return title;
     }
 
     return "";
@@ -509,7 +512,7 @@ function ariaSnapshot(arg, resolveLocator) {
       case "footer":
         return hasAncestorTag(element, SECTIONING_ANCESTORS) ? null : "contentinfo";
       case "form":
-        return accessibleNameRaw(element, false) ? "form" : null;
+        return normalizeWhiteSpace(accessibleNameRaw(element, false)) ? "form" : null;
       case "h1":
       case "h2":
       case "h3":
@@ -583,7 +586,7 @@ function ariaSnapshot(arg, resolveLocator) {
       case "search":
         return "search";
       case "section":
-        return accessibleNameRaw(element, false) ? "region" : null;
+        return normalizeWhiteSpace(accessibleNameRaw(element, false)) ? "region" : null;
       case "select":
         return element.multiple || element.size > 1 ? "listbox" : "combobox";
       case "strong":
@@ -703,25 +706,17 @@ function ariaSnapshot(arg, resolveLocator) {
     return "";
   };
 
-  const truncateDataUrl = (url) => {
-    if (typeof url === "string" && url.startsWith("data:") && url.length > 256) {
-      return `${url.slice(0, 256)}...`;
-    }
-    return url;
-  };
-
   const computeBox = (element) => {
     const rect = element.getBoundingClientRect();
-    return {
-      x: Math.round(rect.x),
-      y: Math.round(rect.y),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
-    };
+    return [
+      Math.round(rect.x),
+      Math.round(rect.y),
+      Math.round(rect.width),
+      Math.round(rect.height),
+    ];
   };
 
   const renderBoxes = Boolean(arg?.boxes);
-  const maxDepth = typeof arg?.depth === "number" ? arg.depth : null;
 
   const toAriaNode = (element) => {
     const tag = element.localName;
@@ -761,7 +756,8 @@ function ariaSnapshot(arg, resolveLocator) {
         type !== "submit" &&
         type !== "reset" &&
         type !== "image" &&
-        type !== "hidden"
+        type !== "hidden" &&
+        type !== "password"
       ) {
         node.children = [element.value];
       }
@@ -780,23 +776,24 @@ function ariaSnapshot(arg, resolveLocator) {
       const beforeText = cssPseudoContent(element, "::before");
       if (beforeText) ariaNode.children.push(beforeText);
 
-      const assignedNodes =
-        element.localName === "slot" && element.getRootNode() instanceof ShadowRoot
-          ? element.assignedNodes()
-          : [];
-      if (assignedNodes.length > 0) {
-        for (const child of assignedNodes) {
-          visit(ariaNode, child, parentElementVisible);
-        }
-      } else {
-        for (let child = element.firstChild; child; child = child.nextSibling) {
-          if (!child.assignedSlot) {
+      const isNativeInput =
+        element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
+      if (!isNativeInput) {
+        const assignedNodes =
+          element.localName === "slot" && element.getRootNode() instanceof ShadowRoot
+            ? element.assignedNodes()
+            : [];
+        const sr = shadowOf(element);
+        if (assignedNodes.length > 0) {
+          for (const child of assignedNodes) {
             visit(ariaNode, child, parentElementVisible);
           }
-        }
-        const sr = shadowOf(element);
-        if (sr) {
+        } else if (sr) {
           for (let child = sr.firstChild; child; child = child.nextSibling) {
+            visit(ariaNode, child, parentElementVisible);
+          }
+        } else {
+          for (let child = element.firstChild; child; child = child.nextSibling) {
             visit(ariaNode, child, parentElementVisible);
           }
         }
@@ -810,13 +807,9 @@ function ariaSnapshot(arg, resolveLocator) {
       if (treatAsBlock) ariaNode.children.push(treatAsBlock);
 
       if (ariaNode.role === "link" && element.hasAttribute("href")) {
-        ariaNode.props.url = truncateDataUrl(element.getAttribute("href") ?? "");
+        ariaNode.props.url = element.getAttribute("href") ?? "";
       }
-      if (
-        ariaNode.role === "textbox" &&
-        element.hasAttribute("placeholder") &&
-        element.getAttribute("placeholder") !== ariaNode.name
-      ) {
+      if (ariaNode.role === "textbox" && element.hasAttribute("placeholder")) {
         ariaNode.props.placeholder = element.getAttribute("placeholder") ?? "";
       }
     };
@@ -827,7 +820,7 @@ function ariaSnapshot(arg, resolveLocator) {
       if (node.nodeType === Node.TEXT_NODE) {
         if (!parentElementVisible) return;
         const text = node.nodeValue;
-        if (ariaNode.role !== "textbox" && text) {
+        if (text) {
           ariaNode.children.push(text);
         }
         return;
@@ -859,12 +852,15 @@ function ariaSnapshot(arg, resolveLocator) {
       visit(fragment, rootElement, true);
     }
 
-    const mergeStrings = (node) => {
+    // Merge adjacent raw text fragments without normalizing whitespace or
+    // YAML-escaping: Rust masks Secrets on the raw strings first, then
+    // normalizes whitespace and renders valid YAML 1.2.
+    const compactTree = (node) => {
       const merged = [];
       const buffer = [];
       const flush = () => {
         if (buffer.length === 0) return;
-        const text = normalizeWhiteSpace(buffer.join(""));
+        const text = buffer.join("");
         if (text) merged.push(text);
         buffer.length = 0;
       };
@@ -873,159 +869,41 @@ function ariaSnapshot(arg, resolveLocator) {
           buffer.push(child);
         } else {
           flush();
-          mergeStrings(child);
-          merged.push(child);
+          merged.push(compactTree(child));
         }
       }
       flush();
-      node.children = merged;
-      if (node.children.length === 1 && node.children[0] === node.name) {
-        node.children = [];
+
+      const out = { r: node.role };
+      if (node.name) out.n = node.name;
+      if (merged.length > 0) out.c = merged;
+      if (node.props.url !== undefined) out.url = node.props.url;
+      if (node.props.placeholder !== undefined) out.ph = node.props.placeholder;
+      if (node.checked === true || node.checked === "mixed") out.ch = node.checked;
+      if (node.disabled) out.d = true;
+      if (node.expanded) out.e = true;
+      if (node.invalid === true || node.invalid === "grammar" || node.invalid === "spelling") {
+        out.i = node.invalid;
       }
+      if (node.level) out.l = node.level;
+      if (node.pressed === true || node.pressed === "mixed") out.pr = node.pressed;
+      if (node.selected) out.s = true;
+      if (node.box) out.b = node.box;
+      return out;
     };
 
-    mergeStrings(fragment);
-    return fragment;
+    return compactTree(fragment);
   };
 
-  const YAML_KEYWORDS = new Set(["y", "n", "yes", "no", "true", "false", "on", "off", "null"]);
-
-  const yamlStringNeedsQuotes = (str) => {
-    if (str.length === 0) return true;
-    if (/^\s|\s$/.test(str)) return true;
-    // oxlint-disable-next-line no-control-regex -- YAML control-character escaping per Playwright
-    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str)) return true;
-    if (str.startsWith("-")) return true;
-    if (/[\n:](\s|$)/.test(str)) return true;
-    if (/\s#/.test(str)) return true;
-    if (/[\n\r]/.test(str)) return true;
-    if (/^[&*\],?!>|@"'#%]/.test(str)) return true;
-    if (/[{}`]/.test(str)) return true;
-    if (str.startsWith("[")) return true;
-    if (!Number.isNaN(Number(str)) || YAML_KEYWORDS.has(str.toLowerCase())) return true;
-    return false;
-  };
-
-  const yamlEscapeKeyIfNeeded = (str) => {
-    if (!yamlStringNeedsQuotes(str)) return str;
-    return `'${str.replace(/'/g, "''")}'`;
-  };
-
-  const yamlEscapeValueIfNeeded = (str) => {
-    if (!yamlStringNeedsQuotes(str)) return str;
-    const escaped = str.replace(
-      // oxlint-disable-next-line no-control-regex -- YAML control-character escaping per Playwright
-      /[\\"\u0000-\u001F\u007F-\u009F]/g,
-      (ch) => {
-        switch (ch) {
-          case "\\":
-            return "\\\\";
-          case '"':
-            return '\\"';
-          case "\b":
-            return "\\b";
-          case "\f":
-            return "\\f";
-          case "\n":
-            return "\\n";
-          case "\r":
-            return "\\r";
-          case "\t":
-            return "\\t";
-          default:
-            return `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`;
-        }
-      },
-    );
-    return `"${escaped}"`;
-  };
-
-  const createKey = (node) => {
-    let key = node.role;
-    if (node.name && node.name.length <= 900) {
-      key += ` ${JSON.stringify(node.name)}`;
-    }
-    if (node.checked === "mixed") key += " [checked=mixed]";
-    if (node.checked === true) key += " [checked]";
-    if (node.disabled) key += " [disabled]";
-    if (node.expanded) key += " [expanded]";
-    if (node.invalid === "grammar" || node.invalid === "spelling") {
-      key += ` [invalid=${node.invalid}]`;
-    }
-    if (node.invalid === true) key += " [invalid]";
-    if (node.level) key += ` [level=${node.level}]`;
-    if (node.pressed === "mixed") key += " [pressed=mixed]";
-    if (node.pressed === true) key += " [pressed]";
-    if (node.selected === true) key += " [selected]";
-    if (node.box) {
-      key += ` [box=${node.box.x},${node.box.y},${node.box.width},${node.box.height}]`;
-    }
-    return key;
-  };
-
-  const renderYaml = (fragment) => {
-    const lines = [];
-    const indent = (depth) => "  ".repeat(depth);
-    const visitText = (text, depth) => {
-      const escaped = yamlEscapeValueIfNeeded(text);
-      if (escaped) lines.push(`${indent(depth)}- text: ${escaped}`);
-    };
-    const visitNode = (node, depth) => {
-      const escapedKey = `${indent(depth)}- ${yamlEscapeKeyIfNeeded(createKey(node))}`;
-      const props = [];
-      if (node.props.url !== undefined) props.push(["url", node.props.url]);
-      if (node.props.placeholder !== undefined) props.push(["placeholder", node.props.placeholder]);
-      const singleTextChild =
-        node.children.length === 1 && typeof node.children[0] === "string"
-          ? node.children[0]
-          : undefined;
-      const atDepthLimit = maxDepth !== null && depth >= maxDepth;
-
-      if (
-        singleTextChild === undefined &&
-        props.length === 0 &&
-        (atDepthLimit || node.children.length === 0)
-      ) {
-        lines.push(escapedKey);
-      } else if (singleTextChild !== undefined && props.length === 0) {
-        lines.push(`${escapedKey}: ${yamlEscapeValueIfNeeded(singleTextChild)}`);
-      } else {
-        lines.push(`${escapedKey}:`);
-        for (const [propName, propVal] of props) {
-          lines.push(`${indent(depth + 1)}- /${propName}: ${yamlEscapeValueIfNeeded(propVal)}`);
-        }
-        if (singleTextChild !== undefined) {
-          visitText(singleTextChild, depth + 1);
-        } else if (!atDepthLimit) {
-          for (const child of node.children) {
-            if (typeof child === "string") {
-              visitText(child, depth + 1);
-            } else {
-              visitNode(child, depth + 1);
-            }
-          }
-        }
-      }
-    };
-
-    for (const child of fragment.children) {
-      if (typeof child === "string") {
-        visitText(child, 0);
-      } else {
-        visitNode(child, 0);
-      }
-    }
-    return lines.join("\n");
-  };
-
+  // Return raw opening tag and full raw textContent so Rust masks Secrets
+  // before normalizing whitespace and slicing on UTF-8 char boundaries.
   const describeElement = (element) => {
     let label = `<${element.localName}`;
     if (element.id) label += ` id="${element.id}"`;
     const cls = typeof element.className === "string" ? element.className.trim() : "";
     if (cls) label += ` class="${cls.split(/\s+/).slice(0, 3).join(" ")}"`;
     label += ">";
-    const text = normalizeWhiteSpace(element.textContent ?? "").slice(0, 40);
-    return text ? `${label}${text}` : label;
+    return { label, text: element.textContent ?? "" };
   };
 
   if (arg?.locator && typeof resolveLocator === "function") {
@@ -1052,14 +930,12 @@ function ariaSnapshot(arg, resolveLocator) {
     if (matches.length > 1) {
       return { status: "ambiguous", matches: matches.map(describeElement) };
     }
-    const fragment = buildTree(matches[0]);
-    return { status: "ok", snapshot: renderYaml(fragment) };
+    return { status: "ok", tree: buildTree(matches[0]) };
   }
 
   const rootElement = document.body || document.documentElement;
   if (!rootElement) {
-    return { status: "ok", snapshot: "" };
+    return { status: "ok", tree: { r: "fragment" } };
   }
-  const fragment = buildTree(rootElement);
-  return { status: "ok", snapshot: renderYaml(fragment) };
+  return { status: "ok", tree: buildTree(rootElement) };
 }

@@ -1755,7 +1755,13 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
         return (
             value(json!({
                 "status": "ok",
-                "snapshot": format!("- main:\n  - heading \"{document}\" [level=1]"),
+                "tree": {
+                    "r": "fragment",
+                    "c": [{
+                        "r": "main",
+                        "c": [{ "r": "heading", "n": document, "l": 1 }],
+                    }],
+                },
             })),
             Vec::new(),
         );

@@ -261,6 +261,9 @@ fn aria_snapshot_masks_typed_secret_canary_and_omits_cookies() {
     let mut canaries = Canaries::new(env.seed());
     let secret_value = canaries.plant(SecretKind::TypedPassword).value().to_owned();
     let cookie_canary = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let quote_secret = "p@ss'w0rd99_canary";
+    let colon_quote_secret = "my'secret: 12345_canary";
+    let multiline_secret = "  line1-secret\nline2\t  \u{00a0}\u{200b}token  ";
     let engine = real_collie_engine(RecordingGate::new());
 
     let mut base = Map::new();
@@ -271,14 +274,28 @@ fn aria_snapshot_masks_typed_secret_canary_and_omits_cookies() {
                 "site_token": {
                     "reference": "env:ARIA_SECRET_TOKEN",
                     "domains": [BOUND_DOMAIN]
+                },
+                "quote_secret": {
+                    "reference": "env:ARIA_QUOTE_SECRET",
+                    "domains": [BOUND_DOMAIN]
+                },
+                "colon_quote_secret": {
+                    "reference": "env:ARIA_COLON_QUOTE_SECRET",
+                    "domains": [BOUND_DOMAIN]
+                },
+                "multiline_secret": {
+                    "reference": "env:ARIA_MULTILINE_SECRET",
+                    "domains": [BOUND_DOMAIN]
                 }
             }
         }),
     );
-    let settings = proving_ground_settings(&proving_ground, base);
+    let mut settings_base = base;
+    settings_base.insert("timeout".to_owned(), json!({ "action": 500 }));
+    let settings = proving_ground_settings(&proving_ground, settings_base);
     let bound_url = proving_ground.url(BOUND_HOST, "/");
 
-    let (page_snap_bytes, locator_snap_bytes) = real_runtime().block_on(async {
+    let (page_snap_bytes, locator_snap_bytes, ambiguous_err_bytes) = real_runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut client = RealRpcClient::connect(&dialer, "rust").await;
@@ -318,17 +335,60 @@ fn aria_snapshot_masks_typed_secret_canary_and_omits_cookies() {
                     "page.evaluate",
                     &json!({
                         "page_id": page_id,
-                        "function": "() => { document.body.innerHTML = '<main><label for=\"token\">API Token</label><input id=\"token\" type=\"text\"></main>'; }"
+                        "function": "() => {
+                            document.body.innerHTML = `
+                                <main>
+                                    <label for=\"token\">API Token</label>
+                                    <input id=\"token\" type=\"text\">
+                                    <label for=\"q-in\">Quote In</label>
+                                    <input id=\"q-in\" type=\"text\">
+                                    <label for=\"cq-in\">Colon Quote In</label>
+                                    <input id=\"cq-in\" type=\"text\">
+                                    <label for=\"pem\">PEM Secret</label>
+                                    <textarea id=\"pem\"></textarea>
+                                    <h1 id=\"key-heading\"></h1>
+                                    <button id=\"secret-btn\">Go</button>
+                                    <button class=\"secret-dup\"></button>
+                                    <button class=\"secret-dup\">Other</button>
+                                </main>
+                            `;
+                        }"
                     }),
                 )
                 .await;
+            for (selector, secret_name) in [
+                ("#token", "site_token"),
+                ("#q-in", "quote_secret"),
+                ("#cq-in", "colon_quote_secret"),
+                ("#pem", "multiline_secret"),
+            ] {
+                client
+                    .call(
+                        "locator.fill",
+                        &json!({
+                            "locator": { "page_id": page_id, "selector": selector },
+                            "value": "",
+                            "secret": secret_name,
+                        }),
+                    )
+                    .await;
+            }
+            // Mirror the resolved secrets into a YAML-quoted heading key, an
+            // aria-label, and an ambiguous button whose secret straddles index 40.
             client
                 .call(
-                    "locator.fill",
+                    "page.evaluate",
                     &json!({
-                        "locator": { "page_id": page_id, "selector": "#token" },
-                        "value": "",
-                        "secret": "site_token",
+                        "page_id": page_id,
+                        "function": "() => {
+                            const tok = document.getElementById('token').value;
+                            const q = document.getElementById('q-in').value;
+                            const cq = document.getElementById('cq-in').value;
+                            document.getElementById('key-heading').textContent = 'API Key: ' + q;
+                            document.getElementById('secret-btn').setAttribute('aria-label', cq);
+                            document.querySelector('.secret-dup').textContent =
+                                '01234567890123456789012345678901234' + tok;
+                        }"
                     }),
                 )
                 .await;
@@ -338,17 +398,39 @@ fn aria_snapshot_masks_typed_secret_canary_and_omits_cookies() {
                 .await;
             let page_text = page_snap["snapshot"].as_str().unwrap();
             assert!(
-                page_text.contains("%site_token%"),
-                "page.aria_snapshot must mask the typed Secret canary as %site_token%:\n{page_text}"
+                page_text.contains("- textbox \"API Token\": \"%site_token%\""),
+                "page.aria_snapshot must quote masked %placeholder% scalar for valid YAML 1.2:\n{page_text}"
             );
             assert!(
-                !page_text.contains(&secret_value),
-                "page.aria_snapshot leaked the Secret canary!"
+                page_text.contains("- 'heading \"API Key: %quote_secret%\" [level=1]'"),
+                "page.aria_snapshot must mask single-quote secret inside YAML-quoted key:\n{page_text}"
             );
             assert!(
-                !page_text.contains(&cookie_canary),
-                "page.aria_snapshot leaked a Session cookie!"
+                page_text.contains("- button \"%colon_quote_secret%\""),
+                "page.aria_snapshot must mask colon+quote secret in aria-label:\n{page_text}"
             );
+            assert!(
+                page_text.contains("- textbox \"PEM Secret\": \"%multiline_secret%\""),
+                "page.aria_snapshot must mask multiline/whitespace/ZWSP secret in textarea:\n{page_text}"
+            );
+            for forbidden in [
+                secret_value.as_str(),
+                cookie_canary.as_str(),
+                quote_secret,
+                "p@ss",
+                "w0rd99",
+                colon_quote_secret,
+                "my'secret",
+                "12345_canary",
+                multiline_secret,
+                "line1-secret",
+                "line2",
+            ] {
+                assert!(
+                    !page_text.contains(forbidden),
+                    "page.aria_snapshot leaked `{forbidden}`:\n{page_text}"
+                );
+            }
 
             let locator_snap = client
                 .call(
@@ -358,12 +440,32 @@ fn aria_snapshot_masks_typed_secret_canary_and_omits_cookies() {
                 .await;
             let locator_text = locator_snap["snapshot"].as_str().unwrap();
             assert!(
-                locator_text.contains("%site_token%"),
-                "locator.aria_snapshot must mask the typed Secret canary as %site_token%:\n{locator_text}"
+                locator_text.contains("- textbox \"API Token\": \"%site_token%\""),
+                "locator.aria_snapshot must mask and YAML-quote the typed Secret canary:\n{locator_text}"
             );
             assert!(
                 !locator_text.contains(&secret_value),
                 "locator.aria_snapshot leaked the Secret canary!"
+            );
+
+            // Ambiguous locator with a secret straddling index 40 must mask
+            // before truncation so no unmaskable prefix leaks in target_not_unique.
+            let ambiguous = client
+                .ask(
+                    "locator.aria_snapshot",
+                    &json!({ "locator": { "page_id": page_id, "selector": ".secret-dup" } }),
+                )
+                .await;
+            assert_eq!(
+                ambiguous["error"]["data"]["code"],
+                json!("target_not_unique"),
+                "expected target_not_unique on .secret-dup: {ambiguous}"
+            );
+            let ambiguous_json = ambiguous.to_string();
+            let secret_prefix = &secret_value[..6];
+            assert!(
+                !ambiguous_json.contains(secret_prefix),
+                "target_not_unique leaked straddling secret prefix `{secret_prefix}`: {ambiguous_json}"
             );
 
             client
@@ -373,11 +475,18 @@ fn aria_snapshot_masks_typed_secret_canary_and_omits_cookies() {
             (
                 page_snap.to_string().into_bytes(),
                 locator_snap.to_string().into_bytes(),
+                ambiguous_json.into_bytes(),
             )
         };
         let mut deps = dependencies(env.home(), &cache, Clock::system());
         deps.environment
             .insert("ARIA_SECRET_TOKEN".into(), secret_value.clone().into());
+        deps.environment
+            .insert("ARIA_QUOTE_SECRET".into(), quote_secret.into());
+        deps.environment
+            .insert("ARIA_COLON_QUOTE_SECRET".into(), colon_quote_secret.into());
+        deps.environment
+            .insert("ARIA_MULTILINE_SECRET".into(), multiline_secret.into());
         let (ended, out) =
             tokio::join!(engine.run_attached(Network::InMemory(network), deps), driver);
         ended.unwrap();
@@ -393,6 +502,10 @@ fn aria_snapshot_masks_typed_secret_canary_and_omits_cookies() {
             Output::Read {
                 name: "locator_aria_snapshot",
                 bytes: &locator_snap_bytes,
+            },
+            Output::Read {
+                name: "locator_aria_snapshot_ambiguous",
+                bytes: &ambiguous_err_bytes,
             },
         ])
         .expect("canary scan succeeds");
@@ -556,6 +669,238 @@ fn aria_snapshot_does_not_scroll_virtualized_list() {
             read_scroll(program).await,
             before_mid,
             "locator.aria_snapshot must preserve non-zero scroll position"
+        );
+    });
+}
+
+/// Regression tests for shadow DOM flat-tree traversal (unslotted light DOM
+/// exclusion, closed-shadow `<slot>` ordering, hidden shadow host detection,
+/// closed-shadow host subtree + cross-boundary strictness), password input
+/// redaction under explicit `role="textbox"`, `contenteditable` textboxes, and
+/// `depth: 0` suppression of depth-1 property/text lines (#2464).
+#[test]
+fn aria_snapshot_shadow_dom_controls_and_depth_zero() {
+    let gate = RecordingGate::new();
+    let mut settings = Map::new();
+    settings.insert("timeout".to_owned(), json!({ "action": 500 }));
+    with_handler_page(&gate, settings, async |program| {
+        program.goto(CLEAN_UP_HOST, "/shadow").await;
+        let page = program.page.clone();
+
+        program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML = '';
+
+                        // 1. Open shadow host without <slot>: unslotted light-DOM child must not appear.
+                        const openNoSlot = document.createElement('div');
+                        openNoSlot.id = 'open-noslot';
+                        openNoSlot.innerHTML = '<button>Invisible open unslotted</button>';
+                        const openSr = openNoSlot.attachShadow({ mode: 'open' });
+                        openSr.innerHTML = '<button>Visible open shadow</button>';
+                        document.body.append(openNoSlot);
+
+                        // 2. Closed shadow host without <slot>: subtree must appear on host locator,
+                        //    unslotted light-DOM child must not appear.
+                        const closedNoSlot = document.createElement('div');
+                        closedNoSlot.id = 'closed-noslot';
+                        closedNoSlot.innerHTML = '<button>Invisible closed unslotted</button>';
+                        const closedSr = closedNoSlot.attachShadow({ mode: 'closed' });
+                        closedSr.innerHTML = '<button>Visible closed shadow</button>';
+                        document.body.append(closedNoSlot);
+
+                        // 3. Closed shadow host with <slot>: slotted light DOM must appear in slot order.
+                        const closedSlotted = document.createElement('div');
+                        closedSlotted.id = 'closed-slotted';
+                        closedSlotted.innerHTML = '<button>Slotted middle</button>';
+                        const closedSlotSr = closedSlotted.attachShadow({ mode: 'closed' });
+                        closedSlotSr.innerHTML = '<p>Before slot</p><slot></slot><p>After slot</p>';
+                        document.body.append(closedSlotted);
+
+                        // 4. Hidden shadow hosts (display:none, hidden, inert, aria-hidden) with direct ShadowRoot children.
+                        for (const [id, hide] of [
+                            ['hide-display', (el) => { el.style.display = 'none'; }],
+                            ['hide-attr', (el) => { el.hidden = true; }],
+                            ['hide-inert', (el) => { el.setAttribute('inert', ''); }],
+                            ['hide-aria', (el) => { el.setAttribute('aria-hidden', 'true'); }],
+                        ]) {
+                            const host = document.createElement('div');
+                            host.id = id;
+                            hide(host);
+                            const sr = host.attachShadow({ mode: id === 'hide-aria' ? 'closed' : 'open' });
+                            sr.innerHTML = `<button id=\"${id}-btn\">Hidden shadow btn</button>`;
+                            document.body.append(host);
+                        }
+
+                        // 5. <input type=\"password\" role=\"textbox\"> must not expose value.
+                        const pw = document.createElement('input');
+                        pw.id = 'pw-explicit';
+                        pw.type = 'password';
+                        pw.setAttribute('role', 'textbox');
+                        pw.setAttribute('aria-label', 'Secret password');
+                        pw.value = 'TopSecretPass123!';
+                        document.body.append(pw);
+
+                        // 6. Non-input role=\"textbox\" contenteditable must preserve text.
+                        const ce = document.createElement('div');
+                        ce.id = 'ce-box';
+                        ce.setAttribute('role', 'textbox');
+                        ce.setAttribute('contenteditable', 'true');
+                        ce.setAttribute('aria-label', 'Editor');
+                        ce.textContent = 'Hello contenteditable';
+                        document.body.append(ce);
+
+                        // 7. Cross-boundary strictness: 1 light match + 1 closed-shadow match.
+                        const lightDup = document.createElement('button');
+                        lightDup.className = 'cross-dup';
+                        lightDup.textContent = 'Light dup';
+                        document.body.append(lightDup);
+                        const dupHost = document.createElement('div');
+                        const dupSr = dupHost.attachShadow({ mode: 'closed' });
+                        dupSr.innerHTML = '<button class=\"cross-dup\">Closed dup</button>';
+                        document.body.append(dupHost);
+
+                        // 8. depth: 0 test elements (link with href, textbox with placeholder + value).
+                        const link = document.createElement('a');
+                        link.id = 'd0-link';
+                        link.href = 'https://example.test/manual';
+                        link.textContent = 'Manual';
+                        document.body.append(link);
+
+                        const email = document.createElement('input');
+                        email.id = 'd0-email';
+                        email.type = 'text';
+                        email.setAttribute('aria-label', 'Email');
+                        email.setAttribute('placeholder', 'you@example.test');
+                        email.value = 'alice@example.test';
+                        document.body.append(email);
+                    }"
+                }),
+            )
+            .await;
+
+        // 1. Open shadow host without <slot>.
+        let open_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": "#open-noslot" } }),
+            )
+            .await;
+        let open_text = open_snap["result"]["snapshot"].as_str().unwrap();
+        assert_eq!(open_text, "- button \"Visible open shadow\"");
+
+        // 2. Closed shadow host without <slot> (also proves host locator syncs closed subtree).
+        let closed_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": "#closed-noslot" } }),
+            )
+            .await;
+        let closed_text = closed_snap["result"]["snapshot"].as_str().unwrap();
+        assert_eq!(closed_text, "- button \"Visible closed shadow\"");
+
+        // 3. Closed shadow host with <slot>: exact flat-tree order, no duplicate.
+        let slotted_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": "#closed-slotted" } }),
+            )
+            .await;
+        let slotted_text = slotted_snap["result"]["snapshot"].as_str().unwrap();
+        assert_eq!(
+            slotted_text,
+            concat!(
+                "- paragraph: Before slot\n",
+                "- button \"Slotted middle\"\n",
+                "- paragraph: After slot"
+            )
+        );
+
+        // 4. Direct children of hidden open & closed shadow hosts render empty.
+        for btn_id in [
+            "#hide-display-btn",
+            "#hide-attr-btn",
+            "#hide-inert-btn",
+            "#hide-aria-btn",
+        ] {
+            let hidden_snap = program
+                .call(
+                    "locator.aria_snapshot",
+                    &json!({ "locator": { "page_id": page, "selector": btn_id } }),
+                )
+                .await;
+            assert_eq!(
+                hidden_snap["result"]["snapshot"].as_str(),
+                Some(""),
+                "direct child {btn_id} of hidden shadow host must render empty: {hidden_snap}"
+            );
+        }
+
+        // 5. <input type="password" role="textbox"> omits password value.
+        let pw_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": "#pw-explicit" } }),
+            )
+            .await;
+        let pw_text = pw_snap["result"]["snapshot"].as_str().unwrap();
+        assert_eq!(pw_text, "- textbox \"Secret password\"");
+        assert!(!pw_text.contains("TopSecretPass123!"));
+
+        // 6. <div role="textbox" contenteditable="true"> preserves text.
+        let ce_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": "#ce-box" } }),
+            )
+            .await;
+        assert_eq!(
+            ce_snap["result"]["snapshot"].as_str(),
+            Some("- textbox \"Editor\": Hello contenteditable")
+        );
+
+        // 7. Cross-boundary strictness: 1 light match + 1 closed-shadow match -> target_not_unique.
+        let cross_dup = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": { "page_id": page, "selector": ".cross-dup" } }),
+            )
+            .await;
+        assert_eq!(
+            cross_dup["error"]["data"]["code"],
+            json!("target_not_unique"),
+            "1 light + 1 closed-shadow match must raise target_not_unique: {cross_dup}"
+        );
+
+        // 8. depth: 0 suppresses depth-1 /url, /placeholder, and - text lines.
+        let d0_link = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#d0-link" },
+                    "depth": 0
+                }),
+            )
+            .await;
+        assert_eq!(
+            d0_link["result"]["snapshot"].as_str(),
+            Some("- link \"Manual\"")
+        );
+
+        let d0_email = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#d0-email" },
+                    "depth": 0
+                }),
+            )
+            .await;
+        assert_eq!(
+            d0_email["result"]["snapshot"].as_str(),
+            Some("- textbox \"Email\": alice@example.test")
         );
     });
 }

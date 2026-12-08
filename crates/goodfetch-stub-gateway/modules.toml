@@ -1,8 +1,9 @@
 # Which of goodfetch-stub-gateway's top-level modules may import which
 # (ADR 0126).
 [modules]
+cookie_replay = []
 engines = ["sync"]
 index = ["engines"]
-relay = ["engines", "index", "sync"]
+relay = ["cookie_replay", "engines", "index", "sync"]
 site = ["relay"]
 sync = []

@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -34,8 +35,12 @@ use goodfetch_protocol::connection::{
     PROTOCOL_VERSION_UNSUPPORTED,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::identity::IDENTITY_IMPORT;
+use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_CLOSE, SESSION_SAVE_IDENTITY};
+use goodfetch_protocol::page::storage::SESSION_ADD_COOKIES;
 use goodfetch_protocol::routing::{RunStart, Starter, Target, product_for_run};
-use goodfetch_protocol::run::{RUN_LIST, RUN_START};
+use goodfetch_protocol::run::{RUN_LIST, RUN_START, RUN_STOP};
+use goodfetch_protocol::settings::SETTING_LOCKED;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -43,6 +48,10 @@ use tokio::sync::{OnceCell, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::cookie_replay::{
+    CookieReplayPolicy, PolicyRefusal, extract_domains_from_state_file_text,
+    state_file_path_from_params,
+};
 use crate::engines::{Engine, Engines, Line, Relayed, version};
 use crate::index::RunIndex;
 use crate::sync::AsyncMutex as Mutex;
@@ -71,19 +80,86 @@ pub(crate) struct Gateway {
     token: String,
     /// The gateway process, as its `hello` names it.
     instance: EngineInstance,
+    /// Cloud Operator cookie-replay boundary and revoked-domain kill switch.
+    policy: Mutex<CookieReplayPolicy>,
+    /// Optional JSONL Cloud Audit log file path.
+    audit_log: Option<PathBuf>,
+    /// Task owner for blocking filesystem work (audit appends, `state_file` inspection).
+    owner: Arc<TaskOwner>,
 }
 
 impl Gateway {
     /// A gateway over `engines`, signing programs in with `token`, its
-    /// instance drawn from `entropy`.
-    pub(crate) fn new(engines: Engines, token: String, entropy: &mut Entropy) -> Self {
+    /// instance drawn from `entropy`, enforcing `policy`.
+    pub(crate) fn new(
+        engines: Engines,
+        token: String,
+        entropy: &mut Entropy,
+        policy: CookieReplayPolicy,
+        audit_log: Option<PathBuf>,
+        owner: Arc<TaskOwner>,
+    ) -> Self {
         Self {
             engines,
             index: Mutex::default(),
             defaults: Default::default(),
             token,
             instance: EngineInstance::new(format!("stub-gateway-{:016x}", entropy.next_u64())),
+            policy: Mutex::new(policy),
+            audit_log,
+            owner,
         }
+    }
+
+    /// The gateway's configured sign-in token.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Adds `domain` to Goodfetch Cloud's revoked-domain kill switch,
+    /// immediately terminates active Cloud virtual-browser authenticated
+    /// Sessions and Runs targeting it, and records the revocation in the Cloud
+    /// Audit log (ADRs 0056 and 0150; ticket #4599).
+    ///
+    /// # Errors
+    ///
+    /// When `domain` is empty or invalid.
+    pub(crate) async fn revoke_domain(&self, domain: &str, reason: &str) -> Result<Value, String> {
+        let impact = self.policy.lock().await.revoke_domain(domain, reason)?;
+        let mut closed_sessions = Vec::new();
+        for (session_id, run_id) in &impact.sessions {
+            let engine = self.index.lock().await.owner(run_id);
+            if let Some(engine) = engine {
+                let _ = engine
+                    .call(SESSION_CLOSE.name, json!({ "session_id": session_id }))
+                    .await;
+            }
+            closed_sessions.push(session_id.clone());
+        }
+        let mut stopped_runs = Vec::new();
+        for run_id in &impact.runs {
+            let engine = self.index.lock().await.owner(run_id);
+            if let Some(engine) = engine {
+                let _ = engine
+                    .call(RUN_STOP.name, json!({ "run_id": run_id }))
+                    .await;
+            }
+            stopped_runs.push(run_id.clone());
+        }
+        let audit_entry = json!({
+            "event": "cloud_domain_revoked",
+            "domain": impact.domain,
+            "reason": impact.reason,
+            "terminated_sessions": closed_sessions,
+            "terminated_runs": stopped_runs,
+        });
+        self.record_audit(&audit_entry).await;
+        Ok(json!({
+            "domain": impact.domain,
+            "revoked": true,
+            "terminated_sessions": closed_sessions,
+            "terminated_runs": stopped_runs,
+        }))
     }
 
     /// Kills its engines, and returns once each has exited and been reaped.
@@ -146,6 +222,27 @@ impl Gateway {
                 (Some(CANCEL), _) => {
                     for link in links.values() {
                         let _ = link.send(&text).await;
+                    }
+                }
+                (Some(method), Some(id)) if is_cookie_replay_guarded(method) => {
+                    if let Err(error) = self
+                        .guarded_call(
+                            method,
+                            &request["params"],
+                            &id,
+                            client,
+                            &mut links,
+                            &outgoing,
+                        )
+                        .await
+                    {
+                        let _ = outgoing
+                            .send(failure(
+                                &id,
+                                ProtocolFailure::InternalError,
+                                &error.to_string(),
+                            ))
+                            .await;
                     }
                 }
                 (_, id) => {
@@ -264,22 +361,178 @@ impl Gateway {
         links: &mut BTreeMap<u64, Line>,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
-        let named = named_run(&request["params"]);
-        let owning = match named {
+        let engine = self.engine_for_params(&request["params"], client).await?;
+        let link = link_for(&engine, client, links, outgoing).await?;
+        link.send(text).await
+    }
+
+    /// Resolves the owning engine for `params` (by `run_id`, `run`, or tracked
+    /// `session_id`), falling back to the default engine for `client.needs`.
+    async fn engine_for_params(&self, params: &Value, client: Client) -> io::Result<Arc<Engine>> {
+        let named = match named_run(params) {
+            Some(run_id) => Some(run_id.to_owned()),
+            None => match params["session_id"].as_str() {
+                Some(session_id) => self
+                    .policy
+                    .lock()
+                    .await
+                    .run_of_session(session_id)
+                    .map(ToOwned::to_owned),
+                None => None,
+            },
+        };
+        let owning = match named.as_deref() {
             Some(run_id) => self.index.lock().await.owner(run_id),
             None => None,
         };
-        let engine = match owning {
-            Some(engine) => engine,
-            None => self.default_engine(client.needs).await?,
-        };
-        let link = match links.entry(engine.number()) {
-            Entry::Occupied(link) => link.into_mut(),
-            Entry::Vacant(slot) => {
-                slot.insert(engine.link(client.relayed, outgoing.clone()).await?)
+        match owning {
+            Some(engine) => Ok(engine),
+            None => self.default_engine(client.needs).await,
+        }
+    }
+
+    /// Evaluates Goodfetch Cloud's cookie-replay policy before forwarding
+    /// session/identity operations, updates active Session/Saved-identity
+    /// tracking upon success, and returns the exact engine reply to `outgoing`.
+    async fn guarded_call(
+        &self,
+        method: &str,
+        params: &Value,
+        id: &Value,
+        client: Client,
+        links: &mut BTreeMap<u64, Line>,
+        outgoing: &mpsc::Sender<String>,
+    ) -> io::Result<()> {
+        let state_file_domains = self.read_state_file_domains(method, params).await;
+        let run_id_for_audit = named_run(params).map(ToOwned::to_owned);
+        let outcome = {
+            let policy = self.policy.lock().await;
+            match method {
+                m if m == RUN_NEW_SESSION.name => {
+                    let run_id = params["run_id"].as_str().unwrap_or_default();
+                    policy
+                        .check_new_session(run_id, params, state_file_domains.as_deref())
+                        .map(|domains| GuardAction::NewSession {
+                            run_id: run_id.to_owned(),
+                            domains,
+                        })
+                }
+                m if m == IDENTITY_IMPORT.name => policy
+                    .check_identity_import(params, state_file_domains.as_deref())
+                    .map(|(name, domains)| GuardAction::SavedIdentity { name, domains }),
+                m if m == SESSION_ADD_COOKIES.name => {
+                    let session_id = params["session_id"].as_str().unwrap_or_default();
+                    policy.check_add_cookies(session_id, params).map(|domains| {
+                        GuardAction::AddCookies {
+                            session_id: session_id.to_owned(),
+                            domains,
+                        }
+                    })
+                }
+                m if m == SESSION_SAVE_IDENTITY.name => {
+                    let session_id = params["session_id"].as_str().unwrap_or_default();
+                    policy
+                        .check_save_identity(session_id, params)
+                        .map(|(name, domains)| GuardAction::SavedIdentity { name, domains })
+                }
+                m if m == SESSION_CLOSE.name => Ok(GuardAction::CloseSession {
+                    session_id: params["session_id"].as_str().unwrap_or_default().to_owned(),
+                }),
+                _ => Ok(GuardAction::None),
             }
         };
-        link.send(text).await
+
+        let action = match outcome {
+            Ok(action) => action,
+            Err(policy_refusal) => {
+                self.record_audit(&policy_refusal.audit_entry(method, run_id_for_audit.as_deref()))
+                    .await;
+                let _ = outgoing
+                    .send(refusal(
+                        id,
+                        &SETTING_LOCKED,
+                        policy_refusal.message(),
+                        &policy_refusal.details(),
+                    ))
+                    .await;
+                return Ok(());
+            }
+        };
+
+        let engine = self.engine_for_params(params, client).await?;
+        let link = link_for(&engine, client, links, outgoing).await?;
+        let answered = link.call(method, params.clone()).await?;
+        if answered.get("result").is_some() {
+            let mut policy = self.policy.lock().await;
+            match action {
+                GuardAction::NewSession { run_id, domains } => {
+                    if let Some(session_id) = answered["result"]["session_id"].as_str() {
+                        policy.record_session(session_id.to_owned(), run_id, domains);
+                    }
+                }
+                GuardAction::SavedIdentity { name, domains } => {
+                    policy.record_saved_identity(name, domains);
+                }
+                GuardAction::AddCookies {
+                    session_id,
+                    domains,
+                } => {
+                    policy.record_session_domains(&session_id, domains);
+                }
+                GuardAction::CloseSession { session_id } => {
+                    policy.remove_session(&session_id);
+                }
+                GuardAction::None => {}
+            }
+        }
+        let _ = outgoing.send(replied(Ok(answered), id)).await;
+        Ok(())
+    }
+
+    async fn read_state_file_domains(&self, method: &str, params: &Value) -> Option<Vec<String>> {
+        let path = state_file_path_from_params(method, params)?;
+        let text = self
+            .owner
+            .blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "it runs on the tasks module's blocking policy"
+                )]
+                std::fs::read_to_string(path).ok()
+            })
+            .await?;
+        extract_domains_from_state_file_text(&text)
+    }
+
+    async fn record_audit(&self, entry: &Value) {
+        tracing::warn!(audit = %entry, "cloud cookie-replay audit");
+        let Some(path) = self.audit_log.clone() else {
+            return;
+        };
+        let line = format!("{entry}\n");
+        self.owner
+            .blocking(move || {
+                use std::io::Write as _;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "it runs on the tasks module's blocking policy"
+                )]
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "it runs on the tasks module's blocking policy"
+                )]
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = file.write_all(line.as_bytes());
+                }
+            })
+            .await;
     }
 
     /// The engine of `product` that answers what names no run, started the
@@ -299,6 +552,20 @@ impl Gateway {
     /// or else on a new engine of the Product the routing rule picks.
     async fn start(&self, method: &str, params: Value, client: Client) -> io::Result<Value> {
         let named = params["run_id"].as_str().map(ToOwned::to_owned);
+        let state_file_domains = self.read_state_file_domains(method, &params).await;
+        let tracked = match self
+            .policy
+            .lock()
+            .await
+            .check_start(&params, state_file_domains.as_deref())
+        {
+            Ok(tracked) => tracked,
+            Err(policy_refusal) => {
+                self.record_audit(&policy_refusal.audit_entry(method, named.as_deref()))
+                    .await;
+                return Ok(policy_refusal_value(&policy_refusal));
+            }
+        };
         let slot = match &named {
             Some(run_id) => Some(self.index.lock().await.reserve(run_id)),
             None => None,
@@ -331,6 +598,7 @@ impl Gateway {
             .as_ref()
             .ok()
             .and_then(|(engine, answered)| Some((engine, answered["result"]["run_id"].as_str()?)));
+        let started_run_id = started.map(|(_, run_id)| run_id.to_owned());
         match (started, &named, &slot) {
             (Some((engine, run_id)), _, _) => {
                 index.insert(run_id, engine);
@@ -340,6 +608,9 @@ impl Gateway {
             (None, _, _) => {}
         }
         drop(index);
+        if let Some(run_id) = started_run_id {
+            self.policy.lock().await.record_run(run_id, tracked);
+        }
         answered.map(|(_, answered)| answered)
     }
 
@@ -365,6 +636,59 @@ impl Gateway {
         }
         Ok(json!({"jsonrpc": "2.0", "result": {"runs": rows}}))
     }
+}
+
+/// Methods whose params are checked by Goodfetch Cloud's cookie-replay boundary
+/// before forwarding.
+fn is_cookie_replay_guarded(method: &str) -> bool {
+    method == RUN_NEW_SESSION.name
+        || method == IDENTITY_IMPORT.name
+        || method == SESSION_ADD_COOKIES.name
+        || method == SESSION_SAVE_IDENTITY.name
+        || method == SESSION_CLOSE.name
+}
+
+enum GuardAction {
+    NewSession {
+        run_id: String,
+        domains: Vec<String>,
+    },
+    SavedIdentity {
+        name: String,
+        domains: Vec<String>,
+    },
+    AddCookies {
+        session_id: String,
+        domains: Vec<String>,
+    },
+    CloseSession {
+        session_id: String,
+    },
+    None,
+}
+
+async fn link_for<'a>(
+    engine: &Arc<Engine>,
+    client: Client,
+    links: &'a mut BTreeMap<u64, Line>,
+    outgoing: &mpsc::Sender<String>,
+) -> io::Result<&'a mut Line> {
+    match links.entry(engine.number()) {
+        Entry::Occupied(link) => Ok(link.into_mut()),
+        Entry::Vacant(slot) => {
+            Ok(slot.insert(engine.link(client.relayed, outgoing.clone()).await?))
+        }
+    }
+}
+
+fn policy_refusal_value(policy_refusal: &PolicyRefusal) -> Value {
+    let error = CallError::new(
+        &SETTING_LOCKED,
+        policy_refusal.message(),
+        &policy_refusal.details(),
+    )
+    .to_error_object();
+    json!({"jsonrpc": "2.0", "id": Value::Null, "error": error})
 }
 
 /// What the gateway keeps of a Client's `hello`.

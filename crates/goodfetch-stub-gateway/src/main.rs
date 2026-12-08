@@ -16,6 +16,7 @@
 //! once each has been reaped, or until it is killed, when its engines die
 //! with it.
 
+mod cookie_replay;
 mod engines;
 mod index;
 mod relay;
@@ -32,6 +33,7 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport;
 
+use crate::cookie_replay::CookieReplayPolicy;
 use crate::engines::{Engines, Executables};
 use crate::relay::Gateway;
 use crate::site::Site;
@@ -57,6 +59,16 @@ struct Arguments {
     /// Where to write the gateway's address once it serves.
     #[arg(long)]
     ready: PathBuf,
+    /// Optional JSON file configuring Cloud Operator cookie-replay policy
+    /// (verified domains, written target-operator authorizations, initial
+    /// revoked domains, and Cloud Saved identity domain bindings; ADRs 0056
+    /// and 0150). Defaults to default-deny when omitted.
+    #[arg(long)]
+    cookie_replay_policy: Option<PathBuf>,
+    /// Optional JSONL file path where the gateway appends Cloud Audit log
+    /// entries for cookie-replay refusals and domain revocations.
+    #[arg(long)]
+    audit_log: Option<PathBuf>,
 }
 
 #[expect(
@@ -119,7 +131,31 @@ async fn serve(arguments: Arguments, environment: Vec<(OsString, OsString)>) -> 
         Arc::clone(&owner),
     )
     .map_err(|error| format!("preparing the engines: {error}"))?;
-    let gateway = Arc::new(Gateway::new(engines, token, &mut entropy));
+    let policy = match arguments.cookie_replay_policy {
+        Some(policy_file) => {
+            let text = owner
+                .blocking(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "it runs on the tasks module's blocking policy"
+                    )]
+                    std::fs::read_to_string(policy_file)
+                })
+                .await
+                .map_err(|error| format!("reading the cookie-replay policy file: {error}"))?;
+            CookieReplayPolicy::from_json_str(&text)
+                .map_err(|error| format!("parsing the cookie-replay policy file: {error}"))?
+        }
+        None => CookieReplayPolicy::default_deny(),
+    };
+    let gateway = Arc::new(Gateway::new(
+        engines,
+        token,
+        &mut entropy,
+        policy,
+        arguments.audit_log,
+        Arc::clone(&owner),
+    ));
     let site = Site::new(Arc::clone(&gateway), &listener)
         .map_err(|error| format!("reading the listener's address: {error}"))?;
     let ready = serde_json::json!({ "address": site.address() });

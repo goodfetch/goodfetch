@@ -48,16 +48,36 @@ impl Gateway {
     /// Starts the gateway on port 0 with this commit's executables, once
     /// it reports its address.
     pub(crate) fn start(env: &TestEnv) -> Self {
-        Self::launch(env, true)
+        Self::launch(env, true, None, None)
+    }
+
+    /// Starts the gateway with an explicit Cloud cookie-replay policy JSON
+    /// document and Cloud Audit log path (ADRs 0056 and 0150; ticket #4599).
+    pub(crate) fn start_with_policy(
+        env: &TestEnv,
+        policy: Option<&Value>,
+        audit_log: &Path,
+    ) -> Self {
+        let policy_path = policy.map(|document| {
+            let path = env.folder().join("cookie-replay-policy.json");
+            std::fs::write(&path, document.to_string()).unwrap();
+            path
+        });
+        Self::launch(env, true, policy_path.as_deref(), Some(audit_log))
     }
 
     /// The same, given no Foxhound executable, so it runs Collie's engine
     /// alone.
     pub(crate) fn start_without_foxhound(env: &TestEnv) -> Self {
-        Self::launch(env, false)
+        Self::launch(env, false, None, None)
     }
 
-    fn launch(env: &TestEnv, foxhound: bool) -> Self {
+    fn launch(
+        env: &TestEnv,
+        foxhound: bool,
+        cookie_replay_policy: Option<&Path>,
+        audit_log: Option<&Path>,
+    ) -> Self {
         let tools = tools().unwrap();
         let token_file = env.folder().join("token");
         std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
@@ -74,6 +94,12 @@ impl Gateway {
             .arg(&ready);
         if foxhound {
             command.arg("--foxhound").arg(tools.foxhound.unwrap());
+        }
+        if let Some(policy) = cookie_replay_policy {
+            command.arg("--cookie-replay-policy").arg(policy);
+        }
+        if let Some(audit) = audit_log {
+            command.arg("--audit-log").arg(audit);
         }
         let process = env.spawn(&mut command).unwrap();
         let reported = wait_for(&ready);
@@ -98,7 +124,7 @@ impl Gateway {
 
     /// The Connection of a program that needs `needs`, signed in, after
     /// its `hello`.
-    fn connection(&self, needs: &str) -> Connection {
+    pub(crate) fn connection(&self, needs: &str) -> Connection {
         let mut connection = Connection {
             socket: self.socket(),
             next: 0,
@@ -128,7 +154,7 @@ impl Drop for Gateway {
 }
 
 /// A program's Connection to the gateway.
-struct Connection {
+pub(crate) struct Connection {
     socket: WebSocket<TcpStream>,
     next: u64,
 }
@@ -136,7 +162,7 @@ struct Connection {
 impl Connection {
     /// The reply to a request of `method` with `params`, skipping
     /// notifications.
-    fn call(&mut self, method: &str, params: &Value) -> Value {
+    pub(crate) fn call(&mut self, method: &str, params: &Value) -> Value {
         let id = self.send(method, params);
         self.reply(id)
     }
@@ -175,7 +201,7 @@ impl Connection {
     }
 
     /// The Run ID of a run the program starts with `method` and `params`.
-    fn start(&mut self, method: &str, params: &Value) -> String {
+    pub(crate) fn start(&mut self, method: &str, params: &Value) -> String {
         let started = self.call(method, params);
         started["result"]["run_id"]
             .as_str()

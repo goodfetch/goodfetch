@@ -23,7 +23,7 @@ use goodfetch_protocol::result_document::{
     CapabilityResult, CaseOutcome, LoadedDocument, Outcome, ResultDocument, read,
 };
 use goodfetch_test_support::{
-    ProvingGround as LocalProvingGround, RESULT_DOCUMENTS_VARIABLE, TestEnv, Variables,
+    ProvingGround as LocalProvingGround, RESULT_DOCUMENTS_VARIABLE, TestEnv, Variables, tools,
 };
 use rstest::rstest;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -278,4 +278,449 @@ fn a_gateway_that_runs_no_foxhound_engine_refuses_a_foxhound_client_at_hello() {
         (&json!("not_in_product"), &json!("foxhound")),
         "{answer}"
     );
+}
+
+fn read_audit_entries(path: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("audit entry is valid JSON"))
+        .collect()
+}
+
+fn assert_cookie_replay_refused(reply: &Value, expected_reason: &str, expected_domain: &str) {
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("setting_locked"),
+        "expected typed policy refusal `setting_locked`, got: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["limit"]["key"],
+        json!("cloud.cookie_replay_policy"),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["limit"]["value"]["reason"],
+        json!(expected_reason),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["limit"]["value"]["domain"],
+        json!(expected_domain),
+        "{reply}"
+    );
+}
+
+fn write_storage_state(path: &Path, domains: &[&str]) {
+    let cookies: Vec<Value> = domains
+        .iter()
+        .enumerate()
+        .map(|(index, domain)| {
+            json!({
+                "name": format!("sid{index}"),
+                "value": "secret",
+                "domain": format!(".{domain}"),
+                "path": "/",
+                "httpOnly": true,
+                "secure": true,
+                "sameSite": "Lax",
+            })
+        })
+        .collect();
+    std::fs::write(
+        path,
+        json!({ "cookies": cookies, "origins": [] }).to_string(),
+    )
+    .unwrap();
+}
+
+fn start_with_source(source: &Value) -> Value {
+    json!({ "settings": { "session": { "source": source } } })
+}
+
+/// Ticket #4599 AC 1 & AC 6: A Cloud virtual-browser Run attempting to import,
+/// store, or replay `storageState`, cookies, a Cloud Saved identity, or a
+/// session export bundle against an unverified third-party domain is refused
+/// before Session start with a typed policy error and an Audit log entry.
+#[test]
+fn cloud_virtual_browser_refuses_unverified_cookie_replay_before_session_start_with_audit_log() {
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit.jsonl");
+    let storage_state = env.folder().join("thirdparty-state.json");
+    write_storage_state(&storage_state, &["thirdparty.example"]);
+    let policy = json!({
+        "verified_domains": ["verified.example"],
+        "authorized_domains": ["authorized.example"],
+        "saved_identity_domains": { "thirdparty-login": ["thirdparty.example"] },
+    });
+    let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
+    let mut client = gateway.connection("collie");
+
+    let unverified_starts = [
+        (
+            json!({ "kind": "cookie_header", "header": "sid=abc", "domain": "thirdparty.example" }),
+            "thirdparty.example",
+        ),
+        (
+            json!({ "kind": "state_file", "path": storage_state.to_string_lossy(), "format": "storage_state" }),
+            "thirdparty.example",
+        ),
+        (
+            json!({
+                "kind": "state_file",
+                "path": env.folder().join("bundle.age").to_string_lossy(),
+                "format": "session_export",
+                "key": "env:EXPORT_KEY",
+            }),
+            "<undeclared>",
+        ),
+        (
+            json!({ "kind": "saved_identity", "name": "thirdparty-login" }),
+            "thirdparty.example",
+        ),
+    ];
+    for (source, expected_domain) in unverified_starts {
+        let reply = client.call("run.start", &start_with_source(&source));
+        assert_cookie_replay_refused(&reply, "domain_unverified", expected_domain);
+    }
+
+    let import_refused = client.call(
+        "identity.import",
+        &json!({
+            "name": "thirdparty-import",
+            "source": { "kind": "cookie_header", "header": "sid=abc", "domain": "thirdparty.example" },
+        }),
+    );
+    assert_cookie_replay_refused(&import_refused, "domain_unverified", "thirdparty.example");
+
+    let listed = client.call("run.list", &json!({}));
+    assert_eq!(listed["result"]["runs"], json!([]), "{listed}");
+
+    let run_id = client.start("run.start", &json!({}));
+    let session_refused = client.call(
+        "run.new_session",
+        &json!({
+            "run_id": run_id,
+            "source": { "kind": "cookie_header", "header": "sid=abc", "domain": "thirdparty.example" },
+        }),
+    );
+    assert_cookie_replay_refused(&session_refused, "domain_unverified", "thirdparty.example");
+
+    let entries = read_audit_entries(&audit_log);
+    assert_eq!(entries.len(), 6, "expected 6 audit entries: {entries:?}");
+    assert!(
+        entries.iter().all(
+            |entry| entry["event"] == json!("cloud_cookie_replay_refused")
+                && entry["reason"] == json!("domain_unverified")
+        ),
+        "{entries:?}"
+    );
+}
+
+/// Ticket #4599 AC 2 & AC 6: A Cloud virtual-browser Run targeting a domain
+/// with verified Tenant ownership or recorded written target-operator
+/// authorization is admitted under the Tenant's Cloud Operator policy.
+#[test]
+fn cloud_virtual_browser_admits_verified_and_authorized_domains() {
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit.jsonl");
+    let authorized_state = env.folder().join("authorized-state.json");
+    write_storage_state(&authorized_state, &["authorized.example"]);
+    let smuggled_state = env.folder().join("smuggled-state.json");
+    write_storage_state(&smuggled_state, &["verified.example", "thirdparty.example"]);
+
+    let policy = json!({
+        "verified_domains": ["verified.example"],
+        "authorized_domains": ["authorized.example"],
+        "saved_identity_domains": { "owned-identity": ["verified.example"] },
+    });
+    let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
+    let mut client = gateway.connection("collie");
+
+    let verified_run = client.start(
+        "run.start",
+        &start_with_source(&json!({
+            "kind": "cookie_header",
+            "header": "sid=owned",
+            "domain": "app.verified.example",
+        })),
+    );
+    assert_ne!(verified_run, "");
+
+    let authorized_run = client.start(
+        "run.start",
+        &start_with_source(&json!({
+            "kind": "state_file",
+            "path": authorized_state.to_string_lossy(),
+            "format": "storage_state",
+            "domains": ["authorized.example"],
+        })),
+    );
+    assert_ne!(authorized_run, "");
+
+    let saved_run = client.start(
+        "run.start",
+        &start_with_source(&json!({ "kind": "saved_identity", "name": "owned-identity" })),
+    );
+    assert_ne!(saved_run, "");
+
+    let smuggled = client.call(
+        "run.start",
+        &start_with_source(&json!({
+            "kind": "state_file",
+            "path": smuggled_state.to_string_lossy(),
+            "format": "storage_state",
+            "domains": ["verified.example"],
+        })),
+    );
+    assert_cookie_replay_refused(&smuggled, "domain_unverified", "thirdparty.example");
+}
+
+/// Ticket #4599 AC 3 & AC 6: A Cloud Run executing through the customer's own
+/// local Browser host (`browser.host.mode = "personal"`) is admitted without
+/// domain-ownership verification and without uploading cookies into Cloud
+/// virtual-browser state.
+#[test]
+fn cloud_run_through_personal_browser_host_is_admitted_without_uploading_cookies() {
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit.jsonl");
+    // Default-deny policy: zero verified or authorized domains.
+    let gateway = Gateway::start_with_policy(&env, None, &audit_log);
+    let mut client = gateway.connection("collie");
+
+    let personal_run = client.start(
+        "run.start",
+        &json!({
+            "settings": {
+                "browser": {
+                    "host": {
+                        "address": "127.0.0.1:9444",
+                        "token": "env:BROWSER_HOST_TOKEN",
+                        "mode": "personal",
+                    }
+                },
+                "session": {
+                    "source": {
+                        "kind": "running_browser",
+                        "browser": "chrome",
+                        "domains": ["thirdparty.example"],
+                    }
+                }
+            }
+        }),
+    );
+    assert_ne!(personal_run, "");
+
+    // Contrast: an operator-hosted Cloud Browser host (`mode = "hosted"`) is
+    // still a Cloud virtual browser and is refused on unverified domains.
+    let hosted_refused = client.call(
+        "run.start",
+        &json!({
+            "settings": {
+                "browser": {
+                    "host": {
+                        "address": "127.0.0.1:9444",
+                        "token": "env:BROWSER_HOST_TOKEN",
+                        "mode": "hosted",
+                    }
+                },
+                "session": {
+                    "source": {
+                        "kind": "running_browser",
+                        "browser": "chrome",
+                        "domains": ["thirdparty.example"],
+                    }
+                }
+            }
+        }),
+    );
+    assert_cookie_replay_refused(&hosted_refused, "domain_unverified", "thirdparty.example");
+}
+
+/// Ticket #4599 AC 4 & AC 6: Adding a domain to Goodfetch Cloud's
+/// revoked-domain kill switch immediately refuses new Cloud virtual-browser
+/// authenticated Runs for that domain, terminates active Cloud authenticated
+/// Sessions/Runs targeting it, and records both the revocation and each refusal
+/// in the Cloud Audit log.
+#[test]
+fn revoked_domain_kill_switch_refuses_new_runs_terminates_active_sessions_and_audits() {
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit.jsonl");
+    let policy = json!({
+        "verified_domains": ["verified.example"],
+    });
+    let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
+    let mut client = gateway.connection("collie");
+
+    let active_run = client.start(
+        "run.start",
+        &json!({
+            "settings": {
+                "session": {
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": "sid=active",
+                        "domain": "verified.example",
+                    }
+                }
+            }
+        }),
+    );
+
+    // Unauthenticated revocation attempt is rejected with 401.
+    let unauth_status = ureq::post(format!("{}/admin/revoked-domains", gateway.address))
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_json(json!({ "domain": "verified.example" }))
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(unauth_status, 401);
+
+    // Authorized operator triggers the kill switch.
+    let mut response = ureq::post(format!("{}/admin/revoked-domains", gateway.address))
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send_json(json!({
+            "domain": "verified.example",
+            "reason": "target operator revocation",
+        }))
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let revoked_body: Value =
+        serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(revoked_body["domain"], json!("verified.example"));
+    assert_eq!(revoked_body["revoked"], json!(true));
+    assert_eq!(revoked_body["terminated_runs"], json!([active_run]));
+
+    // New Cloud virtual-browser authenticated Runs targeting the revoked domain
+    // (or any subdomain) are immediately refused.
+    let new_root = client.call(
+        "run.start",
+        &json!({
+            "settings": {
+                "session": {
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": "sid=new",
+                        "domain": "verified.example",
+                    }
+                }
+            }
+        }),
+    );
+    assert_cookie_replay_refused(&new_root, "domain_revoked", "verified.example");
+
+    let new_sub = client.call(
+        "run.start",
+        &json!({
+            "settings": {
+                "session": {
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": "sid=new-sub",
+                        "domain": "shop.verified.example",
+                    }
+                }
+            }
+        }),
+    );
+    assert_cookie_replay_refused(&new_sub, "domain_revoked", "shop.verified.example");
+
+    // Active run was stopped immediately on the engine: opening a Session on it
+    // fails with `run_ended` (not admitted).
+    let after_revoke = client.call("run.new_session", &json!({ "run_id": active_run }));
+    assert!(
+        after_revoke.get("error").is_some(),
+        "expected terminated run to refuse new sessions, got: {after_revoke}"
+    );
+
+    // Cloud Audit log records both the revocation and each refusal.
+    let entries = read_audit_entries(&audit_log);
+    assert!(
+        entries.iter().any(|entry| {
+            entry["event"] == json!("cloud_domain_revoked")
+                && entry["domain"] == json!("verified.example")
+                && entry["reason"] == json!("target operator revocation")
+        }),
+        "missing revocation audit entry: {entries:?}"
+    );
+    let revocation_refusals = entries
+        .iter()
+        .filter(|entry| {
+            entry["event"] == json!("cloud_cookie_replay_refused")
+                && entry["reason"] == json!("domain_revoked")
+        })
+        .count();
+    assert_eq!(revocation_refusals, 2, "{entries:?}");
+}
+
+/// Ticket #4599 AC 5: Open-source Collie and Foxhound executables carry no
+/// Cloud-only restrictions on local Saved identities, `session.source` imports,
+/// or user-owned session export bundles (ADRs 0001, 0018, and 0096).
+#[test]
+fn open_source_collie_engine_has_no_cloud_cookie_replay_restrictions() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::Stdio;
+
+    let env = TestEnv::new();
+    let collie = tools().unwrap().collie.unwrap();
+    let mut command = env.process_command(&collie);
+    command
+        .arg("attached-engine")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = env.spawn(&mut command).unwrap();
+    let mut stdin = child.child().stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.child().stdout.take().unwrap());
+
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            stdout.read_line(&mut line).unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == json!(id) {
+                return msg;
+            }
+        }
+    };
+
+    let hello = rpc(
+        1,
+        "hello",
+        json!({
+            "protocol_version": PROTOCOL_VERSION.to_string(),
+            "surface": "rust",
+            "needs": "collie",
+            "product_version": VERSION,
+        }),
+    );
+    assert_eq!(hello["result"]["product"], json!("collie"), "{hello}");
+
+    let started = rpc(
+        2,
+        "run.start",
+        json!({
+            "settings": {
+                "session": {
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": "sid=local",
+                        "domain": "thirdparty.example",
+                    }
+                }
+            }
+        }),
+    );
+    assert!(
+        started["result"]["run_id"].as_str().is_some(),
+        "open-source Collie must allow local session.source without Cloud domain verification: {started}"
+    );
+    drop(stdin);
+    let _ = child.interrupt_and_wait(std::time::Duration::from_secs(5));
 }

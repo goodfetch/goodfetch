@@ -50,6 +50,42 @@ pub enum UrlMatcher {
     },
 }
 
+impl UrlMatcher {
+    /// Matches URLs against the glob `pattern`.
+    #[must_use]
+    pub fn glob(pattern: impl Into<String>) -> Self {
+        Self::Glob {
+            pattern: pattern.into(),
+        }
+    }
+
+    /// Matches URLs containing the Rust regular expression `pattern`.
+    #[must_use]
+    pub fn regex(pattern: impl Into<String>) -> Self {
+        Self::Regex {
+            pattern: pattern.into(),
+        }
+    }
+}
+
+impl From<&str> for UrlMatcher {
+    fn from(pattern: &str) -> Self {
+        Self::glob(pattern)
+    }
+}
+
+impl From<String> for UrlMatcher {
+    fn from(pattern: String) -> Self {
+        Self::glob(pattern)
+    }
+}
+
+impl From<&String> for UrlMatcher {
+    fn from(pattern: &String) -> Self {
+        Self::glob(pattern)
+    }
+}
+
 /// What `page.route` takes: the page, and the URLs whose requests its
 /// handler answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

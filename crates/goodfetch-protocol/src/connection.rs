@@ -756,6 +756,18 @@ pub const DEADLINE_EXCEEDED: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// A call to a removed tombstone, such as `waitForTimeout` /
+/// `wait_for_timeout` (ADR 0080): it does nothing and is never sent; its
+/// `fix` names the app-state waits and the host's own timer.
+pub const REMOVED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "removed",
+    description: "A call to a removed tombstone, such as `waitForTimeout` / `wait_for_timeout`: it does nothing and is never sent. Its `fix` names the app-state waits and the host's own timer.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `deadline_exceeded` details.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DeadlineExceededDetails {
@@ -1261,6 +1273,7 @@ pub const ENTRIES: Entries = Entries {
         NOT_IN_PRODUCT,
         CALL_CANCELLED,
         DEADLINE_EXCEEDED,
+        REMOVED,
         CLOSED,
         CONNECTION_FORKED,
         EVENT_LOOP_MISMATCH,

@@ -251,6 +251,23 @@ pub struct Count {
     pub max: Option<u64>,
 }
 
+impl Count {
+    /// An exact match count (`min == max == Some(n)`).
+    #[must_use]
+    pub const fn exact(n: u64) -> Self {
+        Self {
+            min: Some(n),
+            max: Some(n),
+        }
+    }
+}
+
+impl From<u64> for Count {
+    fn from(n: u64) -> Self {
+        Self::exact(n)
+    }
+}
+
 /// What `locator.wait_for_count` takes: the locator and the count its
 /// matches must reach.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -2183,6 +2183,15 @@ export class RemoteDebuggingDisabledByPolicyError extends RefusedError<"remote_d
 }
 
 /**
+ * A call to a removed tombstone, such as `waitForTimeout` / `wait_for_timeout`: it does nothing and is never sent. Its `fix` names the app-state waits and the host's own timer.
+ */
+export class RemovedError extends ProgramError<"removed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "RemovedError", code: "removed", group: "program", retryable: false });
+  }
+}
+
+/**
  * A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target.
  */
 export class ReplayNotAllowedError extends ProgramError<"replay_not_allowed"> {
@@ -3189,6 +3198,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   recipe_invalid: RecipeInvalidError,
   recording_invalid: RecordingInvalidError,
   remote_debugging_disabled_by_policy: RemoteDebuggingDisabledByPolicyError,
+  removed: RemovedError,
   replay_not_allowed: ReplayNotAllowedError,
   resources_exhausted: ResourcesExhaustedError,
   response_limit_exceeded: ResponseLimitExceededError,
@@ -3394,6 +3404,7 @@ export type CollieErrorCode =
   | "recipe_invalid"
   | "recording_invalid"
   | "remote_debugging_disabled_by_policy"
+  | "removed"
   | "replay_not_allowed"
   | "resources_exhausted"
   | "response_limit_exceeded"
@@ -3600,6 +3611,7 @@ export type CollieError =
   | RecipeInvalidError
   | RecordingInvalidError
   | RemoteDebuggingDisabledByPolicyError
+  | RemovedError
   | ReplayNotAllowedError
   | ResourcesExhaustedError
   | ResponseLimitExceededError

@@ -2037,6 +2037,13 @@ number = 11
 kind = "error"
 prefix = "listener_failed"
 
+# The Error code an SDK raises when a program calls a removed tombstone such
+# as `waitForTimeout` / `wait_for_timeout` (ADR 0080; issue 1299).
+[[area]]
+number = 11
+kind = "error"
+prefix = "removed"
+
 # The Error code an SDK raises when a program asks AI work for an output its
 # Verdict does not prove (ADR 0079; issue 1243).
 [[area]]

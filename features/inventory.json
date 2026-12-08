@@ -3784,6 +3784,17 @@
       ]
     },
     {
+      "id": "error:removed",
+      "kind": "error",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:replay_not_allowed",
       "kind": "error",
       "area": 6,

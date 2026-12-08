@@ -1601,6 +1601,14 @@ class RemoteDebuggingDisabledByPolicyError(RefusedError):
         super().__init__(message, code="remote_debugging_disabled_by_policy", group="refused", retryable=False, **fields)
 
 
+class RemovedError(ProgramError):
+    """A call to a removed tombstone, such as `waitForTimeout` / `wait_for_timeout`: it does nothing and is never sent. Its `fix` names the app-state waits and the host's own timer."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="removed", group="program", retryable=False, **fields)
+
+
 class ReplayNotAllowedError(ProgramError):
     """A Schedule's target sets `cache.mode` to `replay`, whose replayed pages would hide a change from the Baseline. Set `revalidate` or `off` for a scheduled target."""
 
@@ -2432,6 +2440,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "recipe_invalid": RecipeInvalidError,
     "recording_invalid": RecordingInvalidError,
     "remote_debugging_disabled_by_policy": RemoteDebuggingDisabledByPolicyError,
+    "removed": RemovedError,
     "replay_not_allowed": ReplayNotAllowedError,
     "resources_exhausted": ResourcesExhaustedError,
     "response_limit_exceeded": ResponseLimitExceededError,

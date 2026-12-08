@@ -100,6 +100,7 @@ struct Harness {
     owner: PageOwner,
     walls: Walls,
     sheets: Arc<Sheets>,
+    accepted_consent: Arc<Mutex<ConsentAcceptedState>>,
     played: Played,
     engine: Served,
     connection: Served,
@@ -108,9 +109,13 @@ struct Harness {
 
 impl Harness {
     async fn start(env: &TestEnv) -> Self {
+        Self::start_with_settings(env, serde_json::Map::new()).await
+    }
+
+    async fn start_with_settings(env: &TestEnv, settings: serde_json::Map<String, Value>) -> Self {
         let page_id = PageId("page-consent-race".to_owned());
         let session_id = SessionId("session-consent-race".to_owned());
-        let (live, mut engine) = LiveRun::start(env).await;
+        let (live, mut engine) = LiveRun::start_with_settings(env, settings).await;
         let (driver, mut played, mut connection) = played_page();
         let cell = Arc::new(watch::Sender::new(page_id.clone()));
         let (order, pointer) = GestureOrder::new();
@@ -137,6 +142,7 @@ impl Harness {
         );
         let walls = owner.consent_walls().clone();
         let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
+        let accepted_consent = Arc::new(Mutex::new(ConsentAcceptedState::default()));
         let consent = Consent::default();
         {
             let start_fut = consent.start(
@@ -147,7 +153,7 @@ impl Harness {
                     trace: live.run.trace.clone(),
                     run_index: live.run.engine.run_index().clone(),
                     audit: live.run.engine.audit().clone(),
-                    accepted_consent: Arc::new(Mutex::new(ConsentAcceptedState::default())),
+                    accepted_consent: Arc::clone(&accepted_consent),
                 },
                 &sheets,
                 &walls,
@@ -179,6 +185,7 @@ impl Harness {
             owner,
             walls,
             sheets,
+            accepted_consent,
             played,
             engine,
             connection,
@@ -764,6 +771,281 @@ fn sheets_release_ignores_stale_loader_and_releases_current_loader_over_cdp() {
         h.played
             .send(&[replay::answer(&set_sheet, json!({}))])
             .await;
+
+        h.finish().await;
+    });
+}
+
+fn accepted_outcome(url: &str) -> Value {
+    json!({
+        "kind": "outcome",
+        "url": url,
+        "action": "accepted",
+        "rule": "heuristic",
+        "reason": "covers",
+        "verified": true,
+    })
+}
+
+fn consent_cookie(name: &str, domain: &str) -> Value {
+    json!({
+        "name": name,
+        "value": "1",
+        "domain": domain,
+        "path": "/",
+        "expires": -1.0,
+        "size": name.len() + 1,
+        "httpOnly": false,
+        "secure": false,
+        "session": true,
+        "priority": "Medium",
+        "sourceScheme": "Secure",
+        "sourcePort": 443,
+    })
+}
+
+/// Drives the `detected` -> `wall` -> `"accept"` handshake on context `ctx`
+/// (including `location.href` read and pre-acceptance empty snapshot).
+async fn approve_consent_wall(h: &mut Harness, ctx: i64, url: &str) {
+    h.played
+        .send(&[
+            binding_called(ctx, &json!({ "kind": "detected" })),
+            binding_called(ctx, &json!({ "kind": "wall", "id": 1, "reason": "covers" })),
+        ])
+        .await;
+    let url_cmd = h.next_command().await;
+    assert_eq!(url_cmd["method"], "Runtime.callFunctionOn");
+    h.played
+        .send(&[replay::answer(
+            &url_cmd,
+            json!({ "result": { "type": "string", "value": url } }),
+        )])
+        .await;
+    let pre_cookies = h.next_command().await;
+    assert_eq!(pre_cookies["method"], "Storage.getCookies");
+    h.played
+        .send(&[replay::answer(&pre_cookies, json!({ "cookies": [] }))])
+        .await;
+    let pre_storage = h.next_command().await;
+    assert_eq!(pre_storage["method"], "Runtime.callFunctionOn");
+    h.played
+        .send(&[replay::answer(
+            &pre_storage,
+            json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
+        )])
+        .await;
+    let answer_cmd = h.next_command().await;
+    assert_eq!(answer_cmd["method"], "Runtime.callFunctionOn");
+    assert_eq!(
+        answer_cmd["params"]["arguments"][0]["value"]["value"],
+        "accept"
+    );
+    h.played
+        .send(&[replay::answer(
+            &answer_cmd,
+            json!({ "result": { "type": "boolean", "value": true } }),
+        )])
+        .await;
+}
+
+/// When the Consent prompt runner accepts a consent wall on an approved domain
+/// and sends `outcome` (`accepted`) followed immediately by `settled`,
+/// `walls.verdict()` does not resolve until the acceptance's post-snapshot,
+/// consent-item diff, Audit log entry (`consent_wall_accepted`), and Provenance
+/// entry have all been recorded.
+#[test]
+fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_resolves() {
+    let env = TestEnv::new();
+    env.user_configuration("[settings.consent]\ndomains = [\"consent.test\"]\n");
+    let settings = json!({ "consent": { "handling": "answer" } })
+        .as_object()
+        .cloned()
+        .unwrap();
+    runtime().block_on(async {
+        let mut h = Harness::start_with_settings(&env, settings).await;
+        h.played
+            .send(&[frame_navigated("loader-1", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create, 60).await;
+        approve_consent_wall(&mut h, 60, WALL_URL).await;
+
+        // Runner clicks accept and emits `outcome` (`accepted`) immediately followed by `settled`.
+        {
+            let clock = h.live.run.identity.clock();
+            let verdict_fut = h.walls.verdict(Duration::from_secs(30), clock);
+            tokio::pin!(verdict_fut);
+            h.played
+                .send(&[
+                    binding_called(60, &accepted_outcome(WALL_URL)),
+                    binding_called(60, &json!({ "kind": "settled" })),
+                ])
+                .await;
+
+            // Post-accept snapshot must run BEFORE `verdict()` wakes up.
+            let post_cookies = tokio::select! {
+                biased;
+                command = h.played.command() => command,
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before accepted outcome finished recording"),
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+            assert_eq!(post_cookies["method"], "Storage.getCookies");
+            Harness::assert_gated(
+                &mut h.played,
+                &mut h.engine,
+                &mut h.connection,
+                verdict_fut.as_mut(),
+                "while accepted outcome post-snapshot is in flight",
+            )
+            .await;
+            h.played
+                .send(&[replay::answer(
+                    &post_cookies,
+                    json!({ "cookies": [consent_cookie("consent_ok", "consent.test")] }),
+                )])
+                .await;
+
+            let post_storage = tokio::select! {
+                biased;
+                command = h.played.command() => command,
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before localStorage snapshot finished"),
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+            assert_eq!(post_storage["method"], "Runtime.callFunctionOn");
+            h.played
+                .send(&[replay::answer(
+                    &post_storage,
+                    json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
+                )])
+                .await;
+
+            let ended = tokio::select! {
+                biased;
+                ended = &mut verdict_fut => ended,
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+            assert!(ended);
+        }
+
+        // Immediately on verdict completion, both the Audit log entry and the
+        // consent-set cookie diff are already recorded.
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["layer"] == json!("user_configuration")
+            }),
+            "expected consent_wall_accepted Audit entry immediately after verdict: {entries:?}"
+        );
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            !recorded_consent.is_empty(),
+            "expected consent-set cookie diff to be recorded before verdict resolved"
+        );
+        drop(recorded_consent);
+
+        h.finish().await;
+    });
+}
+
+/// When the post-acceptance `snapshot_consent_state` stalls (e.g. `READ_PAGE_STORAGE`
+/// never answers over CDP), `recorded()` times out cleanly instead of hanging
+/// `consent::listen`: it skips the consent-item diff while still recording the
+/// `consent_wall_accepted` Audit entry and letting `Message::Settled` resolve
+/// `walls.verdict()` well before the verdict deadline.
+#[test]
+fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
+    let env = TestEnv::new();
+    env.user_configuration("[settings.consent]\ndomains = [\"consent.test\"]\n");
+    let settings = json!({ "consent": { "handling": "answer" } })
+        .as_object()
+        .cloned()
+        .unwrap();
+    runtime().block_on(async {
+        let mut h = Harness::start_with_settings(&env, settings).await;
+        h.played
+            .send(&[frame_navigated("loader-1", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create, 61).await;
+        approve_consent_wall(&mut h, 61, WALL_URL).await;
+
+        {
+            let clock = h.live.run.identity.clock();
+            let started = clock.now();
+            let verdict_fut = h.walls.verdict(Duration::from_secs(30), clock);
+            tokio::pin!(verdict_fut);
+            h.played
+                .send(&[
+                    binding_called(61, &accepted_outcome(WALL_URL)),
+                    binding_called(61, &json!({ "kind": "settled" })),
+                ])
+                .await;
+
+            // Answer `Storage.getCookies`, then deliberately leave
+            // `Runtime.callFunctionOn` (`READ_PAGE_STORAGE`) unanswered.
+            let post_cookies = tokio::select! {
+                biased;
+                command = h.played.command() => command,
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before post-accept snapshot started"),
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+            assert_eq!(post_cookies["method"], "Storage.getCookies");
+            h.played
+                .send(&[replay::answer(
+                    &post_cookies,
+                    json!({ "cookies": [consent_cookie("consent_ok", "consent.test")] }),
+                )])
+                .await;
+
+            let post_storage = tokio::select! {
+                biased;
+                command = h.played.command() => command,
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before READ_PAGE_STORAGE was sent"),
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+            assert_eq!(post_storage["method"], "Runtime.callFunctionOn");
+
+            // Never answer `post_storage`: the paused clock advances to the
+            // snapshot timeout, `recorded()` skips the diff, writes the Audit
+            // entry, and `Message::Settled` resolves `verdict()` as `true`.
+            let ended = tokio::select! {
+                biased;
+                ended = &mut verdict_fut => ended,
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+            assert!(
+                ended,
+                "verdict must resolve as settled when post-accept snapshot times out"
+            );
+            assert!(
+                clock.now().saturating_duration_since(started) < Duration::from_secs(30),
+                "snapshot timeout must settle well before the 30s verdict deadline"
+            );
+        }
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["layer"] == json!("user_configuration")
+            }),
+            "expected consent_wall_accepted Audit entry despite snapshot timeout: {entries:?}"
+        );
+        assert!(
+            h.accepted_consent.lock().await.is_empty(),
+            "expected consent-item diff to be skipped when post-accept snapshot times out"
+        );
 
         h.finish().await;
     });

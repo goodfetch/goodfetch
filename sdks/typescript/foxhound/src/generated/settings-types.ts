@@ -1177,7 +1177,7 @@ export interface FoxhoundSettings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly remoteFetchVendor?: boolean; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     readonly backoff?: {
       /**
@@ -3167,7 +3167,7 @@ export interface CrawlSettings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly remoteFetchVendor?: boolean; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     readonly backoff?: {
       /**

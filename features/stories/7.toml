@@ -923,7 +923,7 @@ status = "active"
 
 [[story]]
 id = 201
-title = "As a crawl user, I want to install a Fetch backend Plugin and choose it with `fetch.backend`, so that my crawl's HTTP tiers use the transport I chose, such as an unblocker API under my own account (ADRs 0033, 0037 SA-02, ST-10)."
+title = "As a crawl user, I want to install a Fetch backend Plugin and choose it with `fetch.backend`, so that my crawl's HTTP tiers use the transport I chose, such as a remote fetch vendor API under my own account (ADRs 0033, 0037 SA-02, ST-10)."
 milestone = "M4 Everything else"
 journey = false
 not_journey = "part"
@@ -986,7 +986,7 @@ product = "foxhound"
 
 [[story]]
 id = 208
-title = "As a crawl user, I want a Fetch backend's unblocker spend reported in raw units, reserved against my currency Limit at the declared maximum and refused past it, so that an unblocker cannot run up my bill (ADR 0033)."
+title = "As a crawl user, I want a Fetch backend's remote fetch vendor spend reported in raw units, reserved against my currency Limit at the declared maximum and refused past it, so that a remote fetch vendor cannot run up my bill (ADR 0033)."
 milestone = "M4 Everything else"
 journey = false
 not_journey = "part"
@@ -1217,7 +1217,7 @@ product = "foxhound"
 
 [[story]]
 id = 234
-title = "As an operator, I want the approval of a Fetch backend that reaches an unblocker to state that the vendor can send any request to any public address under my vendor account and key, so that I grant that knowingly (ADR 0033)."
+title = "As an operator, I want the approval of a Fetch backend that reaches a remote fetch vendor (`remote_fetch_vendor`) to state that the vendor can send any request to any public address under my vendor account and key, so that I grant that knowingly (ADR 0033)."
 milestone = "M4 Everything else"
 journey = false
 not_journey = "part"

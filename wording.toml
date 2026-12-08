@@ -26,19 +26,11 @@ words = "undetected"
 [[term]]
 words = "solve any CAPTCHA"
 
-# ADR 0150 family 1: "unblock" verb forms (collapsed to `every_form = true` in
-# the same change that renames the legacy `unblocker` Plugin permission).
+# ADR 0150 family 1: "unblock" and every derivative ("unblocks", "unblocked",
+# "unblocking", "unblocker", "unblockers").
 [[term]]
 words = "unblock"
-
-[[term]]
-words = "unblocks"
-
-[[term]]
-words = "unblocked"
-
-[[term]]
-words = "unblocking"
+every_form = true
 
 # ADR 0150 family 2: "CAPTCHA solver" (singular and plural); use "Challenge solver".
 [[term]]

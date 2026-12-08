@@ -369,7 +369,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "AddCookiesParams": f(["cookies", i(t("NewCookie"))], "session_id"),
     "AddInitScriptParams": f("page_id"),
     "AppliedLimit": f(["period", t("Period")], ["resets_at", "time"], "set_by", "usage_kind"),
-    "Approvals": f("bridge_sinks", "page_script", "secret_values", "session_credentials", "target_connections"),
+    "Approvals": f("bridge_sinks", "page_script", "remote_fetch_vendor", "secret_values", "session_credentials", "target_connections"),
     "ArtifactDownloadFailedDetails": f("pinned_by"),
     "ArtifactUnavailableOfflineDetails": f("pinned_by"),
     "AuditExported": f(["entries", i(t("ExportedAuditEntry"))]),

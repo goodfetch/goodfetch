@@ -1930,6 +1930,9 @@ class PluginsEntryApproved(TypedDict):
     page_script: NotRequired[list[str]]
     """The domains whose pages it may run script in."""
 
+    remote_fetch_vendor: NotRequired[bool]
+    """Whether a Fetch backend may delegate fetch calls to a remote fetch vendor."""
+
     secret_values: NotRequired[list[str]]
     """The Secret references whose value it may receive."""
 
@@ -1941,9 +1944,6 @@ class PluginsEntryApproved(TypedDict):
 
     target_connections: NotRequired[bool]
     """Whether a third-party Fetch backend may connect to its call's target itself."""
-
-    unblocker: NotRequired[bool]
-    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
 
 
 class PluginsEntrySpendEntry(TypedDict):

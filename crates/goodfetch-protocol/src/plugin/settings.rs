@@ -134,9 +134,9 @@ pub const PLUGIN_ENTRY_SHAPE: ValueShape = ValueShape {
                             "type": "boolean",
                             "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
                         },
-                        "unblocker": {
+                        "remote_fetch_vendor": {
                             "type": "boolean",
-                            "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+                            "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
                         },
                     },
                 },
@@ -177,7 +177,7 @@ pub const PLUGIN_ENTRY_SHAPE: ValueShape = ValueShape {
                     "bridge_sinks": ["airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"],
                     "direct": true,
                     "target_connections": true,
-                    "unblocker": true,
+                    "remote_fetch_vendor": true,
                 },
                 "spend": {
                     "solves": { "price": "0.005 USD" },

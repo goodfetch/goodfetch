@@ -1241,7 +1241,7 @@ impl RunPlugins {
         let entry = admitted(origin, resolved, &name, &installed, &unavailable_error)?;
         let network_level = installed.manifest.network_level;
         check_direct_approval(&name, network_level, origin, &entry)?;
-        check_unblocker_approval(&name, &installed.manifest, origin, &entry)?;
+        check_remote_fetch_vendor_approval(&name, &installed.manifest, origin, &entry)?;
         let (confinement, confinement_missing, reduced_confinement) = self
             .check_confinement(&name, network_level, origin, &entry, probe)
             .await?;
@@ -1940,21 +1940,21 @@ fn check_direct_approval(
 }
 
 /// Refuses a non-first-party `fetch` Plugin whose manifest requires
-/// [`Permission::Unblocker`] when Operator policy has not approved it
+/// [`Permission::RemoteFetchVendor`] when Operator policy has not approved it
 /// (ADR 0033, issue 1108).
-fn check_unblocker_approval(
+fn check_remote_fetch_vendor_approval(
     name: &str,
     manifest: &PluginManifest,
     origin: Origin,
     entry: &PluginEntry,
 ) -> Result<(), StartError> {
     if origin != Origin::FirstParty
-        && Permission::needed_by(manifest).contains(&Permission::Unblocker)
-        && !entry.approved.covers(&Permission::Unblocker)
+        && Permission::needed_by(manifest).contains(&Permission::RemoteFetchVendor)
+        && !entry.approved.covers(&Permission::RemoteFetchVendor)
     {
         return Err(StartError::Refused(permission_denied(
             name,
-            Permission::Unblocker,
+            Permission::RemoteFetchVendor,
         )));
     }
     Ok(())

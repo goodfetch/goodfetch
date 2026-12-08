@@ -244,7 +244,7 @@ The one list of compared tools: parity is held against it, and a tool joins or l
 | ST-07 | CAPTCHA solving | `decided` | ADR 0035, ADR 0033, ADR 0018 | 8 Stealth and Challenge solving | Self-hosted through the Challenge solver: the user's solver account or Plugin, or the licensed Private component. |
 | ST-08 | Block detection with retry or rotation | `decided` | ADR 0035, ADR 0021, ADR 0088 | 8 Stealth and Challenge solving | Typed block causes; a crawl's blocked Session is retired and reopened at the next tier, while a Session a program or an Agent opened is never replaced (ADR 0088). |
 | ST-09 | Session-bound proxy rotation with tiered escalation | `decided` | ADR 0021, ADR 0006 | 8 Stealth and Challenge solving | Self-hosted with the user's own proxy providers. |
-| ST-10 | Hand-off to a managed unblocker | `decided` | ADR 0033 | 8 Stealth and Challenge solving | A fetch backend Plugin reaches the user's unblocker account, with spend accounting. |
+| ST-10 | Hand-off to a remote fetch vendor | `decided` | ADR 0033 | 8 Stealth and Challenge solving | A fetch backend Plugin reaches the user's remote fetch vendor account (`remote_fetch_vendor`), with spend accounting. |
 | ST-11 | A browser session placed by the site's declared bot protection | `decided` | CO-15, ST-09; ADR 0037 (note of 2026-11-17; [#2743](https://github.com/goodfetch/goodfetch/issues/2743) Q11) | 8 Stealth and Challenge solving | Example: a session for a site behind Cloudflare runs on infrastructure chosen for it. Shipped by Skyvern (hosted only there). Covered by CO-15 and ST-09, with no setting of its own: a Label's `fetch.tier` and its proxy settings are the hint. |
 
 ### CO Collection: frontier, sessions, extraction, datasets and sinks

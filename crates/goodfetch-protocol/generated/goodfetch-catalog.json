@@ -427,6 +427,11 @@
           "type": "array",
           "uniqueItems": true
         },
+        "remote_fetch_vendor": {
+          "arrived_in": "0.1",
+          "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
+          "type": "boolean"
+        },
         "secret_values": {
           "arrived_in": "0.1",
           "description": "The Secret references whose value it may receive.",
@@ -457,11 +462,6 @@
         "target_connections": {
           "arrived_in": "0.1",
           "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
-          "type": "boolean"
-        },
-        "unblocker": {
-          "arrived_in": "0.1",
-          "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
           "type": "boolean"
         }
       },
@@ -20494,10 +20494,10 @@
         },
         {
           "additionalProperties": false,
-          "description": "Delegating fetch calls to a remote unblocker vendor under the\noperator's vendor account and key (ADR 0033).",
+          "description": "Delegating fetch calls to a remote fetch vendor under the\noperator's vendor account and key (ADR 0033).",
           "properties": {
             "permission": {
-              "const": "unblocker",
+              "const": "remote_fetch_vendor",
               "type": "string"
             }
           },
@@ -52341,6 +52341,10 @@
                     },
                     "type": "array"
                   },
+                  "remote_fetch_vendor": {
+                    "description": "Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.",
+                    "type": "boolean"
+                  },
                   "secret_values": {
                     "description": "The Secret references whose value it may receive.",
                     "items": {
@@ -52364,10 +52368,6 @@
                   },
                   "target_connections": {
                     "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
-                    "type": "boolean"
-                  },
-                  "unblocker": {
-                    "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
                     "type": "boolean"
                   }
                 },

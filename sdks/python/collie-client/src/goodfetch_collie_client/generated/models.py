@@ -163,6 +163,8 @@ class Approvals(BaseModel):
     """The domains it may cause Effects on."""
     page_script: list[str] | None = None
     """The domains whose pages it may run script in."""
+    remote_fetch_vendor: bool | None = None
+    """Whether a Fetch backend may delegate fetch calls to a remote fetch vendor."""
     secret_values: list[str] | None = None
     """The Secret references whose value it may receive."""
     secrets: list[str] | None = None
@@ -171,8 +173,6 @@ class Approvals(BaseModel):
     """The domains whose logged-in Session's credentials it may use."""
     target_connections: bool | None = None
     """Whether a third-party Fetch backend may connect to its call's target itself."""
-    unblocker: bool | None = None
-    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
 
 
 class AriaRole(StrEnum):
@@ -4590,14 +4590,14 @@ class Permission8(BaseModel):
 
 class Permission9(BaseModel):
     """
-    Delegating fetch calls to a remote unblocker vendor under the
+    Delegating fetch calls to a remote fetch vendor under the
     operator's vendor account and key (ADR 0033).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
-    permission: Literal["unblocker"]
+    permission: Literal["remote_fetch_vendor"]
 
 
 class Permission10(BaseModel):

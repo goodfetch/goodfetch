@@ -30,11 +30,13 @@ use goodfetch_page::page_value::HandlerPages;
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::connection::{CALL_CANCELLED, CANCEL, ProductVersion};
 use goodfetch_protocol::daemon::DaemonEndpoint;
+use goodfetch_protocol::events::{CREDIT, EVENTS};
 use goodfetch_protocol::home::{self, RUN_TRACE_CALLS, RUNS};
 use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::page::events::PAGE_ON;
 use goodfetch_protocol::page::functions::PAGE_ADD_INIT_SCRIPT;
 use goodfetch_protocol::page::session::RUN_NEW_SESSION;
-use goodfetch_protocol::run::{RUN_FINISH, RUN_START};
+use goodfetch_protocol::run::{RUN_FINISH, RUN_PROGRESS, RUN_START};
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -183,7 +185,7 @@ async fn read_reply(
 }
 
 /// How the scripted remote Browser host responds to `$/cancel` for an in-flight
-/// `page.add_init_script`.
+/// `page.add_init_script` or `page.on`.
 #[derive(Clone, Copy)]
 enum RemoteCancelBehavior {
     /// Holds the remote `call_cancelled` reply until `release_cancel` fires,
@@ -196,11 +198,18 @@ enum RemoteCancelBehavior {
     DropConnection,
     /// Never replies to `$/cancel` (simulating a wedged remote host).
     NeverReply,
+    /// On `$/cancel` for `page.on`, emits 48 `$/events` batches (>32 channel
+    /// depth) followed by `Ok({})` (ADR 0038).
+    StreamFloodThenOk,
+    /// On `$/cancel` for `page.on`, emits 48 `$/events` batches (>32 channel
+    /// depth) followed by `call_cancelled` (`by: "client"`).
+    StreamFloodThenCancelled,
 }
 
 struct HostHandles {
     script_registered: Arc<watch::Sender<bool>>,
     reload_saw_registered: Arc<watch::Sender<bool>>,
+    credit_received: Arc<Notify>,
     cancel_received: Arc<Notify>,
     release_cancel: Arc<Notify>,
 }
@@ -210,9 +219,35 @@ impl HostHandles {
         Self {
             script_registered: Arc::new(watch::Sender::new(false)),
             reload_saw_registered: Arc::new(watch::Sender::new(false)),
+            credit_received: Arc::new(Notify::new()),
             cancel_received: Arc::new(Notify::new()),
             release_cancel: Arc::new(Notify::new()),
         }
+    }
+}
+
+async fn write_stream_flood_batches(writer: &mut ConnectionWriter, call_id: &Value, count: u32) {
+    for seq in 1..=count {
+        write_json_line(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": EVENTS,
+                "params": {
+                    "id": call_id,
+                    "events": [{
+                        "event": "page.console",
+                        "position": seq,
+                        "data": {
+                            "page_id": "remote-p1",
+                            "level": "log",
+                            "text": format!("flood-{seq}"),
+                        }
+                    }]
+                }
+            }),
+        )
+        .await;
     }
 }
 
@@ -257,6 +292,36 @@ async fn handle_host_cancel(
         }
         RemoteCancelBehavior::DropConnection => false,
         RemoteCancelBehavior::NeverReply => true,
+        RemoteCancelBehavior::StreamFloodThenOk => {
+            write_stream_flood_batches(writer, &cancelled_id, 48).await;
+            write_json_line(
+                writer,
+                &json!({ "jsonrpc": "2.0", "id": cancelled_id, "result": {} }),
+            )
+            .await;
+            true
+        }
+        RemoteCancelBehavior::StreamFloodThenCancelled => {
+            write_stream_flood_batches(writer, &cancelled_id, 48).await;
+            write_json_line(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": cancelled_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "The call was cancelled by its Client.",
+                        "data": {
+                            "code": CALL_CANCELLED.name,
+                            "retryable": false,
+                            "by": "client",
+                        }
+                    }
+                }),
+            )
+            .await;
+            true
+        }
     }
 }
 
@@ -271,27 +336,33 @@ async fn run_scripted_browser_host(
         .expect("invariant: driving engine connects to scripted Browser host");
     let (reader, mut writer) = conn.split();
     let mut lines = BufReader::new(reader).lines();
-    let mut init_script_id: Option<Value> = None;
+    let mut active_call_id: Option<Value> = None;
 
     while let Some(line) = lines.next_line().await.expect("invariant: tcp readable") {
         let msg: Value = serde_json::from_str(&line).expect("invariant: valid JSON");
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             continue;
         };
+        if method == CREDIT {
+            if active_call_id.as_ref() == Some(&msg["params"]["id"]) {
+                handles.credit_received.notify_one();
+            }
+            continue;
+        }
         if method == CANCEL {
             let cancelled_id = msg["params"]["id"].clone();
-            if init_script_id.as_ref() == Some(&cancelled_id) {
+            if active_call_id.as_ref() == Some(&cancelled_id) {
                 if !handle_host_cancel(&mut writer, behavior, &handles, cancelled_id).await {
                     return;
                 }
-                init_script_id = None;
+                active_call_id = None;
             }
             continue;
         }
         let Some(id) = msg.get("id").cloned() else {
             continue;
         };
-        if !handle_host_request(&mut writer, method, id, &msg, &handles, &mut init_script_id).await
+        if !handle_host_request(&mut writer, method, id, &msg, &handles, &mut active_call_id).await
         {
             break;
         }
@@ -354,6 +425,9 @@ async fn handle_host_request(
             handles.script_registered.send_replace(true);
             *init_script_id = Some(id);
         }
+        "page.on" => {
+            *init_script_id = Some(id);
+        }
         "page.reload" => {
             if *handles.script_registered.borrow() {
                 handles.reload_saw_registered.send_replace(true);
@@ -397,6 +471,7 @@ async fn open_remote_page(
     run_id: &str,
     host_addr: &str,
     token_path: &Path,
+    personal_connect: Option<&Notify>,
 ) -> String {
     write_json_line(
         writer,
@@ -416,6 +491,13 @@ async fn open_remote_page(
     let hello = read_reply(lines, 0).await;
     assert_eq!(hello["result"]["product"], "collie", "{hello}");
 
+    let mut host = json!({
+        "address": host_addr,
+        "token_file": token_path.to_string_lossy(),
+    });
+    if personal_connect.is_some() {
+        host["mode"] = json!("personal");
+    }
     write_json_line(
         writer,
         &json!({
@@ -424,14 +506,7 @@ async fn open_remote_page(
             "method": RUN_START.name,
             "params": {
                 "run_id": run_id,
-                "settings": {
-                    "browser": {
-                        "host": {
-                            "address": host_addr,
-                            "token_file": token_path.to_string_lossy(),
-                        }
-                    }
-                }
+                "settings": { "browser": { "host": host } }
             }
         }),
     )
@@ -449,6 +524,9 @@ async fn open_remote_page(
         }),
     )
     .await;
+    if let Some(connect_now) = personal_connect {
+        connect_now.notify_one();
+    }
     let session = read_reply(lines, 2).await;
     let session_id = session["result"]["session_id"]
         .as_str()
@@ -492,6 +570,7 @@ where
     let client_handles = HostHandles {
         script_registered: Arc::clone(&handles.script_registered),
         reload_saw_registered: Arc::clone(&handles.reload_saw_registered),
+        credit_received: Arc::clone(&handles.credit_received),
         cancel_received: Arc::clone(&handles.cancel_received),
         release_cancel: Arc::clone(&handles.release_cancel),
     };
@@ -521,6 +600,7 @@ where
                 run_id,
                 &addr.to_string(),
                 &token_path,
+                None,
             )
             .await;
             scenario(env, writer, lines, page_id, client_handles, clock_hold).await
@@ -975,4 +1055,311 @@ fn browser_host_cancel_is_bounded_when_remote_never_replies() {
             clock_hold
         },
     );
+}
+
+fn run_streaming_flood_cancel(
+    behavior: RemoteCancelBehavior,
+    run_id: &'static str,
+    assert_reply: impl FnOnce(&Value) + Send + 'static,
+) {
+    with_scripted_host(
+        behavior,
+        run_id,
+        move |_env, mut writer, mut lines, page_id, handles, clock_hold| async move {
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": PAGE_ON.name,
+                    "params": {
+                        "page_id": page_id,
+                        "event": "console",
+                    }
+                }),
+            )
+            .await;
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": CREDIT,
+                    "params": { "id": 4, "credits": 256 }
+                }),
+            )
+            .await;
+            handles.credit_received.notified().await;
+
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": CANCEL,
+                    "params": { "id": 4 }
+                }),
+            )
+            .await;
+            handles.cancel_received.notified().await;
+
+            // With `clock_hold` still active (0s elapsed), `LinkReader` must
+            // unblock past all 48 `$/events` batches and deliver the reply.
+            let reply = read_reply(&mut lines, 4).await;
+            assert_reply(&reply);
+
+            // Confirm the Browser host link stays responsive for later calls.
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "page.reload",
+                    "params": { "page_id": page_id }
+                }),
+            )
+            .await;
+            let reloaded = read_reply(&mut lines, 5).await;
+            assert!(reloaded["result"].is_object(), "{reloaded}");
+
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": RUN_FINISH.name,
+                    "params": { "run_id": run_id }
+                }),
+            )
+            .await;
+            let _ = read_reply(&mut lines, 6).await;
+            writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
+        },
+    );
+}
+
+/// Cancelling a streaming `page.on` call while >32 `$/events` batches are in
+/// flight ahead of a completed `Ok({})` reply must not deadlock `LinkReader`
+/// and must preserve the normal `Ok({})` result (ADR 0038).
+#[test]
+fn browser_host_streaming_cancel_preserves_ok_past_32_event_batches() {
+    run_streaming_flood_cancel(
+        RemoteCancelBehavior::StreamFloodThenOk,
+        "run-cancel-stream-ok",
+        |reply| assert_eq!(reply["result"], json!({}), "{reply}"),
+    );
+}
+
+/// Cancelling a streaming `page.on` call while >32 `$/events` batches are in
+/// flight ahead of the remote `call_cancelled` reply must settle immediately
+/// without stalling `LinkReader` for `CANCEL_SETTLE_TIMEOUT`.
+#[test]
+fn browser_host_streaming_cancel_settles_call_cancelled_past_32_event_batches() {
+    run_streaming_flood_cancel(
+        RemoteCancelBehavior::StreamFloodThenCancelled,
+        "run-cancel-stream-err",
+        |reply| {
+            assert_eq!(
+                reply["error"]["data"],
+                json!({ "code": "call_cancelled", "retryable": false, "by": "client" }),
+                "{reply}"
+            );
+        },
+    );
+}
+
+async fn run_scripted_personal_host(
+    addr: std::net::SocketAddr,
+    connect_now: Arc<Notify>,
+    drop_host: Arc<Notify>,
+) {
+    connect_now.notified().await;
+    let conn = loop {
+        match transport::connect_daemon(&DaemonEndpoint::Tcp(addr)).await {
+            Ok(conn) => break conn,
+            Err(_) => tokio::task::yield_now().await,
+        }
+    };
+    let (reader, mut writer) = conn.split();
+    let mut lines = BufReader::new(reader).lines();
+    write_json_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "protocol_version": PROTOCOL_VERSION.to_string(),
+                "surface": "browser_host",
+                "needs": "collie",
+                "product_version": "1.4.0",
+                "token": TEST_TOKEN,
+            }
+        }),
+    )
+    .await;
+    let hello_reply = read_reply(&mut lines, 1).await;
+    assert!(hello_reply["result"].is_object(), "{hello_reply}");
+
+    let handles = HostHandles::new();
+    let mut active_id = None;
+    loop {
+        tokio::select! {
+            biased;
+            () = drop_host.notified() => break,
+            line = lines.next_line() => {
+                let Some(line) = line.expect("invariant: tcp readable") else {
+                    break;
+                };
+                let msg: Value = serde_json::from_str(&line).expect("invariant: json");
+                let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(id) = msg.get("id").cloned() else {
+                    continue;
+                };
+                if !handle_host_request(&mut writer, method, id, &msg, &handles, &mut active_id)
+                    .await
+                {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+async fn wait_for_offline_pause(
+    writer: &mut ConnectionWriter,
+    lines: &mut tokio::io::Lines<BufReader<ConnectionReader>>,
+    run_id: &str,
+) {
+    let mut next_progress_id = 100_i64;
+    loop {
+        write_json_line(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": next_progress_id,
+                "method": RUN_PROGRESS.name,
+                "params": { "run_id": run_id }
+            }),
+        )
+        .await;
+        let progress = read_reply(lines, next_progress_id).await;
+        next_progress_id += 1;
+        if progress["result"]["pauses"].as_array().is_some_and(|p| {
+            p.iter()
+                .any(|pause| pause["reason"] == json!("your browser is offline"))
+        }) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Cancelling a cancellable call waiting in `wait_if_offline` on an offline
+/// `Personal` Browser host must return `call_cancelled` with `by: "client"`
+/// (not `by: "program"`) under `CancelMode::Settle`.
+#[test]
+fn personal_browser_host_offline_cancel_reports_cancelled_by_client() {
+    const RUN_ID: &str = "run-personal-offline-cancel";
+    let env = TestEnv::new();
+    let token_path = env.folder().join("personal-host.token");
+    std::fs::write(&token_path, TEST_TOKEN).expect("invariant: write token file");
+    let engine = build_engine();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock_hold = ClockHold::acquire();
+        let addr = {
+            let (_probe, endpoint) = Network::Os
+                .listen_at("127.0.0.1:0".parse().expect("invariant: loopback addr"))
+                .await
+                .expect("invariant: probe listener");
+            let DaemonEndpoint::Tcp(addr) = endpoint else {
+                panic!("expected TCP endpoint");
+            };
+            addr
+        };
+        let connect_now = Arc::new(Notify::new());
+        let drop_host = Arc::new(Notify::new());
+        let personal_host =
+            run_scripted_personal_host(addr, Arc::clone(&connect_now), Arc::clone(&drop_host));
+        let (network, dialer) = transport::in_memory();
+        let deps = dependencies(&env);
+        let client = async {
+            let (reader, mut writer) = dialer
+                .connect()
+                .await
+                .expect("invariant: engine listens")
+                .split();
+            let mut lines = BufReader::new(reader).lines();
+            let page_id = open_remote_page(
+                &mut writer,
+                &mut lines,
+                RUN_ID,
+                &addr.to_string(),
+                &token_path,
+                Some(&connect_now),
+            )
+            .await;
+
+            drop_host.notify_one();
+            wait_for_offline_pause(&mut writer, &mut lines, RUN_ID).await;
+
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": PAGE_ADD_INIT_SCRIPT.name,
+                    "params": {
+                        "page_id": page_id,
+                        "function": "() => {}",
+                    }
+                }),
+            )
+            .await;
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": CANCEL,
+                    "params": { "id": 4 }
+                }),
+            )
+            .await;
+
+            let reply = read_reply(&mut lines, 4).await;
+            assert_eq!(
+                reply["error"]["data"],
+                json!({ "code": "call_cancelled", "retryable": false, "by": "client" }),
+                "{reply}"
+            );
+
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": RUN_FINISH.name,
+                    "params": { "run_id": RUN_ID }
+                }),
+            )
+            .await;
+            let _ = read_reply(&mut lines, 5).await;
+            writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
+        };
+
+        let (served, (), clock_hold) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            personal_host,
+            client
+        );
+        clock_hold.finish().await;
+        served.expect("invariant: engine ran");
+    });
 }

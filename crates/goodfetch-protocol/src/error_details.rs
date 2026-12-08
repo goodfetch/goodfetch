@@ -240,6 +240,7 @@ details! {
     crate::plugin::add::PluginNameAmbiguousDetails => ErrorCode::PLUGIN_NAME_AMBIGUOUS,
     crate::plugin::approvals::PluginNotAllowedDetails => ErrorCode::PLUGIN_NOT_ALLOWED,
     crate::plugin::approvals::PluginPermissionDeniedDetails => ErrorCode::PLUGIN_PERMISSION_DENIED,
+    crate::plugin::approvals::ProxyRequiresTlsDetails => ErrorCode::PROXY_REQUIRES_TLS,
     crate::plugin::extractor::ExtractHandlerFailedDetails => ErrorCode::EXTRACT_HANDLER_FAILED,
     crate::plugin::extractor::ExtractorUnavailableDetails => ErrorCode::EXTRACTOR_UNAVAILABLE,
     crate::plugin::index::PluginIndexStaleDetails => ErrorCode::PLUGIN_INDEX_STALE,

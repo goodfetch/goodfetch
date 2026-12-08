@@ -53,6 +53,10 @@ use crate::clock::Clock;
 use crate::governor::Governor;
 use crate::home::Home;
 use crate::pinned_download::Fetching;
+use crate::plugin_gate::session_credentials::{
+    PluginSessionPolicy, SessionAccessDecision, SessionLoginSnapshot,
+    audit_session_credentials_used, decide_browser_backend_access, decide_session_access,
+};
 use crate::plugin_gate::{
     EffectsGate, Inserting, PluginEffectJournal, PluginFetch, StreamAccountant, permission_denied,
 };
@@ -112,6 +116,9 @@ type StartedKindCell = Arc<tokio::sync::OnceCell<(PluginInstance, PluginConfinem
 
 /// One lazily computed target-connections fallback flag for a `(kind, name)`.
 type LacksTargetCell = Arc<tokio::sync::OnceCell<bool>>;
+
+/// One lazily computed `session_credentials` policy for a `(kind, name)`.
+type SessionPolicyCell = Arc<tokio::sync::OnceCell<Option<PluginSessionPolicy>>>;
 
 /// One Run's process Plugins, started as its calls name them.
 pub struct RunPlugins {
@@ -173,6 +180,11 @@ pub struct RunPlugins {
     /// revoked Plugin are removed in [`Self::stop_revoked`].
     lacks_target_connections:
         crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), LacksTargetCell>>,
+    /// Cached [`PluginSessionPolicy`] for `(kind, plugin_name)` so logged-in
+    /// Session checks avoid repeated disk reads (ADRs 0033 and 0140); entries
+    /// for a revoked Plugin are removed in [`Self::enforce_revocations`].
+    session_policies:
+        crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), SessionPolicyCell>>,
     /// The SDK handlers declared by the Connection that owns this Run (ADR
     /// 0104): only this Run's Connection's handlers are visible here.
     sdk_handlers: Option<SdkHandlers>,
@@ -234,6 +246,7 @@ impl RunPlugins {
                 BTreeMap::new(),
                 owner.state_owner(),
             ),
+            session_policies: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             recorded_sdk_handlers: crate::sync::AsyncMutex::owned(
                 BTreeSet::new(),
                 owner.state_owner(),
@@ -427,6 +440,173 @@ impl RunPlugins {
             return false;
         }
         !entry.approved.target_connections
+    }
+
+    /// Returns the cached [`PluginSessionPolicy`] for an installed process
+    /// Plugin of `kind` named `name`, or `None` when `name` is an SDK handler
+    /// on the owning Connection or no Plugin of `kind` is installed under
+    /// `name` (ADRs 0033 and 0140; issue 850).
+    ///
+    /// Fails closed when the Plugin index is unavailable or Operator policy
+    /// has no entry for `name`, treating the Plugin as third-party with empty
+    /// approvals.
+    pub async fn plugin_session_policy(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+    ) -> Option<PluginSessionPolicy> {
+        if let Some(handlers) = &self.sdk_handlers
+            && handlers.has(kind.as_str(), name)
+        {
+            return None;
+        }
+        let cell = Arc::clone(
+            self.session_policies
+                .lock()
+                .await
+                .entry((*kind, name.to_owned()))
+                .or_default(),
+        );
+        cell.get_or_init(|| self.compute_session_policy(name, kind, settings))
+            .await
+            .clone()
+    }
+
+    async fn compute_session_policy(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+    ) -> Option<PluginSessionPolicy> {
+        let store = self.store.clone();
+        let named = name.to_owned();
+        let expected_kind = *kind;
+        let installed = self
+            .owner
+            .blocking(move || store.resolve(&named, &expected_kind))
+            .await
+            .ok()?;
+        let origin = self
+            .check_index(name, installed.digest.as_deref(), installed.signer.as_ref())
+            .await
+            .map_or(Origin::ThirdParty, |(origin, _)| origin);
+        let defaults;
+        let resolved = if let Some(settings) = settings {
+            settings
+        } else {
+            defaults = resolve(&Layers::default(), self.product, self.product)
+                .expect("invariant: the built-in defaults resolve");
+            &defaults
+        };
+        let approved = resolved
+            .value(&PLUGINS)
+            .get(name)
+            .and_then(|value| PluginEntry::read(value).ok())
+            .map(|entry| entry.approved)
+            .unwrap_or_default();
+        Some(PluginSessionPolicy {
+            plugin: name.to_owned(),
+            origin,
+            grants: installed.manifest.permissions.grants,
+            declared_domains: installed.manifest.permissions.domains,
+            approved,
+        })
+    }
+
+    /// Authorizes a Plugin of `kind` named `name` to reach a logged-in
+    /// Session's request, page, or response at `target_host` (ADRs 0033 and
+    /// 0056; issue 850). Records `plugin_permission_used` in the Audit log
+    /// when a third-party release is approved.
+    ///
+    /// Fast-paths with zero work when `logged_in` is `false`.
+    ///
+    /// # Errors
+    ///
+    /// `plugin_permission_denied` naming `Permission::SessionCredentials` when
+    /// `logged_in` is `true` and the third-party Plugin lacks approval for
+    /// `target_host`.
+    pub async fn authorize_session_credentials(
+        &self,
+        name: &str,
+        kind: &PluginKindName,
+        settings: Option<&Resolved>,
+        logged_in: bool,
+        target_host: &str,
+        method: &str,
+    ) -> Result<(), CallError> {
+        if !logged_in {
+            return Ok(());
+        }
+        let Some(policy) = self.plugin_session_policy(name, kind, settings).await else {
+            return Ok(());
+        };
+        match decide_session_access(&policy, true, target_host) {
+            SessionAccessDecision::Allowed { audit_domains } => {
+                for domain in audit_domains {
+                    self.audit_session_credentials_release(name, &domain, method)
+                        .await;
+                }
+                Ok(())
+            }
+            SessionAccessDecision::Denied(permission) => Err(permission_denied(name, permission)),
+        }
+    }
+
+    /// Authorizes a third-party Browser backend Plugin named `name` for a
+    /// Session with `login` (ADRs 0033 and 0056; issue 850). Records
+    /// `plugin_permission_used` in the Audit log when approved.
+    ///
+    /// # Errors
+    ///
+    /// `plugin_permission_denied` naming `Permission::SessionCredentials` when
+    /// `login.logged_in` is `true` and the third-party Browser backend lacks
+    /// approval for any logged-in domain (or `*` for all-domain sources).
+    pub async fn authorize_browser_backend(
+        &self,
+        name: &str,
+        settings: Option<&Resolved>,
+        login: &SessionLoginSnapshot,
+        method: &str,
+    ) -> Result<(), CallError> {
+        if !login.logged_in {
+            return Ok(());
+        }
+        let Some(policy) = self
+            .plugin_session_policy(name, &PluginKindName::BROWSER, settings)
+            .await
+        else {
+            return Ok(());
+        };
+        match decide_browser_backend_access(&policy, login) {
+            SessionAccessDecision::Allowed { audit_domains } => {
+                for domain in audit_domains {
+                    self.audit_session_credentials_release(name, &domain, method)
+                        .await;
+                }
+                Ok(())
+            }
+            SessionAccessDecision::Denied(permission) => Err(permission_denied(name, permission)),
+        }
+    }
+
+    /// Records an approved `session_credentials` release for `plugin` on
+    /// `domain` (`method`) in the Run's Audit log as `plugin_permission_used`.
+    pub async fn audit_session_credentials_release(
+        &self,
+        plugin: &str,
+        domain: &str,
+        method: &str,
+    ) {
+        audit_session_credentials_used(
+            self.audit.as_ref(),
+            &self.run_id,
+            &self.clock,
+            plugin,
+            domain,
+            method,
+        )
+        .await;
     }
 
     /// Starts or reuses a Plugin or SDK handler of `kind` named `name`,
@@ -808,6 +988,10 @@ impl RunPlugins {
                 .await
                 .retain(|(_, plugin_name), _| plugin_name != &name);
             self.lacks_target_connections
+                .lock()
+                .await
+                .retain(|(_, plugin_name), _| plugin_name != &name);
+            self.session_policies
                 .lock()
                 .await
                 .retain(|(_, plugin_name), _| plugin_name != &name);

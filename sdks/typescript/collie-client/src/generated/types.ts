@@ -12448,6 +12448,22 @@ export interface ProxyRelayUnavailableDetails {
   proxy: string;
 }
 /**
+ * What `proxy_requires_tls` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ProxyRequiresTlsDetails".
+ */
+export interface ProxyRequiresTlsDetails {
+  /**
+   * The destination domain.
+   */
+  domain: string;
+  /**
+   * The third-party proxy Plugin's name.
+   */
+  plugin: string;
+}
+/**
  * What `proxy_unavailable` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema

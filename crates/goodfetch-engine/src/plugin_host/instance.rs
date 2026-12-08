@@ -100,6 +100,7 @@ use crate::executables;
 use crate::framing::{self, Frame, Framer, Incoming, MAX_MESSAGE_BYTES, decode};
 use crate::governor::{GovernedPlugin, Governor};
 use crate::lease::LeaseCheck;
+use crate::plugin_gate::session_credentials::check_answer_no_cert_override;
 use crate::plugin_gate::{CALL_BACKS, OpenStreams, OpenTargets, PluginFetch, admit_call_back};
 use crate::sync::{Mutex, StateOwner};
 use crate::tasks::{TaskOwner, TaskStarter};
@@ -2561,7 +2562,20 @@ impl Running {
             }
         };
         let (id, answer) = match decode(line) {
-            Ok(Incoming::Reply { id, answer }) => (id, answer.map_err(CallFailure::Answered)),
+            Ok(Incoming::Reply { id, answer }) => {
+                let checked = match answer {
+                    Ok(received) => match check_answer_no_cert_override(received.json()) {
+                        Ok(()) => Ok(received),
+                        Err(violation) => Err(CallFailure::Refused(CallError::new(
+                            &PLUGIN_CALL_BACK_REFUSED,
+                            violation.to_string(),
+                            &(),
+                        ))),
+                    },
+                    Err(error) => Err(CallFailure::Answered(error)),
+                };
+                (id, checked)
+            }
             Ok(Incoming::Request { id, call }) => {
                 self.called_back(stdin, id, &call).await;
                 return None;

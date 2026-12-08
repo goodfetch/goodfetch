@@ -40,6 +40,7 @@ pub mod effects;
 mod inserting;
 pub mod policy;
 pub mod proxy;
+pub mod session_credentials;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

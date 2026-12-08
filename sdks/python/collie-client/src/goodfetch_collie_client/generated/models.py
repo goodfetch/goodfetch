@@ -5454,6 +5454,18 @@ class ProxyRelayUnavailableDetails(BaseModel):
     """The proxy, `scheme://host:port`, without its credentials."""
 
 
+class ProxyRequiresTlsDetails(BaseModel):
+    """What `proxy_requires_tls` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    domain: str
+    """The destination domain."""
+    plugin: str
+    """The third-party proxy Plugin's name."""
+
+
 class ProxyUnavailableDetails(BaseModel):
     """What `proxy_unavailable` details."""
 

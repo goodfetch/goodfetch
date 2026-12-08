@@ -28028,6 +28028,38 @@
       ],
       "type": "object"
     },
+    "ProxyRequiresTlsDetails": {
+      "description": "What `proxy_requires_tls` details.",
+      "properties": {
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The destination domain.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What lifts the refusal.",
+          "type": "string"
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The third-party proxy Plugin's name.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The plain-HTTP or plain-WebSocket URL or target authority refused.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "url",
+        "domain",
+        "fix"
+      ],
+      "type": "object"
+    },
     "ProxyTier": {
       "description": "A proxy tier of ADR 0021's ladder, from the cheapest up: a Session\nbinds one proxy of its tier, and a block that escalates moves its\ndomain one tier up, its replacement opening there.",
       "oneOf": [

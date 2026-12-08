@@ -16716,6 +16716,38 @@
       ],
       "type": "object"
     },
+    "ProxyRequiresTlsDetails": {
+      "description": "What `proxy_requires_tls` details.",
+      "properties": {
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The destination domain.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What lifts the refusal.",
+          "type": "string"
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The third-party proxy Plugin's name.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The plain-HTTP or plain-WebSocket URL or target authority refused.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "url",
+        "domain",
+        "fix"
+      ],
+      "type": "object"
+    },
     "ProxyUnavailableDetails": {
       "description": "What `proxy_unavailable` details.",
       "properties": {
@@ -27323,6 +27355,19 @@
       "name": "proxy_relay_unavailable",
       "product": "collie",
       "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A logged-in Session attempted a plain-HTTP (`http://`) or plain-WebSocket (`ws://`) request through a third-party proxy Plugin without `session_credentials` approval for the destination domain. A third-party proxy carries a logged-in Session's traffic only inside a TLS tunnel (`https://` or `wss://`) unless Operator policy approves `session_credentials` for that Plugin and domain. The request was neither sent through the proxy nor sent around it.",
+      "details": {
+        "$ref": "#/$defs/ProxyRequiresTlsDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "proxy_requires_tls",
+      "product": "collie",
+      "retryable": false
     },
     {
       "arrived_in": "0.1",

@@ -584,6 +584,34 @@ pub struct PluginPermissionDeniedDetails {
     pub fix: String,
 }
 
+/// A plain-HTTP or plain-WebSocket request from a logged-in Session through a
+/// third-party proxy without `session_credentials` approval (ADR 0033).
+pub const PROXY_REQUIRES_TLS: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "proxy_requires_tls",
+    description: "A logged-in Session attempted a plain-HTTP (`http://`) or plain-WebSocket (`ws://`) request through a third-party proxy Plugin without `session_credentials` approval for the destination domain. A third-party proxy carries a logged-in Session's traffic only inside a TLS tunnel (`https://` or `wss://`) unless Operator policy approves `session_credentials` for that Plugin and domain. The request was neither sent through the proxy nor sent around it.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `proxy_requires_tls` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProxyRequiresTlsDetails {
+    /// The third-party proxy Plugin's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugin: String,
+    /// The plain-HTTP or plain-WebSocket URL or target authority refused.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// The destination domain.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub domain: String,
+    /// What lifts the refusal.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
 /// The `fix` of a refusal of the Plugin `name`: the Operator policy entry
 /// `entry` sets, `plugins.<name>.<entry>`, or the command that writes it.
 #[must_use]
@@ -646,7 +674,11 @@ pub const ENTRIES: Entries = Entries {
     operations: &[],
     events: &[],
     handler_requests: &[],
-    error_codes: &[PLUGIN_NOT_ALLOWED, PLUGIN_PERMISSION_DENIED],
+    error_codes: &[
+        PLUGIN_NOT_ALLOWED,
+        PLUGIN_PERMISSION_DENIED,
+        PROXY_REQUIRES_TLS,
+    ],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[],

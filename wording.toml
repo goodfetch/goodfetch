@@ -1,12 +1,17 @@
-# ADR 0035's wording policy, as ADR 0097 amends it: the terms no text
-# published about either Product uses. `xtask wording` reads this file, and
-# only this file, in the Quick suite; it matches whole words, whatever their
-# case, in prose, and skips code. Rewrite the sentence that fails; extend the
-# list only on counsel's review (TESTING.md, Docs).
+# ADR 0035's wording policy, as ADRs 0097 and 0150 amend it: the terms and
+# compound phrases no text published about either Product uses. `xtask wording`
+# reads this file, and only this file, in the Quick suite; it matches whole
+# words, whatever their case, within a single prose clause, and skips code.
+# Rewrite the sentence that fails; extend the list only on counsel's review
+# (TESTING.md, Docs).
 #
-# A term is one or more words matched in a row. `every_form = true` also
-# matches every word its last word starts, such as "bypasses", "bypassed" and
-# "bypassing".
+# A `[[term]]` is one or more words matched in a row within a clause.
+# `every_form = true` also matches every word its last word starts, such as
+# "bypasses", "bypassed" and "bypassing".
+#
+# A `[[combination]]` matches any `lead` phrase followed by any `target` phrase
+# within the same prose clause, allowing up to `max_between` (0..=2) allowlisted
+# single-word filler tokens from `between`.
 
 [[term]]
 words = "bypass"
@@ -20,3 +25,187 @@ words = "undetected"
 
 [[term]]
 words = "solve any CAPTCHA"
+
+# ADR 0150 family 1: "unblock" verb forms (collapsed to `every_form = true` in
+# the same change that renames the legacy `unblocker` Plugin permission).
+[[term]]
+words = "unblock"
+
+[[term]]
+words = "unblocks"
+
+[[term]]
+words = "unblocked"
+
+[[term]]
+words = "unblocking"
+
+# ADR 0150 family 2: "CAPTCHA solver" (singular and plural); use "Challenge solver".
+[[term]]
+words = "CAPTCHA solver"
+every_form = true
+
+# ADR 0150 family 3: block-avoidance claims.
+[[combination]]
+name = "block-avoidance"
+lead = [
+  "avoid",
+  "avoids",
+  "avoided",
+  "avoiding",
+  "never",
+  "without",
+  "stop",
+  "stops",
+  "prevent",
+  "prevents",
+]
+target = [
+  "getting blocked",
+  "being blocked",
+  "get blocked",
+  "gets blocked",
+  "be blocked",
+]
+
+# ADR 0150 family 4: defense-defeat claims against bot-protection categories.
+[[combination]]
+name = "defense-defeat"
+lead = [
+  "beat",
+  "beats",
+  "beating",
+  "beaten",
+  "defeat",
+  "defeats",
+  "defeated",
+  "defeating",
+  "evade",
+  "evades",
+  "evaded",
+  "evading",
+  "get past",
+  "gets past",
+  "got past",
+  "getting past",
+]
+between = [
+  "a",
+  "an",
+  "the",
+  "any",
+  "all",
+  "every",
+  "most",
+  "modern",
+  "strict",
+  "tough",
+  "aggressive",
+  "advanced",
+  "common",
+  "major",
+  "popular",
+  "existing",
+  "their",
+  "your",
+  "these",
+  "those",
+  "this",
+  "that",
+  "site",
+  "website",
+  "web",
+  "online",
+]
+max_between = 2
+target = [
+  "bot detection",
+  "bot protection",
+  "bot management",
+  "anti-bot",
+  "antibot",
+]
+
+# ADR 0150 family 5: marketing claims targeting named bot-detection or challenge
+# vendors. Common-noun vendor names require qualified multi-word forms to avoid
+# false positives in ordinary prose (for example "passes human review").
+[[combination]]
+name = "vendor-target"
+lead = [
+  "work on",
+  "works on",
+  "worked on",
+  "working on",
+  "work against",
+  "works against",
+  "worked against",
+  "working against",
+  "pass",
+  "passes",
+  "passed",
+  "passing",
+  "beat",
+  "beats",
+  "beating",
+  "beaten",
+  "defeat",
+  "defeats",
+  "defeated",
+  "defeating",
+  "evade",
+  "evades",
+  "evaded",
+  "evading",
+  "get past",
+  "gets past",
+  "got past",
+  "getting past",
+]
+between = [
+  "a",
+  "an",
+  "the",
+  "any",
+  "all",
+  "every",
+  "most",
+  "modern",
+  "strict",
+  "tough",
+  "aggressive",
+  "advanced",
+  "latest",
+]
+max_between = 2
+target = [
+  "Cloudflare",
+  "Cloudflare Bot Management",
+  "Cloudflare Turnstile",
+  "Turnstile",
+  "reCAPTCHA",
+  "hCaptcha",
+  "FunCaptcha",
+  "Arkose Labs",
+  "Arkose",
+  "HUMAN Security",
+  "PerimeterX",
+  "Imperva",
+  "Incapsula",
+  "Sucuri",
+  "Akamai",
+  "Akamai Bot Manager",
+  "AWS WAF",
+  "AWS WAF Captcha",
+  "Yandex SmartCaptcha",
+  "SmartCaptcha",
+  "DataDome",
+  "Kasada",
+  "GeeTest",
+  "F5 Shape",
+  "Shape Security",
+  "Castle.io",
+  "Vercel BotID",
+  "Fastly NGWAF",
+  "Radware",
+  "Friendly Captcha",
+]

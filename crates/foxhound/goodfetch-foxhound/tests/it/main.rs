@@ -286,7 +286,6 @@ mod seeds;
 mod served_calls;
 mod service_manager;
 mod session_pool;
-mod session_revalidation;
 mod sink_cli;
 mod sink_plugin;
 mod sinks;

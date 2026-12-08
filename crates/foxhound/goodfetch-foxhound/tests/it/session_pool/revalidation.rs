@@ -24,10 +24,6 @@ const PUBLIC_HOST: &str = "access.test";
 
 /// Sends a raw HTTP/1.1 request to `proving_ground`'s loopback address and
 /// returns `(headers, body)`.
-#[expect(
-    clippy::disallowed_types,
-    reason = "integration test helper opening a local loopback socket to the Proving ground"
-)]
 fn http_exchange(proving_ground: &ProvingGround, request: &str) -> (String, String) {
     let mut stream = std::net::TcpStream::connect(proving_ground.address()).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
@@ -823,10 +819,6 @@ fn resumed_label_own_pool_session_takes_same_revalidation_and_recovery_path() {
 ///
 /// Covers: story:6-255
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test writes temporary state_file storageState JSON from outside any async worker"
-)]
 fn resumed_session_recovers_automatically_via_state_file_reimport_without_human_pause() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();

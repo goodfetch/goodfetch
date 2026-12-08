@@ -9,6 +9,11 @@
 //! captures HTTP status and `Retry-After` / request-ID headers without logging
 //! raw response bodies, and delegates retries to
 //! [`crate::driver::ModelDriver`].
+//!
+//! Size: one concern, translating Goodfetch's provider-agnostic model request,
+//! structured-output, tool-call, SSE streaming, usage, and error contract onto
+//! `async-openai`'s Chat Completions wire types without splitting tightly
+//! coupled wire conversions across extra files.
 
 use std::collections::BTreeMap;
 use std::error::Error;

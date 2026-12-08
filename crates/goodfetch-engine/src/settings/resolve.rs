@@ -403,18 +403,12 @@ impl Resolved {
         Ok(beneath)
     }
 
-    /// The settings of an already-opened Session beneath this Run: its own
-    /// `settings` map (`origin: settings`) and optional `source` argument
-    /// (`origin: argument`; `None` inherits the Run's `session.source`,
-    /// `Some(None)` clears it to `null`, `Some(Some(source))` sets it),
-    /// overlaid over this Run's effective values while preserving lower-layer
-    /// locks and caps (ADR 0083; issue #3082).
-    #[must_use]
-    pub fn for_session(&self, own: &Values, own_source: Option<&Option<SessionSource>>) -> Self {
-        let mut beneath = self.clone();
+    /// Overlays one inner scope's settings (`own`) over these effective values
+    /// while preserving lower-layer locks and caps (ADR 0083).
+    fn apply_overlay(&mut self, own: &Values) {
         let given = own.given();
         for (name, value) in own.applied() {
-            let (Some(key), Some(effective)) = (keys::find(name), beneath.settings.get_mut(name))
+            let (Some(key), Some(effective)) = (keys::find(name), self.settings.get_mut(name))
             else {
                 continue;
             };
@@ -427,8 +421,21 @@ impl Resolved {
                 next,
                 given,
             );
-            beneath.session_keys.insert(name);
+            self.session_keys.insert(name);
         }
+    }
+
+    /// The settings of an already-opened Session beneath this Run: its own
+    /// `settings` map (`origin: settings`) and optional `source` argument
+    /// (`origin: argument`; `None` inherits the Run's `session.source`,
+    /// `Some(None)` clears it to `null`, `Some(Some(source))` sets it),
+    /// overlaid over this Run's effective values while preserving lower-layer
+    /// locks and caps (ADR 0083; issue #3082).
+    #[must_use]
+    pub fn for_session(&self, own: &Values, own_source: Option<&Option<SessionSource>>) -> Self {
+        let mut beneath = self.clone();
+        let given = own.given();
+        beneath.apply_overlay(own);
         if let Some(source) = own_source
             && let Some(effective) = beneath.settings.get_mut(SESSION_SOURCE.name)
         {
@@ -461,26 +468,8 @@ impl Resolved {
     #[must_use]
     pub fn for_page(&self, session: &Values, page: &Values) -> Self {
         let mut beneath = self.clone();
-        for own in [session, page] {
-            let given = own.given();
-            for (name, value) in own.applied() {
-                let (Some(key), Some(effective)) =
-                    (keys::find(name), beneath.settings.get_mut(name))
-                else {
-                    continue;
-                };
-                let next = over(key.setting, &effective.value, value);
-                apply_effective(
-                    effective,
-                    key.setting,
-                    SettingsLayer::Run,
-                    value,
-                    next,
-                    given,
-                );
-                beneath.session_keys.insert(name);
-            }
-        }
+        beneath.apply_overlay(session);
+        beneath.apply_overlay(page);
         beneath
     }
 

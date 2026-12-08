@@ -219,6 +219,7 @@ impl Sinks {
                         sink_name: name,
                         identity: run.identity.clone(),
                         state: run.state.clone(),
+                        trace: run.trace.clone(),
                         keys: run.keys.clone(),
                         endpoint: endpoint.clone(),
                         channels: Arc::clone(&notification_channels),

@@ -4917,13 +4917,7 @@ async fn open_signing(
     open_signing_plan(run, plan, context).await.map(Some)
 }
 
-/// The Borrowed browser a Session opens on from the source `named`: none
-/// for a fresh Session, the browser at a `cdp_url` (ADRs 0056 and 0115),
-/// whose address is judged when it opens, by who gave it. Any other kind
-/// raises `capability_unavailable` naming it, until the ticket of that kind
-/// builds its reader, and so does a `cdp_url` with `headers`, whose Secret
-/// references the `cdp_url` Session resolves (#743).
-/// What a Session's source resolved to when the Session opened (ADR 0056).
+/// What a Session's imported source resolved to when the Session opened (ADR 0056).
 struct ImportedSession {
     carried: Carried,
     locale: Option<String>,

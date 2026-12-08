@@ -153,9 +153,19 @@ count = 2
 how = "masked: `sink_state` holds only Sink name, status enum, guarantee class and integer counts; `sink_notifications` holds only Sink name, event kind and reason masked through `Masks` at `Scope::Kept`"
 
 [[writer]]
+path = "crates/foxhound/goodfetch-sink/src/sink_process.rs"
+count = 10
+how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`), and `#[cfg(test)]` unit tests write synthetic cache/tamper fixtures; child stderr lines are masked through `Masks` at `Scope::Kept` before logging"
+
+[[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sqlite.rs"
 count = 4
 how = "masked: the SQLite Sink's target and staging tables hold the Records the run file holds, masked as `Scope::Kept` when the crawl committed them (`goodfetch-dataset`'s `records.rs`, #972), with their Run's ID, run epoch, Dataset, number and commit time; its delivery log `_goodfetch_deliveries` and `_goodfetch_swaps` hold only target and Dataset names, a Run's ID, its run epoch and a number"
+
+[[writer]]
+path = "crates/foxhound/sinks/goodfetch-plugin-sink-mongodb/src/main.rs"
+count = 2
+how = "masked: stdout carries only ADR 0033 JSON-RPC 2.0 protocol responses (errors redact URI credentials via `redact_uri_credentials`), and stderr carries only `tracing` diagnostics without destination credentials (further masked by the host `SinkProcessSink` at `Scope::Kept`)"
 
 [[writer]]
 path = "crates/goodfetch-collie/src/executable/init.rs"

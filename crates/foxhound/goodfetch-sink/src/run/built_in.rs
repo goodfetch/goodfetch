@@ -534,7 +534,7 @@ impl Destination<'_> {
         let pinned_digest = self
             .resolved_settings
             .value(&PLUGINS)
-            .get(spec.binary_name)
+            .get(spec.binary_name())
             .and_then(|value| PluginEntry::read(value).ok())
             .and_then(|entry| entry.digest)
             .map(|raw| Sha256Digest::parse(&raw))
@@ -548,26 +548,7 @@ impl Destination<'_> {
                 cache.resolve_from_search_paths(spec, pinned_digest.as_ref(), &search_dirs)
             })
             .await
-            .map_err(|err| match err {
-                SinkProcessError::DigestMismatch {
-                    binary,
-                    expected,
-                    actual,
-                } => OpenError::Refused(CallError::new(
-                    &PLUGIN_NOT_ALLOWED,
-                    format!(
-                        "Sink process `{binary}` refused: digest `{actual}` does not match expected `{expected}`."
-                    ),
-                    &PluginNotAllowedDetails {
-                        plugin: binary.clone(),
-                        reason: NotAllowedReason::Digest,
-                        pinned: Some(expected.to_string()),
-                        found: Some(actual.to_string()),
-                        fix: plugin_fix(&binary, "digest"),
-                    },
-                )),
-                other => OpenError::Failed(other.to_string()),
-            })?;
+            .map_err(map_sink_process_open_error)?;
 
         let lease: Arc<dyn LeaseCheck> = Arc::new(RunOwnerLease {
             sink_name: self.name.to_owned(),
@@ -578,9 +559,9 @@ impl Destination<'_> {
             .target
             .as_deref()
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or(spec.default_target)
+            .unwrap_or(spec.default_target())
             .to_owned();
-        let sink = SinkProcessSink::start(
+        let sink = SinkProcessSink::start_async(
             owner,
             SinkProcessLaunch {
                 name: self.name.to_owned(),
@@ -598,7 +579,8 @@ impl Destination<'_> {
                 lease: Some(lease),
             },
         )
-        .map_err(|err| OpenError::Failed(err.to_string()))?;
+        .await
+        .map_err(map_sink_process_open_error)?;
 
         Ok(BuiltInSink::SinkProcess(Box::new(sink)))
     }
@@ -1414,6 +1396,29 @@ fn mask_destination_components(placeholder: &str, destination: &str, mask: &Mask
     }
 }
 
+fn map_sink_process_open_error(err: SinkProcessError) -> OpenError {
+    match err {
+        SinkProcessError::DigestMismatch {
+            binary,
+            expected,
+            actual,
+        } => OpenError::Refused(CallError::new(
+            &PLUGIN_NOT_ALLOWED,
+            format!(
+                "Sink process `{binary}` refused: digest `{actual}` does not match expected `{expected}`."
+            ),
+            &PluginNotAllowedDetails {
+                plugin: binary.clone(),
+                reason: NotAllowedReason::Digest,
+                pinned: Some(expected.to_string()),
+                found: Some(actual.to_string()),
+                fix: plugin_fix(&binary, "digest"),
+            },
+        )),
+        other => OpenError::Failed(other.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use goodfetch_engine::clock::Clock;
@@ -1422,10 +1427,33 @@ mod tests {
     use goodfetch_engine::settings::{Layers, Policy, Values, resolve};
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::plugin::approvals::PLUGIN_NOT_ALLOWED;
     use goodfetch_protocol::settings::SettingsLayer;
     use serde_json::json;
 
-    use super::{judge_destination_endpoint_with, mask_destination_components};
+    use super::{
+        OpenError, Sha256Digest, SinkProcessError, judge_destination_endpoint_with,
+        map_sink_process_open_error, mask_destination_components,
+    };
+
+    #[test]
+    fn sink_process_digest_mismatch_maps_to_plugin_not_allowed() {
+        let expected = Sha256Digest::of_bytes(b"expected");
+        let actual = Sha256Digest::of_bytes(b"tampered");
+        let mapped = map_sink_process_open_error(SinkProcessError::DigestMismatch {
+            binary: "goodfetch-plugin-sink-mongodb".to_owned(),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        });
+        match mapped {
+            OpenError::Refused(call_err) => {
+                assert_eq!(call_err.code(), PLUGIN_NOT_ALLOWED.name);
+                assert!(call_err.message().contains(actual.as_str()));
+                assert!(call_err.message().contains(expected.as_str()));
+            }
+            OpenError::Failed(msg) => panic!("expected Refused(PLUGIN_NOT_ALLOWED), got: {msg}"),
+        }
+    }
 
     fn endpoint_with_policy(no_private_endpoints: bool) -> NotificationEndpoint {
         let policy_val = if no_private_endpoints {

@@ -58,15 +58,15 @@ pub(crate) fn mongodb_sink_binary() -> PathBuf {
         cmd.current_dir(&workspace_root).args([
             "build",
             "-p",
-            spec.binary_name,
+            spec.binary_name(),
             "--bin",
-            spec.binary_name,
+            spec.binary_name(),
         ]);
         let output = cmd.output().expect("spawn cargo build for mongodb sink");
         assert!(
             output.status.success(),
             "failed to build {}: {}",
-            spec.binary_name,
+            spec.binary_name(),
             String::from_utf8_lossy(&output.stderr)
         );
         for dir in default_search_dirs() {
@@ -79,7 +79,7 @@ pub(crate) fn mongodb_sink_binary() -> PathBuf {
         assert!(
             fallback.is_file(),
             "built {} not found at {}",
-            spec.binary_name,
+            spec.binary_name(),
             fallback.display()
         );
         fallback

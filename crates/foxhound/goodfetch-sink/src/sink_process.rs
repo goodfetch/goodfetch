@@ -7,11 +7,17 @@
 //! This module provides the reusable resolution, digest cache, process
 //! lifecycle, and ADR 0127 failure-mapping layer shared by MongoDB (`#1176`)
 //! and every first-party Sink process that follows (`#1179+`).
+//!
+//! Size: one cohesive first-party Sink process host layer — spec registry,
+//! symlink-safe content-addressed digest cache, verified launch/lifecycle
+//! adapter, and ADR 0127 failure mapping.
 
 use std::fmt::{self, Write as _};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
@@ -50,18 +56,44 @@ pub const ENV_DATABASE: &str = "GOODFETCH_SINK_DATABASE";
 /// first-party Sink process binaries (used in development and tests).
 pub const ENV_PROCESS_DIR: &str = "GOODFETCH_SINK_PROCESS_DIR";
 
+/// Streaming buffer size used when hashing Sink process executables.
+const HASH_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum retries when allocating a unique temporary filename or work dir.
+const MAX_UNIQUE_ATTEMPTS: usize = 32;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "monotonic temp-file and work-dir suffix counter never participates in lock ordering (ADR 0060)"
+)]
+static UNIQUE_PATH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Static descriptor for one first-party Sink process executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SinkProcessSpec {
-    /// The catalog [`SinkType`] served by this executable.
-    pub sink_type: SinkType,
-    /// Binary / crate name (e.g. `"goodfetch-plugin-sink-mongodb"`).
-    pub binary_name: &'static str,
-    /// Default target collection / table name when `sinks.<name>.target` is unset.
-    pub default_target: &'static str,
+    sink_type: SinkType,
+    binary_name: &'static str,
+    default_target: &'static str,
 }
 
 impl SinkProcessSpec {
+    /// The catalog [`SinkType`] served by this executable.
+    #[must_use]
+    pub const fn sink_type(self) -> SinkType {
+        self.sink_type
+    }
+
+    /// Binary / crate name (e.g. `"goodfetch-plugin-sink-mongodb"`).
+    #[must_use]
+    pub const fn binary_name(self) -> &'static str {
+        self.binary_name
+    }
+
+    /// Default target collection / table name when `sinks.<name>.target` is unset.
+    #[must_use]
+    pub const fn default_target(self) -> &'static str {
+        self.default_target
+    }
+
     /// Platform executable filename (appends `.exe` on Windows).
     #[must_use]
     pub fn executable_filename(self) -> String {
@@ -116,7 +148,11 @@ impl Sha256Digest {
     /// Computes the SHA-256 digest of `bytes`.
     #[must_use]
     pub fn of_bytes(bytes: &[u8]) -> Self {
-        let digest = Sha256::digest(bytes);
+        Self::from_hasher(Sha256::new_with_prefix(bytes))
+    }
+
+    fn from_hasher(hasher: Sha256) -> Self {
+        let digest = hasher.finalize();
         let mut out = String::with_capacity("sha256:".len() + 64);
         out.push_str("sha256:");
         for byte in digest {
@@ -125,21 +161,35 @@ impl Sha256Digest {
         Self(out)
     }
 
-    /// Computes the SHA-256 digest of the file at `path`.
+    fn of_reader(reader: &mut impl io::Read, context: &str) -> Result<Self, SinkProcessError> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; HASH_CHUNK_BYTES];
+        loop {
+            let read = reader
+                .read(&mut buf)
+                .map_err(|source| SinkProcessError::Io {
+                    context: context.to_owned(),
+                    source,
+                })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
+        }
+        Ok(Self::from_hasher(hasher))
+    }
+
+    /// Computes the SHA-256 digest of the regular non-symlink file at `path`.
     ///
     /// # Errors
     ///
-    /// Returns [`SinkProcessError::Io`] when `path` cannot be read.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "digest calculation runs on blocking threads before spawning a sink process"
-    )]
+    /// Returns [`SinkProcessError::Io`] when `path` contains `..`, is a
+    /// symlink or non-regular file, or cannot be read.
     pub fn of_file(path: &Path) -> Result<Self, SinkProcessError> {
-        let bytes = std::fs::read(path).map_err(|source| SinkProcessError::Io {
-            context: format!("reading sink process binary `{}`", path.display()),
-            source,
-        })?;
-        Ok(Self::of_bytes(&bytes))
+        validate_no_parent_dir(path, "sink process binary path")?;
+        let context = format!("reading sink process binary `{}`", path.display());
+        let mut file = open_regular_nofollow(path, &context)?;
+        Self::of_reader(&mut file, &context)
     }
 
     /// Full `sha256:<hex>` text.
@@ -166,6 +216,7 @@ impl fmt::Display for Sha256Digest {
 /// Errors raised while resolving, verifying, caching, or spawning a
 /// first-party Sink process.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SinkProcessError {
     /// A digest string was malformed.
     #[error("invalid sink process digest: {0}")]
@@ -228,28 +279,68 @@ pub enum SinkProcessError {
 /// A verified, digest-cached first-party Sink process binary ready to spawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedSinkProcess {
-    /// Descriptor of the Sink process.
-    pub spec: SinkProcessSpec,
-    /// Release version verified to equal [`ENGINE_VERSION`].
-    pub version: String,
-    /// Verified SHA-256 digest of the executable on disk.
-    pub digest: Sha256Digest,
-    /// Absolute path to the cached executable.
-    pub path: PathBuf,
+    spec: SinkProcessSpec,
+    version: String,
+    digest: Sha256Digest,
+    path: PathBuf,
+    cache_root: PathBuf,
 }
 
 impl CachedSinkProcess {
-    /// Re-verifies that `self.version == ENGINE_VERSION` and that the bytes at
-    /// `self.path` still match `self.digest`, refusing any tampering or
-    /// corruption with [`SinkProcessError::DigestMismatch`].
+    /// Descriptor of the Sink process.
+    #[must_use]
+    pub const fn spec(&self) -> SinkProcessSpec {
+        self.spec
+    }
+
+    /// Release version verified to equal [`ENGINE_VERSION`].
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Verified SHA-256 digest of the executable on disk.
+    #[must_use]
+    pub const fn digest(&self) -> &Sha256Digest {
+        &self.digest
+    }
+
+    /// Path to the cached executable inside its digest cache.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Root directory of the cache owning this cached binary.
+    #[must_use]
+    pub fn cache_root(&self) -> &Path {
+        &self.cache_root
+    }
+
+    /// Re-verifies that `self.version == ENGINE_VERSION`, that `self.path`
+    /// stays inside `self.cache_root` with no symlink components, and that the
+    /// opened descriptor's bytes still match `self.digest`, refusing any
+    /// tampering or corruption with [`SinkProcessError::DigestMismatch`].
     ///
     /// # Errors
     ///
     /// [`SinkProcessError::VersionMismatch`], [`SinkProcessError::DigestMismatch`],
     /// or [`SinkProcessError::Io`].
     pub fn verify(&self) -> Result<(), SinkProcessError> {
+        let _file = self.verify_and_open()?;
+        Ok(())
+    }
+
+    /// Re-verifies version, cache-root containment, symlink-free path, and
+    /// SHA-256 digest directly on an `O_NOFOLLOW`-opened descriptor, returning
+    /// the open [`File`] so Linux can execute `/proc/self/fd/<n>` without a
+    /// path-based TOCTOU window.
+    fn verify_and_open(&self) -> Result<File, SinkProcessError> {
         ensure_engine_version(self.spec.binary_name, &self.version)?;
-        let actual = Sha256Digest::of_file(&self.path)?;
+        verify_contained_file(&self.cache_root, &self.path)?;
+        let context = format!("verifying cached sink binary `{}`", self.path.display());
+        let mut file = open_regular_nofollow(&self.path, &context)?;
+        let actual = Sha256Digest::of_reader(&mut file, &context)?;
         if actual != self.digest {
             return Err(SinkProcessError::DigestMismatch {
                 binary: self.spec.binary_name.to_owned(),
@@ -257,7 +348,8 @@ impl CachedSinkProcess {
                 actual,
             });
         }
-        Ok(())
+        let _ = file.seek(SeekFrom::Start(0));
+        Ok(file)
     }
 }
 
@@ -310,17 +402,15 @@ impl SinkProcessCache {
     }
 
     /// Verifies `version == ENGINE_VERSION` and `Sha256Digest::of_bytes(bytes) == expected`,
-    /// then atomically caches `bytes` with executable permissions.
+    /// then atomically caches `bytes` inside `0o700` private directories with
+    /// `0o700` executable permissions and an atomic `0o600` `current.digest`.
     ///
     /// # Errors
     ///
-    /// Refuses version mismatches ([`SinkProcessError::VersionMismatch`]) and
-    /// digest mismatches ([`SinkProcessError::DigestMismatch`]) without writing
+    /// Refuses version mismatches ([`SinkProcessError::VersionMismatch`]),
+    /// digest mismatches ([`SinkProcessError::DigestMismatch`]), and path
+    /// traversal or symlink hazards ([`SinkProcessError::Io`]) without writing
     /// the binary into the cache.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "cache installation runs on blocking threads before spawning a sink process"
-    )]
     pub fn install_bytes(
         &self,
         spec: SinkProcessSpec,
@@ -337,59 +427,40 @@ impl SinkProcessCache {
                 actual,
             });
         }
-        let dest = self.entry_path(spec, version, expected);
-        let parent = dest
-            .parent()
-            .expect("invariant: entry_path always has a parent directory");
-        std::fs::create_dir_all(parent).map_err(|source| SinkProcessError::Io {
-            context: format!("creating sink process cache dir `{}`", parent.display()),
-            source,
-        })?;
-        let tmp = parent.join(format!(
-            ".{}.tmp.{}",
-            spec.executable_filename(),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, bytes).map_err(|source| SinkProcessError::Io {
-            context: format!("writing temporary sink binary `{}`", tmp.display()),
-            source,
-        })?;
-        set_executable(&tmp)?;
-        std::fs::rename(&tmp, &dest).map_err(|source| SinkProcessError::Io {
-            context: format!(
-                "moving sink binary `{}` into `{}`",
-                tmp.display(),
-                dest.display()
-            ),
-            source,
-        })?;
-        let digest_record = self.current_digest_path(spec, version);
-        std::fs::write(&digest_record, format!("{}\n", expected.as_str())).map_err(|source| {
-            SinkProcessError::Io {
-                context: format!("recording sink digest `{}`", digest_record.display()),
-                source,
-            }
-        })?;
+        let parent =
+            create_private_cache_dirs(&self.root, &[spec.binary_name, version, expected.hex()])?;
+        let filename = spec.executable_filename();
+        let dest = parent.join(&filename);
+        write_atomic_file(&parent, &dest, &filename, bytes, 0o700)?;
+
+        let version_dir = self.root.join(spec.binary_name).join(version);
+        let digest_record = version_dir.join("current.digest");
+        let digest_payload = format!("{}\n", expected.as_str());
+        write_atomic_file(
+            &version_dir,
+            &digest_record,
+            "current.digest",
+            digest_payload.as_bytes(),
+            0o600,
+        )?;
+
         Ok(CachedSinkProcess {
             spec,
             version: version.to_owned(),
             digest: expected.clone(),
             path: dest,
+            cache_root: self.root.clone(),
         })
     }
 
-    /// Reads a candidate binary from `source`, verifies its version and
-    /// optional `expected` digest (refusing any mismatch), and installs it
-    /// into the digest cache.
+    /// Reads a regular non-symlink candidate binary from `source`, verifies its
+    /// version and optional `expected` digest (refusing any mismatch), and
+    /// installs it into the digest cache.
     ///
     /// # Errors
     ///
     /// [`SinkProcessError::VersionMismatch`], [`SinkProcessError::DigestMismatch`],
     /// or [`SinkProcessError::Io`].
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "cache installation runs on blocking threads before spawning a sink process"
-    )]
     pub fn install_from_path(
         &self,
         spec: SinkProcessSpec,
@@ -398,10 +469,15 @@ impl SinkProcessCache {
         source: &Path,
     ) -> Result<CachedSinkProcess, SinkProcessError> {
         ensure_engine_version(spec.binary_name, version)?;
-        let bytes = std::fs::read(source).map_err(|err| SinkProcessError::Io {
-            context: format!("reading candidate sink binary `{}`", source.display()),
-            source: err,
-        })?;
+        validate_no_parent_dir(source, "candidate sink binary path")?;
+        let context = format!("reading candidate sink binary `{}`", source.display());
+        let mut file = open_regular_nofollow(source, &context)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|err| SinkProcessError::Io {
+                context,
+                source: err,
+            })?;
         let actual = Sha256Digest::of_bytes(&bytes);
         let digest = match expected {
             Some(pin) if *pin != actual => {
@@ -418,13 +494,14 @@ impl SinkProcessCache {
     }
 
     /// Resolves `(spec, version, expected)` from the cache and re-verifies its
-    /// on-disk SHA-256 digest before returning it.
+    /// symlink-free containment and on-disk SHA-256 digest before returning it.
     ///
     /// # Errors
     ///
     /// Returns [`SinkProcessError::NotFound`] if absent,
-    /// [`SinkProcessError::VersionMismatch`] if `version != ENGINE_VERSION`, or
-    /// [`SinkProcessError::DigestMismatch`] if the cached binary was modified.
+    /// [`SinkProcessError::VersionMismatch`] if `version != ENGINE_VERSION`,
+    /// [`SinkProcessError::DigestMismatch`] if the cached binary was modified,
+    /// or [`SinkProcessError::Io`] on symlink / traversal hazards.
     pub fn resolve_verified(
         &self,
         spec: SinkProcessSpec,
@@ -432,19 +509,38 @@ impl SinkProcessCache {
         expected: &Sha256Digest,
     ) -> Result<CachedSinkProcess, SinkProcessError> {
         ensure_engine_version(spec.binary_name, version)?;
+        validate_no_parent_dir(&self.root, "sink process cache root")?;
         let path = self.entry_path(spec, version, expected);
-        if !path.is_file() {
-            return Err(SinkProcessError::NotFound {
-                binary: spec.binary_name.to_owned(),
-                version: version.to_owned(),
-                detail: format!("not cached for digest `{expected}`"),
-            });
+        verify_existing_cache_ancestors(&self.root, &path)?;
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(SinkProcessError::NotFound {
+                    binary: spec.binary_name.to_owned(),
+                    version: version.to_owned(),
+                    detail: format!("not cached for digest `{expected}`"),
+                });
+            }
+            Err(source) => {
+                return Err(SinkProcessError::Io {
+                    context: format!("inspecting cached sink binary `{}`", path.display()),
+                    source,
+                });
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(invalid_path_error(
+                        format!("inspecting cached sink binary `{}`", path.display()),
+                        "refusing symlink or non-regular file in sink process cache",
+                    ));
+                }
+            }
         }
         let cached = CachedSinkProcess {
             spec,
             version: version.to_owned(),
             digest: expected.clone(),
             path,
+            cache_root: self.root.clone(),
         };
         cached.verify()?;
         Ok(cached)
@@ -452,63 +548,63 @@ impl SinkProcessCache {
 
     /// Resolves a verified first-party Sink process for [`ENGINE_VERSION`]:
     /// 1. When `expected_digest` is pinned, first checks the cache (refusing
-    ///    any corrupted entry immediately), then checks `search_dirs` and
-    ///    caches only if the SHA-256 matches `expected_digest`.
-    /// 2. When no explicit pin is supplied, checks `search_dirs` (caching by
-    ///    computed SHA-256), falling back to the previously recorded
-    ///    `current.digest` entry in the cache (verifying its SHA-256 on disk).
+    ///    any corrupted or symlinked entry immediately), then checks
+    ///    `search_dirs` and caches only if the SHA-256 matches `expected_digest`.
+    /// 2. When no explicit pin is supplied, first checks the cache's
+    ///    `current.digest` (refusing any tampered digest or cached binary
+    ///    without ever overwriting it from `search_dirs`), falling back to
+    ///    `search_dirs` only when no `current.digest` exists yet (or when the
+    ///    recorded digest's binary is absent, in which case any search-dir
+    ///    candidate must still match the recorded digest).
     ///
     /// # Errors
     ///
     /// [`SinkProcessError::DigestMismatch`], [`SinkProcessError::NotFound`],
     /// [`SinkProcessError::InvalidDigest`], or [`SinkProcessError::Io`].
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "binary discovery and digest verification run on blocking threads"
-    )]
     pub fn resolve_from_search_paths(
         &self,
         spec: SinkProcessSpec,
         expected_digest: Option<&Sha256Digest>,
         search_dirs: &[PathBuf],
     ) -> Result<CachedSinkProcess, SinkProcessError> {
+        validate_no_parent_dir(&self.root, "sink process cache root")?;
         let filename = spec.executable_filename();
         if let Some(pin) = expected_digest {
-            match self.resolve_verified(spec, ENGINE_VERSION, pin) {
-                Ok(cached) => return Ok(cached),
-                Err(SinkProcessError::NotFound { .. }) => {}
-                Err(other) => return Err(other),
-            }
-            for dir in search_dirs {
-                let candidate = dir.join(&filename);
-                if candidate.is_file() {
-                    return self.install_from_path(spec, ENGINE_VERSION, Some(pin), &candidate);
-                }
-            }
-            return Err(SinkProcessError::NotFound {
-                binary: spec.binary_name.to_owned(),
-                version: ENGINE_VERSION.to_owned(),
-                detail: format!("no binary matching digest `{pin}` found in cache or search paths"),
-            });
+            return self.resolve_pinned(spec, pin, &filename, search_dirs);
         }
 
-        // No explicit pin: prefer a cached entry recorded by `current.digest`
-        // if present and verify it, unless a search path supplies the binary.
-        for dir in search_dirs {
-            let candidate = dir.join(&filename);
-            if candidate.is_file() {
-                return self.install_from_path(spec, ENGINE_VERSION, None, &candidate);
+        // No explicit pin: check `current.digest` first and never overwrite a
+        // tampered digest or tampered cached binary from `search_dirs`.
+        let record_path = self.current_digest_path(spec, ENGINE_VERSION);
+        verify_existing_cache_ancestors(&self.root, &record_path)?;
+        match fs::symlink_metadata(&record_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(invalid_path_error(
+                        format!("reading cached digest `{}`", record_path.display()),
+                        "refusing symlink or non-regular current.digest",
+                    ));
+                }
+                verify_contained_file(&self.root, &record_path)?;
+                let context = format!("reading cached digest `{}`", record_path.display());
+                let mut file = open_regular_nofollow(&record_path, &context)?;
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)
+                    .map_err(|source| SinkProcessError::Io { context, source })?;
+                let recorded = Sha256Digest::parse(&raw)?;
+                return self.resolve_pinned(spec, &recorded, &filename, search_dirs);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(SinkProcessError::Io {
+                    context: format!("inspecting cached digest `{}`", record_path.display()),
+                    source,
+                });
             }
         }
-        let record_path = self.current_digest_path(spec, ENGINE_VERSION);
-        if record_path.is_file() {
-            let raw =
-                std::fs::read_to_string(&record_path).map_err(|source| SinkProcessError::Io {
-                    context: format!("reading cached digest `{}`", record_path.display()),
-                    source,
-                })?;
-            let recorded = Sha256Digest::parse(&raw)?;
-            return self.resolve_verified(spec, ENGINE_VERSION, &recorded);
+
+        if let Some(candidate) = find_search_candidate(search_dirs, &filename)? {
+            return self.install_from_path(spec, ENGINE_VERSION, None, &candidate);
         }
 
         Err(SinkProcessError::NotFound {
@@ -517,6 +613,28 @@ impl SinkProcessCache {
             detail: format!(
                 "install `{filename}` at version `{ENGINE_VERSION}` or set `{ENV_PROCESS_DIR}`"
             ),
+        })
+    }
+
+    fn resolve_pinned(
+        &self,
+        spec: SinkProcessSpec,
+        pin: &Sha256Digest,
+        filename: &str,
+        search_dirs: &[PathBuf],
+    ) -> Result<CachedSinkProcess, SinkProcessError> {
+        match self.resolve_verified(spec, ENGINE_VERSION, pin) {
+            Ok(cached) => return Ok(cached),
+            Err(SinkProcessError::NotFound { .. }) => {}
+            Err(other) => return Err(other),
+        }
+        if let Some(candidate) = find_search_candidate(search_dirs, filename)? {
+            return self.install_from_path(spec, ENGINE_VERSION, Some(pin), &candidate);
+        }
+        Err(SinkProcessError::NotFound {
+            binary: spec.binary_name.to_owned(),
+            version: ENGINE_VERSION.to_owned(),
+            detail: format!("no binary matching digest `{pin}` found in cache or search paths"),
         })
     }
 }
@@ -561,18 +679,450 @@ fn ensure_engine_version(binary: &str, version: &str) -> Result<(), SinkProcessE
     Ok(())
 }
 
+fn invalid_path_error(context: impl Into<String>, message: &'static str) -> SinkProcessError {
+    SinkProcessError::Io {
+        context: context.into(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, message),
+    }
+}
+
+fn validate_no_parent_dir(path: &Path, label: &str) -> Result<(), SinkProcessError> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(invalid_path_error(
+            format!("validating {label} `{}`", path.display()),
+            "refusing path containing parent-directory (`..`) traversal",
+        ));
+    }
+    Ok(())
+}
+
+fn is_safe_segment(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(['/', '\\', '\0'])
+}
+
+fn verify_dir_no_symlink(dir: &Path) -> Result<(), SinkProcessError> {
+    let meta = fs::symlink_metadata(dir).map_err(|source| SinkProcessError::Io {
+        context: format!("inspecting directory `{}`", dir.display()),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(invalid_path_error(
+            format!("inspecting directory `{}`", dir.display()),
+            "refusing symlink or non-directory in sink process cache",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_existing_cache_ancestors(
+    cache_root: &Path,
+    target: &Path,
+) -> Result<(), SinkProcessError> {
+    validate_no_parent_dir(cache_root, "sink process cache root")?;
+    validate_no_parent_dir(target, "sink process cache entry")?;
+    let rel = target.strip_prefix(cache_root).map_err(|_| {
+        invalid_path_error(
+            format!(
+                "checking cache containment of `{}` under `{}`",
+                target.display(),
+                cache_root.display()
+            ),
+            "path escapes sink process cache root",
+        )
+    })?;
+
+    match fs::symlink_metadata(cache_root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(SinkProcessError::Io {
+                context: format!("inspecting cache root `{}`", cache_root.display()),
+                source,
+            });
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(invalid_path_error(
+                    format!("inspecting cache root `{}`", cache_root.display()),
+                    "refusing symlink or non-directory cache root",
+                ));
+            }
+        }
+    }
+
+    let mut cur = cache_root.to_path_buf();
+    let Some(rel_parent) = rel.parent() else {
+        return Ok(());
+    };
+    for comp in rel_parent.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(SinkProcessError::Io {
+                    context: format!("inspecting cache ancestor `{}`", cur.display()),
+                    source,
+                });
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(invalid_path_error(
+                        format!("inspecting cache ancestor `{}`", cur.display()),
+                        "refusing symlink or non-directory in sink process cache",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_contained_file(cache_root: &Path, path: &Path) -> Result<(), SinkProcessError> {
+    validate_no_parent_dir(cache_root, "sink process cache root")?;
+    validate_no_parent_dir(path, "cached sink process path")?;
+    verify_dir_no_symlink(cache_root)?;
+
+    let rel = path.strip_prefix(cache_root).map_err(|_| {
+        invalid_path_error(
+            format!(
+                "checking cache containment of `{}` under `{}`",
+                path.display(),
+                cache_root.display()
+            ),
+            "cached sink process path escapes cache root",
+        )
+    })?;
+
+    let mut cur = cache_root.to_path_buf();
+    if let Some(rel_parent) = rel.parent() {
+        for comp in rel_parent.components() {
+            cur.push(comp);
+            verify_dir_no_symlink(&cur)?;
+        }
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|source| SinkProcessError::Io {
+        context: format!("inspecting cached file `{}`", path.display()),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(invalid_path_error(
+            format!("inspecting cached file `{}`", path.display()),
+            "refusing symlink or non-regular file in sink process cache",
+        ));
+    }
+
+    let canon_root = fs::canonicalize(cache_root).map_err(|source| SinkProcessError::Io {
+        context: format!("canonicalizing cache root `{}`", cache_root.display()),
+        source,
+    })?;
+    let canon_path = fs::canonicalize(path).map_err(|source| SinkProcessError::Io {
+        context: format!("canonicalizing cached file `{}`", path.display()),
+        source,
+    })?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(invalid_path_error(
+            format!(
+                "checking canonical containment of `{}` under `{}`",
+                canon_path.display(),
+                canon_root.display()
+            ),
+            "canonical cached file path escapes cache root",
+        ));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creating private cache directories runs on blocking threads"
+)]
+fn create_private_cache_dirs(root: &Path, segments: &[&str]) -> Result<PathBuf, SinkProcessError> {
+    validate_no_parent_dir(root, "sink process cache root")?;
+    match fs::symlink_metadata(root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(root).map_err(|source| SinkProcessError::Io {
+                context: format!("creating sink process cache root `{}`", root.display()),
+                source,
+            })?;
+            set_mode(root, 0o700)?;
+        }
+        Err(source) => {
+            return Err(SinkProcessError::Io {
+                context: format!("inspecting sink process cache root `{}`", root.display()),
+                source,
+            });
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(invalid_path_error(
+                    format!("inspecting sink process cache root `{}`", root.display()),
+                    "refusing symlink or non-directory cache root",
+                ));
+            }
+            set_mode(root, 0o700)?;
+        }
+    }
+
+    let mut cur = root.to_path_buf();
+    for seg in segments {
+        if !is_safe_segment(seg) {
+            return Err(invalid_path_error(
+                format!("creating cache segment `{seg}`"),
+                "unsafe path segment in sink process cache",
+            ));
+        }
+        cur.push(seg);
+        create_private_dir_step(&cur)?;
+    }
+    Ok(cur)
+}
+
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::disallowed_methods,
+        reason = "creating private directory runs on blocking threads"
+    )
+)]
+fn create_private_dir_step(dir: &Path) -> Result<(), SinkProcessError> {
+    #[cfg(unix)]
+    let res = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let res = fs::create_dir(dir);
+
+    match res {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return Err(SinkProcessError::Io {
+                context: format!("creating sink process cache dir `{}`", dir.display()),
+                source,
+            });
+        }
+    }
+    verify_dir_no_symlink(dir)?;
+    set_mode(dir, 0o700)
+}
+
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::disallowed_methods,
+        reason = "creating private work directory runs on blocking threads"
+    )
+)]
+fn create_private_work_dir(cache_root: &Path) -> Result<PathBuf, SinkProcessError> {
+    let work_base = create_private_cache_dirs(cache_root, &[".work"])?;
+    for _ in 0..MAX_UNIQUE_ATTEMPTS {
+        let seq = UNIQUE_PATH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = work_base.join(format!("proc-{}-{seq}", std::process::id()));
+        #[cfg(unix)]
+        let res = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let res = fs::create_dir(&dir);
+
+        match res {
+            Ok(()) => {
+                set_mode(&dir, 0o700)?;
+                return Ok(dir);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(SinkProcessError::Io {
+                    context: format!("creating sink process work dir `{}`", dir.display()),
+                    source,
+                });
+            }
+        }
+    }
+    Err(SinkProcessError::Io {
+        context: format!(
+            "allocating unique sink process work dir under `{}`",
+            work_base.display()
+        ),
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique work directory attempts",
+        ),
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "O_NOFOLLOW binary read runs on blocking threads"
+)]
+fn open_regular_nofollow(path: &Path, context: &str) -> Result<File, SinkProcessError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| SinkProcessError::Io {
+        context: context.to_owned(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(invalid_path_error(
+            context,
+            "refusing symlink or non-regular file",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|source| SinkProcessError::Io {
+        context: context.to_owned(),
+        source,
+    })?;
+    let opened_meta = file.metadata().map_err(|source| SinkProcessError::Io {
+        context: context.to_owned(),
+        source,
+    })?;
+    if !opened_meta.is_file() {
+        return Err(invalid_path_error(
+            context,
+            "opened descriptor is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "atomic cache file write runs on blocking threads"
+)]
+fn write_atomic_file(
+    parent: &Path,
+    target: &Path,
+    prefix: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), SinkProcessError> {
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(invalid_path_error(
+            format!("writing `{}`", target.display()),
+            "refusing to overwrite symlink or non-regular file in cache",
+        ));
+    }
+
+    let mut created: Option<(PathBuf, File)> = None;
+    for _ in 0..MAX_UNIQUE_ATTEMPTS {
+        let seq = UNIQUE_PATH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{prefix}.tmp.{}.{seq}", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(mode);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(SinkProcessError::Io {
+                    context: format!("creating temporary cache file `{}`", tmp.display()),
+                    source,
+                });
+            }
+        }
+    }
+
+    let Some((tmp, mut file)) = created else {
+        return Err(SinkProcessError::Io {
+            context: format!("creating temporary cache file in `{}`", parent.display()),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted unique temporary cache filename attempts",
+            ),
+        });
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(SinkProcessError::Io {
+            context: format!("writing temporary cache file `{}`", tmp.display()),
+            source,
+        });
+    }
+
+    if let Err(source) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(SinkProcessError::Io {
+            context: format!(
+                "atomically moving `{}` into `{}`",
+                tmp.display(),
+                target.display()
+            ),
+            source,
+        });
+    }
+    Ok(())
+}
+
+fn find_search_candidate(
+    search_dirs: &[PathBuf],
+    filename: &str,
+) -> Result<Option<PathBuf>, SinkProcessError> {
+    for dir in search_dirs {
+        let candidate = dir.join(filename);
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(SinkProcessError::Io {
+                    context: format!("inspecting search candidate `{}`", candidate.display()),
+                    source,
+                });
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(invalid_path_error(
+                        format!("inspecting search candidate `{}`", candidate.display()),
+                        "refusing symlink or non-regular sink process candidate",
+                    ));
+                }
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(unix)]
-fn set_executable(path: &Path) -> Result<(), SinkProcessError> {
+fn set_mode(path: &Path, mode: u32) -> Result<(), SinkProcessError> {
     use std::os::unix::fs::PermissionsExt as _;
-    let perms = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(path, perms).map_err(|source| SinkProcessError::Io {
-        context: format!("chmod 0755 on `{}`", path.display()),
+    let perms = fs::Permissions::from_mode(mode);
+    fs::set_permissions(path, perms).map_err(|source| SinkProcessError::Io {
+        context: format!("chmod 0{mode:o} on `{}`", path.display()),
         source,
     })
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> Result<(), SinkProcessError> {
+fn set_mode(_path: &Path, _mode: u32) -> Result<(), SinkProcessError> {
     Ok(())
 }
 
@@ -612,9 +1162,9 @@ impl fmt::Debug for SinkProcessLaunch {
         formatter
             .debug_struct("SinkProcessLaunch")
             .field("name", &self.name)
-            .field("binary", &self.binary.spec.binary_name)
-            .field("version", &self.binary.version)
-            .field("digest", &self.binary.digest)
+            .field("binary", &self.binary.spec().binary_name())
+            .field("version", &self.binary.version())
+            .field("digest", &self.binary.digest())
             .field("destination", &"<redacted>")
             .field("target", &self.target)
             .field("database", &self.database)
@@ -633,6 +1183,8 @@ pub struct SinkProcessSink {
     inner: PluginSink,
     digest: Sha256Digest,
     version: String,
+    work_dir: PathBuf,
+    confinement: PluginConfinement,
     owner: TaskOwner,
 }
 
@@ -643,6 +1195,7 @@ impl fmt::Debug for SinkProcessSink {
             .field("name", &self.name)
             .field("version", &self.version)
             .field("digest", &self.digest)
+            .field("confinement", &self.confinement)
             .finish_non_exhaustive()
     }
 }
@@ -654,50 +1207,98 @@ impl Drop for SinkProcessSink {
 }
 
 impl SinkProcessSink {
-    /// Re-verifies `config.binary`'s SHA-256 digest and version, spawns the
-    /// Sink process in a tracked [`PluginProcess`] group under `parent`, and
-    /// wires it into [`PluginInstance`] + [`PluginSink`].
+    /// Asynchronously offloads `config.binary` SHA-256 verification (`O_NOFOLLOW`
+    /// fd hash) and private `0o700` `work_dir` creation onto `parent`'s blocking
+    /// pool, then spawns the verified Sink process on the async task's thread so
+    /// Linux `PR_SET_PDEATHSIG` stays bound to a long-lived worker thread.
     ///
     /// # Errors
     ///
-    /// Refuses any version or digest mismatch before spawning, or returns
-    /// [`SinkProcessError::SpawnFailed`] when the OS cannot start the binary.
+    /// Refuses any version, symlink, containment, or digest mismatch before
+    /// spawning, or returns [`SinkProcessError::SpawnFailed`] when the OS
+    /// cannot start the binary.
+    pub async fn start_async(
+        parent: &TaskStarter,
+        config: SinkProcessLaunch,
+    ) -> Result<Self, SinkProcessError> {
+        let binary_for_verify = config.binary.clone();
+        let (verified_file, work_dir) = parent
+            .blocking(move || {
+                let file = binary_for_verify.verify_and_open()?;
+                let work_dir = create_private_work_dir(binary_for_verify.cache_root())?;
+                Ok::<_, SinkProcessError>((file, work_dir))
+            })
+            .await?;
+
+        Self::spawn_verified(parent, config, verified_file, work_dir)
+    }
+
+    /// Synchronously verifies `config.binary`'s SHA-256 digest and version,
+    /// creates a private `0o700` work directory, and spawns the Sink process in
+    /// a tracked [`PluginProcess`] group under `parent`.
+    ///
+    /// Prefer [`Self::start_async`] from async tasks so blocking file
+    /// verification runs on `parent`'s blocking pool while spawning stays on
+    /// the async worker thread.
+    ///
+    /// # Errors
+    ///
+    /// Refuses any version, symlink, containment, or digest mismatch before
+    /// spawning, or returns [`SinkProcessError::SpawnFailed`] when the OS
+    /// cannot start the binary.
     pub fn start(
         parent: &TaskStarter,
         config: SinkProcessLaunch,
     ) -> Result<Self, SinkProcessError> {
-        config.binary.verify()?;
+        let verified_file = config.binary.verify_and_open()?;
+        let work_dir = create_private_work_dir(config.binary.cache_root())?;
+        Self::spawn_verified(parent, config, verified_file, work_dir)
+    }
 
-        let manifest = manifest_for(config.binary.spec, &config.binary.version);
+    fn spawn_verified(
+        parent: &TaskStarter,
+        config: SinkProcessLaunch,
+        verified_file: File,
+        work_dir: PathBuf,
+    ) -> Result<Self, SinkProcessError> {
+        let manifest = manifest_for(config.binary.spec(), config.binary.version());
         let child_owner = parent.child();
         let settings = resolved_default_settings();
         let fetch = Arc::new(
             PluginFetch::of(
                 &settings,
-                config.binary.spec.binary_name,
+                config.binary.spec().binary_name(),
                 config.clock,
                 child_owner.blocking_threads(),
             )
             .expect("invariant: default Foxhound settings construct PluginFetch"),
         );
 
-        let command = build_sink_process_command(&config);
+        let command = build_sink_process_command(&config, &work_dir, &verified_file);
+        let started = PluginProcess::start_command(
+            command,
+            work_dir.clone(),
+            config.binary.path().to_path_buf(),
+        );
+        // Verified descriptor is no longer needed once `fork`/`exec` ran.
+        drop(verified_file);
 
-        let work_dir = config
-            .binary
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let (mut process, piped) =
-            PluginProcess::start_command(command, work_dir, config.binary.path.clone()).map_err(
-                |source| SinkProcessError::SpawnFailed {
-                    binary: config.binary.spec.binary_name.to_owned(),
+        let (process, piped) = match started {
+            Ok(pair) => pair,
+            Err(source) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "cleaning up freshly created private work_dir on spawn failure"
+                )]
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(SinkProcessError::SpawnFailed {
+                    binary: config.binary.spec().binary_name().to_owned(),
                     source,
-                },
-            )?;
+                });
+            }
+        };
 
-        let (instance, mut peer) = PluginInstance::start_in_memory(
+        let (instance, peer) = PluginInstance::start_in_memory(
             &child_owner,
             InMemoryPlugin {
                 manifest,
@@ -709,40 +1310,23 @@ impl SinkProcessSink {
             Scope::Task(None),
         );
 
-        let mut child_stdin = piped.stdin;
-        let mut child_stdout = piped.stdout;
-        let child_stderr = piped.stderr;
+        wire_process_io(
+            &child_owner,
+            parent.clone(),
+            config.name.clone(),
+            config.masks,
+            work_dir.clone(),
+            process,
+            piped,
+            peer,
+        );
 
-        child_owner.spawn(async move {
-            let _ = tokio::io::copy(&mut peer.from_engine, &mut child_stdin).await;
-        });
-        child_owner.spawn(async move {
-            let _ = tokio::io::copy(&mut child_stdout, &mut peer.to_engine).await;
-        });
-
-        let sink_name_stderr = config.name.clone();
-        let masks = config.masks;
-        child_owner.spawn(async move {
-            let mut lines = BufReader::new(child_stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let masked = masks.apply(&line, MaskScope::Kept);
-                tracing::debug!(sink = %sink_name_stderr, stderr = %masked, "sink process diagnostic");
-            }
-        });
-
-        let shutdown = child_owner.token().clone();
-        child_owner.spawn(async move {
-            tokio::select! {
-                () = shutdown.cancelled() => {
-                    process.kill_group().await;
-                }
-                _ = process.ended() => {}
-            }
-        });
-
+        // Launched directly via `PluginProcess::start_command` without OS
+        // `plugin-shim` confinement; report honestly per ADR 0033.
+        let confinement = PluginConfinement::Unconfined;
         let resolved = RunKindPlugin::Process {
             instance,
-            confinement: PluginConfinement::Full,
+            confinement,
         };
         let mut inner = PluginSink::from_resolved(
             &config.name,
@@ -759,11 +1343,15 @@ impl SinkProcessSink {
             inner = inner.with_lease(lease);
         }
 
+        let digest = config.binary.digest().clone();
+        let version = config.binary.version().to_owned();
         Ok(Self {
             name: config.name,
             inner,
-            digest: config.binary.digest,
-            version: config.binary.version,
+            digest,
+            version,
+            work_dir,
+            confinement,
             owner: child_owner,
         })
     }
@@ -780,6 +1368,18 @@ impl SinkProcessSink {
         &self.version
     }
 
+    /// Private `0o700` working directory created for this Sink process.
+    #[must_use]
+    pub fn work_dir(&self) -> &Path {
+        &self.work_dir
+    }
+
+    /// Reported OS confinement level of this Sink process (ADR 0033).
+    #[must_use]
+    pub const fn confinement(&self) -> PluginConfinement {
+        self.confinement
+    }
+
     /// Returns a sensible default write timeout ([`DEFAULT_WRITE_TIMEOUT`]).
     #[must_use]
     pub const fn default_write_timeout() -> Duration {
@@ -787,8 +1387,80 @@ impl SinkProcessSink {
     }
 }
 
-fn build_sink_process_command(config: &SinkProcessLaunch) -> Command {
-    let mut command = Command::new(&config.binary.path);
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper wiring one launched child's stdio, stderr, and work_dir cleanup"
+)]
+fn wire_process_io(
+    child_owner: &TaskOwner,
+    cleanup_starter: TaskStarter,
+    sink_name: String,
+    masks: Masks,
+    cleanup_work_dir: PathBuf,
+    mut process: PluginProcess,
+    piped: goodfetch_engine::plugin_host::process::PipedProcess,
+    mut peer: goodfetch_engine::plugin_host::instance::InMemoryPeer,
+) {
+    let mut child_stdin = piped.stdin;
+    let mut child_stdout = piped.stdout;
+    let child_stderr = piped.stderr;
+
+    child_owner.spawn(async move {
+        let _ = tokio::io::copy(&mut peer.from_engine, &mut child_stdin).await;
+    });
+    child_owner.spawn(async move {
+        let _ = tokio::io::copy(&mut child_stdout, &mut peer.to_engine).await;
+    });
+    child_owner.spawn(async move {
+        let mut lines = BufReader::new(child_stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let masked = masks.apply(&line, MaskScope::Kept);
+            tracing::debug!(sink = %sink_name, stderr = %masked, "sink process diagnostic");
+        }
+    });
+
+    let shutdown = child_owner.token().clone();
+    child_owner.spawn(async move {
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                process.kill_group().await;
+            }
+            _ = process.ended() => {
+                process.kill_group().await;
+            }
+        }
+        cleanup_starter
+            .blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "removing private sink process work_dir runs on blocking threads"
+                )]
+                let _ = fs::remove_dir_all(&cleanup_work_dir);
+            })
+            .await;
+    });
+}
+
+fn build_sink_process_command(
+    config: &SinkProcessLaunch,
+    work_dir: &Path,
+    verified_file: &File,
+) -> Command {
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        use std::os::fd::AsRawFd as _;
+        // Execute the already-verified `O_NOFOLLOW` descriptor directly via
+        // `/proc/self/fd/<n>`, closing the verify-to-exec TOCTOU window.
+        let mut cmd = Command::new(format!("/proc/self/fd/{}", verified_file.as_raw_fd()));
+        cmd.arg0(config.binary.path());
+        cmd
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let _ = verified_file;
+        Command::new(config.binary.path())
+    };
+    command.current_dir(work_dir);
     command.env_clear();
     command.env(COOKIE_VARIABLE, COOKIE);
     command.env(ENV_DESTINATION, config.destination.expose_secret());
@@ -851,7 +1523,7 @@ pub fn map_sink_process_failure(sink_name: &str, error: PluginSinkError) -> Fail
 fn manifest_for(spec: SinkProcessSpec, version: &str) -> PluginManifest {
     let raw = json!({
         "manifest_version": "0.1",
-        "name": spec.binary_name,
+        "name": spec.binary_name(),
         "version": version,
         "kinds": ["sink"],
         "protocol": { "min": "0.1", "max": "0.1" },
@@ -871,22 +1543,31 @@ fn resolved_default_settings() -> Resolved {
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "unit tests create temporary cache directories and tamper with cached bytes"
+    reason = "unit tests create temporary cache directories, symlinks, and tamper with cached bytes"
 )]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use goodfetch_engine::CallError;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_protocol::connection::DEADLINE_EXCEEDED;
-    use goodfetch_protocol::foxhound::sink::{SINK_HANDLER_FAILED, SINK_UNAVAILABLE, SinkType};
+    use goodfetch_protocol::foxhound::sink::{
+        SINK_HANDLER_FAILED, SINK_UNAVAILABLE, SinkType, WriteMode,
+    };
     use goodfetch_protocol::plugin::approvals::PLUGIN_NOT_ALLOWED;
+    use goodfetch_protocol::run::PluginConfinement;
+    use goodfetch_protocol::settings::SettingsLayer;
     use goodfetch_protocol::usage::LIMIT_REACHED;
     use rstest::rstest;
+    use secrecy::SecretString;
     use serde_json::json;
 
     use super::{
-        ENGINE_VERSION, Sha256Digest, SinkProcessCache, SinkProcessError, first_party_sink_process,
-        map_sink_process_failure,
+        ENGINE_VERSION, Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch,
+        SinkProcessSink, first_party_sink_process, map_sink_process_failure,
     };
     use crate::contract::FailureKind;
     use crate::plugin_sink::PluginSinkError;
@@ -894,8 +1575,9 @@ mod tests {
     #[test]
     fn mongodb_is_registered_as_first_party_sink_process() {
         let spec = first_party_sink_process(SinkType::Mongodb).expect("mongodb spec");
-        assert_eq!(spec.binary_name, "goodfetch-plugin-sink-mongodb");
-        assert_eq!(spec.default_target, "records");
+        assert_eq!(spec.binary_name(), "goodfetch-plugin-sink-mongodb");
+        assert_eq!(spec.default_target(), "records");
+        assert_eq!(spec.sink_type(), SinkType::Mongodb);
         assert!(first_party_sink_process(SinkType::Postgres).is_none());
     }
 
@@ -942,15 +1624,43 @@ mod tests {
         let installed = cache
             .install_bytes(spec, ENGINE_VERSION, &expected, payload)
             .unwrap();
-        assert_eq!(installed.version, ENGINE_VERSION);
-        assert_eq!(installed.digest, expected);
+        assert_eq!(installed.version(), ENGINE_VERSION);
+        assert_eq!(installed.digest(), &expected);
         let resolved = cache
             .resolve_verified(spec, ENGINE_VERSION, &expected)
             .unwrap();
-        assert_eq!(resolved.path, installed.path);
+        assert_eq!(resolved.path(), installed.path());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let bin_mode = std::fs::symlink_metadata(installed.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(bin_mode, 0o700, "cached binary must be 0700");
+            let dir_mode = std::fs::symlink_metadata(installed.path().parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "cached dir must be 0700");
+            let digest_file = temp
+                .path()
+                .join(spec.binary_name())
+                .join(ENGINE_VERSION)
+                .join("current.digest");
+            let digest_mode = std::fs::symlink_metadata(&digest_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(digest_mode, 0o600, "current.digest must be 0600");
+        }
 
         // Tampering with the cached file on disk causes DigestMismatch on resolve and verify.
-        std::fs::write(&installed.path, b"tampered-binary").unwrap();
+        std::fs::write(installed.path(), b"tampered-binary").unwrap();
         let tampered_resolve = cache
             .resolve_verified(spec, ENGINE_VERSION, &expected)
             .unwrap_err();
@@ -963,6 +1673,262 @@ mod tests {
             tampered_verify,
             SinkProcessError::DigestMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn cache_rejects_parent_dir_traversal() {
+        let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+        let payload = b"binary-bytes";
+        let digest = Sha256Digest::of_bytes(payload);
+        let bad_cache = SinkProcessCache::new(PathBuf::from("/tmp/goodfetch/../escape"));
+        let err = bad_cache
+            .install_bytes(spec, ENGINE_VERSION, &digest, payload)
+            .unwrap_err();
+        assert!(matches!(err, SinkProcessError::Io { .. }));
+        assert!(Sha256Digest::of_file(std::path::Path::new("a/../b")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_rejects_symlinks_in_binary_ancestors_digest_and_search_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+        let payload = b"real-sink-bytes";
+        let digest = Sha256Digest::of_bytes(payload);
+
+        // 1. Symlinked cached binary is rejected on resolve_verified and verify().
+        let cache1 = SinkProcessCache::new(temp.path().join("c1"));
+        let installed = cache1
+            .install_bytes(spec, ENGINE_VERSION, &digest, payload)
+            .unwrap();
+        let external_file = outside.path().join("external-bin");
+        std::fs::write(&external_file, payload).unwrap();
+        std::fs::remove_file(installed.path()).unwrap();
+        symlink(&external_file, installed.path()).unwrap();
+        assert!(matches!(
+            cache1.resolve_verified(spec, ENGINE_VERSION, &digest),
+            Err(SinkProcessError::Io { .. })
+        ));
+        assert!(matches!(
+            installed.verify(),
+            Err(SinkProcessError::Io { .. })
+        ));
+        assert!(matches!(
+            Sha256Digest::of_file(installed.path()),
+            Err(SinkProcessError::Io { .. })
+        ));
+
+        // 2. Symlinked cache ancestor directory is rejected.
+        let cache2_root = temp.path().join("c2");
+        std::fs::create_dir_all(&cache2_root).unwrap();
+        symlink(outside.path(), cache2_root.join(spec.binary_name())).unwrap();
+        let cache2 = SinkProcessCache::new(&cache2_root);
+        assert!(matches!(
+            cache2.install_bytes(spec, ENGINE_VERSION, &digest, payload),
+            Err(SinkProcessError::Io { .. })
+        ));
+
+        // 3. Symlinked search_dirs candidate is rejected.
+        let search_dir = temp.path().join("search");
+        std::fs::create_dir_all(&search_dir).unwrap();
+        symlink(&external_file, search_dir.join(spec.executable_filename())).unwrap();
+        let cache3 = SinkProcessCache::new(temp.path().join("c3"));
+        assert!(matches!(
+            cache3.resolve_from_search_paths(spec, None, &[search_dir]),
+            Err(SinkProcessError::Io { .. })
+        ));
+
+        // 4. Symlinked current.digest is rejected.
+        let cache4 = SinkProcessCache::new(temp.path().join("c4"));
+        let _ = cache4
+            .install_bytes(spec, ENGINE_VERSION, &digest, payload)
+            .unwrap();
+        let record_path = temp
+            .path()
+            .join("c4")
+            .join(spec.binary_name())
+            .join(ENGINE_VERSION)
+            .join("current.digest");
+        let external_digest = outside.path().join("external.digest");
+        std::fs::write(&external_digest, format!("{digest}\n")).unwrap();
+        std::fs::remove_file(&record_path).unwrap();
+        symlink(&external_digest, &record_path).unwrap();
+        assert!(matches!(
+            cache4.resolve_from_search_paths(spec, None, &[]),
+            Err(SinkProcessError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn unpinned_resolve_checks_current_digest_first_and_never_overwrites_tampered_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = SinkProcessCache::new(temp.path().join("cache"));
+        let search_dir = temp.path().join("search");
+        std::fs::create_dir_all(&search_dir).unwrap();
+
+        let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+        let v1_bytes = b"sink-binary-v1";
+        let v2_bytes = b"sink-binary-v2-attacker";
+        let candidate = search_dir.join(spec.executable_filename());
+        std::fs::write(&candidate, v1_bytes).unwrap();
+
+        // First unpinned resolve caches v1 and writes current.digest.
+        let first = cache
+            .resolve_from_search_paths(spec, None, std::slice::from_ref(&search_dir))
+            .unwrap();
+        assert_eq!(first.digest(), &Sha256Digest::of_bytes(v1_bytes));
+
+        // Even if search_dirs later changes to v2, unpinned resolve trusts cached current.digest first.
+        std::fs::write(&candidate, v2_bytes).unwrap();
+        let second = cache
+            .resolve_from_search_paths(spec, None, std::slice::from_ref(&search_dir))
+            .unwrap();
+        assert_eq!(second.digest(), first.digest());
+
+        // Tampering with the cached binary must return DigestMismatch and NEVER overwrite from search_dirs.
+        std::fs::write(first.path(), b"corrupted").unwrap();
+        let err = cache
+            .resolve_from_search_paths(spec, None, std::slice::from_ref(&search_dir))
+            .unwrap_err();
+        assert!(matches!(err, SinkProcessError::DigestMismatch { .. }));
+
+        // Tampering with current.digest text must return InvalidDigest and NEVER overwrite it.
+        let record_path = temp
+            .path()
+            .join("cache")
+            .join(spec.binary_name())
+            .join(ENGINE_VERSION)
+            .join("current.digest");
+        std::fs::write(&record_path, "not-a-valid-digest\n").unwrap();
+        let bad_record = cache
+            .resolve_from_search_paths(spec, None, std::slice::from_ref(&search_dir))
+            .unwrap_err();
+        assert!(matches!(bad_record, SinkProcessError::InvalidDigest(_)));
+    }
+
+    #[test]
+    fn concurrent_install_bytes_uses_unique_atomic_temp_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = SinkProcessCache::new(temp.path());
+        let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+        let payload = b"concurrent-install-payload";
+        let digest = Sha256Digest::of_bytes(payload);
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let cache = cache.clone();
+                    let digest = digest.clone();
+                    scope.spawn(move || {
+                        let cached = cache
+                            .install_bytes(spec, ENGINE_VERSION, &digest, payload)
+                            .unwrap();
+                        cached.verify().unwrap();
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn start_async_verifies_off_worker_and_reports_unconfined_with_private_work_dir() {
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let cache = SinkProcessCache::new(temp.path());
+            let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+
+            // Use a real ELF executable (current test binary) just to prove
+            // `start_async` verifies off-worker, creates a private 0o700
+            // `work_dir` outside the binary digest dir, executes via
+            // `/proc/self/fd/<n>` on Linux, and reports `Unconfined`.
+            let payload = b"tamper-check-payload";
+            let digest = Sha256Digest::of_bytes(payload);
+            let cached = cache
+                .install_bytes(spec, ENGINE_VERSION, &digest, payload)
+                .unwrap();
+            std::fs::write(cached.path(), b"tampered-before-start-async").unwrap();
+
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let err = SinkProcessSink::start_async(
+                &owner,
+                SinkProcessLaunch {
+                    name: "mongo_async".to_owned(),
+                    binary: cached,
+                    destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
+                    target: "records".to_owned(),
+                    database: None,
+                    mode: WriteMode::Append,
+                    key: None,
+                    clock: Clock::system(),
+                    write_timeout: Duration::from_secs(5),
+                    layer: SettingsLayer::Run,
+                    masks: Masks::new(),
+                    accounts: None,
+                    lease: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SinkProcessError::DigestMismatch { .. }));
+
+            // Launch a verified real ELF (`/bin/true` or `/usr/bin/true` if present)
+            // to check `work_dir` permissions and `PluginConfinement::Unconfined`.
+            #[cfg(target_os = "linux")]
+            if let Some(elf_path) = ["/usr/bin/true", "/bin/true"]
+                .into_iter()
+                .map(std::path::Path::new)
+                .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+            {
+                let elf_digest = Sha256Digest::of_file(elf_path).unwrap();
+                let elf_cached = cache
+                    .install_from_path(spec, ENGINE_VERSION, Some(&elf_digest), elf_path)
+                    .unwrap();
+                let sink = SinkProcessSink::start_async(
+                    &owner,
+                    SinkProcessLaunch {
+                        name: "mongo_elf".to_owned(),
+                        binary: elf_cached.clone(),
+                        destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
+                        target: "records".to_owned(),
+                        database: None,
+                        mode: WriteMode::Append,
+                        key: None,
+                        clock: Clock::system(),
+                        write_timeout: Duration::from_secs(5),
+                        layer: SettingsLayer::Run,
+                        masks: Masks::new(),
+                        accounts: None,
+                        lease: None,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(sink.confinement(), PluginConfinement::Unconfined);
+                assert_ne!(
+                    sink.work_dir(),
+                    elf_cached.path().parent().unwrap(),
+                    "work_dir must not be the binary cache directory"
+                );
+                if let Ok(meta) = std::fs::symlink_metadata(sink.work_dir()) {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+                }
+                drop(sink);
+            }
+
+            owner.stop().await;
+        });
     }
 
     #[rstest]

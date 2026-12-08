@@ -632,11 +632,11 @@ async fn sink_process_cached_by_digest_and_refuses_mismatch() {
     let cached = cache
         .install_from_path(spec, ENGINE_VERSION, Some(&real_digest), &binary)
         .unwrap();
-    assert_eq!(cached.version, ENGINE_VERSION);
-    assert_eq!(cached.digest, real_digest);
+    assert_eq!(cached.version(), ENGINE_VERSION);
+    assert_eq!(cached.digest(), &real_digest);
 
-    // Tampering with the cached executable on disk refuses both resolve and SinkProcessSink::start.
-    std::fs::write(&cached.path, b"corrupted-executable").unwrap();
+    // Tampering with the cached executable on disk refuses both resolve and SinkProcessSink::start_async.
+    std::fs::write(cached.path(), b"corrupted-executable").unwrap();
     let tampered_resolve = cache
         .resolve_verified(spec, ENGINE_VERSION, &real_digest)
         .unwrap_err();
@@ -646,7 +646,7 @@ async fn sink_process_cached_by_digest_and_refuses_mismatch() {
     ));
 
     let owner = TaskOwner::root(BlockingPolicy::Threads);
-    let tampered_launch = SinkProcessSink::start(
+    let tampered_launch = SinkProcessSink::start_async(
         &owner,
         SinkProcessLaunch {
             name: "mongo_tampered".to_owned(),
@@ -664,6 +664,7 @@ async fn sink_process_cached_by_digest_and_refuses_mismatch() {
             lease: None,
         },
     )
+    .await
     .unwrap_err();
     assert!(matches!(
         tampered_launch,

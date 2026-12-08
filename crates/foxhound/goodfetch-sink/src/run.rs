@@ -13,6 +13,7 @@
 //! settings validation).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,6 +74,10 @@ pub struct DeliveryHost {
     pub daemon: Option<Arc<TaskOwner>>,
     /// The HTTP listener's origin when `http_listener.enabled` is on.
     pub http_listener_origin: Option<String>,
+    /// The engine's Home root directory (`<home>`), used to share the
+    /// content-addressed first-party Sink process cache across Runs
+    /// (`<home>/cache/sink-processes`, ADR 0026).
+    pub home_root: Option<PathBuf>,
 }
 
 /// Goodfetch-sink's composition value (ADR 0087): what the crawl's Run
@@ -151,7 +156,12 @@ impl Sinks {
         let DeliveryHost {
             daemon,
             http_listener_origin,
+            home_root,
         } = host;
+        let sink_process_cache_dir = home_root.map_or_else(
+            || run.identity.folder().join("sink-processes"),
+            |root| root.join("cache/sink-processes"),
+        );
         let layer = layer(settings);
         let minimum = minimum(settings);
         let on_failure = on_sink_failure(settings);
@@ -200,6 +210,7 @@ impl Sinks {
                     files_rotation,
                     endpoint: endpoint.clone(),
                     http_listener_origin: http_listener_origin.clone(),
+                    process_cache_dir: sink_process_cache_dir.clone(),
                     identity: run.identity.clone(),
                     state: run.state.clone(),
                     keys: run.keys.clone(),
@@ -481,6 +492,7 @@ struct Sink {
     files_rotation: Option<(usize, Duration)>,
     endpoint: NotificationEndpoint,
     http_listener_origin: Option<String>,
+    process_cache_dir: PathBuf,
     identity: RunIdentity,
     state: RunState,
     keys: RunKeys,
@@ -967,7 +979,7 @@ impl Sink {
                     resolved_settings: &self.resolved_settings,
                     accounts: Some(&self.accounts),
                     bridge_dir: self.identity.folder().join("bridge-sinks"),
-                    sink_process_cache_dir: self.identity.folder().join("sink-processes"),
+                    sink_process_cache_dir: self.process_cache_dir.clone(),
                 };
                 destination
                     .open(

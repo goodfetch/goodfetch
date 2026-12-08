@@ -231,22 +231,25 @@ fn cookieyes(headers: &HeaderMap) -> Reading {
     let Some(text) = text else {
         return Reading::Malformed;
     };
-    let pairs: Vec<(&str, &str)> = text
+    let Some(pairs) = text
         .split(',')
-        .filter_map(|pair| pair.split_once(':'))
-        .collect();
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.split_once(':').filter(|(key, _)| !key.is_empty()))
+        .collect::<Option<Vec<(&str, &str)>>>()
+    else {
+        return Reading::Malformed;
+    };
     match pairs.iter().find(|(key, _)| *key == "action") {
         Some((_, "yes")) => {}
         Some((_, "no")) => return Reading::Unanswered,
         _ => return Reading::Malformed,
     }
-    Reading::Answered(
-        pairs
-            .iter()
-            .filter(|(key, _)| !["consentid", "consent", "action", "necessary"].contains(key))
-            .filter_map(|(_, value)| state(value, "yes", "no"))
-            .collect(),
-    )
+    pairs
+        .iter()
+        .filter(|(key, _)| !["consentid", "consent", "action", "necessary"].contains(key))
+        .map(|(_, value)| state(value, "yes", "no"))
+        .collect::<Option<Vec<bool>>>()
+        .map_or(Reading::Malformed, Reading::Answered)
 }
 
 fn klaro(headers: &HeaderMap) -> Reading {

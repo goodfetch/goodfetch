@@ -967,10 +967,93 @@ const EDGE_HEADER: &str = "x-proving-ground-edge";
 #[case::bot_score("cloudflare_bot_score", "x-proving-ground-cf-bot-score", "2", json!({ "outcome": "failed", "score": 2.0, "reason": "score_below_threshold" }))]
 #[case::not_a_score("cloudflare_bot_score", "x-proving-ground-cf-bot-score", "high", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
 #[case::no_bot_label("aws_waf", "x-amzn-waf-bot-control", "none", json!({ "outcome": "passed" }))]
-#[case::bot_labels("aws_waf", "x-amzn-waf-bot-control", "awswaf:managed:aws:bot-control:signal:automated_browser", json!({ "outcome": "failed", "reason": "awswaf:managed:aws:bot-control:signal:automated_browser" }))]
-#[case::human("botid", "x-proving-ground-botid", "human", json!({ "outcome": "passed" }))]
-#[case::bot("botid", "x-proving-ground-botid", "bot", json!({ "outcome": "failed", "reason": "bot" }))]
+#[case::aws_waf_verified_bot_prefixed(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:bot:verified, awswaf:managed:aws:bot-control:bot:name:goodfetch, awswaf:managed:aws:bot-control:bot:category:search_engine",
+    json!({
+        "outcome": "passed",
+        "classification": "verified_bot",
+        "labels": [
+            "awswaf:managed:aws:bot-control:bot:verified",
+            "awswaf:managed:aws:bot-control:bot:name:goodfetch",
+            "awswaf:managed:aws:bot-control:bot:category:search_engine"
+        ]
+    })
+)]
+#[case::aws_waf_web_bot_auth_verified(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "web_bot_auth:verified",
+    json!({
+        "outcome": "passed",
+        "classification": "verified_bot",
+        "labels": ["web_bot_auth:verified"]
+    })
+)]
+#[case::bot_labels(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:signal:automated_browser",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["awswaf:managed:aws:bot-control:signal:automated_browser"],
+        "reason": "awswaf:managed:aws:bot-control:signal:automated_browser"
+    })
+)]
+#[case::aws_waf_mixed_positive_and_adverse(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "bot:verified, bot:name:goodfetch, signal:automated_browser, unknown:foo",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["bot:verified", "bot:name:goodfetch", "signal:automated_browser", "unknown:foo"],
+        "reason": "signal:automated_browser,unknown:foo"
+    })
+)]
+#[case::aws_waf_unverified_bot(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:bot:unverified",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["awswaf:managed:aws:bot-control:bot:unverified"],
+        "reason": "awswaf:managed:aws:bot-control:bot:unverified"
+    })
+)]
+#[case::aws_waf_targeted(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "awswaf:managed:aws:bot-control:targeted:token:absent",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["awswaf:managed:aws:bot-control:targeted:token:absent"],
+        "reason": "awswaf:managed:aws:bot-control:targeted:token:absent"
+    })
+)]
+#[case::aws_waf_web_bot_auth_invalid(
+    "aws_waf",
+    "x-amzn-waf-bot-control",
+    "web_bot_auth:invalid",
+    json!({
+        "outcome": "failed",
+        "classification": "unverified_bot",
+        "labels": ["web_bot_auth:invalid"],
+        "reason": "web_bot_auth:invalid"
+    })
+)]
+#[case::aws_waf_empty("aws_waf", "x-amzn-waf-bot-control", "", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
+#[case::aws_waf_empty_token("aws_waf", "x-amzn-waf-bot-control", "bot:verified, ,bot:name:goodfetch", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
+#[case::aws_waf_trailing_comma("aws_waf", "x-amzn-waf-bot-control", "bot:verified,", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
+#[case::human("botid", "x-proving-ground-botid", "human", json!({ "outcome": "passed", "classification": "human" }))]
+#[case::botid_verified_bot("botid", "x-proving-ground-botid", "verified_bot", json!({ "outcome": "passed", "classification": "verified_bot" }))]
+#[case::bot("botid", "x-proving-ground-botid", "bot", json!({ "outcome": "failed", "classification": "unverified_bot", "reason": "bot" }))]
 #[case::bypassed("botid", "x-proving-ground-botid", "bypassed", json!({ "outcome": "inconclusive", "reason": "bypassed" }))]
+#[case::botid_malformed("botid", "x-proving-ground-botid", "unknown_value", json!({ "outcome": "inconclusive", "reason": "malformed_edge_verdict" }))]
 fn an_edge_vendors_verdict_is_read_from_the_edges_header(
     #[case] vendor: &str,
     #[case] header: &str,

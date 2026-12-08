@@ -191,3 +191,100 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
     );
     assert_eq!(unit_environment("goodfetch-anubis.service", "TARGET"), copy);
 }
+
+#[test]
+fn botid_serverless_verifier_distinguishes_verified_bot_from_human_bot_and_bypassed() {
+    let env = TestEnv::new();
+    let verify_js = deploy_file("botid/api/verify.js");
+    let script = r#"
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+
+let nextVerification = null;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "botid/server") {
+      return { shortCircuit: true, url: "botid-stub:server" };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "botid-stub:server") {
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: "export async function checkBotId() { return globalThis.__botidNext(); }",
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+globalThis.__botidNext = () => nextVerification;
+
+const calls = [];
+globalThis.fetch = async (url, init) => {
+  calls.push({ url: String(url), headers: init.headers });
+  return new Response("<p>ok</p>", { status: 200 });
+};
+process.env.PROVING_GROUND_ORIGIN = "https://challenges.example";
+process.env.PROVING_GROUND_EDGE_SECRET = "edge-secret-1";
+
+const { POST } = await import(pathToFileURL(process.argv[1]).href);
+
+const cases = [
+  {
+    name: "bypassed_wins_over_verified_bot",
+    verification: { bypassed: true, isHuman: false, isBot: true, isVerifiedBot: true },
+    expected: "bypassed",
+    url: "https://botid.example/botid/verify",
+  },
+  {
+    name: "verified_bot_distinct_from_bot",
+    verification: { bypassed: false, isHuman: false, isBot: true, isVerifiedBot: true },
+    expected: "verified_bot",
+    url: "https://botid.example/botid/verify?trial=t-vb-1",
+  },
+  {
+    name: "human",
+    verification: { bypassed: false, isHuman: true, isBot: false, isVerifiedBot: false },
+    expected: "human",
+    url: "https://botid.example/botid/verify",
+  },
+  {
+    name: "unverified_bot",
+    verification: { bypassed: false, isHuman: false, isBot: true, isVerifiedBot: false },
+    expected: "bot",
+    url: "https://botid.example/botid/verify",
+  },
+];
+
+for (const c of cases) {
+  calls.length = 0;
+  nextVerification = c.verification;
+  const response = await POST(new Request(c.url, { method: "POST" }));
+  assert.equal(response.status, 200, c.name);
+  assert.equal(calls.length, 1, c.name);
+  assert.equal(calls[0].headers["x-proving-ground-edge"], "edge-secret-1", c.name);
+  assert.equal(calls[0].headers["x-proving-ground-botid"], c.expected, c.name);
+  if (c.name === "verified_bot_distinct_from_bot") {
+    assert.equal(calls[0].url, "https://challenges.example/botid/verify?trial=t-vb-1", c.name);
+  }
+}
+"#;
+    let output = env
+        .process_command("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .arg(&verify_js)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("node executes BotID verifier unit test");
+    assert!(
+        output.status.success(),
+        "BotID JS unit test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

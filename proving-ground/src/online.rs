@@ -92,10 +92,12 @@
 
 mod config;
 mod consent;
+mod edge;
 mod recaptcha;
 mod trial;
 
 pub(crate) use self::config::Config;
+use self::edge::EdgeVendor;
 use self::recaptcha::Recaptcha;
 use self::trial::TrialVerdicts;
 
@@ -271,11 +273,26 @@ pub(crate) enum Outcome {
     Inconclusive,
 }
 
+/// Optional typed identity classification reported by edge vendors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Classification {
+    Human,
+    VerifiedBot,
+    UnverifiedBot,
+}
+
 /// One vendor's verdict on one challenge, read on the server side.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Verdict {
     pub(crate) vendor: Vendor,
     pub(crate) outcome: Outcome,
+    /// Optional typed classification (`human`, `verified_bot`, `unverified_bot`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) classification: Option<Classification>,
+    /// Parsed edge vendor labels, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) labels: Vec<String>,
     /// The score the vendor gave, for a vendor that scores.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) score: Option<f64>,
@@ -293,6 +310,8 @@ impl Verdict {
         Self {
             vendor,
             outcome,
+            classification: None,
+            labels: Vec::new(),
             score: None,
             reason: Some(reason.to_owned()),
             trial: None,
@@ -303,6 +322,8 @@ impl Verdict {
         Self {
             vendor,
             outcome: Outcome::Passed,
+            classification: None,
+            labels: Vec::new(),
             score: None,
             reason: None,
             trial: None,
@@ -365,74 +386,6 @@ struct Issued {
     count: u64,
     /// The salts of the challenges open.
     open: HashSet<String>,
-}
-
-/// A vendor at the edge, and how it is judged.
-#[derive(Clone, Copy)]
-enum EdgeVendor {
-    CloudflareBotScore { min_score: f64 },
-    AwsWaf,
-    Botid,
-}
-
-impl EdgeVendor {
-    fn vendor(self) -> Vendor {
-        match self {
-            Self::CloudflareBotScore { .. } => Vendor::CloudflareBotScore,
-            Self::AwsWaf => Vendor::AwsWaf,
-            Self::Botid => Vendor::Botid,
-        }
-    }
-
-    /// The header the edge forwards its verdict in. AWS WAF prefixes the
-    /// headers its rules insert with `x-amzn-waf-`.
-    fn header(self) -> &'static str {
-        match self {
-            Self::CloudflareBotScore { .. } => "x-proving-ground-cf-bot-score",
-            Self::AwsWaf => "x-amzn-waf-bot-control",
-            Self::Botid => "x-proving-ground-botid",
-        }
-    }
-
-    /// The verdict of the edge's header value.
-    fn judge(self, value: &str) -> Verdict {
-        let vendor = self.vendor();
-        let malformed = || Verdict::new(vendor, Outcome::Inconclusive, "malformed_edge_verdict");
-        match self {
-            Self::CloudflareBotScore { min_score } => {
-                let Some(score) = value
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|score| (1..=99).contains(score))
-                else {
-                    return malformed();
-                };
-                let score = f64::from(score);
-                if score < min_score {
-                    Verdict {
-                        score: Some(score),
-                        ..Verdict::new(vendor, Outcome::Failed, "score_below_threshold")
-                    }
-                } else {
-                    Verdict {
-                        score: Some(score),
-                        ..Verdict::passed(vendor)
-                    }
-                }
-            }
-            Self::AwsWaf => match value {
-                "none" => Verdict::passed(vendor),
-                "" => malformed(),
-                labels => Verdict::new(vendor, Outcome::Failed, labels),
-            },
-            Self::Botid => match value {
-                "human" => Verdict::passed(vendor),
-                "bot" => Verdict::new(vendor, Outcome::Failed, "bot"),
-                "bypassed" => Verdict::new(vendor, Outcome::Inconclusive, "bypassed"),
-                _ => malformed(),
-            },
-        }
-    }
 }
 
 /// How one configured vendor is judged.

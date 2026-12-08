@@ -115,6 +115,8 @@ mod tests {
         Verdict {
             vendor,
             outcome,
+            classification: None,
+            labels: Vec::new(),
             score: None,
             reason: None,
             trial: Some(trial.to_owned()),

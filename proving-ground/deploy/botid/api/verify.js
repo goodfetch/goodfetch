@@ -1,15 +1,18 @@
-// `POST /botid/verify` (#168): asks Vercel BotID about the request, then
+// `POST /botid/verify` (#168, #4604): asks Vercel BotID about the request, then
 // forwards its verdict to the online copy's `/botid/verify` in
-// `x-proving-ground-botid` (`human`, `bot`, or `bypassed` when BotID did not
-// judge it, such as outside production), beside the edge's secret in
-// `x-proving-ground-edge`, and answers with the copy's verdict page. The copy
-// judges, never this function: it trusts the header only beside the secret.
+// `x-proving-ground-botid` (`human`, `verified_bot`, `bot`, or `bypassed` when
+// BotID did not judge it, such as outside production), beside the edge's secret
+// in `x-proving-ground-edge`, and answers with the copy's verdict page. The
+// copy judges, never this function: it trusts the header only beside the secret.
 import { checkBotId } from "botid/server";
 
 /** The header value of BotID's verification. */
 function verdict(verification) {
   if (verification.bypassed) {
     return "bypassed";
+  }
+  if (verification.isVerifiedBot) {
+    return "verified_bot";
   }
   return verification.isHuman && !verification.isBot ? "human" : "bot";
 }

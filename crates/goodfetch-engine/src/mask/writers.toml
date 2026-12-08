@@ -433,6 +433,11 @@ count = 1
 how = "holds no value: Sessions' settings, Secret settings by reference"
 
 [[writer]]
+path = "crates/goodfetch-page/src/uploads.rs"
+count = 4
+how = "holds no value: caller-supplied upload bytes staged verbatim in `<run_folder>/uploads/` for Chromium `DOM.setFileInputFiles`, never engine-resolved Secret values, and removed when the Run ends"
+
+[[writer]]
 path = "crates/goodfetch-schedule/src/store.rs"
 count = 2
 how = "holds no value: the store's identity and each Schedule's target, trigger, time zone, state, creator and creation time"

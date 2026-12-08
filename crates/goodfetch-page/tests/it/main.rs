@@ -12,7 +12,6 @@
 //! (issue 3264).
 
 mod borrow;
-mod browser_host_cancel;
 mod browser_recycle;
 mod cdp_session;
 mod code_sources;

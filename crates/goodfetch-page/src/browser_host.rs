@@ -939,8 +939,13 @@ impl BrowserHostLink {
         id: &RequestId,
         reply_rx: &mut ReplyReceiver,
     ) -> Option<Result<Received, ErrorObject>> {
-        if let Ok(reply) = reply_rx.try_recv() {
-            return Some(reply);
+        match reply_rx.try_recv() {
+            Ok(reply) => return Some(reply),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.pending.lock().await.remove(id);
+                return None;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
         }
         let Some(outgoing) = self.current_outgoing() else {
             self.pending.lock().await.remove(id);
@@ -3545,10 +3550,186 @@ pub(crate) async fn maybe_open_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::runs::{EndedBy, Ending, Start, Started};
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::Network;
+    use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Handler, Identity};
+    use goodfetch_protocol::catalog::{Operation, Product};
+    use goodfetch_protocol::connection::ProductVersion;
     use goodfetch_protocol::governor::{
         AllowanceSource, Concurrency, CpuReading, GovernorLevel, KindConcurrency, MemoryReading,
         PressureSource, SystemInfo,
     };
+    use goodfetch_protocol::run::{RunKind, Tags};
+    use goodfetch_test_support::TestEnv;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    /// Runs `body` inside an in-process Engine call with a live Run and `CallContext`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit tests run on the paused test Clock and seeded Entropy (ADR 0059)"
+    )]
+    fn run_with_context<F, Fut>(body: F)
+    where
+        F: FnOnce(RunParts, CallContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        const TEST_OP: Operation = Operation {
+            name: "test.browser_host_unit",
+            description: "In-process unit test operation for BrowserHostLink internals.",
+            cancellable: true,
+            ..RUN_START
+        };
+        let env = TestEnv::new();
+        let body = Arc::new(StdMutex::new(Some(body)));
+        let handler = Handler::new(&TEST_OP, move |_params: Value, context: CallContext| {
+            let body = Arc::clone(&body);
+            async move {
+                let run_id = RunId::parse("bh-unit-run").expect("invariant: run id");
+                let started = context
+                    .runs()
+                    .start(Start {
+                        run_id: Some(run_id),
+                        tags: Tags::default(),
+                        kind: RunKind::Collie,
+                        needs: Product::Collie,
+                        inputs: BTreeMap::new(),
+                        ended_by: EndedBy::Driver,
+                        initialize: None,
+                        policy_version: None,
+                        weakened: Vec::new(),
+                        binding: None,
+                        clean_up_digest: None,
+                        checkpoint_interval: None,
+                        timeout: None,
+                        settings: None,
+                        detached: false,
+                    })
+                    .await
+                    .map_err(goodfetch_engine::run::start_error)?;
+                let Started::New(run) = started else {
+                    panic!("expected new run");
+                };
+                let run_end = run.end.clone();
+                let f = body
+                    .lock()
+                    .take()
+                    .expect("invariant: unit test body runs once");
+                f(run, context).await;
+                run_end.end(Ending::Finished(Vec::new())).await;
+                Ok(json!({}))
+            }
+        });
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_engine::Contribution::new("test").with_handler(handler));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("1.4.0").expect("invariant: version"),
+            channel: Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition)
+            .expect("invariant: composition")
+            .with_metrics(Metrics::none());
+
+        goodfetch_test_support::runtime().block_on(async {
+            let deps = Dependencies {
+                environment: BTreeMap::new(),
+                keychain: goodfetch_engine::secrets::Keychain::absent(),
+                home: Home::new(env.home().to_owned()),
+                clock: Clock::paused(env.start_time()),
+                entropy: Entropy::seeded(env.seed()),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            };
+            let (network, dialer) = transport::in_memory();
+            let client = async {
+                let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                let mut lines = BufReader::new(reader).lines();
+                let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+                    let mut bytes = serde_json::to_vec(&msg).unwrap();
+                    bytes.push(b'\n');
+                    writer.write_all(&bytes).await.unwrap();
+                    writer.flush().await.unwrap();
+                };
+                send(
+                    &mut writer,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "hello",
+                        "params": {
+                            "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
+                            "surface": "rust",
+                            "needs": "collie",
+                            "product_version": "1.4.0",
+                        }
+                    }),
+                )
+                .await;
+                let _ = lines.next_line().await.unwrap().unwrap();
+                send(
+                    &mut writer,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": TEST_OP.name,
+                        "params": {}
+                    }),
+                )
+                .await;
+                let reply_line = lines.next_line().await.unwrap().unwrap();
+                let reply: Value = serde_json::from_str(&reply_line).unwrap();
+                assert_eq!(reply["error"], Value::Null, "test op failed: {reply}");
+                writer.shutdown().await.unwrap();
+            };
+            let (served, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), deps),
+                client
+            );
+            served.unwrap();
+        });
+    }
+
+    #[test]
+    fn settle_cancelled_call_returns_none_when_reply_tx_dropped_while_transport_present() {
+        run_with_context(|run, context| async move {
+            let remote = Arc::new(RemoteSessions::default());
+            let link = BrowserHostLink::construct(
+                1,
+                HostKind::Hosted,
+                &run,
+                Map::new(),
+                context.events().clone(),
+                context.engine().clone(),
+                Arc::downgrade(&remote),
+                None,
+            );
+            let (outgoing, _outgoing_rx) = mpsc::channel::<Outbound>(4);
+            *link.transport.lock() = Some(ActiveTransport {
+                outgoing,
+                transport_shutdown: link.shutdown.child_token(),
+            });
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            drop(reply_tx);
+
+            let settled = link
+                .settle_cancelled_call(&RequestId::Number(99), &mut reply_rx)
+                .await;
+            assert!(
+                settled.is_none(),
+                "dropped reply_tx while transport is still Some must return None without panicking"
+            );
+            link.shutdown().await;
+        });
+    }
 
     /// Covers: story:5-109
     #[test]

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
@@ -43,6 +44,51 @@ use crate::handler_page::NoBlocks;
 
 /// Visibly fake non-secret test token written to a temporary `token_file`.
 const TEST_TOKEN: &str = "browser-host-cancel-test-token-not-a-secret";
+
+/// Holds Tokio's paused current-thread clock still during real loopback TCP
+/// I/O (cf. `crates/goodfetch-engine/tests/it/held_clock.rs` and
+/// `docs/testing/injection-and-determinism.md`), preventing Tokio's
+/// paused-clock auto-advance from firing the 5s cancel-settlement timer early
+/// on an idle poll cycle while real socket frames are in flight.
+struct ClockHold {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<bool>>,
+}
+
+impl ClockHold {
+    fn acquire() -> Self {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let task = tokio::task::spawn_blocking(move || released.recv().is_err());
+        Self {
+            release: Some(release),
+            task: Some(task),
+        }
+    }
+
+    /// Releases the clock hold, advances the paused clock by `duration`, and
+    /// re-acquires the hold for any subsequent real loopback TCP I/O.
+    async fn advance(&mut self, duration: Duration) {
+        drop(self.release.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        tokio::time::advance(duration).await;
+        *self = Self::acquire();
+    }
+
+    async fn finish(mut self) {
+        drop(self.release.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ClockHold {
+    fn drop(&mut self) {
+        drop(self.release.take());
+    }
+}
 
 /// Minimal `HandlerPages` stand-in that serves no local product pages.
 struct NoServedPages;
@@ -434,8 +480,9 @@ where
         tokio::io::Lines<BufReader<ConnectionReader>>,
         String,
         HostHandles,
+        ClockHold,
     ) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = ClockHold>,
 {
     let env = TestEnv::new();
     let token_path = env.folder().join("browser-host.token");
@@ -450,6 +497,7 @@ where
     };
 
     goodfetch_test_support::runtime().block_on(async {
+        let clock_hold = ClockHold::acquire();
         let (listener, endpoint) = Network::Os
             .listen_at("127.0.0.1:0".parse().expect("invariant: loopback addr"))
             .await
@@ -475,14 +523,15 @@ where
                 &token_path,
             )
             .await;
-            scenario(env, writer, lines, page_id, client_handles).await;
+            scenario(env, writer, lines, page_id, client_handles, clock_hold).await
         };
 
-        let (served, (), ()) = tokio::join!(
+        let (served, (), clock_hold) = tokio::join!(
             engine.run_attached(Network::InMemory(network), deps),
             host,
             client
         );
+        clock_hold.finish().await;
         served.expect("invariant: engine ran");
     });
 }
@@ -496,7 +545,7 @@ fn browser_host_cancel_settles_remotely_before_answering_client() {
     with_scripted_host(
         RemoteCancelBehavior::HoldUntilReleased,
         "run-cancel-race",
-        |_env, mut writer, mut lines, page_id, handles| async move {
+        |_env, mut writer, mut lines, page_id, handles, clock_hold| async move {
             write_json_line(
                 &mut writer,
                 &json!({
@@ -574,6 +623,7 @@ fn browser_host_cancel_settles_remotely_before_answering_client() {
             .await;
             let _ = read_reply(&mut lines, 6).await;
             writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
         },
     );
 }
@@ -586,7 +636,7 @@ fn browser_host_raw_call_cancel_settles_remotely_and_flushes_trace() {
     with_scripted_host(
         RemoteCancelBehavior::HoldUntilReleased,
         "run-cancel-raw",
-        |env, mut writer, mut lines, page_id, handles| async move {
+        |env, mut writer, mut lines, page_id, handles, clock_hold| async move {
             write_json_line(
                 &mut writer,
                 &json!({
@@ -663,6 +713,7 @@ fn browser_host_raw_call_cancel_settles_remotely_and_flushes_trace() {
             .await;
             let _ = read_reply(&mut lines, 5).await;
             writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
         },
     );
 }
@@ -674,7 +725,7 @@ fn browser_host_cancel_preserves_result_when_remote_call_already_finished() {
     with_scripted_host(
         RemoteCancelBehavior::FinishBeforeCancel,
         "run-cancel-finished",
-        |_env, mut writer, mut lines, page_id, handles| async move {
+        |_env, mut writer, mut lines, page_id, handles, clock_hold| async move {
             write_json_line(
                 &mut writer,
                 &json!({
@@ -716,6 +767,7 @@ fn browser_host_cancel_preserves_result_when_remote_call_already_finished() {
             .await;
             let _ = read_reply(&mut lines, 5).await;
             writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
         },
     );
 }
@@ -728,7 +780,7 @@ fn browser_host_cancel_returns_call_cancelled_when_link_drops() {
     with_scripted_host(
         RemoteCancelBehavior::DropConnection,
         "run-cancel-drop",
-        |_env, mut writer, mut lines, page_id, handles| async move {
+        |_env, mut writer, mut lines, page_id, handles, clock_hold| async move {
             write_json_line(
                 &mut writer,
                 &json!({
@@ -772,6 +824,81 @@ fn browser_host_cancel_returns_call_cancelled_when_link_drops() {
             .await;
             let _ = read_reply(&mut lines, 5).await;
             writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
+        },
+    );
+}
+
+/// Dropping the remote Browser host link while settling `$/cancel` on a raw
+/// call (`_meta.raw = true`) answers `call_cancelled` (`by: "client"`) without
+/// panicking and flushes `trace/calls.jsonl` (ADR 0099).
+#[test]
+fn browser_host_raw_call_cancel_flushes_trace_when_link_drops() {
+    with_scripted_host(
+        RemoteCancelBehavior::DropConnection,
+        "run-cancel-raw-drop",
+        |env, mut writer, mut lines, page_id, handles, clock_hold| async move {
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": PAGE_ADD_INIT_SCRIPT.name,
+                    "params": {
+                        "_meta": { "raw": true },
+                        "page_id": page_id,
+                        "function": "() => {}",
+                    }
+                }),
+            )
+            .await;
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": CANCEL,
+                    "params": { "id": 4 }
+                }),
+            )
+            .await;
+
+            handles.cancel_received.notified().await;
+            let reply = read_reply(&mut lines, 4).await;
+            assert_eq!(
+                reply["error"]["data"],
+                json!({ "code": "call_cancelled", "retryable": false, "by": "client" }),
+                "{reply}"
+            );
+
+            let calls_path = home::per_major(
+                env.home(),
+                &ProductVersion::parse("1.4.0").expect("invariant: version"),
+            )
+            .join(RUNS)
+            .join("run-cancel-raw-drop")
+            .join(RUN_TRACE_CALLS);
+            let trace = std::fs::read_to_string(&calls_path).expect("trace/calls.jsonl written");
+            let entries: Vec<Value> = trace
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("valid trace json"))
+                .collect();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0]["operation"], json!(PAGE_ADD_INIT_SCRIPT.name));
+            assert_eq!(entries[0]["ended"], json!({ "failed": "call_cancelled" }));
+
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": RUN_FINISH.name,
+                    "params": { "run_id": "run-cancel-raw-drop" }
+                }),
+            )
+            .await;
+            let _ = read_reply(&mut lines, 5).await;
+            writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
         },
     );
 }
@@ -783,7 +910,7 @@ fn browser_host_cancel_is_bounded_when_remote_never_replies() {
     with_scripted_host(
         RemoteCancelBehavior::NeverReply,
         "run-cancel-timeout",
-        |_env, mut writer, mut lines, page_id, handles| async move {
+        |_env, mut writer, mut lines, page_id, handles, mut clock_hold| async move {
             write_json_line(
                 &mut writer,
                 &json!({
@@ -808,10 +935,25 @@ fn browser_host_cancel_is_bounded_when_remote_never_replies() {
             .await;
 
             handles.cancel_received.notified().await;
-            // On the paused test Clock, Tokio advances past the bounded cancel
-            // settlement timeout once all tasks are idle waiting for the wedged
-            // remote reply.
-            let reply = read_reply(&mut lines, 4).await;
+            // Hold the paused clock until `$/cancel` actually crossed loopback
+            // TCP, then release and advance past the 5s cancel-settlement bound
+            // explicitly so auto-advance can never fire prematurely under load.
+            let reply = {
+                let mut reply_fut = std::pin::pin!(read_reply(&mut lines, 4));
+                for _ in 0..16 {
+                    tokio::select! {
+                        biased;
+                        premature = &mut reply_fut => {
+                            panic!(
+                                "driving engine replied before cancel settlement deadline elapsed: {premature}"
+                            );
+                        }
+                        () = tokio::task::yield_now() => {}
+                    }
+                }
+                clock_hold.advance(Duration::from_secs(6)).await;
+                reply_fut.await
+            };
             assert_eq!(
                 reply["error"]["data"],
                 json!({ "code": "call_cancelled", "retryable": false, "by": "client" }),
@@ -830,6 +972,7 @@ fn browser_host_cancel_is_bounded_when_remote_never_replies() {
             .await;
             let _ = read_reply(&mut lines, 5).await;
             writer.shutdown().await.expect("invariant: shutdown");
+            clock_hold
         },
     );
 }

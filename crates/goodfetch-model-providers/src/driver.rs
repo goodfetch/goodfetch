@@ -701,7 +701,8 @@ mod tests {
                 .unwrap();
                 #[expect(clippy::disallowed_methods, reason = "unit test clock (ADR 0059)")]
                 let clock = Clock::paused(fixed_time());
-                let journal = ModelJournal::new(state.clone(), clock);
+                let masks = run.keys.secrets().mask().masks().clone();
+                let journal = ModelJournal::new(state.clone(), clock, masks);
                 let scripted = ScriptedModel::new([Reply::text(
                     r#"{"candidates":[{"element":"e1","description":"Sign in"}]}"#,
                     sample_tokens(),
@@ -750,7 +751,8 @@ mod tests {
                 .unwrap();
                 #[expect(clippy::disallowed_methods, reason = "unit test clock (ADR 0059)")]
                 let clock = Clock::paused(fixed_time());
-                let journal = ModelJournal::new(state.clone(), clock);
+                let masks = run.keys.secrets().mask().masks().clone();
+                let journal = ModelJournal::new(state.clone(), clock, masks);
                 let empty_script = ScriptedModel::new([]);
                 #[expect(clippy::disallowed_methods, reason = "unit test entropy (ADR 0059)")]
                 let driver =

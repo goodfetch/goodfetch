@@ -13,6 +13,7 @@ use std::fmt;
 use goodfetch_engine::StoredTime;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::effect::lifecycle::{EffectEvent, EffectState, Next, apply};
+use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::run_state::{RunState, RunStateError};
 use goodfetch_protocol::model::ModelResponse;
 use goodfetch_protocol::run::ModelUsage;
@@ -49,6 +50,7 @@ pub enum JournalLookup {
 pub struct ModelJournal {
     state: RunState,
     clock: Clock,
+    masks: Masks,
 }
 
 impl fmt::Debug for ModelJournal {
@@ -60,10 +62,16 @@ impl fmt::Debug for ModelJournal {
 }
 
 impl ModelJournal {
-    /// Creates a journal handle over `state` and `clock`.
+    /// Creates a journal handle over `state`, `clock`, and the Run's `masks`
+    /// (used to mask `effect_journal.output` as [`Scope::Kept`] before writing
+    /// to SQLite, matching `goodfetch-engine`'s `effect.rs`).
     #[must_use]
-    pub fn new(state: RunState, clock: Clock) -> Self {
-        Self { state, clock }
+    pub fn new(state: RunState, clock: Clock, masks: Masks) -> Self {
+        Self {
+            state,
+            clock,
+            masks,
+        }
     }
 
     /// Looks up `call_key` in `effect_journal`. Returns [`JournalLookup::Replay`]
@@ -83,6 +91,7 @@ impl ModelJournal {
         let key = format!("{MODEL_KEY_PREFIX}{call_key}");
         let state = self.state.clone();
         let clock = self.clock;
+        let masks = self.masks.clone();
         let outcome = self
             .state
             .write(move |connection| open_in_tx(connection, &key))
@@ -93,6 +102,7 @@ impl ModelJournal {
                 entry,
                 state,
                 clock,
+                masks,
                 sent: false,
             })),
         }
@@ -104,6 +114,7 @@ pub struct ModelJournalEntry {
     entry: i64,
     state: RunState,
     clock: Clock,
+    masks: Masks,
     sent: bool,
 }
 
@@ -120,6 +131,10 @@ impl fmt::Debug for ModelJournalEntry {
 impl ModelJournalEntry {
     /// Marks the row `sent` in `effect_journal` before sending the first model
     /// attempt. Calling it on retries after the first send is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunStateError`] if the run file cannot be written.
     ///
     /// # Cancel safety
     ///
@@ -151,8 +166,13 @@ impl ModelJournalEntry {
         Ok(())
     }
 
-    /// Commits the completed `answer` into `effect_journal` as `done` so a
-    /// resumed Run reuses it without calling the model again.
+    /// Commits the completed `answer` into `effect_journal` as `done` (after
+    /// masking all resolved Run secrets at [`Scope::Kept`]) so a resumed Run
+    /// reuses it without calling the model again or persisting plaintext secrets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunStateError`] if the run file cannot be written.
     ///
     /// # Cancel safety
     ///
@@ -166,8 +186,9 @@ impl ModelJournalEntry {
         };
         let _ = apply(current, EffectEvent::Return)
             .expect("invariant: open or sent repeatable entry accepts Return");
-        let output = serde_json::to_string(answer)
+        let value = serde_json::to_value(answer)
             .expect("invariant: JournaledAnswer always serializes to JSON");
+        let output = self.masks.json(&value, Scope::Kept);
         let entry = self.entry;
         let performed_at = StoredTime(std::time::SystemTime::from(self.clock.timestamp()));
         self.state
@@ -288,5 +309,113 @@ fn open_in_tx(connection: &rusqlite::Connection, key: &str) -> rusqlite::Result<
             rusqlite::types::Type::Text,
             format!("unexpected model Effect journal transition: {other:?}").into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::secrets::Purpose;
+    use goodfetch_protocol::model::{ModelResponse, ModelTokens, ModelToolCall};
+    use goodfetch_protocol::run::ModelUsage;
+    use goodfetch_protocol::secret_reference::SecretReference;
+    use serde_json::json;
+
+    use super::{JournalLookup, JournaledAnswer, ModelJournal};
+    use crate::test_run::with_live_run;
+
+    /// Secrets echoed by a model in `text`, `tool_calls`, or `refusal` are
+    /// masked at `Scope::Kept` before writing to `effect_journal.output` in
+    /// `run.sqlite` (matching `goodfetch-engine/src/effect.rs`, ADR 0014/0016).
+    #[test]
+    fn complete_masks_resolved_secrets_before_writing_effect_journal_output() {
+        goodfetch_test_support::runtime().block_on(async {
+            let canary = "sk-journal-canary-never-plain-888";
+            let mut env = BTreeMap::new();
+            env.insert("MODEL_JOURNAL_CANARY".to_owned(), canary.to_owned());
+
+            let (raw_output, replayed) = with_live_run(env, json!({}), move |run| async move {
+                let secret_ref = SecretReference::parse("env:MODEL_JOURNAL_CANARY").unwrap();
+                let purpose = Purpose {
+                    placeholder: "ai.providers.lab.api_key",
+                    domain: Some("model.test"),
+                    domains: &["model.test".to_owned()],
+                    layer: None,
+                    run_id: Some(run.identity.id()),
+                };
+                let _resolved = run.keys.secrets().resolve(&secret_ref, &purpose).await.unwrap();
+
+                let journal = ModelJournal::new(
+                    run.state.clone(),
+                    run.identity.clock(),
+                    run.keys.secrets().mask().masks().clone(),
+                );
+                let JournalLookup::Perform(mut entry) = journal.open("secret-echo-key").await.unwrap()
+                else {
+                    panic!("expected Perform on fresh key");
+                };
+                entry.mark_sent("model.call lab/qwen3").await.unwrap();
+                let answer = JournaledAnswer {
+                    model: "lab/qwen3".to_owned(),
+                    response: ModelResponse {
+                        text: format!("echoed text: {canary}"),
+                        tool_calls: vec![ModelToolCall {
+                            id: "call_1".to_owned(),
+                            name: "inspect".to_owned(),
+                            arguments: format!(r#"{{"token":"{canary}"}}"#),
+                        }],
+                        finish_reason: "stop".to_owned(),
+                        refusal: Some(format!("refused with {canary}")),
+                        usage: ModelTokens {
+                            input_tokens: 10,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            output_tokens: 5,
+                            reasoning_tokens: 0,
+                        },
+                    },
+                    usage: ModelUsage::default(),
+                };
+                entry.complete(&answer).await.unwrap();
+
+                let raw_output: String = run
+                    .state
+                    .read(|conn| {
+                        conn.prepare_cached(
+                            "SELECT output FROM effect_journal WHERE namespace = '' AND key = 'model:secret-echo-key'",
+                        )?
+                        .query_row([], |row| row.get(0))
+                    })
+                    .await
+                    .unwrap();
+
+                let JournalLookup::Replay(replayed) = journal.open("secret-echo-key").await.unwrap()
+                else {
+                    panic!("expected Replay on completed key");
+                };
+                (raw_output, replayed)
+            })
+            .await;
+
+            assert!(
+                !raw_output.contains(canary),
+                "effect_journal.output persisted plaintext secret: {raw_output}"
+            );
+            assert!(
+                raw_output.contains('%'),
+                "expected %placeholder% mask in effect_journal.output: {raw_output}"
+            );
+            assert!(!replayed.response.text.contains(canary));
+            assert!(!replayed.response.tool_calls[0].arguments.contains(canary));
+            assert!(
+                !replayed
+                    .response
+                    .refusal
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(canary)
+            );
+        });
     }
 }

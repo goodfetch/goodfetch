@@ -800,28 +800,18 @@ impl EndpointSettings {
         port: u16,
         dial: bool,
     ) -> Result<TcpStream, WholeFailure> {
-        let judged = gate
-            .judge_host(host, named)
-            .map_err(WholeFailure::Refused)?;
-        let server = Server {
-            host: judged.lookup_name(),
+        connect_configured(
+            kind,
+            gate,
+            &self.resolve,
+            self.clock,
+            self.delays,
+            named,
+            host,
             port,
-            plain: true,
-        };
-        let found = addresses(&server, &self.resolve)
-            .await
-            .map_err(WholeFailure::of)?;
-        judged.addresses(&found).map_err(WholeFailure::Refused)?;
-        if !dial {
-            return Err(WholeFailure::Network);
-        }
-        tracing::debug!(
-            kind = kind.classed().name,
-            "connecting to an Operator-configured endpoint"
-        );
-        race_to(judged.host(), port, &found, self.clock, self.delays)
-            .await
-            .map_err(|_| WholeFailure::Network)
+            dial,
+        )
+        .await
     }
 
     /// TLS over `tcp`, a connection [`Self::connect`] opened to `host`,
@@ -865,6 +855,48 @@ impl EndpointSettings {
         let listed = self.trusted_cas.clone();
         self.blocking.run(move || listed.read_files()).await
     }
+}
+
+/// Resolves `host` through `resolve` / system DNS, judges every resolved
+/// address under `gate`, and (when `dial` is true) connects via Happy Eyeballs
+/// strictly to those validated addresses (ADR 0017 / 0043).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared crate-internal connector primitive for EndpointSettings and ModelEndpoint"
+)]
+pub(crate) async fn connect_configured(
+    kind: ConfiguredKind,
+    gate: Gate<'_>,
+    resolve: &HostMapping,
+    clock: Clock,
+    delays: Delays,
+    named: &str,
+    host: &str,
+    port: u16,
+    dial: bool,
+) -> Result<TcpStream, WholeFailure> {
+    let judged = gate
+        .judge_host(host, named)
+        .map_err(WholeFailure::Refused)?;
+    let server = Server {
+        host: judged.lookup_name(),
+        port,
+        plain: true,
+    };
+    let found = addresses(&server, resolve)
+        .await
+        .map_err(WholeFailure::of)?;
+    judged.addresses(&found).map_err(WholeFailure::Refused)?;
+    if !dial {
+        return Err(WholeFailure::Network);
+    }
+    tracing::debug!(
+        kind = kind.classed().name,
+        "connecting to an Operator-configured endpoint"
+    );
+    race_to(judged.host(), port, &found, clock, delays)
+        .await
+        .map_err(|_| WholeFailure::Network)
 }
 
 /// Why a request got no answer.

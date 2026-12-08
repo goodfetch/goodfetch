@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::catalog::{
     Authority, ErrorCodeDefinition, ErrorGroup, Setting, SettingJson, ValueKind, ValueShape,
@@ -265,6 +266,11 @@ impl DeclaredModelProvider {
                     "`headers` contains an invalid HTTP header name `{header_name}`"
                 ));
             }
+            if is_forbidden_provider_header(header_name) {
+                return Err(format!(
+                    "`headers` may not set reserved HTTP header `{header_name}`; pass API keys through `api_key`"
+                ));
+            }
             SecretReference::parse(secret_ref).map_err(|error| {
                 format!(
                     "`headers.{header_name}` must be a Secret reference such as `env:LAB_HEADER`: {error}; a raw secret value is never accepted"
@@ -281,9 +287,10 @@ impl SettingJson for DeclaredModelProvider {
     }
 }
 
-/// Validates a declared provider's `base_url`: `http://` or `https://`, non-empty
-/// host, no embedded credentials (`@`), no query (`?`), no fragment (`#`), no
-/// control characters or whitespace, and bounded length.
+/// Validates a declared provider's `base_url` with `url::Url`: `http://` or
+/// `https://`, valid host (rejecting invalid IPv6 literals and IPv6 zone IDs),
+/// no backslashes, no embedded credentials (`@`), no query (`?`), no fragment
+/// (`#`), no port `0`, no control characters or whitespace, and bounded length.
 fn validate_provider_base_url(url: &str) -> Result<(), String> {
     if url.is_empty() || url.len() > MAX_BASE_URL_LEN {
         return Err(format!(
@@ -293,57 +300,57 @@ fn validate_provider_base_url(url: &str) -> Result<(), String> {
     if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err("`base_url` must not contain whitespace or control characters".to_owned());
     }
+    if url.contains('\\') {
+        return Err("`base_url` must not contain backslashes".to_owned());
+    }
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .ok_or_else(|| "`base_url` must start with `http://` or `https://`".to_owned())?;
-    if rest.contains('?') || rest.contains('#') {
-        return Err("`base_url` must not include a query string or fragment".to_owned());
-    }
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() {
+    let raw_authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if raw_authority.is_empty() {
         return Err("`base_url` must include a host".to_owned());
     }
-    if authority.contains('@') {
+    if raw_authority.contains('@') {
         return Err(
             "`base_url` must not contain embedded credentials; pass credentials through `api_key` or `headers` as Secret references"
                 .to_owned(),
         );
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((ipv6, after)) = bracketed.split_once(']') else {
-            return Err("`base_url` has an unterminated IPv6 host bracket".to_owned());
-        };
-        if !after.is_empty() {
-            validate_port(after)?;
-        }
-        ipv6
-    } else if let Some((host_part, port_part)) = authority.rsplit_once(':') {
-        validate_port(&format!(":{port_part}"))?;
-        host_part
-    } else {
-        authority
-    };
-    if host.is_empty() {
+    if rest.contains('?') || rest.contains('#') {
+        return Err("`base_url` must not include a query string or fragment".to_owned());
+    }
+    let parsed =
+        Url::parse(url).map_err(|error| format!("`base_url` is not a valid URL: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("`base_url` must start with `http://` or `https://`".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "`base_url` must not contain embedded credentials; pass credentials through `api_key` or `headers` as Secret references"
+                .to_owned(),
+        );
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("`base_url` must not include a query string or fragment".to_owned());
+    }
+    if parsed.host().is_none() || parsed.host_str().is_none_or(str::is_empty) {
         return Err("`base_url` must include a host".to_owned());
+    }
+    if parsed.port() == Some(0) {
+        return Err("`base_url` port must be between 1 and 65535".to_owned());
     }
     Ok(())
 }
 
-fn validate_port(colon_port: &str) -> Result<(), String> {
-    let Some(digits) = colon_port.strip_prefix(':') else {
-        return Err("`base_url` has an invalid authority suffix".to_owned());
-    };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("`base_url` has an invalid port".to_owned());
-    }
-    let port: u16 = digits
-        .parse()
-        .map_err(|_| "`base_url` port is out of range".to_owned())?;
-    if port == 0 {
-        return Err("`base_url` port must be between 1 and 65535".to_owned());
-    }
-    Ok(())
+/// Headers that `ai.providers.<name>.headers` may never override (security
+/// boundary: credentials come from `api_key`, framing/routing headers come
+/// from the HTTP client).
+#[must_use]
+pub fn is_forbidden_provider_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
 }
 
 /// Validates an HTTP header token name (RFC 9110 `tchar`).

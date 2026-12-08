@@ -134,7 +134,7 @@ fn declared_model_provider_requires_valid_base_url_and_secret_references() {
     let bad_header_secret = json!({
         "format": "openai",
         "base_url": "https://api.example.test/v1",
-        "headers": { "authorization": literal_secret }
+        "headers": { "x-api-key": literal_secret }
     });
     let err = (super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&bad_header_secret).unwrap_err();
     assert!(
@@ -142,14 +142,37 @@ fn declared_model_provider_requires_valid_base_url_and_secret_references() {
         "error must not echo secret: {err}"
     );
 
+    for forbidden in ["Authorization", "authorization", "Host", "Content-Length"] {
+        let entry = json!({
+            "format": "openai",
+            "base_url": "https://api.example.test/v1",
+            "headers": { forbidden: "env:LAB_SECRET" }
+        });
+        assert!(
+            (super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&entry).is_err(),
+            "expected forbidden header to be rejected: {forbidden}"
+        );
+    }
+
+    let valid_ipv6 = json!({
+        "format": "openai",
+        "base_url": "http://[::1]:8080/v1"
+    });
+    assert!((super::DECLARED_MODEL_PROVIDER_SHAPE.check)(&valid_ipv6).is_ok());
+
     for bad_url in [
         "ftp://example.test/v1",
         "https://user:pass@example.test/v1",
+        "https://@example.test/v1",
         "https://example.test/v1?key=1",
         "https://example.test/v1#frag",
         "http:///v1",
         "https://example.test:0/v1",
         "https://example.test/v1\r\n",
+        "https://[bad]/v1",
+        "https://[fe80::1%25eth0]/v1",
+        "https://[fe80::1%eth0]/v1",
+        "https://example.test\\v1",
     ] {
         let entry = json!({ "format": "openai", "base_url": bad_url });
         assert!(

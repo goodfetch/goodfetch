@@ -22,7 +22,7 @@ mod settings;
 pub use settings::{
     AI_MODEL, AI_PROVIDERS, DECLARED_MODEL_PROVIDER_SHAPE, DeclaredModelProvider,
     MODEL_NOT_CONFIGURED, MODEL_REFERENCE_SHAPE, ModelNotConfiguredDetails, ModelProviderFormat,
-    ModelReference, ModelReferenceError, is_valid_provider_name,
+    ModelReference, ModelReferenceError, is_forbidden_provider_header, is_valid_provider_name,
 };
 
 /// What the engine asks a Model provider in one call.

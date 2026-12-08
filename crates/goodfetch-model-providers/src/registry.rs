@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::ledger::RunCharging;
+use goodfetch_engine::model_endpoint::ModelEndpoint;
 use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_protocol::model::{
     AI_MODEL, AI_PROVIDERS, DeclaredModelProvider, ModelProviderFormat, ModelReference,
 };
@@ -126,6 +128,7 @@ pub async fn build_declared_provider(
     secrets: &RunSecrets,
     run_id: Option<&RunId>,
     clock: Clock,
+    owner: &TaskStarter,
     charging: Option<RunCharging>,
 ) -> Result<ResolvedProvider, ModelFailure> {
     let declaration = resolve_declared_provider(&reference, settings)?;
@@ -207,8 +210,9 @@ pub async fn build_declared_provider(
         headers.insert(header_name.clone(), resolved);
     }
 
-    let endpoint = EndpointConfig::new(declaration.base_url.clone(), api_key, headers);
-    let adapter = OpenAiCompatibleAdapter::new(endpoint, clock, charging)?;
+    let endpoint_config = EndpointConfig::new(declaration.base_url.clone(), api_key, headers)?;
+    let model_endpoint = ModelEndpoint::of(settings, clock, owner).await;
+    let adapter = OpenAiCompatibleAdapter::new(endpoint_config, model_endpoint, clock, charging)?;
     Ok(ResolvedProvider {
         reference,
         declaration,
@@ -426,7 +430,7 @@ mod tests {
     /// Covers: story:9-78, error:secret_unavailable
     #[test]
     fn build_declared_provider_resolves_secrets_without_leaking_canary() {
-        goodfetch_test_support::runtime().block_on(async {
+        goodfetch_test_support::real_time_runtime().block_on(async {
             let server = MockServer::start_async().await;
             let api_canary = "sk-canary-never-leaks-999";
             let header_canary = "hdr-canary-never-leaks-777";
@@ -472,6 +476,7 @@ mod tests {
                         run.keys.secrets(),
                         Some(run.identity.id()),
                         run.identity.clock(),
+                        run.identity.owner(),
                         Some(run.charging.clone()),
                     )
                     .await
@@ -505,6 +510,7 @@ mod tests {
                         run.keys.secrets(),
                         Some(run.identity.id()),
                         run.identity.clock(),
+                        run.identity.owner(),
                         None,
                     )
                     .await

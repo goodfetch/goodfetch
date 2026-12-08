@@ -150,12 +150,17 @@ async fn run_observe(
         run.keys.secrets(),
         Some(run.identity.id()),
         clock,
+        run.identity.owner(),
         Some(run.charging.clone()),
     )
     .await
     .map_err(ModelFailure::into_call_error)?;
 
-    let journal = ModelJournal::new(run.state.clone(), clock);
+    let journal = ModelJournal::new(
+        run.state.clone(),
+        clock,
+        run.keys.secrets().mask().masks().clone(),
+    );
     let entropy = run.entropy.fork().await;
     let driver = ModelDriver::new(resolved_provider.adapter, clock, entropy)
         .with_journal(journal)

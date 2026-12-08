@@ -1,26 +1,25 @@
 //! OpenAI-compatible Chat Completions adapter built on `async-openai`
-//! (ADRs 0012, 0041, 0042, 0059, 0065, 0127 and 0129).
+//! (ADRs 0012, 0017, 0041, 0042, 0043, 0059, 0065, 0127 and 0129).
 //!
 //! Replaces `async-openai`'s built-in retry middleware with Goodfetch's own
-//! Tower layer ([`AttemptLayer`]) that reserves against the Run's Limits via
-//! [`RunCharging::reserve`] (journaled in `run.sqlite` before sending every
-//! HTTP attempt), captures HTTP status and `Retry-After` / request-ID headers
-//! for the translation point, and delegates retries to
+//! Tower layer ([`transport::AttemptLayer`]) that enforces
+//! [`goodfetch_engine::model_endpoint::ModelEndpoint`] egress/SSRF policy,
+//! reserves against the Run's Limits via [`RunCharging::reserve`] before
+//! sending every HTTP attempt, disables redirects, caps response/SSE sizes,
+//! captures HTTP status and `Retry-After` / request-ID headers without logging
+//! raw response bodies, and delegates retries to
 //! [`crate::driver::ModelDriver`].
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_openai::Client;
 use async_openai::config::Config;
 use async_openai::error::{ApiErrorResponse, OpenAIError};
-use async_openai::middleware::{HttpRequestFactory, ReqwestService};
+use async_openai::middleware::ReqwestService;
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionRequestAssistantMessage, ChatCompletionRequestAssistantMessageContent,
@@ -36,34 +35,48 @@ use async_openai::types::chat::{
 };
 use futures_util::stream::{self, BoxStream, StreamExt as _};
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::ledger::{ChargeError, Refusal, Reservation, RunCharging};
+use goodfetch_engine::ledger::{ChargeError, Refusal, RunCharging};
+use goodfetch_engine::model_endpoint::ModelEndpoint;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::sync::Mutex;
-use goodfetch_engine::tls::Trust;
 use goodfetch_model_provider::{CallContext, ModelProvider};
 use goodfetch_protocol::model::{
     ModelContent, ModelMessage, ModelReference, ModelRequest, ModelResponse, ModelResponsePart,
     ModelTokens, ModelTool, ModelToolCall, ModelToolChoice, ModelUnavailableReason,
+    is_forbidden_provider_header,
 };
-use goodfetch_protocol::usage::{MODEL_CALLS, MODEL_TOKENS};
 use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio_util::sync::CancellationToken;
-use tower_layer::Layer;
-use tower_service::Service;
+use tower_layer::Layer as _;
 
 use crate::classify::{ModelFailure, PartyText};
 use crate::usage::estimate_worst_case_tokens;
 
+mod transport;
+
+#[cfg(test)]
+mod tests;
+
+use transport::{
+    ActiveReservations, AttemptError, AttemptLayer, AttemptMeta, AttemptState,
+    MAX_RESPONSE_BODY_BYTES, ParsedHttpError, build_http_client,
+};
+
+/// Maximum distinct tool calls accumulated in one streamed reply.
+const MAX_TOOL_CALLS: usize = 256;
+
 /// Endpoint configuration for an OpenAI-compatible provider (ADR 0065 / 0101):
 /// holds the declared `base_url` and already-resolved Secret credentials as
-/// [`SecretString`], never reading ambient environment variables.
+/// validated, sensitivity-marked HTTP headers, never reading ambient
+/// environment variables.
 #[derive(Clone)]
 pub struct EndpointConfig {
     base_url: String,
     api_key: Option<SecretString>,
     empty_key: SecretString,
-    headers: BTreeMap<String, SecretString>,
+    header_names: Vec<String>,
+    validated_headers: HeaderMap,
 }
 
 impl fmt::Debug for EndpointConfig {
@@ -72,27 +85,80 @@ impl fmt::Debug for EndpointConfig {
             .debug_struct("EndpointConfig")
             .field("base_url", &self.base_url)
             .field("has_api_key", &self.api_key.is_some())
-            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field("header_names", &self.header_names)
             .finish_non_exhaustive()
     }
 }
 
 impl EndpointConfig {
-    /// Creates an endpoint config targeting `base_url` with optional resolved
-    /// `api_key` and extra secret `headers`.
-    #[must_use]
+    /// Creates a validated endpoint config targeting `base_url` with optional
+    /// resolved `api_key` and extra secret `headers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelFailure::SettingInvalid`] if `api_key` or any custom
+    /// header contains invalid HTTP header bytes (such as CR/LF), if a header
+    /// name is invalid, or if `headers` attempts to override `Authorization`,
+    /// `Host`, or `Content-Length`. Never echoes rejected secret values.
     pub fn new(
         base_url: impl Into<String>,
         api_key: Option<SecretString>,
         headers: BTreeMap<String, SecretString>,
-    ) -> Self {
+    ) -> Result<Self, ModelFailure> {
         let trimmed = base_url.into().trim_end_matches('/').to_owned();
-        Self {
+        let mut validated_headers = HeaderMap::new();
+        if let Some(key) = &api_key {
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
+                .map_err(|_| ModelFailure::SettingInvalid {
+                    key: "ai.providers.api_key".to_owned(),
+                    reason: "resolved API key contains characters disallowed in HTTP headers (such as CR/LF)".to_owned(),
+                    fix: Some("Trim whitespace and newlines from the stored API key secret.".to_owned()),
+                })?;
+            value.set_sensitive(true);
+            validated_headers.insert(AUTHORIZATION, value);
+        }
+        let mut header_names = Vec::with_capacity(headers.len());
+        for (name, secret) in headers {
+            if is_forbidden_provider_header(&name) {
+                return Err(ModelFailure::SettingInvalid {
+                    key: format!("ai.providers.headers.{name}"),
+                    reason: format!("header `{name}` may not be overridden by provider `headers`"),
+                    fix: Some(
+                        "Pass API credentials via `api_key` and omit reserved framing headers."
+                            .to_owned(),
+                    ),
+                });
+            }
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                ModelFailure::SettingInvalid {
+                    key: format!("ai.providers.headers.{name}"),
+                    reason: format!("`{name}` is not a valid HTTP header name"),
+                    fix: None,
+                }
+            })?;
+            let mut header_value =
+                HeaderValue::from_str(secret.expose_secret()).map_err(|_| {
+                    ModelFailure::SettingInvalid {
+                        key: format!("ai.providers.headers.{name}"),
+                        reason: format!(
+                            "resolved value for header `{name}` contains characters disallowed in HTTP headers (such as CR/LF)"
+                        ),
+                        fix: Some(
+                            "Trim whitespace and newlines from the stored header secret.".to_owned(),
+                        ),
+                    }
+                })?;
+            header_value.set_sensitive(true);
+            validated_headers.insert(header_name, header_value);
+            header_names.push(name);
+        }
+        Ok(Self {
             base_url: trimmed,
             api_key,
             empty_key: SecretString::from(String::new()),
-            headers,
-        }
+            header_names,
+            validated_headers,
+        })
     }
 
     /// The provider's base URL with any trailing slash trimmed.
@@ -104,21 +170,7 @@ impl EndpointConfig {
 
 impl Config for EndpointConfig {
     fn headers(&self) -> HeaderMap {
-        let mut map = HeaderMap::new();
-        if let Some(api_key) = &self.api_key
-            && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", api_key.expose_secret()))
-        {
-            map.insert(AUTHORIZATION, value);
-        }
-        for (name, secret) in &self.headers {
-            if let (Ok(header_name), Ok(header_value)) = (
-                HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_str(secret.expose_secret()),
-            ) {
-                map.insert(header_name, header_value);
-            }
-        }
-        map
+        self.validated_headers.clone()
     }
 
     fn url(&self, path: &str) -> String {
@@ -138,138 +190,18 @@ impl Config for EndpointConfig {
     }
 }
 
-/// Captured metadata from one HTTP attempt's response headers.
-#[derive(Clone, Debug, Default)]
-struct AttemptMeta {
-    status: Option<u16>,
-    retry_after: Option<String>,
-    date: Option<String>,
-    request_id: Option<String>,
-}
-
-/// Active reservations taken by the Tower layer before one HTTP attempt was
-/// sent, settled once the response completes or fails.
-struct ActiveReservations {
-    calls: Reservation,
-    tokens: Reservation,
-}
-
-/// Shared state between one call of [`OpenAiCompatibleAdapter`] and its
-/// per-attempt [`AttemptService`] Tower layer.
-struct AttemptState {
-    charging: Option<RunCharging>,
-    worst_tokens: u64,
-    cancellation: CancellationToken,
-    meta: Mutex<AttemptMeta>,
-    reservations: Mutex<Option<ActiveReservations>>,
-}
-
-/// Errors raised inside [`AttemptService`] before the HTTP request is sent.
-#[derive(Debug, thiserror::Error)]
-enum AttemptError {
-    #[error("attempt cancelled before sending")]
-    Cancelled,
-    #[error("reservation refused: {0}")]
-    Charge(ChargeError),
-}
-
-impl From<AttemptError> for OpenAIError {
-    fn from(error: AttemptError) -> Self {
-        Self::Boxed(Box::new(error))
-    }
-}
-
-/// Tower layer installed on `async-openai`'s HTTP client so every HTTP attempt
-/// reserves against the Run's Limits (`RunCharging::reserve`) and journals the
-/// reservation in `run.sqlite` BEFORE sending any request bytes (ADRs 0012,
-/// 0041 and 0140).
-#[derive(Clone)]
-struct AttemptLayer {
-    state: Arc<AttemptState>,
-}
-
-impl<S> Layer<S> for AttemptLayer {
-    type Service = AttemptService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        AttemptService {
-            inner,
-            state: Arc::clone(&self.state),
-        }
-    }
-}
-
-/// Tower service built by [`AttemptLayer`].
-#[derive(Clone)]
-struct AttemptService<S> {
-    inner: S,
-    state: Arc<AttemptState>,
-}
-
-impl<S> Service<HttpRequestFactory> for AttemptService<S>
-where
-    S: Service<HttpRequestFactory, Response = reqwest::Response, Error = OpenAIError>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
-{
-    type Response = reqwest::Response;
-    type Error = OpenAIError;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: HttpRequestFactory) -> Self::Future {
-        let mut inner = self.inner.clone();
-        let state = Arc::clone(&self.state);
-        Box::pin(async move {
-            if state.cancellation.is_cancelled() {
-                return Err(AttemptError::Cancelled.into());
-            }
-            if let Some(charging) = &state.charging {
-                let calls = charging
-                    .reserve(MODEL_CALLS, None, 1)
-                    .await
-                    .map_err(AttemptError::Charge)?;
-                let tokens = match charging
-                    .reserve(MODEL_TOKENS, None, state.worst_tokens)
-                    .await
-                {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        let _ = charging.settle(calls, 0).await;
-                        return Err(AttemptError::Charge(error).into());
-                    }
-                };
-                *state.reservations.lock() = Some(ActiveReservations { calls, tokens });
-            }
-            let response = inner.call(request).await?;
-            let headers = response.headers();
-            let header_str = |name: &str| {
-                headers
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            let meta = AttemptMeta {
-                status: Some(response.status().as_u16()),
-                retry_after: header_str("retry-after"),
-                date: header_str("date"),
-                request_id: header_str("x-request-id").or_else(|| header_str("request-id")),
-            };
-            *state.meta.lock() = meta;
-            Ok(response)
-        })
-    }
+/// One completed attempt's single-copy response plus text-delta offsets for
+/// streaming out [`ModelResponsePart::Text`] slices without 2× buffering.
+struct CompletedAttempt {
+    response: ModelResponse,
+    chunk_ends: Vec<usize>,
 }
 
 /// OpenAI-compatible Chat Completions adapter implementing [`ModelProvider`]
-/// (ADRs 0012, 0065 and 0129).
+/// (ADRs 0012, 0017, 0042, 0043, 0065 and 0129).
 pub struct OpenAiCompatibleAdapter {
     config: EndpointConfig,
+    endpoint: ModelEndpoint,
     http: reqwest::Client,
     clock: Clock,
     charging: Option<RunCharging>,
@@ -287,9 +219,11 @@ impl fmt::Debug for OpenAiCompatibleAdapter {
 }
 
 impl OpenAiCompatibleAdapter {
-    /// Creates an adapter targeting `config.base_url()`, using Clock-driven
-    /// rustls certificate verification (`Trust::default_roots()`) and optional
-    /// [`RunCharging`] for per-attempt reservation journaling.
+    /// Creates an adapter targeting `config.base_url()`, routing TCP/DNS
+    /// through `endpoint` (`ConfiguredKind::ModelProvider`), verifying TLS
+    /// against `endpoint.trust()` (`tls.trusted_cas`) on `clock`, disabling
+    /// HTTP redirects, bounding connect/read timeouts, and optionally
+    /// journaling per-attempt reservations through `charging`.
     ///
     /// # Errors
     ///
@@ -297,23 +231,14 @@ impl OpenAiCompatibleAdapter {
     /// to initialize.
     pub fn new(
         config: EndpointConfig,
+        endpoint: ModelEndpoint,
         clock: Clock,
         charging: Option<RunCharging>,
     ) -> Result<Self, ModelFailure> {
-        let tls = Trust::default_roots().client_config(clock, None);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Model provider adapter builds its own reqwest client with Clock-verified rustls TLS for async-openai (ADRs 0060 and 0065)"
-        )]
-        let http = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
-            .no_proxy()
-            .build()
-            .map_err(|error| {
-                ModelFailure::Internal(format!("HTTP client build failed: {error}"))
-            })?;
+        let http = build_http_client(&endpoint, clock)?;
         Ok(Self {
             config,
+            endpoint,
             http,
             clock,
             charging,
@@ -335,9 +260,12 @@ impl OpenAiCompatibleAdapter {
         &self,
         request: &ModelRequest,
         cancellation: &CancellationToken,
-    ) -> Result<Vec<ModelResponsePart>, ModelFailure> {
+    ) -> Result<CompletedAttempt, ModelFailure> {
         let worst_tokens = estimate_worst_case_tokens(request);
         let state = Arc::new(AttemptState {
+            base_url: self.config.base_url().to_owned(),
+            endpoint: self.endpoint.clone(),
+            streaming: self.streaming,
             charging: self.charging.clone(),
             worst_tokens,
             cancellation: cancellation.clone(),
@@ -363,7 +291,8 @@ impl OpenAiCompatibleAdapter {
         let meta = state.meta.lock().clone();
         let reservations = state.reservations.lock().take();
         match outcome {
-            Ok((parts, tokens)) => {
+            Ok(completed) => {
+                let tokens = &completed.response.usage;
                 settle_reservations(
                     self.charging.as_ref(),
                     reservations,
@@ -371,11 +300,9 @@ impl OpenAiCompatibleAdapter {
                     tokens.input_tokens.saturating_add(tokens.output_tokens),
                 )
                 .await;
-                Ok(parts)
+                Ok(completed)
             }
             Err(error) => {
-                // On pre-send refusal `reservations` is None. Once sent, keep
-                // 1 call counted and settle tokens to 0 since no completion arrived.
                 settle_reservations(self.charging.as_ref(), reservations, 1, 0).await;
                 Err(translate_error(error, &request.model, &meta, self.clock))
             }
@@ -387,18 +314,18 @@ impl OpenAiCompatibleAdapter {
         client: &Client<EndpointConfig>,
         chat_request: CreateChatCompletionRequest,
         model_ref: &str,
-    ) -> Result<(Vec<ModelResponsePart>, ModelTokens), OpenAIError> {
+    ) -> Result<CompletedAttempt, OpenAIError> {
         let response = client.chat().create(chat_request).await?;
         let mapped = map_complete_response(response, model_ref)?;
-        let tokens = mapped.usage.clone();
-        let mut parts = Vec::new();
-        if !mapped.text.is_empty() {
-            parts.push(ModelResponsePart::Text {
-                text: mapped.text.clone(),
-            });
-        }
-        parts.push(ModelResponsePart::Done { response: mapped });
-        Ok((parts, tokens))
+        let chunk_ends = if mapped.text.is_empty() {
+            Vec::new()
+        } else {
+            vec![mapped.text.len()]
+        };
+        Ok(CompletedAttempt {
+            response: mapped,
+            chunk_ends,
+        })
     }
 
     async fn run_streamed(
@@ -407,14 +334,15 @@ impl OpenAiCompatibleAdapter {
         chat_request: CreateChatCompletionRequest,
         _model_ref: &str,
         cancellation: &CancellationToken,
-    ) -> Result<(Vec<ModelResponsePart>, ModelTokens), OpenAIError> {
+    ) -> Result<CompletedAttempt, OpenAIError> {
         let mut stream = client.chat().create_stream(chat_request).await?;
-        let mut parts = Vec::new();
         let mut full_text = String::new();
+        let mut chunk_ends: Vec<usize> = Vec::new();
         let mut refusal: Option<String> = None;
         let mut finish_reason: Option<String> = None;
         let mut usage = ModelTokens::default();
         let mut tool_calls: BTreeMap<u32, ModelToolCall> = BTreeMap::new();
+        let mut accumulated_bytes: usize = 0;
 
         loop {
             let next = tokio::select! {
@@ -430,19 +358,31 @@ impl OpenAiCompatibleAdapter {
                 usage = map_usage(&chunk_usage);
             }
             for choice in chunk.choices {
+                // Only primary choice index 0 belongs to the single completion;
+                // never concatenate parallel choices into one reply.
+                if choice.index != 0 {
+                    continue;
+                }
                 if let Some(piece) = choice.delta.content
                     && !piece.is_empty()
                 {
+                    charge_accumulated_bytes(&mut accumulated_bytes, piece.len())?;
                     full_text.push_str(&piece);
-                    parts.push(ModelResponsePart::Text { text: piece });
+                    chunk_ends.push(full_text.len());
                 }
                 if let Some(refusal_piece) = choice.delta.refusal {
+                    charge_accumulated_bytes(&mut accumulated_bytes, refusal_piece.len())?;
                     refusal
                         .get_or_insert_with(String::new)
                         .push_str(&refusal_piece);
                 }
                 if let Some(deltas) = choice.delta.tool_calls {
                     for delta in deltas {
+                        if !tool_calls.contains_key(&delta.index)
+                            && tool_calls.len() >= MAX_TOOL_CALLS
+                        {
+                            return Err(AttemptError::ResponseTooLarge.into());
+                        }
                         let entry =
                             tool_calls
                                 .entry(delta.index)
@@ -452,13 +392,16 @@ impl OpenAiCompatibleAdapter {
                                     arguments: String::new(),
                                 });
                         if let Some(id) = delta.id {
+                            charge_accumulated_bytes(&mut accumulated_bytes, id.len())?;
                             entry.id = id;
                         }
                         if let Some(function) = delta.function {
                             if let Some(name) = function.name {
+                                charge_accumulated_bytes(&mut accumulated_bytes, name.len())?;
                                 entry.name.push_str(&name);
                             }
                             if let Some(arguments) = function.arguments {
+                                charge_accumulated_bytes(&mut accumulated_bytes, arguments.len())?;
                                 entry.arguments.push_str(&arguments);
                             }
                         }
@@ -483,11 +426,21 @@ impl OpenAiCompatibleAdapter {
             tool_calls: tool_calls.into_values().collect(),
             finish_reason,
             refusal,
-            usage: usage.clone(),
+            usage,
         };
-        parts.push(ModelResponsePart::Done { response });
-        Ok((parts, usage))
+        Ok(CompletedAttempt {
+            response,
+            chunk_ends,
+        })
     }
+}
+
+fn charge_accumulated_bytes(total: &mut usize, added: usize) -> Result<(), OpenAIError> {
+    *total = total.saturating_add(added);
+    if *total > MAX_RESPONSE_BODY_BYTES {
+        return Err(AttemptError::ResponseTooLarge.into());
+    }
+    Ok(())
 }
 
 impl ModelProvider for OpenAiCompatibleAdapter {
@@ -498,14 +451,51 @@ impl ModelProvider for OpenAiCompatibleAdapter {
     ) -> BoxStream<'a, Result<ModelResponsePart, Box<dyn Error + Send + Sync>>> {
         let fut = async move {
             match self.execute_attempt(request, context.cancellation).await {
-                Ok(parts) => parts.into_iter().map(Ok).collect::<Vec<_>>(),
-                Err(failure) => {
-                    vec![Err(Box::new(failure) as Box<dyn Error + Send + Sync>)]
-                }
+                Ok(completed) => emit_completed_parts(completed),
+                Err(failure) => stream::once(std::future::ready(Err(
+                    Box::new(failure) as Box<dyn Error + Send + Sync>
+                )))
+                .boxed(),
             }
         };
-        stream::once(fut).flat_map(stream::iter).boxed()
+        stream::once(fut).flatten().boxed()
     }
+}
+
+fn emit_completed_parts(
+    completed: CompletedAttempt,
+) -> BoxStream<'static, Result<ModelResponsePart, Box<dyn Error + Send + Sync>>> {
+    struct EmitState {
+        response: Option<ModelResponse>,
+        chunk_ends: Vec<usize>,
+        next_index: usize,
+        prev_offset: usize,
+    }
+
+    let state = EmitState {
+        response: Some(completed.response),
+        chunk_ends: completed.chunk_ends,
+        next_index: 0,
+        prev_offset: 0,
+    };
+
+    stream::unfold(state, |mut state| async move {
+        if state.next_index < state.chunk_ends.len() {
+            let end = state.chunk_ends[state.next_index];
+            let start = state.prev_offset;
+            state.next_index += 1;
+            state.prev_offset = end;
+            let text = state
+                .response
+                .as_ref()
+                .map(|response| response.text[start..end].to_owned())
+                .unwrap_or_default();
+            return Some((Ok(ModelResponsePart::Text { text }), state));
+        }
+        let response = state.response.take()?;
+        Some((Ok(ModelResponsePart::Done { response }), state))
+    })
+    .boxed()
 }
 
 async fn settle_reservations(
@@ -520,7 +510,9 @@ async fn settle_reservations(
     if let Err(error) = charging.settle(active.calls, calls).await {
         tracing::warn!(%error, "could not settle `model_calls` reservation");
     }
-    if let Err(error) = charging.settle(active.tokens, tokens).await {
+    if let Some(token_res) = active.tokens
+        && let Err(error) = charging.settle(token_res, tokens).await
+    {
         tracing::warn!(%error, "could not settle `model_tokens` reservation");
     }
 }
@@ -740,18 +732,7 @@ fn translate_error(
 ) -> ModelFailure {
     match error {
         OpenAIError::Boxed(boxed) => match boxed.downcast::<AttemptError>() {
-            Ok(attempt) => match *attempt {
-                AttemptError::Cancelled => ModelFailure::Cancelled,
-                AttemptError::Charge(ChargeError::Refused(Refusal::Reached(reached))) => {
-                    ModelFailure::LimitReached(reached)
-                }
-                AttemptError::Charge(ChargeError::Refused(Refusal::NotUnderstood(limit))) => {
-                    ModelFailure::LimitNotUnderstood(limit)
-                }
-                AttemptError::Charge(other) => {
-                    ModelFailure::Internal(format!("model reservation failed: {other}"))
-                }
-            },
+            Ok(attempt) => translate_attempt_error(*attempt, model, meta, clock),
             Err(other) => {
                 tracing::warn!(model, "unrecognized middleware error in openai_compatible");
                 ModelFailure::Unrecognized {
@@ -767,11 +748,26 @@ fn translate_error(
         OpenAIError::Reqwest(_) | OpenAIError::StreamError(_) => ModelFailure::Unavailable {
             model: model.to_owned(),
             reason: ModelUnavailableReason::Unreachable,
-            retry_after: None,
+            retry_after: parsed_retry_after(meta, clock),
             status: meta.status,
             request_id: meta.request_id.clone(),
         },
         OpenAIError::JSONDeserialize(_, _) => {
+            if let Some(status) = meta.status
+                && !(200..300).contains(&status)
+            {
+                return classify_http_error(
+                    &ParsedHttpError {
+                        status,
+                        code: None,
+                        kind: None,
+                        message: None,
+                    },
+                    model,
+                    meta,
+                    clock,
+                );
+            }
             tracing::warn!(
                 model,
                 status = meta.status,
@@ -780,7 +776,7 @@ fn translate_error(
             ModelFailure::Unavailable {
                 model: model.to_owned(),
                 reason: ModelUnavailableReason::Unreachable,
-                retry_after: None,
+                retry_after: parsed_retry_after(meta, clock),
                 status: meta.status,
                 request_id: meta.request_id.clone(),
             }
@@ -798,26 +794,96 @@ fn translate_error(
     }
 }
 
+fn translate_attempt_error(
+    attempt: AttemptError,
+    model: &str,
+    meta: &AttemptMeta,
+    clock: Clock,
+) -> ModelFailure {
+    match attempt {
+        AttemptError::Cancelled => ModelFailure::Cancelled,
+        AttemptError::Charge(ChargeError::Refused(Refusal::Reached(reached))) => {
+            ModelFailure::LimitReached(reached)
+        }
+        AttemptError::Charge(ChargeError::Refused(Refusal::NotUnderstood(limit))) => {
+            ModelFailure::LimitNotUnderstood(limit)
+        }
+        AttemptError::Charge(other) => {
+            ModelFailure::Internal(format!("model reservation failed: {other}"))
+        }
+        AttemptError::EgressRefused(refused) => ModelFailure::EgressRefused(refused),
+        AttemptError::RedirectRefused(status) => ModelFailure::RequestRejected {
+            model: model.to_owned(),
+            status: Some(status),
+            request_id: meta.request_id.clone(),
+            detail: PartyText::new(format!("HTTP {status} redirect refused")),
+        },
+        AttemptError::HttpError(parsed) => classify_http_error(&parsed, model, meta, clock),
+        AttemptError::ResponseTooLarge => ModelFailure::Unrecognized {
+            model: model.to_owned(),
+            status: meta.status,
+            request_id: meta.request_id.clone(),
+            retryable: false,
+            detail: PartyText::new("provider response exceeded maximum allowed size"),
+        },
+        AttemptError::MalformedResponse => {
+            tracing::warn!(
+                model,
+                status = meta.status,
+                "malformed JSON response from openai_compatible provider"
+            );
+            ModelFailure::Unavailable {
+                model: model.to_owned(),
+                reason: ModelUnavailableReason::Unreachable,
+                retry_after: parsed_retry_after(meta, clock),
+                status: meta.status,
+                request_id: meta.request_id.clone(),
+            }
+        }
+    }
+}
+
 fn classify_api_error(
     response: &ApiErrorResponse,
     model: &str,
     meta: &AttemptMeta,
     clock: Clock,
 ) -> ModelFailure {
-    let status = response.status_code.as_u16();
-    let code = response
-        .api_error
+    classify_http_error(
+        &ParsedHttpError {
+            status: response.status_code.as_u16(),
+            code: response.api_error.code.clone(),
+            kind: response.api_error.r#type.clone(),
+            message: Some(response.api_error.message.clone()),
+        },
+        model,
+        meta,
+        clock,
+    )
+}
+
+fn classify_http_error(
+    error: &ParsedHttpError,
+    model: &str,
+    meta: &AttemptMeta,
+    clock: Clock,
+) -> ModelFailure {
+    let status = error.status;
+    let code = error
         .code
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let kind = response
-        .api_error
-        .r#type
+    let kind = error
+        .kind
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let message_lower = response.api_error.message.to_ascii_lowercase();
+    let message_lower = error
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let request_id = meta.request_id.clone();
     let retry_after = parsed_retry_after(meta, clock);
 
@@ -882,7 +948,7 @@ fn classify_api_error(
             model: model.to_owned(),
             status: Some(status),
             request_id,
-            detail: PartyText::new(response.api_error.message.clone()),
+            detail: PartyText::new(error.message.clone().unwrap_or_default()),
         };
     }
     tracing::warn!(
@@ -896,7 +962,7 @@ fn classify_api_error(
         status: Some(status),
         request_id,
         retryable: false,
-        detail: PartyText::new(response.api_error.message.clone()),
+        detail: PartyText::new(error.message.clone().unwrap_or_default()),
     }
 }
 
@@ -907,495 +973,5 @@ fn parsed_retry_after(meta: &AttemptMeta, clock: Clock) -> Option<Duration> {
         RetryAfter::Until(until) => Some(until.duration_since(now).unwrap_or_default()),
         RetryAfter::NoWait => Some(Duration::ZERO),
         RetryAfter::Unparsable => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![expect(
-        clippy::doc_markdown,
-        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-    )]
-
-    use std::collections::BTreeMap;
-    use std::time::Duration;
-
-    use futures_util::StreamExt as _;
-    use goodfetch_engine::ledger::Reservation;
-    use goodfetch_model_provider::{CallContext, ModelProvider};
-    use goodfetch_protocol::model::{
-        ModelContent, ModelMessage, ModelRequest, ModelResponsePart, ModelToolChoice,
-        ModelUnavailableReason,
-    };
-    use httpmock::prelude::*;
-    use rstest::rstest;
-    use secrecy::SecretString;
-    use serde_json::json;
-    use tokio_util::sync::CancellationToken;
-
-    use super::{EndpointConfig, OpenAiCompatibleAdapter};
-    use crate::classify::ModelFailure;
-    use crate::test_run::with_live_run;
-
-    fn sample_request() -> ModelRequest {
-        ModelRequest {
-            model: "lab/qwen3".to_owned(),
-            messages: vec![
-                ModelMessage::System {
-                    text: "Follow instructions.".to_owned(),
-                },
-                ModelMessage::User {
-                    content: vec![ModelContent::Text {
-                        text: "Find sign-in links.".to_owned(),
-                    }],
-                },
-            ],
-            tools: Vec::new(),
-            tool_choice: ModelToolChoice::Auto,
-            response_schema: Some(json!({
-                "type": "object",
-                "required": ["candidates"],
-                "additionalProperties": false,
-                "properties": {
-                    "candidates": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["element", "description"],
-                            "additionalProperties": false,
-                            "properties": {
-                                "element": { "type": "string" },
-                                "description": { "type": "string" }
-                            }
-                        }
-                    }
-                }
-            })),
-            max_output_tokens: Some(256),
-        }
-    }
-
-    async fn call_sample(
-        config: EndpointConfig,
-        streaming: bool,
-    ) -> Vec<Result<ModelResponsePart, Box<dyn std::error::Error + Send + Sync>>> {
-        with_live_run(BTreeMap::new(), json!({}), move |run| async move {
-            let adapter = OpenAiCompatibleAdapter::new(config, run.identity.clock(), None)
-                .unwrap()
-                .with_streaming(streaming);
-            let reservation = Reservation::default();
-            let cancel = CancellationToken::new();
-            let request = sample_request();
-            adapter
-                .call(
-                    &request,
-                    CallContext {
-                        run: &run.identity,
-                        reservation: &reservation,
-                        deadline: None,
-                        cancellation: &cancel,
-                    },
-                )
-                .collect::<Vec<_>>()
-                .await
-        })
-        .await
-    }
-
-    /// Adapter test against `httpmock` at the declared provider's `base_url`
-    /// verifying request shape (verbatim model ID, auth header, custom header,
-    /// `response_format: json_schema`, `max_completion_tokens`) and a
-    /// non-streamed reply.
-    /// Covers: story:9-76, story:9-78
-    #[test]
-    fn non_streamed_request_shape_and_reply_against_httpmock() {
-        goodfetch_test_support::runtime().block_on(async {
-        let server = MockServer::start_async().await;
-        let mock = server
-            .mock_async(|when, then| {
-                when.method(POST)
-                    .path("/v1/chat/completions")
-                    .header("authorization", "Bearer test-secret-key")
-                    .header("x-tenant", "acme")
-                    .is_true(|req| {
-                        let Ok(body) =
-                            serde_json::from_slice::<serde_json::Value>(req.body().as_ref())
-                        else {
-                            return false;
-                        };
-                        body["model"] == "qwen3"
-                            && body["stream"] == false
-                            && body["max_completion_tokens"] == 256
-                            && body["response_format"]["type"] == "json_schema"
-                            && body["response_format"]["json_schema"]["name"] == "goodfetch_output"
-                            && body["response_format"]["json_schema"]["strict"] == true
-                    });
-                then.status(200)
-                    .header("content-type", "application/json")
-                    .json_body(json!({
-                        "id": "chatcmpl-1",
-                        "object": "chat.completion",
-                        "created": 1_760_000_000_u64,
-                        "model": "qwen3",
-                        "choices": [{
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": r#"{"candidates":[{"element":"e1","description":"Sign in"}]}"#
-                            },
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": 42,
-                            "completion_tokens": 18,
-                            "total_tokens": 60,
-                            "prompt_tokens_details": { "cached_tokens": 5 },
-                            "completion_tokens_details": { "reasoning_tokens": 3 }
-                        }
-                    }));
-            })
-            .await;
-
-        let mut headers = BTreeMap::new();
-        headers.insert("x-tenant".to_owned(), SecretString::from("acme"));
-        let config = EndpointConfig::new(
-            format!("{}/v1", server.base_url()),
-            Some(SecretString::from("test-secret-key")),
-            headers,
-        );
-        let parts = call_sample(config, false).await;
-
-        mock.assert_calls_async(1).await;
-        assert_eq!(parts.len(), 2);
-        let Some(Ok(ModelResponsePart::Done { response })) = parts.last() else {
-            panic!("expected Done part, got {parts:?}");
-        };
-        assert_eq!(
-            response.text,
-            r#"{"candidates":[{"element":"e1","description":"Sign in"}]}"#
-        );
-        assert_eq!(response.finish_reason, "stop");
-        assert_eq!(response.usage.input_tokens, 42);
-        assert_eq!(response.usage.cache_read_tokens, 5);
-        assert_eq!(response.usage.output_tokens, 18);
-        assert_eq!(response.usage.reasoning_tokens, 3);
-        });
-    }
-
-    /// Adapter test against `httpmock` verifying SSE streamed replies assemble
-    /// text deltas and trailing usage chunk cleanly.
-    /// Covers: story:9-76, story:9-78
-    #[test]
-    fn streamed_reply_assembles_chunks_and_usage_against_httpmock() {
-        goodfetch_test_support::runtime().block_on(async {
-        let server = MockServer::start_async().await;
-        let sse = concat!(
-            "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"qwen3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"{\\\"candidates\\\":\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"qwen3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[]}\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"qwen3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"qwen3\",\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":7,\"total_tokens\":37}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let mock = server
-            .mock_async(|when, then| {
-                when.method(POST)
-                    .path("/v1/chat/completions")
-                    .is_true(|req| {
-                        let Ok(body) =
-                            serde_json::from_slice::<serde_json::Value>(req.body().as_ref())
-                        else {
-                            return false;
-                        };
-                        body["model"] == "qwen3"
-                            && body["stream"] == true
-                            && body["stream_options"]["include_usage"] == true
-                    });
-                then.status(200)
-                    .header("content-type", "text/event-stream")
-                    .body(sse);
-            })
-            .await;
-
-        let config = EndpointConfig::new(format!("{}/v1", server.base_url()), None, BTreeMap::new());
-        let parts = call_sample(config, true).await;
-
-        mock.assert_calls_async(1).await;
-        assert_eq!(parts.len(), 3);
-        let Some(Ok(ModelResponsePart::Done { response })) = parts.last() else {
-            panic!("expected Done part, got {parts:?}");
-        };
-        assert_eq!(response.text, r#"{"candidates":[]}"#);
-        assert_eq!(response.finish_reason, "stop");
-        assert_eq!(response.usage.input_tokens, 30);
-        assert_eq!(response.usage.output_tokens, 7);
-        });
-    }
-
-    /// Translation-point table test (ADR 0127): maps HTTP statuses, OpenAI
-    /// error types/codes/messages and `Retry-After` into `ModelFailure`,
-    /// proving `async-openai`'s internal retry layer is replaced (exactly 1
-    /// HTTP attempt per adapter call).
-    #[rstest]
-    #[case::unauthorized(
-        401,
-        "invalid_api_key",
-        "invalid_request_error",
-        "Incorrect API key",
-        None,
-        "unauthorized"
-    )]
-    #[case::funds_exhausted_429(
-        429,
-        "insufficient_quota",
-        "insufficient_quota",
-        "You exceeded your current quota",
-        None,
-        "funds_exhausted"
-    )]
-    #[case::rate_limited_with_retry_after(
-        429,
-        "rate_limit_exceeded",
-        "requests",
-        "Rate limit reached",
-        Some("3"),
-        "rate_limited"
-    )]
-    #[case::model_not_found(
-        404,
-        "model_not_found",
-        "invalid_request_error",
-        "The model does not exist",
-        None,
-        "not_found"
-    )]
-    #[case::context_exceeded(
-        400,
-        "context_length_exceeded",
-        "invalid_request_error",
-        "maximum context length exceeded",
-        None,
-        "context_exceeded"
-    )]
-    #[case::request_rejected(
-        400,
-        "invalid_request",
-        "invalid_request_error",
-        "Unknown parameter",
-        None,
-        "request_rejected"
-    )]
-    #[case::server_error_503(503, "", "server_error", "Service overloaded", None, "server_error")]
-    #[case::unrecognized_418(418, "teapot", "weird_error", "I am a teapot", None, "unrecognized")]
-    fn translation_point_maps_provider_errors_in_one_http_attempt(
-        #[case] status: u16,
-        #[case] code: &str,
-        #[case] err_type: &str,
-        #[case] message: &str,
-        #[case] retry_after_hdr: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        goodfetch_test_support::runtime().block_on(async {
-            let server = MockServer::start_async().await;
-            let code_val = if code.is_empty() {
-                serde_json::Value::Null
-            } else {
-                json!(code)
-            };
-            let body = json!({
-                "error": {
-                    "message": message,
-                    "type": err_type,
-                    "param": null,
-                    "code": code_val
-                }
-            });
-            let mock = server
-                .mock_async(|when, then| {
-                    when.method(POST).path("/v1/chat/completions");
-                    let then = then
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .header("x-request-id", "req-test-123")
-                        .json_body(body);
-                    if let Some(hdr) = retry_after_hdr {
-                        let _ = then.header("retry-after", hdr);
-                    }
-                })
-                .await;
-
-            let config =
-                EndpointConfig::new(format!("{}/v1", server.base_url()), None, BTreeMap::new());
-            let parts = call_sample(config, false).await;
-
-            // Proves async-openai's built-in retry layer is replaced: 1 attempt!
-            mock.assert_calls_async(1).await;
-            let Some(Err(err)) = parts.into_iter().next() else {
-                panic!("expected error");
-            };
-            let failure = err
-                .downcast::<ModelFailure>()
-                .expect("adapter emits ModelFailure");
-            match (expected, &*failure) {
-                (
-                    "unauthorized",
-                    ModelFailure::Unauthorized {
-                        status: Some(401), ..
-                    },
-                )
-                | (
-                    "funds_exhausted",
-                    ModelFailure::FundsExhausted {
-                        status: Some(429), ..
-                    },
-                )
-                | (
-                    "not_found",
-                    ModelFailure::NotFound {
-                        status: Some(404), ..
-                    },
-                )
-                | (
-                    "context_exceeded",
-                    ModelFailure::ContextExceeded {
-                        status: Some(400), ..
-                    },
-                )
-                | (
-                    "request_rejected",
-                    ModelFailure::RequestRejected {
-                        status: Some(400), ..
-                    },
-                )
-                | (
-                    "server_error",
-                    ModelFailure::Unavailable {
-                        reason: ModelUnavailableReason::ServerError,
-                        status: Some(503),
-                        ..
-                    },
-                )
-                | (
-                    "unrecognized",
-                    ModelFailure::Unrecognized {
-                        status: Some(418),
-                        retryable: false,
-                        ..
-                    },
-                ) => {}
-                (
-                    "rate_limited",
-                    ModelFailure::Unavailable {
-                        reason: ModelUnavailableReason::RateLimited,
-                        retry_after: Some(wait),
-                        status: Some(429),
-                        request_id: Some(req_id),
-                        ..
-                    },
-                ) => {
-                    assert_eq!(*wait, Duration::from_secs(3));
-                    assert_eq!(req_id, "req-test-123");
-                }
-                other => panic!("unexpected classification: {other:?}"),
-            }
-        });
-    }
-
-    /// The Tower `AttemptLayer` reserves `model_calls` and `model_tokens`
-    /// against `RunCharging` BEFORE sending HTTP bytes: the first call within
-    /// a Limit of 1 succeeds and settles, while a second call is refused with
-    /// `ModelFailure::LimitReached` and sends ZERO HTTP requests (ADRs 0012
-    /// and 0041; issue 829).
-    /// Covers: story:9-76, error:limit_reached
-    #[test]
-    fn tower_layer_reserves_and_refuses_before_sending_http_request() {
-        goodfetch_test_support::runtime().block_on(async {
-            let server = MockServer::start_async().await;
-            let mock = server
-                .mock_async(|when, then| {
-                    when.method(POST).path("/v1/chat/completions");
-                    then.status(200)
-                    .header("content-type", "application/json")
-                    .json_body(json!({
-                        "id": "chatcmpl-lim-1",
-                        "object": "chat.completion",
-                        "created": 1_760_000_000_u64,
-                        "model": "qwen3",
-                        "choices": [{
-                            "index": 0,
-                            "message": { "role": "assistant", "content": r#"{"candidates":[]}"# },
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": 12,
-                            "completion_tokens": 8,
-                            "total_tokens": 20
-                        }
-                    }));
-                })
-                .await;
-
-            let config =
-                EndpointConfig::new(format!("{}/v1", server.base_url()), None, BTreeMap::new());
-            let start_params = json!({
-                "limits": [
-                    { "usage_kind": "model_calls", "amount": 1 },
-                    { "usage_kind": "model_tokens", "amount": 2000 }
-                ]
-            });
-
-            let (first_ok, second_err) =
-                with_live_run(BTreeMap::new(), start_params, move |run| async move {
-                    let adapter = OpenAiCompatibleAdapter::new(
-                        config,
-                        run.identity.clock(),
-                        Some(run.charging),
-                    )
-                    .unwrap()
-                    .with_streaming(false);
-                    let reservation = Reservation::default();
-                    let cancel = CancellationToken::new();
-                    let request = sample_request();
-
-                    let first: Vec<_> = adapter
-                        .call(
-                            &request,
-                            CallContext {
-                                run: &run.identity,
-                                reservation: &reservation,
-                                deadline: None,
-                                cancellation: &cancel,
-                            },
-                        )
-                        .collect()
-                        .await;
-                    let second: Vec<_> = adapter
-                        .call(
-                            &request,
-                            CallContext {
-                                run: &run.identity,
-                                reservation: &reservation,
-                                deadline: None,
-                                cancellation: &cancel,
-                            },
-                        )
-                        .collect()
-                        .await;
-                    (
-                        first
-                            .iter()
-                            .any(|p| matches!(p, Ok(ModelResponsePart::Done { .. }))),
-                        second.into_iter().next().unwrap().unwrap_err(),
-                    )
-                })
-                .await;
-
-            assert!(first_ok);
-            let failure = second_err
-                .downcast::<ModelFailure>()
-                .expect("refusal emits ModelFailure");
-            assert!(matches!(*failure, ModelFailure::LimitReached(_)));
-            // Crucial: only 1 HTTP request reached the server; the second was stopped pre-send!
-            mock.assert_calls_async(1).await;
-        });
     }
 }

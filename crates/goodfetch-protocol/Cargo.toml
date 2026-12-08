@@ -21,6 +21,8 @@ serde.workspace = true
 # fields in their order, which a parsed `Value` sorts (issue 2394).
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 thiserror.workspace = true
+# Declared Model provider `base_url` validation (ADR 0017 / 0101).
+url.workspace = true
 
 [dev-dependencies]
 # The naming rule's property tests take the suite's case count and seed (ADR 0060).

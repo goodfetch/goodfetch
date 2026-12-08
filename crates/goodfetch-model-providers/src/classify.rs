@@ -11,6 +11,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::CallError;
+use goodfetch_engine::egress::Refused as EgressRefused;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::runs::{limit_not_understood, limit_reached};
 use goodfetch_engine::secrets::{SecretError, secret_error};
@@ -168,6 +169,11 @@ pub enum ModelFailure {
     /// A provider credential Secret reference failed to resolve.
     #[error(transparent)]
     Secret(#[from] SecretError),
+    /// The egress policy (`egress.offline`, `egress.no_private_endpoints`, or
+    /// scheme/host rules) refused the provider endpoint before connecting
+    /// (`egress_refused`; never retried).
+    #[error("{0}")]
+    EgressRefused(Box<EgressRefused>),
     /// A model reference or declared provider setting was invalid.
     #[error("invalid setting `{key}`: {reason}")]
     SettingInvalid {
@@ -267,6 +273,7 @@ impl ModelFailure {
                 },
             ),
             Self::Secret(error) => secret_error(&error),
+            Self::EgressRefused(refused) => refused.error(),
             Self::SettingInvalid { key, reason, fix } => CallError::new(
                 &SETTING_INVALID,
                 message,

@@ -67,6 +67,7 @@ pub mod log;
 pub mod lowest_minor;
 pub mod mask;
 pub mod metrics;
+pub mod model_endpoint;
 pub mod needs_you;
 mod needs_you_operations;
 pub mod net_error;

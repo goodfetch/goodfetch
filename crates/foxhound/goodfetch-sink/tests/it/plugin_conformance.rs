@@ -603,88 +603,238 @@ fn mongodb_sink_process_strict_stdout_and_cookie_refusal() {
 /// First-party Sink processes are cached by SHA-256 digest at the engine's
 /// version, and any digest mismatch (on install, resolve, or tampered on-disk
 /// binary before spawn) refuses launch (ADR 0026; issue 1176).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sink_process_cached_by_digest_and_refuses_mismatch() {
+#[test]
+fn sink_process_cached_by_digest_and_refuses_mismatch() {
     use goodfetch_protocol::foxhound::sink::SinkType;
     use goodfetch_protocol::settings::SettingsLayer;
 
-    let binary = mongodb_sink_binary();
-    let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
-    let real_digest = Sha256Digest::of_file(&binary).unwrap();
-    let bogus_digest = Sha256Digest::of_bytes(b"wrong-digest-bytes");
-
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SinkProcessCache::new(cache_dir.path());
-
-    // Wrong version is refused.
-    let bad_ver = cache
-        .install_from_path(spec, "0.0.0-wrong", Some(&real_digest), &binary)
-        .unwrap_err();
-    assert!(matches!(bad_ver, SinkProcessError::VersionMismatch { .. }));
-
-    // Wrong digest pin is refused.
-    let bad_pin = cache
-        .install_from_path(spec, ENGINE_VERSION, Some(&bogus_digest), &binary)
-        .unwrap_err();
-    assert!(matches!(bad_pin, SinkProcessError::DigestMismatch { .. }));
-
-    // Matching digest caches and verifies cleanly.
-    let cached = cache
-        .install_from_path(spec, ENGINE_VERSION, Some(&real_digest), &binary)
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
         .unwrap();
-    assert_eq!(cached.version(), ENGINE_VERSION);
-    assert_eq!(cached.digest(), &real_digest);
+    rt.block_on(async {
+        let binary = mongodb_sink_binary();
+        let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+        let real_digest = Sha256Digest::of_file(&binary).unwrap();
+        let bogus_digest = Sha256Digest::of_bytes(b"wrong-digest-bytes");
 
-    // Tampering with the cached executable on disk refuses both resolve and SinkProcessSink::start_async.
-    std::fs::write(cached.path(), b"corrupted-executable").unwrap();
-    let tampered_resolve = cache
-        .resolve_verified(spec, ENGINE_VERSION, &real_digest)
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = SinkProcessCache::new(cache_dir.path());
+
+        // Wrong version is refused.
+        let bad_ver = cache
+            .install_from_path(spec, "0.0.0-wrong", Some(&real_digest), &binary)
+            .unwrap_err();
+        assert!(matches!(bad_ver, SinkProcessError::VersionMismatch { .. }));
+
+        // Wrong digest pin is refused.
+        let bad_pin = cache
+            .install_from_path(spec, ENGINE_VERSION, Some(&bogus_digest), &binary)
+            .unwrap_err();
+        assert!(matches!(bad_pin, SinkProcessError::DigestMismatch { .. }));
+
+        // Matching digest caches and verifies cleanly.
+        let cached = cache
+            .install_from_path(spec, ENGINE_VERSION, Some(&real_digest), &binary)
+            .unwrap();
+        assert_eq!(cached.version(), ENGINE_VERSION);
+        assert_eq!(cached.digest(), &real_digest);
+
+        // Tampering with the cached executable on disk refuses both resolve and SinkProcessSink::start_async.
+        std::fs::write(cached.path(), b"corrupted-executable").unwrap();
+        let tampered_resolve = cache
+            .resolve_verified(spec, ENGINE_VERSION, &real_digest)
+            .unwrap_err();
+        assert!(matches!(
+            tampered_resolve,
+            SinkProcessError::DigestMismatch { .. }
+        ));
+
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let tampered_launch = SinkProcessSink::start_async(
+            &owner,
+            SinkProcessLaunch {
+                name: "mongo_tampered".to_owned(),
+                binary: cached,
+                destination: SecretString::from("mongodb://127.0.0.1:27017/goodfetch".to_owned()),
+                target: "records".to_owned(),
+                database: None,
+                mode: WriteMode::Append,
+                key: None,
+                clock: Clock::system(),
+                write_timeout: Duration::from_secs(10),
+                layer: SettingsLayer::Run,
+                masks: goodfetch_engine::mask::Masks::new(),
+                accounts: None,
+                lease: None,
+            },
+        )
+        .await
         .unwrap_err();
-    assert!(matches!(
-        tampered_resolve,
-        SinkProcessError::DigestMismatch { .. }
-    ));
+        assert!(matches!(
+            tampered_launch,
+            SinkProcessError::DigestMismatch { .. }
+        ));
 
-    let owner = TaskOwner::root(BlockingPolicy::Threads);
-    let tampered_launch = SinkProcessSink::start_async(
-        &owner,
-        SinkProcessLaunch {
-            name: "mongo_tampered".to_owned(),
-            binary: cached,
-            destination: SecretString::from("mongodb://127.0.0.1:27017/goodfetch".to_owned()),
-            target: "records".to_owned(),
-            database: None,
-            mode: WriteMode::Append,
-            key: None,
-            clock: Clock::system(),
-            write_timeout: Duration::from_secs(10),
-            layer: SettingsLayer::Run,
-            masks: goodfetch_engine::mask::Masks::new(),
-            accounts: None,
-            lease: None,
-        },
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(
-        tampered_launch,
-        SinkProcessError::DigestMismatch { .. }
-    ));
+        // Also prove Unrecognized failure kind maps to FailureKind::Unrecognized (ADR 0127).
+        let unrecognized_call = goodfetch_engine::CallError::new(
+            &goodfetch_protocol::foxhound::sink::SINK_HANDLER_FAILED,
+            "MongoDB sink failed (unrecognized)",
+            &json!({
+                "sink_failure_kind": "unrecognized",
+                "reason": "server error code 999999",
+            }),
+        );
+        let mapped = map_sink_process_failure(
+            "mongo_tampered",
+            goodfetch_sink::PluginSinkError::Call(unrecognized_call),
+        );
+        assert_eq!(mapped.kind(), FailureKind::Unrecognized);
 
-    // Also prove Unrecognized failure kind maps to FailureKind::Unrecognized (ADR 0127).
-    let unrecognized_call = goodfetch_engine::CallError::new(
-        &goodfetch_protocol::foxhound::sink::SINK_HANDLER_FAILED,
-        "MongoDB sink failed (unrecognized)",
-        &json!({
-            "sink_failure_kind": "unrecognized",
-            "reason": "server error code 999999",
-        }),
-    );
-    let mapped = map_sink_process_failure(
-        "mongo_tampered",
-        goodfetch_sink::PluginSinkError::Call(unrecognized_call),
-    );
-    assert_eq!(mapped.kind(), FailureKind::Unrecognized);
+        owner.stop().await;
+    });
+}
 
-    owner.stop().await;
+#[cfg(target_os = "linux")]
+async fn kill_and_wait_supervisor_exit(sink: &SinkProcessSink, pid: u32) {
+    let status = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "SIGKILL pid {pid}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sink.pid() == Some(pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "supervisor did not observe exit of pid {pid}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_expect_err(
+    owner: &TaskOwner,
+    mut sink: SinkProcessSink,
+    run_id: &str,
+) -> (SinkProcessSink, goodfetch_sink::PluginSinkError) {
+    use goodfetch_sink::{Primitives as _, RunCopy};
+
+    let run = RunCopy {
+        run_id: run_id.into(),
+        run_epoch: 1,
+    };
+    owner
+        .blocking(move || {
+            let err = sink.probe(&run).unwrap_err();
+            (sink, err)
+        })
+        .await
+}
+
+/// A live first-party Sink process (`goodfetch-plugin-sink-mongodb`) recovers
+/// automatically after a sudden crash (re-verifying SHA-256 and spawning a fresh
+/// generation that serves subsequent calls), and refuses restart with
+/// `PLUGIN_NOT_ALLOWED` if the cached executable is tampered on disk between
+/// generations (ADRs 0026 and 0033; issue 1176).
+#[cfg(target_os = "linux")]
+#[test]
+fn sink_process_restarts_after_crash_and_refuses_tampered_restart() {
+    use goodfetch_protocol::foxhound::sink::SinkType;
+    use goodfetch_protocol::plugin::approvals::PLUGIN_NOT_ALLOWED;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_sink::Primitives as _;
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let binary = mongodb_sink_binary();
+        let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+        let real_digest = Sha256Digest::of_file(&binary).unwrap();
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = SinkProcessCache::new(cache_dir.path());
+        let cached = cache
+            .install_from_path(spec, ENGINE_VERSION, Some(&real_digest), &binary)
+            .unwrap();
+
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let sink = SinkProcessSink::start_async(
+            &owner,
+            SinkProcessLaunch {
+                name: "mongo_restart".to_owned(),
+                binary: cached.clone(),
+                // Empty destination yields a deterministic JSON-RPC `permanent` error
+                // after `hello` + `sink.probe`, proving live protocol round-trip without
+                // requiring a container.
+                destination: SecretString::from(String::new()),
+                target: "records".to_owned(),
+                database: None,
+                mode: WriteMode::Append,
+                key: None,
+                clock: Clock::system(),
+                write_timeout: Duration::from_secs(10),
+                layer: SettingsLayer::Run,
+                masks: goodfetch_engine::mask::Masks::new(),
+                accounts: None,
+                lease: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let work_dir = sink.work_dir().to_path_buf();
+        let pid1 = sink.pid().expect("gen 1 running pid");
+
+        // 1. Generation 1 completes `hello` and serves `sink.probe`.
+        let (sink, err1) = probe_expect_err(&owner, sink, "restart-gen1").await;
+        assert_eq!(sink.map_failure(err1).kind(), FailureKind::Permanent);
+
+        // 2. Kill generation 1 suddenly (`SIGKILL`) and wait for supervisor exit.
+        kill_and_wait_supervisor_exit(&sink, pid1).await;
+        assert!(
+            work_dir.exists(),
+            "work_dir must stay alive across restart generations"
+        );
+
+        // 3. Subsequent call queues through backoff, restarts gen 2 with fresh
+        //    SHA-256 verification, and serves `sink.probe` cleanly.
+        let (sink, err2) = probe_expect_err(&owner, sink, "restart-gen2").await;
+        let call_err2 = err2.call_error().expect("gen 2 structured CallError");
+        assert_ne!(
+            call_err2.code(),
+            goodfetch_protocol::foxhound::sink::SINK_UNAVAILABLE.name,
+            "gen 2 must restart and answer rather than returning sink_unavailable"
+        );
+        assert_eq!(sink.map_failure(err2).kind(), FailureKind::Permanent);
+        let pid2 = sink.pid().expect("gen 2 running pid");
+        assert_ne!(pid1, pid2, "restart must spawn a new OS process");
+
+        // 4. Replace the cached binary on disk (unlink + write avoids Linux ETXTBSY
+        //    on a running ELF), crash gen 2, and prove gen 3 is refused with
+        //    `PLUGIN_NOT_ALLOWED`.
+        std::fs::remove_file(cached.path()).unwrap();
+        std::fs::write(cached.path(), b"tampered-before-gen3").unwrap();
+        kill_and_wait_supervisor_exit(&sink, pid2).await;
+
+        let (sink, err3) = probe_expect_err(&owner, sink, "restart-gen3").await;
+        let call_err3 = err3.call_error().expect("tampered restart CallError");
+        assert_eq!(
+            call_err3.code(),
+            PLUGIN_NOT_ALLOWED.name,
+            "tampered restart must fail closed with PLUGIN_NOT_ALLOWED, got: {call_err3}"
+        );
+        assert_eq!(sink.map_failure(err3).kind(), FailureKind::Permanent);
+
+        drop(sink);
+        owner.stop().await;
+        assert!(
+            !work_dir.exists(),
+            "work_dir must be removed on final SinkProcessSink shutdown"
+        );
+    });
 }

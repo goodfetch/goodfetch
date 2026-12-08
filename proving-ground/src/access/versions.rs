@@ -205,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_user_agent_names_its_chrome_or_firefox_major() {
+    fn a_user_agent_names_its_chrome_major() {
         assert_eq!(
             claimed_browser(
                 "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.7390.54 Safari/537.36"
@@ -391,6 +391,18 @@ mod tests {
                 .unwrap()
                 .stable_major,
             163
+        );
+    }
+
+    #[test]
+    fn a_major_older_than_the_table_is_outdated() {
+        assert_eq!(
+            age(BrowserEngine::Chromium, 120),
+            Some(BuildAge {
+                stable_major: 159,
+                versions_behind: 39,
+                level: Level::Warning,
+            })
         );
     }
 

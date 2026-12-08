@@ -466,34 +466,22 @@ fn a_headless_user_agent_is_a_probe_signal_the_server_sees() {
 }
 
 #[rstest]
-#[case::chrome_current("chromium", 159, 159, "current", 0)]
-#[case::chrome_one_behind("chromium", 158, 159, "info", 1)]
-#[case::chrome_two_behind("chromium", 157, 159, "notice", 2)]
-#[case::chrome_three_behind("chromium", 156, 159, "notice", 3)]
-#[case::chrome_four_behind("chromium", 155, 159, "warning", 4)]
-#[case::firefox_current("firefox", 162, 162, "current", 0)]
-#[case::firefox_one_behind("firefox", 161, 162, "info", 1)]
-#[case::firefox_two_behind("firefox", 160, 162, "notice", 2)]
-#[case::firefox_three_behind("firefox", 159, 162, "notice", 3)]
-#[case::firefox_four_behind("firefox", 158, 162, "warning", 4)]
-fn the_build_age_is_reckoned_from_the_browser_major_against_stable(
-    #[case] engine: &str,
+#[case::current(159, "current", 0)]
+#[case::one_behind(158, "info", 1)]
+#[case::two_behind(157, "notice", 2)]
+#[case::three_behind(156, "notice", 3)]
+#[case::four_behind(155, "warning", 4)]
+fn the_build_age_is_reckoned_from_the_browser_major_against_chrome_stable(
     #[case] major: u32,
-    #[case] stable_major: u32,
     #[case] level: &str,
     #[case] behind: u32,
 ) {
     let proving_ground = ProvingGround::start(SEED);
-    let ua = if engine == "firefox" {
-        firefox(major)
-    } else {
-        chrome(major)
-    };
-    let record = run_probe(&proving_ground, "access/2", &ua, &[]);
+    let record = run_probe(&proving_ground, "access/2", &chrome(major), &[]);
     let mut submitted = submission("access/2", "success", &[record]);
     submitted["access"] = json!({
         "fingerprint_method": "engine",
-        "engine": engine,
+        "engine": "chromium",
         "access_mode": "stealth",
         "browser_major": major,
     });
@@ -502,7 +490,37 @@ fn the_build_age_is_reckoned_from_the_browser_major_against_stable(
 
     assert_eq!(
         answer["build_age"],
-        json!({ "stable_major": stable_major, "versions_behind": behind, "level": level }),
+        json!({ "stable_major": 159, "versions_behind": behind, "level": level }),
+        "{answer}"
+    );
+}
+
+#[rstest]
+#[case::firefox_current(162, "current", 0)]
+#[case::firefox_one_behind(161, "info", 1)]
+#[case::firefox_two_behind(160, "notice", 2)]
+#[case::firefox_three_behind(159, "notice", 3)]
+#[case::firefox_four_behind(158, "warning", 4)]
+fn the_build_age_is_reckoned_from_the_browser_major_against_firefox_stable(
+    #[case] major: u32,
+    #[case] level: &str,
+    #[case] behind: u32,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let record = run_probe(&proving_ground, "access/2", &firefox(major), &[]);
+    let mut submitted = submission("access/2", "success", &[record]);
+    submitted["access"] = json!({
+        "fingerprint_method": "engine",
+        "engine": "firefox",
+        "access_mode": "stealth",
+        "browser_major": major,
+    });
+
+    let answer = proving_ground.judge(&submitted);
+
+    assert_eq!(
+        answer["build_age"],
+        json!({ "stable_major": 162, "versions_behind": behind, "level": level }),
         "{answer}"
     );
 }
@@ -529,12 +547,12 @@ fn webkit_access_dimensions_omit_build_age() {
 }
 
 #[rstest]
-#[case::chrome_current(chrome(159), 159, "current")]
-#[case::chrome_one_behind(chrome(158), 158, "info")]
-#[case::chrome_two_behind(chrome(157), 157, "notice")]
-#[case::chrome_three_behind(chrome(156), 156, "notice")]
-#[case::chrome_four_behind(chrome(155), 155, "warning")]
-#[case::chrome_newer_than_stable(chrome(160), 160, "current")]
+#[case::current(chrome(159), 159, "current")]
+#[case::one_behind(chrome(158), 158, "info")]
+#[case::two_behind(chrome(157), 157, "notice")]
+#[case::three_behind(chrome(156), 156, "notice")]
+#[case::four_behind(chrome(155), 155, "warning")]
+#[case::newer_than_stable(chrome(160), 160, "current")]
 #[case::firefox_current(firefox(162), 162, "current")]
 #[case::firefox_one_behind(firefox(161), 161, "info")]
 #[case::firefox_two_behind(firefox(160), 160, "notice")]

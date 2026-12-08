@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::cancelled_by_client;
+use super::{cancelled_by_client, resolve_settled_cancel};
 use crate::call_error::CallError;
 use crate::composition::{Answered, Closing, ConnectionContext, GuardAnswer, RunOfCall};
 use crate::run_trace::RawCallLine;
@@ -49,6 +49,9 @@ pub(super) struct RawCall {
     /// Its cancellation, when its operation is cancellable: a cancelled
     /// raw call is written as one.
     pub(super) cancelled: Option<CancellationToken>,
+    /// Whether the call settles its own cancellation before returning instead
+    /// of being dropped immediately on `cancelled`.
+    pub(super) settles_cancellation: bool,
     /// Connection-closing error resolver when the call is cancelled by shutdown.
     pub(super) closing: Option<Closing>,
 }
@@ -86,6 +89,9 @@ impl RawCall {
                 answer,
             );
             let answered = match &self.cancelled {
+                Some(token) if self.settles_cancellation => {
+                    resolve_settled_cancel(handler.await, token, self.closing.as_ref())
+                }
                 Some(token) => tokio::select! {
                     biased;
                     answered = handler => answered,

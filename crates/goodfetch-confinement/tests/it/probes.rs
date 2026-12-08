@@ -20,8 +20,12 @@ use goodfetch_confinement::host::SIGNAL_SCOPE_ABI;
 use goodfetch_confinement::linux::probe::{Fault, Probe, Report, Request};
 use goodfetch_confinement::linux::{Mechanism, MechanismKind};
 use goodfetch_confinement::policy::{Instance, Policy};
-use goodfetch_confinement::probes::{self, Access, Layout, Outcome, ProbeTable};
+use goodfetch_confinement::probes::{
+    self, Access, Arg, Errno, Layout, Outcome, ProbeTable, ProcessArg,
+};
+use goodfetch_confinement::seccomp::Call;
 use goodfetch_protocol::plugin::{NetworkLevel, PluginManifest};
+use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -291,6 +295,121 @@ fn the_startup_probe_says_a_plugin_is_confined_exactly_where_the_launcher_confin
         matches!(mechanism, Report::Mechanism(_)),
         "the probe read {host:?}, and the launcher answered {mechanism:?}"
     );
+}
+
+/// Confined `prlimit64` on pid 0 succeeds, while targeting the unconfined
+/// runner process (`parent`) fails with `EPERM` under every confinement
+/// mechanism (Landlock alone and both namespace mechanisms), with an
+/// unconfined positive control.
+#[rstest]
+#[case::landlock(MechanismKind::Landlock)]
+#[case::pid_namespace(MechanismKind::PidNamespace)]
+#[case::mount_namespace(MechanismKind::MountNamespace)]
+fn prlimit64_allows_own_process_and_refuses_another_process_under_every_mechanism(
+    #[case] kind: MechanismKind,
+) {
+    let table =
+        ProbeTable::read(probes::committed(Host::Linux, NetworkLevel::None).unwrap()).unwrap();
+    let plugin = Plugin::new(&table, NetworkLevel::None);
+    let confined = Confined {
+        policy: &plugin.policy,
+        kind: Some(kind),
+    };
+    let (_, enforced) = assert_mechanism(confined);
+    let expected_self = if enforced {
+        Report::Outcome(Outcome::Ok)
+    } else {
+        Report::Fault(Fault::Unavailable)
+    };
+    let expected_other = if enforced {
+        Report::Outcome(Outcome::Errno(Errno::Eperm))
+    } else {
+        Report::Fault(Fault::Unavailable)
+    };
+
+    let own = || Probe::Call {
+        call: Call::Prlimit64,
+        args: vec![
+            Arg::Number(0),
+            Arg::Number(0),
+            Arg::Number(0),
+            Arg::Number(0),
+        ],
+    };
+    let other = || Probe::Call {
+        call: Call::Prlimit64,
+        args: vec![
+            Arg::Process(ProcessArg::Parent),
+            Arg::Number(0),
+            Arg::Number(0),
+            Arg::Number(0),
+        ],
+    };
+
+    run_probe_case(
+        "prlimit64.self",
+        Report::Outcome(Outcome::Ok),
+        expected_self,
+        || run(own(), None),
+        || run(own(), Some(confined)),
+    )
+    .unwrap();
+    run_probe_case(
+        "prlimit64.other",
+        Report::Outcome(Outcome::Ok),
+        expected_other,
+        || run(other(), None),
+        || run(other(), Some(confined)),
+    )
+    .unwrap();
+}
+
+/// Adversarial `prlimit64` pid encodings — own numeric pid, parent pid,
+/// 64-to-32-bit truncation smuggling with non-zero upper 32 bits, and
+/// sign-extended/zero-extended negative pids — all fail with `EPERM` under
+/// confinement after their unconfined positive control succeeds or fails with
+/// `ESRCH`.
+#[rstest]
+#[case::own_numeric_pid(|_| Arg::Process(ProcessArg::Own), Outcome::Ok)]
+#[case::parent_pid(|_| Arg::Process(ProcessArg::Parent), Outcome::Ok)]
+#[case::parent_with_high_bit(|runner_pid| Arg::Number((1_i64 << 32) | runner_pid), Outcome::Ok)]
+#[case::parent_with_sign_extended_high_bits(|runner_pid| Arg::Number((-1_i64 << 32) | runner_pid), Outcome::Ok)]
+#[case::zero_with_high_bit(|_| Arg::Number(1_i64 << 32), Outcome::Ok)]
+#[case::zero_with_sign_bit(|_| Arg::Number(i64::MIN), Outcome::Ok)]
+#[case::negative_one_sign_extended(|_| Arg::Number(-1_i64), Outcome::Errno(Errno::Esrch))]
+#[case::negative_one_zero_extended(|_| Arg::Number(i64::from(u32::MAX)), Outcome::Errno(Errno::Esrch))]
+#[case::i32_min_zero_extended(|_| Arg::Number(i64::from(i32::MIN.cast_unsigned())), Outcome::Errno(Errno::Esrch))]
+fn prlimit64_refuses_non_zero_and_upper_bit_pid_encodings(
+    #[case] make_pid: fn(i64) -> Arg,
+    #[case] expected_unconfined: Outcome,
+) {
+    let table =
+        ProbeTable::read(probes::committed(Host::Linux, NetworkLevel::None).unwrap()).unwrap();
+    let plugin = Plugin::new(&table, NetworkLevel::None);
+    let confined = Confined {
+        policy: &plugin.policy,
+        kind: None,
+    };
+    let (_, enforced) = assert_mechanism(confined);
+    let expected_confined = if enforced {
+        Report::Outcome(Outcome::Errno(Errno::Eperm))
+    } else {
+        Report::Fault(Fault::Unavailable)
+    };
+    let pid_arg = make_pid(i64::from(std::process::id()));
+    let probe = || Probe::Call {
+        call: Call::Prlimit64,
+        args: vec![pid_arg, Arg::Number(0), Arg::Number(0), Arg::Number(0)],
+    };
+
+    run_probe_case(
+        "prlimit64.adversarial",
+        Report::Outcome(expected_unconfined),
+        expected_confined,
+        || run(probe(), None),
+        || run(probe(), Some(confined)),
+    )
+    .unwrap();
 }
 
 /// Makes every case of `level`'s table unconfined, then confined with

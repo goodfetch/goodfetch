@@ -130,3 +130,50 @@ fn page_check_off_skips_matching_and_parsing() {
     assert_eq!(work.read(Row::PageParses), 0);
     assert_eq!(super::selectors(&off).count(), 0);
 }
+
+/// ADR 0006's inline password-field detector catches `<input type="password">`
+/// on non-login paths, ignores `autocomplete="new-password"`, and ignores
+/// login paths without parsing HTML.
+///
+/// Covers: story:6-255
+#[rstest]
+#[case::inline_login_form(
+    "https://app.test/account/orders/O-02",
+    r#"<html><body><form><input type="text" name="u"><input type="password" name="p"></form></body></html>"#,
+    true,
+    1
+)]
+#[case::new_password_signup(
+    "https://app.test/account/settings",
+    r#"<html><body><form><input type="password" autocomplete="new-password"></form></body></html>"#,
+    false,
+    1
+)]
+#[case::login_path_ignored(
+    "https://app.test/login",
+    r#"<html><body><form><input type="password" name="p"></form></body></html>"#,
+    false,
+    0
+)]
+#[case::signin_with_extension_ignored(
+    "https://app.test/auth/sign-in.html",
+    r#"<html><body><form><input type="password" name="p"></form></body></html>"#,
+    false,
+    0
+)]
+#[case::ordinary_page(
+    "https://app.test/account/orders/O-02",
+    "<html><body><main><h1>Order O-02</h1></main></body></html>",
+    false,
+    1
+)]
+fn has_login_password_input_matches_adr_0006_built_in_rules(
+    #[case] url: &str,
+    #[case] html: &str,
+    #[case] expected: bool,
+    #[case] parses: u64,
+) {
+    let work = goodfetch_counted_work::CountedWork::default();
+    assert_eq!(super::has_login_password_input(url, html, &work), expected);
+    assert_eq!(work.read(Row::PageParses), parses);
+}

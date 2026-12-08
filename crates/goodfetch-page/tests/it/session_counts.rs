@@ -700,7 +700,7 @@ fn b2_navigations_include_a_challenge_page_that_finds_a_block_cause_within_c4_li
     let default = run(None);
     assert_eq!(default.blocks_found, 1);
     assert_eq!(default.navigations, 6);
-    assert_eq!(judged(&default.work), [2 * default.navigations, 0, 0, 8]);
+    assert_eq!(judged(&default.work), [2 * default.navigations, 0, 0, 7]);
 
     let lists_off = run_with(
         Map::from_iter([
@@ -736,16 +736,18 @@ fn b2_navigations_include_a_challenge_page_that_finds_a_block_cause_within_c4_li
     let pool = run_in(Browsers::Pool, Map::new(), None);
     assert_eq!(pool.blocks_found, 1);
     assert_eq!(pool.navigations, 6);
-    assert_eq!(judged(&pool.work), [2 * pool.navigations, 0, 0, 8]);
+    assert_eq!(judged(&pool.work), [2 * pool.navigations, 0, 0, 7]);
 }
 
 /// With no Page check, each navigation runs at most two detection reads:
 /// the Consent prompt runner's start per document, and one composed read
 /// covering Block markers, the built-in detector, Consent first-pass
 /// detection, and `document.characterSet` (ADR 0140's C4, #3239). It
-/// compiles nothing, and the built-in detector writes one Provenance entry;
-/// the Consent page's prompt and the challenge page's blocking-off retry write
-/// one more each.
+/// compiles nothing, and the built-in detector writes one Provenance entry on
+/// each non-challenged navigation; the Consent page's prompt and the challenge
+/// page's blocking-off retry write one more each, while the initial challenged
+/// document enters the Challenge ladder without running the built-in detector
+/// (`navigations + 1`).
 #[test]
 fn each_navigation_counts_its_judgements_reads_and_entries() {
     let Counted {
@@ -753,7 +755,7 @@ fn each_navigation_counts_its_judgements_reads_and_entries() {
     } = run(None);
 
     assert_eq!(navigations, 6);
-    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations + 2]);
+    assert_eq!(judged(&work), [2 * navigations, 0, 0, navigations + 1]);
 }
 
 /// A Page check runs inside the same composed read in place of the built-in
@@ -901,7 +903,7 @@ fn consent_handling_detect_starts_and_looks_while_off_makes_no_start_or_read() {
     let detect_methods = logged_methods(detect_home.path()).expect("detect command log");
     assert_eq!(
         judged(&detect.work),
-        [2 * detect.navigations, 0, 0, detect.navigations + 2]
+        [2 * detect.navigations, 0, 0, detect.navigations + 1]
     );
     assert!(
         detect_methods
@@ -922,10 +924,7 @@ fn consent_handling_detect_starts_and_looks_while_off_makes_no_start_or_read() {
         None,
     );
     let off_methods = logged_methods(off_home.path()).expect("off command log");
-    assert_eq!(
-        judged(&off.work),
-        [off.navigations, 0, 0, off.navigations + 1]
-    );
+    assert_eq!(judged(&off.work), [off.navigations, 0, 0, off.navigations]);
     assert!(
         !off_methods
             .iter()

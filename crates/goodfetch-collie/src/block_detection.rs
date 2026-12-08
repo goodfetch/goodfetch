@@ -77,6 +77,24 @@ impl BlockClassifier for Detector {
     fn markers(&self, status: u16) -> &'static [&'static str] {
         markers(status)
     }
+
+    fn classify_self_reloaded(&self, response: &PageResponse, party: Party) -> Option<Block> {
+        if party == Party::Proxy {
+            return None;
+        }
+        RULES
+            .iter()
+            .find(|rule| {
+                rule.cause == BlockCause::Challenge
+                    && rule.statuses.contains(&response.status)
+                    && rule.headers.is_empty()
+                    && !rule.markers.is_empty()
+            })
+            .map(|rule| Block {
+                cause: rule.cause.clone(),
+                rule: rule.name,
+            })
+    }
 }
 
 /// Precomputed marker slice for one HTTP status code.

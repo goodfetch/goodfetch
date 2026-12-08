@@ -63,6 +63,10 @@ use crate::trace;
 /// The Provenance action of a Session's Fingerprint method.
 const FINGERPRINT_METHOD: &str = "fingerprint_method";
 
+/// The Provenance action recorded when a Fingerprint method's overrides are
+/// re-applied to a Lent page after a library detaches (ADR 0089; #921).
+const FINGERPRINT_REAPPLIED: &str = "fingerprint_reapplied";
+
 /// A Fingerprint method this engine runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Method {
@@ -436,19 +440,85 @@ impl FingerprintPlan {
         page: &CdpPage,
         (run, session, page_id): (&BrowserRun, &SessionId, &PageId),
         injections: &Injections,
-    ) -> Result<(), goodfetch_engine::CallError> {
+    ) -> Result<Option<String>, goodfetch_engine::CallError> {
         let (values, script) = self.primitives(page.browser_product());
         if let Some(values) = values {
             page.emulate_opening(&values).await?;
             page.emulate_in_context_workers(values);
         }
+        let mut script_id = None;
         if let Some(script) = script {
-            page.add_init_script_opening(script).await?;
+            script_id = Some(page.add_init_script_opening_id(script).await?);
             injections
                 .mark(&run.trace, session, page_id, Injection::FingerprintMethod)
                 .await;
         }
-        Ok(())
+        Ok(script_id)
+    }
+
+    /// Re-applies this Fingerprint method's Identity profile overrides to
+    /// `page` after a library detaches from a Lent page, before any other use
+    /// of the page, and records `fingerprint_reapplied` in Provenance
+    /// (ADR 0089; ticket #921).
+    ///
+    /// For `basic`, re-applies every CDP Emulation override (clearing any prior
+    /// locale override first) and refreshes the context's worker override. For
+    /// `js_injection`, replaces `previous_script` (if any) without duplicating
+    /// init scripts and runs immediately on the current document without
+    /// enabling `Runtime`. For `none` or when `stealth.generated_identity` is
+    /// off, sends no browser commands and records `applied: false`.
+    ///
+    /// # Errors
+    ///
+    /// The code of opening a page when the browser refuses.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave some of the values set or the Provenance
+    /// entry unwritten.
+    pub(crate) async fn reapply(
+        &self,
+        page: &CdpPage,
+        (run, session, page_id): (&BrowserRun, &SessionId, &PageId),
+        injections: &Injections,
+        previous_script: Option<&str>,
+    ) -> Result<Option<String>, goodfetch_engine::CallError> {
+        let (values, script) = self.primitives(page.browser_product());
+        let mut applied = false;
+        let mut script_id = None;
+        if let Some(values) = values {
+            page.reapply_emulate_opening(&values).await?;
+            page.emulate_in_context_workers(values);
+            applied = true;
+        }
+        if let Some(script) = script {
+            if let Some(previous) = previous_script
+                && let Err(error) = page.remove_init_script_opening(previous.to_owned()).await
+            {
+                tracing::debug!(
+                    %error,
+                    page_id = %page_id.0,
+                    "previous fingerprint init script could not be removed before re-apply"
+                );
+            }
+            script_id = Some(page.add_init_script_opening_id(script).await?);
+            injections
+                .mark(&run.trace, session, page_id, Injection::FingerprintMethod)
+                .await;
+            applied = true;
+        }
+        trace::provenance(
+            &run.trace,
+            json!({
+                "action": FINGERPRINT_REAPPLIED,
+                "session_id": session,
+                "page_id": page_id,
+                "method": self.method.as_str(),
+                "applied": applied,
+            }),
+        )
+        .await;
+        Ok(script_id)
     }
 }
 

@@ -383,3 +383,49 @@ fn a_stealth_session_draws_its_identity_from_its_narrowing(
         (drawn, expected) => panic!("{drawn:?} where {expected:?} was expected"),
     }
 }
+
+/// `browser.access_mode: identified` with an identity-carrying entry in
+/// `session.pool.sources` (`cookie_header`) refuses with `setting_not_applicable`
+/// at Run start, while a Borrowed browser entry (`cdp_url`) stays `standard`
+/// and returns `Ok(None)`.
+///
+/// Covers: story:6-252, story:6-254
+#[test]
+fn run_signing_plan_for_sources_refuses_identity_sources_and_clears_borrowed_browsers() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let resolved = run(
+        &json!({}),
+        &json!({
+            "browser": { "access_mode": "identified" },
+            "identified": {
+                "signing_key": "env:GOODFETCH_TEST_KEY",
+                "signature_agent": "https://agent.example/.well-known/http-message-signatures-directory"
+            }
+        }),
+    );
+
+    let cookie = SessionSource::CookieHeader {
+        header: "session=abc".to_owned(),
+        domain: "example.com".to_owned(),
+    };
+    let refused = super::resolve_signing_plan_for_sources(&resolved, &[cookie])
+        .expect_err("identified access_mode must refuse identity-carrying session.pool.sources");
+    assert!(
+        matches!(
+            refused,
+            Refusal::IdentifiedAt { source, .. } if source == "cookie_header"
+        ),
+        "{refused:?}"
+    );
+
+    let cdp = SessionSource::CdpUrl {
+        url: "ws://127.0.0.1:9222/devtools/browser/1".to_owned(),
+        headers: None,
+        exclusive: None,
+        domains: Some(vec!["example.com".to_owned()]),
+    };
+    let borrowed = super::resolve_signing_plan_for_sources(&resolved, &[cdp])
+        .expect("borrowed browser in session.pool.sources stays standard");
+    assert!(borrowed.is_none(), "{borrowed:?}");
+}

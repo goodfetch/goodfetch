@@ -377,16 +377,23 @@ fn filter_binding_and_pin<'a>(
         }
     }
 
-    if !request.browser_host_served
-        && let Some(source) = &request.session_source
-        && let Some(source_key) = machine_bound_source_key(source)
-    {
-        candidates.retain(|m| member_has_source(m, source, &source_key));
-        if candidates.is_empty() {
-            return Err(session_bound_error(
-                &source_key,
-                format!("No Group member hosts the machine-bound Session source `{source_key}`."),
-            ));
+    if !request.browser_host_served {
+        for source in request
+            .session_source
+            .iter()
+            .chain(&request.session_sources)
+        {
+            if let Some(source_key) = machine_bound_source_key(source) {
+                candidates.retain(|m| member_has_source(m, source, &source_key));
+                if candidates.is_empty() {
+                    return Err(session_bound_error(
+                        &source_key,
+                        format!(
+                            "No Group member hosts the machine-bound Session source `{source_key}`."
+                        ),
+                    ));
+                }
+            }
         }
     }
 

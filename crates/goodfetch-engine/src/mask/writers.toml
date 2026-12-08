@@ -418,6 +418,11 @@ count = 1
 how = "holds no value: the browser's ends of its debugging pipe on Windows, which the engine opens only to hand them to the browser and never writes through"
 
 [[writer]]
+path = "crates/goodfetch-page/src/cdp/provider_limits.rs"
+count = 1
+how = "holds no value: cloud-browser provider ceiling state keyed by host, port, username, and header Secret references, never passwords, query strings, or Secret values"
+
+[[writer]]
 path = "crates/goodfetch-page/src/proxy/limits.rs"
 count = 1
 how = "holds no value: proxy limits by endpoint and username, never a password"

@@ -98,3 +98,114 @@ fn an_event_sent_before_the_round_trip_answered_is_read_before_it() {
         assert_eq!(read, REPLAYS, "replays in which the request was read");
     });
 }
+
+/// When the browser refuses a page command with "Not attached to an active
+/// page" during a navigation commit, the driver waits for the navigation to
+/// finish via `Runtime.getIsolateId` and retries the command cleanly instead
+/// of raising `page_crashed` (issue #2328).
+#[test]
+fn not_attached_to_active_page_waits_for_renderer_round_trip_and_retries() {
+    use goodfetch_cdp::generated::page;
+
+    use crate::cdp::driver::PageDriver;
+    use crate::errors::Call;
+
+    runtime().block_on(async {
+        let ((connection, driver), mut browser) = replay::connected();
+        let page = PageDriver::played(connection);
+        let (_, outcome, ()) = tokio::join!(
+            driver.run(),
+            async {
+                let history = page
+                    .command_for(&page::GetNavigationHistoryParams {}, &Call::History)
+                    .await;
+                drop(page);
+                history
+            },
+            async {
+                let first = browser.command().await;
+                assert_eq!(first["method"], "Page.getNavigationHistory");
+                let refused = json!({
+                    "id": first["id"],
+                    "sessionId": SESSION,
+                    "error": { "code": -32000, "message": "Not attached to an active page" }
+                });
+                assert!(browser.send(&[refused]).await);
+
+                let barrier = browser.command().await;
+                assert_eq!(barrier["method"], "Runtime.getIsolateId");
+                let barrier_ok = replay::answer(&barrier, json!({ "id": "isolate-1" }));
+                assert!(browser.send(&[barrier_ok]).await);
+
+                let retry = browser.command().await;
+                assert_eq!(retry["method"], "Page.getNavigationHistory");
+                let ok = replay::answer(
+                    &retry,
+                    json!({
+                        "currentIndex": 0,
+                        "entries": [{
+                            "id": 1,
+                            "url": "https://site.test/",
+                            "userTypedURL": "https://site.test/",
+                            "title": "Site",
+                            "transitionType": "typed"
+                        }]
+                    }),
+                );
+                assert!(browser.send(&[ok]).await);
+                browser.hold().await;
+            }
+        );
+
+        let history = outcome.expect("retry after Runtime.getIsolateId succeeds");
+        assert_eq!(history.current_index, 0);
+        assert_eq!(history.entries.len(), 1);
+    });
+}
+
+/// If the target really dies while waiting out "Not attached to an active
+/// page", the call still fails with `page_crashed` (issue #2328).
+#[test]
+fn target_closed_while_waiting_out_not_attached_still_raises_page_crashed() {
+    use goodfetch_cdp::generated::page;
+
+    use crate::cdp::driver::PageDriver;
+    use crate::errors::Call;
+
+    runtime().block_on(async {
+        let ((connection, driver), mut browser) = replay::connected();
+        let page = PageDriver::played(connection);
+        let (_, outcome, ()) = tokio::join!(
+            driver.run(),
+            async {
+                let history = page
+                    .command_for(&page::GetNavigationHistoryParams {}, &Call::History)
+                    .await;
+                drop(page);
+                history
+            },
+            async {
+                let first = browser.command().await;
+                let refused = json!({
+                    "id": first["id"],
+                    "sessionId": SESSION,
+                    "error": { "code": -32000, "message": "Not attached to an active page" }
+                });
+                assert!(browser.send(&[refused]).await);
+
+                let barrier = browser.command().await;
+                assert_eq!(barrier["method"], "Runtime.getIsolateId");
+                let dead = json!({
+                    "id": barrier["id"],
+                    "sessionId": SESSION,
+                    "error": { "code": -32000, "message": "Target closed" }
+                });
+                assert!(browser.send(&[dead]).await);
+                browser.hold().await;
+            }
+        );
+
+        let error = outcome.expect_err("real target death must still fail");
+        assert_eq!(error.code(), "page_crashed");
+    });
+}

@@ -813,6 +813,18 @@ fn a_client_hello_is_mirrored_whole_only_when_boringssl_sends_each_of_its_values
     );
 }
 
+/// The BoringSSL extension allowlist has 25 unique, strictly sorted
+/// extension IDs so duplicate codepoints cannot mask allowlist drift.
+#[test]
+fn boringssl_extensions_allowlist_is_unique_and_sorted() {
+    let extensions = super::terminate::BORINGSSL_EXTENSIONS;
+    assert_eq!(extensions.len(), 25);
+    assert!(
+        extensions.windows(2).all(|pair| pair[0] < pair[1]),
+        "BORINGSSL_EXTENSIONS must be strictly increasing without duplicates: {extensions:?}"
+    );
+}
+
 /// Story 4-40: the authority signs for any host, but a verifier that reads
 /// its name constraints takes its leaf only for a listed domain.
 /// Covers: story:4-40

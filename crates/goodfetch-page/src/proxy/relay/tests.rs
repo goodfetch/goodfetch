@@ -543,3 +543,109 @@ async fn a_client_that_sends_no_head_is_dropped_at_the_head_deadline() {
         (true, HEAD_DEADLINE)
     );
 }
+
+/// Cross-tier full-header hygiene: the Session proxy relay strips static
+/// hop-by-hop headers (`Keep-Alive`, `Proxy-Connection`, `TE`, `Trailers`,
+/// `Upgrade`), `Connection`- and `Proxy-Connection`-nominated headers, and the
+/// client's relay `Proxy-Authorization` credentials on forwarded plain HTTP
+/// requests for both HTTP and SOCKS5 upstreams.
+#[tokio::test]
+async fn proxy_relay_strips_hop_by_hop_nominated_and_relay_auth_headers_across_modes() {
+    let env = TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (_, refusals) = audit(&env, &owner);
+    let relay_password = "relay-only-secret-token";
+    let relay_auth = basic(USERNAME, relay_password);
+    let upstream_auth = basic("provider-user", "provider-secret");
+
+    // 1. Upstream HTTP proxy mode: receives upstream Proxy-Authorization only,
+    //    never relay credentials or hop-by-hop / Connection-nominated headers.
+    let http_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let seen_http = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_http_writer = Arc::clone(&seen_http);
+    owner.spawn(async move {
+        if let Ok((mut stream, _)) = http_listener.accept().await {
+            let mut buf = vec![0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            buf.truncate(n);
+            seen_http_writer
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let http_upstream = upstream(
+        http_addr,
+        Mode::Http {
+            authorization: Some(SecretString::from(upstream_auth.clone())),
+        },
+        relay_password,
+        refusals.clone(),
+    );
+    let request = format!(
+        concat!(
+            "GET http://192.31.196.1/hygiene HTTP/1.1\r\n",
+            "Host: 192.31.196.1\r\n",
+            "Proxy-Authorization: {}\r\n",
+            "Connection: X-Relay-Leak, x-second-leak\r\n",
+            "Proxy-Connection: keep-alive, X-Proxy-Leak\r\n",
+            "Keep-Alive: timeout=5\r\n",
+            "TE: trailers\r\n",
+            "Trailers: X-Trail\r\n",
+            "Upgrade: h2c\r\n",
+            "X-Relay-Leak: secret\r\n",
+            "X-SECOND-LEAK: secret\r\n",
+            "x-proxy-leak: secret\r\n",
+            "Accept: text/html\r\n",
+            "\r\n"
+        ),
+        relay_auth
+    );
+    let _ = through(&http_upstream, &request, b"").await;
+    let forwarded_http = seen_http.lock().await.first().cloned().unwrap_or_default();
+    assert_eq!(
+        forwarded_http,
+        format!(
+            concat!(
+                "GET http://192.31.196.1/hygiene HTTP/1.1\r\n",
+                "Host: 192.31.196.1\r\n",
+                "Accept: text/html\r\n",
+                "Proxy-Authorization: {}\r\n",
+                "Connection: close\r\n",
+                "\r\n"
+            ),
+            upstream_auth
+        )
+    );
+    assert!(!forwarded_http.contains(&relay_auth));
+
+    // 2. Upstream SOCKS5 proxy mode: origin-form request with zero
+    //    Proxy-Authorization and zero hop-by-hop / Connection-nominated leaks.
+    let (socks_addr, socks_met) = fake_proxy(&owner, vec![0]).await;
+    let socks_upstream = upstream(socks_addr, socks5(), relay_password, refusals);
+    let _ = through(&socks_upstream, &request, b"").await;
+    socks_met.carried_more.notified().await;
+    let forwarded_socks = String::from_utf8(socks_met.carried.lock().await[0].clone()).unwrap();
+    assert_eq!(
+        forwarded_socks,
+        concat!(
+            "GET /hygiene HTTP/1.1\r\n",
+            "Host: 192.31.196.1\r\n",
+            "Accept: text/html\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        )
+    );
+    assert!(
+        !forwarded_socks
+            .to_ascii_lowercase()
+            .contains("proxy-authorization")
+    );
+
+    owner.cancel();
+}

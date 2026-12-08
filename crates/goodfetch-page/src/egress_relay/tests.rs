@@ -2303,3 +2303,174 @@ async fn auth_probe_challenges_without_credentials_and_answers_ok_with_credentia
         "auth probe must not record an egress refusal"
     );
 }
+
+/// Plain HTTP requests relayed by the egress relay strip every static
+/// hop-by-hop header (`connection`, `keep-alive`, `proxy-authorization`,
+/// `proxy-connection`, `te`, `trailers`, `upgrade`) and every header field
+/// nominated in `Connection` or `Proxy-Connection` (single, comma-separated,
+/// trimmed, mixed-case, and repeated), while preserving `Host`,
+/// `Content-Length`, `Transfer-Encoding`, and end-to-end headers.
+#[test]
+fn plain_http_requests_strip_static_and_connection_nominated_hop_by_hop_headers() {
+    let network = Scripted::new(None, Far::Answers(vec![SITE_ANSWER, SITE_ANSWER]));
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let request = format!(
+        concat!(
+            "POST http://192.31.196.1/submit HTTP/1.1\r\n",
+            "Host: 192.31.196.1\r\n",
+            "Proxy-Authorization: {}\r\n",
+            "Connection:  X-Hop-One , x-hop-two, Host, Content-Length, Transfer-Encoding \r\n",
+            "Connection: X-Hop-Three\r\n",
+            "Proxy-Connection: keep-alive, X-Proxy-Hop\r\n",
+            "Keep-Alive: timeout=5\r\n",
+            "TE: trailers\r\n",
+            "Trailers: X-Trailer\r\n",
+            "Upgrade: h2c\r\n",
+            "x-hop-one: leak-1\r\n",
+            "X-Hop-Two: leak-2\r\n",
+            "X-HOP-THREE: leak-3\r\n",
+            "x-proxy-hop: leak-4\r\n",
+            "Accept: text/html\r\n",
+            "Content-Length: 4\r\n",
+            "\r\n",
+            "body"
+        ),
+        authorization()
+    );
+
+    let (answer, _) = goodfetch_test_support::runtime()
+        .block_on(through(&request, b"", &relaying, &network, &told));
+
+    assert_eq!(answer, SITE_ANSWER);
+    assert_eq!(
+        network.heads(),
+        vec![
+            concat!(
+                "POST /submit HTTP/1.1\r\n",
+                "Host: 192.31.196.1\r\n",
+                "Accept: text/html\r\n",
+                "Content-Length: 4\r\n",
+                "\r\n",
+                "body"
+            )
+            .to_owned()
+        ]
+    );
+}
+
+/// Chunked `Transfer-Encoding` survives even when nominated in `Connection`,
+/// and RFC 9112 §6.3 smuggling combinations remain rejected on raw headers
+/// before hop-by-hop filtering.
+#[test]
+fn connection_nomination_preserves_chunked_framing_and_smuggling_rejections() {
+    let network = Scripted::new(None, Far::Answers(vec![SITE_ANSWER]));
+    let told = Told::default();
+    let relaying = relaying(every_host(), Upstream::Direct);
+    let chunked_request = format!(
+        concat!(
+            "POST http://192.31.196.1/chunk HTTP/1.1\r\n",
+            "Host: 192.31.196.1\r\n",
+            "Proxy-Authorization: {}\r\n",
+            "Connection: Transfer-Encoding, X-Secret-Hop\r\n",
+            "X-Secret-Hop: drop-me\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "2\r\nok\r\n0\r\n\r\n"
+        ),
+        authorization()
+    );
+
+    let (answer, _) = goodfetch_test_support::runtime().block_on(through(
+        &chunked_request,
+        b"",
+        &relaying,
+        &network,
+        &told,
+    ));
+    assert_eq!(answer, SITE_ANSWER);
+    assert_eq!(
+        network.heads(),
+        vec![
+            concat!(
+                "POST /chunk HTTP/1.1\r\n",
+                "Host: 192.31.196.1\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "\r\n",
+                "2\r\nok\r\n0\r\n\r\n"
+            )
+            .to_owned()
+        ]
+    );
+
+    // Request smuggling: both Content-Length and Transfer-Encoding must be
+    // rejected even if Connection attempts to nominate either header.
+    let smuggled = concat!(
+        "POST http://192.31.196.1/smuggle HTTP/1.1\r\n",
+        "Host: 192.31.196.1\r\n",
+        "Connection: Content-Length, Transfer-Encoding\r\n",
+        "Content-Length: 4\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "\r\n"
+    );
+    assert_eq!(
+        super::head::parse(smuggled.as_bytes()).unwrap_err(),
+        Unread::Malformed
+    );
+
+    // Differing Content-Length headers must still be rejected even if nominated.
+    let conflicting_cl = concat!(
+        "POST http://192.31.196.1/smuggle HTTP/1.1\r\n",
+        "Host: 192.31.196.1\r\n",
+        "Connection: Content-Length\r\n",
+        "Content-Length: 4\r\n",
+        "Content-Length: 5\r\n",
+        "\r\n"
+    );
+    assert_eq!(
+        super::head::parse(conflicting_cl.as_bytes()).unwrap_err(),
+        Unread::Malformed
+    );
+}
+
+/// Upstream `CONNECT` responses read by the egress relay strip static
+/// hop-by-hop headers, `Connection`- and `Proxy-Connection`-nominated headers,
+/// `Content-Length`, and `Transfer-Encoding`, while preserving non-nominated
+/// diagnostic headers and normalizing to `Content-Length: 0` + `Connection: close`.
+#[tokio::test]
+async fn upstream_connect_response_strips_static_and_connection_nominated_hop_headers() {
+    let raw = concat!(
+        "HTTP/1.1 502 Bad Gateway\r\n",
+        "Connection: X-Upstream-Hop , x-second-hop\r\n",
+        "Connection: X-Third-Hop\r\n",
+        "Proxy-Connection: X-Proxy-Hop\r\n",
+        "Keep-Alive: timeout=10\r\n",
+        "TE: trailers\r\n",
+        "Trailers: X-Trailer\r\n",
+        "Upgrade: h2c\r\n",
+        "X-Upstream-Hop: secret-1\r\n",
+        "X-SECOND-HOP: secret-2\r\n",
+        "x-third-hop: secret-3\r\n",
+        "x-proxy-hop: secret-4\r\n",
+        "Content-Length: 42\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Proxy-Status: provider; error=connection_refused\r\n",
+        "X-Error-Description: session expired\r\n",
+        "\r\n"
+    );
+    let mut cursor = std::io::Cursor::new(raw.as_bytes());
+    let answer = super::head::answer(&mut cursor).await.unwrap();
+
+    assert_eq!(answer.status, 502);
+    assert_eq!(
+        String::from_utf8(answer.to_browser).unwrap(),
+        concat!(
+            "HTTP/1.1 502 Bad Gateway\r\n",
+            "Proxy-Status: provider; error=connection_refused\r\n",
+            "X-Error-Description: session expired\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        )
+    );
+}

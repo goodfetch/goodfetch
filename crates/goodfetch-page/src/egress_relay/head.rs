@@ -16,13 +16,20 @@ const FIELD_LIMIT: usize = 128;
 /// The header fields that concern only the connection to the relay, never
 /// sent on (RFC 9110, section 7.6.1), and the browser's credentials for
 /// the relay.
-const HOP_BY_HOP: [&str; 5] = [
+const HOP_BY_HOP: [&str; 7] = [
     "connection",
     "keep-alive",
     "proxy-authorization",
     "proxy-connection",
     "te",
+    "trailers",
+    "upgrade",
 ];
+
+/// Framing and routing header fields that a `Connection` or
+/// `Proxy-Connection` nomination must never strip from a forwarded plain
+/// HTTP request (RFC 9112, section 6.3).
+const PROTECTED_REQUEST_HEADERS: [&str; 3] = ["host", "content-length", "transfer-encoding"];
 
 /// Where a request asks the relay to go.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,17 +173,8 @@ pub(crate) fn parse(buffer: &[u8]) -> Result<Option<(Head, usize)>, Unread> {
     } else {
         absolute(target)?
     };
-    let mut authorization = None;
-    let mut kept = Vec::with_capacity(request.headers.len());
-    for field in request.headers.iter() {
-        let name = field.name.to_ascii_lowercase();
-        if name == "proxy-authorization" {
-            authorization = std::str::from_utf8(field.value).ok().map(str::to_owned);
-        }
-        if !HOP_BY_HOP.contains(&name.as_str()) {
-            kept.push((field.name.to_owned(), field.value.to_vec()));
-        }
-    }
+    // Evaluate framing and request-smuggling checks on raw parsed headers
+    // before hop-by-hop filtering (RFC 9112, section 6.3).
     let (body, closes) = match &target {
         Target::Tunnel { .. } => (Body::Length(0), false),
         Target::Absolute { .. } => (
@@ -185,6 +183,19 @@ pub(crate) fn parse(buffer: &[u8]) -> Result<Option<(Head, usize)>, Unread> {
                 || has_token(request.headers, "proxy-connection", "close"),
         ),
     };
+    let nominated = nominated_hop_by_hop(request.headers);
+    let mut authorization = None;
+    let mut kept = Vec::with_capacity(request.headers.len());
+    for field in request.headers.iter() {
+        if field.name.eq_ignore_ascii_case("proxy-authorization") {
+            authorization = std::str::from_utf8(field.value).ok().map(str::to_owned);
+        }
+        let dropped = is_static_hop_by_hop(field.name)
+            || (!is_protected_request_header(field.name) && is_nominated(&nominated, field.name));
+        if !dropped {
+            kept.push((field.name.to_owned(), field.value.to_vec()));
+        }
+    }
     Ok(Some((
         Head {
             method,
@@ -267,6 +278,44 @@ fn has_token(fields: &[httparse::Header<'_>], name: &str, token: &str) -> bool {
         .filter(|field| field.name.eq_ignore_ascii_case(name))
         .flat_map(|field| field.value.split(|byte| *byte == b','))
         .any(|listed| listed.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
+}
+
+/// Header field names nominated as hop-by-hop in `Connection` or
+/// `Proxy-Connection` fields (RFC 9110, section 7.6.1).
+fn nominated_hop_by_hop<'a>(fields: &[httparse::Header<'a>]) -> Vec<&'a [u8]> {
+    fields
+        .iter()
+        .filter(|field| {
+            field.name.eq_ignore_ascii_case("connection")
+                || field.name.eq_ignore_ascii_case("proxy-connection")
+        })
+        .flat_map(|field| field.value.split(|byte| *byte == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Whether `name` matches one of the static hop-by-hop fields.
+fn is_static_hop_by_hop(name: &str) -> bool {
+    HOP_BY_HOP
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// Whether `name` is a framing or routing field preserved on plain HTTP
+/// requests even if nominated in `Connection` or `Proxy-Connection`.
+fn is_protected_request_header(name: &str) -> bool {
+    PROTECTED_REQUEST_HEADERS
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// Whether `name` appears in `nominated` (case-insensitive ASCII).
+fn is_nominated(nominated: &[&[u8]], name: &str) -> bool {
+    let name = name.as_bytes();
+    nominated
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case(name))
 }
 
 /// A `CONNECT`'s authority-form target, `host:port`.
@@ -434,11 +483,12 @@ pub(crate) async fn answer(stream: &mut (impl AsyncRead + Unpin)) -> Result<Answ
         response.reason.unwrap_or_default()
     )
     .into_bytes();
+    let nominated = nominated_hop_by_hop(response.headers);
     for field in response.headers.iter() {
-        let name = field.name.to_ascii_lowercase();
-        let dropped = HOP_BY_HOP.contains(&name.as_str())
-            || name == "content-length"
-            || name == "transfer-encoding";
+        let dropped = is_static_hop_by_hop(field.name)
+            || field.name.eq_ignore_ascii_case("content-length")
+            || field.name.eq_ignore_ascii_case("transfer-encoding")
+            || is_nominated(&nominated, field.name);
         if !dropped {
             to_browser.extend_from_slice(field.name.as_bytes());
             to_browser.extend_from_slice(b": ");

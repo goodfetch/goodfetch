@@ -851,9 +851,9 @@ pub(crate) fn request_trust_anchors(builder: &mut SslContextBuilder, ids: &[u8])
 }
 
 /// The extensions BoringSSL can send, which an extension order may name.
-const BORINGSSL_EXTENSIONS: [u16; 26] = [
-    0, 5, 10, 11, 13, 16, 18, 21, 23, 27, 28, 34, 35, 41, 43, 45, 50, 51, 57, 0x3374, 0x4469,
-    17_513, 17_613, 0xca34, 0xfe0d, 0xff01,
+pub(super) const BORINGSSL_EXTENSIONS: [u16; 25] = [
+    0, 5, 10, 11, 13, 16, 18, 21, 23, 27, 28, 34, 35, 41, 43, 45, 50, 51, 57, 0x3374, 17_513,
+    17_613, 0xca34, 0xfe0d, 0xff01,
 ];
 
 /// Each of `values` that `name` knows, joined as BoringSSL's lists are.

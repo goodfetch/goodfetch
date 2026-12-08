@@ -1599,3 +1599,49 @@ fn trial_verdict_lru_evicts_least_recently_used_past_1024_entries() {
     let ans_last = proving_ground.judge(&sub_last);
     assert_eq!(ans_last["outcome"], "verified", "{ans_last}");
 }
+
+#[test]
+fn challenge_answer_populates_firefox_build_age_and_omits_webkit() {
+    let env = TestEnv::new();
+    let config = "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n";
+    let proving_ground = online(&env, config, ("EDGE_SECRET", "edge-secret"));
+
+    let reply = proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "human"),
+        ],
+    );
+    assert_eq!(reply.status, 200);
+
+    let mut firefox_sub = submission("challenges/9", "success", &[]);
+    firefox_sub["access"] = json!({
+        "fingerprint_method": "engine",
+        "engine": "firefox",
+        "access_mode": "stealth",
+        "browser_major": 161,
+    });
+    let firefox_answer = proving_ground.judge(&firefox_sub);
+    assert_eq!(firefox_answer["outcome"], "verified", "{firefox_answer}");
+    assert_eq!(
+        firefox_answer["build_age"],
+        json!({ "stable_major": 162, "versions_behind": 1, "level": "info" }),
+        "{firefox_answer}"
+    );
+
+    let mut webkit_sub = submission("challenges/9", "success", &[]);
+    webkit_sub["access"] = json!({
+        "fingerprint_method": "none",
+        "engine": "webkit",
+        "access_mode": "standard",
+        "browser_major": 18,
+    });
+    let webkit_answer = proving_ground.judge(&webkit_sub);
+    assert_eq!(webkit_answer["outcome"], "verified", "{webkit_answer}");
+    assert!(
+        webkit_answer.get("build_age").is_none(),
+        "webkit challenge answer must omit build_age: {webkit_answer}"
+    );
+}

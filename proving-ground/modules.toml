@@ -93,6 +93,7 @@ http2 = []
 [submodules.online]
 config = []
 consent = ["config"]
+trial = []
 
 [submodules.access]
 consistency = ["versions"]

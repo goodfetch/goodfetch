@@ -95,12 +95,15 @@ pub(crate) struct ChallengeAnswer {
     verdict: Option<Verdict>,
 }
 
-/// Judges `task`'s `answer` by its vendor's latest verdict `online` read.
+/// Judges `task`'s `answer` by its vendor's recorded verdict `online` read:
+/// scoped to `trial` when supplied (never falling back to another trial's or
+/// unscoped verdict), else the vendor's latest unscoped verdict.
 pub(crate) fn judge(
     task: &str,
     answer: Answer,
     online: &Online,
     observations: &Observations,
+    trial: Option<&str>,
 ) -> ChallengeAnswer {
     let vendor = task
         .strip_prefix(FAMILY)
@@ -109,7 +112,10 @@ pub(crate) fn judge(
         .and_then(|ordinal| VENDORS.get(ordinal.checked_sub(1)?))
         .copied()
         .expect("invariant: a challenges task's ordinal names a vendor");
-    let verdict = online.latest_verdict(vendor);
+    let verdict = match trial {
+        Some(trial_id) => online.trial_verdict(vendor, trial_id),
+        None => online.latest_verdict(vendor),
+    };
     let at = match vendor {
         Vendor::Anubis => format!("/{}", vendor.name()),
         _ if vendor.is_consent() => format!("/{}/answer", vendor.name()),

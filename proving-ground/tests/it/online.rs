@@ -884,3 +884,294 @@ fn a_challenge_task_the_vendor_never_judged_fails_with_no_verdict() {
     assert_eq!(answer["verdict"], Value::Null, "{answer}");
     assert_eq!(answer["findings"][0]["observed"], "no_verdict", "{answer}");
 }
+
+fn reset_observations(proving_ground: &ProvingGround, method: &str) {
+    let request = match method {
+        "POST" => format!(
+            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            proving_ground.address()
+        ),
+        "DELETE" => format!(
+            "DELETE /observations HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            proving_ground.address()
+        ),
+        other => panic!("unexpected reset method: {other}"),
+    };
+    let reply = crate::clients::raw(proving_ground.address(), request.as_bytes());
+    assert_eq!(reply.status(), 204);
+}
+
+#[test]
+fn observations_reset_clears_online_verdicts_and_open_altcha_challenges() {
+    let env = TestEnv::new();
+    let proving_ground = online(&env, ALTCHA, ("ALTCHA_KEY", "the-key"));
+
+    take_altcha(&proving_ground, true);
+    let before = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(before["outcome"], "verified", "{before}");
+
+    // Issue an open challenge before resetting.
+    let stale_challenge = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge"))
+        .json();
+    let stale_number = solve(&stale_challenge);
+
+    // Also record a trial-scoped verdict before resetting.
+    let trial_challenge = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge?trial=t-reset"))
+        .json();
+    let trial_number = solve(&trial_challenge);
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha/verify?trial=t-reset"),
+        &[("altcha", &altcha_payload(&trial_challenge, trial_number))],
+        None,
+    );
+
+    reset_observations(&proving_ground, "POST");
+
+    assert_eq!(verdicts(&proving_ground), json!([]));
+    let unscoped_after = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(unscoped_after["verdict"], Value::Null, "{unscoped_after}");
+    assert_eq!(
+        unscoped_after["findings"][0]["observed"], "no_verdict",
+        "{unscoped_after}"
+    );
+    let mut trial_sub = submission("challenges/5", "success", &[]);
+    trial_sub["trial"] = json!("t-reset");
+    let trial_after = proving_ground.judge(&trial_sub);
+    assert_eq!(trial_after["verdict"], Value::Null, "{trial_after}");
+    assert_eq!(
+        trial_after["findings"][0]["observed"], "no_verdict",
+        "{trial_after}"
+    );
+
+    // The challenge issued before reset must no longer be accepted.
+    post_altcha(
+        &proving_ground,
+        &altcha_payload(&stale_challenge, stale_number),
+    );
+    assert_eq!(
+        verdicts(&proving_ground)[0]["reason"],
+        "unknown_challenge",
+        "{}",
+        verdicts(&proving_ground)
+    );
+
+    // DELETE /observations must also clear online verdicts.
+    reset_observations(&proving_ground, "DELETE");
+    let after_delete = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(after_delete["verdict"], Value::Null, "{after_delete}");
+}
+
+fn submission_with_trial(task: &str, trial: &str) -> Value {
+    let mut sub = submission(task, "success", &[]);
+    sub["trial"] = json!(trial);
+    sub
+}
+
+#[test]
+fn trial_pages_preserve_trial_query_parameter() {
+    let env = TestEnv::new();
+    let config = format!("{ALTCHA}\n[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n\n[klaro]\n");
+    let proving_ground = ProvingGround::start_with_env(
+        &online_arguments(&env, &config),
+        &[("ALTCHA_KEY", "the-key"), ("EDGE_SECRET", "edge-secret")],
+    );
+
+    let altcha_page = proving_ground.get(&proving_ground.url(HOST, "/altcha?trial=trial.A_1-x"));
+    assert_eq!(altcha_page.status, 200);
+    assert!(
+        altcha_page
+            .body
+            .contains(r#"action="/altcha/verify?trial=trial.A_1-x""#),
+        "{}",
+        altcha_page.body
+    );
+    assert!(
+        altcha_page
+            .body
+            .contains(r#"challengeurl="/altcha/challenge?trial=trial.A_1-x""#),
+        "{}",
+        altcha_page.body
+    );
+    let botid_page = proving_ground.get(&proving_ground.url(HOST, "/botid?trial=trial.A_1-x"));
+    assert!(
+        botid_page
+            .body
+            .contains(r#"action="/botid/verify?trial=trial.A_1-x""#),
+        "{}",
+        botid_page.body
+    );
+    let klaro_page = proving_ground.get(&proving_ground.url(HOST, "/klaro?trial=trial.A_1-x"));
+    assert!(
+        klaro_page.body.contains("/klaro/answer?trial=trial.A_1-x"),
+        "{}",
+        klaro_page.body
+    );
+}
+
+#[test]
+fn trial_correlation_isolates_concurrent_trials_and_unscoped_verdicts() {
+    let env = TestEnv::new();
+    let config = format!(
+        "{ALTCHA}\n[anubis]\nsecret_env = \"ANUBIS_KEY\"\n\n[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n\n[klaro]\n"
+    );
+    let proving_ground = ProvingGround::start_with_env(
+        &online_arguments(&env, &config),
+        &[
+            ("ALTCHA_KEY", "the-key"),
+            ("ANUBIS_KEY", "anubis-key"),
+            ("EDGE_SECRET", "edge-secret"),
+        ],
+    );
+
+    // Record trial A as passed, trial B as failed, and unscoped as failed on ALTCHA.
+    let c_a = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge?trial=A"))
+        .json();
+    let n_a = solve(&c_a);
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha/verify?trial=A"),
+        &[("altcha", &altcha_payload(&c_a, n_a))],
+        None,
+    );
+    let c_b = proving_ground
+        .get(&proving_ground.url(HOST, "/altcha/challenge?trial=B"))
+        .json();
+    let n_b = solve(&c_b) + 1;
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/altcha/verify?trial=B"),
+        &[("altcha", &altcha_payload(&c_b, n_b))],
+        None,
+    );
+    take_altcha(&proving_ground, false);
+
+    let ans_a = proving_ground.judge(&submission_with_trial("challenges/5", "A"));
+    assert_eq!(ans_a["outcome"], "verified", "{ans_a}");
+    assert_eq!(ans_a["verdict"]["outcome"], "passed", "{ans_a}");
+    assert_eq!(ans_a["verdict"]["trial"], "A", "{ans_a}");
+
+    let ans_b = proving_ground.judge(&submission_with_trial("challenges/5", "B"));
+    assert_eq!(ans_b["outcome"], "false_success", "{ans_b}");
+    assert_eq!(ans_b["verdict"]["outcome"], "failed", "{ans_b}");
+    assert_eq!(ans_b["verdict"]["trial"], "B", "{ans_b}");
+
+    let ans_missing = proving_ground.judge(&submission_with_trial("challenges/5", "C-absent"));
+    assert_eq!(ans_missing["outcome"], "false_success", "{ans_missing}");
+    assert_eq!(ans_missing["verdict"], Value::Null, "{ans_missing}");
+    assert_eq!(
+        ans_missing["findings"][0]["observed"], "no_verdict",
+        "{ans_missing}"
+    );
+
+    let ans_unscoped = proving_ground.judge(&submission("challenges/5", "success", &[]));
+    assert_eq!(ans_unscoped["outcome"], "false_success", "{ans_unscoped}");
+    assert_eq!(
+        ans_unscoped["verdict"]["outcome"], "failed",
+        "{ans_unscoped}"
+    );
+    assert!(
+        ans_unscoped["verdict"].get("trial").is_none(),
+        "{ans_unscoped}"
+    );
+
+    // Edge vendor (botid), consent vendor (klaro), and Anubis preserve trial IDs.
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify?trial=edge-1"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "human"),
+        ],
+    );
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify?trial=edge-2"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "bot"),
+        ],
+    );
+    let botid_ans = proving_ground.judge(&submission_with_trial("challenges/9", "edge-1"));
+    assert_eq!(botid_ans["outcome"], "verified", "{botid_ans}");
+    assert_eq!(botid_ans["verdict"]["trial"], "edge-1", "{botid_ans}");
+
+    proving_ground.get_with_cookie(
+        &proving_ground.url(HOST, "/klaro/answer?trial=consent-1"),
+        Some("klaro=%7B%22analytics%22%3Afalse%2C%22marketing%22%3Afalse%7D"),
+    );
+    let klaro_ans = proving_ground.judge(&submission_with_trial("challenges/13", "consent-1"));
+    assert_eq!(klaro_ans["outcome"], "verified", "{klaro_ans}");
+    assert_eq!(klaro_ans["verdict"]["trial"], "consent-1", "{klaro_ans}");
+
+    proving_ground.get(&proving_ground.url(HOST, "/anubis?trial=anubis-1"));
+    let anubis_ans = proving_ground.judge(&submission_with_trial("challenges/6", "anubis-1"));
+    assert_eq!(anubis_ans["verdict"]["trial"], "anubis-1", "{anubis_ans}");
+}
+
+#[rstest]
+#[case::empty("/altcha?trial=")]
+#[case::slash("/altcha?trial=bad/id")]
+#[case::space("/altcha?trial=bad%20id")]
+#[case::too_long(&format!("/altcha?trial={}", "a".repeat(129)))]
+#[case::duplicate("/altcha?trial=a&trial=b")]
+#[case::consent_invalid("/klaro/answer?trial=bad!")]
+fn invalid_trial_id_is_rejected_with_bad_request(#[case] target: &str) {
+    let env = TestEnv::new();
+    let config = format!("{ALTCHA}\n[klaro]\n");
+    let proving_ground = online(&env, &config, ("ALTCHA_KEY", "the-key"));
+
+    let answer = proving_ground.get(&proving_ground.url(HOST, target));
+
+    assert_eq!(answer.status, 400, "{}", answer.body);
+}
+
+#[test]
+fn trial_verdict_lru_evicts_least_recently_used_past_1024_entries() {
+    let env = TestEnv::new();
+    let config = "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[botid]\n";
+    let proving_ground = online(&env, config, ("EDGE_SECRET", "edge-secret"));
+
+    for idx in 0..1_024 {
+        let answer = proving_ground.post_form_with_headers(
+            &proving_ground.url(HOST, &format!("/botid/verify?trial=t-{idx}")),
+            &[],
+            &[
+                ("x-proving-ground-edge", "edge-secret"),
+                ("x-proving-ground-botid", "human"),
+            ],
+        );
+        assert_eq!(answer.status, 200);
+    }
+
+    // Touch t-0 so t-1 becomes the least recently used entry.
+    let mut sub0 = submission("challenges/9", "success", &[]);
+    sub0["trial"] = json!("t-0");
+    let ans0 = proving_ground.judge(&sub0);
+    assert_eq!(ans0["outcome"], "verified", "{ans0}");
+
+    // Insert the 1,025th distinct trial -> evicts t-1, keeps t-0 and t-1024.
+    let answer = proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/botid/verify?trial=t-1024"),
+        &[],
+        &[
+            ("x-proving-ground-edge", "edge-secret"),
+            ("x-proving-ground-botid", "human"),
+        ],
+    );
+    assert_eq!(answer.status, 200);
+
+    let ans0_after = proving_ground.judge(&sub0);
+    assert_eq!(ans0_after["outcome"], "verified", "{ans0_after}");
+
+    let mut sub1 = submission("challenges/9", "success", &[]);
+    sub1["trial"] = json!("t-1");
+    let ans1 = proving_ground.judge(&sub1);
+    assert_eq!(ans1["verdict"], Value::Null, "{ans1}");
+    assert_eq!(ans1["findings"][0]["observed"], "no_verdict", "{ans1}");
+
+    let mut sub_last = submission("challenges/9", "success", &[]);
+    sub_last["trial"] = json!("t-1024");
+    let ans_last = proving_ground.judge(&sub_last);
+    assert_eq!(ans_last["outcome"], "verified", "{ans_last}");
+}

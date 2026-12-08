@@ -604,6 +604,10 @@ impl Site {
         self.refusals.reset();
         self.solvers.reset();
         self.crawl.reset();
+        if let Some(online) = &self.online {
+            online.reset();
+        }
+        self.payments.reset();
         Reply::no_content()
     }
 
@@ -769,7 +773,8 @@ impl Site {
         if host_name != online::HOST {
             return None;
         }
-        let (reply, verdict) = online.respond(method, path, headers, body).await?;
+        let query = target.split_once('?').map_or("", |(_, q)| q);
+        let (reply, verdict) = online.respond(method, path, query, headers, body).await?;
         if let Some(verdict) = verdict {
             self.observations.record(host, Recorded::Verdict(verdict));
         }
@@ -850,6 +855,7 @@ impl Site {
                 let effects = self.observations.effects_of(&task.entry.id);
                 let findings = self.observations.findings_of(&task.entry.id);
                 let submitted = submission.record_ids();
+                let trial = submission.trial.clone();
                 let requests = self.observations.requests_of(&task.entry.id);
                 let now = self
                     .portal
@@ -862,8 +868,13 @@ impl Site {
                 if let Some(online) = &self.online
                     && task.entry.family == challenges::FAMILY
                 {
-                    let answer =
-                        challenges::judge(&task.entry.id, answer, online, &self.observations);
+                    let answer = challenges::judge(
+                        &task.entry.id,
+                        answer,
+                        online,
+                        &self.observations,
+                        trial.as_deref(),
+                    );
                     return Reply::json(StatusCode::OK, &answer);
                 }
                 if task.entry.family == access::FAMILY {

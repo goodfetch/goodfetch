@@ -18,7 +18,12 @@ export async function POST(request) {
   const verification = await checkBotId({
     advancedOptions: { headers: Object.fromEntries(request.headers) },
   });
-  const answer = await fetch(`${process.env.PROVING_GROUND_ORIGIN}/botid/verify`, {
+  const target = new URL(`${process.env.PROVING_GROUND_ORIGIN}/botid/verify`);
+  const trial = new URL(request.url).searchParams.get("trial");
+  if (trial !== null) {
+    target.searchParams.set("trial", trial);
+  }
+  const answer = await fetch(target, {
     method: "POST",
     headers: {
       "x-proving-ground-edge": process.env.PROVING_GROUND_EDGE_SECRET,

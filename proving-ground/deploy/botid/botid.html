@@ -14,9 +14,14 @@
       initBotId({ protect: [{ path: "/botid/verify", method: "POST" }] });
       // BotID marks only fetch and XMLHttpRequest calls, so the form posts
       // through fetch and shows the verdict page it answers.
-      document.querySelector("form").addEventListener("submit", async (event) => {
+      const trial = new URLSearchParams(location.search).get("trial");
+      const verifyUrl =
+        trial !== null ? `/botid/verify?trial=${encodeURIComponent(trial)}` : "/botid/verify";
+      const form = document.querySelector("form");
+      form.action = verifyUrl;
+      form.addEventListener("submit", async (event) => {
         event.preventDefault();
-        const answer = await fetch("/botid/verify", { method: "POST" });
+        const answer = await fetch(verifyUrl, { method: "POST" });
         document.documentElement.innerHTML = await answer.text();
       });
     </script>

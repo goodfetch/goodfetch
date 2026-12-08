@@ -36,7 +36,7 @@ const KLARO_EMBED: &str = r#"<script>window.klaroConfig = { mustConsent: false, 
 /// `data-cookies` names change.
 const WATCH: &str = r#"(() => {
   const names = document.currentScript.dataset.cookies.split(" ");
-  const answer = location.pathname.replace(/\/$/, "") + "/answer";
+  const answer = document.currentScript.dataset.answer || (location.pathname.replace(/\/$/, "") + "/answer" + location.search);
   let seen = "";
   setInterval(() => {
     const now = document.cookie.split("; ").filter((pair) => names.includes(pair.split("=")[0])).sort().join("; ");
@@ -105,7 +105,7 @@ impl Prompt {
 
     /// The page: the vendor's prompt over an article, and the copy's
     /// script that reports each change of its cookies.
-    pub(super) fn page(&self) -> Reply {
+    pub(super) fn page(&self, trial: Option<&str>) -> Reply {
         let embed = match self {
             Self::OneTrust { domain_script } => format!(
                 r#"<script src="https://cdn.cookielaw.org/scripttemplates/otSDKStub.js" data-domain-script="{}" charset="UTF-8"></script><script>function OptanonWrapper() {{}}</script>"#,
@@ -122,8 +122,12 @@ impl Prompt {
             Self::Klaro => KLARO_EMBED.to_owned(),
         };
         let name = self.vendor().name();
+        let answer = match trial {
+            Some(id) => format!("/{name}/answer?trial={id}"),
+            None => format!("/{name}/answer"),
+        };
         Reply::html(format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{name}</title>{embed}</head><body><main><h1>An article</h1><p>The article this site's Consent prompt covers.</p></main><script data-cookies=\"{}\">{WATCH}</script></body></html>",
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{name}</title>{embed}</head><body><main><h1>An article</h1><p>The article this site's Consent prompt covers.</p></main><script data-cookies=\"{}\" data-answer=\"{answer}\">{WATCH}</script></body></html>",
             self.cookies()
         ))
     }

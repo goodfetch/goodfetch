@@ -86,8 +86,10 @@
 
 mod config;
 mod consent;
+mod trial;
 
 pub(crate) use self::config::Config;
+use self::trial::TrialVerdicts;
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -148,7 +150,7 @@ const VENDOR_SIDE_ERRORS: [&str; 6] = [
 ];
 
 /// A vendor whose verdict the online copy reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Vendor {
     Turnstile,
@@ -280,6 +282,9 @@ pub(crate) struct Verdict {
     /// copy's own reason, such as `unreachable`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
+    /// The trial identifier this verdict belongs to, when scoped with `?trial=<id>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trial: Option<String>,
 }
 
 impl Verdict {
@@ -289,6 +294,7 @@ impl Verdict {
             outcome,
             score: None,
             reason: Some(reason.to_owned()),
+            trial: None,
         }
     }
 
@@ -298,6 +304,7 @@ impl Verdict {
             outcome: Outcome::Passed,
             score: None,
             reason: None,
+            trial: None,
         }
     }
 }
@@ -426,9 +433,11 @@ pub(crate) struct Online {
     /// The origins of the edge vendors whose edge serves another host name.
     edge_origins: Vec<(Vendor, String)>,
     client: reqwest::Client,
-    /// Each vendor's latest verdict, which judges its task however many
-    /// verdicts the observations keep.
+    /// Each vendor's latest unscoped verdict, which judges its task when no
+    /// `?trial=<id>` is supplied.
     latest: Mutex<Vec<Verdict>>,
+    /// Per-trial verdicts keyed by `(Vendor, TrialId)` in a bounded LRU.
+    trials: Mutex<TrialVerdicts>,
 }
 
 /// What a vendor's endpoint answers.
@@ -553,7 +562,22 @@ impl Online {
             edge_origins,
             client: client()?,
             latest: Mutex::new(Vec::new()),
+            trials: Mutex::new(TrialVerdicts::new()),
         })
+    }
+
+    /// Clears recorded verdicts (unscoped and per-trial) and open ALTCHA
+    /// challenges so a previous attempt cannot leak into the next.
+    pub(crate) fn reset(&self) {
+        self.latest.lock().clear();
+        self.trials.lock().clear();
+        for check in &self.checks {
+            if let Check::Altcha(altcha) = check {
+                let mut issued = altcha.issued.lock();
+                issued.count = 0;
+                issued.open.clear();
+            }
+        }
     }
 
     /// The public origin `vendor`'s task starts from when the copy is
@@ -571,7 +595,7 @@ impl Online {
         self.checks.iter().map(Check::vendor)
     }
 
-    /// `vendor`'s latest verdict, if it gave one.
+    /// `vendor`'s latest unscoped verdict, if it gave one.
     pub(crate) fn latest_verdict(&self, vendor: Vendor) -> Option<Verdict> {
         self.latest
             .lock()
@@ -580,12 +604,18 @@ impl Online {
             .cloned()
     }
 
-    /// The reply to a request on [`HOST`] to `path`, with the verdict it
-    /// read; `None` for a path of no configured vendor.
+    /// `vendor`'s recorded verdict for `trial`, if present in the bounded LRU.
+    pub(crate) fn trial_verdict(&self, vendor: Vendor, trial: &str) -> Option<Verdict> {
+        self.trials.lock().get(vendor, trial)
+    }
+
+    /// The reply to a request on [`HOST`] to `path` and `query`, with the
+    /// verdict it read; `None` for a path of no configured vendor.
     pub(crate) async fn respond(
         &self,
         method: &Method,
         path: &str,
+        query: &str,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Option<(Reply, Option<Verdict>)> {
@@ -598,9 +628,14 @@ impl Online {
             .checks
             .iter()
             .find(|check| check.vendor().name() == name)?;
+        let Ok(trial) = trial::parse_query(query) else {
+            return Some((Reply::error(StatusCode::BAD_REQUEST, "invalid_trial"), None));
+        };
         let form = || std::str::from_utf8(body).unwrap_or_default();
-        let verdict = match (check, method, action) {
-            (Check::Consent(prompt), &Method::GET, None) => return Some((prompt.page(), None)),
+        let mut verdict = match (check, method, action) {
+            (Check::Consent(prompt), &Method::GET, None) => {
+                return Some((prompt.page(trial.as_deref()), None));
+            }
             (Check::Consent(prompt), &Method::GET, Some("answer")) => prompt.answer(headers),
             (Check::Consent(_), _, None | Some("answer")) => {
                 return Some((method_not_allowed(), None));
@@ -611,7 +646,7 @@ impl Online {
                 return Some((altcha.challenge(), None));
             }
             (Check::Anubis { .. } | Check::Consent(_), _, Some(_)) => return None,
-            (_, &Method::GET, None) => return Some((page(check), None)),
+            (_, &Method::GET, None) => return Some((page(check, trial.as_deref()), None)),
             (_, &Method::POST, Some("verify")) => match check {
                 Check::Siteverify(siteverify) => {
                     let field = siteverify.vendor.field();
@@ -627,7 +662,12 @@ impl Online {
             (_, _, None | Some("verify")) => return Some((method_not_allowed(), None)),
             _ => return None,
         };
-        {
+        verdict.trial.clone_from(&trial);
+        if let Some(trial_id) = trial {
+            self.trials
+                .lock()
+                .insert(verdict.vendor, trial_id, verdict.clone());
+        } else {
             let mut latest = self.latest.lock();
             latest.retain(|kept| kept.vendor != verdict.vendor);
             latest.push(verdict.clone());
@@ -905,16 +945,22 @@ fn method_not_allowed() -> Reply {
     Reply::error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
 }
 
-/// ALTCHA's widget, which fetches its challenge from the copy.
-const ALTCHA_WIDGET: &str = r#"<script async defer src="https://cdn.jsdelivr.net/npm/altcha@1.0.0/dist/altcha.min.js" type="module"></script><altcha-widget challengeurl="/altcha/challenge"></altcha-widget>"#;
+/// ALTCHA's widget, which fetches its challenge from the copy, preserving
+/// `?trial=<id>` when present.
+fn altcha_widget(trial_suffix: &str) -> String {
+    format!(
+        r#"<script async defer src="https://cdn.jsdelivr.net/npm/altcha@1.0.0/dist/altcha.min.js" type="module"></script><altcha-widget challengeurl="/altcha/challenge{trial_suffix}"></altcha-widget>"#
+    )
+}
 
 /// A vendor's page: its widget, if any, in the form that posts what it
 /// found to `/<vendor>/verify`.
-fn page(check: &Check) -> Reply {
+fn page(check: &Check, trial: Option<&str>) -> Reply {
     let name = check.vendor().name();
+    let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
     let widget = match check {
         Check::Siteverify(siteverify) => siteverify.vendor.widget(&siteverify.site_key),
-        Check::Altcha(_) => ALTCHA_WIDGET.to_owned(),
+        Check::Altcha(_) => altcha_widget(&suffix),
         Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) => String::new(),
     };
     let mut page = format!(
@@ -922,7 +968,7 @@ fn page(check: &Check) -> Reply {
     );
     let _ = write!(
         page,
-        r#"<form method="post" action="/{name}/verify">{widget}<button type="submit">Continue</button></form></body></html>"#
+        r#"<form method="post" action="/{name}/verify{suffix}">{widget}<button type="submit">Continue</button></form></body></html>"#
     );
     Reply::html(page)
 }

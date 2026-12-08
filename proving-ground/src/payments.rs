@@ -199,6 +199,18 @@ impl Payments {
         self.ledger.lock().facilitator_url = url;
     }
 
+    /// Resets per-attempt payment summaries, used Web Bot Auth replay tokens,
+    /// one-shot interrupted-fault markers, and local chain state while keeping
+    /// the bound facilitator URL intact.
+    pub(crate) fn reset(&self) {
+        let mut ledger = self.ledger.lock();
+        ledger.summaries.clear();
+        ledger.used_tokens.clear();
+        ledger.interrupted_fired.clear();
+        drop(ledger);
+        self.chain.reset();
+    }
+
     /// Returns whether `host` belongs to the `paid.test` family.
     pub(crate) fn serves(host: &str) -> bool {
         host == HOST

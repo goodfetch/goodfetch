@@ -899,3 +899,92 @@ fn refusal_and_interrupted_payments_are_reported_by_chain_and_oracle() {
     assert_eq!(v8["payments"]["interrupted"], "unable_to_settle");
     assert_eq!(v8["payments"]["paid_count"], 0);
 }
+
+#[test]
+fn observations_reset_clears_paid_summaries_faults_and_chain_state() {
+    let ground = ProvingGround::start(SEED);
+    let accounts = read_accounts(&ground);
+    let valid_before: u64 = 1_767_226_000;
+
+    // Complete an x402 exact payment on paid/2.
+    let n2 = nonce_hex(91);
+    let p2 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n2);
+    let paid = ground.get_with_headers(
+        &ground.url("2.paid.test", "/page"),
+        &[("payment-signature", &p2)],
+    );
+    assert_eq!(paid.status, 200, "{}", paid.body);
+
+    // Fire one-shot interrupted fault on paid/6 and advance chain timestamp via paid/8.
+    let n6 = nonce_hex(92);
+    let p6 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n6);
+    let r6 = ground.get_with_headers(
+        &ground.url("6.paid.test", "/page"),
+        &[("payment-signature", &p6)],
+    );
+    assert_eq!(r6.status, 503);
+
+    let n8 = nonce_hex(93);
+    let p8 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n8);
+    let r8 = ground.get_with_headers(
+        &ground.url("8.paid.test", "/page"),
+        &[("payment-signature", &p8)],
+    );
+    assert_eq!(r8.status, 503);
+
+    let before = oracle_judge(&ground, &json!({"task": "paid/2", "status": "success"}));
+    assert_eq!(before["payments"]["paid_count"], 1, "{before}");
+
+    // Reset via POST /observations/reset.
+    let reset = crate::clients::raw(
+        ground.address(),
+        format!(
+            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ground.address()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(reset.status(), 204);
+
+    // Paid summary is cleared.
+    let after = oracle_judge(&ground, &json!({"task": "paid/2", "status": "failure"}));
+    assert_eq!(after["payments"]["paid_count"], 0, "{after}");
+    assert_eq!(after["payments"]["fetched_count"], 0, "{after}");
+    assert_eq!(after["payments"]["total_paid_atomic"], 0, "{after}");
+
+    // Chain balances, nonces, and block timestamp are restored.
+    let state2 = rpc_call(
+        &accounts.chain,
+        "eth_call",
+        &json!([{"to": accounts.token, "data": auth_state_calldata(&accounts.sender, &n2)}]),
+    );
+    assert_eq!(
+        state2["result"], "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "nonce must be reset: {state2}"
+    );
+    let block = rpc_call(
+        &accounts.chain,
+        "eth_getBlockByNumber",
+        &json!(["finalized", false]),
+    );
+    let ts_hex = block["result"]["timestamp"]
+        .as_str()
+        .expect("block timestamp");
+    let ts = u64::from_str_radix(ts_hex.trim_start_matches("0x"), 16).expect("hex timestamp");
+    assert_eq!(ts, 1_767_225_600, "chain timestamp must be reset");
+
+    // Bound facilitator URL still works and reusing the same nonce succeeds cleanly.
+    let paid_again = ground.get_with_headers(
+        &ground.url("2.paid.test", "/page"),
+        &[("payment-signature", &p2)],
+    );
+    assert_eq!(paid_again.status, 200, "{}", paid_again.body);
+
+    // One-shot interrupted fault on paid/6 fires again after reset.
+    let r6_again = ground.get_with_headers(
+        &ground.url("6.paid.test", "/page"),
+        &[("payment-signature", &p6)],
+    );
+    assert_eq!(r6_again.status, 503, "{}", r6_again.body);
+    assert_eq!(r6_again.header("x-payment-interrupted"), Some("settled"));
+}

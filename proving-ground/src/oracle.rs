@@ -55,6 +55,9 @@ pub(crate) struct Submission {
     /// The error a failing tool reports.
     #[serde(default)]
     error: Option<SubmittedError>,
+    /// Optional trial identifier correlating an online challenge verdict with a specific trial.
+    #[serde(default)]
+    pub(crate) trial: Option<String>,
 }
 
 /// A failing tool's error: its Error code and, for a navigation that

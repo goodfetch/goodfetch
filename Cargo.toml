@@ -234,6 +234,8 @@ goodfetch-memory-site = { path = "crates/foxhound/goodfetch-memory-site" }
 goodfetch-notification = { path = "crates/goodfetch-notification" }
 # Collie's pages, Sessions and browsers (spec #577).
 goodfetch-page = { path = "crates/goodfetch-page" }
+# AI verb compilation, observation seam, and Plan/Repair storage (ADR 0091; spec #602).
+goodfetch-plan = { path = "crates/goodfetch-plan" }
 # Foxhound's Partitioned crawls across Group members; only crates under
 # `crates/foxhound/` and `xtask` take it (ADRs 0054 and 0087).
 goodfetch-partitioned-crawl = { path = "crates/foxhound/goodfetch-partitioned-crawl" }

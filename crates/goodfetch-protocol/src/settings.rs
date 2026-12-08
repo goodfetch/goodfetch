@@ -1386,8 +1386,7 @@ pub const TIMEOUT_AGENT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `timeout.ai` (ADRs 0080 and 0091), refused away from its default until its phase is
-/// built.
+/// `timeout.ai` (ADRs 0080 and 0091).
 pub const TIMEOUT_AI: Setting = Setting {
     name: "timeout.ai",
     description: "How long an AI verb may take from its call to its return, its model calls and a Repair included, before it fails with `deadline_exceeded`: 120 s.",
@@ -1397,7 +1396,7 @@ pub const TIMEOUT_AI: Setting = Setting {
     authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
-    unbuilt: Some("ai_verbs"),
+    unbuilt: None,
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };

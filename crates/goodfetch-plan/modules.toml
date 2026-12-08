@@ -1,0 +1,6 @@
+# Which of goodfetch-plan's top-level modules may import which (ADR 0126).
+[modules]
+compile = ["observation"]
+contribution = ["observation", "observe"]
+observation = []
+observe = ["compile", "observation"]

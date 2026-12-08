@@ -1,0 +1,50 @@
+---
+source: crates/goodfetch-plan/src/compile.rs
+expression: rendered
+---
+{
+  "model": "lab/qwen3",
+  "messages": [
+    {
+      "role": "system",
+      "text": "You inspect a web page's accessibility snapshot and identify every element that matches the user's instruction.\nReturn a JSON object with a single key `candidates`, an array of objects `{ \"element\", \"description\" }`:\n- `element`: the exact reference id from a `[ref=<id>]` marker in the snapshot (for example `e15`). Never invent references or CSS selectors.\n- `description`: a short plain-English explanation of why this element matches the instruction.\nReturn `{ \"candidates\": [] }` when no element matches."
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "kind": "text",
+          "text": "URL: https://shop.test/\nInstruction: Find the sign-in link\n\nAccessibility snapshot:\n- navigation \"Primary\" [ref=e0]\n  - link \"Sign in\" [ref=e1]\n  - button \"Book the demo\" [ref=e2]"
+        }
+      ]
+    }
+  ],
+  "response_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "candidates": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "element": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "element",
+            "description"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "candidates"
+    ],
+    "type": "object"
+  }
+}

@@ -457,6 +457,21 @@ impl CallContext {
         Answered::of(&self.id, result)
     }
 
+    /// The Run of the page `page_id`, asked of the contributions that own
+    /// pages (ADR 0087); `None` when no contribution recognizes `page_id`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub async fn page_run(&self, page_id: &str) -> Option<RunId> {
+        for runs in self.connection.runs_of_calls.iter() {
+            if let Some(run_id) = runs.page_run(page_id).await {
+                return Some(run_id);
+            }
+        }
+        None
+    }
+
     /// The own settings and source of the live Session `session_id`, asked of
     /// the contributions that own Sessions (`config.explain` with `session_id`;
     /// ADR 0083; issue #3082). Returns `Ok(None)` when no contribution owns

@@ -189,11 +189,9 @@ fn a_scope_beneath_a_run_that_sets_an_unbuilt_setting_is_refused() {
 /// that default is refused naming the key, the run layer and the phase's
 /// feature, never accepted and ignored (ADRs 0080 and 0083).
 ///
-/// Covers: story:11-41, setting:timeout.agent,
-/// setting:timeout.ai
+/// Covers: story:11-41, setting:timeout.agent
 #[rstest::rstest]
 #[case::agent("agent", "timeout.agent", 600_000, "agent")]
-#[case::ai("ai", "timeout.ai", 120_000, "ai_verbs")]
 fn each_unbuilt_phase_timeout_shows_its_default_and_is_refused_away_from_it(
     #[case] phase: &str,
     #[case] key: &str,
@@ -289,5 +287,34 @@ fn timeout_model_defaults_to_sixty_seconds_and_accepts_overrides() {
     assert_eq!(
         resolved.value(&goodfetch_protocol::settings::TIMEOUT_MODEL),
         &json!(15_000)
+    );
+}
+
+/// `timeout.ai` defaults to 120 s and is accepted when set away from its
+/// default now that `page.observe` and `locator.observe` read it (ADRs 0080
+/// and 0091).
+///
+/// Covers: setting:timeout.ai
+#[test]
+fn timeout_ai_defaults_to_two_minutes_and_accepts_overrides() {
+    let defaults = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    assert_eq!(
+        defaults.value(&goodfetch_protocol::settings::TIMEOUT_AI),
+        &json!(120_000)
+    );
+    let serde_json::Value::Object(set) = json!({ "timeout": { "ai": 30_000 } }) else {
+        unreachable!("a table")
+    };
+    let layers = Layers {
+        run: Values::read(SettingsLayer::Run, &set, Product::Collie).unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    resolved
+        .refuse_unbuilt()
+        .expect("timeout.ai is built and accepts overrides");
+    assert_eq!(
+        resolved.value(&goodfetch_protocol::settings::TIMEOUT_AI),
+        &json!(30_000)
     );
 }

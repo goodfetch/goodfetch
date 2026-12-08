@@ -16285,6 +16285,16 @@
       ]
     },
     {
+      "id": "sink:mongodb",
+      "kind": "sink",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "sink:mysql",
       "kind": "sink",
       "area": 6,

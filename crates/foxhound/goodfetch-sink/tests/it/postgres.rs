@@ -572,103 +572,73 @@ impl MongoContainer {
 }
 
 #[cfg(target_os = "linux")]
-fn start_mongo_process_sink(
-    owner: &goodfetch_engine::tasks::TaskOwner,
-    cached: &goodfetch_sink::CachedSinkProcess,
-    name: &str,
-    uri: &str,
-    target: &str,
-    mode: WriteMode,
-    key: Option<Vec<String>>,
+#[derive(Clone)]
+struct MongoSinkHarness {
+    owner: std::sync::Arc<goodfetch_engine::tasks::TaskOwner>,
+    cached: goodfetch_sink::CachedSinkProcess,
+    uri: String,
     masks: Masks,
-) -> goodfetch_sink::SinkProcessSink {
-    goodfetch_sink::SinkProcessSink::start(
-        owner,
-        goodfetch_sink::SinkProcessLaunch {
-            name: name.to_owned(),
-            binary: cached.clone(),
-            destination: SecretString::from(uri.to_owned()),
-            target: target.to_owned(),
-            database: Some("goodfetch".to_owned()),
-            mode,
-            key,
-            clock: Clock::system(),
-            write_timeout: Duration::from_secs(30),
-            layer: goodfetch_protocol::settings::SettingsLayer::Run,
-            masks,
-            accounts: None,
-            lease: None,
-        },
-    )
-    .unwrap()
 }
 
-/// First-party MongoDB Sink process conformance against pinned MongoDB 8
-/// container: verifies digest-cached launch at engine version, dynamic probe
-/// (`GuaranteeClass::RecordFenced` on standalone `mongod`), `append`, `upsert`
-/// with `Fault::AnswerLost(1)` retry, `insert_only`, `history` versioning,
-/// `replace` atomic `$out` swap + epoch-1 -> epoch-2 takeover + zombie
-/// suppression, Unicode byte-for-byte round-trip, `map_failure()` (`Auth` +
-/// `Unrecognized`), and zero Secret canary leakage across every stored
-/// document and error diagnostic (ADRs 0026, 0033, 0067, 0127; issue 1176).
-///
-/// Covers: sink:mongodb
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mongodb_sink_process_conformance_against_mongodb_container() {
+impl MongoSinkHarness {
+    fn start(
+        &self,
+        name: &str,
+        target: &str,
+        mode: WriteMode,
+        key: Option<Vec<String>>,
+    ) -> goodfetch_sink::SinkProcessSink {
+        self.start_with_uri(&self.uri, name, target, mode, key)
+    }
+
+    fn start_with_uri(
+        &self,
+        uri: &str,
+        name: &str,
+        target: &str,
+        mode: WriteMode,
+        key: Option<Vec<String>>,
+    ) -> goodfetch_sink::SinkProcessSink {
+        goodfetch_sink::SinkProcessSink::start(
+            &self.owner,
+            goodfetch_sink::SinkProcessLaunch {
+                name: name.to_owned(),
+                binary: self.cached.clone(),
+                destination: SecretString::from(uri.to_owned()),
+                target: target.to_owned(),
+                database: Some("goodfetch".to_owned()),
+                mode,
+                key,
+                clock: Clock::system(),
+                write_timeout: Duration::from_secs(30),
+                layer: goodfetch_protocol::settings::SettingsLayer::Run,
+                masks: self.masks.clone(),
+                accounts: None,
+                lease: None,
+            },
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_mongo_upsert(
+    harness: &MongoSinkHarness,
+    db: &mongodb::Database,
+    unicode_expected: &serde_json::Value,
+) -> String {
     use futures_util::TryStreamExt as _;
-    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-    use goodfetch_sink::{
-        ENGINE_VERSION, Sha256Digest, SinkProcessCache, first_party_sink_process,
-    };
     use mongodb::bson::{Document, doc};
 
-    let mut canaries = Canaries::new(1176);
-    let mongo_pass = canaries
-        .plant(SecretKind::SinkCredential)
-        .value()
-        .to_owned();
-    let mongo = MongoContainer::start(&mongo_pass).await;
-    let client = mongodb::Client::with_uri_str(&mongo.uri).await.unwrap();
-    let db = client.database("goodfetch");
-
-    let masks = Masks::new();
-    let run_mask = masks.for_run(Redaction::On);
-    run_mask.join(
-        "mongo_password",
-        &SecretString::from(mongo_pass.clone()),
-        Reach::Value,
-    );
-
-    // Cache the built sink process binary by SHA-256 digest at ENGINE_VERSION.
-    let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
-    let binary_path = crate::containers::mongodb_sink_binary();
-    let digest = Sha256Digest::of_file(&binary_path).unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SinkProcessCache::new(cache_dir.path());
-    let cached = cache
-        .install_from_path(spec, ENGINE_VERSION, Some(&digest), &binary_path)
-        .unwrap();
-
-    let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Threads));
-    let unicode = unicode_value();
-    let unicode_expected = unicode.clone();
-
-    // 1. Upsert + Fault::AnswerLost(1) retry + Unicode round-trip + InsertOnly.
-    let uri_1 = mongo.uri.clone();
-    let cached_1 = cached.clone();
-    let owner_1 = std::sync::Arc::clone(&owner);
-    let masks_1 = masks.clone();
+    let h = harness.clone();
+    let unicode = unicode_expected.clone();
     let debug_str = tokio::task::spawn_blocking(move || {
-        let sink = start_mongo_process_sink(
-            &owner_1,
-            &cached_1,
+        let sink = h.start(
             "mongo_upsert",
-            &uri_1,
             "products_upsert",
             WriteMode::Upsert,
             Some(vec!["sku".to_owned()]),
-            masks_1.clone(),
         );
         let debug_str = format!("{sink:?}");
         let faulty = Faulty::new(sink, Fault::AnswerLost(1));
@@ -684,7 +654,7 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
         let mut driver = Driver::new("mongo_upsert", faulty, copy(1), vec!["products".to_owned()])
             .with_clock(Clock::system())
             .with_batch_records(2)
-            .with_masks(masks_1.clone())
+            .with_masks(h.masks.clone())
             .keyed(Some(vec!["sku".to_owned()]));
         assert!(matches!(
             driver.deliver(&records).unwrap(),
@@ -692,39 +662,6 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
         ));
         assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
         assert_eq!(driver.class(), Some(GuaranteeClass::RecordFenced));
-
-        // InsertOnly preserves the first document for a duplicate key.
-        let io_sink = start_mongo_process_sink(
-            &owner_1,
-            &cached_1,
-            "mongo_insert_only",
-            &uri_1,
-            "products_insert_only",
-            WriteMode::InsertOnly,
-            Some(vec!["sku".to_owned()]),
-            masks_1.clone(),
-        );
-        let io_records = run_file(&[(
-            "products",
-            vec![
-                json!({ "sku": "I1", "price": 10 }),
-                json!({ "sku": "I1", "price": 99 }),
-                json!({ "sku": "I2", "price": 20 }),
-            ],
-        )]);
-        let mut io_driver = Driver::new(
-            "mongo_insert_only",
-            io_sink,
-            RunCopy {
-                run_id: "run-mongo-io".into(),
-                run_epoch: 1,
-            },
-            vec!["products".to_owned()],
-        )
-        .with_clock(Clock::system())
-        .with_masks(masks_1)
-        .keyed(Some(vec!["sku".to_owned()]));
-        assert_eq!(io_driver.deliver(&io_records).unwrap(), Status::Complete);
         debug_str
     })
     .await
@@ -756,8 +693,7 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
     );
     assert_eq!(upsert_docs[2].get_str("sku").unwrap(), "A3");
     let stored_uni_doc = upsert_docs[2].get_document("uni").unwrap();
-    let expected_uni_map = unicode_expected.as_object().unwrap();
-    for (field, expected_val) in expected_uni_map {
+    for (field, expected_val) in unicode_expected.as_object().unwrap() {
         let actual = stored_uni_doc.get_str(field).unwrap();
         let expected = expected_val.as_str().unwrap();
         assert_eq!(
@@ -766,6 +702,47 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
             "Unicode field `{field}` must round-trip byte-for-byte"
         );
     }
+    debug_str
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_mongo_insert_only(harness: &MongoSinkHarness, db: &mongodb::Database) {
+    use futures_util::TryStreamExt as _;
+    use mongodb::bson::{Document, doc};
+
+    let h = harness.clone();
+    tokio::task::spawn_blocking(move || {
+        // InsertOnly preserves the first document for a duplicate key.
+        let io_sink = h.start(
+            "mongo_insert_only",
+            "products_insert_only",
+            WriteMode::InsertOnly,
+            Some(vec!["sku".to_owned()]),
+        );
+        let io_records = run_file(&[(
+            "products",
+            vec![
+                json!({ "sku": "I1", "price": 10 }),
+                json!({ "sku": "I1", "price": 99 }),
+                json!({ "sku": "I2", "price": 20 }),
+            ],
+        )]);
+        let mut io_driver = Driver::new(
+            "mongo_insert_only",
+            io_sink,
+            RunCopy {
+                run_id: "run-mongo-io".into(),
+                run_epoch: 1,
+            },
+            vec!["products".to_owned()],
+        )
+        .with_clock(Clock::system())
+        .with_masks(h.masks.clone())
+        .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(io_driver.deliver(&io_records).unwrap(), Status::Complete);
+    })
+    .await
+    .unwrap();
 
     let io_docs: Vec<Document> = db
         .collection::<Document>("products_insert_only")
@@ -779,22 +756,20 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
     assert_eq!(io_docs.len(), 2);
     assert_eq!(io_docs[0].get_i64("price").unwrap(), 10);
     assert_eq!(io_docs[1].get_i64("price").unwrap(), 20);
+}
 
-    // 2. History versioning + Replace atomic swap + epoch takeover + zombie fencing.
-    let uri_2 = mongo.uri.clone();
-    let cached_2 = cached.clone();
-    let owner_2 = std::sync::Arc::clone(&owner);
-    let masks_2 = masks.clone();
+#[cfg(target_os = "linux")]
+async fn verify_mongo_history(harness: &MongoSinkHarness, db: &mongodb::Database) {
+    use futures_util::TryStreamExt as _;
+    use mongodb::bson::{Document, doc};
+
+    let h = harness.clone();
     tokio::task::spawn_blocking(move || {
-        let hist_sink = start_mongo_process_sink(
-            &owner_2,
-            &cached_2,
+        let hist_sink = h.start(
             "mongo_history",
-            &uri_2,
             "products_history",
             WriteMode::History,
             Some(vec!["sku".to_owned()]),
-            masks_2.clone(),
         );
         let hist_records = run_file(&[("products", vec![json!({ "sku": "H1", "price": 10 })])]);
         let mut hist_driver = Driver::new(
@@ -807,7 +782,7 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
             vec!["products".to_owned()],
         )
         .with_clock(Clock::system())
-        .with_masks(masks_2.clone())
+        .with_masks(h.masks.clone())
         .keyed(Some(vec!["sku".to_owned()]));
         assert_eq!(
             hist_driver.deliver(&hist_records).unwrap(),
@@ -822,83 +797,6 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
         assert_eq!(
             hist_driver.deliver(&hist_records).unwrap(),
             Status::Complete
-        );
-
-        // Replace mode: epoch 1 finishes, epoch 2 takes over & swaps, zombie epoch 1 is fenced.
-        let rep_e1 = start_mongo_process_sink(
-            &owner_2,
-            &cached_2,
-            "mongo_replace",
-            &uri_2,
-            "products_replace",
-            WriteMode::Replace,
-            Some(vec!["item".to_owned()]),
-            masks_2.clone(),
-        );
-        let records_e1 = run_file(&[("products", items("old-", 2))]);
-        let mut driver_e1 = Driver::new(
-            "mongo_replace",
-            rep_e1,
-            RunCopy {
-                run_id: "run-mongo-replace".into(),
-                run_epoch: 1,
-            },
-            vec!["products".to_owned()],
-        )
-        .with_clock(Clock::system())
-        .with_masks(masks_2.clone())
-        .keyed(Some(vec!["item".to_owned()]));
-        assert_eq!(driver_e1.deliver(&records_e1).unwrap(), Status::Complete);
-        assert_eq!(driver_e1.finish(), Status::Complete);
-
-        let rep_e2 = start_mongo_process_sink(
-            &owner_2,
-            &cached_2,
-            "mongo_replace",
-            &uri_2,
-            "products_replace",
-            WriteMode::Replace,
-            Some(vec!["item".to_owned()]),
-            masks_2.clone(),
-        );
-        let records_e2 = run_file(&[("products", items("r", 3))]);
-        let mut driver_e2 = Driver::new(
-            "mongo_replace",
-            rep_e2,
-            RunCopy {
-                run_id: "run-mongo-replace".into(),
-                run_epoch: 2,
-            },
-            vec!["products".to_owned()],
-        )
-        .with_clock(Clock::system())
-        .with_masks(masks_2.clone())
-        .keyed(Some(vec!["item".to_owned()]));
-        assert_eq!(driver_e2.deliver(&records_e2).unwrap(), Status::Complete);
-        assert_eq!(driver_e2.finish(), Status::Complete);
-
-        let zombie = start_mongo_process_sink(
-            &owner_2,
-            &cached_2,
-            "mongo_replace",
-            &uri_2,
-            "products_replace",
-            WriteMode::Append,
-            None,
-            masks_2,
-        );
-        let mut z_driver = Driver::new(
-            "mongo_replace",
-            zombie,
-            RunCopy {
-                run_id: "run-mongo-replace".into(),
-                run_epoch: 1,
-            },
-            vec!["products".to_owned()],
-        );
-        assert_eq!(
-            z_driver.deliver(&records_e2).unwrap(),
-            Status::Superseded { run_epoch: 2 }
         );
     })
     .await
@@ -919,6 +817,77 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
         hist_docs[1].get("_goodfetch_valid_to"),
         Some(mongodb::bson::Bson::Null)
     ));
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_mongo_replace(harness: &MongoSinkHarness, db: &mongodb::Database) {
+    use futures_util::TryStreamExt as _;
+    use mongodb::bson::{Document, doc};
+
+    let h = harness.clone();
+    tokio::task::spawn_blocking(move || {
+        // Replace mode: epoch 1 finishes, epoch 2 takes over & swaps, zombie epoch 1 is fenced.
+        let rep_e1 = h.start(
+            "mongo_replace",
+            "products_replace",
+            WriteMode::Replace,
+            Some(vec!["item".to_owned()]),
+        );
+        let records_e1 = run_file(&[("products", items("old-", 2))]);
+        let mut driver_e1 = Driver::new(
+            "mongo_replace",
+            rep_e1,
+            RunCopy {
+                run_id: "run-mongo-replace".into(),
+                run_epoch: 1,
+            },
+            vec!["products".to_owned()],
+        )
+        .with_clock(Clock::system())
+        .with_masks(h.masks.clone())
+        .keyed(Some(vec!["item".to_owned()]));
+        assert_eq!(driver_e1.deliver(&records_e1).unwrap(), Status::Complete);
+        assert_eq!(driver_e1.finish(), Status::Complete);
+
+        let rep_e2 = h.start(
+            "mongo_replace",
+            "products_replace",
+            WriteMode::Replace,
+            Some(vec!["item".to_owned()]),
+        );
+        let records_e2 = run_file(&[("products", items("r", 3))]);
+        let mut driver_e2 = Driver::new(
+            "mongo_replace",
+            rep_e2,
+            RunCopy {
+                run_id: "run-mongo-replace".into(),
+                run_epoch: 2,
+            },
+            vec!["products".to_owned()],
+        )
+        .with_clock(Clock::system())
+        .with_masks(h.masks.clone())
+        .keyed(Some(vec!["item".to_owned()]));
+        assert_eq!(driver_e2.deliver(&records_e2).unwrap(), Status::Complete);
+        assert_eq!(driver_e2.finish(), Status::Complete);
+
+        let zombie = h.start("mongo_replace", "products_replace", WriteMode::Append, None);
+        let mut z_driver = Driver::new(
+            "mongo_replace",
+            zombie,
+            RunCopy {
+                run_id: "run-mongo-replace".into(),
+                run_epoch: 1,
+            },
+            vec!["products".to_owned()],
+        );
+        assert_eq!(
+            z_driver.deliver(&records_e2).unwrap(),
+            Status::Superseded { run_epoch: 2 }
+        );
+    })
+    .await
+    .unwrap();
 
     let rep_docs: Vec<Document> = db
         .collection::<Document>("products_replace")
@@ -934,26 +903,34 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
         .map(|d| d.get_str("item").unwrap().to_owned())
         .collect();
     assert_eq!(rep_items, vec!["r1", "r2", "r3"]);
+}
 
-    // 3. Real auth error against MongoDB container maps to FailureKind::Auth.
+#[cfg(target_os = "linux")]
+async fn verify_mongo_auth_and_canaries(
+    harness: &MongoSinkHarness,
+    mongo: &MongoContainer,
+    db: &mongodb::Database,
+    canaries: &Canaries,
+    debug_str: &str,
+) {
+    use std::fmt::Write as _;
+
+    use futures_util::TryStreamExt as _;
+    use mongodb::bson::{Document, doc};
+
     let bad_uri = url_with_credentials(
         &format!("mongodb://{}/goodfetch?authSource=admin", mongo.host_port),
         "goodfetch",
         "wrong-password-for-test",
     );
-    let cached_3 = cached.clone();
-    let owner_3 = std::sync::Arc::clone(&owner);
-    let masks_3 = masks.clone();
+    let h = harness.clone();
     let auth_failure = tokio::task::spawn_blocking(move || {
-        let mut bad = start_mongo_process_sink(
-            &owner_3,
-            &cached_3,
-            "mongo_auth_bad",
+        let mut bad = h.start_with_uri(
             &bad_uri,
+            "mongo_auth_bad",
             "products_upsert",
             WriteMode::Append,
             None,
-            masks_3,
         );
         let err = bad
             .probe(&RunCopy {
@@ -967,7 +944,6 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
     .unwrap();
     assert_eq!(auth_failure.kind(), FailureKind::Auth);
 
-    // 4. Secret canary scan across every stored collection, Debug output, and auth error.
     let mut all_stored = String::new();
     for col_name in [
         "products_upsert",
@@ -984,7 +960,7 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
             .try_collect()
             .await
             .unwrap();
-        all_stored.push_str(&format!("{docs:?}\n"));
+        writeln!(&mut all_stored, "{docs:?}").unwrap();
     }
     assert!(
         canaries
@@ -1006,6 +982,67 @@ async fn mongodb_sink_process_conformance_against_mongodb_container() {
             .is_empty(),
         "secret canary leaked into MongoDB stored documents, Debug, or error"
     );
+}
+
+/// First-party MongoDB Sink process conformance against pinned MongoDB 8
+/// container: verifies digest-cached launch at engine version, dynamic probe
+/// (`GuaranteeClass::RecordFenced` on standalone `mongod`), `append`, `upsert`
+/// with `Fault::AnswerLost(1)` retry, `insert_only`, `history` versioning,
+/// `replace` atomic `$out` swap + epoch-1 -> epoch-2 takeover + zombie
+/// suppression, Unicode byte-for-byte round-trip, `map_failure()` (`Auth` +
+/// `Unrecognized`), and zero Secret canary leakage across every stored
+/// document and error diagnostic (ADRs 0026, 0033, 0067, 0127; issue 1176).
+///
+/// Covers: sink:mongodb
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mongodb_sink_process_conformance_against_mongodb_container() {
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_sink::{
+        ENGINE_VERSION, Sha256Digest, SinkProcessCache, first_party_sink_process,
+    };
+
+    let mut canaries = Canaries::new(1176);
+    let mongo_pass = canaries
+        .plant(SecretKind::SinkCredential)
+        .value()
+        .to_owned();
+    let mongo = MongoContainer::start(&mongo_pass).await;
+    let client = mongodb::Client::with_uri_str(&mongo.uri).await.unwrap();
+    let db = client.database("goodfetch");
+
+    let masks = Masks::new();
+    let run_mask = masks.for_run(Redaction::On);
+    run_mask.join(
+        "mongo_password",
+        &SecretString::from(mongo_pass.clone()),
+        Reach::Value,
+    );
+
+    // Cache the built sink process binary by SHA-256 digest at ENGINE_VERSION.
+    let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+    let binary_path = crate::containers::mongodb_sink_binary();
+    let digest = Sha256Digest::of_file(&binary_path).unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = SinkProcessCache::new(cache_dir.path());
+    let cached = cache
+        .install_from_path(spec, ENGINE_VERSION, Some(&digest), &binary_path)
+        .unwrap();
+
+    let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let harness = MongoSinkHarness {
+        owner: std::sync::Arc::clone(&owner),
+        cached,
+        uri: mongo.uri.clone(),
+        masks,
+    };
+    let unicode = unicode_value();
+
+    let debug_str = verify_mongo_upsert(&harness, &db, &unicode).await;
+    verify_mongo_insert_only(&harness, &db).await;
+    verify_mongo_history(&harness, &db).await;
+    verify_mongo_replace(&harness, &db).await;
+    verify_mongo_auth_and_canaries(&harness, &mongo, &db, &canaries, &debug_str).await;
 
     owner.stop().await;
 }

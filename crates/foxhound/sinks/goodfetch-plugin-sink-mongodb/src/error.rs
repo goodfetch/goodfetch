@@ -221,6 +221,9 @@ pub(crate) fn redact_uri_credentials(raw: &str, uri: Option<&str>) -> String {
 
 /// Decodes `%XX` sequences in a URL password so decoded copies echoed by the
 /// MongoDB driver are also redacted.
+// ADRs 0026 & 0033: first-party Sink processes are standalone executables
+// without a library dependency on `goodfetch-sink`.
+// jscpd:ignore-start
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -240,6 +243,7 @@ fn percent_decode(input: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+// jscpd:ignore-end
 
 /// Formats a safe error message for startup failures written to stderr.
 pub(crate) struct StartupError(pub(crate) String);

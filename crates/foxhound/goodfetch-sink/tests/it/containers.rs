@@ -38,10 +38,6 @@ use serde_json::Value;
 
 /// Locates the built `goodfetch-plugin-sink-mongodb` executable beside the
 /// test binary (or builds it once via sanitized `child_cargo` if absent).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "integration test locates or builds the workspace sink process binary outside async workers"
-)]
 pub(crate) fn mongodb_sink_binary() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {

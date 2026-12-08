@@ -11,6 +11,10 @@
 //!   `replace` with staging collection + atomic `$out` swap on `sink.finish`,
 //!   and `history` with `_goodfetch_valid_from` / `_goodfetch_valid_to`).
 //! - Preserves Unicode values byte-for-byte through native BSON UTF-8 strings.
+//!
+//! Size: one concern — [`MongoBackend`] (`probe`, `deliver`, `finish`),
+//! dynamic topology classification, all five write modes, and BSON record /
+//! watermark helpers.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -543,62 +547,57 @@ impl MongoBackend {
 
         let mut watermarks = BTreeMap::new();
         let mut took_over = false;
-        match existing_fence {
-            Some(ref fence_doc) => {
-                let stored_epoch = read_u64_field(fence_doc, "run_epoch").unwrap_or(0);
-                if stored_epoch > params.run_epoch {
-                    return Ok(SinkPluginDeliverResult {
-                        delivered: false,
-                        superseded_run_epoch: Some(stored_epoch),
-                        rejected: Vec::new(),
-                    });
-                }
-                if stored_epoch < params.run_epoch {
-                    took_over = true;
-                } else {
-                    watermarks = read_watermarks_from_doc(fence_doc);
-                }
+        if let Some(ref fence_doc) = existing_fence {
+            let stored_epoch = read_u64_field(fence_doc, "run_epoch").unwrap_or(0);
+            if stored_epoch > params.run_epoch {
+                return Ok(SinkPluginDeliverResult {
+                    delivered: false,
+                    superseded_run_epoch: Some(stored_epoch),
+                    rejected: Vec::new(),
+                });
             }
-            None => {
-                let initial = doc! {
-                    "target": &self.config.target,
-                    "run_id": &params.run_id,
-                    "run_epoch": run_epoch_i64,
-                    "write_mode": mode_str,
-                    "watermarks": Vec::<Document>::new(),
-                };
-                let insert_res = match session.as_deref_mut() {
-                    Some(sess) => deliveries.insert_one(initial).session(sess).await,
-                    None => deliveries.insert_one(initial).await,
-                };
-                if let Err(err) = insert_res {
-                    let mapped = self.map_err(&err);
-                    if mapped.kind == SinkFailureKind::RejectedRecords {
-                        // Another writer inserted concurrently; re-read fence.
-                        if let Some(current) = deliveries
-                            .find_one(
-                                doc! { "target": &self.config.target, "run_id": &params.run_id },
-                            )
-                            .await
-                            .map_err(|e| self.map_err(&e))?
-                        {
-                            let stored = read_u64_field(&current, "run_epoch").unwrap_or(0);
-                            if stored > params.run_epoch {
-                                return Ok(SinkPluginDeliverResult {
-                                    delivered: false,
-                                    superseded_run_epoch: Some(stored),
-                                    rejected: Vec::new(),
-                                });
-                            }
-                            if stored < params.run_epoch {
-                                took_over = true;
-                            } else {
-                                watermarks = read_watermarks_from_doc(&current);
-                            }
+            if stored_epoch < params.run_epoch {
+                took_over = true;
+            } else {
+                watermarks = read_watermarks_from_doc(fence_doc);
+            }
+        } else {
+            let initial = doc! {
+                "target": &self.config.target,
+                "run_id": &params.run_id,
+                "run_epoch": run_epoch_i64,
+                "write_mode": mode_str,
+                "watermarks": Vec::<Document>::new(),
+            };
+            let insert_res = match session.as_deref_mut() {
+                Some(sess) => deliveries.insert_one(initial).session(sess).await,
+                None => deliveries.insert_one(initial).await,
+            };
+            if let Err(err) = insert_res {
+                let mapped = self.map_err(&err);
+                if mapped.kind == SinkFailureKind::RejectedRecords {
+                    // Another writer inserted concurrently; re-read fence.
+                    if let Some(current) = deliveries
+                        .find_one(doc! { "target": &self.config.target, "run_id": &params.run_id })
+                        .await
+                        .map_err(|e| self.map_err(&e))?
+                    {
+                        let stored = read_u64_field(&current, "run_epoch").unwrap_or(0);
+                        if stored > params.run_epoch {
+                            return Ok(SinkPluginDeliverResult {
+                                delivered: false,
+                                superseded_run_epoch: Some(stored),
+                                rejected: Vec::new(),
+                            });
                         }
-                    } else {
-                        return Err(mapped);
+                        if stored < params.run_epoch {
+                            took_over = true;
+                        } else {
+                            watermarks = read_watermarks_from_doc(&current);
+                        }
                     }
+                } else {
+                    return Err(mapped);
                 }
             }
         }
@@ -714,7 +713,7 @@ impl MongoBackend {
                 "watermarks": watermark_docs,
             }
         };
-        let matched = match session.as_deref_mut() {
+        let matched = match session {
             Some(sess) => {
                 deliveries
                     .update_one(wm_filter, wm_update)
@@ -914,13 +913,14 @@ impl MongoBackend {
                 Ok(None)
             }
             WriteMode::Replace => {
-                let filter = match item.key_json.as_deref() {
-                    Some(key) => doc! {
+                let filter = if let Some(key) = item.key_json.as_deref() {
+                    doc! {
                         "_goodfetch_run_id": &params.run_id,
                         "_goodfetch_dataset": &params.dataset,
                         "_goodfetch_key": key,
-                    },
-                    None => doc! { "_goodfetch_delivery_id": &item.delivery_id },
+                    }
+                } else {
+                    doc! { "_goodfetch_delivery_id": &item.delivery_id }
                 };
                 let opts = ReplaceOptions::builder().upsert(true).build();
                 match session.as_deref_mut() {
@@ -990,7 +990,7 @@ impl MongoBackend {
                 let mut version_doc = item.document.clone();
                 version_doc.insert("_goodfetch_valid_from", &item.committed_at);
                 version_doc.insert("_goodfetch_valid_to", Bson::Null);
-                match session.as_deref_mut() {
+                match session {
                     Some(sess) => {
                         collection
                             .insert_one(version_doc)

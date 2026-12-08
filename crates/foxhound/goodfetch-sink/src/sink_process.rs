@@ -562,10 +562,6 @@ fn ensure_engine_version(binary: &str, version: &str) -> Result<(), SinkProcessE
 }
 
 #[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "setting executable mode on newly cached sink process binary on blocking thread"
-)]
 fn set_executable(path: &Path) -> Result<(), SinkProcessError> {
     use std::os::unix::fs::PermissionsExt as _;
     let perms = std::fs::Permissions::from_mode(0o755);
@@ -685,22 +681,7 @@ impl SinkProcessSink {
             .expect("invariant: default Foxhound settings construct PluginFetch"),
         );
 
-        let mut command = Command::new(&config.binary.path);
-        command.env_clear();
-        command.env(COOKIE_VARIABLE, COOKIE);
-        command.env(ENV_DESTINATION, config.destination.expose_secret());
-        command.env(ENV_TARGET, &config.target);
-        if let Some(ref db) = config.database {
-            command.env(ENV_DATABASE, db);
-        }
-        #[cfg(windows)]
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Windows Winsock requires SYSTEMROOT in a cleared child environment"
-        )]
-        if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
-            command.env("SYSTEMROOT", sysroot);
-        }
+        let command = build_sink_process_command(&config);
 
         let work_dir = config
             .binary
@@ -804,6 +785,26 @@ impl SinkProcessSink {
     pub const fn default_write_timeout() -> Duration {
         DEFAULT_WRITE_TIMEOUT
     }
+}
+
+fn build_sink_process_command(config: &SinkProcessLaunch) -> Command {
+    let mut command = Command::new(&config.binary.path);
+    command.env_clear();
+    command.env(COOKIE_VARIABLE, COOKIE);
+    command.env(ENV_DESTINATION, config.destination.expose_secret());
+    command.env(ENV_TARGET, &config.target);
+    if let Some(ref db) = config.database {
+        command.env(ENV_DATABASE, db);
+    }
+    #[cfg(windows)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Windows Winsock requires SYSTEMROOT in a cleared child environment"
+    )]
+    if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
+        command.env("SYSTEMROOT", sysroot);
+    }
+    command
 }
 
 impl Primitives for SinkProcessSink {

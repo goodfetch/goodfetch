@@ -216,96 +216,108 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn hello_ping_cancel_and_unknown_method_speak_strict_json_rpc() {
-        let input_lines = [
-            json!({
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "hello",
-                "params": {
-                    "protocol": { "min": "0.1", "max": "0.1" },
-                    "product": "foxhound",
-                    "network_level": "direct",
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "$/ping",
-                "params": {}
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "$/cancel",
-                "params": { "call_id": 99, "deadline": true }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "sink.nonexistent",
-                "params": {}
-            }),
-        ];
-        let mut wire_in = String::new();
-        for line in &input_lines {
-            wire_in.push_str(&serde_json::to_string(line).unwrap());
-            wire_in.push('\n');
-        }
-
-        let mut wire_out = Vec::new();
-        let mut backend = test_backend();
-        serve(wire_in.as_bytes(), &mut wire_out, &mut backend)
-            .await
-            .unwrap();
-
-        let text = String::from_utf8(wire_out).unwrap();
-        let replies: Vec<Value> = text
-            .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap())
-            .collect();
-        // Notification $/cancel emits no reply; 3 requests emit 3 replies.
-        assert_eq!(replies.len(), 3, "{replies:?}");
-
-        let hello: PluginHelloResult =
-            serde_json::from_value(replies[0]["result"].clone()).unwrap();
-        assert_eq!(hello.name, PLUGIN_NAME);
-        assert_eq!(hello.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(hello.network_level, NetworkLevel::Direct);
-        assert_eq!(hello.kinds.len(), 1);
-        assert_eq!(hello.kinds[0].kind.as_str(), "sink");
-
-        assert_eq!(replies[1]["id"], json!(1));
-        assert_eq!(replies[1]["result"], json!({}));
-
-        assert_eq!(replies[2]["id"], json!(2));
-        assert_eq!(replies[2]["error"]["code"], json!(-32601));
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(fut)
     }
 
-    #[tokio::test]
-    async fn hello_refuses_incompatible_protocol_range() {
-        let wire_in = format!(
-            "{}\n",
-            json!({
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "hello",
-                "params": {
-                    "protocol": { "min": "9.0", "max": "9.1" },
-                    "product": "foxhound",
-                    "network_level": "direct",
-                }
-            })
-        );
-        let mut wire_out = Vec::new();
-        let mut backend = test_backend();
-        serve(wire_in.as_bytes(), &mut wire_out, &mut backend)
-            .await
-            .unwrap();
-        let reply: Value = serde_json::from_slice(&wire_out).unwrap();
-        assert_eq!(
-            reply["error"]["data"]["code"],
-            json!("plugin_protocol_unsupported")
-        );
+    #[test]
+    fn hello_ping_cancel_and_unknown_method_speak_strict_json_rpc() {
+        block_on(async {
+            let input_lines = [
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "hello",
+                    "params": {
+                        "protocol": { "min": "0.1", "max": "0.1" },
+                        "product": "foxhound",
+                        "network_level": "direct",
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "$/ping",
+                    "params": {}
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel",
+                    "params": { "call_id": 99, "deadline": true }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "sink.nonexistent",
+                    "params": {}
+                }),
+            ];
+            let mut wire_in = String::new();
+            for line in &input_lines {
+                wire_in.push_str(&serde_json::to_string(line).unwrap());
+                wire_in.push('\n');
+            }
+
+            let mut wire_out = Vec::new();
+            let mut backend = test_backend();
+            serve(wire_in.as_bytes(), &mut wire_out, &mut backend)
+                .await
+                .unwrap();
+
+            let text = String::from_utf8(wire_out).unwrap();
+            let replies: Vec<Value> = text
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect();
+            // Notification $/cancel emits no reply; 3 requests emit 3 replies.
+            assert_eq!(replies.len(), 3, "{replies:?}");
+
+            let hello: PluginHelloResult =
+                serde_json::from_value(replies[0]["result"].clone()).unwrap();
+            assert_eq!(hello.name, PLUGIN_NAME);
+            assert_eq!(hello.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(hello.network_level, NetworkLevel::Direct);
+            assert_eq!(hello.kinds.len(), 1);
+            assert_eq!(hello.kinds[0].kind.as_str(), "sink");
+
+            assert_eq!(replies[1]["id"], json!(1));
+            assert_eq!(replies[1]["result"], json!({}));
+
+            assert_eq!(replies[2]["id"], json!(2));
+            assert_eq!(replies[2]["error"]["code"], json!(-32601));
+        });
+    }
+
+    #[test]
+    fn hello_refuses_incompatible_protocol_range() {
+        block_on(async {
+            let wire_in = format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "hello",
+                    "params": {
+                        "protocol": { "min": "9.0", "max": "9.1" },
+                        "product": "foxhound",
+                        "network_level": "direct",
+                    }
+                })
+            );
+            let mut wire_out = Vec::new();
+            let mut backend = test_backend();
+            serve(wire_in.as_bytes(), &mut wire_out, &mut backend)
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&wire_out).unwrap();
+            assert_eq!(
+                reply["error"]["data"]["code"],
+                json!("plugin_protocol_unsupported")
+            );
+        });
     }
 }

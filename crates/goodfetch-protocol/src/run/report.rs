@@ -687,6 +687,44 @@ impl PluginConfinement {
     }
 }
 
+/// Which OS mechanism enforced a process Plugin's resource limits (ADR 0033).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginResourceLimits {
+    /// Linux delegated cgroup v2 (`memory.max`, `memory.swap.max = 0`,
+    /// `pids.max`), with `cpu_time` and `open_files` as rlimits.
+    CgroupV2,
+    /// POSIX rlimits (`RLIMIT_DATA`, `RLIMIT_CPU`, `RLIMIT_NOFILE`), used on
+    /// Linux without a delegated cgroup v2 and on macOS.
+    Rlimits,
+    /// Windows Job Object resource limits.
+    JobObject,
+}
+
+impl PluginResourceLimits {
+    /// Its name on the wire and in run state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CgroupV2 => "cgroup_v2",
+            Self::Rlimits => "rlimits",
+            Self::JobObject => "job_object",
+        }
+    }
+
+    /// Reads a stored resource-limit mechanism from run state, returning `None`
+    /// for an unrecognised value.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "cgroup_v2" => Some(Self::CgroupV2),
+            "rlimits" => Some(Self::Rlimits),
+            "job_object" => Some(Self::JobObject),
+            _ => None,
+        }
+    }
+}
+
 /// A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginRun {
@@ -729,6 +767,11 @@ pub struct PluginRun {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub confinement_missing: Vec<String>,
+    /// Which OS mechanism enforced a process Plugin's resource limits
+    /// (`cgroup_v2`, `rlimits` or `job_object`); absent for non-process forms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub resource_limits: Option<PluginResourceLimits>,
 }
 
 /// What a Run warns of (ADR 0102): a code of the warning table, or of a

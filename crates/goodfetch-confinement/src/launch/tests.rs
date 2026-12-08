@@ -27,6 +27,7 @@ fn launch(env: &[(&str, &str)]) -> Launch {
         proxy_relay: None,
         proxy_loopback: None,
         windows_broker: None,
+        linux_cgroup: None,
         reduced_confinement: false,
     }
 }

@@ -2368,6 +2368,13 @@ export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook
  */
 export type PluginResourceLimit = "memory" | "cpu_time" | "processes" | "open_files";
 /**
+ * Which OS mechanism enforced a process Plugin's resource limits (ADR 0033).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PluginResourceLimits".
+ */
+export type PluginResourceLimits = "cgroup_v2" | "rlimits" | "job_object";
+/**
  * Which platform confinement helper `plugin.setup` verifies and installs
  * (ADRs 0033 and 0039; issues 884 and 879).
  *
@@ -11740,6 +11747,11 @@ export interface PluginRun {
    * `rust_trait`).
    */
   origin?: Origin | null;
+  /**
+   * Which OS mechanism enforced a process Plugin's resource limits
+   * (`cgroup_v2`, `rlimits` or `job_object`); absent for non-process forms.
+   */
+  resourceLimits?: PluginResourceLimits | null;
 }
 /**
  * What `plugin.search` takes (ADR 0033, issue 919).

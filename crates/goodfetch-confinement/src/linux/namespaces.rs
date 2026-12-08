@@ -16,6 +16,7 @@
 
 use std::io;
 use std::net::TcpListener;
+use std::os::fd::RawFd;
 
 use super::{ConfineError, mounts, relay as proxy_relay};
 use crate::policy::Policy;
@@ -53,6 +54,7 @@ pub(super) fn enter(
     files: Option<&Policy>,
     network: bool,
     bind_relay: bool,
+    parent_close_fds: &[RawFd],
 ) -> Result<Option<(TcpListener, u16)>, ConfineError> {
     // SAFETY: neither call reads or writes memory.
     let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -75,7 +77,7 @@ pub(super) fn enter(
             error: io::Error::last_os_error(),
         }),
         0 => first_process(files, network, bind_relay),
-        child => relay(child),
+        child => relay(child, parent_close_fds),
     }
 }
 
@@ -246,8 +248,32 @@ fn first_process(
     Ok(bound)
 }
 
-/// The parent: waits for `child`, then ends as it ended.
-fn relay(child: libc::pid_t) -> ! {
+/// The parent: closes every descriptor beyond stdio (such as a pre-opened
+/// `cgroup.procs` or `proxy_tcp` control socket), waits for `child`, then ends
+/// as it ended.
+fn relay(child: libc::pid_t, parent_close_fds: &[RawFd]) -> ! {
+    // This process never returns or runs destructors (exits via `_exit` or
+    // signal), so closing non-stdio descriptors immediately releases them
+    // without risking a double-close in `start_linux`.
+    // SAFETY: `close_range` takes integer bounds and flags only.
+    let closed = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_ulong,
+            libc::c_ulong::from(u32::MAX),
+            0 as libc::c_ulong,
+        )
+    };
+    if closed == -1 {
+        for &fd in parent_close_fds {
+            if fd >= 3 {
+                // SAFETY: `fd` is an open non-stdio descriptor inherited only for the child.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
     let mut status: libc::c_int = 0;
     // SAFETY: `waitpid` writes the child's status into `status`.
     while unsafe { libc::waitpid(child, &raw mut status, 0) } != child {

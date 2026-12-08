@@ -162,6 +162,11 @@ pub struct Plugin {
     pub clock: Clock,
     /// Optional Run spend accounting for the Plugin's declared `spend` units.
     pub spend: Option<PluginSpend>,
+    /// Delegated Linux cgroup v2 root prepared by the engine for per-instance
+    /// `memory.max` (with `memory.swap.max = 0`) and `pids.max` enforcement
+    /// (ADR 0033, issue 3960). `None` falls back to rlimits.
+    #[cfg(target_os = "linux")]
+    pub delegated_cgroup: Option<goodfetch_confinement::linux::cgroup::DelegatedCgroup>,
 }
 
 /// What starts an in-memory Plugin instance, over duplex streams speaking
@@ -602,6 +607,8 @@ impl PluginInstance {
             launcher: plugin.launcher,
             launcher_env: plugin.launcher_env,
             launch: plugin.launch,
+            #[cfg(target_os = "linux")]
+            delegated_cgroup: plugin.delegated_cgroup,
         };
         let config = Config {
             manifest: plugin.manifest,
@@ -1025,6 +1032,8 @@ struct ProcessStart {
     launcher: PathBuf,
     launcher_env: Vec<(String, String)>,
     launch: Launch,
+    #[cfg(target_os = "linux")]
+    delegated_cgroup: Option<goodfetch_confinement::linux::cgroup::DelegatedCgroup>,
 }
 
 /// What runs the Plugin on the other end of the protocol pipes.
@@ -1036,9 +1045,9 @@ enum Backend {
 impl Backend {
     /// Waits for a process backend to end; an in-memory backend ends when
     /// its stdout closes.
-    async fn ended(&mut self) -> std::io::Result<Ended> {
+    async fn ended(&mut self, blocking: &crate::tasks::BlockingThreads) -> std::io::Result<Ended> {
         match self {
-            Self::Process(process) => process.ended().await,
+            Self::Process(process) => process.ended_with(blocking).await,
             Self::InMemory => std::future::pending().await,
         }
     }
@@ -1662,6 +1671,27 @@ impl Running {
 
         let mut launch = start.launch.clone();
         #[cfg(target_os = "linux")]
+        let instance_cgroup = if let Some(delegated) = start.delegated_cgroup.clone() {
+            let limits = self.config.manifest.limits;
+            match self
+                .owner
+                .blocking(move || delegated.create_instance(&limits))
+                .await
+            {
+                Ok(cgroup) => {
+                    launch.linux_cgroup = Some(cgroup.path().to_path_buf());
+                    Some(cgroup)
+                }
+                Err(error) => {
+                    return Exit::Failed(internal(&format!(
+                        "cannot create the Plugin instance's cgroup v2: {error}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
         let (proxy_guard, proxied_streams, started) =
             self.start_generation_process(start, &mut launch);
         #[cfg(any(target_os = "macos", windows))]
@@ -1673,9 +1703,13 @@ impl Running {
             PluginProcess::start_with_env(&start.launcher, &launch, &start.launcher_env),
         );
 
-        let (process, Pipes { mut stdin, stdout }) = match started {
+        let (mut process, Pipes { mut stdin, stdout }) = match started {
             Ok(started) => started,
             Err(error) => {
+                #[cfg(target_os = "linux")]
+                if let Some(cgroup) = instance_cgroup {
+                    let _ = self.owner.blocking(move || cgroup.remove()).await;
+                }
                 if let Some(refusal) =
                     executables::blocked_by_smart_app_control(&start.launcher, &error)
                 {
@@ -1686,6 +1720,10 @@ impl Running {
                 )));
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = instance_cgroup {
+            process.attach_cgroup(cgroup);
+        }
 
         let monitor = self.monitor_for_process(&process);
         let governed = self
@@ -1712,7 +1750,7 @@ impl Running {
         drop(stdin);
         drop(guards);
         if let Backend::Process(process) = backend {
-            process.kill_group().await;
+            process.kill_group(&self.owner.blocking_threads()).await;
         }
         exit
     }
@@ -1922,6 +1960,7 @@ impl Running {
             return exit;
         }
         let clock = self.clock;
+        let blocking = self.owner.blocking_threads();
         let stream_credits = self.streams.credits_notify();
         loop {
             if self.state == InstanceState::Ready && next_ping.is_none() {
@@ -1933,21 +1972,10 @@ impl Running {
             tokio::select! {
                 biased;
                 () = self.stopping.cancelled() => {
-                    let event = if self.owner.token().is_cancelled() {
-                        self.scope.ended()
-                    } else {
-                        InstanceEvent::Stop
-                    };
-                    return Exit::Stopped(event);
+                    return self.stopped_exit();
                 }
                 () = wait_cancelled(broker_stop.as_ref()), if broker_stop.is_some() => {
-                    return Exit::Crashed {
-                        ping_missed: false,
-                        reason: code(
-                            &PLUGIN_CRASHED,
-                            "the Windows filter broker service is stopping",
-                        ),
-                    };
+                    return broker_stopped_exit();
                 }
                 // Cancellations run ahead of unread stdout frames so a
                 // timed-out call is marked abandoned before any late result
@@ -1969,7 +1997,7 @@ impl Running {
                         return exit;
                     }
                 }
-                ended = backend.ended() => {
+                ended = backend.ended(&blocking) => {
                     return self.exit_from_ended(ended, backend.program());
                 }
                 () = clock.sleep_until(ping_at), if next_ping.is_some() => {
@@ -2012,6 +2040,16 @@ impl Running {
                 }
             }
         }
+    }
+
+    /// Maps a `self.stopping` cancellation to the corresponding [`Exit::Stopped`].
+    fn stopped_exit(&self) -> Exit {
+        let event = if self.owner.token().is_cancelled() {
+            self.scope.ended()
+        } else {
+            InstanceEvent::Stop
+        };
+        Exit::Stopped(event)
     }
 
     /// Handles one `PING_INTERVAL` tick on a ready instance: counts missed
@@ -2933,6 +2971,16 @@ fn cancelled() -> CallError {
         &CALL_CANCELLED,
         "the Plugin's instance stopped with its run or its task",
     )
+}
+
+fn broker_stopped_exit() -> Exit {
+    Exit::Crashed {
+        ping_missed: false,
+        reason: code(
+            &PLUGIN_CRASHED,
+            "the Windows filter broker service is stopping",
+        ),
+    }
 }
 
 async fn wait_cancelled(token: Option<&CancellationToken>) {

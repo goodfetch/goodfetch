@@ -55,5 +55,20 @@ fn exited(code: i32) -> ExitStatus {
 #[case::it_exited(exited(0), Ended::Exited(Some(0)))]
 #[case::a_signal_killed_it(ExitStatus::from_raw(9), Ended::Exited(None))]
 fn an_instance_that_ended_says_why(#[case] status: ExitStatus, #[case] expected: Ended) {
-    assert_eq!(Ended::of(status), expected);
+    assert_eq!(Ended::of_with_oom(status, false), expected);
+}
+
+/// A Linux cgroup v2 OOM kill ends the instance with `SIGKILL` and records
+/// `oom_kill` in `memory.events`, classifying as `plugin_limit_exceeded`
+/// (`memory`) rather than a generic crash.
+///
+/// Covers: story:7-21, error:plugin_limit_exceeded
+#[test]
+fn sigkill_with_cgroup_oom_is_memory_limit_exceeded() {
+    let killed = ExitStatus::from_raw(libc::SIGKILL);
+    assert_eq!(
+        Ended::of_with_oom(killed, true),
+        Ended::LimitExceeded(PluginResourceLimit::Memory)
+    );
+    assert_eq!(Ended::of_with_oom(killed, false), Ended::Exited(None));
 }

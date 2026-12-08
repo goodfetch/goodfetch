@@ -225,3 +225,105 @@ fn a_kind_or_a_stage_the_program_does_not_know_stays_a_value() {
         )
     );
 }
+
+/// `plugin.delegated_cgroup` is an Operator-policy-only setting accepting
+/// absolute cgroup paths with no NUL bytes or parent traversal (`..`), and
+/// defaults to `null` (automatic `trusted.delegate` / `user.delegate`
+/// detection).
+///
+/// Covers: story:7-21, setting:plugin.delegated_cgroup
+#[test]
+fn plugin_delegated_cgroup_setting_accepts_absolute_paths_and_refuses_invalid_values() {
+    use super::settings::{DELEGATED_CGROUP_SHAPE, PLUGIN_DELEGATED_CGROUP};
+    use crate::catalog::Authority;
+
+    assert_eq!(PLUGIN_DELEGATED_CGROUP.name, "plugin.delegated_cgroup");
+    assert!(matches!(
+        PLUGIN_DELEGATED_CGROUP.authority,
+        Authority::OperatorPolicyAlone
+    ));
+    const {
+        assert!(PLUGIN_DELEGATED_CGROUP.clearable);
+    }
+    assert_eq!((PLUGIN_DELEGATED_CGROUP.default)(), serde_json::Value::Null);
+    assert!(
+        super::ENTRIES
+            .settings
+            .iter()
+            .any(|setting| setting.name == PLUGIN_DELEGATED_CGROUP.name)
+    );
+
+    for valid in [
+        json!(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch.scope"
+        ),
+        json!("/user.slice/user-1000.slice/goodfetch.service"),
+        json!("/"),
+    ] {
+        assert!(
+            (DELEGATED_CGROUP_SHAPE.check)(&valid).is_ok(),
+            "expected valid path {valid}"
+        );
+    }
+    for invalid in [
+        json!(""),
+        json!("relative/path"),
+        json!("/sys/fs/cgroup/../etc"),
+        json!("/sys/fs/cgroup/bad\0path"),
+        json!(123),
+    ] {
+        assert!(
+            (DELEGATED_CGROUP_SHAPE.check)(&invalid).is_err(),
+            "expected invalid path {invalid}"
+        );
+    }
+}
+
+/// `PluginRun::resource_limits` records which OS mechanism applied a process
+/// Plugin's limits (`cgroup_v2`, `rlimits`, or `job_object`), and omits the
+/// field when absent (non-process forms).
+///
+/// Covers: story:7-21
+#[test]
+fn plugin_run_resource_limits_round_trips_and_omits_none() {
+    use crate::run::{PluginConfinement, PluginForm, PluginResourceLimits, PluginRun};
+
+    for (limits, wire) in [
+        (PluginResourceLimits::CgroupV2, "cgroup_v2"),
+        (PluginResourceLimits::Rlimits, "rlimits"),
+        (PluginResourceLimits::JobObject, "job_object"),
+    ] {
+        assert_eq!(limits.as_str(), wire);
+        assert_eq!(PluginResourceLimits::from_stored(wire), Some(limits));
+        let run = PluginRun {
+            name: "extractor".to_owned(),
+            form: PluginForm::Process,
+            kind: None,
+            origin: None,
+            digest: None,
+            network_level: "none".to_owned(),
+            confinement: PluginConfinement::Full,
+            confinement_missing: Vec::new(),
+            resource_limits: Some(limits),
+        };
+        let encoded = serde_json::to_value(&run).unwrap();
+        assert_eq!(encoded["resource_limits"], json!(wire));
+        let decoded: PluginRun = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, run);
+    }
+    assert_eq!(PluginResourceLimits::from_stored("unknown"), None);
+
+    let sdk = PluginRun {
+        name: "inline".to_owned(),
+        form: PluginForm::SdkHandler,
+        kind: Some("extract".to_owned()),
+        origin: None,
+        digest: None,
+        network_level: "unconfined".to_owned(),
+        confinement: PluginConfinement::Unconfined,
+        confinement_missing: Vec::new(),
+        resource_limits: None,
+    };
+    let encoded = serde_json::to_value(&sdk).unwrap();
+    assert!(encoded.get("resource_limits").is_none(), "{encoded}");
+}

@@ -19,7 +19,7 @@ use goodfetch_protocol::plugin::PluginResourceLimit;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::children::Children;
-use crate::tasks::TaskOwner;
+use crate::tasks::{BlockingThreads, TaskOwner};
 
 /// A started instance's process, killed when dropped.
 #[derive(Debug)]
@@ -28,6 +28,8 @@ pub struct PluginProcess {
     group: Children,
     folder: PathBuf,
     program: PathBuf,
+    #[cfg(target_os = "linux")]
+    cgroup: Option<goodfetch_confinement::linux::cgroup::InstanceCgroup>,
 }
 
 /// The plugin protocol's pipes to a started instance: what the engine
@@ -82,7 +84,15 @@ impl PluginProcess {
     ) -> io::Result<(Self, Pipes)> {
         let command = shim_command(launcher, launch, launcher_env)?;
         let mut group = Children::new()?;
-        let mut child = group.spawn(command)?;
+        let child = group.spawn(command)?;
+        Self::from_spawned_pipes(child, group, launch)
+    }
+
+    fn from_spawned_pipes(
+        mut child: Child,
+        group: Children,
+        launch: &Launch,
+    ) -> io::Result<(Self, Pipes)> {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(io::Error::other("the instance's pipes were not opened"));
         };
@@ -91,6 +101,8 @@ impl PluginProcess {
             group,
             folder: launch.folder.clone(),
             program: launch.program.clone(),
+            #[cfg(target_os = "linux")]
+            cgroup: None,
         };
         Ok((process, Pipes { stdin, stdout }))
     }
@@ -124,6 +136,8 @@ impl PluginProcess {
             group,
             folder,
             program,
+            #[cfg(target_os = "linux")]
+            cgroup: None,
         };
         Ok((
             process,
@@ -191,17 +205,19 @@ impl PluginProcess {
     ) -> io::Result<(Self, Pipes)> {
         let command = shim_command(launcher, launch, launcher_env)?;
         let mut group = Children::new()?;
-        let mut child = group.spawn_with_fd(command, control_fd, target_fd)?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(io::Error::other("the instance's pipes were not opened"));
-        };
-        let process = Self {
-            child,
-            group,
-            folder: launch.folder.clone(),
-            program: launch.program.clone(),
-        };
-        Ok((process, Pipes { stdin, stdout }))
+        let child = group.spawn_with_fd(command, control_fd, target_fd)?;
+        Self::from_spawned_pipes(child, group, launch)
+    }
+
+    /// Attaches the Linux instance cgroup v2 directory created for this process
+    /// so OOM kills are classified as `plugin_limit_exceeded` (`memory`) and
+    /// the cgroup is removed when the process stops (ADR 0033, issue 3960).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attach_cgroup(
+        &mut self,
+        cgroup: goodfetch_confinement::linux::cgroup::InstanceCgroup,
+    ) {
+        self.cgroup = Some(cgroup);
     }
 
     /// The OS process ID of the started child while it is still alive.
@@ -218,7 +234,8 @@ impl PluginProcess {
         &self.program
     }
 
-    /// Waits for the instance to end by itself.
+    /// Waits for an external command (without an attached Linux cgroup) to end
+    /// by itself.
     ///
     /// # Errors
     ///
@@ -228,30 +245,86 @@ impl PluginProcess {
     ///
     /// Cancel-safe: dropping the future leaves the instance running.
     pub async fn ended(&mut self) -> io::Result<Ended> {
-        self.child.wait().await.map(Ended::of)
+        let status = self.child.wait().await?;
+        Ok(Ended::of_with_oom(status, false))
     }
 
-    /// Kills the instance with every process of its group and waits for it,
+    /// Waits for the instance to end by itself, checking `memory.events` on
+    /// `blocking` when Linux `SIGKILL` ends a cgroup-confined process.
+    ///
+    /// # Errors
+    ///
+    /// When the OS cannot tell how it ended.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future leaves the instance running.
+    pub(crate) async fn ended_with(&mut self, blocking: &BlockingThreads) -> io::Result<Ended> {
+        let status = self.child.wait().await?;
+        #[cfg(target_os = "linux")]
+        let oom_killed = {
+            use std::os::unix::process::ExitStatusExt as _;
+            if status.signal() == Some(libc::SIGKILL)
+                && let Some(cgroup) = &self.cgroup
+            {
+                let handle = cgroup.handle();
+                blocking.run(move || handle.oom_killed()).await
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let oom_killed = {
+            let _ = blocking;
+            false
+        };
+        Ok(Ended::of_with_oom(status, oom_killed))
+    }
+
+    /// Kills the instance with every process of its group, waits for it, and
+    /// removes its dedicated Linux cgroup v2 (when attached) on `blocking`,
     /// leaving its private temporary folder intact for a restart.
-    pub async fn kill_group(mut self) {
+    pub async fn kill_group(mut self, blocking: &BlockingThreads) {
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = &self.cgroup {
+            let handle = cgroup.handle();
+            blocking.run(move || handle.kill_all()).await;
+        }
         self.group.kill_all();
         let _ = self.child.wait().await;
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = self.cgroup.take() {
+            let _ = blocking.run(move || cgroup.remove()).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = blocking;
     }
 
     /// Kills the instance with every process of its group, waits for it,
-    /// then deletes its private temporary folder on `owner`'s blocking
-    /// policy.
+    /// removes its dedicated Linux cgroup v2 (when attached), then deletes its
+    /// private temporary folder on `owner`'s blocking policy.
     ///
     /// # Errors
     ///
     /// When the folder cannot be deleted.
     pub async fn stop(mut self, owner: &TaskOwner) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = &self.cgroup {
+            let handle = cgroup.handle();
+            owner.blocking(move || handle.kill_all()).await;
+        }
         self.group.kill_all();
         // Already ended or killed: the status no longer matters.
         let _ = self.child.wait().await;
+        #[cfg(target_os = "linux")]
+        let cgroup = self.cgroup.take();
         let folder = self.folder;
         owner
             .blocking(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(cgroup) = cgroup {
+                    let _ = cgroup.remove();
+                }
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "it runs on the tasks module's blocking policy"
@@ -284,16 +357,21 @@ pub enum Ended {
 }
 
 impl Ended {
-    fn of(status: ExitStatus) -> Self {
+    fn of_with_oom(status: ExitStatus, cgroup_oom_killed: bool) -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt as _;
             match status.signal() {
                 Some(libc::SIGXCPU) => return Self::LimitExceeded(PluginResourceLimit::CpuTime),
                 Some(libc::SIGABRT) => return Self::LimitExceeded(PluginResourceLimit::Memory),
+                Some(libc::SIGKILL) if cgroup_oom_killed => {
+                    return Self::LimitExceeded(PluginResourceLimit::Memory);
+                }
                 _ => {}
             }
         }
+        #[cfg(not(unix))]
+        let _ = cgroup_oom_killed;
         match status.code() {
             Some(code)
                 if u8::try_from(code).is_ok_and(|code| UNAVAILABLE_STATUSES.contains(&code)) =>

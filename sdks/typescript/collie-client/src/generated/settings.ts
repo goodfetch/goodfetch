@@ -247,6 +247,7 @@ const SPELLING: Spelling = {
     tracesEndpoint: "traces_endpoint",
   }],
   plugin: ["plugin", {
+    delegatedCgroup: "delegated_cgroup",
     index: ["index", {
       url: "url",
     }],

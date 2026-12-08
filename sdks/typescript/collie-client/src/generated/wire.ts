@@ -583,7 +583,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PluginIndexStaleDetails": f("expires_at", "last_seen"),
     "PluginListResult": f(["plugins", i(t("InstalledPluginInfo"))]),
     "PluginRemoved": f("removed_from_lockfile", "removed_from_store"),
-    "PluginRun": f("confinement_missing", "network_level"),
+    "PluginRun": f("confinement_missing", "network_level", "resource_limits"),
     "PluginSearchResult": f("expires_at", "index_version", ["plugins", i(t("IndexEntry"))]),
     "PluginSetupParams": f("profile_attestation"),
     "PluginSetupResult": f("helper_digest", "helper_path", "profile_loaded", "profile_path", "service_installed", "service_name"),

@@ -13,9 +13,11 @@
 //! - `open_files` is `RLIMIT_NOFILE`, soft and hard.
 //! - `processes` has no rlimit: `RLIMIT_NPROC` counts every thread of the
 //!   user, not one instance's processes, so it would stop a runtime's
-//!   threads. The `none` level refuses every new process, which holds an
-//!   instance to itself; a level that allows one needs the `pids`
-//!   controller of a delegated cgroup (issue 3960).
+//!   threads. When the engine runs in a delegated cgroup v2, [`super::cgroup`]
+//!   enforces `memory` (`memory.max` with `memory.swap.max = 0`) and
+//!   `processes` (`pids.max`), and the launcher calls [`limit_self_in_cgroup`]
+//!   so `RLIMIT_DATA` does not preempt the cgroup's OOM killer; elsewhere,
+//!   [`limit_self`] enforces `RLIMIT_DATA`, `RLIMIT_CPU` and `RLIMIT_NOFILE`.
 //! - `concurrency` holds calls, which the engine counts.
 
 use std::io;
@@ -37,6 +39,10 @@ pub enum Resource {
 
 impl Resource {
     const ALL: [Self; 3] = [Self::Memory, Self::CpuTime, Self::OpenFiles];
+    /// Rlimits applied when a delegated cgroup v2 enforces `memory` and
+    /// `processes`: `RLIMIT_DATA` is omitted so exceeding `memory.max` is
+    /// killed by the cgroup rather than refused `ENOMEM` (ADR 0033, issue 3960).
+    const IN_CGROUP: [Self; 2] = [Self::CpuTime, Self::OpenFiles];
 
     /// Its soft and hard limits under `limits`, in the rlimit's unit:
     /// bytes, seconds or files.
@@ -70,6 +76,21 @@ impl Resource {
 /// already has.
 pub fn limit_self(limits: &Limits) -> io::Result<()> {
     Resource::ALL
+        .into_iter()
+        .try_for_each(|resource| set(resource.number(), &resource.limit(limits)))
+}
+
+/// Sets the rlimits that still apply when a delegated cgroup v2 enforces
+/// `memory.max` (with `memory.swap.max = 0`) and `pids.max`: `RLIMIT_CPU` and
+/// `RLIMIT_NOFILE` alone, omitting `RLIMIT_DATA` so memory exhaustion is
+/// enforced by the cgroup (ADR 0033, issue 3960).
+///
+/// # Errors
+///
+/// When the kernel refuses one: a value above a hard limit the process
+/// already has.
+pub fn limit_self_in_cgroup(limits: &Limits) -> io::Result<()> {
+    Resource::IN_CGROUP
         .into_iter()
         .try_for_each(|resource| set(resource.number(), &resource.limit(limits)))
 }

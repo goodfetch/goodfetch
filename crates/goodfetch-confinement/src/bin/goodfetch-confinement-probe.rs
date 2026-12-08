@@ -94,6 +94,9 @@ mod linux {
             (Probe::UserNamespace, None) => user_namespace(),
             (Probe::Raise { resource, to }, _) => raised(resource, to),
             (Probe::Capabilities, _) => capabilities(),
+            (Probe::AllocateMemory { bytes }, _) => allocate_memory(bytes),
+            (Probe::SpawnThreads { count }, _) => spawn_threads(count),
+            (Probe::HoldUntilEof, _) => hold_until_eof(),
             (Probe::Mechanism, None) | (Probe::KernelAbi | Probe::UserNamespace, Some(_)) => {
                 Report::Fault(Fault::Request)
             }
@@ -342,6 +345,122 @@ mod linux {
             return Report::Outcome(Outcome::Exit(2));
         }
         Report::Outcome(Outcome::Ok)
+    }
+
+    /// Maps and touches `bytes` of anonymous private writable memory in 1 MiB
+    /// chunks: returns `ENOMEM` when `RLIMIT_DATA` refuses `mmap`, and is
+    /// killed by the cgroup's OOM killer (`SIGKILL`) under a delegated cgroup
+    /// v2 with `memory.max` and `memory.swap.max = 0`.
+    fn allocate_memory(bytes: usize) -> Report {
+        const CHUNK: usize = 1024 * 1024;
+        const PAGE: usize = 4096;
+        let mut mappings: Vec<(*mut libc::c_void, usize)> = Vec::new();
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let step = remaining.min(CHUNK);
+            // SAFETY: anonymous private mapping with no file descriptor.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    step,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return last_errno();
+            }
+            let base = ptr.cast::<u8>();
+            let mut offset = 0;
+            while offset < step {
+                // SAFETY: `offset < step` lies within the freshly mapped RW region.
+                unsafe {
+                    base.add(offset).write_volatile(0xA5);
+                }
+                offset += PAGE;
+            }
+            mappings.push((ptr, step));
+            remaining -= step;
+        }
+        std::hint::black_box(&mappings);
+        for (ptr, len) in mappings {
+            // SAFETY: each `(ptr, len)` came directly from `mmap` above.
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+        }
+        Report::Outcome(Outcome::Ok)
+    }
+
+    /// Spawns `count` concurrent OS threads held alive together until all have
+    /// started: returns `EAGAIN` when cgroup v2 `pids.max` rejects thread
+    /// creation, or `Ok` when all threads start concurrently.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test-only confinement probe spawns OS threads to verify cgroup v2 pids.max (ADR 0033)"
+    )]
+    fn spawn_threads(count: u32) -> Report {
+        let mut fds = [-1_i32; 2];
+        // SAFETY: `fds` is a valid 2-element out buffer for `pipe2`.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+            return last_errno();
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        let mut handles = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        let mut error_report = None;
+        for _ in 0..count {
+            let spawned = std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut byte = [0_u8; 1];
+                    // SAFETY: blocks on `read_fd` until `write_fd` is closed by the parent.
+                    let _ = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    error_report = Some(
+                        error
+                            .raw_os_error()
+                            .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno),
+                    );
+                    break;
+                }
+            }
+        }
+        // SAFETY: closes the pipe write end to wake and release all held threads.
+        unsafe {
+            libc::close(write_fd);
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        // SAFETY: all threads have exited; close the read end.
+        unsafe {
+            libc::close(read_fd);
+        }
+        error_report.unwrap_or(Report::Outcome(Outcome::Ok))
+    }
+
+    fn hold_until_eof() -> Report {
+        let mut buf = [0_u8; 64];
+        loop {
+            // SAFETY: reads stdin into stack buffer `buf` until EOF.
+            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == 0 {
+                return Report::Outcome(Outcome::Ok);
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return last_errno();
+            }
+        }
     }
 
     fn last_errno() -> Report {

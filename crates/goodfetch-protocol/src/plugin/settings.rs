@@ -3,6 +3,7 @@
 //! `settings_schema` declares, as `plugins.<name>.settings`.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -203,6 +204,75 @@ fn approved_names(description: &str) -> Value {
 fn no_plugin() -> Value {
     json!({})
 }
+
+fn no_delegated_cgroup() -> Value {
+    Value::Null
+}
+
+/// Validates a `plugin.delegated_cgroup` value: an absolute path with no NUL
+/// byte and no parent-directory (`..`) segment.
+fn check_delegated_cgroup(value: &Value) -> Result<(), String> {
+    let Some(text) = value.as_str() else {
+        return Err(format!(
+            "expected an absolute cgroup path string, found `{value}`"
+        ));
+    };
+    if !text.starts_with('/') {
+        return Err(format!(
+            "delegated cgroup path `{text}` must be an absolute path starting with `/`"
+        ));
+    }
+    if text.contains('\0') {
+        return Err("delegated cgroup path must not contain a NUL byte".to_owned());
+    }
+    if Path::new(text)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "delegated cgroup path `{text}` must not contain `..` segments"
+        ));
+    }
+    Ok(())
+}
+
+/// `plugin.delegated_cgroup`'s value shape (ADR 0033, issue 3960).
+pub const DELEGATED_CGROUP_SHAPE: ValueShape = ValueShape {
+    name: "DelegatedCgroupPath",
+    check: check_delegated_cgroup,
+    schema: || {
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/[^\\x00]*$",
+            "description": "An absolute Linux cgroup v2 path (either a mounted cgroupfs path such as `/sys/fs/cgroup/…` or a hierarchy path such as `/user.slice/…`), with no `..` segments or NUL bytes.",
+        })
+    },
+    examples: || {
+        vec![json!(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch.scope"
+        )]
+    },
+};
+
+/// `plugin.delegated_cgroup` (ADR 0033, issue 3960).
+///
+/// Named under singular `plugin.*` (like `plugin.index.url`) rather than
+/// `plugins.*` because `plugins` is already a map setting holding per-Plugin
+/// entries (`plugins.<name>`), and no setting key may be a prefix of another.
+pub const PLUGIN_DELEGATED_CGROUP: Setting = Setting {
+    name: "plugin.delegated_cgroup",
+    description: "The delegated Linux cgroup v2 directory under which the engine creates one child cgroup per process Plugin instance for its `memory` (with no swap) and `processes` limits (ADR 0033): an absolute mounted cgroupfs path (such as `/sys/fs/cgroup/…`) or cgroup v2 hierarchy path (such as `/user.slice/…`). Unset (`null`) by default, in which case the engine auto-detects delegation from the `trusted.delegate` or `user.delegate` extended attribute. When set, it takes precedence over automatic detection. Set only in an Operator policy: set at any other layer, `setting_not_applicable`.",
+    kind: ValueKind::Shape(&DELEGATED_CGROUP_SHAPE),
+    default: no_delegated_cgroup,
+    clearable: true,
+    authority: Authority::OperatorPolicyAlone,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
 
 /// `plugins` (ADR 0033).
 pub const PLUGINS: Setting = Setting {

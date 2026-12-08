@@ -231,6 +231,28 @@ impl SettingsFiles {
     pub fn machine_settings(&self, engine: Product) -> Result<Resolved, SettingsError> {
         self.load(engine)?.resolve(engine)
     }
+
+    /// Reads `plugin.delegated_cgroup` from the Operator policy file when
+    /// present, for eager Linux cgroup v2 preparation at engine startup before
+    /// any child process spawns (ADR 0033, issue 3960). Returns `None` when
+    /// the file does not exist, cannot be parsed (leaving normal Run settings
+    /// loading to surface the settings error), or leaves the key unset.
+    /// Blocking.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn startup_delegated_cgroup(&self, engine: Product) -> Option<PathBuf> {
+        if !self.operator_policy.is_file() {
+            return None;
+        }
+        let text = read(&self.operator_policy, SettingsLayer::OperatorPolicy).ok()??;
+        let policy = operator_policy(&text, engine, &self.version).ok()?;
+        let key = goodfetch_protocol::plugin::settings::PLUGIN_DELEGATED_CGROUP.name;
+        policy
+            .lock
+            .get(key)
+            .or_else(|| policy.settings.get(key))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    }
 }
 
 impl SettingsFiles {

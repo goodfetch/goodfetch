@@ -9,12 +9,13 @@
 )]
 
 use std::sync::MutexGuard;
+use std::sync::atomic::Ordering;
 
 /// A lock carrying the interrupted-state rule.
 pub(crate) struct Mutex<T>(std::sync::Mutex<T>);
 
 impl<T> Mutex<T> {
-    pub(crate) fn new(value: T) -> Self {
+    pub(crate) const fn new(value: T) -> Self {
         Self(std::sync::Mutex::new(value))
     }
 
@@ -22,5 +23,24 @@ impl<T> Mutex<T> {
     /// interrupted it.
     pub(crate) fn lock_if_live(&self) -> Option<MutexGuard<'_, T>> {
         self.0.lock().ok()
+    }
+}
+
+/// An atomic counter wrapped here so `disallowed-types` keeps std atomics
+/// inside the crate's `sync` module (ADR 0060).
+pub(crate) struct AtomicU64(std::sync::atomic::AtomicU64);
+
+impl AtomicU64 {
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(value))
+    }
+
+    pub(crate) fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+        self.0.fetch_add(value, order)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
     }
 }

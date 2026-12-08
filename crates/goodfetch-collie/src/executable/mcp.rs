@@ -833,7 +833,7 @@ fn run_http(
             )
             .await
         } else {
-            serve_http_in_process(
+            Box::pin(serve_http_in_process(
                 bind,
                 auth,
                 tls,
@@ -845,7 +845,7 @@ fn run_http(
                 product_version,
                 refusal_recorder,
                 shutdown.clone(),
-            )
+            ))
             .await
         };
 

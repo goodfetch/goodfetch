@@ -33,11 +33,13 @@ use goodfetch_protocol::plugin::approvals::{
     PluginNotAllowedDetails, PluginRefusal, admit, fix,
 };
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
-use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
+use goodfetch_protocol::plugin::settings::{PLUGIN_DELEGATED_CGROUP, PLUGINS, PluginEntry};
 use goodfetch_protocol::plugin::{
     Grant, HookStageName, NetworkLevel, PluginKindName, PluginManifest, Runtime,
 };
-use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun, RunId};
+use goodfetch_protocol::run::{
+    PluginConfinement, PluginForm, PluginResourceLimits, PluginRun, RunId,
+};
 use serde_json::{Value, json};
 
 use super::SdkHandlers;
@@ -64,6 +66,7 @@ use crate::plugin_host::spend::{PluginSpend, SpendAccountant};
 use crate::plugin_index::{self, LoadRefusal, PluginIndexStore};
 use crate::plugin_runtime::{self, RuntimeCatalog};
 use crate::plugin_shim::PluginShim;
+use crate::plugin_shim::cgroup::PluginCgroup;
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::sandbox_probe::SandboxProbe;
 use crate::secrets::{RunSecrets, SecretError};
@@ -181,6 +184,9 @@ pub struct RunPlugins {
     recorded_sdk_handlers: crate::sync::AsyncMutex<BTreeSet<(String, String)>>,
     /// The engine's shared confinement probe, set once when the Run opens.
     sandbox_probe: Option<SandboxProbe>,
+    /// Eagerly prepared delegated Linux cgroup v2 state shared from engine
+    /// startup (ADR 0033, issue 3960).
+    plugin_cgroup: PluginCgroup,
 }
 
 impl std::fmt::Debug for RunPlugins {
@@ -244,7 +250,16 @@ impl RunPlugins {
             clock,
             sdk_handlers: None,
             sandbox_probe: None,
+            plugin_cgroup: PluginCgroup::unprepared(),
         }
+    }
+
+    /// Attaches the engine's eagerly prepared [`PluginCgroup`] state so process
+    /// Plugins reuse startup cgroup preparation (ADR 0033, issue 3960).
+    #[must_use]
+    pub fn with_plugin_cgroup(mut self, cgroup: PluginCgroup) -> Self {
+        self.plugin_cgroup = cgroup;
+        self
     }
 
     /// Attaches the engine's shared [`SandboxProbe`] so page-layer callers can
@@ -1277,6 +1292,56 @@ impl RunPlugins {
                 .clone()
                 .map(|accountant| PluginSpend::new(accountant).with_overrides(entry.spend)),
         );
+        let (resource_limits, instance) = self
+            .launch_prepared_instance(&name, resolved, plugin, fetch, spend, direct_destinations)
+            .await?;
+        self.record_started(
+            StartedPlugin {
+                name,
+                network_level,
+                origin,
+                digest,
+                signer,
+                confinement,
+                confinement_missing,
+                resource_limits,
+                layer,
+            },
+            instance.clone(),
+        )
+        .await;
+        Ok((instance, effects, confinement))
+    }
+
+    /// Prepares OS resource-limit enforcement (delegated cgroup v2 on Linux
+    /// when available, rlimits otherwise, Job Objects on Windows) and starts
+    /// the [`PluginInstance`].
+    async fn launch_prepared_instance(
+        &self,
+        name: &str,
+        resolved: &Resolved,
+        plugin: SetUp,
+        fetch: PluginFetch,
+        spend: Option<PluginSpend>,
+        direct_destinations: Vec<goodfetch_confinement::windows::broker::AllowedDestination>,
+    ) -> Result<(Option<PluginResourceLimits>, PluginInstance), StartError> {
+        #[cfg(target_os = "linux")]
+        let (delegated_cgroup, resource_limits) = self.prepare_linux_cgroup(name, resolved).await?;
+        #[cfg(target_os = "macos")]
+        let resource_limits = {
+            let _ = (name, resolved);
+            Some(PluginResourceLimits::Rlimits)
+        };
+        #[cfg(windows)]
+        let resource_limits = {
+            let _ = (name, resolved);
+            Some(PluginResourceLimits::JobObject)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let resource_limits = {
+            let _ = (name, resolved);
+            None
+        };
         let instance = PluginInstance::start_with(
             &self.owner,
             instance::Plugin {
@@ -1288,6 +1353,8 @@ impl RunPlugins {
                 fetch: Arc::new(fetch),
                 clock: self.clock,
                 spend,
+                #[cfg(target_os = "linux")]
+                delegated_cgroup,
             },
             Scope::Run(self.run_id.clone()),
             InstanceHooks {
@@ -1298,21 +1365,34 @@ impl RunPlugins {
                 ..InstanceHooks::default()
             },
         );
-        self.record_started(
-            StartedPlugin {
-                name,
-                network_level,
-                origin,
-                digest,
-                signer,
-                confinement,
-                confinement_missing,
-                layer,
-            },
-            instance.clone(),
-        )
-        .await;
-        Ok((instance, effects, confinement))
+        Ok((resource_limits, instance))
+    }
+
+    /// Resolves Linux delegated cgroup v2 enforcement for `plugin_name`,
+    /// failing closed when Operator policy explicitly configured
+    /// `plugin.delegated_cgroup` or when the preparation lock was interrupted
+    /// by a panic, and falling back to `rlimits` only when unconfigured
+    /// (ADRs 0033 and 0148, issue 3960).
+    #[cfg(target_os = "linux")]
+    async fn prepare_linux_cgroup(
+        &self,
+        plugin_name: &str,
+        resolved: &Resolved,
+    ) -> Result<
+        (
+            Option<goodfetch_confinement::linux::cgroup::DelegatedCgroup>,
+            Option<PluginResourceLimits>,
+        ),
+        StartError,
+    > {
+        let explicit = resolved
+            .value(&PLUGIN_DELEGATED_CGROUP)
+            .as_str()
+            .map(PathBuf::from);
+        self.plugin_cgroup
+            .resolve_for_plugin(&self.owner, plugin_name, explicit.as_deref())
+            .await
+            .map_err(StartError::Refused)
     }
 
     async fn build_launch(
@@ -1469,6 +1549,7 @@ impl RunPlugins {
                     network_level: started.network_level.as_str().to_owned(),
                     confinement: started.confinement,
                     confinement_missing: started.confinement_missing,
+                    resource_limits: started.resource_limits,
                 })
                 .await;
         }
@@ -1491,6 +1572,7 @@ impl RunPlugins {
                     network_level: "unconfined".to_owned(),
                     confinement: PluginConfinement::Unconfined,
                     confinement_missing: Vec::new(),
+                    resource_limits: None,
                 })
                 .await;
         }
@@ -1524,6 +1606,7 @@ impl RunPlugins {
                     network_level: NetworkLevel::Direct.as_str().to_owned(),
                     confinement: PluginConfinement::Container,
                     confinement_missing: Vec::new(),
+                    resource_limits: None,
                 })
                 .await;
         }
@@ -1970,6 +2053,7 @@ struct StartedPlugin {
     signer: Option<SignerIdentity>,
     confinement: PluginConfinement,
     confinement_missing: Vec<String>,
+    resource_limits: Option<PluginResourceLimits>,
     layer: Option<goodfetch_protocol::settings::SettingsLayer>,
 }
 
@@ -2058,6 +2142,7 @@ fn set_up(
             proxy_relay: None,
             proxy_loopback: None,
             windows_broker: None,
+            linux_cgroup: None,
             reduced_confinement,
         },
         manifest: installed.manifest,

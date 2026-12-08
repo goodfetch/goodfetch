@@ -101,6 +101,13 @@ pub struct Launch {
     /// issue 879).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_broker: Option<crate::windows::FilterBrokerGrant>,
+    /// Present on Linux when the engine created a dedicated child cgroup v2
+    /// for this Plugin instance (ADR 0033, issue 3960): the launcher opens
+    /// `<linux_cgroup>/cgroup.procs` before confinement, joins it after
+    /// confinement, closes the descriptor before `exec`, and applies only
+    /// `RLIMIT_CPU` and `RLIMIT_NOFILE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_cgroup: Option<PathBuf>,
     /// When `true`, apply every confinement layer the host offers instead of
     /// failing with `Unavailable` when a layer is missing: set only for a
     /// first-party Plugin whose Operator policy sets
@@ -303,11 +310,6 @@ fn start_sandbox(launch: &Launch) -> LaunchError {
 fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
     use std::os::unix::process::CommandExt as _;
 
-    use crate::linux::{
-        ConfineError, MechanismKind, confine_for_sandbox, confine_self_reduced,
-        confine_self_with_relay,
-    };
-
     if let Err(error) = crate::linux::close_beyond_stdio() {
         return LaunchError::Handles(error);
     }
@@ -319,32 +321,30 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         Ok(folder) => folder,
         Err(error) => return LaunchError::Folder(error),
     };
-    let control_fd = launch.proxy_relay.as_ref().map(|relay| relay.control_fd);
-    let relay_port = if sandbox_helper {
-        // The helper never runs reduced confinement: its security boundary is
-        // that it always confines with capabilities dropped, `no_new_privs`,
-        // its baseline seccomp filter, and the caller's policy filter.
-        match confine_for_sandbox(&launch.policy, MechanismKind::of_kernel(), control_fd) {
-            Ok((_, port)) => port,
-            Err(ConfineError::Unavailable(reason)) => {
-                return LaunchError::Unavailable(reason.to_owned());
-            }
-            Err(error) => return LaunchError::Confine(error.to_string()),
-        }
-    } else if launch.reduced_confinement {
-        match confine_self_reduced(&launch.policy, control_fd) {
-            Ok(port) => port,
-            Err(error) => return LaunchError::Confine(error.to_string()),
-        }
-    } else {
-        match confine_self_with_relay(&launch.policy, MechanismKind::of_kernel(), control_fd) {
-            Ok((_, port)) => port,
-            Err(ConfineError::Unavailable(reason)) => {
-                return LaunchError::Unavailable(reason.to_owned());
-            }
-            Err(error) => return LaunchError::Confine(error.to_string()),
-        }
+    let control_fd = match launch.proxy_relay.as_ref() {
+        Some(relay) => match claim_relay_control_fd(relay.control_fd) {
+            Ok(fd) => Some(fd),
+            Err(reason) => return LaunchError::Confine(reason),
+        },
+        None => None,
     };
+    let cgroup_join = match launch.linux_cgroup.as_deref() {
+        Some(dir) => match crate::linux::cgroup::open_for_join(dir) {
+            Ok(join) => Some(join),
+            Err(error) => return LaunchError::Limits(error),
+        },
+        None => None,
+    };
+    let extra_close_fds: Vec<std::os::fd::RawFd> = cgroup_join
+        .as_ref()
+        .map(crate::linux::cgroup::CgroupJoin::as_raw_fd)
+        .into_iter()
+        .collect();
+    let relay_port =
+        match apply_linux_confinement(launch, sandbox_helper, control_fd, &extra_close_fds) {
+            Ok(port) => port,
+            Err(error) => return error,
+        };
     match std::env::current_dir() {
         Ok(working) if working == folder => {}
         Ok(working) => {
@@ -355,7 +355,14 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         }
         Err(error) => return LaunchError::Folder(error),
     }
-    if let Err(error) = crate::linux::limits::limit_self(&launch.policy.limits) {
+    if let Some(join) = cgroup_join {
+        if let Err(error) = join.join_self() {
+            return LaunchError::Limits(error);
+        }
+        if let Err(error) = crate::linux::limits::limit_self_in_cgroup(&launch.policy.limits) {
+            return LaunchError::Limits(error);
+        }
+    } else if let Err(error) = crate::linux::limits::limit_self(&launch.policy.limits) {
         return LaunchError::Limits(error);
     }
     let mut env: Vec<(String, String)> = launch
@@ -375,6 +382,101 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         .envs(env)
         .exec();
     LaunchError::Start(error)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_confinement(
+    launch: &Launch,
+    sandbox_helper: bool,
+    control_fd: Option<std::os::fd::OwnedFd>,
+    extra_close_fds: &[std::os::fd::RawFd],
+) -> Result<Option<u16>, LaunchError> {
+    use crate::linux::{
+        ConfineError, MechanismKind, confine_for_sandbox, confine_self_reduced,
+        confine_self_with_relay,
+    };
+
+    if sandbox_helper {
+        // The helper never runs reduced confinement: its security boundary is
+        // that it always confines with capabilities dropped, `no_new_privs`,
+        // its baseline seccomp filter, and the caller's policy filter.
+        match confine_for_sandbox(
+            &launch.policy,
+            MechanismKind::of_kernel(),
+            control_fd,
+            extra_close_fds,
+        ) {
+            Ok((_, port)) => Ok(port),
+            Err(ConfineError::Unavailable(reason)) => {
+                Err(LaunchError::Unavailable(reason.to_owned()))
+            }
+            Err(error) => Err(LaunchError::Confine(error.to_string())),
+        }
+    } else if launch.reduced_confinement {
+        confine_self_reduced(&launch.policy, control_fd, extra_close_fds)
+            .map_err(|error| LaunchError::Confine(error.to_string()))
+    } else {
+        match confine_self_with_relay(
+            &launch.policy,
+            MechanismKind::of_kernel(),
+            control_fd,
+            extra_close_fds,
+        ) {
+            Ok((_, port)) => Ok(port),
+            Err(ConfineError::Unavailable(reason)) => {
+                Err(LaunchError::Unavailable(reason.to_owned()))
+            }
+            Err(error) => Err(LaunchError::Confine(error.to_string())),
+        }
+    }
+}
+
+/// Validates that an inherited `proxy_relay.control_fd` is an open `AF_UNIX`
+/// socket (`>= 3`) and claims exclusive [`std::os::fd::OwnedFd`] ownership
+/// *before* opening any other descriptor (such as `cgroup.procs`), preventing
+/// FD-number collisions and double-close aborts (ADR 0033, issue 3960).
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "verifying an inherited AF_UNIX control socket descriptor uses fcntl and getsockopt"
+)]
+fn claim_relay_control_fd(fd: libc::c_int) -> Result<std::os::fd::OwnedFd, String> {
+    if fd < 3 {
+        return Err(format!("invalid proxy relay control_fd {fd}: must be >= 3"));
+    }
+    // SAFETY: `fcntl(F_GETFD)` checks whether `fd` is open without mutating it.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(format!(
+            "proxy relay control_fd {fd} is not open: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut domain: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>())
+        .expect("invariant: size_of::<c_int>() fits socklen_t");
+    // SAFETY: `domain` and `len` are valid out-pointers for `SO_DOMAIN`.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&raw mut domain).cast(),
+            &raw mut len,
+        )
+    } == -1
+    {
+        return Err(format!(
+            "proxy relay control_fd {fd} is not a socket: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if domain != libc::AF_UNIX {
+        return Err(format!(
+            "proxy relay control_fd {fd} has socket domain {domain}, expected AF_UNIX"
+        ));
+    }
+    // SAFETY: `fd` is verified open and exclusively inherited by `plugin-shim`.
+    Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 }
 
 #[cfg(target_os = "macos")]

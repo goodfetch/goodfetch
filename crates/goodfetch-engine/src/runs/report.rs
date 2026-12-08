@@ -24,9 +24,9 @@ use goodfetch_protocol::run::completeness::{FAILED, STOPPED};
 use goodfetch_protocol::run::warning::{NO_TRACE, PLUGIN_FIGURES};
 use goodfetch_protocol::run::{
     AppliedLimit, AxisReason, Checkpoint, Completeness, EndingError, KindUsage, Lifecycle,
-    NothingDone, PluginConfinement, PluginForm, PluginRun, PluginStreamUsage, PluginUnitUsage,
-    PluginUsage, ProxyKindBytes, RedoneReport, RunId, RunKind, RunReport, RunUsage, RunWarning,
-    StopReason, UNCERTAIN_EFFECTS, UsageAmount, Verdict,
+    NothingDone, PluginConfinement, PluginForm, PluginResourceLimits, PluginRun, PluginStreamUsage,
+    PluginUnitUsage, PluginUsage, ProxyKindBytes, RedoneReport, RunId, RunKind, RunReport,
+    RunUsage, RunWarning, StopReason, UNCERTAIN_EFFECTS, UsageAmount, Verdict,
 };
 use goodfetch_protocol::settings::{ExplainedSetting, WeakenedSetting};
 use goodfetch_protocol::usage::{
@@ -1022,11 +1022,12 @@ fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Resul
     let missing = serde_json::to_string(&plugin.confinement_missing)
         .expect("invariant: confinement_missing encodes");
     let origin = plugin.origin.map(Origin::as_str);
+    let resource_limits = plugin.resource_limits.map(PluginResourceLimits::as_str);
     connection
         .prepare_cached(
             "INSERT OR REPLACE INTO run_plugins \
-             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (name, form, kind, origin, digest, network_level, confinement, confinement_missing, resource_limits) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .and_then(|mut cached| {
             cached.execute((
@@ -1038,6 +1039,7 @@ fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Resul
                 &plugin.network_level,
                 plugin.confinement.as_str(),
                 missing,
+                resource_limits,
             ))
         })?;
     Ok(())
@@ -1047,7 +1049,7 @@ fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Resul
 /// `None` when none ran.
 pub(super) fn run_plugins(connection: &Connection) -> rusqlite::Result<Option<Vec<PluginRun>>> {
     let mut statement = connection.prepare_cached(
-        "SELECT name, form, kind, origin, digest, network_level, confinement, confinement_missing \
+        "SELECT name, form, kind, origin, digest, network_level, confinement, confinement_missing, resource_limits \
          FROM run_plugins ORDER BY name",
     )?;
     let rows = statement
@@ -1057,6 +1059,7 @@ pub(super) fn run_plugins(connection: &Connection) -> rusqlite::Result<Option<Ve
             let origin: Option<String> = row.get(3)?;
             let confinement: String = row.get(6)?;
             let missing: String = row.get(7)?;
+            let resource_limits: Option<String> = row.get(8)?;
             Ok(PluginRun {
                 name: row.get(0)?,
                 form: PluginForm::from_stored(&form),
@@ -1067,6 +1070,9 @@ pub(super) fn run_plugins(connection: &Connection) -> rusqlite::Result<Option<Ve
                 confinement: PluginConfinement::from_stored(&confinement),
                 confinement_missing: serde_json::from_str(&missing)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+                resource_limits: resource_limits
+                    .as_deref()
+                    .and_then(PluginResourceLimits::from_stored),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1129,14 +1135,14 @@ impl crate::plugin_kinds::run_plugins::PluginRunRecorder for RunPluginRecorder {
 #[cfg(test)]
 mod tests {
     use goodfetch_protocol::plugin::approvals::Origin;
-    use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun};
+    use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginResourceLimits, PluginRun};
 
     use super::{record_plugin, run_plugins};
 
     /// Recording a Plugin at `direct` in `run_plugins` populates
     /// `RunReport::plugins` in name order when the Run report is assembled.
     ///
-    /// Covers: story:7-56, story:7-25
+    /// Covers: story:7-56, story:7-25, story:7-21
     #[test]
     fn recorded_direct_plugin_appears_in_run_report_plugins() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
@@ -1150,7 +1156,8 @@ mod tests {
                     digest TEXT,
                     network_level TEXT NOT NULL,
                     confinement TEXT NOT NULL DEFAULT 'full',
-                    confinement_missing TEXT NOT NULL DEFAULT '[]'
+                    confinement_missing TEXT NOT NULL DEFAULT '[]',
+                    resource_limits TEXT
                 ) STRICT",
             )
             .unwrap();
@@ -1168,6 +1175,7 @@ mod tests {
             network_level: "direct".to_owned(),
             confinement: PluginConfinement::Full,
             confinement_missing: Vec::new(),
+            resource_limits: Some(PluginResourceLimits::CgroupV2),
         };
         record_plugin(&connection, &direct).unwrap();
 
@@ -1192,7 +1200,8 @@ mod tests {
                     digest TEXT,
                     network_level TEXT NOT NULL,
                     confinement TEXT NOT NULL DEFAULT 'full',
-                    confinement_missing TEXT NOT NULL DEFAULT '[]'
+                    confinement_missing TEXT NOT NULL DEFAULT '[]',
+                    resource_limits TEXT
                 ) STRICT;
                 CREATE TABLE usage_parts (
                     usage_kind TEXT NOT NULL,
@@ -1215,6 +1224,7 @@ mod tests {
             network_level: "direct".to_owned(),
             confinement: PluginConfinement::Container,
             confinement_missing: Vec::new(),
+            resource_limits: None,
         };
         record_plugin(&connection, &bridge).unwrap();
         assert_eq!(run_plugins(&connection).unwrap(), Some(vec![bridge]));

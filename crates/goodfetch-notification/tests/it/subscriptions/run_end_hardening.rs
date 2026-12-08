@@ -129,6 +129,10 @@ fn run_sqlite_path(env: &TestEnv, run_id: &str) -> PathBuf {
         .join("run.sqlite")
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test fixture writes operator-policy.toml once before starting the async runtime"
+)]
 fn write_operator_policy(env: &TestEnv, body: &str) {
     let dir = Home::new(env.home().to_path_buf()).per_major(&product_version());
     std::fs::create_dir_all(&dir).unwrap();
@@ -240,6 +244,7 @@ async fn run_engine_session<F, Fut>(
 fn private_endpoints_refused_before_ledger_claim_or_connection() {
     let env = TestEnv::new();
     let secret = format!("whsec_{}", BASE64.encode(&[0x44u8; 32]));
+    write_operator_policy(&env, "[settings.egress]\nno_private_endpoints = true\n");
 
     runtime().block_on(async {
         let server = MockServer::start_async().await;
@@ -247,10 +252,6 @@ fn private_endpoints_refused_before_ledger_claim_or_connection() {
         let base_url = server.base_url();
         let hook_url = server.url("/hook");
 
-        write_operator_policy(
-            &env,
-            "[settings.egress]\nno_private_endpoints = true\n",
-        );
         env.user_configuration(&format!(
             r#"
 [settings.notifications.channels.ses_priv]
@@ -324,15 +325,62 @@ secret = "env:HOOK_SECRET"
         );
         let db = Connection::open(run_sqlite_path(&env, "priv-refused-run")).unwrap();
         let ledger_rows: i64 = db
-            .query_row("SELECT COUNT(*) FROM notification_deliveries", [], |row| {
-                row.get(0)
-            })
+            .prepare_cached("SELECT COUNT(*) FROM notification_deliveries")
+            .unwrap()
+            .query_row([], |row| row.get(0))
             .unwrap();
         assert_eq!(
             ledger_rows, 0,
             "refused SES/SNS/webhook channels must write 0 notification_deliveries rows"
         );
     });
+}
+
+fn ses_channel_with_endpoint(endpoint: &str) -> ChannelSettings {
+    ChannelSettings {
+        channel_type: Some("email".to_owned()),
+        email: Some(ChannelEmail {
+            provider: Some(EmailProvider::Ses),
+            to: Some(vec!["ops@example.com".to_owned()]),
+            from: Some("goodfetch@example.com".to_owned()),
+            ses: Some(ChannelSes {
+                region: Some("eu-west-1".to_owned()),
+                access_key_id: Some("env:AWS_KEY".to_owned()),
+                secret_access_key: Some("env:AWS_SECRET".to_owned()),
+                session_token: None,
+                endpoint: Some(endpoint.to_owned()),
+            }),
+            ..ChannelEmail::default()
+        }),
+        ..ChannelSettings::default()
+    }
+}
+
+fn sns_channel_with_endpoint(endpoint: &str) -> ChannelSettings {
+    ChannelSettings {
+        channel_type: Some("sns".to_owned()),
+        sns: Some(ChannelSns {
+            topic_arn: Some("arn:aws:sns:eu-west-1:123456789012:alerts".to_owned()),
+            region: Some("eu-west-1".to_owned()),
+            access_key_id: Some("env:AWS_KEY".to_owned()),
+            secret_access_key: Some("env:AWS_SECRET".to_owned()),
+            session_token: None,
+            endpoint: Some(endpoint.to_owned()),
+        }),
+        ..ChannelSettings::default()
+    }
+}
+
+fn webhook_channel_with_url(url_ref: &str) -> ChannelSettings {
+    ChannelSettings {
+        channel_type: Some("webhook".to_owned()),
+        url: Some(url_ref.to_owned()),
+        webhook: Some(ChannelWebhook {
+            secret: Some("env:HOOK_SECRET".to_owned()),
+            payload: None,
+        }),
+        ..ChannelSettings::default()
+    }
 }
 
 /// Programmatically constructed `ChannelSettings` carrying hostile endpoints
@@ -406,47 +454,20 @@ fn build_channel_refuses_hostile_aws_and_webhook_endpoints_without_panic() {
 
     runtime().block_on(async {
         for bad in hostile_aws {
-            let ses_cfg = ChannelSettings {
-                channel_type: Some("email".to_owned()),
-                email: Some(ChannelEmail {
-                    provider: Some(EmailProvider::Ses),
-                    to: Some(vec!["ops@example.com".to_owned()]),
-                    from: Some("goodfetch@example.com".to_owned()),
-                    ses: Some(ChannelSes {
-                        region: Some("eu-west-1".to_owned()),
-                        access_key_id: Some("env:AWS_KEY".to_owned()),
-                        secret_access_key: Some("env:AWS_SECRET".to_owned()),
-                        session_token: None,
-                        endpoint: Some(bad.to_owned()),
-                    }),
-                    ..ChannelEmail::default()
-                }),
-                ..ChannelSettings::default()
-            };
+            let email_channel = ses_channel_with_endpoint(bad);
             assert!(
                 matches!(
-                    build_channel("ses_bad", &ses_cfg, &inputs).await,
+                    build_channel("ses_bad", &email_channel, &inputs).await,
                     BuildOutcome::Failed
                 ),
                 "SES must refuse endpoint `{}`",
                 &bad[..bad.len().min(64)]
             );
 
-            let sns_cfg = ChannelSettings {
-                channel_type: Some("sns".to_owned()),
-                sns: Some(ChannelSns {
-                    topic_arn: Some("arn:aws:sns:eu-west-1:123456789012:alerts".to_owned()),
-                    region: Some("eu-west-1".to_owned()),
-                    access_key_id: Some("env:AWS_KEY".to_owned()),
-                    secret_access_key: Some("env:AWS_SECRET".to_owned()),
-                    session_token: None,
-                    endpoint: Some(bad.to_owned()),
-                }),
-                ..ChannelSettings::default()
-            };
+            let topic_channel = sns_channel_with_endpoint(bad);
             assert!(
                 matches!(
-                    build_channel("sns_bad", &sns_cfg, &inputs).await,
+                    build_channel("sns_bad", &topic_channel, &inputs).await,
                     BuildOutcome::Failed
                 ),
                 "SNS must refuse endpoint `{}`",
@@ -455,18 +476,10 @@ fn build_channel_refuses_hostile_aws_and_webhook_endpoints_without_panic() {
         }
 
         for bad_ref in ["env:BAD_HOOK_FILE", "env:BAD_HOOK_WSS"] {
-            let hook_cfg = ChannelSettings {
-                channel_type: Some("webhook".to_owned()),
-                url: Some(bad_ref.to_owned()),
-                webhook: Some(ChannelWebhook {
-                    secret: Some("env:HOOK_SECRET".to_owned()),
-                    payload: None,
-                }),
-                ..ChannelSettings::default()
-            };
+            let hook_channel = webhook_channel_with_url(bad_ref);
             assert!(
                 matches!(
-                    build_channel("hook_bad", &hook_cfg, &inputs).await,
+                    build_channel("hook_bad", &hook_channel, &inputs).await,
                     BuildOutcome::Failed
                 ),
                 "webhook must refuse `{bad_ref}`"
@@ -790,7 +803,9 @@ secret = "env:HOOK_SECRET"
             .await;
             let db = Connection::open(run_sqlite_path(env, "green-f2-run")).unwrap();
             let pos: i64 = db
-                .query_row("SELECT journal_position FROM run", [], |row| row.get(0))
+                .prepare_cached("SELECT journal_position FROM run")
+                .unwrap()
+                .query_row([], |row| row.get(0))
                 .unwrap();
             pos
         }

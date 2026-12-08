@@ -1216,6 +1216,11 @@ fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_wr
 /// Covers: row:RT-03, setting:storage.critical_free
 #[test]
 fn a_critical_storage_stop_raises_adr_0027_notification_once_per_stop() {
+    assert_recorded_critical_storage_stops();
+    assert_unrecorded_critical_storage_stop();
+}
+
+fn assert_recorded_critical_storage_stops() {
     let env = TestEnv::new();
     configure(&env, LEVELS);
     let view = DiskView::default();
@@ -1279,13 +1284,13 @@ fn a_critical_storage_stop_raises_adr_0027_notification_once_per_stop() {
         json!("storage")
     );
 
-    let observed = observer.reports();
+    let reports = observer.reports();
     assert_eq!(
-        observed.len(),
+        reports.len(),
         2,
-        "expected 1 RunEndObserver invocation per recorded stop: {observed:?}"
+        "expected 1 RunEndObserver invocation per recorded stop: {reports:?}"
     );
-    for report in &observed {
+    for report in &reports {
         assert_eq!(report.run_id.as_str(), "notified");
         assert_eq!(
             report.lifecycle,
@@ -1308,7 +1313,9 @@ fn a_critical_storage_stop_raises_adr_0027_notification_once_per_stop() {
         "recorded critical stops must not duplicate run_incomplete via NotificationDispatcher: {:?}",
         notifier.sent()
     );
+}
 
+fn assert_unrecorded_critical_storage_stop() {
     // When the run file itself cannot record the stop (`Ended::Unrecorded`),
     // observers cannot run, so `Recording::end` dispatches the storage-critical
     // `run_incomplete` Notification directly.

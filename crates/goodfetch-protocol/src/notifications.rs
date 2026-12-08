@@ -423,22 +423,7 @@ impl ChannelSettings {
         )?;
         aws_endpoint("sns.endpoint", sns.and_then(|sns| sns.endpoint.as_deref()))?;
         if settings.channel_type.as_deref() == Some(WEBHOOK) {
-            if settings.url.is_none() {
-                return Err(
-                    "a `webhook` channel names its `url`, a Secret reference such as `env:HOOK_URL`"
-                        .to_owned(),
-                );
-            }
-            if settings
-                .webhook
-                .as_ref()
-                .is_none_or(|webhook| webhook.secret.is_none())
-            {
-                return Err(
-                    "a `webhook` channel names its `webhook.secret`, a Secret reference such as `env:HOOK_SECRET`"
-                        .to_owned(),
-                );
-            }
+            webhook_needs(&settings)?;
         }
         if settings.channel_type.as_deref() == Some(EMAIL) {
             email_needs(settings.email.as_ref())?;
@@ -461,6 +446,28 @@ impl ChannelSettings {
         let secret = webhook.secret.as_deref()?;
         Some((url, secret, webhook.payload.unwrap_or_default()))
     }
+}
+
+/// Whether a `webhook` channel's keys name its URL and signing-secret
+/// references, or the first key it misses.
+fn webhook_needs(settings: &ChannelSettings) -> Result<(), String> {
+    if settings.url.is_none() {
+        return Err(
+            "a `webhook` channel names its `url`, a Secret reference such as `env:HOOK_URL`"
+                .to_owned(),
+        );
+    }
+    if settings
+        .webhook
+        .as_ref()
+        .is_none_or(|webhook| webhook.secret.is_none())
+    {
+        return Err(
+            "a `webhook` channel names its `webhook.secret`, a Secret reference such as `env:HOOK_SECRET`"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// Whether an `email` channel's keys name its provider, its addresses and

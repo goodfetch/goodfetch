@@ -405,6 +405,14 @@ fn notifications_channels_is_built() {
     assert_eq!(NOTIFICATIONS_CHANNELS.unbuilt, None);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test's own validator, on no Shared path (ADR 0140)"
+)]
+fn schema_validator(schema: &Value) -> jsonschema::Validator {
+    jsonschema::validator_for(schema).expect("CHANNEL_SHAPE schema is a valid JSON Schema")
+}
+
 /// Valid `email.ses.endpoint` and `sns.endpoint` overrides: `https:` for any
 /// host and plain `http:` on loopback (`localhost`, `127.0.0.0/8`, `[::1]`).
 ///
@@ -441,7 +449,7 @@ fn valid_aws_channel_endpoints_are_accepted(#[case] endpoint: &str) {
         },
     });
     let schema = (CHANNEL_SHAPE.schema)();
-    let validator = jsonschema::validator_for(&schema).unwrap();
+    let validator = schema_validator(&schema);
 
     for entry in [&ses, &sns] {
         (CHANNEL_SHAPE.check)(entry).unwrap();
@@ -513,7 +521,7 @@ fn invalid_aws_channel_endpoints_are_refused_without_echoing(#[case] endpoint: &
 fn overlong_aws_channel_endpoints_are_refused_by_check_and_schema() {
     let overlong = format!("https://127.0.0.1:9/{}", "a".repeat(66_000));
     let schema = (CHANNEL_SHAPE.schema)();
-    let validator = jsonschema::validator_for(&schema).unwrap();
+    let validator = schema_validator(&schema);
 
     for (entry, key) in [
         (

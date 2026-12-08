@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "test recorder uses std::sync::Mutex only for synchronous pushes, never across an `.await`, outside loom (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -87,7 +83,7 @@ fn sample_params() -> NotificationSendParams {
 #[test]
 fn sdk_notification_deadline_expiry_reports_uncertain_and_cancels() {
     goodfetch_test_support::runtime().block_on(async {
-        let clock = Clock::paused(UNIX_EPOCH + Duration::from_secs(1_764_000_000));
+        let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(490_000));
         let (client, mut outgoing) = Client::new();
         let channel = SdkNotificationChannel::new(
             "custom_sdk".to_owned(),
@@ -153,7 +149,7 @@ fn sdk_notification_deadline_expiry_reports_uncertain_and_cancels() {
 #[test]
 fn sdk_notification_in_flight_drop_reports_uncertain_once() {
     goodfetch_test_support::runtime().block_on(async {
-        let clock = Clock::paused(UNIX_EPOCH + Duration::from_secs(1_764_000_000));
+        let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(490_000));
         let (client, mut outgoing) = Client::new();
         let channel = SdkNotificationChannel::new(
             "custom_sdk".to_owned(),
@@ -207,7 +203,7 @@ fn sdk_notification_in_flight_drop_reports_uncertain_once() {
 #[test]
 fn sdk_notification_in_flight_connection_drop_reports_uncertain() {
     goodfetch_test_support::runtime().block_on(async {
-        let clock = Clock::paused(UNIX_EPOCH + Duration::from_secs(1_764_000_000));
+        let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(490_000));
         let (client, mut outgoing) = Client::new();
         let channel = SdkNotificationChannel::new(
             "custom_sdk".to_owned(),
@@ -251,7 +247,7 @@ fn sdk_notification_in_flight_connection_drop_reports_uncertain() {
 #[test]
 fn sdk_notification_clean_outcomes_report_no_uncertain() {
     goodfetch_test_support::runtime().block_on(async {
-        let clock = Clock::paused(UNIX_EPOCH + Duration::from_secs(1_764_000_000));
+        let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(490_000));
         let deadline = Deadline::given(&TIMEOUT_PLUGIN, 5_000, SettingsLayer::Default);
         let uncertain = Arc::new(RecordedUncertain::default());
         let params = sample_params();

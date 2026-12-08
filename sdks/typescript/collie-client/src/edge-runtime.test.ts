@@ -14,6 +14,7 @@ import {
 import {
   CapabilityUnavailableError,
   EdgeHandlersUnsupportedError,
+  SettingInvalidError,
   collieErrorClasses,
 } from "./generated/errors.ts";
 import { isRecord } from "./framing.ts";
@@ -23,6 +24,7 @@ import type { EdgeRuntime } from "./generated/types.ts";
 import {
   openEngine,
   openOver,
+  processEnvironment,
   type ExtraHandlers,
   type ProductPackage,
 } from "./product-connection.ts";
@@ -31,6 +33,29 @@ import type { Transport } from "./rpc.ts";
 /** Deno's globals, its environment holding only `variables`. */
 function denoWith(variables: Readonly<Record<string, string>>): EdgeGlobals {
   return { Deno: { env: { get: (name: string) => variables[name] } } };
+}
+
+/** An environment map whose entries live only on its prototype, never as own properties. */
+function inheritedEnv(proto: Readonly<Record<string, string>>): Readonly<Record<string, string>> {
+  const map: Record<string, string> = {};
+  Object.setPrototypeOf(map, proto);
+  return map;
+}
+
+/** A `process.env`-shaped Proxy that throws `PermissionDenied` on every access, as Deno without `--allow-env` does. */
+function permissionDeniedEnv(): Readonly<Record<string, string | undefined>> {
+  const base: Readonly<Record<string, string | undefined>> = {};
+  return new Proxy(base, {
+    get() {
+      throw new Error("PermissionDenied: Requires env access");
+    },
+    ownKeys() {
+      throw new Error("PermissionDenied: Requires env access to <all>");
+    },
+    getOwnPropertyDescriptor() {
+      throw new Error("PermissionDenied: Requires env access");
+    },
+  });
 }
 
 const CRAWL_START: HandlersCall = {
@@ -169,16 +194,26 @@ describe("the edge runtime a program runs on", { tags: ["story:13-43", "story:11
   test("is Vercel's edge runtime by its `EdgeRuntime` global", () => {
     expect(edgeRuntimeOf({ EdgeRuntime: "edge-runtime" })).toBe("vercel_edge");
     expect(edgeRuntimeOf({ EdgeRuntime: "edge-runtime" }, { VERCEL: "1" })).toBe("vercel_edge");
+    expect(edgeRuntimeOf({ EdgeRuntime: "" })).toBeUndefined();
   });
 
-  test("is Vercel Functions by `VERCEL` in the environment map", () => {
+  test("is Vercel Functions only when `VERCEL` is enabled, never `0`, `false`, empty, or inherited", () => {
     expect(edgeRuntimeOf({}, { VERCEL: "1" })).toBe("vercel_functions");
+    expect(edgeRuntimeOf({}, { VERCEL: "true" })).toBe("vercel_functions");
     expect(edgeRuntimeOf({}, { VERCEL: "" })).toBeUndefined();
+    expect(edgeRuntimeOf({}, { VERCEL: "0" })).toBeUndefined();
+    expect(edgeRuntimeOf({}, { VERCEL: "false" })).toBeUndefined();
+    expect(edgeRuntimeOf({}, { VERCEL: "FALSE" })).toBeUndefined();
+    expect(edgeRuntimeOf({}, inheritedEnv({ VERCEL: "1" }))).toBeUndefined();
+    expect(detectEdgeRuntime(inheritedEnv({ VERCEL: "1" }), {})).toBeUndefined();
+    expect(edgeRuntimeOf({ process: { env: inheritedEnv({ VERCEL: "1" }) } })).toBeUndefined();
   });
 
   test("is Deno Deploy by its deployment ID", () => {
     expect(edgeRuntimeOf({}, { DENO_DEPLOYMENT_ID: "a1b2c3" })).toBe("deno_deploy");
     expect(edgeRuntimeOf({}, { DENO_DEPLOYMENT_ID: "" })).toBeUndefined();
+    expect(edgeRuntimeOf({}, inheritedEnv({ DENO_DEPLOYMENT_ID: "a1b2c3" }))).toBeUndefined();
+    expect(detectEdgeRuntime(inheritedEnv({ DENO_DEPLOYMENT_ID: "a1b2c3" }), {})).toBeUndefined();
     expect(edgeRuntimeOf(denoWith({ DENO_DEPLOYMENT_ID: "a1b2c3" }))).toBe("deno_deploy");
   });
 
@@ -200,6 +235,49 @@ describe("the edge runtime a program runs on", { tags: ["story:13-43", "story:11
       },
     };
     expect(edgeRuntimeOf(refusing)).toBeUndefined();
+  });
+
+  test("does not throw PermissionDenied when process.env refuses access, and still checks Deno.env", async () => {
+    const refusingEnv = permissionDeniedEnv();
+    expect(detectEdgeRuntime(undefined, { process: { env: refusingEnv } })).toBeUndefined();
+    expect(
+      detectEdgeRuntime(undefined, {
+        process: { env: refusingEnv },
+        Deno: { env: { get: (name) => (name === "DENO_DEPLOYMENT_ID" ? "dep-1" : undefined) } },
+      }),
+    ).toBe("deno_deploy");
+    expect(processEnvironment({ process: { env: refusingEnv } })).toEqual({});
+
+    const explicitRemoteErr = await rejectedBy(
+      openEngine(
+        TEST_PRODUCT,
+        { engine: { url: "not-a-valid-url", token: "tok" }, project: null },
+        undefined,
+        { process: { env: refusingEnv } },
+      ),
+    );
+    expect(explicitRemoteErr).toBeInstanceOf(SettingInvalidError);
+
+    const denoHandlerErr = await rejectedBy(
+      openEngine(
+        TEST_PRODUCT,
+        {
+          engine: { url: "ws://127.0.0.1:1", token: "tok" },
+          project: null,
+          extractors: { own: async () => ({ markdown: "", metadata: {}, text: "" }) },
+        },
+        undefined,
+        {
+          process: { env: refusingEnv },
+          Deno: { env: { get: (name) => (name === "DENO_DEPLOYMENT_ID" ? "dep-1" : undefined) } },
+        },
+      ),
+    );
+    expect(denoHandlerErr).toBeInstanceOf(EdgeHandlersUnsupportedError);
+    expect(denoHandlerErr).toMatchObject({
+      code: "edge_handlers_unsupported",
+      details: { handler_kind: "plugin", runtime: "deno_deploy", operation: "connect" },
+    });
   });
 
   test("honors an explicit empty env map without leaking Deno.env", () => {
@@ -263,9 +341,9 @@ describe(
                 names: collieOperationNames,
                 handlerKind: item.handlerKind,
                 handlers: `\`${item.option}\``,
+                ...(runtime.env === undefined ? {} : { env: runtime.env }),
               },
               runtime.globals,
-              runtime.env,
             ),
           );
 
@@ -291,20 +369,22 @@ describe(
       });
     }
 
-    for (const envCase of [
-      { id: "vercel_functions" as const, env: { VERCEL: "1" } },
-      { id: "deno_deploy" as const, env: { DENO_DEPLOYMENT_ID: "dep-1" } },
-    ]) {
-      test(`openEngine on ${envCase.id} refuses Plugin map, modelProviders, resolveSecret and Foxhound extra handlers before any message`, async () => {
+    for (const runtime of ALL_EDGE_RUNTIMES) {
+      test(`openEngine on ${runtime.id} refuses Plugin map, modelProviders, resolveSecret, fetchBackends and sinks before any message`, async () => {
         const remote = { url: "ws://127.0.0.1:1", token: "unused-token" };
 
         const pluginErr = await rejectedBy(
-          openEngine(TEST_PRODUCT, {
-            engine: remote,
-            env: envCase.env,
-            project: null,
-            extractors: { own: async () => ({ markdown: "", metadata: {}, text: "" }) },
-          }),
+          openEngine(
+            TEST_PRODUCT,
+            {
+              engine: remote,
+              env: runtime.env,
+              project: null,
+              extractors: { own: async () => ({ markdown: "", metadata: {}, text: "" }) },
+            },
+            undefined,
+            runtime.globals,
+          ),
         );
         expect(pluginErr).toBeInstanceOf(EdgeHandlersUnsupportedError);
         expect(pluginErr).toMatchObject({
@@ -312,19 +392,24 @@ describe(
           operation: "connect",
           message: expect.stringContaining("extractors"),
           fix: expect.stringContaining("Recipe"),
-          details: { handler_kind: "plugin", runtime: envCase.id, operation: "connect" },
-          typedDetails: { handlerKind: "plugin", runtime: envCase.id },
+          details: { handler_kind: "plugin", runtime: runtime.id, operation: "connect" },
+          typedDetails: { handlerKind: "plugin", runtime: runtime.id },
         });
 
         const modelErr = await rejectedBy(
-          openEngine(TEST_PRODUCT, {
-            engine: remote,
-            env: envCase.env,
-            project: null,
-            modelProviders: {
-              own: async () => ({ text: "" }),
+          openEngine(
+            TEST_PRODUCT,
+            {
+              engine: remote,
+              env: runtime.env,
+              project: null,
+              modelProviders: {
+                own: async () => ({ text: "" }),
+              },
             },
-          }),
+            undefined,
+            runtime.globals,
+          ),
         );
         expect(modelErr).toBeInstanceOf(EdgeHandlersUnsupportedError);
         expect(modelErr).toMatchObject({
@@ -332,17 +417,22 @@ describe(
           operation: "connect",
           message: expect.stringContaining("modelProviders"),
           fix: expect.stringContaining("Recipe"),
-          details: { handler_kind: "model_provider", runtime: envCase.id, operation: "connect" },
-          typedDetails: { handlerKind: "model_provider", runtime: envCase.id },
+          details: { handler_kind: "model_provider", runtime: runtime.id, operation: "connect" },
+          typedDetails: { handlerKind: "model_provider", runtime: runtime.id },
         });
 
         const secretErr = await rejectedBy(
-          openEngine(TEST_PRODUCT, {
-            engine: remote,
-            env: envCase.env,
-            project: null,
-            resolveSecret: async () => "value",
-          }),
+          openEngine(
+            TEST_PRODUCT,
+            {
+              engine: remote,
+              env: runtime.env,
+              project: null,
+              resolveSecret: async () => "value",
+            },
+            undefined,
+            runtime.globals,
+          ),
         );
         expect(secretErr).toBeInstanceOf(EdgeHandlersUnsupportedError);
         expect(secretErr).toMatchObject({
@@ -350,28 +440,92 @@ describe(
           operation: "connect",
           message: expect.stringContaining("resolveSecret"),
           fix: expect.stringContaining("Recipe"),
-          details: { handler_kind: "resolve_secret", runtime: envCase.id, operation: "connect" },
-          typedDetails: { handlerKind: "resolve_secret", runtime: envCase.id },
+          details: { handler_kind: "resolve_secret", runtime: runtime.id, operation: "connect" },
+          typedDetails: { handlerKind: "resolve_secret", runtime: runtime.id },
         });
 
-        const extra: ExtraHandlers = {
+        const fetchExtra: ExtraHandlers = {
           extraHandlers: { fetch: ["own"] },
-          extraOptions: ["fetchBackends"],
+          extraOptionNames: { fetch: "fetchBackends" },
         };
-        const extraErr = await rejectedBy(
-          openEngine(TEST_PRODUCT, { engine: remote, env: envCase.env, project: null }, extra),
+        const fetchErr = await rejectedBy(
+          openEngine(
+            TEST_PRODUCT,
+            { engine: remote, env: runtime.env, project: null },
+            fetchExtra,
+            runtime.globals,
+          ),
         );
-        expect(extraErr).toBeInstanceOf(EdgeHandlersUnsupportedError);
-        expect(extraErr).toMatchObject({
+        expect(fetchErr).toBeInstanceOf(EdgeHandlersUnsupportedError);
+        expect(fetchErr).toMatchObject({
           code: "edge_handlers_unsupported",
           operation: "connect",
           message: expect.stringContaining("fetchBackends"),
           fix: expect.stringContaining("Recipe"),
-          details: { handler_kind: "plugin", runtime: envCase.id, operation: "connect" },
-          typedDetails: { handlerKind: "plugin", runtime: envCase.id },
+          details: { handler_kind: "plugin", runtime: runtime.id, operation: "connect" },
+          typedDetails: { handlerKind: "plugin", runtime: runtime.id },
+        });
+
+        const sinkExtra: ExtraHandlers = {
+          extraHandlers: { fetch: [], sink: ["own"] },
+          extraOptionNames: { fetch: "fetchBackends", sink: "sinks" },
+        };
+        const sinkErr = await rejectedBy(
+          openEngine(
+            TEST_PRODUCT,
+            { engine: remote, env: runtime.env, project: null },
+            sinkExtra,
+            runtime.globals,
+          ),
+        );
+        expect(sinkErr).toBeInstanceOf(EdgeHandlersUnsupportedError);
+        expect(sinkErr).toMatchObject({
+          code: "edge_handlers_unsupported",
+          operation: "connect",
+          message: expect.stringContaining("sinks"),
+          fix: expect.stringContaining("Recipe"),
+          details: { handler_kind: "plugin", runtime: runtime.id, operation: "connect" },
+          typedDetails: { handlerKind: "plugin", runtime: runtime.id },
         });
       });
     }
+
+    test("honors an explicit held non-edge runtime: undefined without re-probing globals, while direct calls without runtime still read process.env", () => {
+      expect(
+        thrownBy(() =>
+          refuseHandlersOnEdge(
+            { ...CRAWL_START, runtime: undefined },
+            denoWith({ DENO_DEPLOYMENT_ID: "dep-1" }),
+          ),
+        ),
+      ).toBeUndefined();
+      expect(
+        thrownBy(() =>
+          refuseHandlersOnEdge(
+            { ...CRAWL_START, runtime: undefined },
+            { EdgeRuntime: "edge-runtime", process: { env: { VERCEL: "1" } } },
+          ),
+        ),
+      ).toBeUndefined();
+
+      const vercelRefused = thrownBy(() =>
+        refuseHandlersOnEdge(CRAWL_START, { process: { env: { VERCEL: "1" } } }),
+      );
+      expect(vercelRefused).toBeInstanceOf(EdgeHandlersUnsupportedError);
+      expect(vercelRefused).toMatchObject({
+        code: "edge_handlers_unsupported",
+        details: { handler_kind: "crawl_handler", runtime: "vercel_functions" },
+      });
+
+      const denoRefused = thrownBy(() =>
+        refuseHandlersOnEdge(CRAWL_START, { process: { env: { DENO_DEPLOYMENT_ID: "dep-1" } } }),
+      );
+      expect(denoRefused).toBeInstanceOf(EdgeHandlersUnsupportedError);
+      expect(denoRefused).toMatchObject({
+        code: "edge_handlers_unsupported",
+        details: { handler_kind: "crawl_handler", runtime: "deno_deploy" },
+      });
+    });
 
     test("passes on this Node process", async () => {
       expect(thrownBy(() => refuseHandlersOnEdge(CRAWL_START))).toBeUndefined();
@@ -426,8 +580,51 @@ describe(
           });
         }
 
+        const autoWithoutUrl = thrownBy(() =>
+          refuseLocalEngineOnEdge("auto", runtime.id, collieOperationNames),
+        );
+        expect(autoWithoutUrl).toBeInstanceOf(CapabilityUnavailableError);
+        expect(autoWithoutUrl).toMatchObject({
+          code: "capability_unavailable",
+          group: "unavailable",
+          retryable: false,
+          operation: "connect",
+          message: expect.stringMatching(new RegExp(`engine.*auto.*GOODFETCH_URL.*${runtime.id}`)),
+          details: {
+            key: "engine",
+            layer: "run",
+            kind: "auto",
+            runtime: runtime.id,
+          },
+          typedDetails: {
+            key: "engine",
+            layer: "run",
+            kind: "auto",
+          },
+        });
         expect(
-          thrownBy(() => refuseLocalEngineOnEdge("auto", runtime.id, collieOperationNames)),
+          thrownBy(() =>
+            refuseLocalEngineOnEdge("auto", runtime.id, collieOperationNames, {
+              GOODFETCH_URL: "",
+            }),
+          ),
+        ).toBeInstanceOf(CapabilityUnavailableError);
+        expect(
+          thrownBy(() =>
+            refuseLocalEngineOnEdge(
+              "auto",
+              runtime.id,
+              collieOperationNames,
+              inheritedEnv({ GOODFETCH_URL: "wss://daemon.example.com" }),
+            ),
+          ),
+        ).toBeInstanceOf(CapabilityUnavailableError);
+        expect(
+          thrownBy(() =>
+            refuseLocalEngineOnEdge("auto", runtime.id, collieOperationNames, {
+              GOODFETCH_URL: "wss://daemon.example.com",
+            }),
+          ),
         ).toBeUndefined();
         expect(
           thrownBy(() =>
@@ -441,29 +638,49 @@ describe(
       });
     }
 
-    for (const envCase of [
-      { id: "vercel_functions" as const, env: { VERCEL: "1" } },
-      { id: "deno_deploy" as const, env: { DENO_DEPLOYMENT_ID: "dep-1" } },
-    ]) {
-      test(`openEngine on ${envCase.id} fails with capability_unavailable for engine: attached and engine: daemon before touching the host`, async () => {
-        for (const choice of ["attached", "daemon"] as const) {
+    for (const runtime of ALL_EDGE_RUNTIMES) {
+      test(`openEngine on ${runtime.id} fails with capability_unavailable for attached, daemon, and auto/omitted without GOODFETCH_URL before touching the host`, async () => {
+        for (const choice of ["attached", "daemon", "auto", undefined] as const) {
+          const expectedKind = choice ?? "auto";
           const refused = await rejectedBy(
-            openEngine(TEST_PRODUCT, {
-              engine: choice,
-              env: envCase.env,
-              project: null,
-            }),
+            openEngine(
+              TEST_PRODUCT,
+              {
+                ...(choice === undefined ? {} : { engine: choice }),
+                env: runtime.env,
+                project: null,
+              },
+              undefined,
+              runtime.globals,
+            ),
           );
 
           expect(refused).toBeInstanceOf(CapabilityUnavailableError);
           expect(refused).toMatchObject({
             code: "capability_unavailable",
             operation: "connect",
-            message: expect.stringMatching(new RegExp(`engine.*${choice}.*${envCase.id}`)),
-            details: { key: "engine", layer: "run", kind: choice, runtime: envCase.id },
-            typedDetails: { key: "engine", layer: "run", kind: choice },
+            message: expect.stringMatching(new RegExp(`engine.*${expectedKind}.*${runtime.id}`)),
+            details: { key: "engine", layer: "run", kind: expectedKind, runtime: runtime.id },
+            typedDetails: { key: "engine", layer: "run", kind: expectedKind },
           });
         }
+
+        const withUrlErr = await rejectedBy(
+          openEngine(
+            TEST_PRODUCT,
+            {
+              env: { ...runtime.env, GOODFETCH_URL: "wss://daemon.example.com" },
+              project: null,
+            },
+            undefined,
+            runtime.globals,
+          ),
+        );
+        expect(withUrlErr).toBeInstanceOf(SettingInvalidError);
+        expect(withUrlErr).toMatchObject({
+          code: "setting_invalid",
+          details: { key: "GOODFETCH_TOKEN" },
+        });
       });
     }
   },

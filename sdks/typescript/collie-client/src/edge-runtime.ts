@@ -5,10 +5,10 @@
 // `resolveSecret`, a Hook in code, a lent page) has nowhere to run. A member
 // that takes such code refuses it here, before anything is sent, with
 // `edge_handlers_unsupported`; that code runs as a Recipe on the Daemon
-// instead. `engine: "attached"` and `engine: "daemon"` fail there with
-// `capability_unavailable`. The markers are read at `connect()` from globals
-// and the environment map, with no Node built-in, since an edge runtime has
-// none.
+// instead. `engine: "attached"`, `engine: "daemon"`, and `engine: "auto"`
+// without `GOODFETCH_URL` fail there with `capability_unavailable`. The markers
+// are read at `connect()` from globals and the environment map, with no Node
+// built-in, since an edge runtime has none.
 import type { EngineChoice } from "./engine-choice.ts";
 import { runtimeMessage, spelledOperation, type OperationNames } from "./goodfetch-error.ts";
 import { CapabilityUnavailableError, EdgeHandlersUnsupportedError } from "./generated/errors.ts";
@@ -35,18 +35,54 @@ export interface EdgeGlobals {
   readonly navigator?: { readonly userAgent?: unknown } | undefined;
   readonly EdgeRuntime?: unknown;
   readonly Deno?: { readonly env?: { readonly get?: (name: string) => unknown } } | undefined;
+  readonly process?:
+    | { readonly env?: Readonly<Record<string, string | undefined>> | undefined }
+    | undefined;
 }
 
 /** Whether `value` is a non-empty string. */
-function nonEmpty(value: unknown): value is string {
+function isNonEmpty(value: unknown): value is string {
   return typeof value === "string" && value !== "";
+}
+
+/** Whether `VERCEL` enables Vercel Functions (`"1"` or `"true"`, never `""`, `"0"`, or `"false"`). */
+function isVercelEnabled(value: unknown): boolean {
+  return value === "1" || (typeof value === "string" && value.toLowerCase() === "true");
+}
+
+/** Own property `key` of `env`, never prototype-inherited keys. */
+function ownEnvValue(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  key: string,
+): string | undefined {
+  if (env === undefined) {
+    return undefined;
+  }
+  return Object.hasOwn(env, key) ? env[key] : undefined;
+}
+
+/**
+ * Reads a single own variable from `globals.process.env`, returning
+ * `undefined` when absent or reading it is refused (such as Deno without
+ * `--allow-env`). Never enumerates `process.env`.
+ */
+function safeProcessEnvVar(globals: EdgeGlobals, key: string): string | undefined {
+  try {
+    return ownEnvValue(globals.process?.env, key);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * The edge runtime `globals` and `env` belong to, or `undefined` off one:
- * workerd's user agent, Vercel's `EdgeRuntime` global, `VERCEL` in the
- * environment map (covering Vercel Functions on Node.js too), or Deno Deploy's
- * `DENO_DEPLOYMENT_ID` in the environment map or `Deno.env`.
+ * workerd's user agent, Vercel's non-empty `EdgeRuntime` global, an enabled
+ * `VERCEL` in the environment (covering Vercel Functions on Node.js too), or
+ * Deno Deploy's `DENO_DEPLOYMENT_ID` in the environment or `Deno.env`.
+ *
+ * When `env` is explicitly passed (ADR 0062), environment markers are read from
+ * `env` alone; when omitted, `VERCEL` and `DENO_DEPLOYMENT_ID` are read safely
+ * from `globals.process.env` and `globals.Deno.env`.
  */
 export function edgeRuntimeOf(
   globals: EdgeGlobals,
@@ -55,16 +91,25 @@ export function edgeRuntimeOf(
   if (globals.navigator?.userAgent === "Cloudflare-Workers") {
     return "cloudflare_workers";
   }
-  if (typeof globals.EdgeRuntime === "string") {
+  if (isNonEmpty(globals.EdgeRuntime)) {
     return "vercel_edge";
   }
-  if (nonEmpty(env?.["VERCEL"])) {
+  if (env !== undefined) {
+    if (isVercelEnabled(ownEnvValue(env, "VERCEL"))) {
+      return "vercel_functions";
+    }
+    if (isNonEmpty(ownEnvValue(env, "DENO_DEPLOYMENT_ID"))) {
+      return "deno_deploy";
+    }
+    return undefined;
+  }
+  if (isVercelEnabled(safeProcessEnvVar(globals, "VERCEL"))) {
     return "vercel_functions";
   }
-  if (nonEmpty(env?.["DENO_DEPLOYMENT_ID"])) {
+  if (isNonEmpty(safeProcessEnvVar(globals, "DENO_DEPLOYMENT_ID"))) {
     return "deno_deploy";
   }
-  if (env === undefined && denoDeploymentId(globals) !== undefined) {
+  if (denoDeploymentId(globals) !== undefined) {
     return "deno_deploy";
   }
   return undefined;
@@ -73,41 +118,21 @@ export function edgeRuntimeOf(
 /**
  * Detects the edge runtime at `connect()` (ADR 0049): when `env` is explicitly
  * passed (ADR 0062), reads environment markers from `env` alone; when omitted,
- * reads `process.env` (when present) and falls back to `Deno.env`.
+ * reads `VERCEL` and `DENO_DEPLOYMENT_ID` safely from `globals.process.env`
+ * and falls back to `globals.Deno.env`.
  */
 export function detectEdgeRuntime(
   env?: Readonly<Record<string, string>>,
   globals: EdgeGlobals = globalThis,
 ): EdgeRuntime | undefined {
-  if (env !== undefined) {
-    return edgeRuntimeOf(globals, env);
-  }
-  const fromProcess = edgeRuntimeOf(globals, safeProcessEnv());
-  if (fromProcess !== undefined) {
-    return fromProcess;
-  }
-  return denoDeploymentId(globals) === undefined ? undefined : "deno_deploy";
-}
-
-/** `process.env` as a string map when `process` exists, else an empty map. */
-function safeProcessEnv(): Readonly<Record<string, string>> {
-  if (typeof process === "undefined" || process.env === undefined) {
-    return {};
-  }
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) {
-      result[key] = value;
-    }
-  }
-  return result;
+  return edgeRuntimeOf(globals, env);
 }
 
 /** Deno Deploy's deployment ID, or `undefined` outside Deploy or where Deno refuses to read the environment. */
 function denoDeploymentId(globals: EdgeGlobals): string | undefined {
   try {
     const id = globals.Deno?.env?.get?.("DENO_DEPLOYMENT_ID");
-    return nonEmpty(id) ? id : undefined;
+    return isNonEmpty(id) ? id : undefined;
   } catch {
     return undefined;
   }
@@ -123,8 +148,10 @@ export interface HandlersCall {
   readonly handlerKind: EdgeHandlerKind;
   /** The option or handlers in the caller's spelling (ADR 0099), such as `` `extractors` `` or "the crawl's handlers". */
   readonly handlers: string;
-  /** The edge runtime detected at `connect()` and held on the Connection; falls back to `edgeRuntimeOf(globals, env)` when omitted. */
+  /** The edge runtime detected at `connect()` and held on the Connection; when the property is present (including `undefined`), its verdict is honored without re-probing `globals` or `env`. */
   readonly runtime?: EdgeRuntime | undefined;
+  /** Explicit environment map for direct detection when `runtime` is omitted (ADR 0062). */
+  readonly env?: Readonly<Record<string, string>> | undefined;
 }
 
 /**
@@ -132,12 +159,9 @@ export interface HandlersCall {
  * Connection) or `globals`/`env` belong to an edge runtime, before the member
  * sends anything; passes anywhere else.
  */
-export function refuseHandlersOnEdge(
-  { operation, names, handlerKind, handlers, runtime: held }: HandlersCall,
-  globals: EdgeGlobals = globalThis,
-  env?: Readonly<Record<string, string>>,
-): void {
-  const runtime = held ?? edgeRuntimeOf(globals, env);
+export function refuseHandlersOnEdge(input: HandlersCall, globals: EdgeGlobals = globalThis): void {
+  const { operation, names, handlerKind, handlers } = input;
+  const runtime = "runtime" in input ? input.runtime : edgeRuntimeOf(globals, input.env);
   if (runtime === undefined) {
     return;
   }
@@ -156,19 +180,38 @@ export function refuseHandlersOnEdge(
 
 /**
  * Fails with `capability_unavailable` when `choice` asks for a local engine
- * (`attached` or `daemon`) on an edge or serverless runtime (ADRs 0049, 0083).
+ * (`attached`, `daemon`, or `auto` without `GOODFETCH_URL`) on an edge or
+ * serverless runtime (ADRs 0049, 0083).
  */
 export function refuseLocalEngineOnEdge(
   choice: EngineChoice,
   runtime: EdgeRuntime,
   names: OperationNames,
+  env?: Readonly<Record<string, string>>,
 ): void {
-  if (choice !== "attached" && choice !== "daemon") {
+  if (typeof choice === "object") {
     return;
+  }
+  let subject: string;
+  switch (choice) {
+    case "auto":
+      if (isNonEmpty(ownEnvValue(env, "GOODFETCH_URL"))) {
+        return;
+      }
+      subject = `engine: "auto" without GOODFETCH_URL`;
+      break;
+    case "attached":
+    case "daemon":
+      subject = `engine: "${choice}"`;
+      break;
+    default: {
+      const unknown: never = choice;
+      return unknown;
+    }
   }
   throw new CapabilityUnavailableError(
     runtimeMessage(
-      `engine: "${choice}" is not available on ${RUNTIME_NAMES[runtime]} (${runtime}), which holds no local engine executable and cannot reach a local Daemon`,
+      `${subject} is not available on ${RUNTIME_NAMES[runtime]} (${runtime}), which holds no local engine executable and cannot reach a local Daemon`,
       { operation: spelledOperation(names, "connect"), fix: LOCAL_ENGINE_FIX },
     ),
     {

@@ -22,6 +22,7 @@ import {
   detectEdgeRuntime,
   refuseHandlersOnEdge,
   refuseLocalEngineOnEdge,
+  type EdgeGlobals,
   type EdgeRuntime,
 } from "./edge-runtime.ts";
 import {
@@ -271,21 +272,22 @@ export function locateEngine<S>(
 export interface ExtraHandlers {
   readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
   readonly extraServed?: Readonly<Record<string, Served>> | undefined;
-  /** The caller-spelled `connect()` option names for any populated `extraHandlers`, e.g. `fetchBackends` or `sinks`. */
-  readonly extraOptions?: readonly string[] | undefined;
+  /** Caller-spelled `connect()` option name keyed by handler kind in `extraHandlers`, e.g. `{ fetch: "fetchBackends", sink: "sinks" }`. */
+  readonly extraOptionNames?: Readonly<Record<string, string>> | undefined;
 }
 
 export async function openEngine<S>(
   product: ProductPackage<S>,
   options: ConnectOptions<S>,
   extra?: ExtraHandlers,
+  globals: EdgeGlobals = globalThis,
 ): Promise<ClientConnection> {
   options.signal?.throwIfAborted();
-  const env = options.env ?? processEnvironment();
-  const edgeRuntime = detectEdgeRuntime(options.env, globalThis);
+  const env = options.env ?? processEnvironment(globals);
+  const edgeRuntime = detectEdgeRuntime(options.env, globals);
   const choice = options.engine ?? "auto";
   if (edgeRuntime !== undefined) {
-    refuseLocalEngineOnEdge(choice, edgeRuntime, product.operationNames);
+    refuseLocalEngineOnEdge(choice, edgeRuntime, product.operationNames, env);
   }
   // Read before an engine starts, so a refused option leaves none behind.
   const own = opening(product, options, extra, edgeRuntime);
@@ -674,17 +676,24 @@ function firstExtraHandlerOption(extra: ExtraHandlers | undefined): string | und
   if (populated === undefined) {
     return undefined;
   }
-  return extra.extraOptions?.[0] ?? populated[0];
+  const [kind] = populated;
+  const optionNames = extra.extraOptionNames;
+  return optionNames !== undefined && Object.hasOwn(optionNames, kind) ? optionNames[kind] : kind;
 }
 
-/** The process's own environment, its unset entries left out. */
-export function processEnvironment(): Record<string, string> {
-  if (typeof process === "undefined" || process.env === undefined) {
+/** The process's own environment, its unset entries left out; empty when absent or unreadable (such as Deno without `--allow-env`). */
+export function processEnvironment(globals: EdgeGlobals = globalThis): Record<string, string> {
+  try {
+    const processEnv = globals.process?.env;
+    if (processEnv === undefined) {
+      return {};
+    }
+    return Object.fromEntries(
+      Object.entries(processEnv).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
+    );
+  } catch {
     return {};
   }
-  return Object.fromEntries(
-    Object.entries(process.env).filter(
-      (entry): entry is [string, string] => entry[1] !== undefined,
-    ),
-  );
 }

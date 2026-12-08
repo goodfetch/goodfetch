@@ -77,7 +77,7 @@ export type SinkHandler = (delivery: SinkDelivery, options: CallOptions) => Prom
 export interface FoxhoundExtraHandlers {
   readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
   readonly extraServed?: Readonly<Record<string, Served>> | undefined;
-  readonly extraOptions?: readonly string[] | undefined;
+  readonly extraOptionNames?: Readonly<Record<string, string>> | undefined;
 }
 
 /**
@@ -90,14 +90,14 @@ export function foxhoundExtraHandlers(options: {
 }): FoxhoundExtraHandlers {
   const extraHandlers: Record<string, string[]> = {};
   const extraServed: Record<string, Served> = {};
-  const extraOptions: string[] = [];
+  const extraOptionNames: Record<string, string> = {};
 
   if (options.fetchBackends !== undefined) {
     const names = Object.keys(options.fetchBackends);
     if (names.length > 0) {
       extraHandlers["fetch"] = names;
       extraServed["fetch.request"] = serveFetchBackends(options.fetchBackends);
-      extraOptions.push("fetchBackends");
+      extraOptionNames["fetch"] = "fetchBackends";
     }
   }
 
@@ -108,14 +108,14 @@ export function foxhoundExtraHandlers(options: {
       extraServed["sink.probe"] = serveSinkProbe(options.sinks);
       extraServed["sink.deliver"] = serveSinkDeliver(options.sinks);
       extraServed["sink.finish"] = serveSinkFinish(options.sinks);
-      extraOptions.push("sinks");
+      extraOptionNames["sink"] = "sinks";
     }
   }
 
   return {
     extraHandlers: Object.keys(extraHandlers).length > 0 ? extraHandlers : undefined,
     extraServed: Object.keys(extraServed).length > 0 ? extraServed : undefined,
-    extraOptions: extraOptions.length > 0 ? extraOptions : undefined,
+    extraOptionNames: Object.keys(extraOptionNames).length > 0 ? extraOptionNames : undefined,
   };
 }
 

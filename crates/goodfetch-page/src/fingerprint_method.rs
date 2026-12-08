@@ -44,8 +44,7 @@ use std::sync::Arc;
 use goodfetch_engine::CallError;
 use goodfetch_engine::audit::Origin;
 use goodfetch_identity_profile::{
-    BrowserVersion, Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, generate,
-    refresh_version_fields,
+    Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, generate,
 };
 use goodfetch_protocol::audit::{Actor, FINGERPRINT_METHOD_CHOSEN};
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -620,12 +619,7 @@ pub(crate) fn children(plan: Option<&FingerprintPlan>, page: &CdpPage) -> OnChil
 /// the drawn version when `product` names none it can read.
 fn shown_at(identity: &IdentityProfile, product: Option<&str>) -> Emulated {
     let mut identity = identity.clone();
-    if let Some(version) = product
-        .and_then(|product| product.split_once('/'))
-        .and_then(|(_, version)| BrowserVersion::parse(version))
-    {
-        refresh_version_fields(&mut identity, version);
-    }
+    crate::identity_binding::refresh_profile_for_browser(&mut identity, product);
     shown(&identity)
 }
 

@@ -274,3 +274,210 @@ fn cli_identity_commands_round_trip_and_refuse_clear_text_under_json() {
     let del_doc: Value = serde_json::from_str(deleted.stdout.trim()).unwrap();
     assert_eq!(del_doc["deleted"], true);
 }
+
+/// Saving a Session opened through a hosted Proxy provider (`oxylabs`) keeps
+/// its sticky exit across later Runs, and reusing it under a contradicting
+/// country, Access mode, or direct egress is refused with
+/// `saved_identity_mismatch` (`ProgramError`, not retryable) whose details
+/// name what it was saved with and what was asked (ADR 0035; ticket #1042).
+///
+/// Covers: story:8-52, story:8-54, operation:session.save_identity, error:saved_identity_mismatch
+#[cfg(unix)]
+#[test]
+fn saved_identity_keeps_sticky_proxy_exit_and_refuses_contradicting_proxy() {
+    use goodfetch_protocol::catalog::ErrorGroup;
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let password = proving_ground
+        .description()
+        .fixtures
+        .proxy_credentials
+        .password;
+    let config = crate::proxy::adapter_configuration(&proving_ground, "oxylabs");
+    env.user_configuration(&config);
+
+    // Run 1: open a Session through `oxylabs` (US, residential), visit the
+    // Proving ground, and save as `sticky-portal`.
+    let mut settings1 = serde_json::Map::new();
+    settings1.insert(
+        "proxy".to_owned(),
+        json!({ "provider": "oxylabs", "kind": "residential", "country": "US" }),
+    );
+    let mut engine1 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "sticky-save-1",
+        &settings1,
+        |cmd| {
+            cmd.env(crate::proxy::PASSWORD_VARIABLE, &password);
+        },
+    );
+    let s1 = session_of(&engine1.ask(2, "run.new_session", &json!({ "run_id": "sticky-save-1" })));
+    let p1 = page_in(&mut engine1, 3, &s1);
+    crate::proxy::visit_marked(
+        &mut engine1,
+        &proving_ground,
+        4,
+        &json!(p1.page_id.0),
+        "sticky-save-1",
+    );
+    let saved = engine1.ask(
+        5,
+        "session.save_identity",
+        &json!({ "session_id": s1, "name": "sticky-portal" }),
+    );
+    assert_eq!(saved["result"]["name"], "sticky-portal", "{saved}");
+    let _ = engine1.ask(6, "run.finish", &json!({ "run_id": "sticky-save-1" }));
+    assert!(engine1.finish().1);
+
+    // Run 2: reuse `sticky-portal` with matching `oxylabs` (US, residential) ->
+    // Proving ground forward proxy observes the EXACT same sticky session & exit!
+    let mut settings2 = serde_json::Map::new();
+    settings2.insert(
+        "proxy".to_owned(),
+        json!({ "provider": "oxylabs", "kind": "residential", "country": "US" }),
+    );
+    settings2.insert(
+        "session".to_owned(),
+        json!({ "source": { "kind": "saved_identity", "name": "sticky-portal" } }),
+    );
+    let mut engine2 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "sticky-reuse-2",
+        &settings2,
+        |cmd| {
+            cmd.env(crate::proxy::PASSWORD_VARIABLE, &password);
+        },
+    );
+    let s2 = session_of(&engine2.ask(2, "run.new_session", &json!({ "run_id": "sticky-reuse-2" })));
+    let p2 = page_in(&mut engine2, 3, &s2);
+    crate::proxy::visit_marked(
+        &mut engine2,
+        &proving_ground,
+        4,
+        &json!(p2.page_id.0),
+        "sticky-reuse-2",
+    );
+    let _ = engine2.ask(5, "run.finish", &json!({ "run_id": "sticky-reuse-2" }));
+    assert!(engine2.finish().1);
+
+    let first_relays = crate::proxy::sticky_relays(&proving_ground, "mark=sticky-save-1");
+    let second_relays = crate::proxy::sticky_relays(&proving_ground, "mark=sticky-reuse-2");
+    assert!(
+        !first_relays.is_empty(),
+        "Run 1 did not relay through proxy"
+    );
+    assert!(
+        !second_relays.is_empty(),
+        "Run 2 did not relay through proxy"
+    );
+    assert_eq!(
+        first_relays[0].0["session"], second_relays[0].0["session"],
+        "reused Saved identity must keep the exact sticky session token: first={first_relays:?} second={second_relays:?}"
+    );
+    assert_eq!(
+        first_relays[0].1, second_relays[0].1,
+        "reused Saved identity must keep the same sticky exit: first={first_relays:?} second={second_relays:?}"
+    );
+
+    // Run 3: contradicting country (DE vs saved US) -> saved_identity_mismatch (ProgramError).
+    let mut settings3 = serde_json::Map::new();
+    settings3.insert(
+        "proxy".to_owned(),
+        json!({ "provider": "oxylabs", "kind": "residential", "country": "DE" }),
+    );
+    settings3.insert(
+        "session".to_owned(),
+        json!({ "source": { "kind": "saved_identity", "name": "sticky-portal" } }),
+    );
+    let mut engine3 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "sticky-mismatch-de",
+        &settings3,
+        |cmd| {
+            cmd.env(crate::proxy::PASSWORD_VARIABLE, &password);
+        },
+    );
+    let country_err = engine3.ask(
+        2,
+        "run.new_session",
+        &json!({ "run_id": "sticky-mismatch-de" }),
+    );
+    assert_eq!(
+        country_err["error"]["code"],
+        ErrorGroup::Program.json_rpc_class(),
+        "{country_err}"
+    );
+    assert_eq!(
+        country_err["error"]["data"]["code"], "saved_identity_mismatch",
+        "{country_err}"
+    );
+    assert_eq!(
+        country_err["error"]["data"]["retryable"], false,
+        "{country_err}"
+    );
+    assert_eq!(
+        country_err["error"]["data"]["field"], "proxy",
+        "{country_err}"
+    );
+    assert!(
+        country_err["error"]["data"]["expected"]
+            .as_str()
+            .is_some_and(|s| s.contains("provider=oxylabs") && s.contains("country=US")),
+        "{country_err}"
+    );
+    assert!(
+        country_err["error"]["data"]["actual"]
+            .as_str()
+            .is_some_and(|s| s.contains("provider=oxylabs") && s.contains("country=DE")),
+        "{country_err}"
+    );
+    let _ = engine3.ask(3, "run.finish", &json!({ "run_id": "sticky-mismatch-de" }));
+    assert!(engine3.finish().1);
+
+    // Run 4: direct egress (no proxy) when saved with oxylabs -> saved_identity_mismatch.
+    let mut settings4 = serde_json::Map::new();
+    settings4.insert(
+        "session".to_owned(),
+        json!({ "source": { "kind": "saved_identity", "name": "sticky-portal" } }),
+    );
+    let mut engine4 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "sticky-mismatch-direct",
+        &settings4,
+        |_| {},
+    );
+    let direct_err = engine4.ask(
+        2,
+        "run.new_session",
+        &json!({ "run_id": "sticky-mismatch-direct" }),
+    );
+    assert_eq!(
+        direct_err["error"]["code"],
+        ErrorGroup::Program.json_rpc_class(),
+        "{direct_err}"
+    );
+    assert_eq!(
+        direct_err["error"]["data"]["code"], "saved_identity_mismatch",
+        "{direct_err}"
+    );
+    assert_eq!(
+        direct_err["error"]["data"]["actual"], "direct",
+        "{direct_err}"
+    );
+    let _ = engine4.ask(
+        3,
+        "run.finish",
+        &json!({ "run_id": "sticky-mismatch-direct" }),
+    );
+    assert!(engine4.finish().1);
+}

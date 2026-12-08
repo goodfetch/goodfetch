@@ -1857,15 +1857,15 @@ class SampleRefusedError(RefusedError):
         super().__init__(message, code="sample_refused", group="refused", retryable=False, **fields)
 
 
-class SavedIdentityMismatchError(RefusedError):
-    """The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with."""
+class SavedIdentityMismatchError(ProgramError):
+    """The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with and what was asked."""
 
     typed_details: SavedIdentityMismatchDetails | None
     """The code's details, typed; `None` when they lack a field the model requires, as those of an error a program builds without details do."""
 
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
-        super().__init__(message, code="saved_identity_mismatch", group="refused", retryable=False, **fields)
+        super().__init__(message, code="saved_identity_mismatch", group="program", retryable=False, **fields)
         self.typed_details = details_of(SavedIdentityMismatchDetails, self.details)
 
 

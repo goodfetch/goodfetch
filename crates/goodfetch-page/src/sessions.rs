@@ -318,6 +318,14 @@ fn once_lock_opt(value: Option<String>) -> std::sync::OnceLock<String> {
     cell
 }
 
+fn once_lock_flag(set: bool) -> std::sync::OnceLock<()> {
+    let cell = std::sync::OnceLock::new();
+    if set {
+        let _ = cell.set(());
+    }
+    cell
+}
+
 fn borrowed_browser_key(target: &BorrowedTarget) -> Option<String> {
     if let Some(dir) = &target.running_browser_key {
         return Some(format!("running_browser:{}", dir.display()));
@@ -451,6 +459,10 @@ struct Session {
     access_mode: crate::access_mode::AccessMode,
     /// The Identity profile seed this Session uses (ADR 0035).
     identity_seed: IdentitySeed,
+    /// The `stealth.identity.*` narrowing that drew this Session's Identity
+    /// profile, kept so saving and reusing the Saved identity regenerates the
+    /// exact same profile (ADR 0035; #1042).
+    identity_narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
     /// Effective User-Agent recorded on `save_identity`, when known.
     effective_user_agent: Option<String>,
     /// Effective BCP 47 locale for this Session (recorded on `save_identity`).
@@ -1533,7 +1545,11 @@ impl Sessions {
             Some(saved) => saved.identity_seed,
             None => IdentitySeed(run.entropy.fork().await.next_u64()),
         };
-        let fingerprint = fingerprint_of(&run, &settings, &identity, seed, context).await?;
+        let saved_narrowing = opened
+            .saved_identity()
+            .and_then(|s| s.identity_narrowing.as_ref());
+        let (fingerprint, identity_narrowing) =
+            fingerprint_of(&run, &settings, &identity, seed, saved_narrowing, context).await?;
         let borrowed = opened.borrowed();
         let carried = opened.carried();
         no_local_address_on(&run, &settings, source_of(borrowed))?;
@@ -1548,7 +1564,18 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, &run)?;
         let human_input = human_input_of(&human_cell, &run, &identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((&run, &owner), &settings, context, position, None).await?;
+        let saved_proxy = opened
+            .saved_identity()
+            .and_then(|s| s.proxy_binding.as_ref());
+        let proxy = open_proxy(
+            (&run, &owner),
+            &settings,
+            context,
+            position,
+            None,
+            saved_proxy,
+        )
+        .await?;
         no_proxy_under(borrowed, proxy.as_deref())?;
         if let Some(saved) = opened.saved_identity() {
             let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
@@ -1671,11 +1698,12 @@ impl Sessions {
                 browser_family,
                 access_mode: identity.mode,
                 identity_seed: seed,
+                identity_narrowing,
                 effective_user_agent,
                 effective_locale,
                 effective_timezone,
                 machine_binding,
-                was_lent: std::sync::OnceLock::new(),
+                was_lent: once_lock_flag(opened.saved_identity().is_some_and(|s| s.was_lent)),
                 external_driver: std::sync::OnceLock::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
@@ -1691,6 +1719,16 @@ impl Sessions {
             self.watch_session(session.clone(), &open);
             (session, life, open)
         };
+        if let Some(saved) = opened.saved_identity() {
+            crate::identity_binding::record_reuse_provenance(
+                &run,
+                &session,
+                &saved.name,
+                &saved.access_mode,
+                saved.was_lent,
+            )
+            .await;
+        }
         if borrowed.is_some_and(|target| !target.cdp_url.exclusive) {
             let guard = run
                 .send_window
@@ -1951,7 +1989,11 @@ impl Sessions {
             Some(saved) => saved.identity_seed,
             None => IdentitySeed(run.entropy.fork().await.next_u64()),
         };
-        let fingerprint = fingerprint_of(run, own, identity, seed, context).await?;
+        let saved_narrowing = source
+            .saved_identity()
+            .and_then(|s| s.identity_narrowing.as_ref());
+        let (fingerprint, identity_narrowing) =
+            fingerprint_of(run, own, identity, seed, saved_narrowing, context).await?;
         let gpc = GpcPlan::of_presented(
             own,
             run.identity.settings().map(RunSettings::resolved),
@@ -1961,7 +2003,18 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, run)?;
         let human_input = human_input_of(&human_cell, run, identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((run, &owner), own, context, position, opener.proxy_kind()).await?;
+        let saved_proxy = source
+            .saved_identity()
+            .and_then(|s| s.proxy_binding.as_ref());
+        let proxy = open_proxy(
+            (run, &owner),
+            own,
+            context,
+            position,
+            opener.proxy_kind(),
+            saved_proxy,
+        )
+        .await?;
         no_proxy_under(borrowed, proxy.as_deref())?;
         if let Some(saved) = source.saved_identity() {
             let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
@@ -2114,11 +2167,12 @@ impl Sessions {
                 browser_family: BrowserFamily::Chromium,
                 access_mode: identity.mode,
                 identity_seed: seed,
+                identity_narrowing,
                 effective_user_agent,
                 effective_locale,
                 effective_timezone,
                 machine_binding,
-                was_lent: std::sync::OnceLock::new(),
+                was_lent: once_lock_flag(source.saved_identity().is_some_and(|s| s.was_lent)),
                 external_driver: {
                     let lock = std::sync::OnceLock::new();
                     if let Some(guard) = borrowed_external_driver {
@@ -2142,6 +2196,16 @@ impl Sessions {
         };
         if let Some(fingerprint) = &held.fingerprint {
             fingerprint.chosen(run, &session).await;
+        }
+        if let Some(saved) = source.saved_identity() {
+            crate::identity_binding::record_reuse_provenance(
+                run,
+                &session,
+                &saved.name,
+                &saved.access_mode,
+                saved.was_lent,
+            )
+            .await;
         }
         warn_gpc(run, &session, gpc).await;
         warn_import(run, &session, source, &self.pins).await;
@@ -2413,6 +2477,7 @@ impl Sessions {
                 browser_family: BrowserFamily::Chromium,
                 access_mode: crate::access_mode::AccessMode::Standard,
                 identity_seed: IdentitySeed(0),
+                identity_narrowing: None,
                 effective_user_agent: None,
                 effective_locale: None,
                 effective_timezone: None,
@@ -2634,6 +2699,7 @@ impl Sessions {
                     locale: open.effective_locale.clone(),
                     timezone_id: open.effective_timezone.clone(),
                     proxy_binding,
+                    identity_narrowing: open.identity_narrowing.clone(),
                     machine_binding: open.machine_binding.clone(),
                     preserve_existing_machine_binding: true,
                     was_lent,
@@ -4024,11 +4090,13 @@ fn encode_recorded_source(
 ) -> Option<String> {
     let opened = &resolved.opened;
     let saved_identity_name = opened.saved_identity().map(|s| s.name.as_str());
+    let saved_was_lent = opened.saved_identity().is_some_and(|s| s.was_lent);
     let has_non_default_presented =
         resolved.presented_browser != crate::consent::gpc::PresentedBrowser::Chrome;
     if opened.borrowed().is_none()
         && machine_binding.is_none()
         && saved_identity_name.is_none()
+        && !saved_was_lent
         && !has_non_default_presented
         && own_source.is_none()
     {
@@ -4061,6 +4129,9 @@ fn encode_recorded_source(
     }
     if let Some(name) = saved_identity_name {
         obj.insert("saved_identity_name".to_owned(), json!(name));
+    }
+    if saved_was_lent {
+        obj.insert("was_lent".to_owned(), json!(true));
     }
     if has_non_default_presented {
         obj.insert(
@@ -4363,6 +4434,7 @@ async fn open_proxy(
     context: &CallContext,
     position: u32,
     proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+    saved_proxy: Option<&goodfetch_protocol::session_export::SavedProxyBinding>,
 ) -> Result<Option<Arc<SessionProxy>>, CallError> {
     let Some(settings) = run.identity.settings() else {
         return match own.keys().next() {
@@ -4385,9 +4457,10 @@ async fn open_proxy(
             .beneath(own)
             .map_err(|error| settings_error(&error, context))?
     };
+    let configured_provider = resolved.get::<Option<&str>>(&PROXY_PROVIDER);
     // A Proxy provider's price must be in the currency of each currency
     // Limit on `proxy_bytes` that holds the Run (ADR 0101).
-    let currencies = if resolved.get::<Option<&str>>(&PROXY_PROVIDER).is_none() {
+    let currencies = if configured_provider.is_none() {
         Vec::new()
     } else {
         runs::usage(&run.charging, &run.state)
@@ -4400,11 +4473,14 @@ async fn open_proxy(
             .collect()
     };
     let session = session_id(run.identity.id(), position);
+    let sticky_session =
+        crate::identity_binding::sticky_session_for(saved_proxy, configured_provider);
     let opening = Opening {
         session: &session,
         ordinal: u64::from(position),
         currencies: &currencies,
         proxy_kind,
+        sticky_session,
     };
     Ok(
         SessionProxy::open(&resolved, &proxy_run(run, tasks), &opening)
@@ -4430,6 +4506,7 @@ struct ReopenedSource {
     machine_binding: Option<String>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
     saved_identity_name: Option<String>,
+    was_lent: bool,
     #[expect(
         clippy::option_option,
         reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
@@ -4444,6 +4521,7 @@ impl Default for ReopenedSource {
             machine_binding: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
             saved_identity_name: None,
+            was_lent: false,
             own_source: None,
         }
     }
@@ -4503,6 +4581,8 @@ fn recorded_source(
         presented_browser: Option<String>,
         #[serde(default)]
         saved_identity_name: Option<String>,
+        #[serde(default)]
+        was_lent: bool,
         #[expect(
             clippy::option_option,
             reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
@@ -4541,6 +4621,7 @@ fn recorded_source(
         machine_binding: recorded.machine_binding,
         presented_browser,
         saved_identity_name: recorded.saved_identity_name,
+        was_lent: recorded.was_lent,
         own_source: recorded
             .own_source
             .map(|inner| inner.map(|source| source.redacted())),
@@ -4836,11 +4917,12 @@ async fn reopened_session(
         browser_family: BrowserFamily::Chromium,
         access_mode,
         identity_seed: seed,
+        identity_narrowing: None,
         effective_user_agent,
         effective_locale,
         effective_timezone,
         machine_binding: reopened_source.machine_binding,
-        was_lent: std::sync::OnceLock::new(),
+        was_lent: once_lock_flag(reopened_source.was_lent),
         external_driver: std::sync::OnceLock::new(),
         accepted_consent: Arc::new(Mutex::new(
             crate::consent_walls::ConsentAcceptedState::default(),
@@ -4986,22 +5068,36 @@ async fn fingerprint_of(
     own: &Values,
     plan: &SessionIdentityPlan,
     seed: IdentitySeed,
+    saved_narrowing: Option<&goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
     context: &CallContext,
-) -> Result<Option<FingerprintPlan>, CallError> {
-    let identity = match plan.narrowing() {
-        Some(narrowing) => run
-            .identity
-            .owner()
-            .blocking(move || narrowing.identity(seed))
-            .await
-            .map_err(|error| {
-                let settings =
-                    SessionSettings::new(own, run.identity.settings().map(RunSettings::resolved));
-                Refusal::outside_population(&settings, &error).call_error(context)
-            })?,
-        None => None,
+) -> Result<
+    (
+        Option<FingerprintPlan>,
+        Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+    ),
+    CallError,
+> {
+    let (identity, effective_narrowing) = match plan.narrowing() {
+        Some(narrowing) => {
+            let narrowing = narrowing.with_saved_fallback(saved_narrowing);
+            let effective = narrowing.to_saved_narrowing();
+            let identity = run
+                .identity
+                .owner()
+                .blocking(move || narrowing.identity(seed))
+                .await
+                .map_err(|error| {
+                    let settings = SessionSettings::new(
+                        own,
+                        run.identity.settings().map(RunSettings::resolved),
+                    );
+                    Refusal::outside_population(&settings, &error).call_error(context)
+                })?;
+            (identity, effective)
+        }
+        None => (None, saved_narrowing.cloned()),
     };
-    Ok(FingerprintPlan::of(plan, identity))
+    Ok((FingerprintPlan::of(plan, identity), effective_narrowing))
 }
 
 /// Builds a [`RequestSigner`] for `run` from `plan`, resolving its Secret
@@ -5759,7 +5855,7 @@ async fn reopened_egress(
             no_certificate_exception_on(run, settings, Source::Borrowed, source_kind).err();
         return (None, None, failed);
     }
-    let proxy = match open_proxy((run, tasks), settings, context, position, None).await {
+    let proxy = match open_proxy((run, tasks), settings, context, position, None, None).await {
         Ok(proxy) => proxy,
         Err(error) => return (None, None, Some(error)),
     };
@@ -5855,7 +5951,7 @@ async fn reopened_identity(
     let (identity, emulation) = session_plans(settings, &run.identity, None, context)?;
     let identified = identity.mode == crate::access_mode::AccessMode::Identified;
     let signing = open_signing(run, identity.signing.as_ref(), context).await?;
-    let fingerprint = fingerprint_of(run, settings, &identity, seed, context).await?;
+    let (fingerprint, _) = fingerprint_of(run, settings, &identity, seed, None, context).await?;
     let human_input = human_input_of(human_cell, run, &identity, context).await;
     Ok(ReopenedIdentity {
         signing,

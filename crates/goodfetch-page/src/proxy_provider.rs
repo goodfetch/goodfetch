@@ -139,6 +139,8 @@ fn account(
 struct Sticky<'a> {
     /// The Session's ID, which names its sticky session.
     session: &'a str,
+    /// Pre-computed sticky token reused from a Saved identity (ADR 0035; #1042).
+    reused_token: Option<&'a str>,
     /// Its proxy kind.
     kind: ProxyKind,
     /// Its exit's country, if one was asked for.
@@ -146,6 +148,16 @@ struct Sticky<'a> {
     /// Its sticky lifetime in the provider's spelling, if the exit can
     /// change.
     lifetime: Option<String>,
+}
+
+impl Sticky<'_> {
+    /// The 16-hex-char sticky session token for hosted provider usernames:
+    /// reuses the Saved identity's token verbatim when present, otherwise
+    /// hashes the Session ID.
+    fn token(&self) -> String {
+        self.reused_token
+            .map_or_else(|| sticky_session(self.session), str::to_owned)
+    }
 }
 
 /// A Proxy provider's two primitives (ADR 0129), beside its offer.
@@ -182,6 +194,9 @@ pub(crate) struct Chosen {
     pub(crate) country: Option<CountryCode>,
     /// The username the Session gives it.
     pub(crate) username: Option<String>,
+    /// The sticky session token for hosted providers (stored in Saved identity
+    /// proxy bindings so later runs keep the same sticky exit, ADR 0035).
+    pub(crate) sticky_session: Option<String>,
     /// How long its exit stays the same; none when it never changes.
     pub(crate) lifetime: Option<Duration>,
 }
@@ -344,10 +359,28 @@ impl ProxyDriver {
     /// # Errors
     ///
     /// A [`Refusal`] when the provider does not offer what is asked.
+    #[cfg(test)]
     pub(crate) fn choose(
         &self,
         wanted: &Wanted,
         session: &str,
+        ordinal: u64,
+    ) -> Result<Chosen, Refusal> {
+        self.choose_with_sticky(wanted, session, None, ordinal)
+    }
+
+    /// The proxy of the Session `session`, the `ordinal`-th of its Run, as
+    /// `wanted` asks, optionally reusing `reused_sticky` from a Saved identity
+    /// so a hosted provider keeps the same sticky exit (ADR 0035; #1042).
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`] when the provider does not offer what is asked.
+    pub(crate) fn choose_with_sticky(
+        &self,
+        wanted: &Wanted,
+        session: &str,
+        reused_sticky: Option<&str>,
         ordinal: u64,
     ) -> Result<Chosen, Refusal> {
         let offer = self.provider.offer();
@@ -411,12 +444,15 @@ impl ProxyDriver {
                 .sticky_lifetime
                 .map_or(longest, |asked| asked.min(longest))
         });
-        let username = self.provider.username(&Sticky {
+        let sticky = Sticky {
             session,
+            reused_token: reused_sticky,
             kind,
             country: wanted.country.as_ref(),
             lifetime: lifetime.map(|lifetime| self.provider.format_lifetime(lifetime)),
-        });
+        };
+        let username = self.provider.username(&sticky);
+        let sticky_session = self.is_hosted().then(|| sticky.token());
         let country = wanted
             .country
             .clone()
@@ -429,6 +465,7 @@ impl ProxyDriver {
             kind,
             country,
             username,
+            sticky_session,
             lifetime,
         })
     }

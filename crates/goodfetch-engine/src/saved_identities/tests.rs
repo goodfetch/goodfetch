@@ -42,6 +42,7 @@ fn sample_identity(name: &str, cookie: &str) -> NewSavedIdentity {
         locale: Some("fr-FR".to_owned()),
         timezone_id: Some("Europe/Paris".to_owned()),
         proxy_binding: None,
+        identity_narrowing: None,
         machine_binding: None,
         preserve_existing_machine_binding: true,
         was_lent: false,
@@ -769,6 +770,113 @@ async fn deleting_saved_identity_stays_retryable_when_response_cache_clear_fails
         cache.lookup(&part, &request, now).await,
         Lookup::Miss
     ));
+}
+
+#[tokio::test]
+async fn seed_and_proxy_binding_are_encrypted_on_disk_and_redacted_in_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    );
+    let seed: u64 = 0x5eed_cafe_1234_5678;
+    let sticky_canary = "a1b2c3d4e5f60718";
+    let proxy_host_canary = "secret-sticky-proxy.internal:8888";
+    let ua_canary = "Mozilla/5.0 SecretCanaryUA/145.0.0.0";
+    let mut identity = sample_identity("stealth-acct", "cookie-canary-secret");
+    identity.access_mode = "stealth".to_owned();
+    identity.identity_seed = seed;
+    identity.user_agent = Some(ua_canary.to_owned());
+    identity.proxy_binding = Some(SavedProxyBinding {
+        server: Some(format!("http://{proxy_host_canary}")),
+        provider: Some("oxylabs".to_owned()),
+        country: Some("FR".to_owned()),
+        kind: Some(ProxyKind::Residential),
+        sticky_session: Some(sticky_canary.to_owned()),
+    });
+
+    // Debug formatting must never leak the seed or proxy binding.
+    let debug_text = format!("{identity:?}");
+    assert!(
+        !debug_text.contains(&seed.to_string()),
+        "seed leaked in Debug: {debug_text}"
+    );
+    assert!(
+        !debug_text.contains(sticky_canary),
+        "sticky token leaked in Debug: {debug_text}"
+    );
+    assert!(
+        !debug_text.contains(proxy_host_canary),
+        "proxy server leaked in Debug: {debug_text}"
+    );
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let info = store
+        .save(
+            identity,
+            "secretfile:run-state-key".to_owned(),
+            kek("binding-kek"),
+            now,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(info.proxy_bound);
+
+    // Neither seed (LE/BE bytes, decimal, hex) nor proxy binding nor UA may
+    // appear in plaintext anywhere under Goodfetch home.
+    let seed_dec = seed.to_string();
+    let seed_hex = format!("{seed:x}");
+    let little_endian_seed = seed.to_le_bytes();
+    let big_endian_seed = seed.to_be_bytes();
+    for entry in walk(dir.path()) {
+        let bytes = std::fs::read(&entry).unwrap();
+        for (label, needle) in [
+            ("seed_le", little_endian_seed.as_slice()),
+            ("seed_be", big_endian_seed.as_slice()),
+            ("seed_dec", seed_dec.as_bytes()),
+            ("seed_hex", seed_hex.as_bytes()),
+            ("sticky_session", sticky_canary.as_bytes()),
+            ("proxy_host", proxy_host_canary.as_bytes()),
+            ("user_agent", ua_canary.as_bytes()),
+        ] {
+            assert!(
+                !bytes.windows(needle.len()).any(|window| window == needle),
+                "{label} leaked in plaintext into {}",
+                entry.display()
+            );
+        }
+    }
+
+    // Decryption recovers exact seed, proxy binding, sticky session, and UA.
+    let (sealed, _) = store
+        .load_sealed("stealth-acct".to_owned(), now, None, false)
+        .await
+        .unwrap();
+    let sealed = sealed.unwrap();
+    assert!(matches!(
+        sealed.clone().open(&kek("wrong-kek")),
+        Err(KeyError::DoesNotOpen)
+    ));
+    let loaded = sealed.open(&kek("binding-kek")).unwrap();
+    assert_eq!(loaded.identity_seed, seed);
+    assert_eq!(loaded.user_agent.as_deref(), Some(ua_canary));
+    assert_eq!(
+        loaded.proxy_binding,
+        Some(SavedProxyBinding {
+            server: Some(format!("http://{proxy_host_canary}")),
+            provider: Some("oxylabs".to_owned()),
+            country: Some("FR".to_owned()),
+            kind: Some(ProxyKind::Residential),
+            sticky_session: Some(sticky_canary.to_owned()),
+        })
+    );
 }
 
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {

@@ -2447,13 +2447,13 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with.",
+      "description": "The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with and what was asked.",
       "details": {
         "$ref": "#/$defs/SavedIdentityMismatchDetails"
       },
       "exit_code": null,
-      "group": "refused",
-      "json_rpc_class": -32002,
+      "group": "program",
+      "json_rpc_class": -32001,
       "name": "saved_identity_mismatch",
       "product": "collie",
       "retryable": false

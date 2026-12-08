@@ -162,6 +162,9 @@ pub(crate) struct Opening<'a> {
     /// A proxy kind override from a crawl's Session pool (spec #600),
     /// taking precedence over `proxy.kind` when set.
     pub(crate) proxy_kind: Option<ProxyKind>,
+    /// A sticky-session token reused from a Saved identity's proxy binding
+    /// when opening through the same hosted provider (ADR 0035; #1042).
+    pub(crate) sticky_session: Option<&'a str>,
 }
 
 /// One proxy kind offered by a Run's configured Proxy provider, with
@@ -584,7 +587,12 @@ impl SessionProxy {
             ask.kind = Some(kind);
         }
         let chosen = driver
-            .choose(&ask, &opening.session.0, opening.ordinal)
+            .choose_with_sticky(
+                &ask,
+                &opening.session.0,
+                opening.sticky_session,
+                opening.ordinal,
+            )
             .map_err(|refusal| refused(settings, &refusal))?;
         let currencies: Vec<&str> = opening.currencies.iter().map(String::as_str).collect();
         let price = priced(driver.name(), &currencies, configuration.price.as_ref())
@@ -813,7 +821,7 @@ impl SessionProxy {
                     .as_ref()
                     .map(|code| code.as_str().to_owned()),
                 kind: Some(provided.chosen.kind),
-                sticky_session: None,
+                sticky_session: provided.chosen.sticky_session.clone(),
             },
             None => goodfetch_protocol::session_export::SavedProxyBinding {
                 server: Some(self.server.to_string()),

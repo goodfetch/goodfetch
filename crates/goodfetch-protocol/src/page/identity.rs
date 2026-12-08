@@ -340,8 +340,8 @@ pub const SAVED_IDENTITY_NOT_FOUND: ErrorCodeDefinition = ErrorCodeDefinition {
 /// `saved_identity_mismatch`.
 pub const SAVED_IDENTITY_MISMATCH: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "saved_identity_mismatch",
-    description: "The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with.",
-    group: ErrorGroup::Refused,
+    description: "The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with and what was asked.",
+    group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,
     arrived_in: ARRIVED_IN,

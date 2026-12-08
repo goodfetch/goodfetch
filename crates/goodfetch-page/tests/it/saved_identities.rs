@@ -35,16 +35,23 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::transport::{self, Network};
+use goodfetch_page::Launcher;
+use goodfetch_protocol::catalog::ErrorGroup;
 use goodfetch_protocol::home::AUDIT_LOG;
 use goodfetch_recording_gate::RecordingGate;
-use goodfetch_test_support::{Canaries, Output, ProvingGround, SecretKind, TestEnv, browser_cache};
+use goodfetch_test_support::{
+    Canaries, CertifiedFakeCdp, CertifiedFakeCdpWs, Output, ProvingGround, SecretKind, TestEnv,
+    browser_cache,
+};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
 use crate::handler_page::{
     RealRpcClient, dependencies, proving_ground_settings, real_collie_engine,
 };
+use crate::session_counts::session::{dependencies as fake_dependencies, engine as fake_engine};
 
 const FAKE_EXPORT_PASSPHRASE: &str = "gf-fake-export-passphrase-0001";
 
@@ -235,13 +242,24 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
                 .ask("run.new_session", &json!({ "run_id": "mismatch-mode-run" }))
                 .await;
             assert_eq!(
+                mode_err["error"]["code"],
+                ErrorGroup::Program.json_rpc_class(),
+                "{mode_err}"
+            );
+            assert_eq!(
                 mode_err["error"]["data"]["code"], "saved_identity_mismatch",
                 "{mode_err}"
             );
+            assert_eq!(mode_err["error"]["data"]["retryable"], false, "{mode_err}");
             assert_eq!(
                 mode_err["error"]["data"]["field"], "access_mode",
                 "{mode_err}"
             );
+            assert_eq!(
+                mode_err["error"]["data"]["expected"], "standard",
+                "{mode_err}"
+            );
+            assert_eq!(mode_err["error"]["data"]["actual"], "stealth", "{mode_err}");
             client
                 .call("run.finish", &json!({ "run_id": "mismatch-mode-run" }))
                 .await;
@@ -266,10 +284,23 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
                 )
                 .await;
             assert_eq!(
+                proxy_err["error"]["code"],
+                ErrorGroup::Program.json_rpc_class(),
+                "{proxy_err}"
+            );
+            assert_eq!(
                 proxy_err["error"]["data"]["code"], "saved_identity_mismatch",
                 "{proxy_err}"
             );
+            assert_eq!(
+                proxy_err["error"]["data"]["retryable"], false,
+                "{proxy_err}"
+            );
             assert_eq!(proxy_err["error"]["data"]["field"], "proxy", "{proxy_err}");
+            assert_eq!(
+                proxy_err["error"]["data"]["expected"], "direct",
+                "{proxy_err}"
+            );
             client
                 .call("run.finish", &json!({ "run_id": "mismatch-proxy-run" }))
                 .await;
@@ -463,4 +494,532 @@ fn identity_import_export_and_person_only_storage_state() {
         );
         ended2.unwrap();
     });
+}
+
+fn emulation_snapshot(fake: &CertifiedFakeCdpWs) -> (Value, Value, Value) {
+    let cmds = fake.received();
+    let ua = cmds
+        .iter()
+        .find(|c| c.method == "Emulation.setUserAgentOverride")
+        .expect("Emulation.setUserAgentOverride sent")
+        .params
+        .clone();
+    let metrics = cmds
+        .iter()
+        .find(|c| c.method == "Emulation.setDeviceMetricsOverride")
+        .expect("Emulation.setDeviceMetricsOverride sent")
+        .params
+        .clone();
+    let cores = cmds
+        .iter()
+        .find(|c| c.method == "Emulation.setHardwareConcurrencyOverride")
+        .expect("Emulation.setHardwareConcurrencyOverride sent")
+        .params
+        .clone();
+    (ua, metrics, cores)
+}
+
+fn run_dir(home: &Path, run_id: &str) -> std::path::PathBuf {
+    goodfetch_engine::home::Home::new(home.to_path_buf())
+        .runs(&goodfetch_protocol::connection::ProductVersion::parse("0.0.0").unwrap())
+        .join(run_id)
+}
+
+fn read_run_identity_seed(home: &Path, run_id: &str) -> u64 {
+    let run_db = run_dir(home, run_id).join("run.sqlite");
+    let conn = Connection::open(run_db).unwrap();
+    let seed_i64: i64 = conn
+        .query_row(
+            "SELECT identity_seed FROM page_sessions ORDER BY position LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    u64::from_le_bytes(seed_i64.to_le_bytes())
+}
+
+fn read_provenance(home: &Path, run_id: &str) -> Vec<Value> {
+    let path = run_dir(home, run_id).join("trace").join("provenance.jsonl");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn audit_entries(home: &Path) -> Vec<Value> {
+    let conn = Connection::open(home.join(AUDIT_LOG)).unwrap();
+    let mut stmt = conn.prepare("SELECT entry FROM entries").unwrap();
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|raw| serde_json::from_str(&raw.unwrap()).unwrap())
+        .collect()
+}
+
+/// Saving a `stealth` Session keeps its Identity profile seed (and narrowing)
+/// encrypted on disk: reusing on the same browser major regenerates the exact
+/// same Identity profile; reusing after the browser moves to a new major
+/// refreshes ONLY the version fields (`userAgent`, client hints brands and
+/// full version) while keeping screen, platform, hardwareConcurrency and
+/// non-version hints unchanged; contradicting Access mode is refused with
+/// `saved_identity_mismatch` (`ProgramError`, not retryable); and the seed
+/// never appears in `saved-identities.sqlite`, Run reports, Provenance, or the
+/// Audit log.
+///
+/// Covers: story:8-52, story:8-53, story:8-54, error:saved_identity_mismatch
+#[test]
+fn stealth_saved_identity_regenerates_profile_refreshes_new_major_and_hides_seed() {
+    let env = TestEnv::new();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+
+    // Run 1: open stealth (basic, headless: true) Session on Chrome/145.0.7632.10
+    // with `stealth.identity.brand: ["edge"]`, open a page, and save identity.
+    let fake_145_a =
+        CertifiedFakeCdpWs::start(CertifiedFakeCdp::new().with_product("Chrome/145.0.7632.10"))
+            .unwrap();
+    let report_1 = rt.block_on(async {
+        let eng = fake_engine(
+            Metrics::none(),
+            Launcher::cdp_endpoint(fake_145_a.url(), None),
+        );
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": "stealth-save-145",
+                        "settings": {
+                            "browser": { "access_mode": "stealth", "headless": false },
+                            "stealth": {
+                                "fingerprint_method": "basic",
+                                "human_input": false,
+                                "identity": { "brand": ["edge"] }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            let s1 = client
+                .call("run.new_session", &json!({ "run_id": "stealth-save-145" }))
+                .await;
+            let s1_id = s1["session_id"].as_str().unwrap().to_owned();
+            let _ = client
+                .call("session.new_page", &json!({ "session_id": s1_id }))
+                .await;
+            let saved = client
+                .call(
+                    "session.save_identity",
+                    &json!({ "session_id": s1_id, "name": "stealth-portal" }),
+                )
+                .await;
+            assert_eq!(saved["name"], "stealth-portal");
+            let report = client
+                .call("run.finish", &json!({ "run_id": "stealth-save-145" }))
+                .await;
+            client.close().await;
+            report
+        };
+        let (ended, report) = tokio::join!(
+            eng.run_attached(Network::InMemory(network), fake_dependencies(env.home())),
+            driver
+        );
+        ended.unwrap();
+        report
+    });
+    let (ua_145_a, metrics_145_a, cores_145_a) = emulation_snapshot(&fake_145_a);
+    fake_145_a.shutdown();
+    assert!(
+        ua_145_a["userAgent"]
+            .as_str()
+            .is_some_and(|ua| ua.contains("Chrome/145.0.0.0") && ua.contains("Edg/145.0.0.0")),
+        "expected Edge/145 UA on Run 1: {ua_145_a}"
+    );
+
+    // Run 2: reuse on the same major (145) WITHOUT repeating `stealth.identity.brand` ->
+    // regenerates the EXACT same Identity profile!
+    let fake_145_b =
+        CertifiedFakeCdpWs::start(CertifiedFakeCdp::new().with_product("Chrome/145.0.7632.10"))
+            .unwrap();
+    let report_2 = rt.block_on(async {
+        let eng = fake_engine(Metrics::none(), Launcher::cdp_endpoint(fake_145_b.url(), None));
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": "stealth-reuse-145",
+                        "settings": {
+                            "browser": { "access_mode": "stealth", "headless": false },
+                            "stealth": { "fingerprint_method": "basic", "human_input": false },
+                            "session": { "source": { "kind": "saved_identity", "name": "stealth-portal" } }
+                        }
+                    }),
+                )
+                .await;
+            let s2 = client
+                .call("run.new_session", &json!({ "run_id": "stealth-reuse-145" }))
+                .await;
+            let s2_id = s2["session_id"].as_str().unwrap().to_owned();
+            let _ = client
+                .call("session.new_page", &json!({ "session_id": s2_id }))
+                .await;
+            let report = client
+                .call("run.finish", &json!({ "run_id": "stealth-reuse-145" }))
+                .await;
+            client.close().await;
+            report
+        };
+        let (ended, report) = tokio::join!(
+            eng.run_attached(Network::InMemory(network), fake_dependencies(env.home())),
+            driver
+        );
+        ended.unwrap();
+        report
+    });
+    let (ua_145_b, metrics_145_b, cores_145_b) = emulation_snapshot(&fake_145_b);
+    fake_145_b.shutdown();
+    assert_eq!(
+        ua_145_b, ua_145_a,
+        "same major must regenerate exact UA & hints"
+    );
+    assert_eq!(
+        metrics_145_b, metrics_145_a,
+        "same major must regenerate exact screen"
+    );
+    assert_eq!(
+        cores_145_b, cores_145_a,
+        "same major must regenerate exact cores"
+    );
+
+    // Run 3: browser moves to a new major (156) -> ONLY version fields refresh;
+    // every other Identity profile value stays fixed. Also verify contradicting
+    // `standard` Access mode is refused with `saved_identity_mismatch` (`ProgramError`).
+    let fake_156 =
+        CertifiedFakeCdpWs::start(CertifiedFakeCdp::new().with_product("Chrome/156.0.8078.4"))
+            .unwrap();
+    let report_3 = rt.block_on(async {
+        let eng = fake_engine(Metrics::none(), Launcher::cdp_endpoint(fake_156.url(), None));
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": "stealth-reuse-156",
+                        "settings": {
+                            "browser": { "access_mode": "stealth", "headless": false },
+                            "stealth": { "fingerprint_method": "basic", "human_input": false },
+                            "session": { "source": { "kind": "saved_identity", "name": "stealth-portal" } }
+                        }
+                    }),
+                )
+                .await;
+            let s3 = client
+                .call("run.new_session", &json!({ "run_id": "stealth-reuse-156" }))
+                .await;
+            let s3_id = s3["session_id"].as_str().unwrap().to_owned();
+            let _ = client
+                .call("session.new_page", &json!({ "session_id": s3_id }))
+                .await;
+            let report = client
+                .call("run.finish", &json!({ "run_id": "stealth-reuse-156" }))
+                .await;
+
+            // Contradicting Access mode (`standard` vs saved `stealth`) -> ProgramError.
+            client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": "stealth-mismatch-standard",
+                        "settings": {
+                            "browser": { "access_mode": "standard" },
+                            "session": { "source": { "kind": "saved_identity", "name": "stealth-portal" } }
+                        }
+                    }),
+                )
+                .await;
+            let mismatch = client
+                .ask(
+                    "run.new_session",
+                    &json!({ "run_id": "stealth-mismatch-standard" }),
+                )
+                .await;
+            assert_eq!(
+                mismatch["error"]["code"],
+                ErrorGroup::Program.json_rpc_class(),
+                "{mismatch}"
+            );
+            assert_eq!(
+                mismatch["error"]["data"]["code"], "saved_identity_mismatch",
+                "{mismatch}"
+            );
+            assert_eq!(mismatch["error"]["data"]["retryable"], false, "{mismatch}");
+            assert_eq!(
+                mismatch["error"]["data"]["field"], "access_mode",
+                "{mismatch}"
+            );
+            assert_eq!(
+                mismatch["error"]["data"]["expected"], "stealth",
+                "{mismatch}"
+            );
+            assert_eq!(
+                mismatch["error"]["data"]["actual"], "standard",
+                "{mismatch}"
+            );
+            let _ = client
+                .call(
+                    "run.finish",
+                    &json!({ "run_id": "stealth-mismatch-standard" }),
+                )
+                .await;
+
+            client.close().await;
+            report
+        };
+        let (ended, report) = tokio::join!(
+            eng.run_attached(Network::InMemory(network), fake_dependencies(env.home())),
+            driver
+        );
+        ended.unwrap();
+        report
+    });
+    let (ua_156, metrics_156, cores_156) = emulation_snapshot(&fake_156);
+    fake_156.shutdown();
+
+    // Version fields updated to 156:
+    let ua_156_str = ua_156["userAgent"].as_str().unwrap();
+    assert!(
+        ua_156_str.contains("Chrome/156.0.0.0") && ua_156_str.contains("Edg/156.0.0.0"),
+        "expected refreshed major 156 UA: {ua_156}"
+    );
+    assert!(!ua_156_str.contains("145.0.0.0"));
+    assert_eq!(
+        ua_156["userAgentMetadata"]["fullVersion"], "156.0.8078.4",
+        "{ua_156}"
+    );
+    assert_ne!(
+        ua_156["userAgentMetadata"]["brands"],
+        ua_145_a["userAgentMetadata"]["brands"]
+    );
+    assert_ne!(
+        ua_156["userAgentMetadata"]["fullVersionList"],
+        ua_145_a["userAgentMetadata"]["fullVersionList"]
+    );
+    // Every other value stayed identical:
+    assert_eq!(ua_156["platform"], ua_145_a["platform"]);
+    assert_eq!(ua_156["acceptLanguage"], ua_145_a["acceptLanguage"]);
+    for key in [
+        "mobile",
+        "platform",
+        "platformVersion",
+        "architecture",
+        "bitness",
+        "model",
+    ] {
+        assert_eq!(
+            ua_156["userAgentMetadata"][key], ua_145_a["userAgentMetadata"][key],
+            "non-version client hint `{key}` must stay unchanged"
+        );
+    }
+    assert_eq!(metrics_156, metrics_145_a, "screen must stay unchanged");
+    assert_eq!(
+        cores_156, cores_145_a,
+        "hardwareConcurrency must stay unchanged"
+    );
+
+    // Secret canary: the Saved identity's seed must NOT appear in
+    // saved-identities.sqlite (LE/BE/dec/hex), Run reports, Provenance, or Audit log.
+    let seed = read_run_identity_seed(env.home(), "stealth-save-145");
+    assert_eq!(
+        read_run_identity_seed(env.home(), "stealth-reuse-145"),
+        seed,
+        "reused Session must keep the exact saved seed"
+    );
+    assert_eq!(
+        read_run_identity_seed(env.home(), "stealth-reuse-156"),
+        seed,
+        "new-major reused Session must keep the exact saved seed"
+    );
+    let seed_dec = seed.to_string();
+    let seed_hex = format!("{seed:x}");
+    let little_endian_seed = seed.to_le_bytes();
+    let big_endian_seed = seed.to_be_bytes();
+
+    let store_path = goodfetch_engine::home::Home::new(env.home().to_path_buf())
+        .saved_identities(&goodfetch_protocol::connection::ProductVersion::parse("0.0.0").unwrap());
+    let store_bytes = std::fs::read(&store_path).unwrap();
+    for (label, needle) in [
+        ("seed_le", little_endian_seed.as_slice()),
+        ("seed_be", big_endian_seed.as_slice()),
+        ("seed_dec", seed_dec.as_bytes()),
+        ("seed_hex", seed_hex.as_bytes()),
+    ] {
+        assert!(
+            !store_bytes.windows(needle.len()).any(|w| w == needle),
+            "{label} leaked in plaintext into {}",
+            store_path.display()
+        );
+    }
+    for (label, text) in [
+        ("report_1", report_1.to_string()),
+        ("report_2", report_2.to_string()),
+        ("report_3", report_3.to_string()),
+        (
+            "audit",
+            serde_json::to_string(&audit_entries(env.home())).unwrap(),
+        ),
+        (
+            "provenance_1",
+            serde_json::to_string(&read_provenance(env.home(), "stealth-save-145")).unwrap(),
+        ),
+        (
+            "provenance_2",
+            serde_json::to_string(&read_provenance(env.home(), "stealth-reuse-145")).unwrap(),
+        ),
+        (
+            "provenance_3",
+            serde_json::to_string(&read_provenance(env.home(), "stealth-reuse-156")).unwrap(),
+        ),
+    ] {
+        assert!(
+            !text.contains(&seed_dec) && !text.contains(&seed_hex),
+            "identity seed leaked into {label}: {text}"
+        );
+    }
+}
+
+/// Saving a Session while a library is attached to it as a Lent page records
+/// `was_lent: true` in its Saved identity; the next run reads `was_lent: true`
+/// into its Audit log and Run trace Provenance and preserves `was_lent: true`
+/// if re-saved without another lend (ADR 0089).
+///
+/// Covers: story:8-57, operation:page.lend, operation:session.save_identity, operation:identity.list
+#[test]
+fn lent_page_saved_identity_records_and_propagates_was_lent_to_next_run() {
+    let env = TestEnv::new();
+    let fake = CertifiedFakeCdpWs::start_factory(|_| (CertifiedFakeCdp::new(), None)).unwrap();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+
+    rt.block_on(async {
+        let eng = fake_engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+
+            // Run 1: open Session + page, lend the page, and save while attached!
+            client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": "lent-save-1",
+                        "settings": { "browser": { "headless": false } }
+                    }),
+                )
+                .await;
+            let s1 = client
+                .call(
+                    "run.new_session",
+                    &json!({ "run_id": "lent-save-1" }),
+                )
+                .await;
+            let s1_id = s1["session_id"].as_str().unwrap().to_owned();
+            let p1 = client
+                .call("session.new_page", &json!({ "session_id": s1_id }))
+                .await;
+            let p1_id = p1["page_id"].as_str().unwrap().to_owned();
+            let lent = client
+                .call("page.lend", &json!({ "page_id": p1_id }))
+                .await;
+            assert!(lent["url"].is_string(), "{lent}");
+
+            // Save while the Lent page endpoint is active (Session in Lent state).
+            let saved = client
+                .call(
+                    "session.save_identity",
+                    &json!({ "session_id": s1_id, "name": "lent-portal" }),
+                )
+                .await;
+            assert_eq!(saved["name"], "lent-portal");
+            let listed = client.call("identity.list", &json!({})).await;
+            assert_eq!(listed["identities"][0]["name"], "lent-portal");
+            assert_eq!(listed["identities"][0]["was_lent"], true, "{listed}");
+            let _ = client
+                .call("run.finish", &json!({ "run_id": "lent-save-1" }))
+                .await;
+
+            // Run 2: reuse the Saved identity -> next run reads `was_lent: true`
+            // and preserves it on re-save without lending again.
+            client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": "lent-reuse-2",
+                        "settings": {
+                            "browser": { "headless": false },
+                            "session": { "source": { "kind": "saved_identity", "name": "lent-portal" } }
+                        }
+                    }),
+                )
+                .await;
+            let s2 = client
+                .call("run.new_session", &json!({ "run_id": "lent-reuse-2" }))
+                .await;
+            let s2_id = s2["session_id"].as_str().unwrap().to_owned();
+            let _ = client
+                .call(
+                    "session.save_identity",
+                    &json!({ "session_id": s2_id, "name": "lent-portal" }),
+                )
+                .await;
+            let listed_after_resave = client.call("identity.list", &json!({})).await;
+            assert_eq!(
+                listed_after_resave["identities"][0]["was_lent"], true,
+                "re-saving a previously lent identity must preserve was_lent: {listed_after_resave}"
+            );
+            let _ = client
+                .call("run.finish", &json!({ "run_id": "lent-reuse-2" }))
+                .await;
+
+            client.close().await;
+        };
+        let (ended, ()) = tokio::join!(
+            eng.run_attached(Network::InMemory(network), fake_dependencies(env.home())),
+            driver
+        );
+        ended.unwrap();
+    });
+    fake.shutdown();
+
+    // Run 2's Provenance and Audit log both recorded `was_lent: true` on reuse!
+    let prov = read_provenance(env.home(), "lent-reuse-2");
+    assert!(
+        prov.iter().any(|entry| {
+            entry["action"] == "saved_identity_reused"
+                && entry["name"] == "lent-portal"
+                && entry["was_lent"] == true
+        }),
+        "expected Run 2 Provenance to record saved_identity_reused with was_lent=true: {prov:?}"
+    );
+    let audits = audit_entries(env.home());
+    assert!(
+        audits.iter().any(|entry| {
+            entry["kind"] == "saved_identity_reused"
+                && entry["details"]["name"] == "lent-portal"
+                && entry["details"]["was_lent"] == true
+        }),
+        "expected Audit log to record saved_identity_reused with was_lent=true: {audits:?}"
+    );
 }

@@ -788,6 +788,39 @@ impl SessionIdentityPlan {
 }
 
 impl Narrowing {
+    /// Captures any non-empty `stealth.identity.*` narrowing lists so a Saved
+    /// identity can regenerate the exact same Identity profile on reuse without
+    /// requiring the caller to repeat them (ADR 0035; ticket #1042).
+    pub(crate) fn to_saved_narrowing(
+        &self,
+    ) -> Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing> {
+        let narrowing = goodfetch_engine::saved_identities::SavedIdentityNarrowing {
+            os: self.os.clone(),
+            device: self.device.clone(),
+            brand: self.brand.clone(),
+        };
+        (!narrowing.is_empty()).then_some(narrowing)
+    }
+
+    /// Fills empty `stealth.identity.*` narrowing lists from a Saved
+    /// identity's persisted narrowing so reusing its seed regenerates the
+    /// exact same Identity profile (ADR 0035; ticket #1042).
+    pub(crate) fn with_saved_fallback(
+        mut self,
+        saved: Option<&goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+    ) -> Self {
+        if let Some(saved) = saved
+            && self.os.is_empty()
+            && self.device.is_empty()
+            && self.brand.is_empty()
+        {
+            self.os.clone_from(&saved.os);
+            self.device.clone_from(&saved.device);
+            self.brand.clone_from(&saved.brand);
+        }
+        self
+    }
+
     /// The Identity profile drawn from this narrowing with `seed`, before
     /// any proxy exit gives it its facts (#997): none when the Session
     /// generates none, once its values are checked against the population

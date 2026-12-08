@@ -54,19 +54,19 @@ pub(super) async fn click(
     landed(turn).await
 }
 
-/// Scrolls the viewport by `delta` using human-like wheel notches.
+/// Scrolls the viewport by `delta` using human-like wheel notches anchored at
+/// `anchor` in main-viewport CSS pixels.
 pub(super) async fn scroll(
     turn: &Turn,
     input: &PageHumanInput,
     delta: (f64, f64),
-    viewport: Viewport,
+    anchor: (f64, f64),
     (clock, end): (&Clock, tokio::time::Instant),
 ) -> Result<(), CallError> {
     let budget = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
     let notches = input.wheel(delta, budget).await;
-    let anchor = (viewport.width / 2.0, viewport.height / 2.0);
     for notch in notches {
         pace(clock, end, notch.after).await;
         turn.pointer_wheel(anchor, notch.delta).await?;

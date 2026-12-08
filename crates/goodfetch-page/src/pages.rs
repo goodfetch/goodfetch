@@ -519,10 +519,11 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                         world,
                     )?;
                     pages
-                        .evaluate(
-                            &params.locator.page_id,
+                        .evaluate_locator(
+                            &params.locator,
+                            &params.function,
+                            params.arg.as_ref(),
                             &prepared,
-                            (Injection::EvaluateAll, LOCATOR_EVALUATE_ALL.name),
                             &context,
                         )
                         .await
@@ -2878,6 +2879,68 @@ impl Pages {
         )
     }
 
+    /// Runs `prepared` for `locator.evaluate_all`: in the main frame when
+    /// `locator.frames` is empty, or in the resolved child frame when
+    /// frame-scoped (ADR 0085).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = LOCATOR_EVALUATE_ALL.name, run_id = tracing::field::Empty))]
+    async fn evaluate_locator(
+        &self,
+        locator: &Locator,
+        function: &str,
+        arg: Option<&Value>,
+        prepared: &page_functions::Prepared,
+        context: &CallContext,
+    ) -> Result<Evaluated, CallError> {
+        let operation = LOCATOR_EVALUATE_ALL.name;
+        if locator.frames.is_empty() {
+            return self
+                .evaluate(
+                    &locator.page_id,
+                    prepared,
+                    (Injection::EvaluateAll, operation),
+                    context,
+                )
+                .await;
+        }
+        let form = context.form();
+        let (page, _) = self
+            .open(
+                &locator.page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
+            .await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        if prepared.world() == World::Main {
+            page.injections
+                .mark(
+                    &page.run.trace,
+                    &page.session,
+                    &locator.page_id,
+                    Injection::EvaluateAll,
+                )
+                .await;
+        }
+        page.sending(operation).await?;
+        let locator_ref = crate::locator::LocatorRef::of(locator);
+        let returns = page
+            .life
+            .call(
+                PageEvent::read(context.surface().acts_for_model()),
+                Box::pin(evaluate_locator_in_frames(
+                    &page,
+                    locator_ref,
+                    function,
+                    arg,
+                    prepared,
+                    (operation, form),
+                )),
+            )
+            .await?;
+        self.sessions.persist_page_state(&page).await;
+        page_functions::answered(returns, (form, operation))
+    }
+
     /// Runs `prepared`, a page function's call as `page_functions` built
     /// it, on the page `page_id`, for the operation `operation`,
     /// and answers its JSON; a main-world call marks the Session in
@@ -3908,6 +3971,79 @@ fn resolve_call_force(
         context.surface().acts_for_model(),
     )
     .map_err(|error| settings_error(&error, context))
+}
+
+async fn evaluate_locator_in_frames(
+    page: &OpenPage,
+    locator_ref: crate::locator::LocatorRef<'_>,
+    function: &str,
+    arg: Option<&Value>,
+    prepared: &page_functions::Prepared,
+    (operation, form): (&'static str, Form),
+) -> Result<page_functions::Returned, CallError> {
+    let cdp = CdpPage::of(&page.driver);
+    let reads = page.owner.reads(cdp.clone()).await?;
+    let frames = match guard::frames::resolve(
+        &cdp,
+        &reads,
+        locator_ref.frames,
+        &page.test_id_attribute,
+        operation,
+        false,
+    )
+    .await?
+    {
+        guard::frames::FrameTargets::Invalid { selector, message } => {
+            return Err(crate::locator::unparsed(selector.as_deref(), &message));
+        }
+        guard::frames::FrameTargets::Empty(_) | guard::frames::FrameTargets::Ambiguous(_) => {
+            let empty = page_functions::prepare_empty_locator_all(function, arg, prepared.world());
+            return reads.evaluate(&empty, operation).await;
+        }
+        guard::frames::FrameTargets::Frames(frames) => frames,
+    };
+    if frames.len() == 1 {
+        let frame = &frames[0];
+        return reads
+            .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
+            .await;
+    }
+    let matched = guard::frames::matching_frames(
+        &cdp,
+        &reads,
+        &frames,
+        locator_ref,
+        &page.test_id_attribute,
+        operation,
+    )
+    .await?;
+    match matched.len() {
+        0 => {
+            let empty = page_functions::prepare_empty_locator_all(function, arg, prepared.world());
+            let frame = &frames[0];
+            reads
+                .evaluate_in_frame((&frame.session, &frame.frame_id), &empty, operation)
+                .await
+        }
+        1 => {
+            let frame = &matched[0].0;
+            reads
+                .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
+                .await
+        }
+        _ => {
+            let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
+            Err(guard::frames::target_not_unique_across(
+                &reads,
+                &matching_list,
+                locator_ref,
+                &page.test_id_attribute,
+                operation,
+                form,
+            )
+            .await?)
+        }
+    }
 }
 
 #[cfg(test)]

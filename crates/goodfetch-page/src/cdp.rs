@@ -162,6 +162,7 @@ use self::driver::{PageDriver, mouse_event, pointer_click};
 pub(crate) use self::followed::{
     FollowedEvent, FollowedEvents, FrameNavigated, RequestSent, SocketFrame,
 };
+pub(crate) use self::guard_frames::ChildFrameTarget;
 pub(crate) use self::hiding::{HidingEvent, HidingEvents};
 pub(crate) use self::hop::{HopEvent, HopEvents};
 pub(crate) use self::init_scripts::InitScriptId;
@@ -171,7 +172,7 @@ pub(crate) use self::paused::{
     AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,
     NotTaken, PausedRequest, RedirectHop,
 };
-pub(crate) use self::reads::{CurrentDocument, SerializedDocument};
+pub(crate) use self::reads::{CurrentDocument, RawHandleOutcome, SerializedDocument, Thrown};
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};
 use crate::errors::Call;
 

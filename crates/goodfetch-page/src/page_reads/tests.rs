@@ -52,6 +52,8 @@ struct FakeBrowser {
     handle_calls: Vec<(String, String, String)>,
     dropped_contexts: BTreeSet<i64>,
     dropped_objects: BTreeSet<String>,
+    gone_sessions: BTreeSet<String>,
+    empty_doc_eval: bool,
     runtime_enabled: bool,
     next_call_result: Option<Value>,
     rendered_html: Option<(String, String)>,
@@ -76,6 +78,16 @@ impl FakeBrowser {
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
+        if self.gone_sessions.contains(&session) {
+            return json!({
+                "id": command["id"],
+                "sessionId": session,
+                "error": {
+                    "code": -32001,
+                    "message": "Session with given id not found."
+                }
+            });
+        }
         match method {
             "Runtime.enable" => {
                 self.runtime_enabled = true;
@@ -105,6 +117,9 @@ impl FakeBrowser {
                         "Cannot find context with specified id",
                     );
                 }
+                if self.empty_doc_eval && command["params"]["expression"] == json!("document") {
+                    return replay::answer(command, json!({ "result": { "type": "undefined" } }));
+                }
                 self.next_guard += 1;
                 let object_id = format!("guard-{}", self.next_guard);
                 self.guard_handles.insert(object_id.clone(), context);
@@ -113,6 +128,23 @@ impl FakeBrowser {
                     json!({ "result": { "type": "object", "objectId": object_id } }),
                 )
             }
+            "DOM.describeNode" => replay::answer(
+                command,
+                json!({
+                    "node": {
+                        "nodeId": 2,
+                        "backendNodeId": 2,
+                        "nodeType": 9,
+                        "nodeName": "#document",
+                        "localName": "",
+                        "nodeValue": ""
+                    }
+                }),
+            ),
+            "DOM.resolveNode" => replay::answer(
+                command,
+                json!({ "object": { "type": "object", "objectId": "main-doc-1" } }),
+            ),
             "Runtime.callFunctionOn" => {
                 if let Some(object_id) = command["params"]["objectId"].as_str() {
                     let function = command["params"]["functionDeclaration"]
@@ -1628,6 +1660,149 @@ fn turn_focus_child_frame_routes_follow_ups_and_check_resets_to_main_frame() {
         );
 
         drop((turn, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// A detached OOPIF session (`-32001 Session with given id not found`) is
+/// treated as frame-gone rather than raising `page_crashed` on a live main
+/// page: `call_guard_in_frame` skips it with `Ok(None)`, `Turn::check_in_frame`
+/// yields `Unanswered::WorldGone`, and `evaluate_in_frame` returns an internal
+/// error rather than `page_crashed`.
+#[test]
+fn oopif_target_gone_does_not_raise_page_crashed() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+        browser.gone_sessions.insert("oopif-dead".to_owned());
+
+        let dead_session = TargetSession("oopif-dead".to_owned());
+        let skipped = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard_in_frame::<_, Value>(
+                (&dead_session, "dead-frame"),
+                "(() => ({}))()",
+                "function(){return 1}",
+                &(),
+                "locator.count",
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("detached OOPIF should skip gracefully, not fail with page_crashed");
+        assert!(skipped.is_none());
+
+        let mut turn = granted_turn(&cdp, driver.worlds().clone()).await;
+        let check = drive(
+            &mut played,
+            &mut connection,
+            turn.check_in_frame::<_, Value>(
+                (&dead_session, "dead-frame"),
+                "(() => ({}))()",
+                "function(){return 1}",
+                &(),
+            ),
+            &mut browser,
+        )
+        .await;
+        assert!(
+            matches!(check, Err(crate::errors::Unanswered::WorldGone)),
+            "detached OOPIF check must return WorldGone, not page_crashed"
+        );
+
+        let prepared = page_functions::prepare("() => 1", None, World::Isolated);
+        let Err(eval_err) = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate_in_frame(
+                (&dead_session, "dead-frame"),
+                &prepared,
+                "locator.evaluate_all",
+            ),
+            &mut browser,
+        )
+        .await
+        else {
+            panic!("detached OOPIF evaluate_in_frame should fail without page_crashed");
+        };
+        assert_ne!(
+            eval_err.code(),
+            "page_crashed",
+            "must not raise page_crashed: {eval_err:?}"
+        );
+
+        drop((turn, reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// When `evaluate_in_frame_main_world` hits `ContextGone` on a cached
+/// subframe guard world, it forgets the stale context so the retry recreates
+/// the world; and when `document` resolves to no object handle twice,
+/// `evaluate_in_frame` returns an error rather than silent `{}` (`undefined`).
+#[test]
+fn subframe_main_world_forgets_stale_context_and_rejects_double_missing_document() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let main_session = TargetSession(replay::SESSION.to_owned());
+        let prepared = page_functions::prepare("() => 1", None, World::Main);
+
+        // 1. Stale cached guard world context 1 -> forgotten on ContextGone -> retry uses context 2.
+        let mut browser = FakeBrowser::default();
+        let (stale_ctx, _) = driver
+            .worlds()
+            .get_or_create_guard(replay::SESSION, "sub-1", || async { Ok::<_, ()>(1) })
+            .await
+            .expect("seed stale context");
+        assert_eq!(stale_ctx, 1);
+        browser.next_context = 1;
+        browser.dropped_contexts.insert(1);
+
+        let retried = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate_in_frame((&main_session, "sub-1"), &prepared, "locator.evaluate_all"),
+            &mut browser,
+        )
+        .await
+        .expect("retry after forgetting stale guard world should succeed");
+        assert!(matches!(retried, Returned::Walked(_)));
+        assert_eq!(
+            browser.created,
+            vec![(replay::SESSION.to_owned(), "sub-1".to_owned())],
+            "stale context 1 must be forgotten so retry creates context 2"
+        );
+
+        // 2. Missing document handle twice returns an error instead of silent `{}`.
+        browser.empty_doc_eval = true;
+        let Err(err) = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate_in_frame((&main_session, "sub-1"), &prepared, "locator.evaluate_all"),
+            &mut browser,
+        )
+        .await
+        else {
+            panic!("missing document handle twice must not return silent undefined");
+        };
+        assert_ne!(
+            err.code(),
+            "page_crashed",
+            "missing document handle twice must raise internal error, not page_crashed: {err:?}"
+        );
+        assert!(
+            format!("{err:?}").contains("went away"),
+            "unexpected error: {err:?}"
+        );
+
+        drop((reads, cdp, driver, played));
         connection.await;
     });
 }

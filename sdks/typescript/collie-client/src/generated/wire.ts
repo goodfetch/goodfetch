@@ -142,6 +142,7 @@ export type CollieWireType =
   | "LocatorActionParams"
   | "LocatorBy"
   | "LocatorEvaluateAllParams"
+  | "LocatorFrame"
   | "LocatorQuery"
   | "LocatorQueryParams"
   | "LocatorScrollCollectParams"
@@ -498,10 +499,11 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitRaiseRefusedDetails": f("usage_kind"),
     "LimitUsage": f(["limit", t("Limit")], "managed_major", ["period_started_at", "time"], ["resets_at", "time"]),
     "ListField": f(["list", t("ValueField")]),
-    "Locator": f(["by", t("LocatorBy")], "page_id", ["steps", i(t("LocatorStep"))]),
+    "Locator": f(["by", t("LocatorBy")], ["frames", i(t("LocatorFrame"))], "page_id", ["steps", i(t("LocatorStep"))]),
     "LocatorActionParams": f(["locator", t("Locator")]),
     "LocatorBy": f("include_hidden", "test_id"),
     "LocatorEvaluateAllParams": f(["locator", t("Locator")]),
+    "LocatorFrame": f(["locator", t("LocatorQuery")]),
     "LocatorQuery": f(["by", t("LocatorBy")], ["steps", i(t("LocatorStep"))]),
     "LocatorQueryParams": f(["locator", t("Locator")]),
     "LocatorScrollCollectParams": f("idle_steps", ["locator", t("Locator")], "max_rows", "step_wait"),

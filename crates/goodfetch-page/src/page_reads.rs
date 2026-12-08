@@ -5,6 +5,11 @@
 //! of the Page API reads once its Page's owner granted it ([`Reads`], from
 //! `PageOwner::reads`), one round trip; the Page's own work, its
 //! navigations' judgements and its parts' reads, reads as the owner's own.
+//!
+//! Size: one concern — the single read boundary (`Reads` and `Turn`) routing
+//! main-frame and child-frame document reads, isolated- and main-world
+//! evaluations, and guard script calls through `CdpPage` and `PageWorlds`
+//! while preserving C1/C2 counted-work accounting.
 
 use std::sync::Arc;
 
@@ -15,11 +20,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::cdp::{CdpPage, CurrentDocument, KeyPress, NotTaken, SerializedDocument, TargetSession};
+use crate::cdp::{
+    CdpPage, CurrentDocument, KeyPress, NotTaken, RawHandleOutcome, SerializedDocument,
+    TargetSession, Thrown,
+};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
-use crate::page_worlds::PageWorlds;
+use crate::page_worlds::{PageWorlds, WorldGeneration};
 
 /// The engine's reads of one Page's frames: the locator waits' checks,
 /// `page.read`'s fields and a handler page's reads, granted by its owner,
@@ -169,7 +177,9 @@ impl Reads {
         let worlds = self.cdp.worlds();
 
         for attempt in 0..2 {
-            let Some((context, bundle)) = self.ensure_guard_bundle(installer, operation).await?
+            let Some((context, bundle)) = self
+                .ensure_guard_bundle_in(None, installer, operation)
+                .await?
             else {
                 if attempt == 0 {
                     continue;
@@ -201,81 +211,6 @@ impl Reads {
         Ok(None)
     }
 
-    /// Returns the guard isolated world context and installed helper bundle
-    /// handle for the main frame, creating and installing them once per
-    /// document, or `Ok(None)` when the document went away.
-    async fn ensure_guard_bundle(
-        &self,
-        installer: &str,
-        operation: &'static str,
-    ) -> Result<Option<(i64, Arc<str>)>, CallError> {
-        let work = self.cdp.work();
-        let frame = self.cdp.main_frame();
-        let worlds = self.cdp.worlds();
-        let (kept_context, mut kept_bundle, mut generation) = worlds.main_guard_bundle(frame);
-        let context = if let Some(context) = kept_context {
-            context
-        } else {
-            match worlds
-                .get_or_create_main_guard(frame, || {
-                    work.count(Row::PageReadCommands);
-                    work.count(Row::PageReadDocumentWorlds);
-                    self.cdp.guard_world(frame)
-                })
-                .await
-            {
-                Ok((made, already_created)) => {
-                    if already_created {
-                        work.count(Row::PageReadWorldCreations);
-                    }
-                    let (_, bundle, next_generation) = worlds.main_guard_bundle(frame);
-                    kept_bundle = bundle;
-                    generation = next_generation;
-                    made
-                }
-                Err(not_taken) if not_taken.context_gone() => return Ok(None),
-                Err(not_taken) => {
-                    return Err(self
-                        .cdp
-                        .raised(&Call::Action { operation }, &not_taken)
-                        .await);
-                }
-            }
-        };
-        if let Some(bundle) = kept_bundle {
-            return Ok(Some((context, bundle)));
-        }
-        work.count(Row::PageReadCommands);
-        match self.cdp.install_guard_bundle(context, installer).await {
-            Ok(Ok(Some(object_id))) => {
-                let handle: Arc<str> = Arc::from(object_id);
-                if worlds.keep_main_guard_bundle(frame, context, Arc::clone(&handle), generation) {
-                    work.count(Row::ActionScriptSends);
-                }
-                Ok(Some((context, handle)))
-            }
-            Ok(Ok(None)) => Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                "the browser returned no remote-object handle for the guard bundle",
-            )),
-            Ok(Err(thrown)) => Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!(
-                    "installing the guard bundle threw in the page: {}",
-                    thrown.0
-                ),
-            )),
-            Err(not_taken) if not_taken.context_gone() => {
-                worlds.forget_main_guard(frame, context);
-                Ok(None)
-            }
-            Err(not_taken) => Err(self
-                .cdp
-                .raised(&Call::Action { operation }, &not_taken)
-                .await),
-        }
-    }
-
     /// As [`in_page_typed`](Self::in_page_typed), answering `Ok(None)` when
     /// the document answered a shape that does not decode as `R`, for
     /// best-effort reads such as navigation detectors and live hiding.
@@ -300,6 +235,263 @@ impl Reads {
                 .raised(&Call::Action { operation }, &not_taken)
                 .await),
         }
+    }
+
+    /// Calls `call` on the guard's kept helper bundle (`installer`) in the
+    /// guard's isolated world of `(session, frame_id)`, creating the world and
+    /// installing `installer` once per document in [`PageWorlds`] (ADR 0140).
+    /// A document or child frame gone or not yet attached answers `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn call_guard_in_frame<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        (session, frame_id): (&TargetSession, &str),
+        installer: &str,
+        call: &str,
+        argument: &A,
+        operation: &'static str,
+    ) -> Result<Option<(i64, R)>, CallError> {
+        self.run_guard_in_frame(
+            (session, frame_id),
+            installer,
+            operation,
+            |bundle| async move {
+                self.cdp
+                    .call_on_handle_on::<A, R>(session, &bundle, call, argument, true)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Calls `call` on the guard's kept helper bundle (`installer`) in
+    /// `(session, frame_id)` with `returnByValue: false`, returning a raw
+    /// [`RawHandleOutcome`] (node handle, metadata text, or empty) along with
+    /// the frame's guard world context ID. Returns `Ok(None)` when the frame
+    /// or its document went away or is not yet attached.
+    pub(crate) async fn call_guard_raw_in_frame<A: Serialize + Sync>(
+        &self,
+        (session, frame_id): (&TargetSession, &str),
+        installer: &str,
+        call: &str,
+        argument: &A,
+        operation: &'static str,
+    ) -> Result<Option<(i64, RawHandleOutcome)>, CallError> {
+        self.run_guard_in_frame(
+            (session, frame_id),
+            installer,
+            operation,
+            |bundle| async move {
+                self.cdp
+                    .call_on_handle_raw_on(session, &bundle, call, argument)
+                    .await
+                    .map(|outcome| outcome.map(Some))
+            },
+        )
+        .await
+    }
+
+    /// Runs `invoke` against `(session, frame_id)`'s kept guard helper bundle
+    /// with one retry on frame navigation/context invalidation and graceful
+    /// `Ok(None)` when the frame or child OOPIF session detaches.
+    async fn run_guard_in_frame<T, F, Fut>(
+        &self,
+        (session, frame_id): (&TargetSession, &str),
+        installer: &str,
+        operation: &'static str,
+        mut invoke: F,
+    ) -> Result<Option<(i64, T)>, CallError>
+    where
+        F: FnMut(Arc<str>) -> Fut,
+        Fut: std::future::Future<Output = Result<Result<Option<T>, Thrown>, NotTaken>>,
+    {
+        let work = self.cdp.work();
+        let worlds = self.cdp.worlds();
+        let call = Call::Action { operation };
+
+        for attempt in 0..2 {
+            let Some((context, bundle)) = self
+                .ensure_guard_bundle_in(Some((session, frame_id)), installer, operation)
+                .await?
+            else {
+                if attempt == 0 {
+                    continue;
+                }
+                return Ok(None);
+            };
+            work.count(Row::PageReadCommands);
+            match invoke(bundle).await {
+                Ok(Ok(Some(value))) => return Ok(Some((context, value))),
+                Ok(Ok(None)) => return Ok(None),
+                Ok(Err(thrown)) => {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        format!("the guard's script threw in the frame: {}", thrown.0),
+                    ));
+                }
+                Err(not_taken) if self.cdp.is_frame_gone(Some(session), &not_taken) => {
+                    worlds.forget_guard(&session.0, frame_id, context);
+                    if attempt == 0 && !not_taken.target_gone() {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(not_taken) => {
+                    return Err(
+                        raise_for_target(&self.cdp, Some(session), &call, &not_taken).await,
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ensures the guard isolated world exists for `target` (the page's main
+    /// frame when `None`), returning its context, any already-installed bundle
+    /// handle, and the world generation, or `Ok(None)` when the frame went
+    /// away.
+    async fn ensure_guard_world_in(
+        &self,
+        target: Option<(&TargetSession, &str)>,
+        call: &Call,
+    ) -> Result<Option<(i64, Option<Arc<str>>, WorldGeneration)>, CallError> {
+        let work = self.cdp.work();
+        let worlds = self.cdp.worlds();
+        let target_session = target.map(|(session, _)| session);
+        let (kept_context, kept_bundle, generation) = match target {
+            Some((session, frame_id)) => worlds.guard_bundle(&session.0, frame_id),
+            None => worlds.main_guard_bundle(self.cdp.main_frame()),
+        };
+        if let Some(context) = kept_context {
+            return Ok(Some((context, kept_bundle, generation)));
+        }
+        let made_result = if let Some((session, frame_id)) = target {
+            self.cdp
+                .guard_world_on((session, frame_id))
+                .await
+                .map(|made| (made, false))
+        } else {
+            let frame = self.cdp.main_frame();
+            worlds
+                .get_or_create_main_guard(frame, || {
+                    work.count(Row::PageReadCommands);
+                    work.count(Row::PageReadDocumentWorlds);
+                    self.cdp.guard_world(frame)
+                })
+                .await
+        };
+        match made_result {
+            Ok((made, already_created)) => {
+                if already_created {
+                    work.count(Row::PageReadWorldCreations);
+                }
+                let (_, bundle, next_generation) = match target {
+                    Some((session, frame_id)) => worlds.guard_bundle(&session.0, frame_id),
+                    None => worlds.main_guard_bundle(self.cdp.main_frame()),
+                };
+                Ok(Some((made, bundle, next_generation)))
+            }
+            Err(not_taken) if self.cdp.is_frame_gone(target_session, &not_taken) => Ok(None),
+            Err(not_taken) => {
+                Err(raise_for_target(&self.cdp, target_session, call, &not_taken).await)
+            }
+        }
+    }
+
+    /// Returns the guard isolated world context and installed helper bundle
+    /// handle for `target` (the page's main frame when `None`), creating and
+    /// installing them once per document, or `Ok(None)` when the frame or its
+    /// document went away.
+    async fn ensure_guard_bundle_in(
+        &self,
+        target: Option<(&TargetSession, &str)>,
+        installer: &str,
+        operation: &'static str,
+    ) -> Result<Option<(i64, Arc<str>)>, CallError> {
+        let work = self.cdp.work();
+        let worlds = self.cdp.worlds();
+        let call = Call::Action { operation };
+        let target_session = target.map(|(session, _)| session);
+        let Some((context, kept_bundle, generation)) =
+            self.ensure_guard_world_in(target, &call).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(bundle) = kept_bundle {
+            return Ok(Some((context, bundle)));
+        }
+        work.count(Row::PageReadCommands);
+        let bundle_result = match target {
+            Some((session, _)) => {
+                self.cdp
+                    .install_guard_bundle_on(session, context, installer)
+                    .await
+            }
+            None => self.cdp.install_guard_bundle(context, installer).await,
+        };
+        match bundle_result {
+            Ok(Ok(Some(object_id))) => {
+                let handle: Arc<str> = Arc::from(object_id);
+                let already_installed = match target {
+                    Some((session, frame_id)) => worlds.keep_guard_bundle(
+                        &session.0,
+                        frame_id,
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    ),
+                    None => worlds.keep_main_guard_bundle(
+                        self.cdp.main_frame(),
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    ),
+                };
+                if already_installed {
+                    work.count(Row::ActionScriptSends);
+                }
+                Ok(Some((context, handle)))
+            }
+            Ok(Ok(None)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "the browser returned no remote-object handle for the guard bundle",
+            )),
+            Ok(Err(thrown)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "installing the guard bundle threw in the page: {}",
+                    thrown.0
+                ),
+            )),
+            Err(not_taken) if self.cdp.is_frame_gone(target_session, &not_taken) => {
+                match target {
+                    Some((session, frame_id)) => worlds.forget_guard(&session.0, frame_id, context),
+                    None => worlds.forget_main_guard(self.cdp.main_frame(), context),
+                }
+                Ok(None)
+            }
+            Err(not_taken) => {
+                Err(raise_for_target(&self.cdp, target_session, &call, &not_taken).await)
+            }
+        }
+    }
+
+    /// Evaluates a prepared page function `prepared` in `(session, frame_id)`:
+    /// in that frame's main world (without enabling `Runtime`) or in its kept
+    /// page-functions isolated world in [`PageWorlds`] (ADR 0085, ADR 0140).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn evaluate_in_frame(
+        &self,
+        (session, frame_id): (&TargetSession, &str),
+        prepared: &Prepared,
+        operation: &'static str,
+    ) -> Result<Returned, CallError> {
+        evaluate_in_frame(&self.cdp, (session, frame_id), prepared, operation).await
     }
 
     /// Evaluates a prepared page function `prepared` in the main frame of
@@ -350,36 +542,175 @@ async fn evaluate(
                 }
             }
         }
-        Prepared::Isolated(call_on_handle) => evaluate_isolated(cdp, call_on_handle, call).await,
+        Prepared::Isolated(call_on_handle) => {
+            evaluate_isolated_in(cdp, None, call_on_handle, call).await
+        }
     }
 }
 
-/// Runs an isolated-world page function `call_on_handle` in the main frame's
-/// kept page-functions world, creating the world and installing the walker
-/// bundle at most once per frame and document and counting C2's work
-/// (ADR 0140).
-async fn evaluate_isolated(
+/// Evaluates `prepared` in `(session, frame_id)`: in the frame's main world or
+/// its kept page-functions isolated world in [`PageWorlds`] (ADR 0085).
+async fn evaluate_in_frame(
     cdp: &CdpPage,
+    (session, frame_id): (&TargetSession, &str),
+    prepared: &Prepared,
+    operation: &'static str,
+) -> Result<Returned, CallError> {
+    let call = &Call::Action { operation };
+    match prepared {
+        Prepared::Main(expression) => {
+            let mut tries = 2;
+            loop {
+                tries -= 1;
+                match cdp
+                    .evaluate_in_frame_main_world((session, frame_id), expression)
+                    .await
+                {
+                    Ok(Some(returned)) => return Ok(returned),
+                    Ok(None) if tries > 0 => {}
+                    Ok(None) => {
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            format!(
+                                "the frame's document went away while evaluating `{operation}`"
+                            ),
+                        ));
+                    }
+                    Err(not_taken)
+                        if cdp.is_frame_gone(Some(session), &not_taken)
+                            && !not_taken.target_gone()
+                            && tries > 0 => {}
+                    Err(not_taken) => {
+                        return Err(raise_for_target(cdp, Some(session), call, &not_taken).await);
+                    }
+                }
+            }
+        }
+        Prepared::Isolated(call_on_handle) => {
+            evaluate_isolated_in(cdp, Some((session, frame_id)), call_on_handle, call).await
+        }
+    }
+}
+
+/// Installs the page-function walker bundle in `context` for `target`,
+/// returning `Ok(None)` when the frame went away and the caller should retry.
+async fn install_page_function_walker_in(
+    cdp: &CdpPage,
+    target: Option<(&TargetSession, &str)>,
+    context: i64,
+    generation: WorldGeneration,
+    attempt: usize,
+    call: &Call,
+) -> Result<Option<Arc<str>>, CallError> {
+    let work = cdp.work();
+    let worlds = cdp.worlds();
+    let target_session = target.map(|(session, _)| session);
+    work.count(Row::PageReadCommands);
+    let installed = match target {
+        Some((session, _)) => {
+            cdp.install_page_function_walker_on(
+                session,
+                context,
+                page_functions::walker_installer(),
+            )
+            .await
+        }
+        None => {
+            cdp.install_page_function_walker(context, page_functions::walker_installer())
+                .await
+        }
+    };
+    match installed {
+        Ok(Ok(Some(object_id))) => {
+            let handle: Arc<str> = Arc::from(object_id);
+            match target {
+                Some((session, frame)) => {
+                    worlds.keep_page_function_walker(
+                        &session.0,
+                        frame,
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    );
+                }
+                None => {
+                    worlds.keep_main_page_function_walker(
+                        cdp.main_frame(),
+                        context,
+                        Arc::clone(&handle),
+                        generation,
+                    );
+                }
+            }
+            Ok(Some(handle))
+        }
+        Ok(Ok(None)) => Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "the browser returned no remote-object handle for the page-function walker",
+        )),
+        Ok(Err(thrown)) => Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!(
+                "installing the page-function walker threw in the page: {}",
+                thrown.0
+            ),
+        )),
+        Err(not_taken) => {
+            if should_retry_page_function(cdp, target, context, attempt, &not_taken) {
+                return Ok(None);
+            }
+            Err(raise_for_target(cdp, target_session, call, &not_taken).await)
+        }
+    }
+}
+
+/// Runs an isolated-world page function `call_on_handle` in `target` (the main
+/// frame when `None`), creating the world and installing the walker bundle at
+/// most once per frame and document and counting C2's work (ADR 0140).
+async fn evaluate_isolated_in(
+    cdp: &CdpPage,
+    target: Option<(&TargetSession, &str)>,
     call_on_handle: &str,
     call: &Call,
 ) -> Result<Returned, CallError> {
     let work = cdp.work();
-    let frame = cdp.main_frame();
     let worlds = cdp.worlds();
+    let target_session = target.map(|(session, _)| session);
 
     for attempt in 0..2 {
-        let (kept_context, kept_walker, generation) = worlds.main_page_function(frame);
+        let (kept_context, kept_walker, generation) = match target {
+            Some((session, frame)) => worlds.page_function(&session.0, frame),
+            None => worlds.main_page_function(cdp.main_frame()),
+        };
         let context = if let Some(context) = kept_context {
             context
         } else {
             work.count(Row::PageReadCommands);
             work.count(Row::PageReadDocumentWorlds);
-            let made = match cdp.page_function_world().await {
-                Ok(made) => made,
-                Err(not_taken) if not_taken.context_gone() && attempt == 0 => continue,
-                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+            let made_result = match target {
+                Some((session, frame)) => cdp.page_function_world_on(session, frame).await,
+                None => cdp.page_function_world().await,
             };
-            if worlds.keep_main_page_function_world(frame, made, generation) {
+            let made = match made_result {
+                Ok(made) => made,
+                Err(not_taken)
+                    if cdp.is_frame_gone(target_session, &not_taken)
+                        && !not_taken.target_gone()
+                        && attempt == 0 =>
+                {
+                    continue;
+                }
+                Err(not_taken) => {
+                    return Err(raise_for_target(cdp, target_session, call, &not_taken).await);
+                }
+            };
+            let already_created = match target {
+                Some((session, frame)) => {
+                    worlds.keep_page_function_world(&session.0, frame, made, generation)
+                }
+                None => worlds.keep_main_page_function_world(cdp.main_frame(), made, generation),
+            };
+            if already_created {
                 work.count(Row::PageReadWorldCreations);
             }
             made
@@ -387,60 +718,79 @@ async fn evaluate_isolated(
         let walker = if let Some(walker) = kept_walker {
             walker
         } else {
-            work.count(Row::PageReadCommands);
-            match cdp
-                .install_page_function_walker(context, page_functions::walker_installer())
-                .await
-            {
-                Ok(Ok(Some(object_id))) => {
-                    let handle: Arc<str> = Arc::from(object_id);
-                    worlds.keep_main_page_function_walker(
-                        frame,
-                        context,
-                        Arc::clone(&handle),
-                        generation,
-                    );
-                    handle
-                }
-                Ok(Ok(None)) => {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        "the browser returned no remote-object handle for the page-function walker",
-                    ));
-                }
-                Ok(Err(thrown)) => {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!(
-                            "installing the page-function walker threw in the page: {}",
-                            thrown.0
-                        ),
-                    ));
-                }
-                Err(not_taken) if not_taken.context_gone() => {
-                    worlds.forget_main_page_function(frame, context);
-                    if attempt == 0 {
-                        continue;
-                    }
-                    return Err(cdp.raised(call, &not_taken).await);
-                }
-                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
-            }
+            let Some(handle) =
+                install_page_function_walker_in(cdp, target, context, generation, attempt, call)
+                    .await?
+            else {
+                continue;
+            };
+            handle
         };
         work.count(Row::PageReadCommands);
-        match cdp.call_page_function(&walker, call_on_handle).await {
+        let called = match target {
+            Some((session, _)) => {
+                cdp.call_page_function_on(session, &walker, call_on_handle)
+                    .await
+            }
+            None => cdp.call_page_function(&walker, call_on_handle).await,
+        };
+        match called {
             Ok(returned) => return Ok(returned),
-            Err(not_taken) if not_taken.context_gone() => {
-                worlds.forget_main_page_function(frame, context);
-                if attempt == 0 {
+            Err(not_taken) => {
+                if should_retry_page_function(cdp, target, context, attempt, &not_taken) {
                     continue;
                 }
-                return Err(cdp.raised(call, &not_taken).await);
+                return Err(raise_for_target(cdp, target_session, call, &not_taken).await);
             }
-            Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
         }
     }
     unreachable!("invariant: loop always returns within two attempts")
+}
+
+/// Forgets a stale page-function world when `not_taken` reports the frame went
+/// away, returning `true` when the caller should retry once on a new document.
+fn should_retry_page_function(
+    cdp: &CdpPage,
+    target: Option<(&TargetSession, &str)>,
+    context: i64,
+    attempt: usize,
+    not_taken: &NotTaken,
+) -> bool {
+    let target_session = target.map(|(session, _)| session);
+    if !cdp.is_frame_gone(target_session, not_taken) {
+        return false;
+    }
+    match target {
+        Some((session, frame)) => cdp
+            .worlds()
+            .forget_page_function(&session.0, frame, context),
+        None => cdp
+            .worlds()
+            .forget_main_page_function(cdp.main_frame(), context),
+    }
+    attempt == 0 && !not_taken.target_gone()
+}
+
+/// Converts a command failure on `target` into a [`CallError`], translating
+/// `TargetGone` on a non-main OOPIF session into an internal frame-detached
+/// error rather than `page_crashed` on a healthy page.
+async fn raise_for_target(
+    cdp: &CdpPage,
+    target: Option<&TargetSession>,
+    call: &Call,
+    not_taken: &NotTaken,
+) -> CallError {
+    if target.is_some_and(|session| !cdp.is_main_session(session)) && not_taken.target_gone() {
+        let operation = match call {
+            Call::Action { operation } => *operation,
+            _ => "frame",
+        };
+        return CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("the target frame detached during `{operation}`"),
+        );
+    }
+    cdp.raised(call, not_taken).await
 }
 
 /// The document of the page `cdp` drives as the DOM holds it now,
@@ -609,6 +959,39 @@ impl Turn {
         .await
     }
 
+    /// Calls the guard's check on the kept guard helper bundle (`installer`)
+    /// in `(session, frame_id)` (ADR 0140's C1 and C3), returning the frame's
+    /// guard world context ID alongside the decoded check result.
+    pub(crate) async fn check_in_frame<A: Serialize + Sync, R: DeserializeOwned>(
+        &mut self,
+        (session, frame_id): (&TargetSession, &str),
+        installer: &str,
+        call: &str,
+        argument: &A,
+    ) -> Result<Option<(i64, R)>, Unanswered> {
+        self.target_frame = None;
+        let context = match self.cdp.guard_world_on((session, frame_id)).await {
+            Ok(context) => context,
+            Err(not_taken) => return Err(self.unanswered_on(Some(session), &not_taken).await),
+        };
+        let bundle = self
+            .guard_bundle_in(Some(session), frame_id, context, installer)
+            .await?;
+        self.cdp.work().count(Row::ActionCheckCommands);
+        let value = self
+            .called_on_bundle(
+                Some(session),
+                frame_id,
+                context,
+                &bundle,
+                call,
+                argument,
+                true,
+            )
+            .await?;
+        Ok(value.map(|seen| (context, seen)))
+    }
+
     /// Invokes a one-argument helper `call` on the kept guard helper bundle
     /// (`installer`) of the active target frame (or the page's main frame),
     /// evaluating the bundle once per guard world context (case C3-5) and
@@ -773,7 +1156,7 @@ impl Turn {
             .await
         {
             Ok((context, _)) => Ok(context),
-            Err(not_taken) => Err(self.unanswered(&not_taken).await),
+            Err(not_taken) => Err(self.unanswered_on(None, &not_taken).await),
         }
     }
 
@@ -962,7 +1345,7 @@ impl Turn {
         not_taken: &NotTaken,
         context: i64,
     ) -> Result<T, Unanswered> {
-        let unanswered = self.unanswered(not_taken).await;
+        let unanswered = self.unanswered_on(target, not_taken).await;
         if matches!(unanswered, Unanswered::WorldGone) {
             match target {
                 Some(session) => self.worlds.forget_guard(&session.0, frame, context),
@@ -974,11 +1357,15 @@ impl Turn {
 
     /// Why a command of the guard's world did not answer, from what the
     /// browser said of it.
-    async fn unanswered(&self, not_taken: &NotTaken) -> Unanswered {
-        if not_taken.context_gone() {
+    async fn unanswered_on(
+        &self,
+        target: Option<&TargetSession>,
+        not_taken: &NotTaken,
+    ) -> Unanswered {
+        if self.cdp.is_frame_gone(target, not_taken) {
             Unanswered::WorldGone
         } else {
-            Unanswered::Failed(self.cdp.raised(&self.call, not_taken).await)
+            Unanswered::Failed(raise_for_target(&self.cdp, target, &self.call, not_taken).await)
         }
     }
 }

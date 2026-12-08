@@ -3181,6 +3181,19 @@ class LocatorBool(BaseModel):
     """The boolean answer."""
 
 
+class LocatorFrame2(BaseModel):
+    """
+    Selector-less `frameLocator()` / `frame_locator(None)`: searches every
+    descendant frame (same-origin and out-of-process) of the enclosing
+    frame (ADR 0085).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["any"]
+
+
 class LocatorRegex(BaseModel):
     """A regular expression used in a locator text filter (ADR 0085)."""
 
@@ -15126,6 +15139,11 @@ class Locator(BaseModel):
     Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as
     the root of this locator instead of `selector`.
     """
+    frames: list[LocatorFrame] | None = None
+    """
+    Ordered frame hops crossed before matching this locator (ADR 0085).
+    Empty for a main-frame locator.
+    """
     page_id: PageId
     """The page it looks on."""
     selector: str
@@ -15173,6 +15191,23 @@ class LocatorEvaluateAllParams(BaseModel):
     """The locator, whose every match the function takes first."""
     world: World | None = None
     """Where it runs; the main world when absent."""
+
+
+class LocatorFrame1(BaseModel):
+    """
+    Enters the content frame of the `<iframe>` / `<frame>` matched by
+    `locator` in the enclosing frame.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["owner"]
+    locator: LocatorQuery
+    """
+    Locator query matching the frame owner element (`<iframe>` or
+    `<frame>`) in the enclosing frame.
+    """
 
 
 class LocatorQuery(BaseModel):
@@ -15616,6 +15651,16 @@ class WaitForCountParams(BaseModel):
     """
 
 
+class LocatorFrame(RootModel[LocatorFrame1 | LocatorFrame2]):
+    root: LocatorFrame1 | LocatorFrame2
+    """
+    One frame boundary crossed before resolving a locator (ADR 0085):
+    `frameLocator(selector)`, `locator.contentFrame()`, or the selector-less
+    `frameLocator()` / `frame_locator(None)` that searches every descendant
+    frame (same-origin and out-of-process alike).
+    """
+
+
 class LocatorStep(
     RootModel[
         LocatorStep1
@@ -15650,6 +15695,7 @@ DragToParams.model_rebuild()
 FillParams.model_rebuild()
 ForceLocatorParams.model_rebuild()
 Locator.model_rebuild()
+LocatorFrame1.model_rebuild()
 LocatorQuery.model_rebuild()
 Metadata.model_rebuild()
 MicrodataItem.model_rebuild()

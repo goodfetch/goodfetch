@@ -60,6 +60,11 @@ pub(super) async fn run(
             return Err(deadline_error(request, last_source, budget.spent()));
         }
         let slice = remaining.min(SLICE);
+        let extras = CheckExtras {
+            force: request.force,
+            events: &DRAG_SOURCE_EVENTS,
+            ..CheckExtras::default()
+        };
         let argument = check::argument(
             Target::Locator(
                 request.locator.selector,
@@ -70,21 +75,33 @@ pub(super) async fn run(
             slice,
             false,
             request.test_id_attribute,
-            CheckExtras {
-                force: request.force,
-                events: &DRAG_SOURCE_EVENTS,
-                ..CheckExtras::default()
-            },
+            extras,
         );
-        let seen = match check_once(
-            &mut turn,
-            &argument,
-            budget,
-            (clock, progress.as_ref(), remaining),
-            &mut answered_source,
-        )
-        .await?
-        {
+        let outcome = if request.locator.frames.is_empty() {
+            check_once(
+                &mut turn,
+                &argument,
+                budget,
+                (clock, progress.as_ref(), remaining),
+                &mut answered_source,
+            )
+            .await?
+        } else {
+            super::frames::check_action(
+                page,
+                &mut turn,
+                request.locator,
+                request.operation,
+                request.test_id_attribute,
+                ("drag_source", false, extras),
+                &argument,
+                budget,
+                (clock, progress.as_ref(), remaining),
+                &mut answered_source,
+            )
+            .await?
+        };
+        let seen = match outcome {
             CheckOutcome::Seen(seen) => seen,
             CheckOutcome::WorldGone => continue,
             CheckOutcome::TimedOut => {
@@ -148,26 +165,43 @@ pub(super) async fn run(
                 return Err(target_deadline(request, target_ref, last_target, budget));
             }
             let slice = remaining.min(SLICE);
+            let target_extras = CheckExtras {
+                force: request.force,
+                ..CheckExtras::default()
+            };
             let argument = check::argument(
                 Target::Locator(target_ref.selector, target_ref.by, target_ref.steps),
                 "drag_target",
                 slice,
                 false,
                 request.test_id_attribute,
-                CheckExtras {
-                    force: request.force,
-                    ..CheckExtras::default()
-                },
+                target_extras,
             );
-            let seen = match check_once(
-                &mut turn,
-                &argument,
-                budget,
-                (clock, progress.as_ref(), remaining),
-                &mut answered_target,
-            )
-            .await?
-            {
+            let outcome = if target_ref.frames.is_empty() {
+                check_once(
+                    &mut turn,
+                    &argument,
+                    budget,
+                    (clock, progress.as_ref(), remaining),
+                    &mut answered_target,
+                )
+                .await?
+            } else {
+                super::frames::check_action(
+                    page,
+                    &mut turn,
+                    target_ref,
+                    request.operation,
+                    request.test_id_attribute,
+                    ("drag_target", false, target_extras),
+                    &argument,
+                    budget,
+                    (clock, progress.as_ref(), remaining),
+                    &mut answered_target,
+                )
+                .await?
+            };
+            let seen = match outcome {
                 CheckOutcome::Seen(seen) => seen,
                 CheckOutcome::WorldGone => continue,
                 CheckOutcome::TimedOut => {

@@ -370,18 +370,92 @@ fn break_ref_cycles(schema: &mut Map<String, Value>) {
         }
     };
 
+    let depths = bfs_def_depths(schema, &defs);
     let mut active = BTreeMap::new();
     let mut visited = BTreeSet::new();
-    break_cycles_in_map(schema, root_is_object, &mut defs, &mut active, &mut visited);
+    // Visit cyclic `$defs` first, ordered by shallowest BFS depth from the root,
+    // so every cycle breaks at its deepest back-edge (e.g. `LocatorQuery -> LocatorStep`
+    // rather than `LocatorStep -> LocatorQuery`) regardless of alphabetical property
+    // order on parent structs like `Locator` (`frames` before `steps`).
+    let mut ordered: Vec<(usize, String)> = defs
+        .keys()
+        .map(|name| {
+            (
+                depths.get(name).copied().unwrap_or(usize::MAX),
+                name.clone(),
+            )
+        })
+        .collect();
+    let in_cycle = cyclic_defs(&defs);
+    ordered.sort_by_key(|(depth, name)| (!in_cycle.contains(name), *depth, name.clone()));
 
-    let remaining: Vec<String> = defs.keys().cloned().collect();
-    for name in remaining {
-        visit_def(&name, root_is_object, &mut defs, &mut active, &mut visited);
+    for (_, name) in &ordered {
+        visit_def(name, root_is_object, &mut defs, &mut active, &mut visited);
     }
+    break_cycles_in_map(schema, root_is_object, &mut defs, &mut active, &mut visited);
 
     if !defs.is_empty() {
         schema.insert("$defs".to_owned(), Value::Object(defs));
     }
+}
+
+/// Computes the shortest `$ref` hop distance from `schema` to each `$defs` entry.
+fn bfs_def_depths(
+    schema: &Map<String, Value>,
+    defs: &Map<String, Value>,
+) -> BTreeMap<String, usize> {
+    let mut depths = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut root_refs = Vec::new();
+    collect_refs(schema, &mut root_refs);
+    for name in root_refs {
+        if defs.contains_key(&name) && !depths.contains_key(&name) {
+            depths.insert(name.clone(), 1);
+            queue.push_back((name, 1));
+        }
+    }
+    while let Some((name, depth)) = queue.pop_front() {
+        if let Some(Value::Object(def_map)) = defs.get(&name) {
+            let mut next_refs = Vec::new();
+            collect_refs(def_map, &mut next_refs);
+            for next in next_refs {
+                if defs.contains_key(&next) && !depths.contains_key(&next) {
+                    depths.insert(next.clone(), depth + 1);
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+    }
+    depths
+}
+
+/// Returns the set of `$defs` names that belong to at least one directed `$ref` cycle.
+fn cyclic_defs(defs: &Map<String, Value>) -> BTreeSet<String> {
+    let mut edges: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (name, val) in defs {
+        let mut refs = Vec::new();
+        if let Some(map) = val.as_object() {
+            collect_refs(map, &mut refs);
+        }
+        edges.insert(name.as_str(), refs);
+    }
+    let mut cyclic = BTreeSet::new();
+    for start in defs.keys() {
+        let mut seen = BTreeSet::new();
+        let mut stack = edges.get(start.as_str()).cloned().unwrap_or_default();
+        while let Some(node) = stack.pop() {
+            if node == *start {
+                cyclic.insert(start.clone());
+                break;
+            }
+            if seen.insert(node.clone())
+                && let Some(next) = edges.get(node.as_str())
+            {
+                stack.extend(next.iter().cloned());
+            }
+        }
+    }
+    cyclic
 }
 
 fn map_is_object_schema(map: &Map<String, Value>) -> bool {

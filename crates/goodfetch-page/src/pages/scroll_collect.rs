@@ -63,19 +63,112 @@ impl Collection<'_> {
     /// Reads every match once through the program's page function.
     async fn read(&self) -> Result<Collected, CallError> {
         let operation = LOCATOR_SCROLL_COLLECT.name;
+        if self.locator.frames.is_empty() {
+            let returns = self
+                .page
+                .life
+                .call(PageEvent::read(self.for_model), async {
+                    self.page
+                        .owner
+                        .reads(CdpPage::of(&self.page.driver))
+                        .await?
+                        .evaluate(&self.prepared, operation)
+                        .await
+                })
+                .await?;
+            return page_functions::collected(page_functions::answered(
+                returns,
+                (self.form, operation),
+            )?);
+        }
         let returns = self
             .page
             .life
-            .call(PageEvent::read(self.for_model), async {
-                self.page
-                    .owner
-                    .reads(CdpPage::of(&self.page.driver))
-                    .await?
-                    .evaluate(&self.prepared, operation)
-                    .await
-            })
+            .call(
+                PageEvent::read(self.for_model),
+                Box::pin(self.read_in_frames(operation)),
+            )
             .await?;
+        let Some(returns) = returns else {
+            return Ok(Collected {
+                rows: Vec::new(),
+                matched: 0,
+                declared: None,
+            });
+        };
         page_functions::collected(page_functions::answered(returns, (self.form, operation))?)
+    }
+
+    async fn read_in_frames(
+        &self,
+        operation: &'static str,
+    ) -> Result<Option<page_functions::Returned>, CallError> {
+        let locator_ref = crate::locator::LocatorRef::of(self.locator);
+        let cdp = CdpPage::of(&self.page.driver);
+        let reads = self.page.owner.reads(cdp.clone()).await?;
+        let frames = match crate::guard::frames::resolve(
+            &cdp,
+            &reads,
+            locator_ref.frames,
+            &self.page.test_id_attribute,
+            operation,
+            true,
+        )
+        .await?
+        {
+            crate::guard::frames::FrameTargets::Invalid { selector, message } => {
+                return Err(crate::locator::unparsed(selector.as_deref(), &message));
+            }
+            crate::guard::frames::FrameTargets::Ambiguous(matches) => {
+                return Err(crate::guard::target_not_unique_now(
+                    self.form,
+                    locator_ref,
+                    matches,
+                ));
+            }
+            crate::guard::frames::FrameTargets::Empty(_) => {
+                return Ok(None);
+            }
+            crate::guard::frames::FrameTargets::Frames(frames) => frames,
+        };
+        if frames.len() == 1 {
+            let frame = &frames[0];
+            return reads
+                .evaluate_in_frame((&frame.session, &frame.frame_id), &self.prepared, operation)
+                .await
+                .map(Some);
+        }
+        let matched = crate::guard::frames::matching_frames(
+            &cdp,
+            &reads,
+            &frames,
+            locator_ref,
+            &self.page.test_id_attribute,
+            operation,
+        )
+        .await?;
+        match matched.len() {
+            0 => Ok(None),
+            1 => {
+                let frame = &matched[0].0;
+                reads
+                    .evaluate_in_frame((&frame.session, &frame.frame_id), &self.prepared, operation)
+                    .await
+                    .map(Some)
+            }
+            _ => {
+                let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
+                Err(crate::guard::frames::target_not_unique_across(
+                    &reads,
+                    &matching_list,
+                    locator_ref,
+                    &self.page.test_id_attribute,
+                    operation,
+                    self.form,
+                )
+                .await?)
+            }
+        }
     }
 
     /// Scrolls the last match into view through the guard, a gesture under

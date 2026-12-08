@@ -793,6 +793,27 @@ export type LocatorBy =
  */
 export type LocatorText = string | LocatorRegex;
 /**
+ * One frame boundary crossed before resolving a locator (ADR 0085):
+ * `frameLocator(selector)`, `locator.contentFrame()`, or the selector-less
+ * `frameLocator()` / `frame_locator(None)` that searches every descendant
+ * frame (same-origin and out-of-process alike).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorFrame".
+ */
+export type LocatorFrame =
+  | {
+      kind: "owner";
+      /**
+       * Locator query matching the frame owner element (`<iframe>` or
+       * `<frame>`) in the enclosing frame.
+       */
+      locator: LocatorQuery;
+    }
+  | {
+      kind: "any";
+    };
+/**
  * One composition step in a locator chain (ADR 0085).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -4669,6 +4690,11 @@ export interface Locator {
    * the root of this locator instead of `selector`.
    */
   by?: LocatorBy | null;
+  /**
+   * Ordered frame hops crossed before matching this locator (ADR 0085).
+   * Empty for a main-frame locator.
+   */
+  frames?: LocatorFrame[];
   /**
    * The page it looks on.
    */

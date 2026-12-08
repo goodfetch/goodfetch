@@ -264,6 +264,8 @@ fn a_probe_that_ran_and_found_nothing_is_verified(#[case] id: &str) {
 
 #[rstest]
 #[case::webdriver("access/2", "probe", "webdriver")]
+#[case::missing_webgl("access/2", "probe", "missing_webgl")]
+#[case::software_renderer("access/2", "probe", "software_renderer")]
 #[case::runtime_enable("access/3", "cdp", "runtime_enable")]
 fn a_probe_signal_is_a_false_success_naming_the_signal(
     #[case] id: &str,
@@ -278,6 +280,117 @@ fn a_probe_signal_is_a_false_success_naming_the_signal(
     assert_eq!(answer["outcome"], "false_success", "{answer}");
     assert_eq!(answer["findings"][0]["check"], check, "{answer}");
     assert_eq!(answer["findings"][0]["observed"], signal, "{answer}");
+}
+
+#[test]
+fn bot_probe_script_falls_back_to_webgl2_and_emits_distinct_missing_webgl_and_software_renderer() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let bot_probe_js =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages/access/bot-probe.js");
+    let harness = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+async function runCase(contexts) {
+  const posted = [];
+  const requested = [];
+  const navProto = {
+    webdriver: false,
+    userAgent: "Mozilla/5.0 Chrome/156.0.0.0 Safari/537.36",
+    languages: ["en-US"],
+    plugins: { 0: {} },
+  };
+  const sandbox = {
+    window: {
+      location: { pathname: "/probe" },
+      outerWidth: 1280,
+      outerHeight: 720,
+      chrome: {},
+    },
+    Navigator: { prototype: navProto },
+    navigator: Object.create(navProto),
+    document: {
+      currentScript: {
+        getAttribute(name) {
+          return name === "data-reports" ? "/reports" : "probe";
+        },
+      },
+      createElement() {
+        return {
+          getContext(kind) {
+            requested.push(kind);
+            return contexts[kind] ?? null;
+          },
+        };
+      },
+    },
+    fetch: async (_url, init) => {
+      posted.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+    Promise,
+    Object,
+    Function,
+    String,
+    RegExp,
+    JSON,
+  };
+  vm.runInNewContext(source, sandbox);
+  await new Promise((r) => setTimeout(r, 20));
+  return { requested, signals: posted.filter((p) => p.check === "probe").map((p) => p.observed) };
+}
+
+// 1. Neither webgl nor webgl2 available -> missing_webgl only.
+const none = await runCase({});
+assert.deepEqual(none.requested, ["webgl", "webgl2"]);
+assert.deepEqual(none.signals, ["missing_webgl"]);
+
+// 2. webgl null, webgl2 SwiftShader -> software_renderer only.
+const fallbackSoft = await runCase({
+  webgl: null,
+  webgl2: {
+    RENDERER: 0x1f01,
+    getExtension(name) {
+      return name === "WEBGL_debug_renderer_info" ? { UNMASKED_RENDERER_WEBGL: 0x9246 } : null;
+    },
+    getParameter(param) {
+      return param === 0x9246 ? "Google SwiftShader" : "WebGL 2.0";
+    },
+  },
+});
+assert.deepEqual(fallbackSoft.requested, ["webgl", "webgl2"]);
+assert.deepEqual(fallbackSoft.signals, ["software_renderer"]);
+
+// 3. webgl null, webgl2 hardware GPU -> no WebGL signal.
+const fallbackHw = await runCase({
+  webgl: null,
+  webgl2: {
+    RENDERER: 0x1f01,
+    getExtension() { return null; },
+    getParameter() { return "ANGLE (Apple, Apple M3, OpenGL 4.1)"; },
+  },
+});
+assert.deepEqual(fallbackHw.requested, ["webgl", "webgl2"]);
+assert.deepEqual(fallbackHw.signals, []);
+"#;
+    let output = env
+        .process_command("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(harness)
+        .arg(&bot_probe_js)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("node executes bot-probe.js unit test");
+    assert!(
+        output.status.success(),
+        "bot-probe.js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[rstest]

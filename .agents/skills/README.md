@@ -25,3 +25,4 @@ First-party skills maintained in this repository and linked from `.claude/skills
 | Skill | Scope | Reference |
 |---|---|---|
 | `quiet-benchmarking` | Exclusive host lock, `strict-exclusive` vs `dev-isolated` execution classes, quiet-host checks, and fail-closed diagnostics | [`docs/testing/benchmarking-host-contract.md`](../../docs/testing/benchmarking-host-contract.md) |
+| `antibot-watch` | Manual (`disable-model-invocation: true`) watch cycle polling live anti-bot/web-access feeds, diffing Goodfetch pins/code/ADRs, and logging freshness in `CHANGELOG.md` | [`rnd/research/anti-bot-wiki/SOURCES.md`](../../rnd/research/anti-bot-wiki/SOURCES.md) |

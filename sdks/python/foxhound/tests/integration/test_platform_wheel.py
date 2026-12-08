@@ -2,9 +2,9 @@
 
 The package's folder, copied as a platform wheel installs it, with the
 Scripted engine under Foxhound's name in its `bin`, serves a program that
-sets no engine-path variable of Foxhound's, three ways. The wheels built and
-installed by `uv` and `pip` wait for issue 3647. TypeScript's
-`platform-package.test.ts` is its twin.
+sets no engine-path variable of Foxhound's, three ways. Packed wheel builds
+and installs through `uv` and `pip` live in `test_foxhound_install.py`
+(issue 3647). TypeScript's `platform-package.test.ts` is its twin.
 """
 
 from __future__ import annotations

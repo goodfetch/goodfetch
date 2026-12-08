@@ -2,8 +2,9 @@
 // installed beside it (ADR 0090): a project laid out as a package manager
 // leaves it, whose platform package holds the Scripted engine under
 // Foxhound's name, runs a program that sets no engine-path variable of
-// Foxhound's. The packages packed and installed by each package manager
-// wait for issue 3647. Python's `test_platform_wheel.py` is its twin.
+// Foxhound's. Packed installs through every package manager live in
+// `install.install.test.ts` (issue 3647). Python's `test_platform_wheel.py`
+// is its twin.
 import {
   chmodSync,
   copyFileSync,

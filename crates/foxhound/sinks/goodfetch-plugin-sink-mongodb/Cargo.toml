@@ -1,0 +1,31 @@
+[package]
+name = "goodfetch-plugin-sink-mongodb"
+description = "First-party MongoDB Sink process speaking ADR 0033's sink.* plugin protocol over stdio JSON-RPC (ADR 0026; issue 1176)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-util = { workspace = true, features = ["alloc", "std"] }
+goodfetch-protocol.workspace = true
+goodfetch-runtime.workspace = true
+mongodb.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+url.workspace = true
+goodfetch-workspace-hack.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+goodfetch-dev-workspace-hack.workspace = true
+
+[lints]
+workspace = true

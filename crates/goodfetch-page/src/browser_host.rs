@@ -133,6 +133,11 @@ const OUTGOING_CAPACITY: usize = 1024;
 /// Byte chunk size read from a Browser host connection.
 const READ_CHUNK: usize = 8 * 1024;
 
+/// Bounded wait for a remote Browser host to settle `$/cancel` and reply before
+/// falling back to local `call_cancelled`, preventing an offline or wedged host
+/// from stalling cancellation indefinitely.
+const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The single-user person partition for known-certificate sync before accounts exist.
 const CALLER: &str = "os_user";
 
@@ -156,6 +161,67 @@ enum Outbound {
     },
 }
 
+/// Sends `$/cancel` and cleans up link maps if an enqueued remote call is
+/// dropped before [`BrowserHostLink::await_call`] or
+/// [`BrowserHostLink::await_streaming`] finishes settling it.
+struct CancelOnDrop {
+    link: Option<Arc<BrowserHostLink>>,
+    id: RequestId,
+    has_handler: bool,
+    is_streaming: bool,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.link = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let Some(link) = self.link.take() else {
+            return;
+        };
+        if link.shutdown.is_cancelled() {
+            return;
+        }
+        let id = self.id.clone();
+        let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
+        let mut unsent = None;
+        if let Some(outgoing) = link.current_outgoing() {
+            match outgoing.try_send(Outbound::Bytes(cancel_line)) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    unsent = Some((outgoing, item));
+                }
+            }
+        }
+        let has_handler = self.has_handler;
+        let is_streaming = self.is_streaming;
+        if unsent.is_some() || has_handler || is_streaming {
+            let owner_link = Arc::clone(&link);
+            link.owner.spawn(async move {
+                if let Some((outgoing, item)) = unsent {
+                    let deadline = owner_link.clock.sleep(CANCEL_SETTLE_TIMEOUT);
+                    tokio::pin!(deadline);
+                    tokio::select! {
+                        biased;
+                        () = owner_link.shutdown.cancelled() => {}
+                        () = &mut deadline => {}
+                        _ = outgoing.send(item) => {}
+                    }
+                }
+                if has_handler {
+                    owner_link.handler_calls.lock().await.remove(&id);
+                }
+                if is_streaming {
+                    owner_link.streams.lock().await.remove(&id);
+                }
+            });
+        }
+    }
+}
+
 /// Handle returned by synchronously enqueueing one outbound JSON-RPC call.
 struct EnqueuedCall {
     id: RequestId,
@@ -163,6 +229,7 @@ struct EnqueuedCall {
     reply_rx: ReplyReceiver,
     has_handler: bool,
     stream_rx: Option<mpsc::Receiver<Vec<Value>>>,
+    cancel_on_drop: CancelOnDrop,
 }
 
 /// Active transport half of a [`BrowserHostLink`], replaced in place when a
@@ -535,7 +602,7 @@ impl BrowserHostLink {
         }
     }
 
-    async fn start_remote_run(&self) -> Result<(), CallError> {
+    async fn start_remote_run(self: &Arc<Self>) -> Result<(), CallError> {
         let start_params = json!({
             "run_id": self.run_id,
             "settings": self.run_settings,
@@ -802,7 +869,7 @@ impl BrowserHostLink {
     /// Synchronously assigns an ID, attaches `_meta` Trace context, and queues
     /// one outbound JSON-RPC call in strict arrival order before returning.
     fn enqueue_call(
-        &self,
+        self: &Arc<Self>,
         method: &'static str,
         mut params: Value,
         with_trace: bool,
@@ -847,17 +914,78 @@ impl BrowserHostLink {
             .map_err(|_| {
                 unreachable_error("the Browser host connection closed or backpressured before the request was sent")
             })?;
+        let cancel_on_drop = CancelOnDrop {
+            link: Some(Arc::clone(self)),
+            id: id.clone(),
+            has_handler,
+            is_streaming: streaming,
+        };
         Ok(EnqueuedCall {
             id,
             span,
             reply_rx,
             has_handler,
             stream_rx,
+            cancel_on_drop,
         })
     }
 
-    /// Awaits an already-enqueued non-streaming request, cancelling remotely on
-    /// `cancel`.
+    /// Sends `$/cancel` for `id` and waits for the remote Browser host's
+    /// settled reply, bounded by [`CANCEL_SETTLE_TIMEOUT`] and link shutdown.
+    /// Returns `None` when the link is offline/closed, shutting down, or
+    /// timed out waiting for the remote reply.
+    async fn settle_cancelled_call(
+        &self,
+        id: &RequestId,
+        reply_rx: &mut ReplyReceiver,
+    ) -> Option<Result<Received, ErrorObject>> {
+        if let Ok(reply) = reply_rx.try_recv() {
+            return Some(reply);
+        }
+        let Some(outgoing) = self.current_outgoing() else {
+            self.pending.lock().await.remove(id);
+            return None;
+        };
+        let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
+        let deadline = self.clock.sleep(CANCEL_SETTLE_TIMEOUT);
+        tokio::pin!(deadline);
+        let sent = tokio::select! {
+            biased;
+            reply = &mut *reply_rx => return reply.ok(),
+            () = self.shutdown.cancelled() => false,
+            () = &mut deadline => {
+                tracing::warn!(
+                    link_id = self.link_id,
+                    "timed out queuing `$/cancel` for Browser host call"
+                );
+                false
+            }
+            res = outgoing.send(Outbound::Bytes(cancel_line)) => res.is_ok(),
+        };
+        if !sent {
+            self.pending.lock().await.remove(id);
+            return None;
+        }
+        let settled = tokio::select! {
+            biased;
+            reply = &mut *reply_rx => reply.ok(),
+            () = self.shutdown.cancelled() => None,
+            () = &mut deadline => {
+                tracing::warn!(
+                    link_id = self.link_id,
+                    "timed out waiting for Browser host to settle cancelled call"
+                );
+                None
+            }
+        };
+        if settled.is_none() {
+            self.pending.lock().await.remove(id);
+        }
+        settled
+    }
+
+    /// Awaits an already-enqueued non-streaming request, forwarding `$/cancel`
+    /// and awaiting the remote Browser host's settled reply on `cancel`.
     async fn await_call(
         &self,
         enqueued: EnqueuedCall,
@@ -869,19 +997,23 @@ impl BrowserHostLink {
             span,
             mut reply_rx,
             has_handler,
+            mut cancel_on_drop,
             ..
         } = enqueued;
-        let answer = async {
-            tokio::select! {
+        let outcome = async {
+            let reply = tokio::select! {
                 biased;
-                reply = &mut reply_rx => reply,
-                () = cancel.cancelled() => {
-                    if let Some(outgoing) = self.current_outgoing() {
-                        let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
-                        let _ = outgoing.send(Outbound::Bytes(cancel_line)).await;
-                    }
-                    reply_rx.await
-                }
+                reply = &mut reply_rx => Some(reply),
+                () = cancel.cancelled() => None,
+            };
+            match reply {
+                Some(Ok(answer)) => Ok(Ok(answer)),
+                Some(Err(_)) if cancel.is_cancelled() => Err(cancelled_by_client()),
+                Some(Err(closed)) => Ok(Err(closed)),
+                None => match self.settle_cancelled_call(&id, &mut reply_rx).await {
+                    Some(answer) => Ok(Ok(answer)),
+                    None => Err(cancelled_by_client()),
+                },
             }
         }
         .instrument(span.clone())
@@ -890,6 +1022,8 @@ impl BrowserHostLink {
         if has_handler {
             self.handler_calls.lock().await.remove(&id);
         }
+        cancel_on_drop.disarm();
+        let answer = outcome?;
         let remote = self.remote.upgrade();
         decode_reply(
             answer,
@@ -902,7 +1036,7 @@ impl BrowserHostLink {
     }
 
     /// Awaits an already-enqueued streaming call, bridging credits and
-    /// `$/events` batches.
+    /// `$/events` batches and settling remote `$/cancel` replies cleanly.
     async fn await_streaming(
         self: &Arc<Self>,
         enqueued: EnqueuedCall,
@@ -914,24 +1048,31 @@ impl BrowserHostLink {
             span,
             mut reply_rx,
             stream_rx,
+            mut cancel_on_drop,
             ..
         } = enqueued;
         let mut stream_rx = stream_rx.expect("invariant: streaming call created stream channel");
         let stream = context.stream();
         let local_call_id = context.id();
-        let mut cancel_sent = false;
 
-        let answer = async {
+        let (outcome, cancelled) = async {
             loop {
                 tokio::select! {
                     biased;
-                    reply = &mut reply_rx => break reply,
-                    () = context.cancelled(), if !cancel_sent => {
-                        cancel_sent = true;
-                        if let Some(outgoing) = self.current_outgoing() {
-                            let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
-                            let _ = outgoing.send(Outbound::Bytes(cancel_line)).await;
-                        }
+                    reply = &mut reply_rx => {
+                        let outcome = match reply {
+                            Ok(answer) => Ok(Ok(answer)),
+                            Err(_) if context.is_cancelled() => Err(cancelled_by_client()),
+                            Err(closed) => Ok(Err(closed)),
+                        };
+                        break (outcome, false);
+                    }
+                    () = context.cancelled() => {
+                        let outcome = match self.settle_cancelled_call(&id, &mut reply_rx).await {
+                            Some(answer) => Ok(Ok(answer)),
+                            None => Err(cancelled_by_client()),
+                        };
+                        break (outcome, true);
                     }
                     Some(batch) = stream_rx.recv() => {
                         self.forward_event_batch(batch, remote, &local_call_id, stream).await;
@@ -956,9 +1097,13 @@ impl BrowserHostLink {
         .await;
 
         self.streams.lock().await.remove(&id);
-        while let Ok(batch) = stream_rx.try_recv() {
-            self.forward_event_batch(batch, remote, &local_call_id, stream)
-                .await;
+        cancel_on_drop.disarm();
+        let answer = outcome?;
+        if !cancelled || matches!(&answer, Ok(Ok(_))) {
+            while let Ok(batch) = stream_rx.try_recv() {
+                self.forward_event_batch(batch, remote, &local_call_id, stream)
+                    .await;
+            }
         }
 
         decode_reply(
@@ -974,7 +1119,7 @@ impl BrowserHostLink {
     /// Sends one JSON-RPC request to the Browser host under a `CLIENT` span
     /// (ADR 0132), injecting `params._meta` while the engine exports spans.
     pub(crate) async fn call(
-        &self,
+        self: &Arc<Self>,
         method: &'static str,
         params: Value,
         cancel: CancellationToken,
@@ -983,7 +1128,7 @@ impl BrowserHostLink {
     }
 
     async fn call_raw(
-        &self,
+        self: &Arc<Self>,
         method: &'static str,
         params: Value,
         cancel: CancellationToken,
@@ -995,7 +1140,7 @@ impl BrowserHostLink {
 
     /// Finishes the remote Run and closes the connection so a listening
     /// Browser host wipes its profile and exits.
-    pub(crate) async fn finish_and_close(&self) {
+    pub(crate) async fn finish_and_close(self: &Arc<Self>) {
         self.tracker.set_lifecycle(SessionState::Closed).await;
         self.page_permits.lock().clear();
         self.mirrored_pauses.lock().clear();
@@ -2081,6 +2226,10 @@ impl RemoteSessions {
                 None
             };
 
+            if operation.cancellable && context.is_cancelled() {
+                return Some(Box::pin(async { Err(cancelled_by_client()) }));
+            }
+
             let needs_deferred_enqueue = operation.name == SESSION_NEW_PAGE.name
                 || (link.tracker.kind() == HostKind::Personal && link.current_outgoing().is_none());
 
@@ -2094,6 +2243,9 @@ impl RemoteSessions {
                     } else {
                         None
                     };
+                    if operation.cancellable && context.is_cancelled() {
+                        return Err(cancelled_by_client());
+                    }
                     let enqueued =
                         link.enqueue_call(operation.name, parsed, true, handler, is_streaming)?;
                     remote
@@ -3213,6 +3365,18 @@ fn insert_nested(root: &mut Map<String, Value>, key: &str, value: Value) {
             .as_object_mut()
             .expect("invariant: ensured object above");
     }
+}
+
+fn cancelled_by_client() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "The call was cancelled by its Client.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
 }
 
 pub(super) fn unreachable_error(message: impl Into<String>) -> CallError {

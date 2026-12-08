@@ -41,6 +41,8 @@ goodfetch-engine.workspace = true
 goodfetch-mcp = { workspace = true, optional = true }
 goodfetch-notification.workspace = true
 goodfetch-page.workspace = true
+# AI verbs (`page.observe`, `locator.observe`, ADR 0091; issue #829).
+goodfetch-plan.workspace = true
 # The runtimes the executables and a linked engine build (ADR 0081).
 goodfetch-runtime.workspace = true
 goodfetch-protocol.workspace = true

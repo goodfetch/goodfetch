@@ -13,6 +13,7 @@
 //! This is Rust's `daemon` mode play.
 
 mod no_outcomes;
+mod observe;
 
 use goodfetch_collie_client::logging::engine_log_level;
 use goodfetch_collie_client::transport::{Endpoint, Network};

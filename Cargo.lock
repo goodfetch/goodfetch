@@ -3031,6 +3031,7 @@ dependencies = [
  "goodfetch-mcp",
  "goodfetch-notification",
  "goodfetch-page",
+ "goodfetch-plan",
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-schedule",

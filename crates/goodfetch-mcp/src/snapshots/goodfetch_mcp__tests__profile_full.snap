@@ -576,6 +576,21 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).",
+      "input_schema_keys": [
+        "instruction",
+        "locator",
+        "model",
+        "timeout"
+      ],
+      "name": "locator_observe",
+      "operation": "locator.observe"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": true,
@@ -1008,6 +1023,21 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       ],
       "name": "page_mouse_wheel",
       "operation": "page.mouse.wheel"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).",
+      "input_schema_keys": [
+        "instruction",
+        "model",
+        "page_id",
+        "timeout"
+      ],
+      "name": "page_observe",
+      "operation": "page.observe"
     },
     {
       "annotations": {
@@ -1570,5 +1600,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 188896
+  "tools_list_bytes": 194795
 }

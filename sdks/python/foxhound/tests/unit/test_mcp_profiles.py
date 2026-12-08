@@ -107,7 +107,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
     assert profile_summary == snapshot(
         {
             "crawl": {
-                "count": 60,
+                "count": 62,
                 "tools": [
                     "crawl_start",
                     "identity_list",
@@ -123,6 +123,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_hover",
                     "locator_is_hidden",
                     "locator_is_visible",
+                    "locator_observe",
                     "locator_press",
                     "locator_press_sequentially",
                     "locator_scroll_into_view_if_needed",
@@ -149,6 +150,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_mouse_move",
                     "page_mouse_up",
                     "page_mouse_wheel",
+                    "page_observe",
                     "page_pause",
                     "page_read",
                     "page_reload",
@@ -170,7 +172,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 155811,
+                "wire_bytes": 161804,
             },
             "data": {
                 "count": 10,
@@ -189,7 +191,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                 "wire_bytes": 19638,
             },
             "browser": {
-                "count": 52,
+                "count": 54,
                 "tools": [
                     "identity_list",
                     "locator_blur",
@@ -204,6 +206,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_hover",
                     "locator_is_hidden",
                     "locator_is_visible",
+                    "locator_observe",
                     "locator_press",
                     "locator_press_sequentially",
                     "locator_scroll_into_view_if_needed",
@@ -230,6 +233,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_mouse_move",
                     "page_mouse_up",
                     "page_mouse_wheel",
+                    "page_observe",
                     "page_pause",
                     "page_read",
                     "page_reload",
@@ -244,10 +248,10 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 128992,
+                "wire_bytes": 134985,
             },
             "agent": {
-                "count": 52,
+                "count": 54,
                 "tools": [
                     "identity_list",
                     "locator_blur",
@@ -262,6 +266,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_hover",
                     "locator_is_hidden",
                     "locator_is_visible",
+                    "locator_observe",
                     "locator_press",
                     "locator_press_sequentially",
                     "locator_scroll_into_view_if_needed",
@@ -288,6 +293,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_mouse_move",
                     "page_mouse_up",
                     "page_mouse_wheel",
+                    "page_observe",
                     "page_pause",
                     "page_read",
                     "page_reload",
@@ -302,7 +308,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 128992,
+                "wire_bytes": 134985,
             },
             "run": {
                 "count": 22,
@@ -334,7 +340,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 125,
+                "count": 127,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -382,6 +388,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_hover",
                     "locator_is_hidden",
                     "locator_is_visible",
+                    "locator_observe",
                     "locator_press",
                     "locator_press_sequentially",
                     "locator_scroll_into_view_if_needed",
@@ -410,6 +417,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "page_mouse_move",
                     "page_mouse_up",
                     "page_mouse_wheel",
+                    "page_observe",
                     "page_pause",
                     "page_read",
                     "page_reload",
@@ -462,7 +470,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 234248,
+                "wire_bytes": 240241,
             },
         }
     )

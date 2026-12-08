@@ -40,6 +40,7 @@ pub fn composition_with(handler_pages: impl HandlerPages + 'static) -> Compositi
             handler_pages,
             Arc::new(Detector),
         ))
+        .with(goodfetch_plan::contribution())
 }
 
 /// What a Browser host's engine is composed of (ADRs 0022, 0096): only the

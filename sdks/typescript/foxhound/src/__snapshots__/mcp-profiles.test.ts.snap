@@ -62,7 +62,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > crawl_start, run
 exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's tools/list projection, annotations, and wire bytes match snapshot and Collie parity > foxhound-mcp-profiles-tools-list 1`] = `
 {
   "agent": {
-    "count": 52,
+    "count": 54,
     "tools": [
       "identity_list",
       "locator_blur",
@@ -77,6 +77,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "locator_hover",
       "locator_is_hidden",
       "locator_is_visible",
+      "locator_observe",
       "locator_press",
       "locator_press_sequentially",
       "locator_scroll_into_view_if_needed",
@@ -103,6 +104,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_mouse_move",
       "page_mouse_up",
       "page_mouse_wheel",
+      "page_observe",
       "page_pause",
       "page_read",
       "page_reload",
@@ -117,10 +119,10 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 128992,
+    "wireBytes": 134985,
   },
   "browser": {
-    "count": 52,
+    "count": 54,
     "tools": [
       "identity_list",
       "locator_blur",
@@ -135,6 +137,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "locator_hover",
       "locator_is_hidden",
       "locator_is_visible",
+      "locator_observe",
       "locator_press",
       "locator_press_sequentially",
       "locator_scroll_into_view_if_needed",
@@ -161,6 +164,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_mouse_move",
       "page_mouse_up",
       "page_mouse_wheel",
+      "page_observe",
       "page_pause",
       "page_read",
       "page_reload",
@@ -175,7 +179,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 128992,
+    "wireBytes": 134985,
   },
   "code": {
     "count": 0,
@@ -183,7 +187,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 12,
   },
   "crawl": {
-    "count": 60,
+    "count": 62,
     "tools": [
       "crawl_start",
       "identity_list",
@@ -199,6 +203,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "locator_hover",
       "locator_is_hidden",
       "locator_is_visible",
+      "locator_observe",
       "locator_press",
       "locator_press_sequentially",
       "locator_scroll_into_view_if_needed",
@@ -225,6 +230,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_mouse_move",
       "page_mouse_up",
       "page_mouse_wheel",
+      "page_observe",
       "page_pause",
       "page_read",
       "page_reload",
@@ -246,7 +252,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 155811,
+    "wireBytes": 161804,
   },
   "data": {
     "count": 10,
@@ -265,7 +271,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 19638,
   },
   "full": {
-    "count": 125,
+    "count": 127,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -313,6 +319,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "locator_hover",
       "locator_is_hidden",
       "locator_is_visible",
+      "locator_observe",
       "locator_press",
       "locator_press_sequentially",
       "locator_scroll_into_view_if_needed",
@@ -341,6 +348,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "page_mouse_move",
       "page_mouse_up",
       "page_mouse_wheel",
+      "page_observe",
       "page_pause",
       "page_read",
       "page_reload",
@@ -393,7 +401,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 234245,
+    "wireBytes": 240238,
   },
   "run": {
     "count": 22,

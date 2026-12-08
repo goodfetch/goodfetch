@@ -209,6 +209,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "instruction",
+        "locator",
+        "model",
+        "timeout"
+      ],
+      "name": "locator_observe",
+      "operation": "locator.observe"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": true,
@@ -591,6 +605,20 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "input_schema_keys": [
+        "instruction",
+        "model",
+        "page_id",
+        "timeout"
+      ],
+      "name": "page_observe",
+      "operation": "page.observe"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false,
@@ -880,5 +908,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 155177
+  "tools_list_bytes": 161076
 }

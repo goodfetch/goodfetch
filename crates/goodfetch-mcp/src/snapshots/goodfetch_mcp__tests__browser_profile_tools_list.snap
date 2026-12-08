@@ -140,6 +140,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
   },
   {
     "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "locator_observe",
+    "operation": "locator.observe"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": true,
@@ -419,6 +428,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
     "input_schema_type": "object",
     "name": "page_mouse_wheel",
     "operation": "page.mouse.wheel"
+  },
+  {
+    "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "page_observe",
+    "operation": "page.observe"
   },
   {
     "annotations": {

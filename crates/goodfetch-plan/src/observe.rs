@@ -310,6 +310,61 @@ pub(crate) mod test_support {
         arrived_in: PROTOCOL_VERSION,
     };
 
+    pub(crate) async fn run_session(
+        env: &TestEnv,
+        composition: Composition,
+        clock: Clock,
+        hello: Value,
+        messages: Vec<Value>,
+    ) -> Vec<Value> {
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: goodfetch_test_client::product_version(),
+            channel: Channel::CratesIo,
+        };
+        let engine =
+            Engine::new(identity, &composition).expect("invariant: test composition composes");
+        let deps = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock,
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let (served, replies) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            async move {
+                let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut out = Vec::with_capacity(messages.len());
+                for message in std::iter::once(hello).chain(messages) {
+                    let mut line = serde_json::to_vec(&message).unwrap();
+                    line.push(b'\n');
+                    writer.write_all(&line).await.unwrap();
+                    let reply = loop {
+                        let line = lines.next_line().await.unwrap().unwrap();
+                        let reply: Value = serde_json::from_str(&line).unwrap();
+                        if reply["id"] == message["id"] {
+                            break reply;
+                        }
+                    };
+                    out.push(reply);
+                }
+                writer.shutdown().await.unwrap();
+                out
+            }
+        );
+        served.expect("invariant: in-memory engine finished cleanly");
+        drop(engine);
+        drop(composition);
+        replies
+    }
+
     pub(crate) async fn with_live_run<T, F, Fut>(body: F) -> T
     where
         T: Send + 'static,
@@ -330,78 +385,36 @@ pub(crate) mod test_support {
                         let body_slot = Arc::clone(&body_for_handler);
                         let result_slot = Arc::clone(&result_for_handler);
                         async move {
-                            let run_id =
-                                RunId::parse(params["run_id"].as_str().unwrap_or("plan-test-run"))
-                                    .map_err(|error| {
-                                        CallError::protocol(
-                                            ProtocolFailure::InternalError,
-                                            error.to_string(),
-                                        )
-                                    })?;
-                            let run = context.runs().live(run_id).await.map_err(|error| {
-                                CallError::protocol(
-                                    ProtocolFailure::InternalError,
-                                    error.to_string(),
-                                )
+                            let id = params["run_id"].as_str().unwrap_or("plan-test-run");
+                            let run_id = RunId::parse(id).map_err(|err| {
+                                CallError::protocol(ProtocolFailure::InternalError, err.to_string())
+                            })?;
+                            let run = context.runs().live(run_id).await.map_err(|err| {
+                                CallError::protocol(ProtocolFailure::InternalError, err.to_string())
                             })?;
                             let func = body_slot.lock().await.take().expect("probe runs once");
-                            let value = func(run).await;
-                            *result_slot.lock().await = Some(value);
+                            *result_slot.lock().await = Some(func(run).await);
                             Ok::<Value, CallError>(json!({ "ok": true }))
                         }
                     },
                 )),
             );
 
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: goodfetch_test_client::product_version(),
-            channel: Channel::CratesIo,
-        };
-        let engine =
-            Engine::new(identity, &composition).expect("invariant: test composition composes");
         let env = TestEnv::new();
-        let deps = Dependencies {
-            environment: std::collections::BTreeMap::new(),
-            keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
-            clock: Clock::paused(env.start_time()),
-            entropy: Entropy::seeded(env.seed()),
-            blocking: BlockingPolicy::Inline,
-            run_state_location: RunStateLocation::PerMajor,
-            run_state: RunStateOptions::default(),
-            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
-        };
-
-        let (network, dialer) = transport::in_memory();
-        let (served, ()) = tokio::join!(
-            engine.run_attached(Network::InMemory(network), deps),
-            async move {
-                let (reader, mut writer) = dialer.connect().await.unwrap().split();
-                let mut lines = BufReader::new(reader).lines();
-                for message in [
-                    goodfetch_test_client::hello(Product::Collie),
-                    json!({ "jsonrpc": "2.0", "id": 1, "method": "run.start", "params": { "run_id": "plan-test-run" } }),
-                    json!({ "jsonrpc": "2.0", "id": 2, "method": PROBE.name, "params": { "run_id": "plan-test-run" } }),
-                ] {
-                    let mut line = serde_json::to_vec(&message).unwrap();
-                    line.push(b'\n');
-                    writer.write_all(&line).await.unwrap();
-                    let reply = loop {
-                        let line = lines.next_line().await.unwrap().unwrap();
-                        let reply: Value = serde_json::from_str(&line).unwrap();
-                        if reply["id"] == message["id"] {
-                            break reply;
-                        }
-                    };
-                    assert!(reply.get("result").is_some(), "unexpected error: {reply}");
-                }
-                writer.shutdown().await.unwrap();
-            }
-        );
-        served.expect("invariant: in-memory engine finished cleanly");
-        drop(engine);
-        drop(composition);
+        let replies = run_session(
+            &env,
+            composition,
+            Clock::paused(env.start_time()),
+            goodfetch_test_client::hello(Product::Collie),
+            vec![
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "run.start", "params": { "run_id": "plan-test-run" } }),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": PROBE.name, "params": { "run_id": "plan-test-run" } }),
+            ],
+        )
+        .await;
+        for reply in replies {
+            assert!(reply.get("result").is_some(), "unexpected error: {reply}");
+        }
         result_slot
             .lock()
             .await
@@ -427,14 +440,7 @@ mod tests {
     use std::sync::Arc;
 
     use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::entropy::Entropy;
-    use goodfetch_engine::home::{Home, RunStateLocation};
-    use goodfetch_engine::run_state::RunStateOptions;
-    use goodfetch_engine::tasks::BlockingPolicy;
-    use goodfetch_engine::transport::{self, Network};
-    use goodfetch_engine::{
-        CallContext, Channel, Composition, Contribution, Dependencies, Engine, Identity, RunOfCall,
-    };
+    use goodfetch_engine::{CallContext, Composition, Contribution, RunOfCall};
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::Surface;
     use goodfetch_protocol::page::observe::{ObserveResult, StepSource};
@@ -443,7 +449,6 @@ mod tests {
     use goodfetch_test_support::TestEnv;
     use httpmock::prelude::*;
     use serde_json::{Value, json};
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     use crate::contribution::{contribution, contribution_with};
     use crate::observation::{Observation, ObservationAnswer, ObservationSource};
@@ -519,60 +524,7 @@ mod tests {
         })
     }
 
-    async fn run_session(
-        env: &TestEnv,
-        composition: Composition,
-        clock: Clock,
-        hello: Value,
-        messages: Vec<Value>,
-    ) -> Vec<Value> {
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: goodfetch_test_client::product_version(),
-            channel: Channel::CratesIo,
-        };
-        let engine =
-            Engine::new(identity, &composition).expect("invariant: test composition composes");
-        let deps = Dependencies {
-            environment: BTreeMap::new(),
-            keychain: goodfetch_engine::secrets::Keychain::absent(),
-            home: Home::new(env.home().to_owned()),
-            clock,
-            entropy: Entropy::seeded(env.seed()),
-            blocking: BlockingPolicy::Inline,
-            run_state_location: RunStateLocation::PerMajor,
-            run_state: RunStateOptions::default(),
-            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
-        };
-        let (network, dialer) = transport::in_memory();
-        let (served, replies) = tokio::join!(
-            engine.run_attached(Network::InMemory(network), deps),
-            async move {
-                let (reader, mut writer) = dialer.connect().await.unwrap().split();
-                let mut lines = BufReader::new(reader).lines();
-                let mut out = Vec::with_capacity(messages.len());
-                for message in std::iter::once(hello).chain(messages) {
-                    let mut line = serde_json::to_vec(&message).unwrap();
-                    line.push(b'\n');
-                    writer.write_all(&line).await.unwrap();
-                    let reply = loop {
-                        let line = lines.next_line().await.unwrap().unwrap();
-                        let reply: Value = serde_json::from_str(&line).unwrap();
-                        if reply["id"] == message["id"] {
-                            break reply;
-                        }
-                    };
-                    out.push(reply);
-                }
-                writer.shutdown().await.unwrap();
-                out
-            }
-        );
-        served.expect("invariant: in-memory engine finished cleanly");
-        drop(engine);
-        drop(composition);
-        replies
-    }
+    use super::test_support::run_session;
 
     fn test_composition(run_id: &str, source: Arc<dyn ObservationSource>) -> Composition {
         let page_runs = Arc::new(FixedPageRun {

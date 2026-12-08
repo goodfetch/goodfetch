@@ -2670,6 +2670,127 @@ class SessionPageCheck(TypedDict):
     """
 
 
+class SessionPoolSourcesSavedIdentity(TypedDict):
+    """A Saved identity, by its name."""
+
+    kind: Literal["saved_identity"]
+
+    name: str
+    """Its name."""
+
+
+class SessionPoolSourcesStateFile(TypedDict):
+    """A file of cookies and storage, read on the program's machine and
+    sent over the connection.
+    """
+
+    domains: NotRequired[list[str] | None]
+    """The registrable domains its navigation is bound to."""
+
+    format: NotRequired[Literal["storage_state", "cookies_txt", "cdp_cookies", "session_export"] | None]
+    """Its format, detected when left out."""
+
+    key: NotRequired[str | None]
+    """The Secret reference that opens a session export bundle: its
+    age identity or its passphrase, never the value itself.
+    """
+
+    kind: Literal["state_file"]
+
+    path: str
+    """The file."""
+
+
+class SessionPoolSourcesCookieHeader(TypedDict):
+    """A `Cookie` header's cookies, for one domain."""
+
+    domain: str
+    """Its domain."""
+
+    header: str
+    """The header's value."""
+
+    kind: Literal["cookie_header"]
+
+
+class SessionPoolSourcesProfileDirectory(TypedDict):
+    """A Profile directory, used in place."""
+
+    browser: Literal["chrome", "edge", "brave", "chromium", "firefox", "safari"]
+    """Its browser family."""
+
+    chromium_profile: NotRequired[str | None]
+    """A Chromium-family profile within it."""
+
+    domains: list[str]
+    """The registrable domains its navigation is bound to."""
+
+    kind: Literal["profile_directory"]
+
+    path: str
+    """The directory."""
+
+
+class SessionPoolSourcesInstalledBrowser(TypedDict):
+    """The data of a browser the person installed, read once."""
+
+    browser: Literal["chrome", "edge", "brave", "chromium", "firefox", "safari"]
+    """Its browser family."""
+
+    chromium_profile: NotRequired[str | None]
+    """A Chromium-family profile of it."""
+
+    domains: list[str]
+    """The registrable domains its data is read for."""
+
+    executable: NotRequired[str | None]
+    """Optional explicit path to that installed browser's executable;
+    when omitted, discovers the browser on standard OS install paths.
+    """
+
+    kind: Literal["installed_browser"]
+
+    path: NotRequired[str | None]
+    """Optional non-default user data directory for the installed browser;
+    when omitted, resolves the OS default user data directory.
+    """
+
+
+class SessionPoolSourcesRunningBrowser(TypedDict):
+    """A browser the person runs, reached through its consented connection."""
+
+    browser: Literal["chrome", "edge", "brave", "chromium", "firefox", "safari"]
+    """Its browser family."""
+
+    domains: list[str]
+    """The registrable domains its navigation is bound to."""
+
+    kind: Literal["running_browser"]
+
+    path: NotRequired[str | None]
+    """Optional user data directory holding `DevToolsActivePort`; when
+    omitted, resolves the OS default user data directory for `browser`.
+    """
+
+
+class SessionPoolSourcesCDPURL(TypedDict):
+    """A browser at a CDP address (ADR 0115)."""
+
+    domains: NotRequired[list[str] | None]
+    """The registrable domains its navigation is bound to."""
+
+    exclusive: NotRequired[bool | None]
+    """Whether nothing else drives the browser (ADR 0114)."""
+
+    headers: NotRequired[Mapping[str, str] | None]
+    """Headers its connection sends, each value a Secret reference."""
+
+    kind: Literal["cdp_url"]
+
+    url: str
+    """The address."""
+
+
 class ConnectionSessionPoolSettings(TypedDict):
     """The `session.pool` settings of `FoxhoundSettings`."""
 
@@ -2713,6 +2834,12 @@ class ConnectionSessionPoolSettings(TypedDict):
     """How many requests one Session of a crawl's Session pool serves at once under `session.pool.growth: on_demand`: 1. Unset, a Session serves any number, so the pool opens one Session for each client and proxy tier.
 
     `session.pool.session_concurrency`.
+    """
+
+    sources: NotRequired[list[SessionPoolSourcesSavedIdentity | SessionPoolSourcesStateFile | SessionPoolSourcesCookieHeader | SessionPoolSourcesProfileDirectory | SessionPoolSourcesInstalledBrowser | SessionPoolSourcesRunningBrowser | SessionPoolSourcesCDPURL] | None]
+    """Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+
+    `session.pool.sources`.
     """
 
 
@@ -5353,6 +5480,12 @@ class RunSessionPoolSettings(TypedDict):
     `session.pool.session_concurrency`.
     """
 
+    sources: NotRequired[list[SessionPoolSourcesSavedIdentity | SessionPoolSourcesStateFile | SessionPoolSourcesCookieHeader | SessionPoolSourcesProfileDirectory | SessionPoolSourcesInstalledBrowser | SessionPoolSourcesRunningBrowser | SessionPoolSourcesCDPURL] | None]
+    """Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+
+    `session.pool.sources`.
+    """
+
 
 class RunSessionRecoverySettings(TypedDict):
     """The `session.recovery` settings of `CrawlSettings`."""
@@ -6022,6 +6155,16 @@ class LabelSecretsSettings(TypedDict):
     """
 
 
+class LabelSessionPoolSettings(TypedDict):
+    """The `session.pool` settings of `LabelSettings`."""
+
+    sources: NotRequired[list[SessionPoolSourcesSavedIdentity | SessionPoolSourcesStateFile | SessionPoolSourcesCookieHeader | SessionPoolSourcesProfileDirectory | SessionPoolSourcesInstalledBrowser | SessionPoolSourcesRunningBrowser | SessionPoolSourcesCDPURL] | None]
+    """Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+
+    `session.pool.sources`.
+    """
+
+
 class LabelSessionSettings(TypedDict):
     """The `session` settings of `LabelSettings`."""
 
@@ -6030,6 +6173,8 @@ class LabelSessionSettings(TypedDict):
 
     `session.page_check`.
     """
+
+    pool: NotRequired[LabelSessionPoolSettings]
 
     source: NotRequired[SessionSourceSavedIdentity | SessionSourceStateFile | SessionSourceCookieHeader | SessionSourceProfileDirectory | SessionSourceInstalledBrowser | SessionSourceRunningBrowser | SessionSourceCDPURL | None]
     """Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.

@@ -510,6 +510,7 @@ async fn execute_hook(
             let pooled = PooledSession {
                 id: session_id.clone(),
                 source: None,
+                source_origin: None,
                 address_ordinal: None,
                 proxy_kind: None,
                 place: HeldPlace::default(),
@@ -772,6 +773,7 @@ fn pooled_ephemeral_session(session_id: &SessionId) -> PooledSession {
     PooledSession {
         id: session_id.clone(),
         source: None,
+        source_origin: None,
         address_ordinal: None,
         proxy_kind: None,
         place: HeldPlace::default(),

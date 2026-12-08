@@ -1947,6 +1947,20 @@ pub mod session {
                 ],
             );
 
+        /// Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.
+        ///
+        /// `session.pool.sources`. `None` clears it.
+        pub const SOURCES: crate::settings::Setting<
+            Option<Vec<::goodfetch_protocol::settings::session_source::SessionSource>>,
+        > = crate::settings::Setting::new(
+            "session.pool.sources",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
         /// A word a setting of this module takes, as the catalog spells it.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Affinity {

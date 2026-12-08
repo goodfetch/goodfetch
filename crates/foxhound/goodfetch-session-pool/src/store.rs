@@ -128,6 +128,12 @@ pub(crate) struct Stored {
     pub(crate) open: BTreeMap<(PoolKey, u64), StoredSession>,
     /// How many Sessions each pool ever opened.
     pub(crate) opened: BTreeMap<PoolKey, u64>,
+    /// How many browser Sessions each pool ever opened, for round-robin
+    /// `session.pool.sources` rotation across resumes (#1081).
+    pub(crate) browser_opened: BTreeMap<PoolKey, u64>,
+    /// The 0-based browser-Session ordinal of each browser Session in
+    /// `pool_sessions`, keyed by `(pool, position)`.
+    pub(crate) browser_ordinals: BTreeMap<(PoolKey, u64), u64>,
     /// Each domain key a block moved.
     pub(crate) tiers: BTreeMap<String, StoredTier>,
     /// The local-address rotation's next position.
@@ -208,9 +214,24 @@ pub(crate) fn read(connection: &Connection) -> rusqlite::Result<Stored> {
         let (domain_key, block) = row?;
         blocked.entry(domain_key).or_default().insert(block);
     }
+    let mut browser_opened: BTreeMap<PoolKey, u64> = BTreeMap::new();
+    let mut browser_ordinals: BTreeMap<(PoolKey, u64), u64> = BTreeMap::new();
+    let mut browsers = connection.prepare_cached(
+        "SELECT pool, position FROM pool_sessions WHERE sends_from = 'browser' ORDER BY pool, position",
+    )?;
+    for row in browsers.query_map([], |row| {
+        Ok((pool(row.get::<_, String>(0)?), unsigned(row.get(1)?)))
+    })? {
+        let (key, position) = row?;
+        let next = browser_opened.entry(key.clone()).or_default();
+        browser_ordinals.insert((key, position), *next);
+        *next += 1;
+    }
     Ok(Stored {
         open,
         opened,
+        browser_opened,
+        browser_ordinals,
         tiers,
         next_ordinal: next_ordinal.map_or(0, unsigned),
         blocked,

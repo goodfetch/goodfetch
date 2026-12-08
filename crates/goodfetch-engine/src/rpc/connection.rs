@@ -89,7 +89,7 @@ use super::websocket::{
 };
 use super::{
     Line, cancelled_by_client, failure_line, handshake, not_in_product, notification_line, record,
-    record_cancel, success_line,
+    record_cancel, resolve_settled_cancel, success_line,
 };
 use crate::accounts::{Carriage, Principal};
 use crate::call_error::CallError;
@@ -2033,11 +2033,12 @@ impl Session<'_> {
         let arrived = Arrived::new(params, self.dispatch.work());
         let started = handler
             .call(arrived.params(), context)
-            .and_then(|answer| Ok((answer, arrived.preamble()?)));
-        let (answer, preamble) = match started {
+            .and_then(|started| Ok((started, arrived.preamble()?)));
+        let (started, preamble) = match started {
             Ok(started) => started,
             Err(error) => return Err((id, error)),
         };
+        let settles_cancellation = started.settles_cancellation;
         let meta = self.trace_for(preamble.meta.as_ref());
         let span = trace::server_span(operation.name, &id, &preamble.ids, meta);
         let closing = self.closing.clone().filter(|_| operation.cancellable);
@@ -2056,11 +2057,12 @@ impl Session<'_> {
                 connection: Arc::clone(&self.connection),
                 runs_of_calls: Arc::clone(&self.dispatch.runs_of_calls),
                 cancelled: operation.cancellable.then(|| token.clone()),
+                settles_cancellation,
                 closing: closing.clone(),
             }
-            .recorded(answer)
+            .recorded(started.answer)
         } else {
-            answer
+            started.answer
         };
         let answer = CallWatch {
             answer: answer.instrument(span.clone()),
@@ -2077,6 +2079,7 @@ impl Session<'_> {
         );
         let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
         let form = preamble.form.unwrap_or_else(|| self.form());
+        let cancel_mode = cancel_mode(operation.cancellable && !preamble.raw, settles_cancellation);
         // Each call keeps its own task (the audit's E1-4, kept by #1898):
         // the Connection goes on reading while a handler waits, a
         // `$/cancel` reaches the call at once, and [`MAX_IN_FLIGHT`] caps
@@ -2085,7 +2088,7 @@ impl Session<'_> {
             let line = await_call(
                 answer,
                 operation.name,
-                operation.cancellable && !preamble.raw,
+                cancel_mode,
                 &id,
                 &token,
                 closing.as_ref(),
@@ -2517,7 +2520,7 @@ impl LocalDispatcher for RpcLocalDispatcher {
             let arrived = Arrived::new(call.params_raw.as_deref(), dispatch.work());
             let started = handler
                 .call(arrived.params(), context)
-                .and_then(|answer| Ok((answer, arrived.preamble()?)));
+                .and_then(|started| Ok((started.answer, arrived.preamble()?)));
             let (answer, preamble) = match started {
                 Ok(started) => started,
                 Err(error) => {
@@ -2866,9 +2869,9 @@ async fn run_routed_locally(
     let arrived = Arrived::new(params_raw, dispatch.work());
     let started = handler
         .call(arrived.params(), context)
-        .and_then(|answer| Ok((answer, arrived.preamble()?)));
+        .and_then(|started| Ok((started, arrived.preamble()?)));
     match started {
-        Ok((answer, preamble)) => {
+        Ok((started, preamble)) => {
             let effective_meta = preamble
                 .meta
                 .as_ref()
@@ -2876,13 +2879,13 @@ async fn run_routed_locally(
                 .or(fallback_trace);
             let span = trace::server_span(operation.name, id, &preamble.ids, effective_meta);
             let answer = CallWatch {
-                answer: answer.instrument(span.clone()),
+                answer: started.answer.instrument(span.clone()),
                 metrics: dispatch.metrics.clone(),
             };
             await_call(
                 answer,
                 operation.name,
-                operation.cancellable,
+                cancel_mode(operation.cancellable, started.settles_cancellation),
                 id,
                 token,
                 closing,
@@ -2899,6 +2902,27 @@ async fn run_routed_locally(
     }
 }
 
+/// How [`await_call`] handles `token` cancellation for a dispatched call.
+#[derive(Clone, Copy)]
+enum CancelMode {
+    /// Not cancellable (or cancellation already wrapped by `RawCall`).
+    None,
+    /// Abort by dropping `answer` when `token` cancels.
+    Abort,
+    /// Let `answer` observe `token` and settle cancellation before returning.
+    Settle,
+}
+
+fn cancel_mode(cancellable: bool, settles_cancellation: bool) -> CancelMode {
+    if !cancellable {
+        CancelMode::None
+    } else if settles_cancellation {
+        CancelMode::Settle
+    } else {
+        CancelMode::Abort
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared call-await helper carrying span, cancellation token, and wire error formatting"
@@ -2906,7 +2930,7 @@ async fn run_routed_locally(
 async fn await_call<F>(
     answer: F,
     method: &str,
-    cancellable: bool,
+    cancel_mode: CancelMode,
     id: &RequestId,
     token: &CancellationToken,
     closing: Option<&Closing>,
@@ -2916,16 +2940,16 @@ async fn await_call<F>(
 where
     F: Future<Output = Result<crate::composition::Answered, CallError>>,
 {
-    let answered = if cancellable {
-        tokio::select! {
+    let answered = match cancel_mode {
+        CancelMode::None => answer.await,
+        CancelMode::Abort => tokio::select! {
             biased;
             answered = answer => answered,
             () = token.cancelled() => Err(closing
                 .and_then(Closing::error)
                 .unwrap_or_else(cancelled_by_client)),
-        }
-    } else {
-        answer.await
+        },
+        CancelMode::Settle => resolve_settled_cancel(answer.await, token, closing),
     };
     let line = match answered {
         Ok(answered) => {
@@ -3338,7 +3362,7 @@ async fn serve_http_records_inner(
 
     let arrived = Arrived::new(Some(&params_json), context.dispatch.work());
     let answer = match handler.call(arrived.params(), call_context) {
-        Ok(answer) => answer,
+        Ok(started) => started.answer,
         Err(error) => {
             record(operation, Some(error.code()));
             return HttpAnswer {

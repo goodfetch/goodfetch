@@ -125,7 +125,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::page_value::PageOpening;
-use crate::sync::{AsyncMutex, Mutex as StdMutex, MutexGuard};
+use crate::sync::{Mutex as StdMutex, MutexGuard};
 
 use crate::sessions::lifecycle::SessionState;
 use offline::{HostBackOutcome, HostKind, OFFLINE_PAUSE_REASON, OfflineSessionTracker};
@@ -140,43 +140,226 @@ const OUTGOING_CAPACITY: usize = 1024;
 /// Byte chunk size read from a Browser host connection.
 const READ_CHUNK: usize = 8 * 1024;
 
+/// Bounded wait for a remote Browser host to settle `$/cancel` and reply before
+/// falling back to local `call_cancelled`, preventing an offline or wedged host
+/// from stalling cancellation indefinitely.
+const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The single-user person partition for known-certificate sync before accounts exist.
 const CALLER: &str = "os_user";
 
 type ReplySender = oneshot::Sender<Result<Received, ErrorObject>>;
 type ReplyReceiver = oneshot::Receiver<Result<Received, ErrorObject>>;
-type PendingMap = Arc<AsyncMutex<BTreeMap<RequestId, ReplySender>>>;
-type StreamMap = Arc<AsyncMutex<BTreeMap<RequestId, mpsc::Sender<Vec<Value>>>>>;
-type HandlerMap = Arc<AsyncMutex<BTreeMap<RequestId, (RequestId, Client)>>>;
-type ReverseCancelMap = Arc<StdMutex<BTreeMap<RequestId, CancellationToken>>>;
+type CallsMap = Arc<StdMutex<LinkCalls>>;
+type ReverseCancelMap =
+    Arc<StdMutex<BTreeMap<(TransportGeneration, RequestId), CancellationToken>>>;
+
+/// Monotonic counter identifying one attached transport connection on a
+/// [`BrowserHostLink`], so EOF or writer exit on an older transport never
+/// detaches or clears calls belonging to a reconnected transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TransportGeneration(u64);
+
+/// Active transport half of a [`BrowserHostLink`], replaced in place when a
+/// personal Browser host reconnects after going offline.
+struct ActiveTransport {
+    generation: TransportGeneration,
+    outgoing: mpsc::Sender<Outbound>,
+    transport_shutdown: CancellationToken,
+}
+
+/// One in-flight remote JSON-RPC call tracked under [`LinkCalls`].
+struct PendingCall {
+    reply: ReplySender,
+    /// Set by `spawn_writer` right before writing the request bytes to the
+    /// transport so cancelled or dropped queued requests are skipped and
+    /// never sent without a matching `$/cancel`.
+    sent: bool,
+    generation: TransportGeneration,
+}
+
+/// Synchronized transport and per-call maps for one [`BrowserHostLink`].
+/// Never held across `.await`.
+#[derive(Default)]
+struct LinkCalls {
+    next_generation: u64,
+    transport: Option<ActiveTransport>,
+    pending: BTreeMap<RequestId, PendingCall>,
+    streams: BTreeMap<RequestId, (TransportGeneration, mpsc::Sender<Vec<Value>>)>,
+    /// Active `page.route` / `session.route` / `page.on_dialog` / `session.on_login`
+    /// calls on this link: maps `remote_call_id` -> `(generation, local_call_id, local_client)`.
+    handler_calls: BTreeMap<RequestId, (TransportGeneration, RequestId, Client)>,
+}
+
+impl LinkCalls {
+    fn attach_transport(
+        &mut self,
+        outgoing: mpsc::Sender<Outbound>,
+        transport_shutdown: CancellationToken,
+    ) -> (TransportGeneration, Option<ActiveTransport>) {
+        self.next_generation = self.next_generation.saturating_add(1);
+        let generation = TransportGeneration(self.next_generation);
+        let previous = self.transport.replace(ActiveTransport {
+            generation,
+            outgoing,
+            transport_shutdown,
+        });
+        if let Some(ref prev) = previous {
+            self.clear_generation(prev.generation);
+        }
+        (generation, previous)
+    }
+
+    fn insert_call(
+        &mut self,
+        id: RequestId,
+        generation: TransportGeneration,
+        reply: ReplySender,
+        handler: Option<(RequestId, Client)>,
+        stream: Option<mpsc::Sender<Vec<Value>>>,
+    ) {
+        self.pending.insert(
+            id.clone(),
+            PendingCall {
+                reply,
+                sent: false,
+                generation,
+            },
+        );
+        if let Some((local_id, client)) = handler {
+            self.handler_calls
+                .insert(id.clone(), (generation, local_id, client));
+        }
+        if let Some(tx) = stream {
+            self.streams.insert(id, (generation, tx));
+        }
+    }
+
+    /// Removes `id` from `pending`, `streams`, and `handler_calls`, returning
+    /// whether `spawn_writer` had already committed to writing it.
+    fn remove_call(&mut self, id: &RequestId) -> bool {
+        let was_sent = self.pending.remove(id).is_some_and(|entry| entry.sent);
+        self.streams.remove(id);
+        self.handler_calls.remove(id);
+        was_sent
+    }
+
+    fn clear_generation(&mut self, generation: TransportGeneration) {
+        self.pending
+            .retain(|_, entry| entry.generation != generation);
+        self.streams.retain(|_, (g, _)| *g != generation);
+        self.handler_calls.retain(|_, (g, _, _)| *g != generation);
+    }
+
+    fn clear_unsent_for_generation(
+        &mut self,
+        generation: TransportGeneration,
+        failed_id: Option<&RequestId>,
+    ) {
+        let mut removed = Vec::new();
+        self.pending.retain(|id, entry| {
+            let drop_entry =
+                entry.generation == generation && (!entry.sent || failed_id == Some(id));
+            if drop_entry {
+                removed.push(id.clone());
+            }
+            !drop_entry
+        });
+        for id in &removed {
+            self.streams.remove(id);
+            self.handler_calls.remove(id);
+        }
+    }
+
+    fn detach_generation(&mut self, generation: TransportGeneration) -> Option<ActiveTransport> {
+        if self
+            .transport
+            .as_ref()
+            .is_some_and(|t| t.generation == generation)
+        {
+            self.transport.take()
+        } else {
+            None
+        }
+    }
+
+    fn has_newer_generation(&self, generation: TransportGeneration) -> bool {
+        self.next_generation > generation.0
+    }
+}
 
 /// One message queued synchronously in strict arrival order onto a Browser host
 /// link's writer task.
 enum Outbound {
     Bytes(Vec<u8>),
-    Request {
-        id: RequestId,
-        bytes: Vec<u8>,
-        reply: ReplySender,
-        handler: Option<(RequestId, Client)>,
-        stream: Option<mpsc::Sender<Vec<Value>>>,
-    },
+    Request { id: RequestId, bytes: Vec<u8> },
+}
+
+struct CancelOnDropState {
+    link: Arc<BrowserHostLink>,
+    id: RequestId,
+    outgoing: mpsc::Sender<Outbound>,
+}
+
+/// Sends `$/cancel` (only if the writer already committed to sending the
+/// request) and cleans up link maps if an enqueued remote call is dropped
+/// before [`BrowserHostLink::await_call`] or
+/// [`BrowserHostLink::await_streaming`] finishes settling it.
+struct CancelOnDrop {
+    state: Option<CancelOnDropState>,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.state = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let Some(CancelOnDropState { link, id, outgoing }) = self.state.take() else {
+            return;
+        };
+        // Never call `.lock()` inside `Drop` (STYLE.md:85 / ADR 0148):
+        // `lock_on_drop()` avoids double-panicking when unwinding past an
+        // interrupted lock.
+        let was_sent = match link.calls.lock_on_drop() {
+            Some(mut calls) => calls.remove_call(&id),
+            None => return,
+        };
+        if !was_sent || link.shutdown.is_cancelled() {
+            return;
+        }
+        let cancel_line = wire::notification_line(CANCEL, &CancelParams { id });
+        match outgoing.try_send(Outbound::Bytes(cancel_line)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let owner_link = Arc::clone(&link);
+                    link.owner.spawn(async move {
+                        let deadline = owner_link.clock.sleep(CANCEL_SETTLE_TIMEOUT);
+                        tokio::pin!(deadline);
+                        tokio::select! {
+                            biased;
+                            () = owner_link.shutdown.cancelled() => {}
+                            () = &mut deadline => {}
+                            _ = outgoing.send(item) => {}
+                        }
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Handle returned by synchronously enqueueing one outbound JSON-RPC call.
 struct EnqueuedCall {
     id: RequestId,
     span: tracing::Span,
-    reply_rx: ReplyReceiver,
-    has_handler: bool,
-    stream_rx: Option<mpsc::Receiver<Vec<Value>>>,
-}
-
-/// Active transport half of a [`BrowserHostLink`], replaced in place when a
-/// personal Browser host reconnects after going offline.
-struct ActiveTransport {
     outgoing: mpsc::Sender<Outbound>,
-    transport_shutdown: CancellationToken,
+    reply_rx: ReplyReceiver,
+    stream_rx: Option<mpsc::Receiver<Vec<Value>>>,
+    cancel_on_drop: CancelOnDrop,
 }
 
 /// One active raw CDP lending endpoint opened on a remote Browser host (ADR 0003).
@@ -197,13 +380,8 @@ pub(crate) struct BrowserHostLink {
     run_identity: RunIdentity,
     run_state: RunState,
     open_lends: StdMutex<BTreeMap<String, OpenRemoteLend>>,
-    transport: StdMutex<Option<ActiveTransport>>,
+    calls: CallsMap,
     next_id: AtomicI64,
-    pending: PendingMap,
-    streams: StreamMap,
-    /// Active `page.route` / `session.route` / `page.on_dialog` / `session.on_login`
-    /// calls on this link: maps `remote_call_id` -> `(local_call_id, local_client)`.
-    handler_calls: HandlerMap,
     /// In-flight reverse handler requests (`route.handle` / `dialog.handle` / `session.login`)
     /// keyed by the Browser host's request ID so `$/cancel` forwards to the program.
     reverse_cancels: ReverseCancelMap,
@@ -441,11 +619,8 @@ impl BrowserHostLink {
             run_identity: run.identity.clone(),
             run_state: run.state.clone(),
             open_lends: StdMutex::new(BTreeMap::new()),
-            transport: StdMutex::new(None),
+            calls: Arc::new(StdMutex::new(LinkCalls::default())),
             next_id: AtomicI64::new(1),
-            pending: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            streams: Arc::new(AsyncMutex::new(BTreeMap::new())),
-            handler_calls: Arc::new(AsyncMutex::new(BTreeMap::new())),
             reverse_cancels: Arc::new(StdMutex::new(BTreeMap::new())),
             remote,
             shutdown,
@@ -480,10 +655,11 @@ impl BrowserHostLink {
         let (reader, writer) = connection.split();
         let (outgoing, outgoing_rx) = mpsc::channel::<Outbound>(OUTGOING_CAPACITY);
 
-        if let Some(previous) = self.transport.lock().replace(ActiveTransport {
-            outgoing: outgoing.clone(),
-            transport_shutdown: transport_shutdown.clone(),
-        }) {
+        let (generation, previous) = self
+            .calls
+            .lock()
+            .attach_transport(outgoing.clone(), transport_shutdown.clone());
+        if let Some(previous) = previous {
             previous.transport_shutdown.cancel();
         }
 
@@ -492,17 +668,15 @@ impl BrowserHostLink {
             writer,
             outgoing_rx,
             transport_shutdown.clone(),
-            Arc::clone(&self.pending),
-            Arc::clone(&self.streams),
-            Arc::clone(&self.handler_calls),
+            generation,
+            Arc::clone(&self.calls),
         );
 
         LinkReader {
             link_id: self.link_id,
+            generation,
             run_identity: self.run_identity.clone(),
-            pending: Arc::clone(&self.pending),
-            streams: Arc::clone(&self.streams),
-            handlers: Arc::clone(&self.handler_calls),
+            calls: Arc::clone(&self.calls),
             reverse_cancels: Arc::clone(&self.reverse_cancels),
             outgoing,
             remote,
@@ -520,7 +694,11 @@ impl BrowserHostLink {
     }
 
     fn current_outgoing(&self) -> Option<mpsc::Sender<Outbound>> {
-        self.transport.lock().as_ref().map(|t| t.outgoing.clone())
+        self.calls
+            .lock()
+            .transport
+            .as_ref()
+            .map(|t| t.outgoing.clone())
     }
 
     /// Sends one `$/attach_lease` notification over this Browser host link
@@ -753,7 +931,7 @@ impl BrowserHostLink {
         }
     }
 
-    async fn start_remote_run(&self) -> Result<(), CallError> {
+    async fn start_remote_run(self: &Arc<Self>) -> Result<(), CallError> {
         let start_params = json!({
             "run_id": self.run_id,
             "settings": self.run_settings,
@@ -782,15 +960,26 @@ impl BrowserHostLink {
 
     /// Handles an unexpected transport drop on this link (`LinkReader` EOF
     /// while `!self.shutdown.is_cancelled()`).
-    async fn on_transport_lost(self: &Arc<Self>, remote: &RemoteSessions) {
+    async fn on_transport_lost(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        remote: &RemoteSessions,
+    ) {
         if self.shutdown.is_cancelled() {
             return;
         }
-        self.mirrored_pauses.lock().clear();
-        // Detach the dead outgoing channel so subsequent calls observe offline.
-        if let Some(previous) = self.transport.lock().take() {
+        // Ignore late EOF notifications from a superseded transport generation.
+        let detached = {
+            let mut calls = self.calls.lock();
+            if calls.has_newer_generation(generation) {
+                return;
+            }
+            calls.detach_generation(generation)
+        };
+        if let Some(previous) = detached {
             previous.transport_shutdown.cancel();
         }
+        self.mirrored_pauses.lock().clear();
         // Record every open remote raw CDP attach on this link as `unconfirmed`
         // in the Audit log and Run state (ADR 0003).
         let dropped: Vec<OpenRemoteLend> = {
@@ -813,33 +1002,62 @@ impl BrowserHostLink {
             remote.drop_page_leases_for_link(self);
         }
         if let Ok(effect) = self.tracker.on_link_lost().await {
-            // Personal Browser host went Offline: cut any active Lent
-            // attaches and put the Run in a "your browser is offline"
-            // Human pause until the host reconnects.
-            if matches!(
-                effect,
-                crate::sessions::lifecycle::SessionEffect::EndAttachAndSuspend
-            ) {
-                remote.drop_lends_for_link(self);
-            }
-            let session = self
-                .session_id
-                .lock()
-                .as_ref()
-                .map_or_else(|| self.run_id.as_str().to_owned(), |s| s.0.clone());
-            let held = self.progress.pause(HumanPause {
-                session,
-                page: String::new(),
-                reason: Some(OFFLINE_PAUSE_REASON.to_owned()),
-                until: Some("browser_host_reconnect".to_owned()),
-                raised_by: PauseOrigin::Engine {
-                    step: EngineStep::BrowserOffline,
-                },
-                since: std::time::SystemTime::from(self.clock.timestamp()),
-                deadline: None,
-            });
-            self.tracker.hold_pause(held).await;
+            self.apply_offline_effect(generation, effect, remote).await;
         }
+    }
+
+    async fn apply_offline_effect(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        effect: crate::sessions::lifecycle::SessionEffect,
+        remote: &RemoteSessions,
+    ) {
+        // Re-check after awaiting `tracker.on_link_lost()`: if a newer
+        // generation attached (and possibly ran `on_host_back(true)` before
+        // `on_link_lost()` acquired the tracker lock), restore the tracker
+        // and skip raising a stuck `"your browser is offline"` Human pause.
+        let (superseded, has_active_transport) = {
+            let calls = self.calls.lock();
+            (
+                calls.has_newer_generation(generation),
+                calls.transport.is_some(),
+            )
+        };
+        if superseded {
+            if has_active_transport {
+                let _ = self.tracker.on_host_back(true).await;
+            }
+            return;
+        }
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        // Personal Browser host went Offline: cut any active Lent
+        // attaches and put the Run in a "your browser is offline"
+        // Human pause until the host reconnects.
+        if matches!(
+            effect,
+            crate::sessions::lifecycle::SessionEffect::EndAttachAndSuspend
+        ) {
+            remote.drop_lends_for_link(self);
+        }
+        let session = self
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(|| self.run_id.as_str().to_owned(), |s| s.0.clone());
+        let held = self.progress.pause(HumanPause {
+            session,
+            page: String::new(),
+            reason: Some(OFFLINE_PAUSE_REASON.to_owned()),
+            until: Some("browser_host_reconnect".to_owned()),
+            raised_by: PauseOrigin::Engine {
+                step: EngineStep::BrowserOffline,
+            },
+            since: std::time::SystemTime::from(self.clock.timestamp()),
+            deadline: None,
+        });
+        self.tracker.hold_pause(held).await;
     }
 
     /// Attaches a reconnected personal Browser host transport and transitions
@@ -870,17 +1088,7 @@ impl BrowserHostLink {
         }
         let outcome = tokio::select! {
             biased;
-            () = context.cancelled() => {
-                return Err(CallError::new(
-                    &CALL_CANCELLED,
-                    "call cancelled while waiting for personal Browser host to reconnect",
-                    &CallCancelledDetails {
-                        by: CancelledBy::Program,
-                        closed: None,
-                        person: None,
-                    },
-                ));
-            }
+            () = context.cancelled() => return Err(cancelled_by_client()),
             res = self.tracker.wait_for_return(self.offline_wait_bound) => res?,
         };
         match outcome {
@@ -899,21 +1107,35 @@ impl BrowserHostLink {
     /// `Events`, registering any newly announced `page_id` first and updating
     /// [`HostGovernor`] on `engine.system_info`.
     fn start_event_bridge(self: &Arc<Self>, remote: Arc<RemoteSessions>) {
-        let Some(outgoing) = self.current_outgoing() else {
+        let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let Ok(subscribe_bytes) = wire::request_line(
+            &id,
+            EVENTS_SUBSCRIBE.name,
+            &EventsSubscribeParams::default(),
+        ) else {
             return;
         };
-        let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, mut rx) = mpsc::channel::<Vec<Value>>(64);
         let (reply_tx, _reply_rx) = oneshot::channel();
-        let subscribe_params = EventsSubscribeParams::default();
-        if let Ok(line) = wire::request_line(&id, EVENTS_SUBSCRIBE.name, &subscribe_params) {
-            let _ = outgoing.try_send(Outbound::Request {
-                id: id.clone(),
-                bytes: line,
-                reply: reply_tx,
-                handler: None,
-                stream: Some(tx),
-            });
+        let (outgoing, shutdown) = {
+            let mut calls = self.calls.lock();
+            let Some(active) = calls.transport.as_ref() else {
+                return;
+            };
+            let outgoing = active.outgoing.clone();
+            let generation = active.generation;
+            let shutdown = active.transport_shutdown.clone();
+            calls.insert_call(id.clone(), generation, reply_tx, None, Some(tx));
+            if outgoing
+                .try_send(Outbound::Request {
+                    id: id.clone(),
+                    bytes: subscribe_bytes,
+                })
+                .is_err()
+            {
+                calls.remove_call(&id);
+                return;
+            }
             let credit = wire::notification_line(
                 CREDIT,
                 &CreditParams {
@@ -922,12 +1144,8 @@ impl BrowserHostLink {
                 },
             );
             let _ = outgoing.try_send(Outbound::Bytes(credit));
-        }
-        let shutdown = self
-            .transport
-            .lock()
-            .as_ref()
-            .map_or_else(|| self.shutdown.clone(), |t| t.transport_shutdown.clone());
+            (outgoing, shutdown)
+        };
         let link = Arc::clone(self);
         let events = self.events.clone();
         let run_id = self.run_id.clone();
@@ -942,45 +1160,8 @@ impl BrowserHostLink {
                     },
                 };
                 let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
-                for mut envelope in batch {
-                    let Some(name) = envelope
-                        .get("event")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                    else {
-                        continue;
-                    };
-                    let Some(data) = envelope.get_mut("data") else {
-                        continue;
-                    };
-                    // Feed Browser host governor reports into HostGovernor (ADR 0040; issue 754).
-                    if name == "engine.system_info" {
-                        link.update_governor(data);
-                    }
-                    // Translate remote IDs and register any newly announced page_id
-                    // (popups, session pages) BEFORE publishing to subscribers.
-                    remote.translate_event_data(&link, data);
-                    // Release governor permit and mark page closed when a remote
-                    // page closes (including after `page.close { run_before_unload: true }`).
-                    if name == "page.close"
-                        && let Some(pid) = data.get("page_id").and_then(Value::as_str)
-                    {
-                        let local_pid = PageId(pid.to_owned());
-                        link.release_page_permit(&local_pid);
-                        remote.mark_page_closed(&local_pid, &link.run_id);
-                    }
-                    if let Some(event) = goodfetch_protocol::page::ENTRIES
-                        .events
-                        .iter()
-                        .find(|event| event.name == name)
-                    {
-                        let scope = data
-                            .get("run_id")
-                            .and_then(Value::as_str)
-                            .or(Some(run_id.as_str()));
-                        events.publish(event, scope, data).await;
-                    }
-                }
+                link.publish_event_bridge_batch(batch, &remote, &events, &run_id)
+                    .await;
                 if count > 0 {
                     let refill = wire::notification_line(
                         CREDIT,
@@ -989,12 +1170,60 @@ impl BrowserHostLink {
                             credits: count,
                         },
                     );
-                    if outgoing.send(Outbound::Bytes(refill)).await.is_err() {
+                    let send_ok = tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => false,
+                        res = outgoing.send(Outbound::Bytes(refill)) => res.is_ok(),
+                    };
+                    if !send_ok {
                         break;
                     }
                 }
             }
         });
+    }
+
+    async fn publish_event_bridge_batch(
+        self: &Arc<Self>,
+        batch: Vec<Value>,
+        remote: &RemoteSessions,
+        events: &Events,
+        run_id: &RunId,
+    ) {
+        for mut envelope in batch {
+            let Some(name) = envelope
+                .get("event")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(data) = envelope.get_mut("data") else {
+                continue;
+            };
+            if name == "engine.system_info" {
+                self.update_governor(data);
+            }
+            remote.translate_event_data(self, data);
+            if name == "page.close"
+                && let Some(pid) = data.get("page_id").and_then(Value::as_str)
+            {
+                let local_pid = PageId(pid.to_owned());
+                self.release_page_permit(&local_pid);
+                remote.mark_page_closed(&local_pid, &self.run_id);
+            }
+            if let Some(event) = goodfetch_protocol::page::ENTRIES
+                .events
+                .iter()
+                .find(|event| event.name == name)
+            {
+                let scope = data
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .or(Some(run_id.as_str()));
+                events.publish(event, scope, data).await;
+            }
+        }
     }
 
     /// Feeds one `engine.system_info` report from the Browser host into
@@ -1015,15 +1244,7 @@ impl BrowserHostLink {
         }
         tokio::select! {
             biased;
-            () = context.cancelled() => Err(CallError::new(
-                &CALL_CANCELLED,
-                "cancelled while waiting for Browser host governor page admission",
-                &CallCancelledDetails {
-                    by: CancelledBy::Program,
-                    closed: None,
-                    person: None,
-                },
-            )),
+            () = context.cancelled() => Err(cancelled_by_client()),
             permit = self.run_share.admit(WorkKind::BrowserPage) => Ok(Some(permit)),
         }
     }
@@ -1041,7 +1262,7 @@ impl BrowserHostLink {
     /// Synchronously assigns an ID, attaches `_meta` Trace context, and queues
     /// one outbound JSON-RPC call in strict arrival order before returning.
     fn enqueue_call(
-        &self,
+        self: &Arc<Self>,
         method: &'static str,
         mut params: Value,
         with_trace: bool,
@@ -1051,9 +1272,6 @@ impl BrowserHostLink {
         if let Some(negotiated) = self.negotiated.get() {
             negotiated.check_call(method, &params)?;
         }
-        let outgoing = self.current_outgoing().ok_or_else(|| {
-            unreachable_error("the Browser host connection closed before the request was sent")
-        })?;
         let span = if with_trace {
             trace::client_span(method)
         } else {
@@ -1074,29 +1292,135 @@ impl BrowserHostLink {
         } else {
             (None, None)
         };
-        let has_handler = handler.is_some();
-        outgoing
-            .try_send(Outbound::Request {
+        let outgoing = {
+            let mut calls = self.calls.lock();
+            let Some(active) = calls.transport.as_ref() else {
+                return Err(unreachable_error(
+                    "the Browser host connection closed before the request was sent",
+                ));
+            };
+            let outgoing = active.outgoing.clone();
+            let generation = active.generation;
+            calls.insert_call(id.clone(), generation, reply_tx, handler, stream_tx);
+            if outgoing
+                .try_send(Outbound::Request {
+                    id: id.clone(),
+                    bytes,
+                })
+                .is_err()
+            {
+                calls.remove_call(&id);
+                return Err(unreachable_error(
+                    "the Browser host connection closed or backpressured before the request was sent",
+                ));
+            }
+            outgoing
+        };
+        let cancel_on_drop = CancelOnDrop {
+            state: Some(CancelOnDropState {
+                link: Arc::clone(self),
                 id: id.clone(),
-                bytes,
-                reply: reply_tx,
-                handler,
-                stream: stream_tx,
-            })
-            .map_err(|_| {
-                unreachable_error("the Browser host connection closed or backpressured before the request was sent")
-            })?;
+                outgoing: outgoing.clone(),
+            }),
+        };
         Ok(EnqueuedCall {
             id,
             span,
+            outgoing,
             reply_rx,
-            has_handler,
             stream_rx,
+            cancel_on_drop,
         })
     }
 
-    /// Awaits an already-enqueued non-streaming request, cancelling remotely on
-    /// `cancel`.
+    /// Sends `$/cancel` for `id` and waits for the remote Browser host's
+    /// settled reply, bounded by [`CANCEL_SETTLE_TIMEOUT`] and link shutdown.
+    /// Returns `None` when the request was never written, or when the link is
+    /// offline/closed, shutting down, or timed out waiting for the remote reply.
+    async fn settle_cancelled_call(
+        &self,
+        id: &RequestId,
+        reply_rx: &mut ReplyReceiver,
+        outgoing: &mpsc::Sender<Outbound>,
+    ) -> Option<Result<Received, ErrorObject>> {
+        enum PendingStatus {
+            UnsentRemoved,
+            Sent,
+            AlreadyRemoved,
+        }
+        match reply_rx.try_recv() {
+            Ok(reply) => return Some(reply),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.calls.lock().remove_call(id);
+                return None;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+        let status = {
+            let mut calls = self.calls.lock();
+            match calls.pending.get(id) {
+                Some(entry) if !entry.sent => {
+                    calls.remove_call(id);
+                    PendingStatus::UnsentRemoved
+                }
+                Some(_) => PendingStatus::Sent,
+                None => PendingStatus::AlreadyRemoved,
+            }
+        };
+        match status {
+            PendingStatus::UnsentRemoved => return None,
+            PendingStatus::AlreadyRemoved => {
+                let deadline = self.clock.sleep(CANCEL_SETTLE_TIMEOUT);
+                tokio::pin!(deadline);
+                return tokio::select! {
+                    biased;
+                    reply = &mut *reply_rx => reply.ok(),
+                    () = self.shutdown.cancelled() => None,
+                    () = &mut deadline => None,
+                };
+            }
+            PendingStatus::Sent => {}
+        }
+        let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
+        let deadline = self.clock.sleep(CANCEL_SETTLE_TIMEOUT);
+        tokio::pin!(deadline);
+        let sent = tokio::select! {
+            biased;
+            reply = &mut *reply_rx => return reply.ok(),
+            () = self.shutdown.cancelled() => false,
+            () = &mut deadline => {
+                tracing::warn!(
+                    link_id = self.link_id,
+                    "timed out queuing `$/cancel` for Browser host call"
+                );
+                false
+            }
+            res = outgoing.send(Outbound::Bytes(cancel_line)) => res.is_ok(),
+        };
+        if !sent {
+            self.calls.lock().remove_call(id);
+            return None;
+        }
+        let settled = tokio::select! {
+            biased;
+            reply = &mut *reply_rx => reply.ok(),
+            () = self.shutdown.cancelled() => None,
+            () = &mut deadline => {
+                tracing::warn!(
+                    link_id = self.link_id,
+                    "timed out waiting for Browser host to settle cancelled call"
+                );
+                None
+            }
+        };
+        if settled.is_none() {
+            self.calls.lock().remove_call(id);
+        }
+        settled
+    }
+
+    /// Awaits an already-enqueued non-streaming request, forwarding `$/cancel`
+    /// and awaiting the remote Browser host's settled reply on `cancel`.
     async fn await_call(
         &self,
         enqueued: EnqueuedCall,
@@ -1106,29 +1430,36 @@ impl BrowserHostLink {
         let EnqueuedCall {
             id,
             span,
+            outgoing,
             mut reply_rx,
-            has_handler,
+            mut cancel_on_drop,
             ..
         } = enqueued;
-        let answer = async {
-            tokio::select! {
+        let outcome = async {
+            let reply = tokio::select! {
                 biased;
-                reply = &mut reply_rx => reply,
-                () = cancel.cancelled() => {
-                    if let Some(outgoing) = self.current_outgoing() {
-                        let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
-                        let _ = outgoing.send(Outbound::Bytes(cancel_line)).await;
-                    }
-                    reply_rx.await
-                }
+                reply = &mut reply_rx => Some(reply),
+                () = cancel.cancelled() => None,
+            };
+            match reply {
+                Some(Ok(answer)) => Ok(Ok(answer)),
+                Some(Err(_)) if cancel.is_cancelled() => Err(cancelled_by_client()),
+                Some(Err(closed)) => Ok(Err(closed)),
+                None => match self
+                    .settle_cancelled_call(&id, &mut reply_rx, &outgoing)
+                    .await
+                {
+                    Some(answer) => Ok(Ok(answer)),
+                    None => Err(cancelled_by_client()),
+                },
             }
         }
         .instrument(span.clone())
         .await;
 
-        if has_handler {
-            self.handler_calls.lock().await.remove(&id);
-        }
+        self.calls.lock().remove_call(&id);
+        cancel_on_drop.disarm();
+        let answer = outcome?;
         let remote = self.remote.upgrade();
         decode_reply(
             answer,
@@ -1140,8 +1471,26 @@ impl BrowserHostLink {
         )
     }
 
+    /// Detaches and closes `stream_rx` before settling `$/cancel` so >32
+    /// in-flight `$/events` batches cannot block `LinkReader` ahead of the
+    /// settled remote reply (ADR 0038).
+    async fn cancel_streaming_call(
+        &self,
+        id: &RequestId,
+        reply_rx: &mut ReplyReceiver,
+        stream_rx: &mut mpsc::Receiver<Vec<Value>>,
+        outgoing: &mpsc::Sender<Outbound>,
+    ) -> StreamOutcome {
+        self.calls.lock().streams.remove(id);
+        stream_rx.close();
+        match self.settle_cancelled_call(id, reply_rx, outgoing).await {
+            Some(answer) => Ok(Ok(answer)),
+            None => Err(cancelled_by_client()),
+        }
+    }
+
     /// Awaits an already-enqueued streaming call, bridging credits and
-    /// `$/events` batches.
+    /// `$/events` batches and settling remote `$/cancel` replies cleanly.
     async fn await_streaming(
         self: &Arc<Self>,
         enqueued: EnqueuedCall,
@@ -1151,53 +1500,42 @@ impl BrowserHostLink {
         let EnqueuedCall {
             id,
             span,
+            outgoing,
             mut reply_rx,
             stream_rx,
-            ..
+            mut cancel_on_drop,
         } = enqueued;
         let mut stream_rx = stream_rx.expect("invariant: streaming call created stream channel");
         let stream = context.stream();
         let local_call_id = context.id();
-        let mut cancel_sent = false;
 
-        let answer = async {
-            loop {
-                tokio::select! {
-                    biased;
-                    reply = &mut reply_rx => break reply,
-                    () = context.cancelled(), if !cancel_sent => {
-                        cancel_sent = true;
-                        if let Some(outgoing) = self.current_outgoing() {
-                            let cancel_line = wire::notification_line(CANCEL, &CancelParams { id: id.clone() });
-                            let _ = outgoing.send(Outbound::Bytes(cancel_line)).await;
-                        }
-                    }
-                    Some(batch) = stream_rx.recv() => {
-                        self.forward_event_batch(batch, remote, &local_call_id, stream).await;
-                    }
-                    granted = stream.spend(256) => {
-                        let count = u32::try_from(granted).unwrap_or(u32::MAX);
-                        let msg = wire::notification_line(
-                            CREDIT,
-                            &CreditParams {
-                                id: id.clone(),
-                                credits: count,
-                            },
-                        );
-                        if let Some(outgoing) = self.current_outgoing() {
-                            let _ = outgoing.send(Outbound::Bytes(msg)).await;
-                        }
-                    }
-                }
-            }
-        }
-        .instrument(span.clone())
-        .await;
+        let (outcome, cancelled) = self
+            .drive_streaming_loop(
+                &id,
+                &outgoing,
+                &mut reply_rx,
+                &mut stream_rx,
+                context,
+                remote,
+                &local_call_id,
+            )
+            .instrument(span.clone())
+            .await;
 
-        self.streams.lock().await.remove(&id);
-        while let Ok(batch) = stream_rx.try_recv() {
-            self.forward_event_batch(batch, remote, &local_call_id, stream)
-                .await;
+        self.calls.lock().remove_call(&id);
+        stream_rx.close();
+        cancel_on_drop.disarm();
+        let answer = outcome?;
+        if !cancelled || matches!(&answer, Ok(Ok(_))) {
+            self.drain_buffered_stream_events(
+                &mut stream_rx,
+                remote,
+                &local_call_id,
+                stream,
+                context,
+                cancelled,
+            )
+            .await;
         }
 
         decode_reply(
@@ -1210,10 +1548,166 @@ impl BrowserHostLink {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "streams remote events, credits, and cancel settlement across the active call channels"
+    )]
+    async fn drive_streaming_loop(
+        self: &Arc<Self>,
+        id: &RequestId,
+        outgoing: &mpsc::Sender<Outbound>,
+        reply_rx: &mut ReplyReceiver,
+        stream_rx: &mut mpsc::Receiver<Vec<Value>>,
+        context: &CallContext,
+        remote: &RemoteSessions,
+        local_call_id: &RequestId,
+    ) -> (StreamOutcome, bool) {
+        let stream = context.stream();
+        let mut stream_open = true;
+        let mut credit_open = true;
+        loop {
+            let link_live = !self.shutdown.is_cancelled();
+            tokio::select! {
+                biased;
+                reply = &mut *reply_rx => {
+                    return (stream_reply_outcome(reply, context), false);
+                }
+                () = context.cancelled() => {
+                    let outcome = self
+                        .cancel_streaming_call(id, reply_rx, stream_rx, outgoing)
+                        .await;
+                    return (outcome, true);
+                }
+                batch = stream_rx.recv(), if stream_open && link_live => {
+                    let Some(batch) = batch else {
+                        stream_open = false;
+                        continue;
+                    };
+                    match self
+                        .forward_stream_batch_raced(batch, remote, local_call_id, stream, context)
+                        .await
+                    {
+                        StreamStep::Continue => {}
+                        StreamStep::StopStream => {
+                            self.calls.lock().streams.remove(id);
+                            stream_rx.close();
+                            stream_open = false;
+                            credit_open = false;
+                        }
+                        StreamStep::Cancelled => {
+                            let outcome = self
+                                .cancel_streaming_call(id, reply_rx, stream_rx, outgoing)
+                                .await;
+                            return (outcome, true);
+                        }
+                    }
+                }
+                granted = stream.spend(256), if credit_open && link_live => {
+                    if granted == 0 {
+                        credit_open = false;
+                        continue;
+                    }
+                    match self
+                        .send_stream_credit_raced(id, granted, reply_rx, outgoing, context)
+                        .await
+                    {
+                        CreditStep::Sent => {}
+                        CreditStep::Closed => credit_open = false,
+                        CreditStep::Replied(outcome) => return (outcome, false),
+                        CreditStep::Cancelled => {
+                            let outcome = self
+                                .cancel_streaming_call(id, reply_rx, stream_rx, outgoing)
+                                .await;
+                            return (outcome, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn forward_stream_batch_raced(
+        self: &Arc<Self>,
+        batch: Vec<Value>,
+        remote: &RemoteSessions,
+        local_call_id: &RequestId,
+        stream: &goodfetch_engine::CallStream,
+        context: &CallContext,
+    ) -> StreamStep {
+        tokio::select! {
+            biased;
+            () = context.cancelled() => StreamStep::Cancelled,
+            () = self.shutdown.cancelled() => StreamStep::StopStream,
+            sent = self.forward_event_batch(batch, remote, local_call_id, stream) => {
+                if sent {
+                    StreamStep::Continue
+                } else {
+                    StreamStep::StopStream
+                }
+            }
+        }
+    }
+
+    async fn send_stream_credit_raced(
+        &self,
+        id: &RequestId,
+        granted: usize,
+        reply_rx: &mut ReplyReceiver,
+        outgoing: &mpsc::Sender<Outbound>,
+        context: &CallContext,
+    ) -> CreditStep {
+        let count = u32::try_from(granted).unwrap_or(u32::MAX);
+        let msg = wire::notification_line(
+            CREDIT,
+            &CreditParams {
+                id: id.clone(),
+                credits: count,
+            },
+        );
+        tokio::select! {
+            biased;
+            reply = &mut *reply_rx => CreditStep::Replied(stream_reply_outcome(reply, context)),
+            () = context.cancelled() => CreditStep::Cancelled,
+            () = self.shutdown.cancelled() => CreditStep::Closed,
+            res = outgoing.send(Outbound::Bytes(msg)) => {
+                if res.is_ok() {
+                    CreditStep::Sent
+                } else {
+                    CreditStep::Closed
+                }
+            }
+        }
+    }
+
+    async fn drain_buffered_stream_events(
+        self: &Arc<Self>,
+        stream_rx: &mut mpsc::Receiver<Vec<Value>>,
+        remote: &RemoteSessions,
+        local_call_id: &RequestId,
+        stream: &goodfetch_engine::CallStream,
+        context: &CallContext,
+        already_cancelled: bool,
+    ) {
+        let deadline = self.clock.sleep(CANCEL_SETTLE_TIMEOUT);
+        tokio::pin!(deadline);
+        while let Ok(batch) = stream_rx.try_recv() {
+            let sent = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => false,
+                () = context.cancelled(), if !already_cancelled => false,
+                () = &mut deadline => false,
+                sent = self.forward_event_batch(batch, remote, local_call_id, stream) => sent,
+            };
+            if !sent {
+                break;
+            }
+        }
+    }
+
     /// Sends one JSON-RPC request to the Browser host under a `CLIENT` span
     /// (ADR 0132), injecting `params._meta` while the engine exports spans.
     pub(crate) async fn call(
-        &self,
+        self: &Arc<Self>,
         method: &'static str,
         params: Value,
         cancel: CancellationToken,
@@ -1222,7 +1716,7 @@ impl BrowserHostLink {
     }
 
     async fn call_raw(
-        &self,
+        self: &Arc<Self>,
         method: &'static str,
         params: Value,
         cancel: CancellationToken,
@@ -1234,7 +1728,7 @@ impl BrowserHostLink {
 
     /// Finishes the remote Run and closes the connection so a listening
     /// Browser host wipes its profile and exits.
-    pub(crate) async fn finish_and_close(&self) {
+    pub(crate) async fn finish_and_close(self: &Arc<Self>) {
         self.tracker.set_lifecycle(SessionState::Closed).await;
         self.page_permits.lock().clear();
         self.mirrored_pauses.lock().clear();
@@ -1254,7 +1748,15 @@ impl BrowserHostLink {
         for (_, cancel) in std::mem::take(&mut *self.reverse_cancels.lock()) {
             cancel.cancel();
         }
-        if let Some(t) = self.transport.lock().take() {
+        let previous = {
+            let mut calls = self.calls.lock();
+            let previous = calls.transport.take();
+            if let Some(ref prev) = previous {
+                calls.clear_generation(prev.generation);
+            }
+            previous
+        };
+        if let Some(t) = previous {
             t.transport_shutdown.cancel();
         }
         self.owner.stop().await;
@@ -1263,13 +1765,14 @@ impl BrowserHostLink {
 
     /// Translates and routes over this link the pages `batch` announces, then
     /// forwards it to the program as `$/events` of `local_call_id` on `stream`.
+    /// Returns `false` once the Client Connection's writer is gone.
     async fn forward_event_batch(
         self: &Arc<Self>,
         mut batch: Vec<Value>,
         remote: &RemoteSessions,
         local_call_id: &RequestId,
         stream: &goodfetch_engine::CallStream,
-    ) {
+    ) -> bool {
         for event in &mut batch {
             if let Some(data) = event.get_mut("data") {
                 remote.translate_event_data(self, data);
@@ -1279,7 +1782,34 @@ impl BrowserHostLink {
             "id": local_call_id,
             "events": batch,
         });
-        let _ = stream.notify(EVENTS, &payload).await;
+        stream.notify(EVENTS, &payload).await
+    }
+}
+
+type StreamOutcome =
+    Result<Result<Result<Received, ErrorObject>, oneshot::error::RecvError>, CallError>;
+
+enum StreamStep {
+    Continue,
+    StopStream,
+    Cancelled,
+}
+
+enum CreditStep {
+    Sent,
+    Closed,
+    Replied(StreamOutcome),
+    Cancelled,
+}
+
+fn stream_reply_outcome(
+    reply: Result<Result<Received, ErrorObject>, oneshot::error::RecvError>,
+    context: &CallContext,
+) -> StreamOutcome {
+    match reply {
+        Ok(answer) => Ok(Ok(answer)),
+        Err(_) if context.is_cancelled() => Err(cancelled_by_client()),
+        Err(closed) => Ok(Err(closed)),
     }
 }
 
@@ -1350,10 +1880,9 @@ const MAX_HANDLED_EPHEMERAL_IDS: usize = 4096;
 /// handler request to.
 struct LinkReader {
     link_id: u64,
+    generation: TransportGeneration,
     run_identity: RunIdentity,
-    pending: PendingMap,
-    streams: StreamMap,
-    handlers: HandlerMap,
+    calls: CallsMap,
     reverse_cancels: ReverseCancelMap,
     outgoing: mpsc::Sender<Outbound>,
     remote: Arc<RemoteSessions>,
@@ -1373,11 +1902,11 @@ fn spawn_writer(
     mut writer: goodfetch_engine::transport::ConnectionWriter,
     mut outgoing_rx: mpsc::Receiver<Outbound>,
     shutdown: CancellationToken,
-    pending: PendingMap,
-    streams: StreamMap,
-    handlers: HandlerMap,
+    generation: TransportGeneration,
+    calls: CallsMap,
 ) {
     owner.spawn(async move {
+        let mut failed_id = None;
         loop {
             let item = tokio::select! {
                 biased;
@@ -1387,29 +1916,37 @@ fn spawn_writer(
                     None => break,
                 },
             };
-            let bytes = match item {
-                Outbound::Bytes(bytes) => bytes,
-                Outbound::Request {
-                    id,
-                    bytes,
-                    reply,
-                    handler,
-                    stream,
-                } => {
-                    pending.lock().await.insert(id.clone(), reply);
-                    if let Some(entry) = handler {
-                        handlers.lock().await.insert(id.clone(), entry);
+            let (request_id, bytes) = match item {
+                Outbound::Bytes(bytes) => (None, bytes),
+                Outbound::Request { id, bytes } => {
+                    let should_send = {
+                        let mut guard = calls.lock();
+                        if let Some(entry) = guard.pending.get_mut(&id)
+                            && entry.generation == generation
+                        {
+                            entry.sent = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !should_send {
+                        continue;
                     }
-                    if let Some(tx) = stream {
-                        streams.lock().await.insert(id, tx);
-                    }
-                    bytes
+                    (Some(id), bytes)
                 }
             };
             if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                failed_id = request_id;
                 break;
             }
         }
+        // Close the receiver before cleaning unsent entries so any concurrent
+        // `enqueue_call` either failed `try_send` itself or is visible here.
+        drop(outgoing_rx);
+        calls
+            .lock()
+            .clear_unsent_for_generation(generation, failed_id.as_ref());
         let _ = writer.shutdown().await;
     });
 }
@@ -1469,13 +2006,36 @@ impl LinkReader {
                     }
                 }
             }
-            self.pending.lock().await.clear();
-            self.streams.lock().await.clear();
-            for (_, cancel) in std::mem::take(&mut *self.reverse_cancels.lock()) {
-                cancel.cancel();
+            let detached = {
+                let mut calls = self.calls.lock();
+                calls.clear_generation(self.generation);
+                if unexpected_eof {
+                    calls.detach_generation(self.generation)
+                } else {
+                    None
+                }
+            };
+            if let Some(previous) = detached {
+                previous.transport_shutdown.cancel();
+            }
+            {
+                let mut cancels = self.reverse_cancels.lock();
+                let mut to_cancel = Vec::new();
+                cancels.retain(|(generation, _), token| {
+                    if *generation == self.generation {
+                        to_cancel.push(token.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                drop(cancels);
+                for cancel in to_cancel {
+                    cancel.cancel();
+                }
             }
             if unexpected_eof && let Some(link) = self.link.upgrade() {
-                link.on_transport_lost(&self.remote).await;
+                link.on_transport_lost(self.generation, &self.remote).await;
             }
         });
     }
@@ -1486,7 +2046,18 @@ impl LinkReader {
         };
         match incoming {
             Incoming::Reply { id, answer } => {
-                if let Some(tx) = self.pending.lock().await.remove(&id) {
+                let tx = {
+                    let mut calls = self.calls.lock();
+                    if let std::collections::btree_map::Entry::Occupied(entry) =
+                        calls.pending.entry(id)
+                        && entry.get().generation == self.generation
+                    {
+                        Some(entry.remove().reply)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tx) = tx {
                     let _ = tx.send(answer);
                 }
             }
@@ -1497,7 +2068,7 @@ impl LinkReader {
                 if is_cache_method(call.method()) {
                     self.dispatch_cache_request(id, &call);
                 } else {
-                    self.dispatch_handler_request(id, &call).await;
+                    self.dispatch_handler_request(id, &call);
                 }
             }
         }
@@ -1507,20 +2078,13 @@ impl LinkReader {
         let method = notification.method();
         if method == EVENTS
             && let Some(raw) = notification.params()
-            && let Ok(batch) = serde_json::from_str::<Value>(raw)
-            && let Some(id_val) = batch.get("id")
-            && let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone())
-            && let Some(events) = batch.get("events").and_then(Value::as_array)
         {
-            let sender = self.streams.lock().await.get(&id).cloned();
-            if let Some(sender) = sender {
-                let _ = sender.send(events.clone()).await;
-            }
+            self.handle_events_notification(raw).await;
         } else if method == CANCEL
             && let Some(raw) = notification.params()
             && let Ok(CancelParams { id }) = serde_json::from_str::<CancelParams>(raw)
         {
-            if let Some(token) = self.reverse_cancels.lock().remove(&id) {
+            if let Some(token) = self.reverse_cancels.lock().remove(&(self.generation, id)) {
                 token.cancel();
             }
         } else if method == RUN_TRACE_NOTIFICATION
@@ -1594,7 +2158,32 @@ impl LinkReader {
             self.record_mirrored_change(&entry).await;
         } else if method == ATTACH_CUT_NOTIFICATION
             && let Some(raw) = notification.params()
-            && let Ok(mut notice) = serde_json::from_str::<AttachCutNotice>(raw)
+        {
+            self.handle_attach_cut_notification(raw).await;
+        }
+    }
+
+    async fn handle_events_notification(&self, raw: &str) {
+        if let Ok(batch) = serde_json::from_str::<Value>(raw)
+            && let Some(id_val) = batch.get("id")
+            && let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone())
+            && let Some(events) = batch.get("events").and_then(Value::as_array)
+        {
+            let sender = self
+                .calls
+                .lock()
+                .streams
+                .get(&id)
+                .filter(|(generation, _)| *generation == self.generation)
+                .map(|(_, tx)| tx.clone());
+            if let Some(sender) = sender {
+                let _ = sender.send(events.clone()).await;
+            }
+        }
+    }
+
+    async fn handle_attach_cut_notification(&self, raw: &str) {
+        if let Ok(mut notice) = serde_json::from_str::<AttachCutNotice>(raw)
             && let Some(link) = self.link.upgrade()
         {
             notice.cdp_endpoint_id = self
@@ -1752,22 +2341,8 @@ impl LinkReader {
             .await;
     }
 
-    async fn dispatch_handler_request(
-        &self,
-        id: RequestId,
-        call: &goodfetch_engine::framing::Call,
-    ) {
-        let method = call.method();
-        let handler_req = if method == ROUTE_HANDLE.name {
-            Some(&ROUTE_HANDLE)
-        } else if method == DIALOG_HANDLE.name {
-            Some(&DIALOG_HANDLE)
-        } else if method == SESSION_LOGIN_HANDLE.name {
-            Some(&SESSION_LOGIN_HANDLE)
-        } else {
-            None
-        };
-        let Some(handler_req) = handler_req else {
+    fn dispatch_handler_request(&self, id: RequestId, call: &goodfetch_engine::framing::Call) {
+        let Some(handler_req) = handler_request_for_method(call.method()) else {
             return;
         };
         let mut params: Value = call
@@ -1784,8 +2359,13 @@ impl LinkReader {
         else {
             return;
         };
-        let Some((local_call_id, client)) =
-            self.handlers.lock().await.get(&remote_call_id).cloned()
+        let Some((local_call_id, client)) = self
+            .calls
+            .lock()
+            .handler_calls
+            .get(&remote_call_id)
+            .filter(|(generation, _, _)| *generation == self.generation)
+            .map(|(_, local_id, client)| (local_id.clone(), client.clone()))
         else {
             return;
         };
@@ -1798,10 +2378,11 @@ impl LinkReader {
                 serde_json::to_value(&local_call_id).expect("invariant: RequestId encodes as JSON"),
             );
         }
+        let generation = self.generation;
         let cancel = CancellationToken::new();
         self.reverse_cancels
             .lock()
-            .insert(id.clone(), cancel.clone());
+            .insert((generation, id.clone()), cancel.clone());
         let reverse_cancels = Arc::clone(&self.reverse_cancels);
         let reply_outgoing = self.outgoing.clone();
         let link_shutdown = self.link_shutdown.clone();
@@ -1848,11 +2429,25 @@ impl LinkReader {
                     Err(_) => None,
                 },
             };
-            reverse_cancels.lock().remove(&id);
+            reverse_cancels.lock().remove(&(generation, id));
             if let Some(bytes) = response_line {
                 let _ = reply_outgoing.send(Outbound::Bytes(bytes)).await;
             }
         });
+    }
+}
+
+fn handler_request_for_method(
+    method: &str,
+) -> Option<&'static goodfetch_protocol::catalog::HandlerRequest> {
+    if method == ROUTE_HANDLE.name {
+        Some(&ROUTE_HANDLE)
+    } else if method == DIALOG_HANDLE.name {
+        Some(&DIALOG_HANDLE)
+    } else if method == SESSION_LOGIN_HANDLE.name {
+        Some(&SESSION_LOGIN_HANDLE)
+    } else {
+        None
     }
 }
 
@@ -2428,6 +3023,10 @@ impl RemoteSessions {
                 None
             };
 
+            if operation.cancellable && context.is_cancelled() {
+                return Some(Box::pin(async { Err(cancelled_by_client()) }));
+            }
+
             let needs_deferred_enqueue = operation.name == SESSION_NEW_PAGE.name
                 || operation.name == PAGE_LEND.name
                 || (link.tracker.kind() == HostKind::Personal && link.current_outgoing().is_none());
@@ -2494,6 +3093,9 @@ impl RemoteSessions {
         } else {
             None
         };
+        if operation.cancellable && context.is_cancelled() {
+            return Err(cancelled_by_client());
+        }
         let (lent_page_id, reservation) = if operation.name == PAGE_LEND.name
             && let RouteKey::Page(ref pid) = key
         {
@@ -2502,6 +3104,9 @@ impl RemoteSessions {
         } else {
             (None, None)
         };
+        if operation.cancellable && context.is_cancelled() {
+            return Err(cancelled_by_client());
+        }
         let enqueued = link.enqueue_call(operation.name, parsed, true, handler, is_streaming)?;
         self.finish_forwarded(
             operation,
@@ -3685,6 +4290,18 @@ fn insert_nested(root: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
+fn cancelled_by_client() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "The call was cancelled by its Client.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
+}
+
 pub(super) fn unreachable_error(message: impl Into<String>) -> CallError {
     CallError::new(
         &BROWSER_HOST_UNREACHABLE,
@@ -3858,10 +4475,1077 @@ pub(crate) async fn maybe_open_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::runs::{EndedBy, Ending, Start, Started};
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::Network;
+    use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Handler, Identity};
+    use goodfetch_protocol::catalog::{Operation, Product};
+    use goodfetch_protocol::connection::ProductVersion;
     use goodfetch_protocol::governor::{
         AllowanceSource, Concurrency, CpuReading, GovernorLevel, KindConcurrency, MemoryReading,
         PressureSource, SystemInfo,
     };
+    use goodfetch_protocol::run::{RunKind, Tags};
+    use goodfetch_test_support::TestEnv;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    /// Runs `body` inside an in-process Engine call with a live Run and `CallContext`.
+    fn run_with_context<F, Fut>(body: F)
+    where
+        F: FnOnce(RunParts, CallContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        run_with_cancellable_context(false, |run, context, _cancel, _resume_reads| {
+            body(run, context)
+        });
+    }
+
+    async fn drive_unit_test_client(
+        dialer: transport::InMemoryDialer,
+        op_name: &'static str,
+        streaming: bool,
+        trigger_cancel: Arc<tokio::sync::Notify>,
+        resume_reads: Arc<tokio::sync::Notify>,
+    ) {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+            let mut bytes = serde_json::to_vec(&msg).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+            writer.flush().await.unwrap();
+        };
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "hello",
+                "params": {
+                    "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
+                    "surface": "rust",
+                    "needs": "collie",
+                    "product_version": "1.4.0",
+                }
+            }),
+        )
+        .await;
+        let _ = lines.next_line().await.unwrap().unwrap();
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": op_name,
+                "params": {}
+            }),
+        )
+        .await;
+        let reply = if streaming {
+            trigger_cancel.notified().await;
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": CANCEL,
+                    "params": { "id": 1 }
+                }),
+            )
+            .await;
+            resume_reads.notified().await;
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["id"] == json!(1) {
+                    break msg;
+                }
+            }
+        } else {
+            let mut cancel_sent = false;
+            loop {
+                let next_line = tokio::select! {
+                    biased;
+                    () = trigger_cancel.notified(), if !cancel_sent => {
+                        cancel_sent = true;
+                        send(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": CANCEL,
+                                "params": { "id": 1 }
+                            }),
+                        )
+                        .await;
+                        continue;
+                    }
+                    line = lines.next_line() => line.unwrap().unwrap(),
+                };
+                let msg: Value = serde_json::from_str(&next_line).unwrap();
+                if msg.get("method").is_none() && msg["id"] == json!(1) {
+                    break msg;
+                }
+                if msg["method"] == json!(ROUTE_HANDLE.name)
+                    && msg["params"]["auto_reply"] == json!(true)
+                {
+                    send(
+                        &mut writer,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {}
+                        }),
+                    )
+                    .await;
+                }
+            }
+        };
+        assert_eq!(reply["error"], Value::Null, "test op failed: {reply}");
+        writer.shutdown().await.unwrap();
+    }
+
+    async fn start_unit_test_run(context: &CallContext) -> Result<RunParts, CallError> {
+        let run_id = RunId::parse("bh-unit-run").expect("invariant: run id");
+        let started = context
+            .runs()
+            .start(Start {
+                run_id: Some(run_id),
+                tags: Tags::default(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                inputs: BTreeMap::new(),
+                ended_by: EndedBy::Driver,
+                initialize: None,
+                policy_version: None,
+                weakened: Vec::new(),
+                binding: None,
+                clean_up_digest: None,
+                checkpoint_interval: None,
+                timeout: None,
+                settings: None,
+                detached: false,
+            })
+            .await
+            .map_err(goodfetch_engine::run::start_error)?;
+        let Started::New(run) = started else {
+            panic!("expected new run");
+        };
+        Ok(run)
+    }
+
+    /// Runs `body` inside a cancellable, settling-guard in-process Engine call
+    /// so unit tests can trigger `$/cancel` on `context` (and optionally stall
+    /// the Client reader until `resume_reads` fires) under `CancelMode::Settle`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit tests run on the paused test Clock and seeded Entropy (ADR 0059)"
+    )]
+    fn run_with_cancellable_context<F, Fut>(streaming: bool, body: F)
+    where
+        F: FnOnce(RunParts, CallContext, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        const TEST_OP: Operation = Operation {
+            name: "test.browser_host_unit",
+            description: "In-process unit test operation for BrowserHostLink internals.",
+            cancellable: true,
+            ..RUN_START
+        };
+        const TEST_STREAM_OP: Operation = Operation {
+            name: "test.browser_host_stream_unit",
+            description: "In-process streaming unit test operation for BrowserHostLink internals.",
+            kind: OperationKind::Event,
+            cancellable: true,
+            ..RUN_START
+        };
+        let op = if streaming { &TEST_STREAM_OP } else { &TEST_OP };
+        let env = TestEnv::new();
+        let trigger_cancel = Arc::new(tokio::sync::Notify::new());
+        let resume_reads = Arc::new(tokio::sync::Notify::new());
+        let body = Arc::new(StdMutex::new(Some(body)));
+        let cancel_for_guard = Arc::clone(&trigger_cancel);
+        let resume_for_guard = Arc::clone(&resume_reads);
+        let guard: Guard = Arc::new(move |operation, _params, _read, context| {
+            if operation.name != op.name {
+                return None;
+            }
+            let body = Arc::clone(&body);
+            let cancel = Arc::clone(&cancel_for_guard);
+            let resume = Arc::clone(&resume_for_guard);
+            let context = context.clone();
+            Some(Box::pin(async move {
+                let run = start_unit_test_run(&context).await?;
+                let run_end = run.end.clone();
+                let f = body
+                    .lock()
+                    .take()
+                    .expect("invariant: unit test body runs once");
+                f(run, context.clone(), cancel, resume).await;
+                run_end.end(Ending::Finished(Vec::new())).await;
+                Answered::encode(&context, &json!({}))
+            }))
+        });
+        let handler = if streaming {
+            Handler::new(op, |_params: Value, _context: CallContext| async {
+                Ok(json!({}))
+            })
+            .streaming()
+        } else {
+            Handler::new(op, |_params: Value, _context: CallContext| async {
+                Ok(json!({}))
+            })
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(
+                goodfetch_engine::Contribution::new("test")
+                    .with_handler(handler)
+                    .guarded_settling_cancellation(&guard),
+            );
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("1.4.0").expect("invariant: version"),
+            channel: Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition)
+            .expect("invariant: composition")
+            .with_metrics(Metrics::none());
+
+        goodfetch_test_support::runtime().block_on(async {
+            let deps = Dependencies {
+                environment: BTreeMap::new(),
+                keychain: goodfetch_engine::secrets::Keychain::absent(),
+                home: Home::new(env.home().to_owned()),
+                clock: Clock::paused(env.start_time()),
+                entropy: Entropy::seeded(env.seed()),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            };
+            let (network, dialer) = transport::in_memory();
+            let (served, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), deps),
+                drive_unit_test_client(dialer, op.name, streaming, trigger_cancel, resume_reads)
+            );
+            served.unwrap();
+        });
+    }
+
+    fn test_link(
+        kind: HostKind,
+        run: &RunParts,
+        context: &CallContext,
+    ) -> (Arc<RemoteSessions>, Arc<BrowserHostLink>) {
+        let remote = Arc::new(RemoteSessions::new(Arc::new(|_, _, _| None)));
+        let link = BrowserHostLink::construct(
+            1,
+            kind,
+            run,
+            Map::new(),
+            context.events().clone(),
+            context.engine().clone(),
+            Arc::downgrade(&remote),
+            None,
+        );
+        (remote, link)
+    }
+
+    fn test_link_with_channel(
+        run: &RunParts,
+        context: &CallContext,
+        capacity: usize,
+    ) -> (
+        Arc<RemoteSessions>,
+        Arc<BrowserHostLink>,
+        mpsc::Sender<Outbound>,
+        mpsc::Receiver<Outbound>,
+    ) {
+        let (remote, link) = test_link(HostKind::Hosted, run, context);
+        let (outgoing, outgoing_rx) = mpsc::channel::<Outbound>(capacity);
+        let _ = link
+            .calls
+            .lock()
+            .attach_transport(outgoing.clone(), link.shutdown.child_token());
+        (remote, link, outgoing, outgoing_rx)
+    }
+
+    async fn test_link_with_in_memory_peer(
+        kind: HostKind,
+        run: &RunParts,
+        context: &CallContext,
+    ) -> (Arc<RemoteSessions>, Arc<BrowserHostLink>, Connection) {
+        let (remote, link) = test_link(kind, run, context);
+        let (peer_conn, link_conn) = in_memory_pair().await;
+        link.attach_connection(link_conn, Arc::clone(&remote));
+        (remote, link, peer_conn)
+    }
+
+    #[test]
+    fn settle_cancelled_call_returns_none_when_reply_tx_dropped_while_transport_present() {
+        run_with_context(|run, context| async move {
+            let (_remote, link, outgoing, _outgoing_rx) = test_link_with_channel(&run, &context, 4);
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            drop(reply_tx);
+
+            let settled = link
+                .settle_cancelled_call(&RequestId::Number(99), &mut reply_rx, &outgoing)
+                .await;
+            assert!(
+                settled.is_none(),
+                "dropped reply_tx while transport is still Some must return None without panicking"
+            );
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn cancel_on_drop_does_not_abort_when_unwinding_past_interrupted_lock() {
+        run_with_context(|run, context| async move {
+            let (_remote, link, _outgoing, _outgoing_rx) =
+                test_link_with_channel(&run, &context, 4);
+            let enqueued = link
+                .enqueue_call("page.add_init_script", json!({}), false, None, false)
+                .expect("enqueue_call");
+
+            let poison_link = Arc::clone(&link);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _enqueued = enqueued;
+                let _guard = poison_link.calls.lock();
+                panic!("simulated panic while holding link calls lock");
+            }));
+            assert!(
+                caught.is_err(),
+                "unwind past interrupted lock must return Err without double-panicking"
+            );
+        });
+    }
+
+    async fn in_memory_pair() -> (Connection, Connection) {
+        let (net, dialer) = transport::in_memory();
+        let (mut listener, _) = Network::InMemory(net)
+            .listen_at("127.0.0.1:0".parse().expect("invariant: loopback addr"))
+            .await
+            .expect("invariant: in-memory listener");
+        let (peer_conn, link_conn) = tokio::join!(dialer.connect(), listener.accept());
+        (
+            peer_conn.expect("invariant: peer conn"),
+            link_conn.expect("invariant: link conn"),
+        )
+    }
+
+    #[test]
+    fn dropped_queued_request_is_never_written_and_leaks_zero_entries() {
+        run_with_context(|run, context| async move {
+            let (_remote, link, peer_conn) =
+                test_link_with_in_memory_peer(HostKind::Hosted, &run, &context).await;
+            let (mut peer_reader, _peer_writer) = peer_conn.split();
+
+            let enqueued = link
+                .enqueue_call(
+                    "page.route",
+                    json!({}),
+                    false,
+                    Some((RequestId::Number(7), context.client().clone())),
+                    true,
+                )
+                .expect("enqueue_call");
+            drop(enqueued);
+
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            {
+                let calls = link.calls.lock();
+                assert!(
+                    calls.pending.is_empty(),
+                    "dropped queued call must not leak pending entry"
+                );
+                assert!(
+                    calls.streams.is_empty(),
+                    "dropped queued call must not leak streams entry"
+                );
+                assert!(
+                    calls.handler_calls.is_empty(),
+                    "dropped queued call must not leak handler_calls entry"
+                );
+            }
+
+            link.shutdown().await;
+            let mut written = Vec::new();
+            peer_reader
+                .read_to_end(&mut written)
+                .await
+                .expect("read peer");
+            assert!(
+                written.is_empty(),
+                "dropped queued request must never be written to wire, got: {}",
+                String::from_utf8_lossy(&written)
+            );
+        });
+    }
+
+    #[test]
+    fn cancelled_queued_request_settles_immediately_without_writing() {
+        run_with_context(|run, context| async move {
+            let (_remote, link, peer_conn) =
+                test_link_with_in_memory_peer(HostKind::Hosted, &run, &context).await;
+            let (mut peer_reader, _peer_writer) = peer_conn.split();
+
+            let enqueued = link
+                .enqueue_call(
+                    "page.add_init_script",
+                    json!({}),
+                    false,
+                    Some((RequestId::Number(8), context.client().clone())),
+                    false,
+                )
+                .expect("enqueue_call");
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+
+            let started = link.clock.now();
+            let err = link
+                .await_call(enqueued, cancel, false)
+                .await
+                .expect_err("cancelled queued call must return call_cancelled");
+            assert_eq!(err.code(), CALL_CANCELLED.name);
+            assert_eq!(
+                link.clock.now().duration_since(started),
+                Duration::ZERO,
+                "unsent cancelled call must settle immediately without waiting CANCEL_SETTLE_TIMEOUT"
+            );
+
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            {
+                let calls = link.calls.lock();
+                assert!(calls.pending.is_empty());
+                assert!(calls.handler_calls.is_empty());
+            }
+
+            link.shutdown().await;
+            let mut written = Vec::new();
+            peer_reader
+                .read_to_end(&mut written)
+                .await
+                .expect("read peer");
+            assert!(
+                written.is_empty(),
+                "cancelled unsent request must never be written to wire, got: {}",
+                String::from_utf8_lossy(&written)
+            );
+        });
+    }
+
+    #[test]
+    fn dropped_already_sent_request_sends_cancel_and_cleans_all_maps() {
+        run_with_context(|run, context| async move {
+            let (_remote, link, peer_conn) =
+                test_link_with_in_memory_peer(HostKind::Hosted, &run, &context).await;
+            let (peer_reader, _peer_writer) = peer_conn.split();
+            let mut peer_lines = BufReader::new(peer_reader).lines();
+
+            let enqueued = link
+                .enqueue_call(
+                    "page.route",
+                    json!({}),
+                    false,
+                    Some((RequestId::Number(9), context.client().clone())),
+                    true,
+                )
+                .expect("enqueue_call");
+            let req_id = enqueued.id.clone();
+
+            // Wait until `spawn_writer` writes the request onto the wire.
+            let first_line = peer_lines
+                .next_line()
+                .await
+                .expect("read request")
+                .expect("request line");
+            let req_msg: Value = serde_json::from_str(&first_line).expect("json");
+            assert_eq!(req_msg["method"], json!("page.route"));
+
+            drop(enqueued);
+
+            let cancel_line = peer_lines
+                .next_line()
+                .await
+                .expect("read cancel")
+                .expect("cancel line");
+            let cancel_msg: Value = serde_json::from_str(&cancel_line).expect("json");
+            assert_eq!(cancel_msg["method"], json!(CANCEL));
+            assert_eq!(cancel_msg["params"]["id"], json!(req_id));
+
+            {
+                let calls = link.calls.lock();
+                assert!(calls.pending.is_empty());
+                assert!(calls.streams.is_empty());
+                assert!(calls.handler_calls.is_empty());
+            }
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn old_transport_eof_does_not_clear_reconnected_generation_calls() {
+        run_with_context(|run, context| async move {
+            let (remote, link, peer1) =
+                test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+            let mut enqueued1 = link
+                .enqueue_call("page.add_init_script", json!({}), false, None, false)
+                .expect("enqueue on gen 1");
+
+            // Reconnect before gen 1 reader exits.
+            let (peer2, link2) = in_memory_pair().await;
+            let (peer2_reader, _peer2_writer) = peer2.split();
+            let mut peer2_lines = BufReader::new(peer2_reader).lines();
+            link.attach_connection(link2, Arc::clone(&remote));
+            drop(peer1);
+
+            let mut enqueued2 = link
+                .enqueue_call("page.reload", json!({}), false, None, false)
+                .expect("enqueue on gen 2");
+            let id2 = enqueued2.id.clone();
+
+            let frame2 = peer2_lines
+                .next_line()
+                .await
+                .expect("read gen 2 request")
+                .expect("gen 2 request line");
+            let msg2: Value = serde_json::from_str(&frame2).expect("json");
+            assert_eq!(msg2["method"], json!("page.reload"));
+
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            // Gen 1's call was closed, while gen 2's call and transport remain intact.
+            assert!(matches!(
+                enqueued1.reply_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            {
+                let calls = link.calls.lock();
+                assert!(calls.transport.is_some());
+                assert!(calls.pending.contains_key(&id2));
+            }
+            enqueued2.cancel_on_drop.disarm();
+            drop(enqueued1);
+            link.shutdown().await;
+        });
+    }
+
+    fn test_link_reader(
+        link: &Arc<BrowserHostLink>,
+        remote: &Arc<RemoteSessions>,
+        generation: TransportGeneration,
+        outgoing: mpsc::Sender<Outbound>,
+    ) -> LinkReader {
+        LinkReader {
+            link_id: link.link_id,
+            generation,
+            run_identity: link.run_identity.clone(),
+            calls: Arc::clone(&link.calls),
+            reverse_cancels: Arc::clone(&link.reverse_cancels),
+            outgoing,
+            remote: Arc::clone(remote),
+            link: Arc::downgrade(link),
+            link_shutdown: link.shutdown.clone(),
+            tasks: link.owner.clone(),
+            run_trace: link.run_trace.clone(),
+            known_certificates: link.known_certificates.clone(),
+            audit: link.audit.clone(),
+            warnings: link.warnings.clone(),
+            engine: link.engine.clone(),
+            clock: link.clock,
+        }
+    }
+
+    fn route_handle_frame(req_id: i64, remote_call_id: i64, auto_reply: bool) -> Vec<u8> {
+        wire::request_line(
+            &RequestId::Number(req_id),
+            ROUTE_HANDLE.name,
+            &json!({ "id": remote_call_id, "auto_reply": auto_reply }),
+        )
+        .expect("encode route.handle")
+    }
+
+    fn register_two_generation_handler_calls(
+        link: &BrowserHostLink,
+        context: &CallContext,
+    ) -> (TransportGeneration, TransportGeneration) {
+        let gen1 = TransportGeneration(1);
+        let gen2 = TransportGeneration(2);
+        let mut calls = link.calls.lock();
+        calls.handler_calls.insert(
+            RequestId::Number(101),
+            (gen1, RequestId::Number(101), context.client().clone()),
+        );
+        calls.handler_calls.insert(
+            RequestId::Number(102),
+            (gen2, RequestId::Number(102), context.client().clone()),
+        );
+        (gen1, gen2)
+    }
+
+    #[test]
+    fn reverse_cancels_isolate_colliding_request_ids_across_generations() {
+        run_with_context(|run, context| async move {
+            let (remote, link) = test_link(HostKind::Personal, &run, &context);
+            let (gen1, gen2) = register_two_generation_handler_calls(&link, &context);
+            let (out1, mut out1_rx) = mpsc::channel::<Outbound>(16);
+            let (out2, _out2_rx) = mpsc::channel::<Outbound>(16);
+            let reader1 = test_link_reader(&link, &remote, gen1, out1);
+            let reader2 = test_link_reader(&link, &remote, gen2, out2);
+
+            // 1) Colliding RequestId::Number(1) across gen 1 and gen 2 must not overwrite.
+            reader1.dispatch(route_handle_frame(1, 101, false)).await;
+            reader2.dispatch(route_handle_frame(1, 102, false)).await;
+            let (token1, token2) = {
+                let cancels = link.reverse_cancels.lock();
+                let t1 = cancels
+                    .get(&(gen1, RequestId::Number(1)))
+                    .cloned()
+                    .expect("gen-1 entry must survive gen-2 insert of same id");
+                let t2 = cancels
+                    .get(&(gen2, RequestId::Number(1)))
+                    .cloned()
+                    .expect("gen-2 entry must be present");
+                (t1, t2)
+            };
+            assert!(!token1.is_cancelled());
+            assert!(!token2.is_cancelled());
+
+            // 2) Stale gen-1 $/cancel { id: 1 } must cancel/remove only gen 1, leaving gen 2 live.
+            let cancel_frame = wire::notification_line(
+                CANCEL,
+                &CancelParams {
+                    id: RequestId::Number(1),
+                },
+            );
+            reader1.dispatch(cancel_frame).await;
+            assert!(token1.is_cancelled(), "gen-1 token must be cancelled");
+            assert!(
+                !token2.is_cancelled(),
+                "gen-2 token must not be cancelled by gen-1 $/cancel"
+            );
+            {
+                let cancels = link.reverse_cancels.lock();
+                assert!(!cancels.contains_key(&(gen1, RequestId::Number(1))));
+                assert!(cancels.contains_key(&(gen2, RequestId::Number(1))));
+            }
+
+            // 3) Gen-1 task-exit cleanup after gen-2 inserts id=2 must not remove gen 2's entry.
+            reader1.dispatch(route_handle_frame(2, 101, true)).await;
+            reader2.dispatch(route_handle_frame(2, 102, false)).await;
+            let token2_b = link
+                .reverse_cancels
+                .lock()
+                .get(&(gen2, RequestId::Number(2)))
+                .cloned()
+                .expect("gen-2 id=2 entry must be present");
+            let _gen1_reply = tokio::time::timeout(Duration::from_secs(2), out1_rx.recv())
+                .await
+                .expect("gen-1 handler task should finish and reply")
+                .expect("gen-1 reply frame");
+            assert!(
+                !token2_b.is_cancelled(),
+                "gen-2 id=2 token must stay live after gen-1 task exits"
+            );
+            {
+                let cancels = link.reverse_cancels.lock();
+                assert!(!cancels.contains_key(&(gen1, RequestId::Number(2))));
+                assert!(cancels.contains_key(&(gen2, RequestId::Number(2))));
+            }
+
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn reverse_cancels_teardown_retain_keeps_newer_generation_colliding_id() {
+        run_with_context(|run, context| async move {
+            let (remote, link, peer1) =
+                test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+            let (peer1_reader, mut peer1_writer) = peer1.split();
+            let (gen1, gen2) = register_two_generation_handler_calls(&link, &context);
+            let (out2, _out2_rx) = mpsc::channel::<Outbound>(16);
+            let reader2 = test_link_reader(&link, &remote, gen2, out2);
+
+            let frame1 = route_handle_frame(1, 101, false);
+            peer1_writer
+                .write_all(&frame1)
+                .await
+                .expect("write gen-1 route.handle");
+            peer1_writer.flush().await.expect("flush gen-1");
+            let token1 = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(tok) = link
+                        .reverse_cancels
+                        .lock()
+                        .get(&(gen1, RequestId::Number(1)))
+                        .cloned()
+                    {
+                        return tok;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("gen-1 LinkReader should register (gen 1, id=1)");
+            reader2.dispatch(route_handle_frame(1, 102, false)).await;
+            let token2 = link
+                .reverse_cancels
+                .lock()
+                .get(&(gen2, RequestId::Number(1)))
+                .cloned()
+                .expect("gen-2 id=1 entry must be present");
+
+            drop(peer1_writer);
+            drop(peer1_reader);
+            tokio::time::timeout(Duration::from_secs(2), token1.cancelled())
+                .await
+                .expect("gen-1 teardown must cancel gen-1 reverse handler token");
+            assert!(
+                !token2.is_cancelled(),
+                "gen-1 teardown must not cancel colliding gen-2 token"
+            );
+            {
+                let cancels = link.reverse_cancels.lock();
+                assert!(!cancels.contains_key(&(gen1, RequestId::Number(1))));
+                assert!(cancels.contains_key(&(gen2, RequestId::Number(1))));
+            }
+
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn on_transport_lost_recovers_tracker_when_superseded_during_await() {
+        run_with_context(|run, context| async move {
+            let (remote, link, _peer1) =
+                test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+            let gen1 = TransportGeneration(1);
+            link.tracker.set_lifecycle(SessionState::Open).await;
+
+            // Simulate gen-2 reconnecting and running `on_host_back(true)` (a
+            // late no-op while tracker is still `Open`) before gen-1's
+            // `on_transport_lost` acquires the tracker lock and transitions it
+            // to `Offline`.
+            let (_peer2, link2) = in_memory_pair().await;
+            link.attach_connection(link2, Arc::clone(&remote));
+            let _ = link.tracker.on_host_back(true).await;
+            assert_eq!(
+                link.tracker.state().await,
+                SessionState::Open,
+                "on_host_back while Open leaves tracker Open before on_link_lost runs"
+            );
+
+            let effect = link
+                .tracker
+                .on_link_lost()
+                .await
+                .expect("personal Open transitions to Offline");
+            assert!(matches!(
+                link.tracker.state().await,
+                SessionState::Offline(_)
+            ));
+
+            link.apply_offline_effect(gen1, effect, &remote).await;
+            assert_eq!(
+                link.tracker.state().await,
+                SessionState::Open,
+                "superseded on_transport_lost must restore tracker to Open"
+            );
+            assert_eq!(
+                link.tracker.pause_reason().await,
+                None,
+                "superseded on_transport_lost must not leave an offline Human pause"
+            );
+
+            // A non-superseded transport loss on gen 2 still suspends normally.
+            let gen2 = TransportGeneration(2);
+            link.on_transport_lost(gen2, &remote).await;
+            assert!(matches!(
+                link.tracker.state().await,
+                SessionState::Offline(_)
+            ));
+            assert_eq!(
+                link.tracker.pause_reason().await,
+                Some(OFFLINE_PAUSE_REASON)
+            );
+
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn stale_generation_reader_frames_are_ignored_against_newer_generation_calls() {
+        run_with_context(|run, context| async move {
+            let (remote, link) = test_link(HostKind::Personal, &run, &context);
+            let gen1 = TransportGeneration(1);
+            let gen2 = TransportGeneration(2);
+            let (out1, _out1_rx) = mpsc::channel::<Outbound>(16);
+            let (out2, _out2_rx) = mpsc::channel::<Outbound>(16);
+            let reader1 = test_link_reader(&link, &remote, gen1, out1);
+            let reader2 = test_link_reader(&link, &remote, gen2, out2);
+
+            let shared_id = RequestId::Number(1);
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            let (stream_tx, mut stream_rx) = mpsc::channel(8);
+            link.calls.lock().insert_call(
+                shared_id.clone(),
+                gen2,
+                reply_tx,
+                Some((RequestId::Number(77), context.client().clone())),
+                Some(stream_tx),
+            );
+
+            // Stale gen-1 reply, $/events, and reverse handler frames must be ignored.
+            let reply_frame =
+                wire::success_line(&shared_id, &json!({ "stale": true })).expect("reply frame");
+            let events_frame = wire::notification_line(
+                EVENTS,
+                &json!({
+                    "id": shared_id,
+                    "events": [{ "event": "page.console", "data": { "text": "stale" } }]
+                }),
+            );
+            let handler_frame = wire::request_line(
+                &RequestId::Number(5),
+                ROUTE_HANDLE.name,
+                &json!({ "id": shared_id }),
+            )
+            .expect("handler frame");
+
+            reader1.dispatch(reply_frame.clone()).await;
+            reader1.dispatch(events_frame.clone()).await;
+            reader1.dispatch(handler_frame.clone()).await;
+
+            assert!(
+                link.calls.lock().pending.contains_key(&shared_id),
+                "stale gen-1 reply must not remove gen-2 pending call"
+            );
+            assert!(
+                matches!(
+                    reply_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ),
+                "stale gen-1 reply must not resolve gen-2 reply channel"
+            );
+            assert!(
+                matches!(stream_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "stale gen-1 $/events must not deliver to gen-2 stream"
+            );
+            assert!(
+                link.reverse_cancels.lock().is_empty(),
+                "stale gen-1 handler request must not dispatch against gen-2 handler_calls"
+            );
+
+            // Matching gen-2 frames must succeed on all three paths.
+            reader2.dispatch(events_frame).await;
+            let delivered = stream_rx
+                .try_recv()
+                .expect("gen-2 $/events must reach gen-2 stream");
+            assert_eq!(delivered.len(), 1);
+
+            reader2.dispatch(handler_frame).await;
+            assert_eq!(
+                link.reverse_cancels.lock().len(),
+                1,
+                "gen-2 handler request must register in reverse_cancels"
+            );
+
+            reader2.dispatch(reply_frame).await;
+            assert!(
+                reply_rx.try_recv().is_ok(),
+                "gen-2 reply must resolve gen-2 pending call"
+            );
+            assert!(!link.calls.lock().pending.contains_key(&shared_id));
+
+            link.shutdown().await;
+        });
+    }
+
+    fn pressure_system_info(browser_page_target: u32) -> SystemInfo {
+        let kind = |target| KindConcurrency {
+            floor: 1,
+            ceiling: 8,
+            target,
+            in_use: 0,
+        };
+        SystemInfo {
+            level: GovernorLevel::Pressure,
+            pressure_source: Some(PressureSource::Memory),
+            last_resort: false,
+            memory: MemoryReading {
+                allowance: 4_294_967_296,
+                allowance_source: AllowanceSource::Physical,
+                used: 3_800_000_000,
+                browsers: 2_000_000_000,
+                host: GovernorLevel::Pressure,
+            },
+            cpu: CpuReading {
+                parallelism: 4,
+                busy: 20,
+                tokio_busy: 15,
+            },
+            concurrency: Concurrency {
+                http: kind(4),
+                browser_page: kind(browser_page_target),
+                model_call: kind(4),
+            },
+        }
+    }
+
+    #[test]
+    fn admit_new_page_cancel_reports_cancelled_by_client() {
+        run_with_cancellable_context(false, |run, context, trigger_cancel, _resume| async move {
+            let (_remote, link) = test_link(HostKind::Hosted, &run, &context);
+            link.update_governor(
+                &serde_json::to_value(pressure_system_info(1)).expect("system info json"),
+            );
+            let _held = link
+                .run_share
+                .try_admit(WorkKind::BrowserPage)
+                .expect("take sole page permit");
+
+            let (result, ()) = tokio::join!(link.admit_new_page(&context), async {
+                tokio::task::yield_now().await;
+                trigger_cancel.notify_one();
+            });
+            let err = result.expect_err("cancelled admit_new_page must error");
+            assert_eq!(err.code(), CALL_CANCELLED.name);
+            assert_eq!(
+                err.details().and_then(|d| d.get("by")),
+                Some(&json!("client")),
+                "expected CancelledBy::Client, got details: {:?}",
+                err.details()
+            );
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn await_streaming_cancel_unblocks_full_credit_send() {
+        run_with_cancellable_context(
+            true,
+            |run, context, trigger_cancel, resume_reads| async move {
+                let (remote, link, outgoing, _outgoing_rx) =
+                    test_link_with_channel(&run, &context, 2);
+                let enqueued = link
+                    .enqueue_call("page.on", json!({}), false, None, true)
+                    .expect("enqueue_call");
+                // Simulate `spawn_writer` having already sent the request and
+                // then becoming wedged with a full `outgoing` queue.
+                link.calls
+                    .lock()
+                    .pending
+                    .get_mut(&enqueued.id)
+                    .expect("pending entry")
+                    .sent = true;
+                outgoing
+                    .try_send(Outbound::Bytes(b"wedge\n".to_vec()))
+                    .expect("fill outgoing channel");
+                // Grant 1 credit so `await_streaming` suspends in `outgoing.send`
+                // forwarding `$/credit`.
+                context.stream().refund(1);
+
+                let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+                    let (res, ()) =
+                        tokio::join!(link.await_streaming(enqueued, &context, &remote), async {
+                            for _ in 0..8 {
+                                tokio::task::yield_now().await;
+                            }
+                            trigger_cancel.notify_one();
+                        });
+                    res
+                })
+                .await
+                .expect("await_streaming must not hang when outgoing is full on cancel");
+
+                let err = outcome.expect_err("wedged streaming cancel must return call_cancelled");
+                assert_eq!(err.code(), CALL_CANCELLED.name);
+                assert_eq!(
+                    err.details().and_then(|d| d.get("by")),
+                    Some(&json!("client"))
+                );
+                resume_reads.notify_one();
+                link.shutdown().await;
+            },
+        );
+    }
+
+    #[test]
+    fn await_streaming_cancel_unblocks_stalled_client_forward() {
+        run_with_cancellable_context(
+            true,
+            |run, context, trigger_cancel, resume_reads| async move {
+                let (remote, link, _outgoing, _outgoing_rx) =
+                    test_link_with_channel(&run, &context, 16);
+                let enqueued = link
+                    .enqueue_call("page.on", json!({}), false, None, true)
+                    .expect("enqueue_call");
+                let stream_tx = link
+                    .calls
+                    .lock()
+                    .streams
+                    .get(&enqueued.id)
+                    .map(|(_, tx)| tx.clone())
+                    .expect("stream sender");
+
+                // Feed enough large batches while the Client isn't reading so
+                // `forward_event_batch` -> `stream.notify` fills the Client's
+                // duplex buffer + 64-line outgoing channel and blocks.
+                let payload = "x".repeat(4096);
+                let feeder = async move {
+                    for i in 0..96_u64 {
+                        let batch = vec![json!({
+                            "event": "page.console",
+                            "data": { "text": payload, "seq": i }
+                        })];
+                        if stream_tx.send(batch).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+
+                let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+                    let (res, (), ()) = tokio::join!(
+                        link.await_streaming(enqueued, &context, &remote),
+                        feeder,
+                        async {
+                            for _ in 0..32 {
+                                tokio::task::yield_now().await;
+                            }
+                            trigger_cancel.notify_one();
+                        }
+                    );
+                    res
+                })
+                .await
+                .expect("await_streaming must not hang in forward_event_batch on cancel");
+
+                let err = outcome
+                    .expect_err("stalled-client streaming cancel must return call_cancelled");
+                assert_eq!(err.code(), CALL_CANCELLED.name);
+                assert_eq!(
+                    err.details().and_then(|d| d.get("by")),
+                    Some(&json!("client"))
+                );
+                resume_reads.notify_one();
+                link.shutdown().await;
+            },
+        );
+    }
 
     /// Covers: story:5-109
     #[test]
@@ -3869,35 +5553,7 @@ mod tests {
         goodfetch_test_support::runtime().block_on(async {
             let host_governor = HostGovernor::new();
             let run_share = host_governor.join(100);
-            let kind = |target| KindConcurrency {
-                floor: 1,
-                ceiling: 8,
-                target,
-                in_use: 0,
-            };
-            let info = SystemInfo {
-                level: GovernorLevel::Pressure,
-                pressure_source: Some(PressureSource::Memory),
-                last_resort: false,
-                memory: MemoryReading {
-                    allowance: 4_294_967_296,
-                    allowance_source: AllowanceSource::Physical,
-                    used: 3_800_000_000,
-                    browsers: 2_000_000_000,
-                    host: GovernorLevel::Pressure,
-                },
-                cpu: CpuReading {
-                    parallelism: 4,
-                    busy: 20,
-                    tokio_busy: 15,
-                },
-                concurrency: Concurrency {
-                    http: kind(4),
-                    browser_page: kind(1),
-                    model_call: kind(4),
-                },
-            };
-            host_governor.report(&info);
+            host_governor.report(&pressure_system_info(1));
 
             let first = run_share
                 .try_admit(WorkKind::BrowserPage)

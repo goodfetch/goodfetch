@@ -145,12 +145,12 @@ type ReplySender = oneshot::Sender<Result<Received, ErrorObject>>;
 type ReplyReceiver = oneshot::Receiver<Result<Received, ErrorObject>>;
 type CallsMap = Arc<StdMutex<LinkCalls>>;
 type ReverseCancelMap =
-    Arc<StdMutex<BTreeMap<RequestId, (TransportGeneration, CancellationToken)>>>;
+    Arc<StdMutex<BTreeMap<(TransportGeneration, RequestId), CancellationToken>>>;
 
 /// Monotonic counter identifying one attached transport connection on a
 /// [`BrowserHostLink`], so EOF or writer exit on an older transport never
 /// detaches or clears calls belonging to a reconnected transport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TransportGeneration(u64);
 
 /// Active transport half of a [`BrowserHostLink`], replaced in place when a
@@ -763,33 +763,62 @@ impl BrowserHostLink {
         }
         self.mirrored_pauses.lock().clear();
         if let Ok(effect) = self.tracker.on_link_lost().await {
-            // Personal Browser host went Offline: cut any active Lent
-            // attaches and put the Run in a "your browser is offline"
-            // Human pause until the host reconnects.
-            if matches!(
-                effect,
-                crate::sessions::lifecycle::SessionEffect::EndAttachAndSuspend
-            ) {
-                remote.drop_lends_for_link(self);
-            }
-            let session = self
-                .session_id
-                .lock()
-                .as_ref()
-                .map_or_else(|| self.run_id.as_str().to_owned(), |s| s.0.clone());
-            let held = self.progress.pause(HumanPause {
-                session,
-                page: String::new(),
-                reason: Some(OFFLINE_PAUSE_REASON.to_owned()),
-                until: Some("browser_host_reconnect".to_owned()),
-                raised_by: PauseOrigin::Engine {
-                    step: EngineStep::BrowserOffline,
-                },
-                since: std::time::SystemTime::from(self.clock.timestamp()),
-                deadline: None,
-            });
-            self.tracker.hold_pause(held).await;
+            self.apply_offline_effect(generation, effect, remote).await;
         }
+    }
+
+    async fn apply_offline_effect(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        effect: crate::sessions::lifecycle::SessionEffect,
+        remote: &RemoteSessions,
+    ) {
+        // Re-check after awaiting `tracker.on_link_lost()`: if a newer
+        // generation attached (and possibly ran `on_host_back(true)` before
+        // `on_link_lost()` acquired the tracker lock), restore the tracker
+        // and skip raising a stuck `"your browser is offline"` Human pause.
+        let (superseded, has_active_transport) = {
+            let calls = self.calls.lock();
+            (
+                calls.has_newer_generation(generation),
+                calls.transport.is_some(),
+            )
+        };
+        if superseded {
+            if has_active_transport {
+                let _ = self.tracker.on_host_back(true).await;
+            }
+            return;
+        }
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        // Personal Browser host went Offline: cut any active Lent
+        // attaches and put the Run in a "your browser is offline"
+        // Human pause until the host reconnects.
+        if matches!(
+            effect,
+            crate::sessions::lifecycle::SessionEffect::EndAttachAndSuspend
+        ) {
+            remote.drop_lends_for_link(self);
+        }
+        let session = self
+            .session_id
+            .lock()
+            .as_ref()
+            .map_or_else(|| self.run_id.as_str().to_owned(), |s| s.0.clone());
+        let held = self.progress.pause(HumanPause {
+            session,
+            page: String::new(),
+            reason: Some(OFFLINE_PAUSE_REASON.to_owned()),
+            until: Some("browser_host_reconnect".to_owned()),
+            raised_by: PauseOrigin::Engine {
+                step: EngineStep::BrowserOffline,
+            },
+            since: std::time::SystemTime::from(self.clock.timestamp()),
+            deadline: None,
+        });
+        self.tracker.hold_pause(held).await;
     }
 
     /// Attaches a reconnected personal Browser host transport and transitions
@@ -1477,7 +1506,7 @@ impl BrowserHostLink {
 
     async fn shutdown(&self) {
         self.shutdown.cancel();
-        for (_, (_, cancel)) in std::mem::take(&mut *self.reverse_cancels.lock()) {
+        for (_, cancel) in std::mem::take(&mut *self.reverse_cancels.lock()) {
             cancel.cancel();
         }
         let previous = {
@@ -1753,7 +1782,7 @@ impl LinkReader {
             {
                 let mut cancels = self.reverse_cancels.lock();
                 let mut to_cancel = Vec::new();
-                cancels.retain(|_, (generation, token)| {
+                cancels.retain(|(generation, _), token| {
                     if *generation == self.generation {
                         to_cancel.push(token.clone());
                         false
@@ -1778,12 +1807,17 @@ impl LinkReader {
         };
         match incoming {
             Incoming::Reply { id, answer } => {
-                let tx = self
-                    .calls
-                    .lock()
-                    .pending
-                    .remove(&id)
-                    .map(|entry| entry.reply);
+                let tx = {
+                    let mut calls = self.calls.lock();
+                    if let std::collections::btree_map::Entry::Occupied(entry) =
+                        calls.pending.entry(id)
+                        && entry.get().generation == self.generation
+                    {
+                        Some(entry.remove().reply)
+                    } else {
+                        None
+                    }
+                };
                 if let Some(tx) = tx {
                     let _ = tx.send(answer);
                 }
@@ -1810,7 +1844,13 @@ impl LinkReader {
             && let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone())
             && let Some(events) = batch.get("events").and_then(Value::as_array)
         {
-            let sender = self.calls.lock().streams.get(&id).map(|(_, tx)| tx.clone());
+            let sender = self
+                .calls
+                .lock()
+                .streams
+                .get(&id)
+                .filter(|(generation, _)| *generation == self.generation)
+                .map(|(_, tx)| tx.clone());
             if let Some(sender) = sender {
                 let _ = sender.send(events.clone()).await;
             }
@@ -1818,7 +1858,7 @@ impl LinkReader {
             && let Some(raw) = notification.params()
             && let Ok(CancelParams { id }) = serde_json::from_str::<CancelParams>(raw)
         {
-            if let Some((_, token)) = self.reverse_cancels.lock().remove(&id) {
+            if let Some(token) = self.reverse_cancels.lock().remove(&(self.generation, id)) {
                 token.cancel();
             }
         } else if method == RUN_TRACE_NOTIFICATION
@@ -2042,17 +2082,7 @@ impl LinkReader {
     }
 
     fn dispatch_handler_request(&self, id: RequestId, call: &goodfetch_engine::framing::Call) {
-        let method = call.method();
-        let handler_req = if method == ROUTE_HANDLE.name {
-            Some(&ROUTE_HANDLE)
-        } else if method == DIALOG_HANDLE.name {
-            Some(&DIALOG_HANDLE)
-        } else if method == SESSION_LOGIN_HANDLE.name {
-            Some(&SESSION_LOGIN_HANDLE)
-        } else {
-            None
-        };
-        let Some(handler_req) = handler_req else {
+        let Some(handler_req) = handler_request_for_method(call.method()) else {
             return;
         };
         let mut params: Value = call
@@ -2074,6 +2104,7 @@ impl LinkReader {
             .lock()
             .handler_calls
             .get(&remote_call_id)
+            .filter(|(generation, _, _)| *generation == self.generation)
             .map(|(_, local_id, client)| (local_id.clone(), client.clone()))
         else {
             return;
@@ -2087,10 +2118,11 @@ impl LinkReader {
                 serde_json::to_value(&local_call_id).expect("invariant: RequestId encodes as JSON"),
             );
         }
+        let generation = self.generation;
         let cancel = CancellationToken::new();
         self.reverse_cancels
             .lock()
-            .insert(id.clone(), (self.generation, cancel.clone()));
+            .insert((generation, id.clone()), cancel.clone());
         let reverse_cancels = Arc::clone(&self.reverse_cancels);
         let reply_outgoing = self.outgoing.clone();
         let link_shutdown = self.link_shutdown.clone();
@@ -2137,11 +2169,25 @@ impl LinkReader {
                     Err(_) => None,
                 },
             };
-            reverse_cancels.lock().remove(&id);
+            reverse_cancels.lock().remove(&(generation, id));
             if let Some(bytes) = response_line {
                 let _ = reply_outgoing.send(Outbound::Bytes(bytes)).await;
             }
         });
+    }
+}
+
+fn handler_request_for_method(
+    method: &str,
+) -> Option<&'static goodfetch_protocol::catalog::HandlerRequest> {
+    if method == ROUTE_HANDLE.name {
+        Some(&ROUTE_HANDLE)
+    } else if method == DIALOG_HANDLE.name {
+        Some(&DIALOG_HANDLE)
+    } else if method == SESSION_LOGIN_HANDLE.name {
+        Some(&SESSION_LOGIN_HANDLE)
+    } else {
+        None
     }
 }
 
@@ -4048,8 +4094,21 @@ mod tests {
                     line = lines.next_line() => line.unwrap().unwrap(),
                 };
                 let msg: Value = serde_json::from_str(&next_line).unwrap();
-                if msg["id"] == json!(1) {
+                if msg.get("method").is_none() && msg["id"] == json!(1) {
                     break msg;
+                }
+                if msg["method"] == json!(ROUTE_HANDLE.name)
+                    && msg["params"]["auto_reply"] == json!(true)
+                {
+                    send(
+                        &mut writer,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {}
+                        }),
+                    )
+                    .await;
                 }
             }
         };
@@ -4488,6 +4547,338 @@ mod tests {
             }
             enqueued2.cancel_on_drop.disarm();
             drop(enqueued1);
+            link.shutdown().await;
+        });
+    }
+
+    fn test_link_reader(
+        link: &Arc<BrowserHostLink>,
+        remote: &Arc<RemoteSessions>,
+        generation: TransportGeneration,
+        outgoing: mpsc::Sender<Outbound>,
+    ) -> LinkReader {
+        LinkReader {
+            link_id: link.link_id,
+            generation,
+            run_identity: link.run_identity.clone(),
+            calls: Arc::clone(&link.calls),
+            reverse_cancels: Arc::clone(&link.reverse_cancels),
+            outgoing,
+            remote: Arc::clone(remote),
+            link: Arc::downgrade(link),
+            link_shutdown: link.shutdown.clone(),
+            tasks: link.owner.clone(),
+            run_trace: link.run_trace.clone(),
+            known_certificates: link.known_certificates.clone(),
+            audit: link.audit.clone(),
+            warnings: link.warnings.clone(),
+            engine: link.engine.clone(),
+            clock: link.clock,
+        }
+    }
+
+    fn route_handle_frame(req_id: i64, remote_call_id: i64, auto_reply: bool) -> Vec<u8> {
+        wire::request_line(
+            &RequestId::Number(req_id),
+            ROUTE_HANDLE.name,
+            &json!({ "id": remote_call_id, "auto_reply": auto_reply }),
+        )
+        .expect("encode route.handle")
+    }
+
+    fn register_two_generation_handler_calls(
+        link: &BrowserHostLink,
+        context: &CallContext,
+    ) -> (TransportGeneration, TransportGeneration) {
+        let gen1 = TransportGeneration(1);
+        let gen2 = TransportGeneration(2);
+        let mut calls = link.calls.lock();
+        calls.handler_calls.insert(
+            RequestId::Number(101),
+            (gen1, RequestId::Number(101), context.client().clone()),
+        );
+        calls.handler_calls.insert(
+            RequestId::Number(102),
+            (gen2, RequestId::Number(102), context.client().clone()),
+        );
+        (gen1, gen2)
+    }
+
+    #[test]
+    fn reverse_cancels_isolate_colliding_request_ids_across_generations() {
+        run_with_context(|run, context| async move {
+            let (remote, link) = test_link(HostKind::Personal, &run, &context);
+            let (gen1, gen2) = register_two_generation_handler_calls(&link, &context);
+            let (out1, mut out1_rx) = mpsc::channel::<Outbound>(16);
+            let (out2, _out2_rx) = mpsc::channel::<Outbound>(16);
+            let reader1 = test_link_reader(&link, &remote, gen1, out1);
+            let reader2 = test_link_reader(&link, &remote, gen2, out2);
+
+            // 1) Colliding RequestId::Number(1) across gen 1 and gen 2 must not overwrite.
+            reader1.dispatch(route_handle_frame(1, 101, false)).await;
+            reader2.dispatch(route_handle_frame(1, 102, false)).await;
+            let (token1, token2) = {
+                let cancels = link.reverse_cancels.lock();
+                let t1 = cancels
+                    .get(&(gen1, RequestId::Number(1)))
+                    .cloned()
+                    .expect("gen-1 entry must survive gen-2 insert of same id");
+                let t2 = cancels
+                    .get(&(gen2, RequestId::Number(1)))
+                    .cloned()
+                    .expect("gen-2 entry must be present");
+                (t1, t2)
+            };
+            assert!(!token1.is_cancelled());
+            assert!(!token2.is_cancelled());
+
+            // 2) Stale gen-1 $/cancel { id: 1 } must cancel/remove only gen 1, leaving gen 2 live.
+            let cancel_frame = wire::notification_line(
+                CANCEL,
+                &CancelParams {
+                    id: RequestId::Number(1),
+                },
+            );
+            reader1.dispatch(cancel_frame).await;
+            assert!(token1.is_cancelled(), "gen-1 token must be cancelled");
+            assert!(
+                !token2.is_cancelled(),
+                "gen-2 token must not be cancelled by gen-1 $/cancel"
+            );
+            {
+                let cancels = link.reverse_cancels.lock();
+                assert!(!cancels.contains_key(&(gen1, RequestId::Number(1))));
+                assert!(cancels.contains_key(&(gen2, RequestId::Number(1))));
+            }
+
+            // 3) Gen-1 task-exit cleanup after gen-2 inserts id=2 must not remove gen 2's entry.
+            reader1.dispatch(route_handle_frame(2, 101, true)).await;
+            reader2.dispatch(route_handle_frame(2, 102, false)).await;
+            let token2_b = link
+                .reverse_cancels
+                .lock()
+                .get(&(gen2, RequestId::Number(2)))
+                .cloned()
+                .expect("gen-2 id=2 entry must be present");
+            let _gen1_reply = tokio::time::timeout(Duration::from_secs(2), out1_rx.recv())
+                .await
+                .expect("gen-1 handler task should finish and reply")
+                .expect("gen-1 reply frame");
+            assert!(
+                !token2_b.is_cancelled(),
+                "gen-2 id=2 token must stay live after gen-1 task exits"
+            );
+            {
+                let cancels = link.reverse_cancels.lock();
+                assert!(!cancels.contains_key(&(gen1, RequestId::Number(2))));
+                assert!(cancels.contains_key(&(gen2, RequestId::Number(2))));
+            }
+
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn reverse_cancels_teardown_retain_keeps_newer_generation_colliding_id() {
+        run_with_context(|run, context| async move {
+            let (remote, link, peer1) =
+                test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+            let (peer1_reader, mut peer1_writer) = peer1.split();
+            let (gen1, gen2) = register_two_generation_handler_calls(&link, &context);
+            let (out2, _out2_rx) = mpsc::channel::<Outbound>(16);
+            let reader2 = test_link_reader(&link, &remote, gen2, out2);
+
+            let frame1 = route_handle_frame(1, 101, false);
+            peer1_writer
+                .write_all(&frame1)
+                .await
+                .expect("write gen-1 route.handle");
+            peer1_writer.flush().await.expect("flush gen-1");
+            let token1 = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(tok) = link
+                        .reverse_cancels
+                        .lock()
+                        .get(&(gen1, RequestId::Number(1)))
+                        .cloned()
+                    {
+                        return tok;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("gen-1 LinkReader should register (gen 1, id=1)");
+            reader2.dispatch(route_handle_frame(1, 102, false)).await;
+            let token2 = link
+                .reverse_cancels
+                .lock()
+                .get(&(gen2, RequestId::Number(1)))
+                .cloned()
+                .expect("gen-2 id=1 entry must be present");
+
+            drop(peer1_writer);
+            drop(peer1_reader);
+            tokio::time::timeout(Duration::from_secs(2), token1.cancelled())
+                .await
+                .expect("gen-1 teardown must cancel gen-1 reverse handler token");
+            assert!(
+                !token2.is_cancelled(),
+                "gen-1 teardown must not cancel colliding gen-2 token"
+            );
+            {
+                let cancels = link.reverse_cancels.lock();
+                assert!(!cancels.contains_key(&(gen1, RequestId::Number(1))));
+                assert!(cancels.contains_key(&(gen2, RequestId::Number(1))));
+            }
+
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn on_transport_lost_recovers_tracker_when_superseded_during_await() {
+        run_with_context(|run, context| async move {
+            let (remote, link, _peer1) =
+                test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+            let gen1 = TransportGeneration(1);
+            link.tracker.set_lifecycle(SessionState::Open).await;
+
+            // Simulate gen-2 reconnecting and running `on_host_back(true)` (a
+            // late no-op while tracker is still `Open`) before gen-1's
+            // `on_transport_lost` acquires the tracker lock and transitions it
+            // to `Offline`.
+            let (_peer2, link2) = in_memory_pair().await;
+            link.attach_connection(link2, Arc::clone(&remote));
+            let _ = link.tracker.on_host_back(true).await;
+            assert_eq!(
+                link.tracker.state().await,
+                SessionState::Open,
+                "on_host_back while Open leaves tracker Open before on_link_lost runs"
+            );
+
+            let effect = link
+                .tracker
+                .on_link_lost()
+                .await
+                .expect("personal Open transitions to Offline");
+            assert!(matches!(
+                link.tracker.state().await,
+                SessionState::Offline(_)
+            ));
+
+            link.apply_offline_effect(gen1, effect, &remote).await;
+            assert_eq!(
+                link.tracker.state().await,
+                SessionState::Open,
+                "superseded on_transport_lost must restore tracker to Open"
+            );
+            assert_eq!(
+                link.tracker.pause_reason().await,
+                None,
+                "superseded on_transport_lost must not leave an offline Human pause"
+            );
+
+            // A non-superseded transport loss on gen 2 still suspends normally.
+            let gen2 = TransportGeneration(2);
+            link.on_transport_lost(gen2, &remote).await;
+            assert!(matches!(
+                link.tracker.state().await,
+                SessionState::Offline(_)
+            ));
+            assert_eq!(
+                link.tracker.pause_reason().await,
+                Some(OFFLINE_PAUSE_REASON)
+            );
+
+            link.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn stale_generation_reader_frames_are_ignored_against_newer_generation_calls() {
+        run_with_context(|run, context| async move {
+            let (remote, link) = test_link(HostKind::Personal, &run, &context);
+            let gen1 = TransportGeneration(1);
+            let gen2 = TransportGeneration(2);
+            let (out1, _out1_rx) = mpsc::channel::<Outbound>(16);
+            let (out2, _out2_rx) = mpsc::channel::<Outbound>(16);
+            let reader1 = test_link_reader(&link, &remote, gen1, out1);
+            let reader2 = test_link_reader(&link, &remote, gen2, out2);
+
+            let shared_id = RequestId::Number(1);
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            let (stream_tx, mut stream_rx) = mpsc::channel(8);
+            link.calls.lock().insert_call(
+                shared_id.clone(),
+                gen2,
+                reply_tx,
+                Some((RequestId::Number(77), context.client().clone())),
+                Some(stream_tx),
+            );
+
+            // Stale gen-1 reply, $/events, and reverse handler frames must be ignored.
+            let reply_frame =
+                wire::success_line(&shared_id, &json!({ "stale": true })).expect("reply frame");
+            let events_frame = wire::notification_line(
+                EVENTS,
+                &json!({
+                    "id": shared_id,
+                    "events": [{ "event": "page.console", "data": { "text": "stale" } }]
+                }),
+            );
+            let handler_frame = wire::request_line(
+                &RequestId::Number(5),
+                ROUTE_HANDLE.name,
+                &json!({ "id": shared_id }),
+            )
+            .expect("handler frame");
+
+            reader1.dispatch(reply_frame.clone()).await;
+            reader1.dispatch(events_frame.clone()).await;
+            reader1.dispatch(handler_frame.clone()).await;
+
+            assert!(
+                link.calls.lock().pending.contains_key(&shared_id),
+                "stale gen-1 reply must not remove gen-2 pending call"
+            );
+            assert!(
+                matches!(
+                    reply_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ),
+                "stale gen-1 reply must not resolve gen-2 reply channel"
+            );
+            assert!(
+                matches!(stream_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "stale gen-1 $/events must not deliver to gen-2 stream"
+            );
+            assert!(
+                link.reverse_cancels.lock().is_empty(),
+                "stale gen-1 handler request must not dispatch against gen-2 handler_calls"
+            );
+
+            // Matching gen-2 frames must succeed on all three paths.
+            reader2.dispatch(events_frame).await;
+            let delivered = stream_rx
+                .try_recv()
+                .expect("gen-2 $/events must reach gen-2 stream");
+            assert_eq!(delivered.len(), 1);
+
+            reader2.dispatch(handler_frame).await;
+            assert_eq!(
+                link.reverse_cancels.lock().len(),
+                1,
+                "gen-2 handler request must register in reverse_cancels"
+            );
+
+            reader2.dispatch(reply_frame).await;
+            assert!(
+                reply_rx.try_recv().is_ok(),
+                "gen-2 reply must resolve gen-2 pending call"
+            );
+            assert!(!link.calls.lock().pending.contains_key(&shared_id));
+
             link.shutdown().await;
         });
     }

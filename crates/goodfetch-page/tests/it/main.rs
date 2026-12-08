@@ -16,6 +16,7 @@ mod browser_recycle;
 mod cdp_session;
 mod code_sources;
 mod effect_window;
+mod frame_locators;
 mod gesture_input;
 mod gesture_navigation;
 mod guard_isolation;

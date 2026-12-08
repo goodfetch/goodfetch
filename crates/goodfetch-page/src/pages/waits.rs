@@ -215,6 +215,7 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                         page_functions::prepare(&params.function, params.arg.as_ref(), world);
                     let wait = FunctionWait {
                         page_id: &params.page_id,
+                        locator: None,
                         prepared: &prepared,
                         polling_interval: params.polling_interval,
                         timeout: params.timeout,
@@ -233,15 +234,17 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                     async move {
                         let world = params.world.unwrap_or_default();
                         let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
+                        let locator_ref = LocatorRef::of(&params.locator);
                         let prepared = page_functions::prepare_on_locator(
                             &params.function,
                             params.arg.as_ref(),
-                            (LocatorRef::of(&params.locator), Matches::One),
+                            (locator_ref, Matches::One),
                             &test_id_attribute,
                             world,
                         )?;
                         let wait = FunctionWait {
                             page_id: &params.locator.page_id,
+                            locator: Some(locator_ref),
                             prepared: &prepared,
                             polling_interval: params.polling_interval,
                             timeout: params.timeout,
@@ -262,6 +265,7 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
 /// its call gave them, and the operation it is with its Provenance mark.
 struct FunctionWait<'a> {
     page_id: &'a PageId,
+    locator: Option<LocatorRef<'a>>,
     prepared: &'a page_functions::Prepared,
     polling_interval: Option<u64>,
     #[expect(
@@ -350,9 +354,69 @@ impl Pages {
         }
         page.life
             .call(PageEvent::read(context.surface().acts_for_model()), async {
-                let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
+                let cdp = CdpPage::of(&page.driver);
+                let reads = page.owner.reads(cdp.clone()).await?;
+                let frame_locator = wait.locator.filter(|locator| !locator.frames.is_empty());
+                let test_id_attribute = page.test_id_attribute.as_ref();
                 let truthy = Box::pin(page_functions::until_truthy(
-                    || reads.evaluate(wait.prepared, operation),
+                    || async {
+                        let Some(locator) = frame_locator else {
+                            return reads.evaluate(wait.prepared, operation).await;
+                        };
+                        match guard::frames::resolve(
+                            &cdp,
+                            locator.frames,
+                            test_id_attribute,
+                            operation,
+                            true,
+                        )
+                        .await?
+                        {
+                            guard::frames::FrameTargets::Invalid { selector, message } => {
+                                Err(crate::locator::unparsed(selector.as_deref(), &message))
+                            }
+                            guard::frames::FrameTargets::Empty(_)
+                            | guard::frames::FrameTargets::Ambiguous(_) => {
+                                Ok(page_functions::Returned::Walked(serde_json::json!({
+                                    "missing": 0
+                                })))
+                            }
+                            guard::frames::FrameTargets::Frames(frames) if frames.len() == 1 => {
+                                let frame = &frames[0];
+                                reads
+                                    .evaluate_in_frame(
+                                        (&frame.session, &frame.frame_id),
+                                        wait.prepared,
+                                        operation,
+                                    )
+                                    .await
+                            }
+                            guard::frames::FrameTargets::Frames(frames) => {
+                                let matched = guard::frames::matching_frames(
+                                    &cdp,
+                                    &frames,
+                                    locator,
+                                    test_id_attribute,
+                                    operation,
+                                )
+                                .await?;
+                                let total: u64 = matched.iter().map(|(_, count)| *count).sum();
+                                if total != 1 {
+                                    return Ok(page_functions::Returned::Walked(
+                                        serde_json::json!({ "missing": total }),
+                                    ));
+                                }
+                                let frame = &matched[0].0;
+                                reads
+                                    .evaluate_in_frame(
+                                        (&frame.session, &frame.frame_id),
+                                        wait.prepared,
+                                        operation,
+                                    )
+                                    .await
+                            }
+                        }
+                    },
                     operation,
                     (interval, deadline.clock()),
                     form,

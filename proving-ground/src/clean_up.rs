@@ -509,6 +509,137 @@ sr.getElementById("oopif-closed-btn").addEventListener("click", (e) => {
 </html>
 "#;
 
+/// `/frame-locators`: multi-frame page hosting a same-origin iframe (with a
+/// nested child iframe), a cross-origin out-of-process iframe on
+/// `clean-up-frame.test` (with a nested child iframe), a main-frame button
+/// sharing `#shared-btn` to prove strict frame isolation, and a non-frame
+/// `#not-a-frame` element (`#3285`).
+const FRAME_LOCATORS: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Frame locators</title>
+</head>
+<body>
+<main>
+<h1>Frame locators</h1>
+<button id="shared-btn">Main button</button>
+<div id="not-a-frame">Not a frame</div>
+<iframe id="same-origin" data-frame="same" src="/frame-locators/same-origin" width="380" height="190" style="border:1px solid #888"></iframe>
+<iframe id="cross-origin" data-frame="cross" width="380" height="190" style="border:1px solid #888"></iframe>
+<script>
+window.__frameEvents = [];
+document.getElementById("shared-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.__frameEvents.push({ source: "main", kind: "click" });
+});
+window.addEventListener("message", (event) => {
+  window.__frameEvents.push(event.data);
+});
+document.getElementById("cross-origin").src = `http://clean-up-frame.test:${location.port}/frame-locators-oopif`;
+</script>
+</main>
+</body>
+</html>
+"#;
+
+/// `/frame-locators/same-origin`: same-origin iframe hosting interactive
+/// controls and a nested child iframe (`/frame-locators/nested`).
+const FRAME_LOCATORS_SAME_ORIGIN: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Same-origin frame</title>
+</head>
+<body>
+<button id="shared-btn">Same-origin button</button>
+<button id="same-only">Same only</button>
+<input id="same-input" type="text">
+<iframe id="nested" data-frame="nested" src="/frame-locators/nested" width="340" height="90" style="border:1px solid #aaa"></iframe>
+<script>
+window.__frameMarker = "same-origin-main-world";
+document.getElementById("shared-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.top.postMessage({ source: "same", kind: "click" }, "*");
+});
+document.getElementById("same-only").addEventListener("click", (e) => {
+  if (e.isTrusted) window.top.postMessage({ source: "same", kind: "same_only" }, "*");
+});
+document.getElementById("same-input").addEventListener("input", (e) => {
+  window.top.postMessage({ source: "same", kind: "fill", value: e.target.value }, "*");
+});
+</script>
+</body>
+</html>
+"#;
+
+/// `/frame-locators/nested`: nested same-origin iframe inside
+/// `/frame-locators/same-origin`.
+const FRAME_LOCATORS_NESTED: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nested same-origin frame</title>
+</head>
+<body>
+<button id="nested-btn">Nested same button</button>
+<script>
+window.__frameMarker = "nested-same-main-world";
+document.getElementById("nested-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.top.postMessage({ source: "nested-same", kind: "click" }, "*");
+});
+</script>
+</body>
+</html>
+"#;
+
+/// `/frame-locators-oopif` on `clean-up-frame.test`: cross-origin OOPIF
+/// hosting interactive controls and a nested child iframe.
+const FRAME_LOCATORS_OOPIF: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cross-origin OOPIF frame</title>
+</head>
+<body>
+<button id="shared-btn">Cross-origin button</button>
+<button id="cross-only">Cross only</button>
+<input id="cross-input" type="text">
+<iframe id="oopif-nested" data-frame="oopif-nested" src="/frame-locators-oopif-nested" width="340" height="90" style="border:1px solid #aaa"></iframe>
+<script>
+window.__frameMarker = "oopif-main-world";
+document.getElementById("shared-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.top.postMessage({ source: "cross", kind: "click" }, "*");
+});
+document.getElementById("cross-only").addEventListener("click", (e) => {
+  if (e.isTrusted) window.top.postMessage({ source: "cross", kind: "cross_only" }, "*");
+});
+document.getElementById("cross-input").addEventListener("input", (e) => {
+  window.top.postMessage({ source: "cross", kind: "fill", value: e.target.value }, "*");
+});
+</script>
+</body>
+</html>
+"#;
+
+/// `/frame-locators-oopif-nested` on `clean-up-frame.test`: nested iframe
+/// inside the cross-origin OOPIF.
+const FRAME_LOCATORS_OOPIF_NESTED: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nested OOPIF frame</title>
+</head>
+<body>
+<button id="oopif-nested-btn">OOPIF nested button</button>
+<script>
+window.__frameMarker = "oopif-nested-main-world";
+document.getElementById("oopif-nested-btn").addEventListener("click", (e) => {
+  if (e.isTrusted) window.top.postMessage({ source: "oopif-nested", kind: "click" }, "*");
+});
+</script>
+</body>
+</html>
+"#;
+
 /// Answers a request to the pages' host; `None` for any other host.
 #[expect(
     clippy::case_sensitive_file_extension_comparisons,
@@ -532,6 +663,10 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
         match path {
             "/framed" => return Some(Reply::html(FRAMED.to_owned())),
             "/guard-oopif-frame" => return Some(Reply::html(GUARD_OOPIF_FRAME.to_owned())),
+            "/frame-locators-oopif" => return Some(Reply::html(FRAME_LOCATORS_OOPIF.to_owned())),
+            "/frame-locators-oopif-nested" => {
+                return Some(Reply::html(FRAME_LOCATORS_OOPIF_NESTED.to_owned()));
+            }
             _ => {}
         }
     }
@@ -539,6 +674,9 @@ pub(crate) fn respond(name: &str, request: &Request<'_>) -> Option<Reply> {
         "/cross-site" => Reply::html(CROSS_SITE.to_owned()),
         "/guard-closed-shadow" => Reply::html(GUARD_CLOSED_SHADOW.to_owned()),
         "/guard-oopif" => Reply::html(GUARD_OOPIF.to_owned()),
+        "/frame-locators" => Reply::html(FRAME_LOCATORS.to_owned()),
+        "/frame-locators/same-origin" => Reply::html(FRAME_LOCATORS_SAME_ORIGIN.to_owned()),
+        "/frame-locators/nested" => Reply::html(FRAME_LOCATORS_NESTED.to_owned()),
         "/ads" => Reply::html(ADS.to_owned()),
         "/extra" => Reply::html(EXTRA_PAGE.to_owned()),
         "/extra-list.txt" => asset("text/plain; charset=utf-8", EXTRA_LIST),

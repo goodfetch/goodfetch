@@ -828,7 +828,8 @@ pub const BROWSER_HOST_UNREACHABLE: ErrorCodeDefinition = ErrorCodeDefinition {
 };
 
 pub use self::locator::{
-    AriaRole, Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText,
+    AriaRole, FrameLocator, Locator, LocatorBy, LocatorFrame, LocatorQuery, LocatorRegex,
+    LocatorStep, LocatorText,
 };
 
 /// What `locator.click` takes: the locator whose element it clicks, optional

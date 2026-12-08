@@ -1587,6 +1587,7 @@ impl Page {
                 selector: selector.into(),
                 by: None,
                 steps: <Vec<::goodfetch_protocol::page::LocatorStep>>::default(),
+                frames: <Vec<::goodfetch_protocol::page::LocatorFrame>>::default(),
             }),
         }
     }

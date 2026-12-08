@@ -30,6 +30,7 @@
 
 mod check;
 mod drag;
+pub(crate) mod frames;
 mod human;
 #[cfg(test)]
 mod tests;
@@ -693,46 +694,70 @@ async fn attempt(
             request.test_id_attribute,
             extras,
         );
-        let mut seen = match check_once(
-            &mut turn,
-            &argument,
-            &mut budget,
-            (clock, progress.as_ref(), remaining),
-            &mut answered_any,
-        )
-        .await?
-        {
-            CheckOutcome::Seen(seen) => seen,
-            CheckOutcome::WorldGone => continue,
-            CheckOutcome::TimedOut => {
-                return Err(deadline_error(&request, last, budget.spent()));
-            }
-        };
-        if request.handle.is_none()
-            && matches!(
-                seen,
-                Seen::Waiting {
-                    step: Step::Attached,
-                    ..
-                }
+        let seen = if request.handle.is_none() && !request.locator.frames.is_empty() {
+            match frames::check_action(
+                page,
+                &mut turn,
+                request.locator,
+                request.operation,
+                request.test_id_attribute,
+                (request.action.kind(), human_scroll, extras),
+                &argument,
+                &mut budget,
+                (clock, progress.as_ref(), remaining),
+                &mut answered_any,
             )
-        {
-            let Some(isolated) = budget
-                .run_before_deadline(Box::pin(probe_isolated_action(
-                    page,
-                    &mut turn,
-                    &request,
-                    human_scroll,
-                    extras,
-                )))
-                .await
-            else {
-                return Err(deadline_error(&request, seen, budget.spent()));
-            };
-            if let Some(isolated) = isolated {
-                seen = isolated;
+            .await?
+            {
+                CheckOutcome::Seen(seen) => seen,
+                CheckOutcome::WorldGone => continue,
+                CheckOutcome::TimedOut => {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
             }
-        }
+        } else {
+            let mut seen = match check_once(
+                &mut turn,
+                &argument,
+                &mut budget,
+                (clock, progress.as_ref(), remaining),
+                &mut answered_any,
+            )
+            .await?
+            {
+                CheckOutcome::Seen(seen) => seen,
+                CheckOutcome::WorldGone => continue,
+                CheckOutcome::TimedOut => {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
+            };
+            if request.handle.is_none()
+                && matches!(
+                    seen,
+                    Seen::Waiting {
+                        step: Step::Attached,
+                        ..
+                    }
+                )
+            {
+                let Some(isolated) = budget
+                    .run_before_deadline(Box::pin(probe_isolated_action(
+                        page,
+                        &mut turn,
+                        &request,
+                        human_scroll,
+                        extras,
+                    )))
+                    .await
+                else {
+                    return Err(deadline_error(&request, seen, budget.spent()));
+                };
+                if let Some(isolated) = isolated {
+                    seen = isolated;
+                }
+            }
+            seen
+        };
         match seen {
             Seen::Unsupported { accepts, found } => {
                 return Err(target_unsupported(request.operation, accepts, found));
@@ -1090,8 +1115,7 @@ async fn type_sequentially(
                 cdp.press_each(&run, turn.devices(), &call).await?;
                 run.clear();
             }
-            cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
-                .await?;
+            turn.insert_text(character.encode_utf8(&mut [0; 4])).await?;
         }
         if !run.is_empty() {
             cdp.press_each(&run, turn.devices(), &call).await?;
@@ -1107,8 +1131,7 @@ async fn type_sequentially(
                     .await?;
             } else {
                 clock.sleep(delay).await;
-                cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
-                    .await?;
+                turn.insert_text(character.encode_utf8(&mut [0; 4])).await?;
             }
         }
     }
@@ -1583,6 +1606,13 @@ pub(crate) async fn wait(
     clock: &Clock,
 ) -> Result<Waited, CallError> {
     locator::validate(wait.locator)?;
+    let (step, bounds) = match wait.awaited {
+        Awaited::State(state) => (Step::waiting_for(state), (None, None)),
+        Awaited::Count(count) => (Step::Count, (count.min, count.max)),
+    };
+    if !wait.locator.frames.is_empty() {
+        return frames::wait(page, &wait, step, bounds, clock).await;
+    }
     let window_left = wait.window.as_ref().map(Window::left);
     let window_progress = wait.window.as_ref().and_then(|w| w.progress.clone());
     let mut expired = std::pin::pin!(async {
@@ -1591,10 +1621,6 @@ pub(crate) async fn wait(
             None => std::future::pending::<()>().await,
         }
     });
-    let (step, bounds) = match wait.awaited {
-        Awaited::State(state) => (Step::waiting_for(state), (None, None)),
-        Awaited::Count(count) => (Step::Count, (count.min, count.max)),
-    };
     let mut last = Seen::Waiting {
         step,
         observed: "the page was not checked yet".to_owned(),
@@ -1726,6 +1752,18 @@ pub(crate) async fn ask(
     question: Question,
 ) -> Result<bool, CallError> {
     locator::validate(locator)?;
+    if !locator.frames.is_empty() {
+        return frames::ask(
+            page,
+            owner,
+            operation,
+            locator,
+            test_id_attribute,
+            form,
+            question,
+        )
+        .await;
+    }
     let argument = check::wait_argument(
         (locator.selector, locator.by, locator.steps),
         question.action_name(),
@@ -1770,6 +1808,9 @@ pub(crate) async fn count(
     test_id_attribute: &str,
 ) -> Result<u64, CallError> {
     locator::validate(locator)?;
+    if !locator.frames.is_empty() {
+        return frames::count(page, owner, operation, locator, test_id_attribute).await;
+    }
     let argument = check::wait_argument(
         (locator.selector, locator.by, locator.steps),
         "count_now",

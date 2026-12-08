@@ -29,13 +29,33 @@ pub(crate) const DISARM: &str = include_str!("disarm.js");
 /// The fill of an input whose value a person picks rather than types.
 pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
 
-const BUNDLE_PARTS: [&str; 6] = [
+const FRAME_OWNER_HELPER: &str = r#"function frameOwner({selector,by,steps,test_id_attribute}){
+  const KEY=Symbol.for("goodfetch.guard.frameMatches");
+  let found;
+  try{found=resolveLocator(document,selector,steps,undefined,by,test_id_attribute);}
+  catch(error){return JSON.stringify({state:"invalid",selector:error?.goodfetchSelector??null,message:String(error?.message??error)});}
+  globalThis[KEY]=found;
+  if(found.length===0)return null;
+  if(found.length===1)return found[0];
+  const clip=(t,n)=>(t.length>n?`${t.slice(0,n-1)}…`:t);
+  const desc=(el)=>{
+    const attrs=[...el.attributes].filter((a)=>a.name!=="style").map((a)=>a.value?` ${a.name}="${clip(a.value,50)}"`:` ${a.name}`).join("");
+    return `<${el.localName}${attrs}>`;
+  };
+  return JSON.stringify({state:"many",count:found.length,matches:found.map(desc)});
+}
+function frameMatchAt(index){
+  return globalThis[Symbol.for("goodfetch.guard.frameMatches")]?.[index]??null;
+}"#;
+
+const BUNDLE_PARTS: [&str; 7] = [
     "(() => {",
     RESOLVE_JS,
     CHECK,
     DISARM,
     SET_VALUE,
-    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){}};})()",
+    FRAME_OWNER_HELPER,
+    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},frameOwner(arg){return frameOwner(arg);},frameMatchAt(i){return frameMatchAt(i);}};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);
@@ -66,6 +86,14 @@ pub(crate) static GUARD_BUNDLE: GuardBundle =
 
 /// Short invocation stub called on the kept guard bundle handle (`objectId`).
 pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
+
+/// Short invocation stub resolving a frame owner element (`<iframe>`/`<frame>`)
+/// inside the current frame's kept guard bundle (`returnByValue: false`).
+pub(crate) const CALL_FRAME_OWNER: &str = "function(arg){return this.frameOwner(arg)}";
+
+/// Short invocation stub returning the `i`-th element of the last multi-match
+/// `frameOwner` call (`returnByValue: false`).
+pub(crate) const CALL_FRAME_MATCH_AT: &str = "function(i){return this.frameMatchAt(i)}";
 
 /// The events of a click/dblclick/right-click the interception listener checks.
 pub(crate) const CLICK_EVENTS: [&str; 7] = [
@@ -163,6 +191,34 @@ pub(crate) struct WaitArgument<'a> {
     min: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max: Option<u64>,
+}
+
+/// Borrowed wire payload for `frameOwner` on the guard bundle.
+#[derive(Serialize)]
+pub(crate) struct FrameOwnerArgument<'a> {
+    selector: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a LocatorBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<&'a [LocatorStep]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_id_attribute: Option<&'a str>,
+}
+
+/// Builds the argument for resolving a frame owner element (`LocatorQuery`) in
+/// the current frame's guard bundle.
+pub(crate) fn frame_owner_argument<'a>(
+    (selector, by, steps): (&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
+    test_id_attribute: &'a str,
+) -> FrameOwnerArgument<'a> {
+    FrameOwnerArgument {
+        selector,
+        by,
+        steps: (!steps.is_empty()).then_some(steps),
+        test_id_attribute: (test_id_attribute
+            != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
+            .then_some(test_id_attribute),
+    }
 }
 
 /// The check's argument: its target, the kind of action, which decides the

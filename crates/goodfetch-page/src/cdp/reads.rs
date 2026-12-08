@@ -5,7 +5,7 @@
 //! element's selection is.
 
 use bytestring::ByteString;
-use goodfetch_cdp::generated::{dom, input, page};
+use goodfetch_cdp::generated::{dom, input, page, runtime};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
 use serde::Serialize;
@@ -44,6 +44,18 @@ pub(crate) struct CurrentDocument {
 
 /// What a function called in a world threw, as the browser words it.
 pub(crate) struct Thrown(pub(crate) String);
+
+/// Raw outcome of calling a guard bundle helper with `returnByValue: false`,
+/// used to resolve DOM frame owner elements via `DOM.describeNode` without
+/// leaking `goodfetch_cdp` types outside `cdp` (ADR 0146).
+pub(crate) enum RawHandleOutcome {
+    /// A DOM node remote-object handle (`objectId`), to be described and released.
+    Node(String),
+    /// A string value returned directly (e.g. serialized `invalid` or `many` metadata).
+    Text(String),
+    /// `null` or `undefined` (no match).
+    Empty,
+}
 
 impl NotTaken {
     /// Whether the command failed as the document it ran in went away, by
@@ -296,6 +308,183 @@ impl CdpPage {
             )
             .await?;
         Ok(typed_call_outcome(called))
+    }
+
+    /// As [`Self::call_on_handle`], targeting `session` with
+    /// `returnByValue: false` so a DOM node handle (`objectId`) or metadata
+    /// string is returned directly.
+    pub(crate) async fn call_on_handle_raw_on<A: Serialize + Sync>(
+        &self,
+        session: &super::TargetSession,
+        object_id: &str,
+        function: &str,
+        argument: &A,
+    ) -> Result<Result<RawHandleOutcome, Thrown>, NotTaken> {
+        let called = self
+            .page
+            .command_on(
+                session,
+                &world::call_handle_raw(object_id, function, argument),
+            )
+            .await?;
+        if let Some(thrown) = called.exception_details {
+            return Ok(Err(Thrown(thrown.text)));
+        }
+        if let Some(node_id) = called.result.object_id {
+            return Ok(Ok(RawHandleOutcome::Node(node_id)));
+        }
+        if let Some(text) = called
+            .result
+            .value
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            return Ok(Ok(RawHandleOutcome::Text(text)));
+        }
+        Ok(Ok(RawHandleOutcome::Empty))
+    }
+
+    /// Makes the page functions' world in `frame`'s current document on
+    /// `session`, or finds the one there: answers its context.
+    ///
+    /// # Errors
+    ///
+    /// When the frame or its document went, or `session`'s target.
+    pub(crate) async fn page_function_world_on(
+        &self,
+        session: &super::TargetSession,
+        frame: &str,
+    ) -> Result<i64, NotTaken> {
+        let made = self
+            .page
+            .command_on(session, &page_function_world(frame.to_owned()))
+            .await?;
+        Ok(made.execution_context_id)
+    }
+
+    /// Installs the page-function walker bundle `installer` in `context` on
+    /// `session` once and answers its remote-object handle (`objectId`).
+    pub(crate) async fn install_page_function_walker_on(
+        &self,
+        session: &super::TargetSession,
+        context: i64,
+        installer: &str,
+    ) -> Result<Result<Option<String>, Thrown>, NotTaken> {
+        let outcome = self
+            .page
+            .command_on(session, &install_walker(installer, context))
+            .await?;
+        Ok(match outcome.exception_details {
+            Some(thrown) => Err(Thrown(thrown.text)),
+            None => Ok(outcome.result.object_id),
+        })
+    }
+
+    /// Invokes a prepared isolated-world page function `call` on `session`'s
+    /// installed walker handle `walker_object_id`.
+    pub(crate) async fn call_page_function_on(
+        &self,
+        session: &super::TargetSession,
+        walker_object_id: &str,
+        call: &str,
+    ) -> Result<Returned, NotTaken> {
+        Ok(called_returned(
+            self.page
+                .command_on(session, &call_walker(walker_object_id, call))
+                .await?,
+        ))
+    }
+
+    /// Evaluates `expression` in the main world of `(session, frame_id)`
+    /// without enabling `Runtime` (ADR 0019): uses `Runtime.evaluate` directly
+    /// for the main frame or an OOPIF target's root frame, and bridges
+    /// same-origin subframes via their isolated world's `document` node
+    /// resolved into the subframe's main world (`DOM.describeNode` +
+    /// `DOM.resolveNode`).
+    pub(crate) async fn evaluate_in_frame_main_world(
+        &self,
+        (session, frame_id): (&super::TargetSession, &str),
+        expression: &str,
+    ) -> Result<Option<Returned>, NotTaken> {
+        if self.page.is_main_frame(session, frame_id) {
+            return self.evaluate(expression).await.map(Some);
+        }
+        // For an OOPIF target's root frame, `Runtime.evaluate` on that session
+        // with no `contextId` already runs in that OOPIF's main world.
+        let is_session_root = !self.page.is_main_session(session)
+            && self
+                .page
+                .command_on(session, &page::GetFrameTreeParams {})
+                .await
+                .is_ok_and(|tree| tree.frame_tree.frame.id == frame_id);
+        if is_session_root {
+            return Ok(Some(returned(
+                self.page
+                    .command_on(session, &evaluation(expression))
+                    .await?,
+            )));
+        }
+        // Same-origin subframe on `session`: resolve its `document` into its
+        // main world without enabling `Runtime`.
+        let isolated_ctx = self.guard_world_on((session, frame_id)).await?;
+        let doc = self
+            .page
+            .command_on(session, &world::evaluate_handle("document", isolated_ctx))
+            .await?;
+        let Some(isolated_doc_id) = doc.result.object_id else {
+            return Ok(None);
+        };
+        let described = self
+            .page
+            .command_on(
+                session,
+                &dom::DescribeNodeParams {
+                    node_id: None,
+                    backend_node_id: None,
+                    object_id: Some(isolated_doc_id.clone()),
+                    depth: Some(0),
+                    pierce: None,
+                },
+            )
+            .await;
+        let _ = self
+            .page
+            .command_on(
+                session,
+                &runtime::ReleaseObjectParams {
+                    object_id: isolated_doc_id,
+                },
+            )
+            .await;
+        let resolved = self
+            .page
+            .command_on(
+                session,
+                &dom::ResolveNodeParams {
+                    node_id: None,
+                    backend_node_id: Some(described?.node.backend_node_id),
+                    object_group: None,
+                    execution_context_id: None,
+                },
+            )
+            .await?;
+        let Some(main_doc_id) = resolved.object.object_id else {
+            return Ok(None);
+        };
+        let declaration = format!("function() {{ return ({expression}); }}");
+        let called = self
+            .page
+            .command_on(session, &call_walker(&main_doc_id, &declaration))
+            .await;
+        let _ = self
+            .page
+            .command_on(
+                session,
+                &runtime::ReleaseObjectParams {
+                    object_id: main_doc_id,
+                },
+            )
+            .await;
+        Ok(Some(called_returned(called?)))
     }
 
     /// Makes the page functions' world in the main frame's current

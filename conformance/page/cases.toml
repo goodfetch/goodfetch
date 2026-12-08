@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "51"
+version = "52"
 
 [[capability]]
 name = "sessions.default"
@@ -430,6 +430,10 @@ covers = ["story:5-6", "setting:action.force", "operation:locator.click"]
 [[capability.case]]
 id = "every-locator-action-runs-through-the-guard-on-proving-ground-pages"
 covers = ["story:5-5", "operation:locator.dblclick", "operation:locator.tap", "operation:locator.hover", "operation:locator.drag_to", "operation:locator.press", "operation:locator.press_sequentially", "operation:locator.select_text", "operation:locator.focus", "operation:locator.blur", "operation:locator.scroll_into_view_if_needed"]
+
+[[capability.case]]
+id = "frame-locators-reach-same-origin-and-cross-origin-frames-and-round-trip-owner"
+covers = ["story:5-15", "operation:locator.click", "operation:locator.count", "operation:locator.is_visible", "operation:locator.wait_for", "operation:locator.evaluate_all", "error:target_not_unique", "error:selector_invalid"]
 
 [[capability]]
 name = "routes"

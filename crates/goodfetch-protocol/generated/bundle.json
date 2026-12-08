@@ -18077,6 +18077,15 @@
           "catalog_only": true,
           "description": "Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as\nthe root of this locator instead of `selector`."
         },
+        "frames": {
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "Ordered frame hops crossed before matching this locator (ADR 0085).\nEmpty for a main-frame locator.",
+          "items": {
+            "$ref": "#/$defs/LocatorFrame"
+          },
+          "type": "array"
+        },
         "page_id": {
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
@@ -18439,6 +18448,45 @@
         "function"
       ],
       "type": "object"
+    },
+    "LocatorFrame": {
+      "description": "One frame boundary crossed before resolving a locator (ADR 0085):\n`frameLocator(selector)`, `locator.contentFrame()`, or the selector-less\n`frameLocator()` / `frame_locator(None)` that searches every descendant\nframe (same-origin and out-of-process alike).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Enters the content frame of the `<iframe>` / `<frame>` matched by\n`locator` in the enclosing frame.",
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "Locator query matching the frame owner element (`<iframe>` or\n`<frame>`) in the enclosing frame."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Selector-less `frameLocator()` / `frame_locator(None)`: searches every\ndescendant frame (same-origin and out-of-process) of the enclosing\nframe (ADR 0085).",
+          "properties": {
+            "kind": {
+              "const": "any",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "LocatorQuery": {
       "additionalProperties": false,

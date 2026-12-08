@@ -667,7 +667,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
+      "description": "The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
       "details": {
         "$ref": "#/$defs/EdgeHandlersUnsupportedDetails"
       },
@@ -23798,6 +23798,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Model provider SDK handler map (`modelProviders`) on `connect()`.",
+      "name": "model_provider",
+      "product": "collie",
+      "type": "edge_handler_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Model tokens a run used, input and output (ADR 0101).",
       "name": "model_tokens",
       "product": "collie",
@@ -23893,6 +23900,13 @@
       "name": "personal_data_notice",
       "product": "collie",
       "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Plugin kind's SDK handler map on `connect()`.",
+      "name": "plugin",
+      "product": "collie",
+      "type": "edge_handler_kind"
     },
     {
       "arrived_in": "0.1",
@@ -24117,6 +24131,13 @@
       "name": "requests",
       "product": "collie",
       "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A `resolveSecret` callback on `connect()`.",
+      "name": "resolve_secret",
+      "product": "collie",
+      "type": "edge_handler_kind"
     },
     {
       "arrived_in": "0.1",

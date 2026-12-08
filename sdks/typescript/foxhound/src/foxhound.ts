@@ -426,7 +426,9 @@ export class Foxhound implements Connection {
       refuseHandlersOnEdge({
         operation: "crawl.start",
         names: foxhound.operationNames,
+        handlerKind: "crawl_handler",
         handlers: "the crawl's handlers",
+        runtime: this.#connection.edgeRuntime(),
       });
     }
     const workerPlan = await prepareWorkers(options.workers);

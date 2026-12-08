@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
     Entries, ErrorCodeDefinition, ErrorGroup, PROTOCOL_VERSION, Product, ProtocolVersion,
+    SharedType, SharedTypeValue,
 };
+use crate::inline_value::{open_schema, open_value_type};
 use crate::jsonrpc::RequestId;
 use crate::log::LogLevel;
 use crate::open_value::UnknownValue;
@@ -1213,19 +1215,19 @@ pub struct PersonRequiredDetails {
     pub fix: String,
 }
 
-/// Handler code that must outlive its request, asked for on an edge
-/// runtime (ADR 0049), which ends what it runs with the request: raised by
-/// an SDK before any message, so no engine sends it.
+/// Handler code that must outlive its request, asked for on an edge or
+/// serverless runtime (ADR 0049), which ends what it runs with the request:
+/// raised by an SDK before any message, so no engine sends it.
 pub const EDGE_HANDLERS_UNSUPPORTED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "edge_handlers_unsupported",
-    description: "The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
+    description: "The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,
     arrived_in: ARRIVED_IN,
 };
 
-/// The edge runtime a program runs on (ADR 0049), told by its marker.
+/// The edge or serverless runtime a program runs on (ADR 0049), told by its marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeRuntime {
@@ -1234,18 +1236,83 @@ pub enum EdgeRuntime {
     CloudflareWorkers,
     /// Vercel's edge runtime, which sets the `EdgeRuntime` global.
     VercelEdge,
+    /// Vercel Functions on the Node.js runtime, whose environment holds
+    /// `VERCEL`.
+    VercelFunctions,
     /// Deno Deploy, whose environment holds `DENO_DEPLOYMENT_ID`.
     DenoDeploy,
+}
+
+open_value_type!(
+    /// What kind of handler `edge_handlers_unsupported` refused (ADR 0049):
+    /// one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or
+    /// another Product's or a newer engine's, which a reader keeps as received
+    /// (ADRs 0079 and 0095).
+    EdgeHandlerKind,
+    "an edge handler kind"
+);
+
+/// Defines each Collie edge handler kind as an associated constant of
+/// [`EdgeHandlerKind`] and as a value of the catalog's open value list.
+macro_rules! collie_edge_handler_kinds {
+    ($($constant:ident = $name:literal: $description:literal;)*) => {
+        impl EdgeHandlerKind {
+            $(
+                #[doc = $description]
+                pub const $constant: Self = Self::from_static($name);
+            )*
+
+            /// Collie's edge handler kinds.
+            pub const COLLIE: &[Self] = &[$(Self::$constant),*];
+        }
+
+        /// Collie's edge handler kinds in the catalog's open value list.
+        const EDGE_HANDLER_KIND_VALUES: &[SharedTypeValue] = &[$(
+            SharedTypeValue {
+                shared_type: SharedType::EdgeHandlerKind,
+                name: $name,
+                description: $description,
+                arrived_in: ARRIVED_IN,
+            },
+        )*];
+    };
+}
+
+collie_edge_handler_kinds! {
+    PLUGIN = "plugin": "A Plugin kind's SDK handler map on `connect()`.";
+    MODEL_PROVIDER = "model_provider": "A Model provider SDK handler map (`modelProviders`) on `connect()`.";
+    RESOLVE_SECRET = "resolve_secret": "A `resolveSecret` callback on `connect()`.";
+}
+
+impl JsonSchema for EdgeHandlerKind {
+    fn schema_name() -> Cow<'static, str> {
+        "EdgeHandlerKind".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let values: Vec<(String, &str)> = EDGE_HANDLER_KIND_VALUES
+            .iter()
+            .map(|value| (value.name.to_owned(), value.description))
+            .collect();
+        open_schema(
+            "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.",
+            &values,
+        )
+    }
 }
 
 /// What `edge_handlers_unsupported` details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EdgeHandlersUnsupportedDetails {
+    /// What kind of handler was refused (an open value type; Collie's values
+    /// are `plugin`, `model_provider` and `resolve_secret`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handler_kind: EdgeHandlerKind,
     /// The edge runtime the program runs on.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub runtime: EdgeRuntime,
-    /// The call that asked for the handlers, by its catalog name, such as
-    /// `crawl.start`.
+    /// The registering call that asked for the handlers, by its catalog name,
+    /// such as `connect` or `crawl.start`.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub operation: String,
 }
@@ -1285,7 +1352,7 @@ pub const ENTRIES: Entries = Entries {
         CONNECTION_MAX_LISTENER_QUEUE,
     ],
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: EDGE_HANDLER_KIND_VALUES,
 };
 
 mod bounds;

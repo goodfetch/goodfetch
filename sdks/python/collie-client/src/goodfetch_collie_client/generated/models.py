@@ -15,6 +15,7 @@ from goodfetch_collie_client.generated.open_values import (
     CancelledBy,
     Claim,
     ClosedValue,
+    EdgeHandlerKind,
     FetchTier,
     ListEnded,
     ModelUnavailableReason,
@@ -1682,7 +1683,7 @@ class DownloadSaved(BaseModel):
 
 
 class EdgeRuntime(StrEnum):
-    """The edge runtime a program runs on (ADR 0049), told by its marker."""
+    """The edge or serverless runtime a program runs on (ADR 0049), told by its marker."""
 
     cloudflare_workers = "cloudflare_workers"
     """
@@ -1691,6 +1692,11 @@ class EdgeRuntime(StrEnum):
     """
     vercel_edge = "vercel_edge"
     """Vercel's edge runtime, which sets the `EdgeRuntime` global."""
+    vercel_functions = "vercel_functions"
+    """
+    Vercel Functions on the Node.js runtime, whose environment holds
+    `VERCEL`.
+    """
     deno_deploy = "deno_deploy"
     """Deno Deploy, whose environment holds `DENO_DEPLOYMENT_ID`."""
 
@@ -9918,7 +9924,13 @@ class EdgeHandlersUnsupportedDetails(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
+    handler_kind: EdgeHandlerKind
+    """
+    What kind of handler was refused (an open value type; Collie's values
+    are `plugin`, `model_provider` and `resolve_secret`).
+    """
     runtime: EdgeRuntime
     """The edge runtime the program runs on."""
 

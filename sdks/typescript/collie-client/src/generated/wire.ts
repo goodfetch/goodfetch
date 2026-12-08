@@ -73,6 +73,7 @@ export type CollieWireType =
   | "DownloadProgress"
   | "DownloadSaveAsParams"
   | "DragToParams"
+  | "EdgeHandlersUnsupportedDetails"
   | "EffectAttempt"
   | "EffectCloseParams"
   | "EffectClosed"
@@ -433,6 +434,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DownloadProgress": f("received_bytes", "total_bytes"),
     "DownloadSaveAsParams": f("download_id"),
     "DragToParams": f(["locator", t("Locator")], ["target", t("Locator")]),
+    "EdgeHandlersUnsupportedDetails": f("handler_kind"),
     "EffectAttempt": f("crawl_request_id", "lease_epoch"),
     "EffectCloseParams": f("run_id"),
     "EffectClosed": f(["effect", t("UncertainEffect")], ["performed_at", "time"]),

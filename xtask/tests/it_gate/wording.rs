@@ -324,7 +324,7 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
         "docs/collie/adr150.md",
         concat!(
             "# Goodfetch Collie\n\n",
-            "Use it to unblock pages, it unblocks and unblocked while unblocking.\n",
+            "Use it to unblock pages, it unblocks, unblocked, and unblocking with an unblocker or unblockers.\n",
             "Bring a CAPTCHA solver or CAPTCHA solvers.\n",
             "Run jobs to avoid getting blocked and never get blocked without getting blocked.\n",
             "Built to beat bot detection, defeat the modern bot protection, and evade any anti-bot.\n",
@@ -338,7 +338,7 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
     let findings = outcome.findings();
     let expected_lines: Vec<String> = [
-        ("docs/collie/adr150.md:3", 4usize),
+        ("docs/collie/adr150.md:3", 6usize),
         ("docs/collie/adr150.md:4", 2),
         ("docs/collie/adr150.md:5", 3),
         ("docs/collie/adr150.md:6", 3),
@@ -367,8 +367,8 @@ fn adr_0150_families_fail_in_published_markdown_with_combination_diagnostics() {
 )]
 #[case::schema_description(
     "crates/goodfetch-protocol/generated/bundle.json",
-    r#"{"$defs":{"Sample":{"properties":{"mode":{"description":"Helps unblock pages using CAPTCHA solvers to never get blocked, evade anti-bot, and works against AWS WAF."}}}}}"#,
-    &["crates/goodfetch-protocol/generated/bundle.json#/$defs/Sample/properties/mode/description"; 5]
+    r#"{"$defs":{"Sample":{"properties":{"mode":{"description":"Delegates to a remote unblocker or unblockers using CAPTCHA solvers to never get blocked, evade anti-bot, and works against AWS WAF."}}}}}"#,
+    &["crates/goodfetch-protocol/generated/bundle.json#/$defs/Sample/properties/mode/description"; 6]
 )]
 #[case::cargo_description(
     "crates/goodfetch-protocol/Cargo.toml",

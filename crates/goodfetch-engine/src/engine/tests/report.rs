@@ -278,6 +278,7 @@ impl ReportPart for Seeded {
             network_level: "egress".to_owned(),
             confinement: PluginConfinement::Reduced,
             confinement_missing: vec!["seccomp".to_owned()],
+            resource_limits: None,
         }]);
         report.recording = Some(RecordingReport {
             mode: "replay".to_owned(),

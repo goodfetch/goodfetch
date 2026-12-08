@@ -189,8 +189,9 @@ const SCHEMA: &[&str] = &[
         switched_at TEXT NOT NULL
     ) STRICT",
     // Each Plugin or SDK handler that ran in the Run, with its form, kind,
-    // origin, digest, network level, confinement state and any confinement
-    // parts the host lacked (ADRs 0016, 0033 and 0104).
+    // origin, digest, network level, confinement state, any confinement parts
+    // the host lacked, and the resource-limit mechanism that applied (ADRs
+    // 0016, 0033 and 0104).
     "CREATE TABLE IF NOT EXISTS run_plugins (
         name TEXT NOT NULL PRIMARY KEY,
         form TEXT NOT NULL DEFAULT 'process',
@@ -199,7 +200,8 @@ const SCHEMA: &[&str] = &[
         digest TEXT,
         network_level TEXT NOT NULL,
         confinement TEXT NOT NULL DEFAULT 'full',
-        confinement_missing TEXT NOT NULL DEFAULT '[]'
+        confinement_missing TEXT NOT NULL DEFAULT '[]',
+        resource_limits TEXT
     ) STRICT",
     // Each third-party Plugin digest change accepted on a resume via
     // `--accept-plugin-change` (ADR 0033).

@@ -101,6 +101,13 @@ pub struct Launch {
     /// issue 879).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_broker: Option<crate::windows::FilterBrokerGrant>,
+    /// Present on Linux when the engine created a dedicated child cgroup v2
+    /// for this Plugin instance (ADR 0033, issue 3960): the launcher opens
+    /// `<linux_cgroup>/cgroup.procs` before confinement, joins it after
+    /// confinement, closes the descriptor before `exec`, and applies only
+    /// `RLIMIT_CPU` and `RLIMIT_NOFILE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_cgroup: Option<PathBuf>,
     /// When `true`, apply every confinement layer the host offers instead of
     /// failing with `Unavailable` when a layer is missing: set only for a
     /// first-party Plugin whose Operator policy sets
@@ -319,6 +326,13 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         Ok(folder) => folder,
         Err(error) => return LaunchError::Folder(error),
     };
+    let cgroup_join = match launch.linux_cgroup.as_deref() {
+        Some(dir) => match crate::linux::cgroup::open_for_join(dir) {
+            Ok(join) => Some(join),
+            Err(error) => return LaunchError::Limits(error),
+        },
+        None => None,
+    };
     let control_fd = launch.proxy_relay.as_ref().map(|relay| relay.control_fd);
     let relay_port = if sandbox_helper {
         // The helper never runs reduced confinement: its security boundary is
@@ -355,7 +369,14 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         }
         Err(error) => return LaunchError::Folder(error),
     }
-    if let Err(error) = crate::linux::limits::limit_self(&launch.policy.limits) {
+    if let Some(join) = cgroup_join {
+        if let Err(error) = join.join_self() {
+            return LaunchError::Limits(error);
+        }
+        if let Err(error) = crate::linux::limits::limit_self_in_cgroup(&launch.policy.limits) {
+            return LaunchError::Limits(error);
+        }
+    } else if let Err(error) = crate::linux::limits::limit_self(&launch.policy.limits) {
         return LaunchError::Limits(error);
     }
     let mut env: Vec<(String, String)> = launch

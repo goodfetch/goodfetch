@@ -23,3 +23,15 @@ fn each_limit_is_its_rlimits_soft_and_hard_value(
 
     assert_eq!(resource.limit(&limits), Rlimit64 { soft, hard });
 }
+
+/// When a delegated cgroup v2 enforces memory and processes, only `cpu_time`
+/// and `open_files` are applied as rlimits so `RLIMIT_DATA` does not preempt
+/// the cgroup's OOM killer.
+#[test]
+fn cgroup_rlimits_apply_cpu_time_and_open_files_without_memory() {
+    assert_eq!(
+        Resource::IN_CGROUP,
+        [Resource::CpuTime, Resource::OpenFiles]
+    );
+    assert!(!Resource::IN_CGROUP.contains(&Resource::Memory));
+}

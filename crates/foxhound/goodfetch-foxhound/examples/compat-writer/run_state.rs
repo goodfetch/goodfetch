@@ -401,17 +401,17 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
             )?;
             connection.execute(
                 "INSERT OR REPLACE INTO run_plugins \
-                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing, resource_limits) \
                  VALUES ('pager', 'process', NULL, 'third_party', \
                  'sha256:0000000000000000000000000000000000000000000000000000000000000001', \
-                 'direct', 'full', '[]')",
+                 'direct', 'full', '[]', 'rlimits')",
                 [],
             )?;
             connection.execute(
                 "INSERT OR REPLACE INTO run_plugins \
-                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing, resource_limits) \
                  VALUES ('inline-extract', 'sdk_handler', 'extract', NULL, NULL, \
-                 'unconfined', 'unconfined', '[]')",
+                 'unconfined', 'unconfined', '[]', NULL)",
                 [],
             )?;
             connection.execute(

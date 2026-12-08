@@ -322,26 +322,7 @@ impl Mount {
 
 /// `mountinfo`'s octal escapes (`\040` for a space) undone.
 fn unescape(field: &str) -> String {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let octal = bytes.get(index + 1..index + 4).and_then(|digits| {
-            let text = std::str::from_utf8(digits).ok()?;
-            u8::from_str_radix(text, 8).ok()
-        });
-        match (bytes[index], octal) {
-            (b'\\', Some(byte)) => {
-                out.push(byte);
-                index += 4;
-            }
-            (byte, _) => {
-                out.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    goodfetch_confinement::linux::cgroup::unescape_mountinfo(field)
 }
 
 /// What one read of `meminfo` found, in bytes.

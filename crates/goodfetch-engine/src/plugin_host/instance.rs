@@ -162,6 +162,11 @@ pub struct Plugin {
     pub clock: Clock,
     /// Optional Run spend accounting for the Plugin's declared `spend` units.
     pub spend: Option<PluginSpend>,
+    /// Delegated Linux cgroup v2 root prepared by the engine for per-instance
+    /// `memory.max` (with `memory.swap.max = 0`) and `pids.max` enforcement
+    /// (ADR 0033, issue 3960). `None` falls back to rlimits.
+    #[cfg(target_os = "linux")]
+    pub delegated_cgroup: Option<goodfetch_confinement::linux::cgroup::DelegatedCgroup>,
 }
 
 /// What starts an in-memory Plugin instance, over duplex streams speaking
@@ -602,6 +607,8 @@ impl PluginInstance {
             launcher: plugin.launcher,
             launcher_env: plugin.launcher_env,
             launch: plugin.launch,
+            #[cfg(target_os = "linux")]
+            delegated_cgroup: plugin.delegated_cgroup,
         };
         let config = Config {
             manifest: plugin.manifest,
@@ -1025,6 +1032,8 @@ struct ProcessStart {
     launcher: PathBuf,
     launcher_env: Vec<(String, String)>,
     launch: Launch,
+    #[cfg(target_os = "linux")]
+    delegated_cgroup: Option<goodfetch_confinement::linux::cgroup::DelegatedCgroup>,
 }
 
 /// What runs the Plugin on the other end of the protocol pipes.
@@ -1662,6 +1671,27 @@ impl Running {
 
         let mut launch = start.launch.clone();
         #[cfg(target_os = "linux")]
+        let instance_cgroup = if let Some(delegated) = start.delegated_cgroup.clone() {
+            let limits = self.config.manifest.limits;
+            match self
+                .owner
+                .blocking(move || delegated.create_instance(&limits))
+                .await
+            {
+                Ok(cgroup) => {
+                    launch.linux_cgroup = Some(cgroup.path().to_path_buf());
+                    Some(cgroup)
+                }
+                Err(error) => {
+                    return Exit::Failed(internal(&format!(
+                        "cannot create the Plugin instance's cgroup v2: {error}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
         let (proxy_guard, proxied_streams, started) =
             self.start_generation_process(start, &mut launch);
         #[cfg(any(target_os = "macos", windows))]
@@ -1673,9 +1703,13 @@ impl Running {
             PluginProcess::start_with_env(&start.launcher, &launch, &start.launcher_env),
         );
 
-        let (process, Pipes { mut stdin, stdout }) = match started {
+        let (mut process, Pipes { mut stdin, stdout }) = match started {
             Ok(started) => started,
             Err(error) => {
+                #[cfg(target_os = "linux")]
+                if let Some(cgroup) = instance_cgroup {
+                    let _ = self.owner.blocking(move || cgroup.remove()).await;
+                }
                 if let Some(refusal) =
                     executables::blocked_by_smart_app_control(&start.launcher, &error)
                 {
@@ -1686,6 +1720,10 @@ impl Running {
                 )));
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = instance_cgroup {
+            process.attach_cgroup(cgroup);
+        }
 
         let monitor = self.monitor_for_process(&process);
         let governed = self
@@ -1712,7 +1750,7 @@ impl Running {
         drop(stdin);
         drop(guards);
         if let Backend::Process(process) = backend {
-            process.kill_group().await;
+            process.kill_group_with(&self.owner).await;
         }
         exit
     }

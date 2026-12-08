@@ -14509,6 +14509,17 @@
       ]
     },
     {
+      "id": "setting:plugin.delegated_cgroup",
+      "kind": "setting",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:plugin.index.url",
       "kind": "setting",
       "area": 7,

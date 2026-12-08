@@ -408,6 +408,7 @@ const SPELLING: Spelling = {
     maxPricePerPage: "max_price_per_page",
   }],
   plugin: ["plugin", {
+    delegatedCgroup: "delegated_cgroup",
     index: ["index", {
       url: "url",
     }],

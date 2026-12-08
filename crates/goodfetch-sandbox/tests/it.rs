@@ -65,6 +65,7 @@ fn build_launch(layout: &Layout, program: PathBuf, args: Vec<String>) -> Launch 
         proxy_relay: None,
         proxy_loopback: None,
         windows_broker: None,
+        linux_cgroup: None,
         reduced_confinement: false,
     }
 }

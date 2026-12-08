@@ -438,6 +438,8 @@ fn start_direct(
         )
         .with_audit((*audit).clone())
         .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
+        #[cfg(target_os = "linux")]
+        let plugins = plugins.with_cgroup_proc(env.folder().join("no-proc"));
         let started = plugins
             .notification_channel(name, "alerts", Some(&resolved), &secrets, &probe)
             .await
@@ -630,6 +632,7 @@ fn a_first_party_direct_plugin_runs_by_default_receives_cloud_credentials_as_sec
             network_level: "direct".to_owned(),
             confinement: goodfetch_protocol::run::PluginConfinement::Full,
             confinement_missing: Vec::new(),
+            resource_limits: Some(expected_default_resource_limits()),
         }])
     );
 }
@@ -697,6 +700,7 @@ fn an_approved_third_party_direct_plugin_is_marked_in_audit_and_run_report() {
             network_level: "direct".to_owned(),
             confinement: goodfetch_protocol::run::PluginConfinement::Full,
             confinement_missing: Vec::new(),
+            resource_limits: Some(expected_default_resource_limits()),
         }])
     );
 }
@@ -796,6 +800,8 @@ fn start_on_unconfining_host(
         )
         .with_audit((**audit).clone())
         .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
+        #[cfg(target_os = "linux")]
+        let plugins = plugins.with_cgroup_proc(env.folder().join("no-proc"));
         let started = plugins
             .notification_channel(plugin_name, "alerts", Some(&resolved), &secrets, &probe)
             .await
@@ -916,6 +922,7 @@ fn assert_reduced_confinement_recorded(
             network_level: "direct".to_owned(),
             confinement: PluginConfinement::Reduced,
             confinement_missing: vec!["signal_scope".to_owned(), "user_namespace".to_owned()],
+            resource_limits: Some(expected_default_resource_limits()),
         }]
     );
     let audit_entries: Vec<_> = audit
@@ -987,4 +994,178 @@ fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_value
         Some(1),
         "{report_plugins:?}"
     );
+}
+
+fn expected_default_resource_limits() -> goodfetch_protocol::run::PluginResourceLimits {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        goodfetch_protocol::run::PluginResourceLimits::Rlimits
+    }
+    #[cfg(windows)]
+    {
+        goodfetch_protocol::run::PluginResourceLimits::JobObject
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_with_cgroup_policy(
+    env: &TestEnv,
+    home: &Home,
+    fake_proc: &std::path::Path,
+    operator_policy: Value,
+) -> goodfetch_protocol::run::PluginResourceLimits {
+    use goodfetch_confinement::deny_list::Places;
+    use goodfetch_protocol::run::PluginRun;
+
+    struct Recorded(crate::sync::AsyncMutex<Vec<PluginRun>>);
+    impl super::PluginRunRecorder for Recorded {
+        fn record(&self, plugin: PluginRun) -> futures_util::future::BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.0.lock().await.push(plugin);
+            })
+        }
+    }
+
+    let layers = Layers {
+        operator_policy: Policy {
+            settings: Values::read(
+                SettingsLayer::OperatorPolicy,
+                &object(operator_policy),
+                Product::Collie,
+            )
+            .unwrap(),
+            ..Policy::default()
+        },
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
+            &object(json!({
+                "network": { "resolve": { "notify.example": ["93.184.216.34"] } },
+                "plugins": {
+                    "cloud-notify": {
+                        "settings": { "endpoint": "https://notify.example/send" }
+                    }
+                }
+            })),
+            Product::Collie,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let audit = Arc::new(AuditLog::of(home, None, Arc::clone(&owner)));
+    let probe = SandboxProbe::of(confining_host, BTreeMap::new());
+    let places = Arc::new(Places {
+        home: env.folder().to_path_buf(),
+        goodfetch_home: home.root().to_path_buf(),
+        app_data: None,
+        local_app_data: None,
+    });
+    let recorder = Arc::new(Recorded(crate::sync::AsyncMutex::new(Vec::new())));
+    let run_id = RunId::parse("cgroup-report-test").unwrap();
+    let plugins_started = goodfetch_test_support::runtime().block_on(async {
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+        let plugins = RunPlugins::new(
+            home,
+            Some(places),
+            Product::Collie,
+            run_id,
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_audit((*audit).clone())
+        .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>)
+        .with_cgroup_proc(fake_proc.to_path_buf());
+        let started = plugins
+            .notification_channel("cloud-notify", "alerts", Some(&resolved), &secrets, &probe)
+            .await;
+        assert!(started.is_ok(), "{started:?}");
+        let entries = recorder.0.lock().await.clone();
+        owner.stop().await;
+        entries
+    });
+    assert_eq!(plugins_started.len(), 1);
+    plugins_started[0]
+        .resource_limits
+        .expect("process Plugin reports resource_limits")
+}
+
+/// On Linux, a process Plugin started when a delegated cgroup v2 is configured
+/// via Operator policy (`plugin.delegated_cgroup`) reports `cgroup_v2` in
+/// `RunReport::plugins`, and falls back to `rlimits` when unavailable or
+/// unconfigured (ADR 0033, issue 3960).
+///
+/// Covers: story:7-21, setting:plugin.delegated_cgroup
+#[cfg(target_os = "linux")]
+#[test]
+fn run_reports_cgroup_v2_when_delegated_and_rlimits_otherwise() {
+    use goodfetch_protocol::plugin::approvals::Origin;
+    use goodfetch_protocol::run::PluginResourceLimits;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    install_direct_plugin(&home, "cloud-notify");
+    write_index_with_origin(
+        &home,
+        "cloud-notify",
+        Origin::FirstParty,
+        jiff::Timestamp::try_from(env.start_time()).unwrap(),
+    );
+
+    let fake_proc = env.folder().join("fake-proc");
+    let fake_mount = env.folder().join("fake-cgroup");
+    let delegated_root = fake_mount.join("app.slice/goodfetch.scope");
+    std::fs::create_dir_all(fake_proc.join("self")).unwrap();
+    std::fs::create_dir_all(&delegated_root).unwrap();
+    std::fs::write(
+        fake_proc.join("self/mountinfo"),
+        format!(
+            "29 24 0:26 / {} rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw\n",
+            fake_mount.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        fake_proc.join("self/cgroup"),
+        "0::/app.slice/goodfetch.scope/engine\n",
+    )
+    .unwrap();
+    std::fs::write(delegated_root.join("cgroup.controllers"), "memory pids\n").unwrap();
+    std::fs::write(
+        delegated_root.join("cgroup.subtree_control"),
+        "memory pids\n",
+    )
+    .unwrap();
+
+    // 1. Explicit `plugin.delegated_cgroup` in Operator policy -> `cgroup_v2`.
+    let with_cgroup = start_with_cgroup_policy(
+        &env,
+        &home,
+        &fake_proc,
+        json!({ "plugin": { "delegated_cgroup": delegated_root.to_str().unwrap() } }),
+    );
+    assert_eq!(with_cgroup, PluginResourceLimits::CgroupV2);
+
+    // 2. Without delegation or xattr -> falls back to `rlimits`.
+    let without_cgroup = start_with_cgroup_policy(&env, &home, &fake_proc, json!({}));
+    assert_eq!(without_cgroup, PluginResourceLimits::Rlimits);
+
+    // 3. Invalid explicit path -> warns and falls back to `rlimits`.
+    let with_invalid = start_with_cgroup_policy(
+        &env,
+        &home,
+        &fake_proc,
+        json!({ "plugin": { "delegated_cgroup": "/does/not/exist" } }),
+    );
+    assert_eq!(with_invalid, PluginResourceLimits::Rlimits);
 }

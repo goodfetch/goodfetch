@@ -4896,6 +4896,23 @@ class PluginResourceLimit(StrEnum):
     """Its open-file limit."""
 
 
+class PluginResourceLimits(StrEnum):
+    """Which OS mechanism enforced a process Plugin's resource limits (ADR 0033)."""
+
+    cgroup_v2 = "cgroup_v2"
+    """
+    Linux delegated cgroup v2 (`memory.max`, `memory.swap.max = 0`,
+    `pids.max`), with `cpu_time` and `open_files` as rlimits.
+    """
+    rlimits = "rlimits"
+    """
+    POSIX rlimits (`RLIMIT_DATA`, `RLIMIT_CPU`, `RLIMIT_NOFILE`), used on
+    Linux without a delegated cgroup v2 and on macOS.
+    """
+    job_object = "job_object"
+    """Windows Job Object resource limits."""
+
+
 class PluginRevokedDetails(BaseModel):
     """What `plugin_revoked` details."""
 
@@ -4954,6 +4971,11 @@ class PluginRun(BaseModel):
     Where a process Plugin came from (`first_party`, `third_party` or
     `private`); absent for the user's own code (`sdk_handler`,
     `rust_trait`).
+    """
+    resource_limits: PluginResourceLimits | None = None
+    """
+    Which OS mechanism enforced a process Plugin's resource limits
+    (`cgroup_v2`, `rlimits` or `job_object`); absent for non-process forms.
     """
 
 

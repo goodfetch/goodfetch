@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::limits::Resource;
 use super::{ConfineError, Mechanism, MechanismKind, SIGNAL_SCOPE_ABI};
 use crate::policy::Policy;
-use crate::probes::{Access, Arg, Errno, Outcome};
+use crate::probes::{Access, Arg, Outcome, UNIX_ERRNOS};
 use crate::seccomp::Call;
 
 /// The probe to make, confined to `policy` first when there is one, with
@@ -60,6 +60,15 @@ pub enum Probe {
     /// `Outcome::Exit(1)` when any capability bit remains set, or
     /// `Outcome::Exit(2)` when `no_new_privs` is not set (issue 884).
     Capabilities,
+    /// Map and touch `bytes` of anonymous private writable memory in 1 MiB
+    /// chunks: succeeds unconfined, returns `ENOMEM` under `RLIMIT_DATA`, and
+    /// is killed by the cgroup (`SIGKILL`) under a delegated cgroup v2 with
+    /// `memory.max` and `memory.swap.max = 0` (ADR 0033, issue 3960).
+    AllocateMemory { bytes: usize },
+    /// Spawn `count` concurrent threads held alive together until all have
+    /// started: succeeds unconfined and up to `pids.max - 1`, and returns
+    /// `EAGAIN` past `pids.max` (ADR 0033, issue 3960).
+    SpawnThreads { count: u32 },
 }
 
 /// What a probe reports through its exit status.
@@ -118,7 +127,7 @@ impl Report {
         if number >= MECHANISM_BASE - ERRNO_BASE {
             return Self::Fault(Fault::ErrnoOutOfRange);
         }
-        ERRNOS
+        UNIX_ERRNOS
             .iter()
             .find(|(_, known)| i32::from(number) == *known)
             .map_or(Self::OtherErrno(number), |(errno, _)| {
@@ -131,11 +140,11 @@ impl Report {
             Self::Outcome(Outcome::Ok) => 0,
             Self::Outcome(Outcome::Exit(status)) => status,
             Self::Outcome(Outcome::Errno(errno)) => ERRNO_BASE.saturating_add(
-                ERRNOS
+                UNIX_ERRNOS
                     .iter()
                     .find(|(known, _)| *known == errno)
                     .and_then(|(_, number)| u8::try_from(*number).ok())
-                    .expect("invariant: `ERRNOS` numbers every `Errno`, each below 100"),
+                    .expect("invariant: `UNIX_ERRNOS` numbers every `Errno`, each below 100"),
             ),
             Self::OtherErrno(number) => ERRNO_BASE.saturating_add(number),
             Self::Mechanism(Mechanism::Landlock { abi } | Mechanism::PidNamespace { abi }) => {
@@ -185,19 +194,3 @@ impl From<&ConfineError> for Fault {
         }
     }
 }
-
-/// The probe tables' errors by their numbers on Linux.
-const ERRNOS: &[(Errno, i32)] = &[
-    (Errno::Eperm, libc::EPERM),
-    (Errno::Enoent, libc::ENOENT),
-    (Errno::Esrch, libc::ESRCH),
-    (Errno::Ebadf, libc::EBADF),
-    (Errno::Echild, libc::ECHILD),
-    (Errno::Eacces, libc::EACCES),
-    (Errno::Efault, libc::EFAULT),
-    (Errno::Einval, libc::EINVAL),
-    (Errno::Erofs, libc::EROFS),
-    (Errno::Erange, libc::ERANGE),
-    (Errno::Enosys, libc::ENOSYS),
-    (Errno::Eopnotsupp, libc::EOPNOTSUPP),
-];

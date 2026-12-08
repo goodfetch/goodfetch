@@ -22,6 +22,7 @@
 //! A host that allows none of these is refused rather than confined less
 //! ([`ConfineError::Unavailable`]).
 
+pub mod cgroup;
 pub mod host;
 pub mod limits;
 mod mounts;

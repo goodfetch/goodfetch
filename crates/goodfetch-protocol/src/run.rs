@@ -63,9 +63,9 @@ pub use self::progress::{
 pub use self::report::{
     AppliedLimit, AxisReason, CrawlRequestRef, EndingError, KindUsage, LimitSetter, ModelAllowance,
     ModelCounts, ModelUsage, NothingDone, Origin, PlanReport, PlanStatus, PluginConfinement,
-    PluginForm, PluginRun, PluginStreamUsage, PluginUnitUsage, PluginUsage, ProxyKindBytes,
-    RecordingReport, RedoneReport, RunReport, RunUsage, RunWarning, SeedsKept, UncertainEffect,
-    UsageAmount,
+    PluginForm, PluginResourceLimits, PluginRun, PluginStreamUsage, PluginUnitUsage, PluginUsage,
+    ProxyKindBytes, RecordingReport, RedoneReport, RunReport, RunUsage, RunWarning, SeedsKept,
+    UncertainEffect, UsageAmount,
 };
 pub use self::starts::{
     CATALOG_RUN_START, CatalogRunStartParams, CatalogTarget, DETACH_UNSUPPORTED,

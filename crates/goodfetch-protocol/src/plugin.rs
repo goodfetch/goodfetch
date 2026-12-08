@@ -503,7 +503,7 @@ pub const ENTRIES: Entries = Entries {
     ],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[settings::PLUGINS],
+    settings: &[settings::PLUGINS, settings::PLUGIN_DELEGATED_CGROUP],
     hook_stages: &[],
     shared_type_values: &[PLUGIN_QUARANTINED_AUDIT],
 };

@@ -16224,6 +16224,30 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "operator_policy_alone",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The delegated Linux cgroup v2 directory under which the engine creates one child cgroup per process Plugin instance for its `memory` (with no swap) and `processes` limits (ADR 0033): an absolute mounted cgroupfs path (such as `/sys/fs/cgroup/…`) or cgroup v2 hierarchy path (such as `/user.slice/…`). Unset (`null`) by default, in which case the engine auto-detects delegation from the `trusted.delegate` or `user.delegate` extended attribute. When set, it takes precedence over automatic detection. Set only in an Operator policy: set at any other layer, `setting_not_applicable`.",
+      "fixed_for_run": false,
+      "name": "plugin.delegated_cgroup",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "An absolute Linux cgroup v2 path (either a mounted cgroupfs path such as `/sys/fs/cgroup/…` or a hierarchy path such as `/user.slice/…`), with no `..` segments or NUL bytes.",
+        "minLength": 1,
+        "pattern": "^/[^\\x00]*$",
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "machine",
       "clearable": false,
       "default": "https://plugins.goodfetch.dev/plugin-index/index.json",

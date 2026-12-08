@@ -87,3 +87,48 @@ fn an_operator_policy_decides_on_a_plugin() {
         &json!({ "kettle": { "allow": false } })
     );
 }
+
+/// Only an Operator policy sets `plugin.delegated_cgroup`: every nearer layer
+/// is refused with `setting_not_applicable` naming Operator policy (ADR 0033,
+/// issue 3960).
+///
+/// Covers: story:7-21, setting:plugin.delegated_cgroup
+#[rstest]
+fn only_an_operator_policy_sets_plugin_delegated_cgroup(
+    #[values(
+        SettingsLayer::UserConfiguration,
+        SettingsLayer::ProjectConfiguration,
+        SettingsLayer::Recipe,
+        SettingsLayer::Run
+    )]
+    layer: SettingsLayer,
+) {
+    let refused = refusal(&only(
+        layer,
+        "plugin",
+        &json!({ "delegated_cgroup": "/sys/fs/cgroup/user.slice/goodfetch.scope" }),
+    ));
+
+    let SettingsError::NotApplicable { fix, .. } = &refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(refused.code(), "setting_not_applicable");
+    assert!(fix.contains("Operator policy"), "{fix}");
+}
+
+/// An Operator policy sets `plugin.delegated_cgroup`.
+///
+/// Covers: story:7-21, setting:plugin.delegated_cgroup
+#[test]
+fn an_operator_policy_sets_plugin_delegated_cgroup() {
+    let layers = only(
+        SettingsLayer::OperatorPolicy,
+        "plugin",
+        &json!({ "delegated_cgroup": "/sys/fs/cgroup/user.slice/goodfetch.scope" }),
+    );
+
+    assert_eq!(
+        resolved(&layers).value(catalog_key("plugin.delegated_cgroup")),
+        &json!("/sys/fs/cgroup/user.slice/goodfetch.scope")
+    );
+}

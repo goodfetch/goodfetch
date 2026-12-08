@@ -415,6 +415,8 @@ pub enum Errno {
     Esrch,
     Ebadf,
     Echild,
+    Eagain,
+    Enomem,
     Eacces,
     Efault,
     Einval,
@@ -430,6 +432,8 @@ const ERRNOS: &[(Errno, &str)] = &[
     (Errno::Esrch, "ESRCH"),
     (Errno::Ebadf, "EBADF"),
     (Errno::Echild, "ECHILD"),
+    (Errno::Eagain, "EAGAIN"),
+    (Errno::Enomem, "ENOMEM"),
     (Errno::Eacces, "EACCES"),
     (Errno::Efault, "EFAULT"),
     (Errno::Einval, "EINVAL"),
@@ -447,6 +451,25 @@ impl Errno {
             .map_or("", |(_, name)| *name)
     }
 }
+
+/// The probe tables' errors by their OS numbers on Unix (Linux and macOS).
+#[cfg(unix)]
+pub(crate) const UNIX_ERRNOS: &[(Errno, i32)] = &[
+    (Errno::Eperm, libc::EPERM),
+    (Errno::Enoent, libc::ENOENT),
+    (Errno::Esrch, libc::ESRCH),
+    (Errno::Ebadf, libc::EBADF),
+    (Errno::Echild, libc::ECHILD),
+    (Errno::Eagain, libc::EAGAIN),
+    (Errno::Enomem, libc::ENOMEM),
+    (Errno::Eacces, libc::EACCES),
+    (Errno::Efault, libc::EFAULT),
+    (Errno::Einval, libc::EINVAL),
+    (Errno::Erofs, libc::EROFS),
+    (Errno::Erange, libc::ERANGE),
+    (Errno::Enosys, libc::ENOSYS),
+    (Errno::Eopnotsupp, libc::EOPNOTSUPP),
+];
 
 /// Why a probe table does not match the rules it probes.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -33,11 +33,13 @@ use goodfetch_protocol::plugin::approvals::{
     PluginNotAllowedDetails, PluginRefusal, admit, fix,
 };
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
-use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
+use goodfetch_protocol::plugin::settings::{PLUGIN_DELEGATED_CGROUP, PLUGINS, PluginEntry};
 use goodfetch_protocol::plugin::{
     Grant, HookStageName, NetworkLevel, PluginKindName, PluginManifest, Runtime,
 };
-use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun, RunId};
+use goodfetch_protocol::run::{
+    PluginConfinement, PluginForm, PluginResourceLimits, PluginRun, RunId,
+};
 use serde_json::{Value, json};
 
 use super::SdkHandlers;
@@ -181,6 +183,10 @@ pub struct RunPlugins {
     recorded_sdk_handlers: crate::sync::AsyncMutex<BTreeSet<(String, String)>>,
     /// The engine's shared confinement probe, set once when the Run opens.
     sandbox_probe: Option<SandboxProbe>,
+    /// Optional stand-in `/proc` root used by unit tests to inject cgroup v2
+    /// mount/delegation layouts deterministically.
+    #[cfg(target_os = "linux")]
+    cgroup_proc: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for RunPlugins {
@@ -244,7 +250,17 @@ impl RunPlugins {
             clock,
             sdk_handlers: None,
             sandbox_probe: None,
+            #[cfg(target_os = "linux")]
+            cgroup_proc: None,
         }
+    }
+
+    /// Overrides the `/proc` root used to detect a delegated cgroup v2 in
+    /// unit tests so tests do not depend on the host runner's cgroup layout.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_cgroup_proc(mut self, proc_root: PathBuf) -> Self {
+        self.cgroup_proc = Some(proc_root);
+        self
     }
 
     /// Attaches the engine's shared [`SandboxProbe`] so page-layer callers can
@@ -1277,6 +1293,56 @@ impl RunPlugins {
                 .clone()
                 .map(|accountant| PluginSpend::new(accountant).with_overrides(entry.spend)),
         );
+        let (resource_limits, instance) = self
+            .launch_prepared_instance(&name, resolved, plugin, fetch, spend, direct_destinations)
+            .await;
+        self.record_started(
+            StartedPlugin {
+                name,
+                network_level,
+                origin,
+                digest,
+                signer,
+                confinement,
+                confinement_missing,
+                resource_limits,
+                layer,
+            },
+            instance.clone(),
+        )
+        .await;
+        Ok((instance, effects, confinement))
+    }
+
+    /// Prepares OS resource-limit enforcement (delegated cgroup v2 on Linux
+    /// when available, rlimits otherwise, Job Objects on Windows) and starts
+    /// the [`PluginInstance`].
+    async fn launch_prepared_instance(
+        &self,
+        name: &str,
+        resolved: &Resolved,
+        plugin: SetUp,
+        fetch: PluginFetch,
+        spend: Option<PluginSpend>,
+        direct_destinations: Vec<goodfetch_confinement::windows::broker::AllowedDestination>,
+    ) -> (Option<PluginResourceLimits>, PluginInstance) {
+        #[cfg(target_os = "linux")]
+        let (delegated_cgroup, resource_limits) = self.prepare_linux_cgroup(name, resolved).await;
+        #[cfg(target_os = "macos")]
+        let resource_limits = {
+            let _ = (name, resolved);
+            Some(PluginResourceLimits::Rlimits)
+        };
+        #[cfg(windows)]
+        let resource_limits = {
+            let _ = (name, resolved);
+            Some(PluginResourceLimits::JobObject)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let resource_limits = {
+            let _ = (name, resolved);
+            None
+        };
         let instance = PluginInstance::start_with(
             &self.owner,
             instance::Plugin {
@@ -1288,6 +1354,8 @@ impl RunPlugins {
                 fetch: Arc::new(fetch),
                 clock: self.clock,
                 spend,
+                #[cfg(target_os = "linux")]
+                delegated_cgroup,
             },
             Scope::Run(self.run_id.clone()),
             InstanceHooks {
@@ -1298,21 +1366,48 @@ impl RunPlugins {
                 ..InstanceHooks::default()
             },
         );
-        self.record_started(
-            StartedPlugin {
-                name,
-                network_level,
-                origin,
-                digest,
-                signer,
-                confinement,
-                confinement_missing,
-                layer,
-            },
-            instance.clone(),
-        )
-        .await;
-        Ok((instance, effects, confinement))
+        (resource_limits, instance)
+    }
+
+    /// Detects and prepares a delegated Linux cgroup v2 for Plugin instances,
+    /// honouring Operator policy `plugin.delegated_cgroup` ahead of automatic
+    /// `trusted.delegate` / `user.delegate` xattr detection and falling back
+    /// to rlimits when unavailable (ADR 0033, issue 3960).
+    #[cfg(target_os = "linux")]
+    async fn prepare_linux_cgroup(
+        &self,
+        plugin_name: &str,
+        resolved: &Resolved,
+    ) -> (
+        Option<goodfetch_confinement::linux::cgroup::DelegatedCgroup>,
+        Option<PluginResourceLimits>,
+    ) {
+        let explicit = resolved
+            .value(&PLUGIN_DELEGATED_CGROUP)
+            .as_str()
+            .map(PathBuf::from);
+        let proc_root = self.cgroup_proc.clone();
+        let prepared = self
+            .owner
+            .blocking(move || match proc_root {
+                Some(proc) => {
+                    goodfetch_confinement::linux::cgroup::prepare_in(&proc, explicit.as_deref())
+                }
+                None => goodfetch_confinement::linux::cgroup::prepare(explicit.as_deref()),
+            })
+            .await;
+        match prepared {
+            Ok(Some(delegated)) => (Some(delegated), Some(PluginResourceLimits::CgroupV2)),
+            Ok(None) => (None, Some(PluginResourceLimits::Rlimits)),
+            Err(error) => {
+                tracing::warn!(
+                    plugin = plugin_name,
+                    %error,
+                    "delegated cgroup v2 is unavailable; falling back to rlimits"
+                );
+                (None, Some(PluginResourceLimits::Rlimits))
+            }
+        }
     }
 
     async fn build_launch(
@@ -1469,6 +1564,7 @@ impl RunPlugins {
                     network_level: started.network_level.as_str().to_owned(),
                     confinement: started.confinement,
                     confinement_missing: started.confinement_missing,
+                    resource_limits: started.resource_limits,
                 })
                 .await;
         }
@@ -1491,6 +1587,7 @@ impl RunPlugins {
                     network_level: "unconfined".to_owned(),
                     confinement: PluginConfinement::Unconfined,
                     confinement_missing: Vec::new(),
+                    resource_limits: None,
                 })
                 .await;
         }
@@ -1524,6 +1621,7 @@ impl RunPlugins {
                     network_level: NetworkLevel::Direct.as_str().to_owned(),
                     confinement: PluginConfinement::Container,
                     confinement_missing: Vec::new(),
+                    resource_limits: None,
                 })
                 .await;
         }
@@ -1970,6 +2068,7 @@ struct StartedPlugin {
     signer: Option<SignerIdentity>,
     confinement: PluginConfinement,
     confinement_missing: Vec<String>,
+    resource_limits: Option<PluginResourceLimits>,
     layer: Option<goodfetch_protocol::settings::SettingsLayer>,
 }
 
@@ -2058,6 +2157,7 @@ fn set_up(
             proxy_relay: None,
             proxy_loopback: None,
             windows_broker: None,
+            linux_cgroup: None,
             reduced_confinement,
         },
         manifest: installed.manifest,

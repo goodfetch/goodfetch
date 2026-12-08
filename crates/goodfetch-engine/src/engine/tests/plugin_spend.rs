@@ -822,6 +822,7 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
             network_level: "direct".to_owned(),
             confinement: PluginConfinement::Full,
             confinement_missing: Vec::new(),
+            resource_limits: None,
         },
         PluginRun {
             name: "third-party-extract".to_owned(),
@@ -835,6 +836,7 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
             network_level: "none".to_owned(),
             confinement: PluginConfinement::Full,
             confinement_missing: Vec::new(),
+            resource_limits: None,
         },
         PluginRun {
             name: "reduced-first-party".to_owned(),
@@ -848,6 +850,7 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
             network_level: "none".to_owned(),
             confinement: PluginConfinement::Reduced,
             confinement_missing: vec!["signal_scope".to_owned(), "user_namespace".to_owned()],
+            resource_limits: None,
         },
     ];
     parts

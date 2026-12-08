@@ -137,6 +137,7 @@ impl Plugin {
             proxy_relay: None,
             proxy_loopback: None,
             windows_broker: None,
+            linux_cgroup: None,
             reduced_confinement: false,
         };
         Self {
@@ -180,6 +181,8 @@ impl Plugin {
             fetch: Arc::new(fetch),
             clock: Clock::system(),
             spend: None,
+            #[cfg(target_os = "linux")]
+            delegated_cgroup: None,
         }
     }
 }
@@ -807,6 +810,7 @@ fn proxy_tcp_plugin() -> Plugin {
         proxy_relay: None,
         proxy_loopback: None,
         windows_broker: None,
+        linux_cgroup: None,
         reduced_confinement: false,
     };
     Plugin {
@@ -984,6 +988,7 @@ fn plugin_with_limits(limits: &Value, script: &Value) -> Plugin {
         proxy_relay: None,
         proxy_loopback: None,
         windows_broker: None,
+        linux_cgroup: None,
         reduced_confinement: false,
     };
     Plugin {
@@ -1449,4 +1454,242 @@ async fn job_object_limit_exit_statuses_end_in_plugin_limit_exceeded() {
         inst.stop().await;
     }
     root.stop().await;
+}
+
+/// End-to-end on Linux inside a real delegated cgroup v2 (`systemd-run --user
+/// --scope -p Delegate=yes` declaring `GOODFETCH_TEST_PLUGIN_LIMITS=cgroup_v2`),
+/// a confined Plugin started through Collie's `plugin-shim` runs in its own
+/// child cgroup with `memory.max`, `memory.swap.max = 0`, and `pids.max`
+/// matching its manifest, inherits no extra descriptors beyond stdio, is killed
+/// by cgroup OOM as non-retryable `plugin_limit_exceeded` (`memory`), removes
+/// its instance cgroup once stopped, and `RunPlugins` records
+/// `resource_limits = cgroup_v2` (and `rlimits` outside a delegated cgroup)
+/// (ADRs 0033 and 0067, issue 3960).
+///
+/// Covers: story:7-21, story:7-30, setting:plugin.delegated_cgroup, error:plugin_limit_exceeded
+#[cfg(target_os = "linux")]
+#[test]
+fn delegated_cgroup_v2_enforces_plugin_memory_limit_reports_mechanism_and_cleans_up() {
+    const USER_SESSION: [&str; 3] = ["PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+    const DECLARED_LIMITS: &str = "GOODFETCH_TEST_PLUGIN_LIMITS";
+
+    let probe = {
+        let mut cmd = Command::new("systemd-run");
+        for name in USER_SESSION {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd.args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "true"])
+            .stdin(Stdio::null())
+            .output()
+    };
+    match probe {
+        Ok(out) if out.status.success() => {
+            let exe = std::env::current_exe().unwrap();
+            let unit = format!("goodfetch-test-cgroup-collie-{}", std::process::id());
+            let mut cmd = Command::new("systemd-run");
+            for name in USER_SESSION {
+                if let Some(value) = std::env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+            if let Some(tools_path) = std::env::var_os("GOODFETCH_TEST_TOOLS") {
+                cmd.env("GOODFETCH_TEST_TOOLS", tools_path);
+            }
+            let output = cmd
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--unit",
+                    &unit,
+                    "-p",
+                    "Delegate=yes",
+                    "--",
+                ])
+                .arg(exe)
+                .args([
+                    "--exact",
+                    "--ignored",
+                    "plugin_host::delegated_cgroup_v2_collie_child",
+                    "--nocapture",
+                ])
+                .env(DECLARED_LIMITS, "cgroup_v2")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "delegated cgroup v2 Collie child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        other => {
+            if goodfetch_confinement::linux::cgroup::detect(None)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                run_delegated_cgroup_v2_collie();
+            } else {
+                panic!(
+                    "delegated cgroup v2 test requires `systemd-run --user --scope -p Delegate=yes` \
+                     or an already-delegated cgroup v2: {other:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run as a child by plugin_host::delegated_cgroup_v2_enforces_plugin_memory_limit_reports_mechanism_and_cleans_up"]
+fn delegated_cgroup_v2_collie_child() {
+    run_delegated_cgroup_v2_collie();
+}
+
+#[cfg(target_os = "linux")]
+fn list_instance_cgroups(scope_dir: &Path) -> Vec<std::path::PathBuf> {
+    let prefix = format!("goodfetch-plugin-{}-", std::process::id());
+    fs::read_dir(scope_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn assert_live_instance_cgroup(scope_dir: &Path, memory_limit: u64, processes_limit: u32) {
+    let active = list_instance_cgroups(scope_dir);
+    assert_eq!(
+        active.len(),
+        1,
+        "expected 1 live instance cgroup: {active:?}"
+    );
+    let cg = &active[0];
+    assert_eq!(
+        fs::read_to_string(cg.join("memory.max")).unwrap().trim(),
+        memory_limit.to_string()
+    );
+    if cg.join("memory.swap.max").exists() {
+        assert_eq!(
+            fs::read_to_string(cg.join("memory.swap.max"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(cg.join("pids.max")).unwrap().trim(),
+        processes_limit.to_string()
+    );
+    let procs = fs::read_to_string(cg.join("cgroup.procs")).unwrap();
+    assert!(
+        !procs.trim().is_empty(),
+        "running Plugin must appear in its own cgroup.procs"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn run_delegated_cgroup_v2_collie() {
+    use goodfetch_confinement::linux::cgroup;
+
+    const MIB: u64 = 1 << 20;
+    let memory_limit = 16 * MIB;
+    let processes_limit = 2_u32;
+
+    let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap();
+    let hierarchy = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .expect("cgroup v2 entry in /proc/self/cgroup");
+    let relative = hierarchy.trim_start_matches('/');
+    let scope_dir = if relative.is_empty() {
+        std::path::PathBuf::from("/sys/fs/cgroup")
+    } else {
+        std::path::PathBuf::from("/sys/fs/cgroup").join(relative)
+    };
+
+    let delegated = cgroup::prepare(Some(&scope_dir))
+        .expect("delegated cgroup v2 preparation must succeed")
+        .expect("delegated cgroup v2 must be active");
+    if let Ok(declared) = std::env::var("GOODFETCH_TEST_PLUGIN_LIMITS") {
+        assert_eq!(declared, "cgroup_v2");
+    }
+
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let root = TaskOwner::root(BlockingPolicy::Threads);
+        let plugin = plugin_with_limits(
+            &json!({
+                "memory": memory_limit,
+                "cpu_time": 30,
+                "open_files": 64,
+                "processes": processes_limit,
+            }),
+            &json!({
+                "hello": hello(&json!([{ "kind": "proxy", "capabilities": [] }])),
+                "answers": {
+                    "work.ping": { "result": { "ok": true } },
+                    "work.exceed": { "exceed": "memory" },
+                },
+            }),
+        );
+        let mut start = plugin.instance();
+        start.delegated_cgroup = Some(delegated.clone());
+        let inst = PluginInstance::start(&root, start, Scope::Task(None));
+
+        let ping: Value = inst
+            .call("work.ping", &json!({}))
+            .await
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(ping, json!({ "ok": true }));
+
+        let env_info: Value = inst
+            .call("scripted.environment", &json!({}))
+            .await
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(
+            env_info["handles"],
+            json!([]),
+            "pre-opened cgroup.procs fd must be closed before exec: {env_info}"
+        );
+        assert_live_instance_cgroup(&scope_dir, memory_limit, processes_limit);
+
+        let CallFailure::Unavailable(error) =
+            inst.call("work.exceed", &json!({})).await.unwrap_err()
+        else {
+            panic!("expected Unavailable(plugin_limit_exceeded)");
+        };
+        assert_eq!(error.code(), "plugin_limit_exceeded");
+        assert!(!error.retryable());
+        assert_eq!(
+            error.details().map(|d| d["resource"].clone()),
+            Some(json!("memory"))
+        );
+        assert_eq!(
+            error.details().map(|d| d["limit"].clone()),
+            Some(json!(memory_limit))
+        );
+
+        inst.stop().await;
+        root.stop().await;
+
+        let remaining = list_instance_cgroups(&scope_dir);
+        assert!(
+            remaining.is_empty(),
+            "instance cgroup must be removed once stopped, remaining: {remaining:?}"
+        );
+    });
 }

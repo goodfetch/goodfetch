@@ -569,7 +569,8 @@ CREATE TABLE run_plugins (
         digest TEXT,
         network_level TEXT NOT NULL,
         confinement TEXT NOT NULL DEFAULT 'full',
-        confinement_missing TEXT NOT NULL DEFAULT '[]'
+        confinement_missing TEXT NOT NULL DEFAULT '[]',
+        resource_limits TEXT
     ) STRICT;
 CREATE TABLE scope (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),

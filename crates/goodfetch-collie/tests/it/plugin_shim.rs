@@ -431,6 +431,7 @@ fn build_proxy_tcp_launch() -> (tempfile::TempDir, PluginManifest, Launch) {
         proxy_relay: None,
         proxy_loopback: None,
         windows_broker: None,
+        linux_cgroup: None,
         reduced_confinement: false,
     };
     (plugin_root, manifest, launch)
@@ -518,6 +519,8 @@ async fn downloaded_shim_confines_proxy_tcp_plugin_and_enforces_destinations() {
             fetch: Arc::new(fetch),
             clock: Clock::system(),
             spend: None,
+            #[cfg(target_os = "linux")]
+            delegated_cgroup: None,
         },
         Scope::Task(None),
     );

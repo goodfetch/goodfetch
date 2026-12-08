@@ -162,7 +162,8 @@ fn each_listened_event_is_the_catalogs(
         PageEventName::DomContentLoaded,
         PageEventName::Crash,
         PageEventName::Close,
-        PageEventName::Popup
+        PageEventName::Popup,
+        PageEventName::FileChooser
     )]
     event: PageEventName,
 ) {
@@ -1852,6 +1853,213 @@ fn documents_only_observer_skips_subresources_carries_request_fields_and_flushes
         tokio::select! {
             biased;
             () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+fn oopif_file_chooser_child() -> Child {
+    Child {
+        kind: ChildKind::Frame,
+        parent: TargetSession(replay::SESSION.to_owned()),
+        session: TargetSession(IFRAME.to_owned()),
+        target: "iframe-fc".to_owned(),
+        url: "https://cross-origin.test/".to_owned(),
+        gone: CancellationToken::new(),
+    }
+}
+
+fn main_file_chooser_opened(backend_node_id: i64) -> Value {
+    event(
+        "Page.fileChooserOpened",
+        json!({
+            "frameId": replay::FRAME,
+            "mode": "selectSingle",
+            "backendNodeId": backend_node_id,
+        }),
+    )
+}
+
+/// An arm failure resets file-chooser interception state so a retry succeeds,
+/// out-of-process iframe `Page.fileChooserOpened` events reach `page.file_chooser`
+/// listeners with the OOPIF session attached, and `take_file_chooser` consumes a
+/// handle once.
+#[test]
+fn file_chooser_oopif_arm_failure_recovers_and_handle_is_single_use() {
+    use goodfetch_protocol::page::files::FileChooserId;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-fc".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+
+        let scenario = async {
+            let child = oopif_file_chooser_child();
+            let (held, ()) = tokio::join!((events.frames())(&child), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Network.enable");
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            });
+            assert!(held);
+
+            // 1. Arm failure resets `file_chooser_intercepting` so a subsequent listener retries.
+            let failed_listener = events.listen(PageEventName::FileChooser, false);
+            let fail_cmd = played.command().await;
+            assert_eq!(fail_cmd["method"], "Page.setInterceptFileChooserDialog");
+            assert_eq!(fail_cmd["params"]["enabled"], json!(true));
+            assert!(
+                played
+                    .send(&[json!({
+                        "id": fail_cmd["id"],
+                        "sessionId": fail_cmd["sessionId"],
+                        "error": { "code": -32000, "message": "temporary refusal" },
+                    })])
+                    .await
+            );
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+            drop(failed_listener);
+
+            // 2. Second listener retries arming on both main session and OOPIF.
+            let mut listener = events.listen(PageEventName::FileChooser, false);
+            let mut armed_commands = Vec::new();
+            for _ in 0..2 {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Page.setInterceptFileChooserDialog");
+                assert_eq!(cmd["params"]["enabled"], json!(true));
+                armed_commands.push(cmd["sessionId"].clone());
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            }
+            assert_eq!(armed_commands, vec![json!(replay::SESSION), json!(IFRAME)]);
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+
+            // 3. OOPIF `Page.fileChooserOpened` reaches `page.file_chooser` with OOPIF session.
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.fileChooserOpened",
+                        "sessionId": IFRAME,
+                        "params": {
+                            "frameId": "iframe-frame",
+                            "mode": "selectMultiple",
+                            "backendNodeId": 42,
+                        },
+                    })])
+                    .await
+            );
+            let heard = listener
+                .heard()
+                .await
+                .expect("OOPIF file_chooser event must be emitted");
+            assert_eq!(heard["is_multiple"], json!(true));
+            let oopif_id = FileChooserId(heard["file_chooser_id"].as_str().unwrap().to_owned());
+            let taken = events
+                .take_file_chooser(&oopif_id)
+                .expect("OOPIF chooser must be registered");
+            assert_eq!(taken.session, Some(TargetSession(IFRAME.to_owned())));
+            assert_eq!(taken.backend_node_id, Some(42));
+            assert!(taken.is_multiple);
+            assert!(events.take_file_chooser(&oopif_id).is_none());
+        };
+
+        tokio::select! {
+            biased;
+            () = scenario => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Main-frame navigation clears pending file choosers, and dropping the last
+/// `file_chooser` listener disarms interception on page and OOPIF and stops
+/// recording new choosers.
+#[test]
+fn file_chooser_oopif_clears_on_navigation_and_disarms_on_drop() {
+    use goodfetch_protocol::page::files::FileChooserId;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-fc".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+
+        let scenario = async {
+            let child = oopif_file_chooser_child();
+            let (held, ()) = tokio::join!((events.frames())(&child), async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Network.enable");
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            });
+            assert!(held);
+
+            let mut listener = events.listen(PageEventName::FileChooser, false);
+            for _ in 0..2 {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Page.setInterceptFileChooserDialog");
+                assert_eq!(cmd["params"]["enabled"], json!(true));
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            }
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+
+            // 1. Main-frame navigation invalidates pending file choosers.
+            assert!(played.send(&[main_file_chooser_opened(99)]).await);
+            let before_nav = listener.heard().await.expect("main-frame file_chooser");
+            let stale_id =
+                FileChooserId(before_nav["file_chooser_id"].as_str().unwrap().to_owned());
+            assert!(events.file_chooser(&stale_id).is_some());
+
+            let mut loaded = events.listen(PageEventName::Load, false);
+            let nav_events = [
+                frame_navigated_event(replay::FRAME, "loader-2", "https://login.test/next"),
+                event("Page.loadEventFired", json!({ "timestamp": 3.0 })),
+            ];
+            assert!(played.send(&nav_events).await);
+            assert!(loaded.heard().await.is_some());
+            assert!(events.file_chooser(&stale_id).is_none());
+
+            // 2. Dropping the last listener disarms main + OOPIF and stops recording.
+            drop(listener);
+            let mut disarmed = Vec::new();
+            for _ in 0..2 {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], "Page.setInterceptFileChooserDialog");
+                assert_eq!(cmd["params"]["enabled"], json!(false));
+                disarmed.push(cmd["sessionId"].clone());
+                assert!(played.send(&[answered_on_its_session(&cmd)]).await);
+            }
+            assert_eq!(disarmed, vec![json!(replay::SESSION), json!(IFRAME)]);
+            if let Some(arming) = events.arming() {
+                arming.await;
+            }
+            let after_disarm = [
+                main_file_chooser_opened(101),
+                event("Page.loadEventFired", json!({ "timestamp": 4.0 })),
+            ];
+            assert!(played.send(&after_disarm).await);
+            assert!(loaded.heard().await.is_some());
+            let ignored = FileChooserId("page-fc.file-chooser-2".to_owned());
+            assert!(events.file_chooser(&ignored).is_none());
+        };
+
+        tokio::select! {
+            biased;
+            () = scenario => {}
             () = &mut engine => panic!("the engine ended before the test"),
             () = &mut connection => panic!("the page's connection ended before the test"),
         }

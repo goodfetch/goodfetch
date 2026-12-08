@@ -158,6 +158,7 @@ mod recovery_ladder;
 mod scroll_collect;
 pub(crate) mod served_formats;
 mod storage;
+mod uploads;
 mod waits;
 
 /// Whether `recovery`'s composed detection read saw a Consent prompt runner
@@ -396,6 +397,7 @@ pub fn contribution_with(
     let contribution = cdp_session::with_cdp_session_handlers(contribution, &pages);
     let contribution = lend::with_lend_handlers(contribution, &pages);
     let contribution = borrow::with_borrow_handlers(contribution, &pages);
+    let contribution = uploads::with_upload_handlers(contribution, &pages);
     let contribution = identity::with_identity_handlers(
         contribution,
         pages.sessions.launcher().clone(),

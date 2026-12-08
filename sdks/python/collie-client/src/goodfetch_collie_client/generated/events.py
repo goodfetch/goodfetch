@@ -10,7 +10,7 @@ from typing import Final
 
 from pydantic import BaseModel
 
-from .models import CdpSessionEvent, ConsoleMessage, DownloadProgress, GroupLeadReachabilityChanged, NeedsYouChange, PageDownload, PageExchange, PageFired, PageOpened, PagePopup, PageRequest, PageWebSocket, PolitenessStoreDegraded, Resync, RunAborting, RunAxes, RunCheckpointing, RunMigrating, RunProgress, RunStopping, SampleEchoed, SystemInfo, WaitingForAdmission, WebError, WebSocketClosed, WebSocketFrame
+from .models import CdpSessionEvent, ConsoleMessage, DownloadProgress, GroupLeadReachabilityChanged, NeedsYouChange, PageDownload, PageExchange, PageFileChooser, PageFired, PageOpened, PagePopup, PageRequest, PageWebSocket, PolitenessStoreDegraded, Resync, RunAborting, RunAxes, RunCheckpointing, RunMigrating, RunProgress, RunStopping, SampleEchoed, SystemInfo, WaitingForAdmission, WebError, WebSocketClosed, WebSocketFrame
 
 EVENTS: Final[Mapping[str, type[BaseModel]]] = {
     "browser_cache.download_progress": DownloadProgress,
@@ -25,6 +25,7 @@ EVENTS: Final[Mapping[str, type[BaseModel]]] = {
     "page.crash": PageFired,
     "page.dom_content_loaded": PageFired,
     "page.download": PageDownload,
+    "page.file_chooser": PageFileChooser,
     "page.load": PageFired,
     "page.page_error": WebError,
     "page.popup": PagePopup,
@@ -60,6 +61,7 @@ EVENTS: Final[Mapping[str, type[BaseModel]]] = {
 - `page.crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
 - `page.dom_content_loaded`: The document of the page's main frame fired `DOMContentLoaded`. Sent on each `page.on` call that listens to `dom_content_loaded`.
 - `page.download`: A navigation of the page reached a file the browser downloads instead of showing, such as a PDF: the navigation answers no response and the page keeps its document. Names the page, the file's URL and the name the browser suggests.
+- `page.file_chooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 - `page.load`: The document of the page's main frame fired `load`. Sent on each `page.on` call that listens to `load`.
 - `page.page_error`: An exception the page did not catch, `WebError`: its name, message and stack. Sent on each `page.on` call that listens to `page_error`.
 - `page.popup`: The page opened a popup, `window.open()` or a link opening another window: a page of the same Session, already under its routes and its interception, published before the popup's first request leaves. Published while `page.on` listens to `popup`.
@@ -94,6 +96,7 @@ EXPERIMENTAL_EVENTS: Final[frozenset[str]] = frozenset({
     "page.crash",
     "page.dom_content_loaded",
     "page.download",
+    "page.file_chooser",
     "page.load",
     "page.page_error",
     "page.popup",

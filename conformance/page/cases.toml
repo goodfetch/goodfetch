@@ -435,6 +435,14 @@ covers = ["story:5-6", "setting:action.force", "operation:locator.click"]
 id = "every-locator-action-runs-through-the-guard-on-proving-ground-pages"
 covers = ["story:5-5", "operation:locator.dblclick", "operation:locator.tap", "operation:locator.hover", "operation:locator.drag_to", "operation:locator.press", "operation:locator.press_sequentially", "operation:locator.select_text", "operation:locator.focus", "operation:locator.blur", "operation:locator.scroll_into_view_if_needed"]
 
+[[capability.case]]
+id = "set-input-files-uploads-streamed-in-memory-and-path-files-to-the-proving-ground"
+covers = ["story:5-36", "operation:run.upload_file", "operation:locator.set_input_files"]
+
+[[capability.case]]
+id = "file-chooser-event-intercepts-dialog-and-set-files-sets-chosen-files"
+covers = ["story:5-36", "operation:page.on", "event:page.file_chooser", "operation:file_chooser.set_files", "operation:run.upload_file", "error:target_unsupported"]
+
 [[capability]]
 name = "routes"
 

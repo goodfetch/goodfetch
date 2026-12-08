@@ -11056,6 +11056,38 @@
         }
       ]
     },
+    "FileChooserId": {
+      "description": "A file chooser opened by a page and reported by `page.file_chooser`:\n`<page_id>.file-chooser-<position>`.",
+      "type": "string"
+    },
+    "FileChooserSetFilesParams": {
+      "additionalProperties": false,
+      "description": "What `file_chooser.set_files` takes: the file chooser from\n`page.file_chooser` and the files to attach (empty to clear).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "file_chooser_id": {
+          "$ref": "#/$defs/FileChooserId",
+          "arrived_in": "0.1",
+          "description": "The file chooser handle ID from `page.file_chooser`."
+        },
+        "files": {
+          "arrived_in": "0.1",
+          "description": "The files to set on the file chooser's `<input type=\"file\">`; an empty\nlist clears the selection. Passing more than one file when\n`is_multiple` is false fails at once with `target_unsupported`.",
+          "items": {
+            "$ref": "#/$defs/InputFile"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "file_chooser_id",
+        "files"
+      ],
+      "type": "object"
+    },
     "FileWriteFailedDetails": {
       "description": "What `file_write_failed` details.",
       "properties": {
@@ -13283,16 +13315,19 @@
     },
     "InputFile": {
       "additionalProperties": false,
-      "description": "One in-memory file passed to `locator.set_input_files` (ADR 0085).",
+      "description": "One file passed to `locator.set_input_files` or `file_chooser.set_files`\n(ADRs 0056 and 0085): pass exactly one of `upload_id` (a file streamed into\nthe Run's directory with `run.upload_file`), `path` (a file on the engine's\nmachine, refused on a Daemon with accounts), or `name` + `content_base64`\n(an in-memory file).",
       "properties": {
         "content_base64": {
           "arrived_in": "0.1",
-          "description": "The file's bytes encoded in standard Base64 (RFC 4648).",
-          "type": "string"
+          "description": "The file's bytes encoded in standard Base64 (RFC 4648) for an in-memory\nfile.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "mime_type": {
           "arrived_in": "0.1",
-          "description": "The MIME type exposed on `File.type` (e.g. `\"text/plain\"`); empty when\nabsent.",
+          "description": "Optional MIME type metadata (e.g. `\"text/plain\"`). Chromium's\n`DOM.setFileInputFiles` infers `File.type` from the staged file name's\nextension rather than this field.",
           "type": [
             "string",
             "null"
@@ -13300,14 +13335,33 @@
         },
         "name": {
           "arrived_in": "0.1",
-          "description": "The file name exposed on `File.name` (e.g. `\"report.txt\"`).",
-          "type": "string"
+          "description": "The file name exposed on `File.name` (e.g. `\"report.txt\"`), required\nfor an in-memory file (`content_base64`) and optional to override the\nname of a `path` upload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "Path to a file on the engine's machine (allowed only on an engine\nwithout accounts; refused on a Daemon with accounts or an Exposed\nDaemon, ADR 0056).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upload_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UploadId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Handle of a file streamed into the Run's directory by `run.upload_file`\n(works through any engine: Attached, Daemon, Daemon with accounts or\nremote)."
         }
       },
-      "required": [
-        "name",
-        "content_base64"
-      ],
       "type": "object"
     },
     "InstalledPluginApprovals": {
@@ -18677,6 +18731,11 @@
           "const": "popup",
           "description": "`page.popup`.",
           "type": "string"
+        },
+        {
+          "const": "file_chooser",
+          "description": "`page.file_chooser`.",
+          "type": "string"
         }
       ]
     },
@@ -18716,6 +18775,32 @@
         }
       ],
       "description": "One named field (ADR 0147): a value field, a list or rows."
+    },
+    "PageFileChooser": {
+      "description": "What `page.file_chooser` reports: the page opened a file chooser dialog\nintercepted while a `page.on` listener watches `file_chooser` (ADR 0085).",
+      "properties": {
+        "file_chooser_id": {
+          "$ref": "#/$defs/FileChooserId",
+          "arrived_in": "0.1",
+          "description": "The file chooser handle ID, passed to `file_chooser.set_files`."
+        },
+        "is_multiple": {
+          "arrived_in": "0.1",
+          "description": "Whether this file chooser accepts multiple files.",
+          "type": "boolean"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page that opened the file chooser."
+        }
+      },
+      "required": [
+        "page_id",
+        "file_chooser_id",
+        "is_multiple"
+      ],
+      "type": "object"
     },
     "PageFired": {
       "description": "What `page.load`, `page.dom_content_loaded`, `page.crash` and\n`page.close` report: the page whose main frame's document fired the\nevent, or that crashed or closed.",
@@ -28130,6 +28215,39 @@
         }
       ]
     },
+    "RunUploadFileParams": {
+      "additionalProperties": false,
+      "description": "What `run.upload_file` takes: the live Run, the file name exposed to the\npage, and optional MIME type.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "mime_type": {
+          "arrived_in": "0.1",
+          "description": "Optional MIME type for the file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The file name exposed on `File.name` (e.g. `\"upload.txt\"`): one safe\nfile name with no path separators or traversal parts (ADR 0067).",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The live Run whose directory holds the uploaded file until the Run is\ndiscarded."
+        }
+      },
+      "required": [
+        "run_id",
+        "name"
+      ],
+      "type": "object"
+    },
     "RunUsage": {
       "description": "What a Run used, as the Usage ledger charged it, and the Limits that\napply to it (ADRs 0041 and 0101): what `run.usage` answers and the\nreport carries.",
       "properties": {
@@ -34434,6 +34552,44 @@
         }
       ]
     },
+    "UploadId": {
+      "description": "A file staged in a Run's directory by `run.upload_file`:\n`<run_id>.upload-<position>`.",
+      "type": "string"
+    },
+    "UploadedFile": {
+      "description": "What `run.upload_file` answers once every chunk has been written to the\nRun's directory.",
+      "properties": {
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The file name kept for `File.name`.",
+          "type": "string"
+        },
+        "sha256": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of the uploaded bytes in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Total bytes written.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_id": {
+          "$ref": "#/$defs/UploadId",
+          "arrived_in": "0.1",
+          "description": "Handle naming the staged file in the Run's directory, passed in\n`InputFile.upload_id` to `locator.set_input_files` or\n`file_chooser.set_files`."
+        }
+      },
+      "required": [
+        "upload_id",
+        "name",
+        "size",
+        "sha256"
+      ],
+      "type": "object"
+    },
     "UrlMatcher": {
       "description": "A URL pattern the engine matches (ADR 0081): a glob as Playwright reads\none, or a regular expression in the `regex` crate's syntax. A predicate\nruns in the program, which routes every URL and falls back for the\nrequests it does not match.",
       "oneOf": [
@@ -38936,6 +39092,18 @@
         "arrived_in": "0.1",
         "class": "lossless",
         "deprecated": null,
+        "description": "The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).",
+        "name": "page.file_chooser",
+        "payload": {
+          "$ref": "#/$defs/PageFileChooser"
+        },
+        "product": "collie",
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "class": "lossless",
+        "deprecated": null,
         "description": "The document of the page's main frame fired `load`. Sent on each `page.on` call that listens to `load`.",
         "name": "page.load",
         "payload": {
@@ -41018,6 +41186,25 @@
       },
       {
         "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Sets the files on the `<input type=\"file\">` that opened the file chooser reported by `page.file_chooser`, through `DOM.setFileInputFiles`, serialized as a page Gesture (ADR 0085). Takes streamed `upload_id` handles, in-memory bytes, or (only on an engine without accounts, ADR 0056) a local path. Fails at once with `target_unsupported` when given multiple files for a single-file chooser.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "file_chooser.set_files",
+        "params": {
+          "$ref": "#/$defs/FileChooserSetFilesParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/Acted"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "cancellable": false,
         "class": "effect",
         "deprecated": null,
@@ -42456,7 +42643,8 @@
           "page.download",
           "page.crash",
           "page.close",
-          "page.popup"
+          "page.popup",
+          "page.file_chooser"
         ],
         "kind": "event",
         "name": "page.on",
@@ -43618,6 +43806,25 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/RunTraceResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "effect",
+        "deprecated": null,
+        "description": "Streams a file from the program over the JSON-RPC connection into the Run's directory in `$/upload_chunk` notifications of at most 64 KiB before Base64, one per credit granted with `$/credit`, and answers its `upload_id` for `locator.set_input_files` or `file_chooser.set_files` (ADRs 0056 and 0085). Works identically through an Attached engine, a Daemon, a Daemon with accounts or a remote engine.",
+        "events": [],
+        "kind": "sequence",
+        "name": "run.upload_file",
+        "params": {
+          "$ref": "#/$defs/RunUploadFileParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/UploadedFile"
         },
         "stability": "experimental"
       },

@@ -89,6 +89,7 @@ export type CollieWireType =
   | "ExportedAuditEntry"
   | "ExtractHandlerFailedDetails"
   | "FieldTransform"
+  | "FileChooserSetFilesParams"
   | "FileWriteFailedDetails"
   | "FillParams"
   | "ForceLocatorParams"
@@ -188,6 +189,7 @@ export type CollieWireType =
   | "PageDownload"
   | "PageExchange"
   | "PageField"
+  | "PageFileChooser"
   | "PageFired"
   | "PageFormats"
   | "PageLendParams"
@@ -291,6 +293,7 @@ export type CollieWireType =
   | "RunStorage"
   | "RunTrace"
   | "RunTraceResult"
+  | "RunUploadFileParams"
   | "RunUsage"
   | "SaveIdentityParams"
   | "SavedIdentityInfo"
@@ -347,6 +350,7 @@ export type CollieWireType =
   | "TransformProvenance"
   | "TriggerDescription"
   | "UncertainEffect"
+  | "UploadedFile"
   | "UsageListResult"
   | "UsageRaiseParams"
   | "UsageSetParams"
@@ -449,6 +453,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ExportedAuditEntry": f("group_member", "run_id", ["time", "time"]),
     "ExtractHandlerFailedDetails": f("exception_message", "exception_stack", "exception_type"),
     "FieldTransform": f("time_zone"),
+    "FileChooserSetFilesParams": f("file_chooser_id", ["files", i(t("InputFile"))]),
     "FileWriteFailedDetails": f("os_code"),
     "FillParams": f(["locator", t("Locator")]),
     "ForceLocatorParams": f(["locator", t("Locator")]),
@@ -474,7 +479,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "IdentityList": f(["identities", i(t("SavedIdentityInfo"))]),
     "IdentityStorageStateExported": f("cookie_count", "origin_count", "storage_state"),
     "IndexEntry": f(["conformance", i(t("ConformanceResult"))]),
-    "InputFile": f("content_base64", "mime_type"),
+    "InputFile": f("content_base64", "mime_type", "upload_id"),
     "InstalledPluginApprovals": f(["approved", t("Approvals")]),
     "InstalledPluginInfo": f(["approvals", t("InstalledPluginApprovals")], "available_in_product", ["conformance", i(t("ConformanceResult"))], "network_level", "settings_schema", "unsupported_kinds"),
     "JoinTokenMinted": f("authority_key", ["expires_at", "time"]),
@@ -548,6 +553,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageDownload": f("page_id", "suggested_filename"),
     "PageExchange": f(["request", t("PageRequest")], ["response", t("PageResponse")]),
     "PageField": f(["fields", v(t("ValueField"))], ["list", t("ValueField")], ["transform", t("FieldTransform")]),
+    "PageFileChooser": f("file_chooser_id", "is_multiple", "page_id"),
     "PageFired": f("page_id"),
     "PageFormats": f("base_url", "main_content", ["metadata", t("Metadata")], ["tables", i(t("Table"))]),
     "PageLendParams": f("page_id"),
@@ -651,6 +657,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunStorage": f("free_bytes"),
     "RunTrace": f("run_id"),
     "RunTraceResult": f(["trace", t("RunTrace")]),
+    "RunUploadFileParams": f("mime_type", "run_id"),
     "RunUsage": f("browser_time", "cache_hits", ["limits", i(t("AppliedLimit"))], ["model", t("ModelUsage")], ["model_allowance", i(t("ModelAllowance"))], ["other", i(t("KindUsage"))], "paid_fetches", "paid_solves", "plugin_streams", ["plugin_units", i(t("PluginUnitUsage"))], "proxy_bytes", "proxy_bytes_by_kind", "proxy_price"),
     "SaveIdentityParams": f("session_id"),
     "SavedIdentityInfo": f("access_mode", "browser_family", "cookie_count", ["created_at", "time"], ["domain_expiries", i(t("DomainCookieExpiry"))], ["expires_at", "time"], ["last_used_at", "time"], "machine_bound", "origin_count", "proxy_bound", "source_kind", "timezone_id", ["updated_at", "time"], "was_lent"),
@@ -707,6 +714,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "TransformProvenance": f(["anchor", "time"], "time_zone"),
     "TriggerDescription": f(["structured", t("StructuredTriggerDescription")]),
     "UncertainEffect": f("first_command", ["since", "time"]),
+    "UploadedFile": f("upload_id"),
     "UsageListResult": f(["limits", i(t("LimitUsage"))]),
     "UsageRaiseParams": f(["period", t("Period")], "scope_id", "usage_kind"),
     "UsageSetParams": f(["period", t("Period")], "scope_id", "usage_kind"),
@@ -740,6 +748,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "effect.close": t("EffectCloseParams"),
     "effect.open": t("EffectOpenParams"),
     "events.subscribe": t("EventsSubscribeParams"),
+    "file_chooser.set_files": t("FileChooserSetFilesParams"),
     "group.init": t("GroupInitParams"),
     "group.join": t("GroupJoinParams"),
     "identity.export": t("IdentityExportParams"),
@@ -840,6 +849,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "run.started_as": t("RunParams"),
     "run.stop": t("RunStopParams"),
     "run.trace": t("RunParams"),
+    "run.upload_file": t("RunUploadFileParams"),
     "run.usage": t("RunParams"),
     "schedule.create": t("ScheduleCreateParams"),
     "schedule.delete": t("ScheduleParams"),
@@ -922,6 +932,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "run.started_as": t("RunStartedAs"),
     "run.stop": t("RunReport"),
     "run.trace": t("RunTraceResult"),
+    "run.upload_file": t("UploadedFile"),
     "run.usage": t("RunUsage"),
     "schedule.create": t("ScheduleCreated"),
     "schedule.get": t("ScheduleInfo"),
@@ -948,6 +959,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.crash": t("PageFired"),
     "page.dom_content_loaded": t("PageFired"),
     "page.download": t("PageDownload"),
+    "page.file_chooser": t("PageFileChooser"),
     "page.load": t("PageFired"),
     "page.page_error": t("WebError"),
     "page.popup": t("PagePopup"),

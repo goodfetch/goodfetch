@@ -35,6 +35,8 @@ use serde_json::{Map, Value, json};
 
 use goodfetch_test_client::{Attached, Hello};
 
+mod uploads;
+
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
 /// The Proving ground's own seed for these tests.

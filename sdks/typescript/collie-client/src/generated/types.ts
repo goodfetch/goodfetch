@@ -1358,6 +1358,22 @@ export type FieldTransform =
       timeZone?: string | null;
     };
 /**
+ * A file chooser opened by a page and reported by `page.file_chooser`:
+ * `<page_id>.file-chooser-<position>`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "FileChooserId".
+ */
+export type FileChooserId = string;
+/**
+ * A file staged in a Run's directory by `run.upload_file`:
+ * `<run_id>.upload-<position>`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UploadId".
+ */
+export type UploadId = string;
+/**
  * Whose storage a write failed on (ADR 0116).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -1999,7 +2015,8 @@ export type PageEventName =
   | "dom_content_loaded"
   | "crash"
   | "close"
-  | "popup";
+  | "popup"
+  | "file_chooser";
 /**
  * One named field (ADR 0147): a value field, a list or rows.
  *
@@ -6689,6 +6706,66 @@ export interface FieldMatch {
   pattern: string;
 }
 /**
+ * What `file_chooser.set_files` takes: the file chooser from
+ * `page.file_chooser` and the files to attach (empty to clear).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "FileChooserSetFilesParams".
+ */
+export interface FileChooserSetFilesParams {
+  /**
+   * The file chooser handle ID from `page.file_chooser`.
+   */
+  fileChooserId: FileChooserId;
+  /**
+   * The files to set on the file chooser's `<input type="file">`; an empty
+   * list clears the selection. Passing more than one file when
+   * `is_multiple` is false fails at once with `target_unsupported`.
+   */
+  files: InputFile[];
+}
+/**
+ * One file passed to `locator.set_input_files` or `file_chooser.set_files`
+ * (ADRs 0056 and 0085): pass exactly one of `upload_id` (a file streamed into
+ * the Run's directory with `run.upload_file`), `path` (a file on the engine's
+ * machine, refused on a Daemon with accounts), or `name` + `content_base64`
+ * (an in-memory file).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "InputFile".
+ */
+export interface InputFile {
+  /**
+   * The file's bytes encoded in standard Base64 (RFC 4648) for an in-memory
+   * file.
+   */
+  contentBase64?: string | null;
+  /**
+   * Optional MIME type metadata (e.g. `"text/plain"`). Chromium's
+   * `DOM.setFileInputFiles` infers `File.type` from the staged file name's
+   * extension rather than this field.
+   */
+  mimeType?: string | null;
+  /**
+   * The file name exposed on `File.name` (e.g. `"report.txt"`), required
+   * for an in-memory file (`content_base64`) and optional to override the
+   * name of a `path` upload.
+   */
+  name?: string | null;
+  /**
+   * Path to a file on the engine's machine (allowed only on an engine
+   * without accounts; refused on a Daemon with accounts or an Exposed
+   * Daemon, ADR 0056).
+   */
+  path?: string | null;
+  /**
+   * Handle of a file streamed into the Run's directory by `run.upload_file`
+   * (works through any engine: Attached, Daemon, Daemon with accounts or
+   * remote).
+   */
+  uploadId?: UploadId | null;
+}
+/**
  * What `file_write_failed` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -7838,27 +7915,6 @@ export interface SignerIdentity {
  * via the `definition` "InitScriptEnded".
  */
 export interface InitScriptEnded {}
-/**
- * One in-memory file passed to `locator.set_input_files` (ADR 0085).
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "InputFile".
- */
-export interface InputFile {
-  /**
-   * The file's bytes encoded in standard Base64 (RFC 4648).
-   */
-  contentBase64: string;
-  /**
-   * The MIME type exposed on `File.type` (e.g. `"text/plain"`); empty when
-   * absent.
-   */
-  mimeType?: string | null;
-  /**
-   * The file name exposed on `File.name` (e.g. `"report.txt"`).
-   */
-  name: string;
-}
 /**
  * The Operator policy approval state recorded for an installed Plugin.
  *
@@ -10432,6 +10488,27 @@ export interface RowsField {
    * What finds each row's element.
    */
   rows: FieldLocator;
+}
+/**
+ * What `page.file_chooser` reports: the page opened a file chooser dialog
+ * intercepted while a `page.on` listener watches `file_chooser` (ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageFileChooser".
+ */
+export interface PageFileChooser {
+  /**
+   * The file chooser handle ID, passed to `file_chooser.set_files`.
+   */
+  fileChooserId: FileChooserId;
+  /**
+   * Whether this file chooser accepts multiple files.
+   */
+  isMultiple: boolean;
+  /**
+   * The page that opened the file chooser.
+   */
+  pageId: PageId;
 }
 /**
  * What `page.load`, `page.dom_content_loaded`, `page.crash` and
@@ -14286,6 +14363,29 @@ export interface RunTraceResult {
   trace?: RunTrace | null;
 }
 /**
+ * What `run.upload_file` takes: the live Run, the file name exposed to the
+ * page, and optional MIME type.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunUploadFileParams".
+ */
+export interface RunUploadFileParams {
+  /**
+   * Optional MIME type for the file.
+   */
+  mimeType?: string | null;
+  /**
+   * The file name exposed on `File.name` (e.g. `"upload.txt"`): one safe
+   * file name with no path separators or traversal parts (ADR 0067).
+   */
+  name: string;
+  /**
+   * The live Run whose directory holds the uploaded file until the Run is
+   * discarded.
+   */
+  runId: RunId;
+}
+/**
  * What `sample.echo` repeats.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -16026,6 +16126,33 @@ export interface TraceStreamed {
    * The file's size in bytes.
    */
   size: number;
+}
+/**
+ * What `run.upload_file` answers once every chunk has been written to the
+ * Run's directory.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UploadedFile".
+ */
+export interface UploadedFile {
+  /**
+   * The file name kept for `File.name`.
+   */
+  name: string;
+  /**
+   * The SHA-256 of the uploaded bytes in lowercase hexadecimal.
+   */
+  sha256: string;
+  /**
+   * Total bytes written.
+   */
+  size: number;
+  /**
+   * Handle naming the staged file in the Run's directory, passed in
+   * `InputFile.upload_id` to `locator.set_input_files` or
+   * `file_chooser.set_files`.
+   */
+  uploadId: UploadId;
 }
 /**
  * What `usage.list` takes.

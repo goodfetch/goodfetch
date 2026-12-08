@@ -24,6 +24,18 @@ const REGISTER_CLOSED_ROOT: &str = "function(root) { \
     globalThis[key].set(this, root); \
 }";
 
+/// Clears an `<input type="file">` whose selection Chromium's
+/// `DOM.setFileInputFiles([])` may leave intact (treating `[]` as chooser
+/// cancel), firing `input` and `change` only if files were previously set.
+const CLEAR_FILE_INPUT: &str = "function() { \
+    const had = this.files && this.files.length > 0; \
+    this.value = ''; \
+    if (had) { \
+        this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); \
+        this.dispatchEvent(new Event('change', { bubbles: true })); \
+    } \
+}";
+
 /// A child frame (same-origin iframe or cross-origin OOPIF) reachable by the
 /// guard, along with the parent `(session, frame_id)` chain needed to translate
 /// frame-local viewport coordinates into main-page viewport coordinates.
@@ -278,6 +290,158 @@ impl CdpPage {
             )
             .await
             .map(drop)
+    }
+
+    /// Takes the `<input type="file">` element stashed by `check.js` in the
+    /// guard's isolated world `context` on `session` (or the page's main
+    /// session when `None`), sets its files through `DOM.setFileInputFiles`,
+    /// and releases the temporary remote object handle (ADRs 0056 and 0085).
+    ///
+    /// Returns `Ok(true)` once `DOM.setFileInputFiles` succeeded, or
+    /// `Ok(false)` when the execution context or stashed element went away so
+    /// the guard loop should retry.
+    pub(crate) async fn set_guard_file_input_files(
+        &self,
+        session: Option<&TargetSession>,
+        context: i64,
+        files: &[String],
+        call: &Call,
+    ) -> Result<bool, CallError> {
+        const TAKE_FILE_INPUT: &str = "(() => { \
+            const k = Symbol.for('goodfetch.guard.fileInput'); \
+            const el = globalThis[k]; \
+            delete globalThis[k]; \
+            return el; \
+        })()";
+        let eval = self
+            .page
+            .command_target(
+                session,
+                &runtime::EvaluateParams {
+                    expression: TAKE_FILE_INPUT.to_owned(),
+                    object_group: None,
+                    include_command_line_api: None,
+                    silent: Some(true),
+                    context_id: Some(context),
+                    return_by_value: Some(false),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: Some(false),
+                    throw_on_side_effect: None,
+                    timeout: None,
+                    disable_breaks: None,
+                    repl_mode: None,
+                    allow_unsafe_eval_blocked_by_csp: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await;
+        let eval = match eval {
+            Ok(eval) => eval,
+            Err(goodfetch_cdp::Failure::Refused {
+                refusal: goodfetch_cdp::Refusal::ContextGone,
+                ..
+            }) => return Ok(false),
+            Err(failure) => return Err(self.page.raised(call, &failure).await),
+        };
+        let Some(object_id) = eval.result.object_id else {
+            return Ok(false);
+        };
+        let params = dom::SetFileInputFilesParams {
+            files: files.to_vec(),
+            node_id: None,
+            backend_node_id: None,
+            object_id: Some(object_id.clone()),
+        };
+        let set_result = match session {
+            Some(target) => self.page.command_for_on(target, &params, call).await,
+            None => self.page.command_for(&params, call).await,
+        };
+        if set_result.is_ok() && files.is_empty() {
+            self.clear_file_input_object(session, &object_id).await;
+        }
+        let _ = self
+            .page
+            .command_target(
+                session,
+                &runtime::ReleaseObjectParams {
+                    object_id: object_id.clone(),
+                },
+            )
+            .await;
+        set_result.map(|_| true)
+    }
+
+    async fn clear_file_input_object(&self, session: Option<&TargetSession>, object_id: &str) {
+        let _ = self
+            .page
+            .command_target(
+                session,
+                &runtime::CallFunctionOnParams {
+                    function_declaration: CLEAR_FILE_INPUT.to_owned(),
+                    object_id: Some(object_id.to_owned()),
+                    arguments: None,
+                    silent: Some(true),
+                    return_by_value: Some(true),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: Some(false),
+                    execution_context_id: None,
+                    object_group: None,
+                    throw_on_side_effect: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await;
+    }
+
+    /// Sets `files` on the `<input type="file">` identified by
+    /// `backend_node_id` on `session` (or the page's main session when `None`)
+    /// through `DOM.setFileInputFiles`, answering a `Page.fileChooserOpened`
+    /// event (ADRs 0056 and 0085).
+    pub(crate) async fn set_file_input_files_by_backend_node(
+        &self,
+        session: Option<&TargetSession>,
+        backend_node_id: i64,
+        files: &[String],
+        call: &Call,
+    ) -> Result<(), CallError> {
+        let params = dom::SetFileInputFilesParams {
+            files: files.to_vec(),
+            node_id: None,
+            backend_node_id: Some(backend_node_id),
+            object_id: None,
+        };
+        let set_result = match session {
+            Some(target) => self.page.command_for_on(target, &params, call).await,
+            None => self.page.command_for(&params, call).await,
+        };
+        if set_result.is_ok() && files.is_empty() {
+            let resolved = self
+                .page
+                .command_target(
+                    session,
+                    &dom::ResolveNodeParams {
+                        node_id: None,
+                        backend_node_id: Some(backend_node_id),
+                        object_group: None,
+                        execution_context_id: None,
+                    },
+                )
+                .await
+                .ok()
+                .and_then(|resolved| resolved.object.object_id);
+            if let Some(object_id) = resolved {
+                self.clear_file_input_object(session, &object_id).await;
+                let _ = self
+                    .page
+                    .command_target(session, &runtime::ReleaseObjectParams { object_id })
+                    .await;
+            }
+        }
+        set_result.map(drop)
     }
 }
 

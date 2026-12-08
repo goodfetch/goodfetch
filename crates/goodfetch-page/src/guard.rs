@@ -44,7 +44,7 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::runs::{PauseWatcher, Progress, RunSendWindow};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::actions::{InputFile, SelectOption};
+use goodfetch_protocol::page::actions::SelectOption;
 use goodfetch_protocol::page::input::MouseButton;
 use goodfetch_protocol::page::waits::{Count, ElementState};
 use goodfetch_protocol::page::{
@@ -151,8 +151,10 @@ pub(crate) enum Action {
     SelectOption(Vec<SelectOption>),
     /// Selects the text of its target (or its `<label>`'s control).
     SelectText,
-    /// Sets files on an `<input type="file">`.
-    SetInputFiles(Vec<InputFile>),
+    /// Sets files (already staged inside the Run's directory) on an
+    /// `<input type="file">` through `DOM.setFileInputFiles` (ADRs 0056 and
+    /// 0085).
+    SetInputFiles(Vec<String>),
     /// Focuses its target once attached and unique.
     Focus,
     /// Blurs its target once attached and unique.
@@ -244,7 +246,6 @@ impl Action {
             Self::Scroll
                 | Self::SelectOption(_)
                 | Self::SelectText
-                | Self::SetInputFiles(_)
                 | Self::Focus
                 | Self::Blur
                 | Self::ScrollIntoViewIfNeeded
@@ -680,8 +681,8 @@ async fn attempt(
                 Action::SelectOption(options) => Some(options.as_slice()),
                 _ => None,
             },
-            files: match &request.action {
-                Action::SetInputFiles(files) => Some(files.as_slice()),
+            file_count: match &request.action {
+                Action::SetInputFiles(files) => Some(files.len()),
                 _ => None,
             },
         };
@@ -738,6 +739,24 @@ async fn attempt(
                 return Err(target_unsupported(request.operation, accepts, found));
             }
             Seen::Done => return Ok(Acted::default()),
+            Seen::FileInputReady => {
+                let Action::SetInputFiles(files) = &request.action else {
+                    return Err(mismatched(&seen));
+                };
+                if budget.remaining().is_zero() {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                }
+                request.sent.mark(request.operation).await?;
+                let Some(set) = budget
+                    .run_before_deadline(turn.set_file_input_files(files))
+                    .await
+                else {
+                    return Err(deadline_error(&request, last, budget.spent()));
+                };
+                if set? {
+                    return Ok(Acted::default());
+                }
+            }
             Seen::Selected { values } => {
                 return Ok(Acted {
                     selected_values: values,
@@ -1667,6 +1686,7 @@ pub(crate) async fn wait(
             | Seen::Focused { .. }
             | Seen::Scrolled
             | Seen::Done
+            | Seen::FileInputReady
             | Seen::Selected { .. }
             | Seen::Unsupported { .. }
             | Seen::Answer { .. }
@@ -2179,6 +2199,7 @@ fn at_deadline(asked: Asked<'_>, last: Seen, elapsed: Duration) -> CallError {
         | Seen::Focused { .. }
         | Seen::Scrolled
         | Seen::Done
+        | Seen::FileInputReady
         | Seen::Selected { .. }
         | Seen::Unsupported { .. }
         | Seen::Ready { .. }

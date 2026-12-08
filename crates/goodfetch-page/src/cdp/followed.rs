@@ -69,6 +69,11 @@ pub(crate) enum FollowedEvent {
     },
     /// The page started a download (`Page.downloadWillBegin`, ADR 0143).
     DownloadWillBegin,
+    /// The page opened a file chooser dialog (`Page.fileChooserOpened`, ADR 0085).
+    FileChooserOpened {
+        multiple: bool,
+        backend_node_id: Option<i64>,
+    },
 }
 
 impl FollowedEvent {
@@ -145,6 +150,11 @@ impl FollowedEvent {
             Some(Self::Loaded)
         } else if let Some(called) = event.read::<runtime::ConsoleAPICalledEvent>() {
             Some(Self::ConsoleCalled(ConsoleCalled(called)))
+        } else if let Some(chooser) = event.read::<page::FileChooserOpenedEvent>() {
+            Some(Self::FileChooserOpened {
+                multiple: matches!(chooser.mode, page::FileChooserOpenedMode::SelectMultiple),
+                backend_node_id: chooser.backend_node_id,
+            })
         } else {
             event
                 .read::<runtime::ExceptionThrownEvent>()
@@ -337,14 +347,18 @@ impl FrameNavigated {
 /// once.
 pub(crate) struct FollowedEvents {
     events: Subscription,
-    /// Whether they are an out-of-process frame's, whose network, console
-    /// and uncaught exceptions alone are followed.
+    /// Whether they are an out-of-process frame's, whose network, console,
+    /// uncaught exceptions, and file choosers alone are followed.
     frame: bool,
 }
 
-/// The events of the `Runtime` domain a frame's own console and uncaught
-/// exceptions come as.
-const FRAME_RUNTIME: [&str; 2] = ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"];
+/// The non-`Network` events of an out-of-process frame that `page_events`
+/// follows: its console, uncaught exceptions, and file choosers.
+const FRAME_EVENTS: [&str; 3] = [
+    "Runtime.consoleAPICalled",
+    "Runtime.exceptionThrown",
+    "Page.fileChooserOpened",
+];
 
 impl FollowedEvents {
     /// The next event followed; `None` once the page's target, or the
@@ -355,7 +369,7 @@ impl FollowedEvents {
     /// Dropping the future loses no event.
     pub(crate) async fn next(&mut self) -> Option<FollowedEvent> {
         while let Some(event) = self.events.next().await {
-            if self.frame && !event.in_domain("Network") && !event.is_any(&FRAME_RUNTIME) {
+            if self.frame && !event.in_domain("Network") && !event.is_any(&FRAME_EVENTS) {
                 continue;
             }
             if let Some(followed) = FollowedEvent::of(&event) {
@@ -382,7 +396,8 @@ impl CdpPage {
     }
 
     /// The events its events follow of the page's out-of-process frame on
-    /// `session`, from now: its network, console and uncaught exceptions.
+    /// `session`, from now: its network, console, uncaught exceptions, and
+    /// file choosers.
     pub(crate) fn frame_events(&self, session: &TargetSession) -> FollowedEvents {
         FollowedEvents {
             events: self.page.events_on(session),
@@ -459,6 +474,72 @@ impl CdpPage {
             .await
             .map(drop)
             .map_err(NotTaken)
+    }
+
+    /// Enables or disables file chooser dialog interception on the page,
+    /// bounded by the opening-command deadline (ADR 0085).
+    pub(crate) async fn intercept_file_chooser_opening(
+        &self,
+        enabled: bool,
+    ) -> Result<(), CallError> {
+        self.page
+            .opening_command(&page::SetInterceptFileChooserDialogParams {
+                enabled,
+                cancel: None,
+            })
+            .await
+            .map(drop)
+    }
+
+    /// Enables or disables file chooser dialog interception on the
+    /// out-of-process frame on `session`, bounded by the opening-command
+    /// deadline (ADR 0085).
+    pub(crate) async fn intercept_frame_file_chooser_opening(
+        &self,
+        session: &TargetSession,
+        enabled: bool,
+    ) -> Result<(), CallError> {
+        self.page
+            .opening_command_on(
+                session,
+                &page::SetInterceptFileChooserDialogParams {
+                    enabled,
+                    cancel: None,
+                },
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Enables or disables file chooser dialog interception on an attaching
+    /// out-of-process frame on `session` (ADR 0085).
+    pub(crate) async fn intercept_frame_file_chooser(
+        &self,
+        session: &TargetSession,
+        enabled: bool,
+    ) -> Result<(), NotTaken> {
+        self.page
+            .command_on(
+                session,
+                &page::SetInterceptFileChooserDialogParams {
+                    enabled,
+                    cancel: None,
+                },
+            )
+            .await
+            .map(drop)
+            .map_err(NotTaken)
+    }
+
+    /// Disables file chooser dialog interception on the page at release
+    /// (ADR 0143).
+    pub(crate) async fn stop_file_chooser(&self) -> Result<(), NotTaken> {
+        self.taken(&page::SetInterceptFileChooserDialogParams {
+            enabled: false,
+            cancel: None,
+        })
+        .await
+        .map(drop)
     }
 
     /// Has the page's out-of-process frame on `session` report its

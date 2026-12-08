@@ -4286,6 +4286,10 @@ entries = ["download.save_as"]
 reason = "Issue 3288 adds `saveAs` to a download kept with the Run."
 
 [[unreached]]
+entries = ["file_chooser.set_files", "run.upload_file"]
+reason = "File chooser handle replies and streamed upload helpers are not generated on a handle; area 11 SDK helpers wrap `run.upload_file` and `file_chooser.set_files` (issue 3287)."
+
+[[unreached]]
 entries = ["page.body"]
 reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
 

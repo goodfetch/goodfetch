@@ -4673,6 +4673,17 @@
       ]
     },
     {
+      "id": "event:page.file_chooser",
+      "kind": "event",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "event:page.load",
       "kind": "event",
       "area": 5,
@@ -6195,6 +6206,17 @@
       ]
     },
     {
+      "id": "operation:file_chooser.set_files",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:group.init",
       "kind": "operation",
       "area": 3,
@@ -7660,6 +7682,17 @@
       "id": "operation:run.trace",
       "kind": "operation",
       "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:run.upload_file",
+      "kind": "operation",
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [

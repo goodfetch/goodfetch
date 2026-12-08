@@ -579,7 +579,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 179] = [
+    const COLLIE: [&str; 181] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -691,6 +691,8 @@ mod tests {
         "page.lend",
         "cdp_endpoint.close",
         "run.borrow",
+        "run.upload_file",
+        "file_chooser.set_files",
         "identity.list",
         "identity.import",
         "identity.delete",

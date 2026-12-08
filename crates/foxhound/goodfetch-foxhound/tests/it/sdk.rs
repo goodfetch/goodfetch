@@ -30,6 +30,7 @@ mod headers;
 mod hooks;
 mod label_declaration;
 mod limits;
+mod link_patterns;
 mod live_seeds;
 mod logging;
 mod notebooks_and_forks;

@@ -360,7 +360,10 @@ async fn check_story_1088_refusals(
         .set(fetch::TIER, fetch::Tier::Http)
         .set(run_state::DURABILITY, run_state::Durability::Full)
         .set(crawl_settings::handler::CONCURRENCY, 1)
-        .set(crawl_settings::scope::INCLUDE, vec![format!("{origin}/**")]);
+        .set(
+            crawl_settings::scope::INCLUDE,
+            vec![format!("{origin}/**").into()],
+        );
 
     let run_id = RunId::parse("j005-story-1088").unwrap();
     let second_entered = Arc::new(Notify::new());
@@ -473,7 +476,7 @@ async fn check_story_1088_refusals(
         .run_id(&run_id)
         .settings(scoped.set(
             crawl_settings::scope::INCLUDE,
-            vec!["https://other.test/**".to_owned()],
+            vec!["https://other.test/**".into()],
         ))
         .await
         .unwrap_err();

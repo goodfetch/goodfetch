@@ -126,6 +126,22 @@ fn cancelled_by_client() -> CallError {
     )
 }
 
+/// Applies the Connection-closing error when a cooperatively cancelled call
+/// settled with `call_cancelled` while its Connection was closing.
+fn resolve_settled_cancel(
+    answered: Result<crate::composition::Answered, CallError>,
+    token: &tokio_util::sync::CancellationToken,
+    closing: Option<&crate::composition::Closing>,
+) -> Result<crate::composition::Answered, CallError> {
+    if token.is_cancelled()
+        && matches!(&answered, Err(error) if error.code() == CALL_CANCELLED.name)
+        && let Some(close_error) = closing.and_then(crate::composition::Closing::error)
+    {
+        return Err(close_error);
+    }
+    answered
+}
+
 /// The line of a failure, the one conversion of an error for the wire, its
 /// names spelled in `form`, the Connection's (ADR 0099).
 fn failure_line(id: Option<RequestId>, error: &CallError, form: Form) -> Vec<u8> {

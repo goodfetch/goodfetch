@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::foxhound::dataset::DatasetDeclaration;
-use crate::foxhound::frontier::Seed;
+use crate::foxhound::frontier::{LinkPattern, Seed};
 use crate::page::read::PageField;
 
 /// A code-free crawl's named fields, by name, in the order its start
@@ -176,14 +176,15 @@ pub struct FollowRule {
     /// The Label of the requests it enqueues, one the declaration declares.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub label: String,
-    /// URL patterns of which a link must match one when there are any.
+    /// URL patterns (`LinkPattern`) of which a link must match one when there
+    /// are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub include: Vec<String>,
-    /// URL patterns a link must match none of.
+    pub include: Vec<LinkPattern>,
+    /// URL patterns (`LinkPattern`) a link must match none of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub exclude: Vec<String>,
+    pub exclude: Vec<LinkPattern>,
     /// At most this many links of a page are added; none for no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]

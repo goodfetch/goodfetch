@@ -496,6 +496,10 @@ impl Module {
                 };
                 arms.extend(self.arms(alternative, &named, setting)?);
             }
+            if is_link_pattern_schema(schema) {
+                self.imports.insert(("re", "Pattern"));
+                arms.insert(1, Arm::Type("Pattern[str]".to_owned()));
+            }
             return Ok(arms);
         }
         let types: Vec<&str> = match object.get("type") {
@@ -639,6 +643,18 @@ fn literal(value: &Value) -> Arm {
         Value::Bool(false) => Arm::Literal("False".to_owned()),
         other => Arm::Literal(other.to_string()),
     }
+}
+
+/// Whether `schema` is the JSON Schema of a `LinkPattern` or `KeptResponseUrl`
+/// (a glob string or a tagged `UrlMatcher`), which Python callers may also
+/// pass as a `re.Pattern[str]` translated to the engine's syntax (ADRs 0081
+/// and 0120).
+fn is_link_pattern_schema(schema: &Value) -> bool {
+    let link = (goodfetch_protocol::foxhound::frontier::LINK_PATTERN_SHAPE.schema)();
+    let kept = (goodfetch_protocol::foxhound::fetch::KEPT_RESPONSE_URL_SHAPE.schema)();
+    let same_any_of =
+        |other: &Value| schema.get("anyOf").is_some() && schema.get("anyOf") == other.get("anyOf");
+    same_any_of(&link) || same_any_of(&kept)
 }
 
 #[cfg(test)]

@@ -151,8 +151,21 @@ fn a_crawl_follows_only_the_links_its_scope_strategy_reaches(
     &["added", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope"],
     &["scope.test"],
 )]
+#[case::include_regex(
+    json!({ "include": [
+        { "kind": "regex", "pattern": "/about$" },
+        { "kind": "regex", "pattern": "/offsite$" },
+    ] }),
+    &["added", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope"],
+    &["scope.test"],
+)]
 #[case::exclude(
     json!({ "exclude": ["**/about"] }),
+    &["out_of_scope", "added", "out_of_scope", "added", "out_of_scope", "out_of_scope"],
+    &["scope.test", "www.scope.test"],
+)]
+#[case::exclude_regex(
+    json!({ "exclude": [{ "kind": "regex", "pattern": "/about$" }] }),
     &["out_of_scope", "added", "out_of_scope", "added", "out_of_scope", "out_of_scope"],
     &["scope.test", "www.scope.test"],
 )]
@@ -255,6 +268,51 @@ fn a_scope_pattern_the_engine_cannot_match_fails_the_start() {
             &json!("nested_braces"),
             false
         )
+    );
+}
+
+/// A regex `crawl.scope.include` or `crawl.scope.exclude` pattern the engine
+/// cannot match fails the start with `pattern_unsupported`, naming the
+/// construct, before the Run begins.
+///
+/// Covers: story:6-225, setting:crawl.scope.include, setting:crawl.scope.exclude, error:pattern_unsupported
+#[rstest]
+#[case::look_around_regex_include(
+    json!({ "include": [{ "kind": "regex", "pattern": "/shop(?=/)"}] }),
+    "look_around",
+)]
+#[case::backreference_regex_exclude(
+    json!({ "exclude": [{ "kind": "regex", "pattern": r"/(a)\1" }] }),
+    "backreference",
+)]
+fn a_regex_scope_pattern_the_engine_cannot_match_fails_the_start(
+    #[case] scope: Value,
+    #[case] construct: &str,
+) {
+    let env = TestEnv::new();
+    let mut engine = attached(&env);
+
+    let answer = engine.call(
+        "start",
+        "crawl.start",
+        &json!({
+            "labels": { "page": {} },
+            "run_id": "unmatched",
+            "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+            "settings": { "crawl": { "scope": scope } },
+        }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let begun = HomeLayout::of(env.home()).run_folder("unmatched").exists();
+    assert_eq!(
+        (
+            &answer["error"]["data"]["code"],
+            &answer["error"]["data"]["construct"],
+            begun
+        ),
+        (&json!("pattern_unsupported"), &json!(construct), false)
     );
 }
 

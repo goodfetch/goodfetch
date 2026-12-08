@@ -32,6 +32,7 @@ const SETTING_VALUE_TYPES: &[(&str, &str)] = &[
     ("DatasetSettings", "datasets"),
     ("DeliveredAs", "sinks"),
     ("OnSinkFailure", "crawl.on_sink_failure"),
+    ("PathBudget", "crawl.path_budgets"),
     ("SchemaContract", "sinks"),
     ("SinkBatch", "sinks"),
     ("SinkEmbedding", "sinks"),

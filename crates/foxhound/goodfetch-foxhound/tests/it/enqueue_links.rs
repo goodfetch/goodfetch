@@ -570,3 +570,106 @@ fn composed_locators_refuse_on_forced_http_tier_instead_of_dropping_steps() {
         )
     );
 }
+
+/// `crawl_request.enqueue_links` accepts regular expressions in `include` and
+/// `exclude`, admitting and refusing the same URLs as equivalent globs on the
+/// Proving ground, and fails the call with `pattern_unsupported` naming the
+/// construct when a pattern uses look-around or a back-reference (#3707).
+///
+/// Covers: operation:crawl_request.enqueue_links, error:pattern_unsupported
+#[test]
+fn enqueue_links_include_and_exclude_accept_regex_and_refuse_unsupported_constructs() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let seeds = [json!({ "url": proving_ground.url("links.test", "/answers/"), "label": "index" })];
+
+    let run_with = |run_id: &str, filter: Value| {
+        let mut engine = crate::site::engine_on(&env, &proving_ground);
+        let mut answered = Value::Null;
+        let report = crawl_declaring(
+            &mut engine,
+            run_id,
+            &seeds,
+            &json!({ "index": {}, "page": {} }),
+            &served(&proving_ground, &["links.test"]),
+            &mut |inside: &mut Inside<'_>, handle: &Value| {
+                if handle["crawl_request"]["label"] == "index" {
+                    answered = enqueue_links(inside, handle, "ul.links a", &filter);
+                }
+                json!({ "result": {} })
+            },
+        );
+        assert!(engine.finished());
+        assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
+        answered
+    };
+
+    let glob_answered = run_with(
+        "enqueue-glob",
+        json!({
+            "label": "page",
+            "include": ["**/answers/*"],
+            "exclude": ["**/answers/2"],
+        }),
+    );
+    let regex_answered = run_with(
+        "enqueue-regex",
+        json!({
+            "label": "page",
+            "include": [{ "kind": "regex", "pattern": r"/answers/\d+" }],
+            "exclude": [{ "kind": "regex", "pattern": r"/answers/2$" }],
+        }),
+    );
+    assert_eq!(regex_answered, glob_answered);
+    let added_urls: Vec<&str> = regex_answered["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "added")
+        .filter_map(|entry| entry["url"].as_str())
+        .collect();
+    assert_eq!(
+        added_urls,
+        vec![
+            proving_ground.url("links.test", "/answers/1"),
+            proving_ground.url("links.test", "/answers/3"),
+        ]
+    );
+
+    // Unsupported look-around and back-reference fail the enqueue_links call
+    // with `pattern_unsupported` naming the construct.
+    let mut engine = crate::site::engine_on(&env, &proving_ground);
+    let mut refusals = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "enqueue-bad-regex",
+        &seeds,
+        &json!({ "index": {}, "page": {} }),
+        &served(&proving_ground, &["links.test"]),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            for (field, pattern) in [
+                ("include", r"/answers/(?=\d+)"),
+                ("exclude", r"/answers/(\d)\1"),
+            ] {
+                let mut params = on_page(handle, "ul.links a");
+                params["label"] = json!("page");
+                params[field] = json!([{ "kind": "regex", "pattern": pattern }]);
+                let reply = inside.call("crawl_request.enqueue_links", &params);
+                refusals.push((
+                    reply["error"]["data"]["code"].clone(),
+                    reply["error"]["data"]["construct"].clone(),
+                ));
+            }
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+    assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
+    assert_eq!(
+        refusals,
+        vec![
+            (json!("pattern_unsupported"), json!("look_around")),
+            (json!("pattern_unsupported"), json!("backreference")),
+        ]
+    );
+}

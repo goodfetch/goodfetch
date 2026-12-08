@@ -107,10 +107,11 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
     assert profile_summary == snapshot(
         {
             "crawl": {
-                "count": 60,
+                "count": 62,
                 "tools": [
                     "crawl_start",
                     "identity_list",
+                    "locator_aria_snapshot",
                     "locator_blur",
                     "locator_check",
                     "locator_clear",
@@ -132,6 +133,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_set_input_files",
                     "locator_tap",
                     "locator_uncheck",
+                    "page_aria_snapshot",
                     "page_close",
                     "page_content",
                     "page_formats",
@@ -170,7 +172,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 155811,
+                "wire_bytes": 162359,
             },
             "data": {
                 "count": 10,
@@ -189,9 +191,10 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                 "wire_bytes": 19638,
             },
             "browser": {
-                "count": 52,
+                "count": 54,
                 "tools": [
                     "identity_list",
+                    "locator_aria_snapshot",
                     "locator_blur",
                     "locator_check",
                     "locator_clear",
@@ -213,6 +216,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_set_input_files",
                     "locator_tap",
                     "locator_uncheck",
+                    "page_aria_snapshot",
                     "page_close",
                     "page_content",
                     "page_formats",
@@ -244,12 +248,13 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 128992,
+                "wire_bytes": 134976,
             },
             "agent": {
-                "count": 52,
+                "count": 54,
                 "tools": [
                     "identity_list",
+                    "locator_aria_snapshot",
                     "locator_blur",
                     "locator_check",
                     "locator_clear",
@@ -271,6 +276,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_set_input_files",
                     "locator_tap",
                     "locator_uncheck",
+                    "page_aria_snapshot",
                     "page_close",
                     "page_content",
                     "page_formats",
@@ -302,7 +308,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "session_new_page",
                     "session_pages",
                 ],
-                "wire_bytes": 128992,
+                "wire_bytes": 134976,
             },
             "run": {
                 "count": 22,
@@ -334,7 +340,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 125,
+                "count": 127,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -370,6 +376,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "key_value_store_get_bytes",
                     "key_value_store_set",
                     "key_value_store_set_bytes",
+                    "locator_aria_snapshot",
                     "locator_blur",
                     "locator_check",
                     "locator_clear",
@@ -393,6 +400,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "locator_uncheck",
                     "needs_you_dismiss",
                     "needs_you_list",
+                    "page_aria_snapshot",
                     "page_close",
                     "page_content",
                     "page_formats",
@@ -462,7 +470,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 234248,
+                "wire_bytes": 240796,
             },
         }
     )

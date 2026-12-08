@@ -18,11 +18,13 @@ use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::webhook_signing::{
     EndpointId, Received, Signer, SigningKey, Verifier, VerifyingKey,
 };
+use goodfetch_notification::api::ApiUnusable;
 use goodfetch_notification::driver::Channel;
 use goodfetch_notification::failure::Failure;
 use goodfetch_notification::message::{EventId, Message};
 use goodfetch_notification::webhook::{Payload, Webhook};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::egress::EgressRule;
 use goodfetch_protocol::notifications::NotificationEvent;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::schedule::ScheduleId;
@@ -429,37 +431,64 @@ fn a_closed_port_is_unreachable() {
 }
 
 /// A receiver on a private address under `egress.no_private_endpoints` is
-/// refused before any request, `rejected` and not retried.
+/// refused at construction before any ledger claim or request (ADR 0017).
 /// Covers: story:11-269, setting:egress.no_private_endpoints
 #[test]
 fn a_private_receiver_refused_by_the_policy_is_rejected() {
     let (server, delivered) = receiver(204, &[], 0);
-    let runtime = runtime();
-    let channel = webhook(
-        &server.url("/hooks"),
+    let clock = Clock::system();
+    let refused = Webhook::new(
+        "ops",
+        Url::parse(&server.url("/hooks")).unwrap(),
         signer(&[V1_SECRET], None),
         Payload::Full,
-        &settings(json!({ "egress": { "no_private_endpoints": true } })),
-        Clock::system(),
-    );
-
-    let failure = runtime.block_on(channel.send(&message())).unwrap_err();
+        NotificationEndpoint::of(
+            &settings(json!({ "egress": { "no_private_endpoints": true } })),
+            clock,
+            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        ),
+        clock,
+    )
+    .unwrap_err();
 
     assert_eq!(
-        (
-            summary(&channel.map_failure(failure)),
-            delivered.lock().unwrap().len()
-        ),
-        (("rejected", false, None), 0)
+        (refused, delivered.lock().unwrap().len()),
+        (ApiUnusable::Refused(EgressRule::PrivateAddress), 0)
     );
+}
+
+/// Non-HTTP(S) webhook URLs (`file://`, `wss://`, `ftp://`) are refused at
+/// construction before any ledger claim or connection.
+/// Covers: story:11-269, setting:notifications.channels
+#[rstest]
+#[case::file("file:///tmp/x")]
+#[case::wss("wss://hooks.example.com/hook")]
+#[case::ftp("ftp://hooks.example.com/hook")]
+fn non_http_webhook_urls_are_refused_at_construction(#[case] raw_url: &str) {
+    let clock = Clock::system();
+    let refused = Webhook::new(
+        "ops",
+        Url::parse(raw_url).unwrap(),
+        signer(&[V1_SECRET], None),
+        Payload::Full,
+        NotificationEndpoint::of(
+            &settings(json!({})),
+            clock,
+            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        ),
+        clock,
+    )
+    .unwrap_err();
+
+    assert_eq!(refused, ApiUnusable::Url);
 }
 
 /// Firecrawl CVE-2025-57818 (SSRF through a tenant webhook URL reaching cloud
 /// metadata or an internal network): under `egress.no_private_endpoints = true`
 /// both cloud metadata (`169.254.169.254`) and an intranet/loopback webhook
-/// receiver are refused before any connection (`rejected`, not retried) with
-/// zero requests delivered, while the same local receiver succeeds with the
-/// policy off (positive control; ADR 0017, ADR 0067; ticket 650).
+/// receiver are refused at construction before any ledger claim or connection
+/// with zero requests delivered, while the same local receiver succeeds with
+/// the policy off (positive control; ADR 0017, ADR 0067; ticket 650).
 ///
 /// Adding a new webhook-egress bypass regression test: add a named test in this
 /// file citing its advisory and declaring `Covers: story:4-92` paired with a
@@ -473,28 +502,32 @@ fn cve_2025_57818_a_webhook_url_to_metadata_or_an_intranet_is_refused_under_no_p
     let runtime = runtime();
     let no_private = settings(json!({ "egress": { "no_private_endpoints": true } }));
     let local_allowed = settings(json!({}));
+    let clock = Clock::system();
+    let no_private_endpoint = NotificationEndpoint::of(
+        &no_private,
+        clock,
+        TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+    );
 
-    let metadata_channel = webhook(
-        "http://169.254.169.254/latest/meta-data/",
+    let metadata_refused = Webhook::new(
+        "ops",
+        Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
         signer(&[V1_SECRET], None),
         Payload::Full,
-        &no_private,
-        Clock::system(),
-    );
-    let metadata_failure = runtime
-        .block_on(metadata_channel.send(&message()))
-        .unwrap_err();
+        no_private_endpoint.clone(),
+        clock,
+    )
+    .unwrap_err();
 
-    let intranet_channel = webhook(
-        &server.url("/hooks"),
+    let intranet_refused = Webhook::new(
+        "ops",
+        Url::parse(&server.url("/hooks")).unwrap(),
         signer(&[V1_SECRET], None),
         Payload::Full,
-        &no_private,
-        Clock::system(),
-    );
-    let intranet_failure = runtime
-        .block_on(intranet_channel.send(&message()))
-        .unwrap_err();
+        no_private_endpoint,
+        clock,
+    )
+    .unwrap_err();
     let received_while_blocked = delivered.lock().unwrap().len();
 
     let control_channel = webhook(
@@ -502,21 +535,21 @@ fn cve_2025_57818_a_webhook_url_to_metadata_or_an_intranet_is_refused_under_no_p
         signer(&[V1_SECRET], None),
         Payload::Full,
         &local_allowed,
-        Clock::system(),
+        clock,
     );
     let control_sent = runtime.block_on(control_channel.send(&message()));
 
     assert_eq!(
         (
-            summary(&metadata_channel.map_failure(metadata_failure)),
-            summary(&intranet_channel.map_failure(intranet_failure)),
+            metadata_refused,
+            intranet_refused,
             received_while_blocked,
             control_sent.is_ok(),
             delivered.lock().unwrap().len(),
         ),
         (
-            ("rejected", false, None),
-            ("rejected", false, None),
+            ApiUnusable::Refused(EgressRule::PrivateAddress),
+            ApiUnusable::Refused(EgressRule::PrivateAddress),
             0,
             true,
             1,

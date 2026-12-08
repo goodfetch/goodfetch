@@ -699,3 +699,23 @@ reason = "`Locator` inherits hand-written locator chaining constructors and comb
 [[announced]]
 entry = "typescript @goodfetch/foxhound Page"
 reason = "`Page` inherits hand-written semantic locator constructors (`getBy*`) from `PageLocators` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated SitemapRule"
+reason = "`SitemapRule.pattern` widens from `string` to `LinkPattern` (`string | UrlMatcher`) so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types SitemapRule"
+reason = "`SitemapRule.pattern` widens from `string` to `LinkPattern` (`string | UrlMatcher`) so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound EnqueueLinksOptions"
+reason = "`EnqueueLinksOptions.include` and `.exclude` widen from `readonly string[]` to `readonly LinkPattern[]` so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated CrawlRequestEnqueueLinksParams"
+reason = "`CrawlRequestEnqueueLinksParams.include` and `.exclude` widen from `string[]` to `LinkPattern[]` so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated SitemapRule"
+reason = "`SitemapRule.pattern` widens from `string` to `LinkPattern` (`string | UrlMatcher`) so crawl link patterns accept regular expressions beside globs (ADR 0120, issue 3707)."

@@ -22,7 +22,7 @@ use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri};
 use url::Url;
 
-use crate::api::PARTY_TEXT_LIMIT;
+use crate::api::{self, ApiUnusable, PARTY_TEXT_LIMIT};
 use crate::driver::Channel;
 use crate::failure::{ChannelText, Failure};
 use crate::message::Message;
@@ -45,12 +45,6 @@ pub struct Webhook {
     endpoint: NotificationEndpoint,
     clock: Clock,
 }
-
-/// Why a URL cannot be a webhook's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a webhook's URL names a host, such as `https://hooks.example.com/goodfetch`")]
-#[non_exhaustive]
-pub struct UrlUnusable;
 
 /// Why a delivery got no success from the receiver.
 #[derive(Debug)]
@@ -78,7 +72,10 @@ impl Webhook {
     ///
     /// # Errors
     ///
-    /// [`UrlUnusable`] when `url` names no host.
+    /// [`ApiUnusable::Url`] when `url` is not an `http` or `https` URL with a
+    /// host and valid HTTP URI, and [`ApiUnusable::Refused`] when the egress
+    /// policy refuses the endpoint (ADR 0017), so the configuration fails
+    /// before any delivery or ledger claim.
     pub fn new(
         name: impl Into<String>,
         url: Url,
@@ -86,11 +83,9 @@ impl Webhook {
         payload: Payload,
         endpoint: NotificationEndpoint,
         clock: Clock,
-    ) -> Result<Self, UrlUnusable> {
-        if url.host_str().is_none_or(str::is_empty) {
-            return Err(UrlUnusable);
-        }
-        let uri = Uri::try_from(url.as_str()).map_err(|_| UrlUnusable)?;
+    ) -> Result<Self, ApiUnusable> {
+        api::usable_host(&url, &endpoint)?;
+        let uri = Uri::try_from(url.as_str()).map_err(|_| ApiUnusable::Url)?;
         Ok(Self {
             name: name.into(),
             url,

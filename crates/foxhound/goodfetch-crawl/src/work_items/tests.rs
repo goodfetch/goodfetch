@@ -380,7 +380,7 @@ fn sitemap_read() -> SitemapRead {
         let seed = SitemapSeed {
             sitemap: "https://shop.test/sitemap.xml".to_owned(),
             rules: vec![SitemapRule {
-                pattern: "https://shop.test/**".to_owned(),
+                pattern: "https://shop.test/**".into(),
                 label: "page".to_owned(),
             }],
         };

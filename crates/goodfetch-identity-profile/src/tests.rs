@@ -130,3 +130,21 @@ fn a_firefox_refresh_rewrites_its_release_tokens() {
     assert!(refreshed.user_agent.ends_with(" Firefox/150.0"));
     assert_eq!(refreshed.version.major(), 150);
 }
+
+#[test]
+fn refresh_chromium_user_agent_rewrites_chrome_and_edge_tokens() {
+    assert_eq!(
+        crate::refresh_chromium_user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+            156,
+        ),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
+    );
+    assert_eq!(
+        crate::refresh_chromium_user_agent(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            156,
+        ),
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+    );
+}

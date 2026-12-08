@@ -12,7 +12,7 @@ use std::sync::Arc;
 use goodfetch_collie_client::Error;
 use goodfetch_protocol::foxhound::frontier::{
     CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, Enqueued, EnqueuedLinks, HttpBody,
-    HttpMethod, MatchedLink, PAYLOAD_INVALID, PayloadInvalidDetails, PayloadIssue,
+    HttpMethod, LinkPattern, MatchedLink, PAYLOAD_INVALID, PayloadInvalidDetails, PayloadIssue,
 };
 use goodfetch_protocol::page::Locator;
 use serde::Serialize;
@@ -219,23 +219,24 @@ impl EnqueueLinks {
         }
     }
 
-    /// The links, each matching one of `patterns`, globs as
-    /// `crawl.scope.include`'s, which only narrow the crawl's scope.
+    /// The links, each matching one of `patterns` ([`LinkPattern`], globs or
+    /// regular expressions as `crawl.scope.include`'s), which only narrow the
+    /// crawl's scope.
     pub fn include<I>(self, patterns: I) -> Self
     where
         I: IntoIterator,
-        I::Item: Into<String>,
+        I::Item: Into<LinkPattern>,
     {
         let patterns = patterns.into_iter().map(Into::into).collect();
         self.with(|params| params.include = patterns)
     }
 
-    /// The links, each matching none of `patterns`, besides the crawl's
-    /// scope.
+    /// The links, each matching none of `patterns` ([`LinkPattern`]), besides
+    /// the crawl's scope.
     pub fn exclude<I>(self, patterns: I) -> Self
     where
         I: IntoIterator,
-        I::Item: Into<String>,
+        I::Item: Into<LinkPattern>,
     {
         let patterns = patterns.into_iter().map(Into::into).collect();
         self.with(|params| params.exclude = patterns)

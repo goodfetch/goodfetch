@@ -65,7 +65,7 @@ fn a_crawl_sets_collies_run_keys_beside_foxhounds() {
         .set(
             crawl::PATH_BUDGETS,
             vec![PathBudget {
-                pattern: "/shop?*".to_owned(),
+                pattern: "/shop?*".into(),
                 max_requests: 50,
             }],
         )

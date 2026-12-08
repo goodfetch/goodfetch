@@ -26,6 +26,8 @@ agent = 30000
 ai = 30000
 model = 30000
 human_pause = 30000
+challenge_wait = 30000
+challenge = 30000
 handler = 30000
 dataset_query = 30000
 
@@ -184,7 +186,7 @@ client_certificates = { "example.test" = { certificate = "client.pem", key = "en
 accept_invalid_certs = { "example.test" = "example" }
 
 [settings.notifications]
-channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { region = "eu-west-1" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { region = "eu-west-1", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
+channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { access_key_id = "env:SES_ACCESS_KEY_ID", endpoint = "https://email.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SES_SECRET_ACCESS_KEY", session_token = "env:SES_SESSION_TOKEN" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { access_key_id = "env:SNS_ACCESS_KEY_ID", endpoint = "https://sns.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SNS_SECRET_ACCESS_KEY", session_token = "env:SNS_SESSION_TOKEN", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
 
 [settings.live_view]
 hiding = "auto"
@@ -387,6 +389,7 @@ max_error_score = 4
 growth = "on_demand"
 session_concurrency = 4
 affinity = "host"
+sources = [{ kind = "saved_identity", name = "example" }]
 
 [settings.webhook]
 signing = true
@@ -663,6 +666,8 @@ agent = 30000
 ai = 30000
 model = 30000
 human_pause = 30000
+challenge_wait = 30000
+challenge = 30000
 handler = 30000
 dataset_query = 30000
 
@@ -821,7 +826,7 @@ client_certificates = { "example.test" = { certificate = "client.pem", key = "en
 accept_invalid_certs = { "example.test" = "example" }
 
 [lock.notifications]
-channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { region = "eu-west-1" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { region = "eu-west-1", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
+channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { access_key_id = "env:SES_ACCESS_KEY_ID", endpoint = "https://email.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SES_SECRET_ACCESS_KEY", session_token = "env:SES_SESSION_TOKEN" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { access_key_id = "env:SNS_ACCESS_KEY_ID", endpoint = "https://sns.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SNS_SECRET_ACCESS_KEY", session_token = "env:SNS_SESSION_TOKEN", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
 
 [lock.live_view]
 hiding = "auto"
@@ -1024,6 +1029,7 @@ max_error_score = 4
 growth = "on_demand"
 session_concurrency = 4
 affinity = "host"
+sources = [{ kind = "saved_identity", name = "example" }]
 
 [lock.webhook]
 signing = true
@@ -1293,6 +1299,8 @@ agent = 30000
 ai = 30000
 model = 30000
 human_pause = 30000
+challenge_wait = 30000
+challenge = 30000
 handler = 30000
 dataset_query = 30000
 
@@ -1537,6 +1545,9 @@ client_certificates = { "example.test" = { certificate = "client.pem", key = "en
 
 [group_member.member-a.session]
 source = { kind = "saved_identity", name = "example" }
+
+[group_member.member-a.session.pool]
+sources = [{ kind = "saved_identity", name = "example" }]
 
 [managed]
 install_limits = [{ usage_kind = "paid_solves", currency = "USD", period = { every = "month", time_zone = "UTC" }, amount = 20000000 }]

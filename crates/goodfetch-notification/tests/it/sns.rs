@@ -186,6 +186,12 @@ fn a_long_title_is_one_line_under_100_characters() {
 #[case::spaced_topic("arn:aws:sns:eu-west-1:123456789012:run events", "eu-west-1", HTTP_ENDPOINT, json!({}), ApiUnusable::Topic)]
 #[case::bare_fifo("arn:aws:sns:eu-west-1:123456789012:.fifo", "eu-west-1", HTTP_ENDPOINT, json!({}), ApiUnusable::Topic)]
 #[case::ftp_endpoint(TOPIC, "eu-west-1", "ftp://127.0.0.1:9/", json!({}), ApiUnusable::Url)]
+#[case::file_endpoint(TOPIC, "eu-west-1", "file:///tmp/x", json!({}), ApiUnusable::Url)]
+#[case::wss_endpoint(TOPIC, "eu-west-1", "wss://wss-sns.example.com:443", json!({}), ApiUnusable::Url)]
+#[case::plain_http_remote(TOPIC, "eu-west-1", "http://remote-sns.example.com:8080/", json!({}), ApiUnusable::Url)]
+#[case::query_injection(TOPIC, "eu-west-1", "https://sns.eu-west-1.amazonaws.com/?Action=DeleteTopic", json!({}), ApiUnusable::Url)]
+#[case::embedded_creds(TOPIC, "eu-west-1", "https://user:pass@sns.eu-west-1.amazonaws.com/", json!({}), ApiUnusable::Url)]
+#[case::fragment(TOPIC, "eu-west-1", "https://sns.eu-west-1.amazonaws.com/#frag", json!({}), ApiUnusable::Url)]
 #[case::private_endpoint(TOPIC, "eu-west-1", HTTP_ENDPOINT, json!({ "egress": { "no_private_endpoints": true } }), ApiUnusable::Refused(EgressRule::PrivateAddress))]
 fn an_unusable_channel_fails_the_configuration(
     #[case] topic: &str,
@@ -207,6 +213,27 @@ fn an_unusable_channel_fails_the_configuration(
     .unwrap_err();
 
     assert_eq!(unusable, expected);
+}
+
+/// An SNS endpoint exceeding `MAX_AWS_ENDPOINT_LEN` / `http::uri::MAX_LEN` is
+/// refused at construction so `aws_signing` can never panic.
+/// Covers: setting:notifications.channels
+#[test]
+fn an_overlong_sns_endpoint_fails_the_configuration() {
+    let clock = Clock::system();
+    let overlong = format!("https://127.0.0.1:9/{}", "a".repeat(66_000));
+    let unusable = Sns::new(
+        "ops",
+        TOPIC,
+        "eu-west-1",
+        Some(Url::parse(&overlong).unwrap()),
+        credentials("AKIDEXAMPLE", SECRET),
+        endpoint(&settings(json!({}), json!({})), clock),
+        clock,
+    )
+    .unwrap_err();
+
+    assert_eq!(unusable, ApiUnusable::Url);
 }
 
 /// The SNS translation table: each answer the driver knows, by the error

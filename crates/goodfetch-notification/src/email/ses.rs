@@ -10,12 +10,12 @@ use goodfetch_engine::aws_signing::{self, Credentials, Scope, Unsignable};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use hyper::body::Bytes;
-use hyper::{HeaderMap, StatusCode};
+use hyper::{HeaderMap, StatusCode, Uri};
 use serde_json::{Value, json};
 use url::Url;
 
 use super::Address;
-use crate::api::{self, ApiFailure, Known, Table};
+use crate::api::{self, ApiFailure, ApiUnusable, Known, Table};
 use crate::failure::Failure;
 
 /// The path of SES v2's `SendEmail`.
@@ -42,12 +42,6 @@ pub struct Ses {
     endpoint: NotificationEndpoint,
 }
 
-/// Why a text is no AWS region the channel sends through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("an SES region is lower-case letters, digits and `-`, such as `eu-west-1`")]
-#[non_exhaustive]
-pub struct RegionUnusable;
-
 /// Why SES did not take the message.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -66,23 +60,33 @@ impl Ses {
     ///
     /// # Errors
     ///
-    /// [`RegionUnusable`] when `region` is empty or holds anything but
-    /// lower-case letters, digits and `-`.
+    /// [`ApiUnusable::Region`] when `region` is empty or holds anything but
+    /// lower-case letters, digits and `-`, [`ApiUnusable::Url`] when
+    /// `endpoint_url` is not a valid `https:` URL (or plain `http:` on
+    /// loopback) without credentials, query or fragment and a valid HTTP URI,
+    /// and [`ApiUnusable::Refused`] when the egress policy refuses the
+    /// endpoint (ADR 0017), so the configuration fails before any delivery or
+    /// AWS signing.
     pub fn new(
         region: &str,
         endpoint_url: Option<Url>,
         credentials: Credentials,
         endpoint: NotificationEndpoint,
-    ) -> Result<Self, RegionUnusable> {
+    ) -> Result<Self, ApiUnusable> {
         if !api::is_aws_region(region) {
-            return Err(RegionUnusable);
+            return Err(ApiUnusable::Region);
         }
         let base = match endpoint_url {
-            Some(url) => url,
+            Some(url) => {
+                api::check_aws_endpoint_url(&url)?;
+                url
+            }
             None => Url::parse(&format!("https://email.{region}.amazonaws.com"))
-                .map_err(|_| RegionUnusable)?,
+                .map_err(|_| ApiUnusable::Region)?,
         };
-        let url = base.join(SEND_EMAIL_PATH).map_err(|_| RegionUnusable)?;
+        let url = base.join(SEND_EMAIL_PATH).map_err(|_| ApiUnusable::Url)?;
+        Uri::try_from(url.as_str()).map_err(|_| ApiUnusable::Url)?;
+        api::usable_host(&url, &endpoint)?;
         Ok(Self {
             region: region.to_owned(),
             url,

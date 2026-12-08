@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::catalog::{Authority, Entries, ProtocolVersion, Setting, ValueKind};
 use crate::page::SessionId;
 use crate::page::proxy::{PROXY_KINDS, ProxyKind};
+use crate::settings::session_source::SESSION_SOURCE_SHAPE;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -257,6 +258,21 @@ fn ten_minutes() -> Value {
     Value::from(600_000_u64)
 }
 
+/// `session.pool.sources` (ADRs 0006 and 0056; spec #581).
+pub const SESSION_POOL_SOURCES: Setting = Setting {
+    name: "session.pool.sources",
+    description: "Ordered list of Session sources (ADR 0056's tagged union, such as Saved identities) a crawl's Session pool rotates across: each newly opened browser Session draws from the next source in turn. Unset (`null`) or empty, the pool uses the scope's `session.source`. Set only where `session.source` may be set, never by a Recipe or a Plugin.",
+    kind: ValueKind::List(&ValueKind::Shape(&SESSION_SOURCE_SHAPE)),
+    default: null,
+    clearable: true,
+    authority: Authority::NotByRecipe,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `escalation.proxy_kinds` (ADR 0021; spec #600).
 pub const ESCALATION_PROXY_KINDS: Setting = Setting {
     name: "escalation.proxy_kinds",
@@ -304,6 +320,7 @@ pub const ENTRIES: Entries = Entries {
         SESSION_POOL_GROWTH,
         SESSION_POOL_SESSION_CONCURRENCY,
         SESSION_POOL_AFFINITY,
+        SESSION_POOL_SOURCES,
         ESCALATION_PROXY_KINDS,
         ESCALATION_TRIAL_INTERVAL,
     ],

@@ -1,0 +1,38 @@
+#:schema ./journey.schema.json
+id = "J-169"
+title = "An unattended program meets a Challenge and gets challenge_unsolved at once, then a person completes one in the Live view"
+goal = """
+An unattended program sets `session.recovery.human_pause: false` and meets a \
+Challenge on the Proving ground that no earlier ladder step clears. The call \
+MUST raise typed `challenge_unsolved` at once with `steps` listing no Human \
+pause while the Session stays open for later navigations; and when a human \
+channel is configured and `session.recovery.human_pause` is on, the pause \
+MUST appear in "Needs you" with step `challenge` so a person can complete the \
+Challenge in the Live view and have the Page check declare it passed (ADRs \
+0006, 0035, 0063, 0092 and 0102; spec #599, ticket #1067)."""
+area = 8
+product = "collie"
+status = "active"
+covers = [
+  "story:8-72",
+  "story:8-73",
+  "story:8-74",
+]
+
+[proving_ground]
+seed = 169
+
+[surfaces]
+sdk-rust = "M3"
+sdk-typescript = "M3"
+sdk-python = "M3"
+
+[[steps]]
+text = "Start an unattended Run with `session.recovery.human_pause: false`, navigate to a Proving ground Challenge that no earlier step clears, and verify `challenge_unsolved` is raised at once with no Human pause step while the Session stays open"
+
+[[steps]]
+text = "With a human channel configured and `session.recovery.human_pause` on, complete a Challenge interactively in the Live view during a Human pause and answer Done"
+manual = "Interactive Live view inspection and completion of a Challenge during a Human pause requires a person."
+
+[[expect]]
+text = "The unattended Challenge raises typed `challenge_unsolved` at once with `steps` showing no `human_pause`, and the Session remains open for the next navigation"

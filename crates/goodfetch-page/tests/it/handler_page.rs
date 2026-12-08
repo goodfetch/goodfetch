@@ -404,12 +404,33 @@ pub(crate) fn with_handler_page_on(
     handler_page(gate, |_| settings, Some(start), test);
 }
 
+/// As [`with_handler_page`], with an explicit [`BlockClassifier`] so tests
+/// can exercise the Challenge ladder on a handler page.
+pub(crate) fn with_handler_page_and_blocks(
+    gate: &RecordingGate,
+    blocks: Arc<dyn BlockClassifier>,
+    settings: Map<String, Value>,
+    test: impl AsyncFnOnce(&mut Program),
+) {
+    handler_page_with_blocks(gate, blocks, |_| settings, None, test);
+}
+
+fn handler_page(
+    gate: &RecordingGate,
+    settings_of: impl FnOnce(&ProvingGround) -> Map<String, Value>,
+    start: Option<SystemTime>,
+    test: impl AsyncFnOnce(&mut Program),
+) {
+    handler_page_with_blocks(gate, Arc::new(NoBlocks), settings_of, start, test);
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the tests build their own runtime with real time, since a real browser answers in real time (ADR 0060)"
 )]
-fn handler_page(
+fn handler_page_with_blocks(
     gate: &RecordingGate,
+    blocks: Arc<dyn BlockClassifier>,
     settings_of: impl FnOnce(&ProvingGround) -> Map<String, Value>,
     start: Option<SystemTime>,
     test: impl AsyncFnOnce(&mut Program),
@@ -423,7 +444,7 @@ fn handler_page(
         .with(goodfetch_page::contribution_with(
             (pins(), Launcher::Executable),
             gate.clone(),
-            Arc::new(NoBlocks),
+            blocks,
         ));
     let identity = Identity {
         product: Product::Collie,

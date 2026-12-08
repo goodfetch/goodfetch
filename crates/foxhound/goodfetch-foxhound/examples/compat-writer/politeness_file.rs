@@ -154,6 +154,11 @@ fn proxy_refusal(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
          VALUES ('proxy http://proxy.test:3128 corpus', 1, 1767603610300, 1767603610000)",
         [],
     )?;
+    file.execute(
+        "INSERT INTO cdp_provider_limits (key, ceiling, ceiling_changed_at) \
+         VALUES ('cdp_provider cloud-browser.test:443', 1, 1767603610300)",
+        [],
+    )?;
     Ok(())
 }
 

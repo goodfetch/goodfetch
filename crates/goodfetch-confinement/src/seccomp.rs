@@ -365,7 +365,14 @@ const BASELINE: &[Rule] = &[
     allow("uname", Call::Uname),
     allow("sysinfo", Call::Sysinfo),
     allow("getrusage", Call::Getrusage),
-    allow("prlimit64", Call::Prlimit64),
+    // Only the calling process (pid 0): Landlock does not scope `prlimit64`,
+    // so an unconditional allow would let a confined Plugin without a PID
+    // namespace alter rlimits of other processes owned by the same user.
+    allow_when(
+        "prlimit64.self",
+        Call::Prlimit64,
+        Condition::Equals { arg: 0, value: 0 },
+    ),
     allow("capget", Call::Capget),
     allow("prctl", Call::Prctl),
     allow("arch_prctl", Call::ArchPrctl),
@@ -443,6 +450,11 @@ const REFUSED: &[Rule] = &[
             arg: 0,
             value: AF_UNIX,
         },
+    ),
+    refuse_when(
+        "prlimit64.other",
+        Call::Prlimit64,
+        Condition::Differs { arg: 0, value: 0 },
     ),
 ];
 

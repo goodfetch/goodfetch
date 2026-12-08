@@ -20,11 +20,13 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::settings::{Layers, Policy, Resolved, Values, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_notification::api::ApiUnusable;
 use goodfetch_notification::driver::Channel;
 use goodfetch_notification::email::{Address, Email, Login, Provider, Ses, Smtp};
 use goodfetch_notification::failure::Failure;
 use goodfetch_notification::message::{EventId, Message};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::egress::EgressRule;
 use goodfetch_protocol::notifications::{NotificationEvent, SmtpSecurity};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::schedule::ScheduleId;
@@ -39,7 +41,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _,
 use url::Url;
 
 /// The name the SMTP receiver's certificate is for, mapped to loopback.
-const HOST: &str = "mail.test";
+pub(crate) const HOST: &str = "mail.test";
 
 /// When the reported event happened.
 const OCCURRED_AT: u64 = 1_764_000_000;
@@ -163,7 +165,7 @@ pub(crate) fn summary(failure: &Failure) -> (&'static str, bool, Option<Duration
 
 /// How the receiver secures its connections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Security {
+pub(crate) enum Security {
     /// TLS from the first byte.
     Tls,
     /// A plain connection that offers `STARTTLS`.
@@ -187,12 +189,19 @@ enum Step {
 
 /// The receiver's replies: its scripted ones, else a success.
 #[derive(Clone, Debug)]
-struct Script {
+pub(crate) struct Script {
     security: Security,
     replies: Vec<(Step, &'static str)>,
 }
 
 impl Script {
+    /// A receiver using `security` that answers every step with success.
+    pub(crate) fn ok(security: Security) -> Self {
+        Self {
+            security,
+            replies: Vec::new(),
+        }
+    }
     /// The text scripted for `step`, else a success's.
     fn scripted(&self, step: Step) -> &'static str {
         let scripted = self
@@ -230,24 +239,28 @@ impl Script {
 
 /// What the receiver got: each command line, and the message's lines.
 #[derive(Clone, Debug, Default)]
-struct Seen {
-    connections: usize,
-    commands: Vec<String>,
-    data: String,
+pub(crate) struct Seen {
+    pub(crate) connections: usize,
+    pub(crate) commands: Vec<String>,
+    pub(crate) data: String,
 }
 
 /// The receiver: its port, its authority's file, and what it got.
-struct Receiver {
-    port: u16,
-    authority: std::path::PathBuf,
-    seen: Arc<Mutex<Seen>>,
+pub(crate) struct Receiver {
+    pub(crate) port: u16,
+    pub(crate) authority: std::path::PathBuf,
+    pub(crate) seen: Arc<Mutex<Seen>>,
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "the stand-in mail server, outside the engine, runs its accept loop on the test's runtime and writes its authority before any engine runs (ADR 0062)"
 )]
-fn receiver(runtime: &tokio::runtime::Runtime, env: &TestEnv, script: Script) -> Receiver {
+pub(crate) fn receiver(
+    runtime: &tokio::runtime::Runtime,
+    env: &TestEnv,
+    script: Script,
+) -> Receiver {
     let authority_key = rcgen::KeyPair::generate().unwrap();
     let mut authority_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     authority_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -922,49 +935,78 @@ fn a_hostile_title_stays_one_subject() {
     );
 }
 
-/// An SES endpoint nobody listens on is `unreachable` and retried; one on
-/// a private address under `egress.no_private_endpoints` is refused before
-/// any request, `rejected` and not retried.
-/// Covers: setting:notifications.channels, setting:egress.no_private_endpoints
-#[rstest]
-#[case::closed_port("closed", ("unreachable", true, None))]
-#[case::private_endpoint("private", ("rejected", false, None))]
-fn an_unreached_ses_maps_to_its_failure(
-    #[case] reach: &str,
-    #[case] expected: (&str, bool, Option<Duration>),
-) {
-    let (server, posted) = stand_in(200, &[], "{}");
+/// An SES endpoint nobody listens on is `unreachable` and retried.
+/// Covers: setting:notifications.channels
+#[test]
+fn an_unreached_ses_maps_to_its_failure() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (base, policy) = if reach == "closed" {
-        (
-            format!("http://{}", closed.local_addr().unwrap()),
-            json!({}),
-        )
-    } else {
-        (
-            server.base_url(),
-            json!({ "egress": { "no_private_endpoints": true } }),
-        )
-    };
+    let base = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
     let runtime = runtime();
     let clock = Clock::system();
     let channel = ses_at(
         &base,
         credentials("AKIDEXAMPLE", SES_SECRET),
-        &settings(policy, json!({})),
+        &settings(json!({}), json!({})),
         clock,
     );
 
     let failure = runtime.block_on(channel.send(&message())).unwrap_err();
 
     assert_eq!(
-        (
-            summary(&channel.map_failure(failure)),
-            posted.lock().unwrap().len()
-        ),
-        (expected, 0)
+        summary(&channel.map_failure(failure)),
+        ("unreachable", true, None)
     );
+}
+
+/// An SES channel with an unusable region, disallowed endpoint scheme/host,
+/// embedded credentials, query/fragment, overlong URI, or an endpoint refused
+/// by `egress.no_private_endpoints` fails at construction before any ledger
+/// claim or AWS signing (ADR 0017).
+/// Covers: setting:notifications.channels, setting:egress.no_private_endpoints
+#[rstest]
+#[case::empty_region("", "http://127.0.0.1:9/", json!({}), ApiUnusable::Region)]
+#[case::file_endpoint("eu-west-1", "file:///tmp/x", json!({}), ApiUnusable::Url)]
+#[case::wss_endpoint("eu-west-1", "wss://wss-ses.example.com:443", json!({}), ApiUnusable::Url)]
+#[case::plain_http_remote("eu-west-1", "http://remote-ses.example.com:8080", json!({}), ApiUnusable::Url)]
+#[case::query_injection("eu-west-1", "https://email.eu-west-1.amazonaws.com/?Action=Inject", json!({}), ApiUnusable::Url)]
+#[case::embedded_creds("eu-west-1", "https://user:pass@email.eu-west-1.amazonaws.com/", json!({}), ApiUnusable::Url)]
+#[case::fragment("eu-west-1", "https://email.eu-west-1.amazonaws.com/#frag", json!({}), ApiUnusable::Url)]
+#[case::private_endpoint("eu-west-1", "http://127.0.0.1:9/", json!({ "egress": { "no_private_endpoints": true } }), ApiUnusable::Refused(EgressRule::PrivateAddress))]
+fn an_unusable_ses_channel_fails_at_construction(
+    #[case] region: &str,
+    #[case] endpoint_url: &str,
+    #[case] policy: Value,
+    #[case] expected: ApiUnusable,
+) {
+    let clock = Clock::system();
+    let unusable = Ses::new(
+        region,
+        Some(Url::parse(endpoint_url).unwrap()),
+        credentials("AKIDEXAMPLE", SES_SECRET),
+        endpoint(&settings(policy, json!({})), clock),
+    )
+    .unwrap_err();
+
+    assert_eq!(unusable, expected);
+}
+
+/// An SES endpoint exceeding `MAX_AWS_ENDPOINT_LEN` / `http::uri::MAX_LEN` is
+/// refused at construction so `aws_signing` can never panic.
+/// Covers: setting:notifications.channels
+#[test]
+fn an_overlong_ses_endpoint_fails_at_construction() {
+    let clock = Clock::system();
+    let overlong = format!("https://127.0.0.1:9/{}", "a".repeat(66_000));
+    let unusable = Ses::new(
+        "eu-west-1",
+        Some(Url::parse(&overlong).unwrap()),
+        credentials("AKIDEXAMPLE", SES_SECRET),
+        endpoint(&settings(json!({}), json!({})), clock),
+    )
+    .unwrap_err();
+
+    assert_eq!(unusable, ApiUnusable::Url);
 }
 
 /// The SES translation table: each answer the driver knows, by the error

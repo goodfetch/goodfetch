@@ -70,6 +70,17 @@ pub trait BlockClassifier: Send + Sync {
         let _ = status;
         &[]
     }
+
+    /// Classifies a response whose document was replaced by a same-URL reload
+    /// before its DOM or response body could be read (such as an inline JS
+    /// clearance script calling `window.location.reload()`). Only the
+    /// Product's classifier knows which statuses correspond to its
+    /// interstitial Challenge rules; `goodfetch-page` never names rules or
+    /// status codes.
+    fn classify_self_reloaded(&self, response: &PageResponse, party: Party) -> Option<Block> {
+        let _ = (response, party);
+        None
+    }
 }
 
 /// The classifier of a composition that holds no Block classification

@@ -2174,6 +2174,42 @@
       ],
       "open": true
     },
+    "BlockCause2": {
+      "description": "Why a site refused a page (ADR 0035), on the wire as written: Collie's\ncauses, which Foxhound's `foxhound::block::BlockCause` adds `decoy` to.",
+      "oneOf": [
+        {
+          "const": "challenge",
+          "description": "A page that checks the browser before it lets it through.",
+          "type": "string"
+        },
+        {
+          "const": "captcha",
+          "description": "A page that asks a person to prove they are human.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limit",
+          "description": "The site refused because too many requests came too fast.",
+          "type": "string"
+        },
+        {
+          "const": "ip_block",
+          "description": "The site refused the address the request came from.",
+          "type": "string"
+        },
+        {
+          "const": "payment_required",
+          "description": "The site asked to be paid for the page (ADR 0045).",
+          "type": "string"
+        },
+        {
+          "const": "consent_required",
+          "description": "A wall that asks for consent before it shows the page (ADR 0048).",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
     "BlockedDetails": {
       "description": "What `blocked` details (ADRs 0092 and 0118), their cause Collie's\n`BlockCause`, or `Cause` as Foxhound reads them\n(`foxhound::block::BlockedDetails`).",
       "properties": {
@@ -4314,6 +4350,145 @@
       },
       "required": [
         "solver"
+      ],
+      "type": "object"
+    },
+    "ChallengeStep": {
+      "description": "One step of the Challenge ladder (ADR 0035; spec #599).",
+      "oneOf": [
+        {
+          "const": "filter_retry",
+          "description": "ADR 0047's one retry with Filter-list blocking off when lists touched\nthe challenged navigation.",
+          "type": "string"
+        },
+        {
+          "const": "timed_wait",
+          "description": "Timed wait for an invisible challenge to clear in the genuine browser\n(`timeout.challenge_wait`).",
+          "type": "string"
+        },
+        {
+          "const": "replace_session",
+          "description": "Replacement with a new `stealth` Session (Foxhound Session pools only).",
+          "type": "string"
+        },
+        {
+          "const": "challenge_solver",
+          "description": "Challenge solver adapter, Plugin or SDK handler (`challenge.solve`).",
+          "type": "string"
+        },
+        {
+          "const": "ask_model",
+          "description": "Vision-model solving step (`challenge.ai`).",
+          "type": "string"
+        },
+        {
+          "const": "human_pause",
+          "description": "Human pause waiting for a person to clear the challenge\n(`session.recovery.human_pause`).",
+          "type": "string"
+        }
+      ]
+    },
+    "ChallengeStepOutcome": {
+      "description": "How one step of the Challenge ladder ended (spec #599).",
+      "oneOf": [
+        {
+          "const": "passed",
+          "description": "The Page check declared the challenge passed.",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "The step did not run (disabled, absent, or not configured).",
+          "type": "string"
+        },
+        {
+          "const": "timed_out",
+          "description": "The step's deadline (`timeout.challenge_wait`, `timeout.challenge`, or\n`timeout.human_pause`) ran out before the challenge cleared.",
+          "type": "string"
+        },
+        {
+          "const": "not_cleared",
+          "description": "The step ran and ended without clearing the challenge.",
+          "type": "string"
+        },
+        {
+          "const": "service_failed",
+          "description": "A Challenge solver service failed; `reason` carries its failure variant.",
+          "type": "string"
+        },
+        {
+          "const": "needs_human_refused",
+          "description": "A solver asked for a Human pause, but the engine's re-check found the\nchallenged page had changed or was no longer challenged.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The call or its page closed under the ladder.",
+          "type": "string"
+        }
+      ]
+    },
+    "ChallengeStepRecord": {
+      "description": "One step recorded in `challenge_unsolved`'s `steps` detail (ADRs 0035 and\n0092; spec #599).",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/ChallengeStepOutcome",
+          "arrived_in": "0.1",
+          "description": "How it ended."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why it ended, was skipped, or failed.",
+          "type": "string"
+        },
+        "step": {
+          "$ref": "#/$defs/ChallengeStep",
+          "arrived_in": "0.1",
+          "description": "Which step of the Challenge ladder."
+        }
+      },
+      "required": [
+        "step",
+        "outcome",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ChallengeUnsolvedDetails": {
+      "description": "What `challenge_unsolved` details (ADRs 0035, 0038, 0079 and 0092;\nspec #599).",
+      "properties": {
+        "block_cause": {
+          "$ref": "#/$defs/BlockCause2",
+          "arrived_in": "0.1",
+          "description": "The Block cause (`challenge` or `captcha`)."
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "Its HTTP status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Each step tried by the Challenge ladder, with its outcome and why it\nended.",
+          "items": {
+            "$ref": "#/$defs/ChallengeStepRecord"
+          },
+          "type": "array"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL of the challenged document.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "block_cause",
+        "url",
+        "status"
       ],
       "type": "object"
     },
@@ -44811,6 +44986,16 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "challenge": {
+                    "description": "How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "challenge_wait": {
+                    "description": "How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
                   "close": {
                     "description": "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
                     "minimum": 0,
@@ -52678,6 +52863,16 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "challenge": {
+                    "description": "How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "challenge_wait": {
+                    "description": "How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
                   "close": {
                     "description": "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
                     "minimum": 0,
@@ -60123,6 +60318,16 @@
                   },
                   "ai": {
                     "description": "How long an AI verb may take from its call to its return, its model calls and a Repair included, before it fails with `deadline_exceeded`: 120 s.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "challenge": {
+                    "description": "How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "challenge_wait": {
+                    "description": "How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -68167,6 +68372,16 @@
                   },
                   "ai": {
                     "description": "How long an AI verb may take from its call to its return, its model calls and a Repair included, before it fails with `deadline_exceeded`: 120 s.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "challenge": {
+                    "description": "How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "challenge_wait": {
+                    "description": "How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.",
                     "minimum": 0,
                     "type": "integer"
                   },

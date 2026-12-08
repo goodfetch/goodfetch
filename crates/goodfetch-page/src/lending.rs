@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cdp::driver::{PageDriver, RawCdpTarget};
 use crate::errors::Call;
-use crate::sessions::OpenPage;
+use crate::sessions::{LendTeardownGuard, OpenPage};
 use crate::trace;
 
 /// The maximum WebSocket frame / message size for a lent CDP connection
@@ -176,40 +176,67 @@ pub fn fuzz_lent_cdp_frame(data: &[u8]) {
     let _ = classify_command(method, session_id, &params, "ctx-fuzz", true);
 }
 
-/// An active lending WebSocket endpoint bound to one page.
-pub(crate) struct LendEndpoint {
-    /// The WebSocket URL (`ws://127.0.0.1:<port>/devtools/browser/<id>`).
-    pub(crate) url: String,
-    /// The headers carrying the per-attach token.
-    pub(crate) headers: BTreeMap<String, String>,
-    /// Cancelling this stops the listener and disconnects any active library.
+/// Cloneable handle to stop a lending endpoint and wait for its detach cleanup
+/// and Identity profile re-apply to finish (ADR 0089; #921).
+#[derive(Clone)]
+pub(crate) struct LendHandle {
     shutdown: CancellationToken,
-    /// Becomes `true` once the endpoint's CDP cleanup and listener drop have
-    /// completed (or the accept loop exited before any connection).
-    cleanup_done: watch::Receiver<bool>,
+    close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>>,
+    done: watch::Receiver<bool>,
 }
 
-impl LendEndpoint {
-    /// Stops the lending listener and disconnects any active library.
-    pub(crate) fn shutdown(&self) {
+impl LendHandle {
+    /// Stops the lending listener, disconnects any active library, and waits
+    /// until detach cleanup, state/fingerprint re-apply, and Provenance finish.
+    pub(crate) async fn close_and_wait(&self, reason: AttachCutReason) {
+        {
+            let mut slot = self.close_reason.lock();
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+        }
         self.shutdown.cancel();
+        let mut done = self.done.clone();
+        if *done.borrow() {
+            return;
+        }
+        let _ = done.wait_for(|finished| *finished).await;
     }
 
     /// Token cancelled when this lend ends.
     pub(crate) fn cancelled(&self) -> CancellationToken {
         self.shutdown.clone()
     }
+}
 
-    /// Waits until CDP teardown and listener revocation have finished.
-    pub(crate) async fn wait_cleanup_done(&self) {
-        let mut rx = self.cleanup_done.clone();
-        let _ = rx.wait_for(|done| *done).await;
+/// An active lending WebSocket endpoint bound to one page.
+pub(crate) struct LendEndpoint {
+    /// The WebSocket URL (`ws://127.0.0.1:<port>/devtools/browser/<id>`).
+    pub(crate) url: String,
+    /// The headers carrying the per-attach token.
+    pub(crate) headers: BTreeMap<String, String>,
+    handle: LendHandle,
+}
+
+impl LendEndpoint {
+    /// Returns a cloneable control handle for stopping and awaiting teardown.
+    pub(crate) fn handle(&self) -> LendHandle {
+        self.handle.clone()
+    }
+
+    /// Token cancelled when this lend ends.
+    pub(crate) fn cancelled(&self) -> CancellationToken {
+        self.handle.cancelled()
     }
 }
 
-/// Async callback awaited when a lending attach ends from the library/listener side.
-pub(crate) type OnLendEnd =
+/// Async callback invoked with the [`AttachCutReason`] once detach cleanup finishes.
+pub(crate) type DetachedCallback =
     Arc<dyn Fn(AttachCutReason) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Zero-argument async callback used for lend target lifecycle events.
+pub(crate) type AsyncCallback =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Parameters for starting a lending endpoint.
 pub(crate) struct LendStart {
@@ -222,15 +249,18 @@ pub(crate) struct LendStart {
     /// Live lease updates (initial remaining time, renewals, and termination)
     /// handed to this lending endpoint (ADR 0003).
     pub(crate) lease_signal: Option<watch::Receiver<AttachLeaseSignal>>,
-    /// Callback awaited once when the attach ends from the library/listener side
-    /// (with the [`AttachCutReason`]), after CDP cleanup finishes and before
-    /// the final `Browser.close` reply / WebSocket close completes.
-    pub(crate) on_end: OnLendEnd,
+    /// Callback awaited once after all client CDP sessions are detached,
+    /// library-created targets are closed, and the listener is revoked, before
+    /// `Browser.close` or `cdp_endpoint.close` returns (ADR 0089; #921).
+    pub(crate) on_detached: DetachedCallback,
+    /// Callback awaited immediately after a library explicitly detaches a CDP
+    /// session from the lent page target via `Target.detachFromTarget` so the
+    /// page never stays with cleared overrides while the WebSocket stays open.
+    pub(crate) on_target_detached: AsyncCallback,
     /// Callback awaited immediately after the library closes the lent page
     /// target itself via `Target.closeTarget` so the program's `Page` reports
     /// `closed` before the WebSocket reply returns (ADR 0089, spec #594 P9).
-    pub(crate) on_lent_target_closed:
-        Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    pub(crate) on_lent_target_closed: AsyncCallback,
 }
 
 /// Tracks a lease-bound attach's live termination signal and monotonic
@@ -390,11 +420,15 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
 
     let shutdown = CancellationToken::new();
     let task_shutdown = shutdown.clone();
-    let (cleanup_done_tx, cleanup_done) = watch::channel(false);
+    let close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>> =
+        Arc::new(crate::sync::Mutex::new(None));
+    let task_close_reason = Arc::clone(&close_reason);
+    let (done_tx, done_rx) = watch::channel(false);
     let page = params.page.clone();
     let page_id = params.page_id.clone();
     let shared_host = params.shared_host;
-    let on_end = Arc::clone(&params.on_end);
+    let on_detached = Arc::clone(&params.on_detached);
+    let on_target_detached = Arc::clone(&params.on_target_detached);
     let on_lent_target_closed = Arc::clone(&params.on_lent_target_closed);
     let mut lease_guard = LeaseGuard::new(
         page.clock,
@@ -501,6 +535,8 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                     shared_host,
                     &mut lease_guard,
                     task_shutdown.clone(),
+                    Arc::clone(&task_close_reason),
+                    Arc::clone(&on_target_detached),
                     Arc::clone(&on_lent_target_closed),
                 )
                 .await,
@@ -508,50 +544,67 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             break;
         }
         // Teardown ordering:
-        // (a) `serve_connection` already ran CDP cleanup and dropped `lent_targets_guard`.
-        // (b) Revoke the listener and signal `cleanup_done` BEFORE awaiting `on_end`,
-        //     so a concurrent `close_lend` waiting on `wait_cleanup_done()` proceeds
-        //     instead of deadlocking with `on_end`.
+        // (a) `serve_connection` already engaged `page.lend_teardown`, ran CDP
+        //     cleanup (`Runtime.disable`, `Target.detachFromTarget`,
+        //     `Target.closeTarget`), and dropped `lent_targets_guard`.
+        // (b) Revoke the listener immediately so the per-attach token can never
+        //     reconnect once the WebSocket closes.
         drop(listener);
-        let _ = cleanup_done_tx.send(true);
         if let Some(mut ended) = ended_connection {
-            // (c) Cancel `task_shutdown` and await `on_end` so `Session` transitions
-            //     `Lent -> Open` before the client observes `Browser.close` reply or WS close.
+            // (c) Cancel `task_shutdown` and await `on_detached` so Session state
+            //     and Fingerprint overrides re-apply, Provenance records the end,
+            //     and Session transitions `Lent -> Open` before the client sees
+            //     the `Browser.close` reply or WebSocket close (ADR 0089; #921).
             task_shutdown.cancel();
-            (on_end)(ended.reason).await;
+            (on_detached)(ended.reason).await;
+            drop(ended.teardown_guard.take());
             // (d) Now send the deferred `Browser.close` `{}` reply (if any), flush a
-            //     WebSocket Close frame, and drop the socket.
+            //     clean RFC 6455 WebSocket Close frame, and drop the socket.
             if let Some((id, session_id)) = ended.pending_close_reply.take() {
                 let _ =
                     send_ws_result(&mut ended.ws_tx, &id, session_id.as_deref(), json!({})).await;
             }
             let _ = ended.ws_tx.close().await;
             drop(ended);
-        } else if let Some(reason) = lease_ended_before_accept {
+        } else {
+            let _teardown_guard = page.lend_teardown.begin();
+            let reason = if let Some(lease_reason) = lease_ended_before_accept {
+                lease_reason
+            } else if let Some(lease_reason) = lease_guard.check_now().or_else(|| {
+                page.lease()
+                    .and_then(|l| l.check().err())
+                    .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
+            }) {
+                AttachCutReason::from(lease_reason)
+            } else {
+                task_close_reason.lock().unwrap_or(AttachCutReason::Closed)
+            };
             task_shutdown.cancel();
-            (on_end)(reason).await;
-        } else if !task_shutdown.is_cancelled() {
-            task_shutdown.cancel();
-            (on_end)(AttachCutReason::Closed).await;
+            (on_detached)(reason).await;
         }
+        let _ = done_tx.send(true);
     });
 
     Ok(LendEndpoint {
         url,
         headers,
-        shutdown,
-        cleanup_done,
+        handle: LendHandle {
+            shutdown,
+            close_reason,
+            done: done_rx,
+        },
     })
 }
 
 /// Deferred reply + WebSocket handles kept open across teardown so the client
-/// only observes `Browser.close` `{}` or WebSocket EOF after cleanup and
-/// `Session` `Lent -> Open` have completed.
+/// only observes `Browser.close` `{}` or WebSocket EOF after cleanup,
+/// Fingerprint re-apply, and `Session` `Lent -> Open` have completed.
 struct ConnectionEnded<S> {
     reason: AttachCutReason,
     pending_close_reply: Option<(Value, Option<String>)>,
     ws_tx: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     _ws_rx: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+    teardown_guard: Option<LendTeardownGuard>,
 }
 
 /// An event forwarded from an attached target session back to the WS loop.
@@ -564,6 +617,7 @@ struct SessionEventMsg {
 /// Serves one authenticated lending WebSocket connection until it closes,
 /// sends `Browser.close`, its lease expires, or `shutdown` cancels.
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single select loop multiplexing WebSocket commands, browser events, target events, lease fencing, and shutdown cleanup"
 )]
@@ -574,7 +628,9 @@ async fn serve_connection<S>(
     shared_host: bool,
     lease_guard: &mut LeaseGuard,
     shutdown: CancellationToken,
-    on_lent_target_closed: Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>>,
+    on_target_detached: AsyncCallback,
+    on_lent_target_closed: AsyncCallback,
 ) -> ConnectionEnded<S>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -595,12 +651,12 @@ where
     let mut runtime_enabled: BTreeSet<String> = BTreeSet::new();
     let mut discover_targets = false;
     let mut auto_attach_browser = false;
+    let mut pending_close_reply: Option<(Value, Option<String>)> = None;
 
     let mut browser_events = driver.subscribe_raw_cdp(RawCdpTarget::Browser);
     let (event_tx, mut event_rx) = mpsc::channel::<SessionEventMsg>(256);
     let connection_stop = shutdown.child_token();
 
-    let mut pending_close_reply: Option<(Value, Option<String>)> = None;
     let end_reason = loop {
         tokio::select! {
             biased;
@@ -613,7 +669,7 @@ where
                     let _ = send_ws_close(&mut ws_tx, reason).await;
                     break AttachCutReason::from(reason);
                 }
-                break AttachCutReason::Closed;
+                break close_reason.lock().unwrap_or(AttachCutReason::Closed);
             }
             reason = lease_guard.ended() => {
                 let _ = send_ws_close(&mut ws_tx, reason).await;
@@ -763,10 +819,12 @@ where
                         let decision = classify_command(method, session_id, &params, &ctx_id, shared_host);
                         match decision {
                             CommandDecision::EndAttach => {
-                                // Defer the `{}` reply until CDP cleanup, listener revocation,
-                                // and Session `Lent -> Open` complete.
-                                pending_close_reply =
-                                    Some((id, session_id.map(str::to_owned)));
+                                // Hold the `{}` reply until detach cleanup,
+                                // listener revocation, Identity profile
+                                // re-apply, and Session `Lent -> Open` finish
+                                // so the caller's very next action never races
+                                // re-apply (#921).
+                                pending_close_reply = Some((id, session_id.map(str::to_owned)));
                                 break AttachCutReason::BrowserClose;
                             }
                             CommandDecision::NoOp => {
@@ -828,6 +886,7 @@ where
                                     auto_attach_browser: &mut auto_attach_browser,
                                     event_tx: &event_tx,
                                     connection_stop: &connection_stop,
+                                    on_target_detached: &on_target_detached,
                                     on_lent_target_closed: &on_lent_target_closed,
                                 };
                                 if handle_target_command(
@@ -883,7 +942,10 @@ where
         }
     };
 
-    // Stop all per-session forwarders.
+    // Stop all per-session forwarders and engage the page's teardown gate so
+    // any concurrent or subsequent engine action waits until detach cleanup,
+    // Identity profile re-apply, and Provenance finish (ADR 0089; #921).
+    let teardown_guard = page.lend_teardown.begin();
     connection_stop.cancel();
 
     // Cleanup on attach end (ADR 0089 & #913):
@@ -933,6 +995,7 @@ where
         pending_close_reply,
         ws_tx,
         _ws_rx: ws_rx,
+        teardown_guard: Some(teardown_guard),
     }
 }
 
@@ -948,8 +1011,8 @@ struct TargetHandlerState<'a> {
     auto_attach_browser: &'a mut bool,
     event_tx: &'a mpsc::Sender<SessionEventMsg>,
     connection_stop: &'a CancellationToken,
-    on_lent_target_closed:
-        &'a Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+    on_target_detached: &'a AsyncCallback,
+    on_lent_target_closed: &'a AsyncCallback,
 }
 
 #[expect(
@@ -1186,9 +1249,25 @@ where
                 )
                 .await;
             }
-            state.client_sessions.remove(sid);
+            let detached_lent = state
+                .client_sessions
+                .remove(sid)
+                .is_some_and(|tid| tid == state.lent_target_id);
             state.runtime_enabled.remove(sid);
-            forward_raw(driver, ws_tx, id, session_id, method, params).await
+            let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
+            match driver
+                .send_raw_cdp(target, method.to_owned(), params, &call)
+                .await
+            {
+                Ok(result) => {
+                    if detached_lent {
+                        let _guard = page.lend_teardown.begin();
+                        (state.on_target_detached)().await;
+                    }
+                    send_ws_result(ws_tx, id, session_id, result).await
+                }
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+            }
         }
         "Target.closeTarget" | "Target.activateTarget" => {
             let Some(tid) = params.get("targetId").and_then(Value::as_str) else {

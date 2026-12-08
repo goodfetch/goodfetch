@@ -144,6 +144,7 @@ pub(crate) mod blocked;
 mod blocking_off;
 mod borrow;
 mod cdp_session;
+mod challenge_ladder;
 mod clean_up;
 mod discovery;
 mod hooks;
@@ -178,6 +179,19 @@ struct DetectedNavigation {
     block: Option<crate::blocks::Block>,
     consent_observed: ConsentObserved,
     read: recovery::NavigationRead,
+}
+
+/// Failure outcome from [`Pages::judge_unjudged_once`].
+enum UnjudgedOutcome {
+    /// A Challenge or Captcha that enters the Challenge ladder.
+    Challenge {
+        initial: Box<challenge_ladder::ChallengeInitial>,
+        requested: String,
+    },
+    /// A Page check failure (`logged_out`) that enters lost-login recovery.
+    Recoverable { error: CallError, requested: String },
+    /// Any other terminal failure (`blocked`, read failure, etc.).
+    Error(CallError),
 }
 
 /// What the page crate adds to the engine (ADR 0087): its run state's
@@ -360,8 +374,10 @@ pub fn contribution_with(
             }))
             .with_watched_sessions(Arc::new(pages.sessions.watched()))
             .with_needs_you_source(approvals.needs_you_source())
+            .with_needs_you_source(pages.pauses.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
             .with_politeness_tables(proxy::TABLES)
+            .with_politeness_tables(crate::cdp::provider_limits::TABLES)
             .with_clean_up_versions(pages.interception.versions())
             .with_recorded_weakening(
                 &goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION,
@@ -2206,12 +2222,12 @@ impl Pages {
         // check (ADRs 0006 and 0092).
         let page_events = self.events(page_id)?;
         page_events.judged(&response.request_id);
-        let received = page_events
+        let mut received = page_events
             .answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let DetectedNavigation {
-            block,
+            mut block,
             consent_observed,
             read,
         } = self
@@ -2223,35 +2239,50 @@ impl Pages {
                 read_encoding,
             )
             .await?;
-        let touched = page.owner.interception().lists_blocked() > blocked_before;
-        if let Some(block) = &block {
-            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
-            if !(touched && block.checks_the_browser()) {
-                page.owner.interception().discard_cached_navigation();
-                return Err(blocked::blocked(block.clone(), &response, received));
-            }
+        if block.is_none() {
+            block = self
+                .reclassify_replaced_document(
+                    page,
+                    &page_events,
+                    &mut response,
+                    &mut received,
+                    read.markers(),
+                )
+                .await;
         }
-        let judged = recovery::judge_with_read(&judging, &response, read).await;
-        let first = blocking_off::FirstLoad {
-            destination,
-            wait_until,
-            timeout,
-            response,
-            judged,
-            block,
-            touched,
-            consent_observed,
-        };
-        let navigated = self
-            .settle_navigation(
+        let touched = page.owner.interception().lists_blocked() > blocked_before;
+        let navigated = if let Some(block) = block {
+            self.finish_blocked_navigation(
+                page_id,
+                page,
+                (destination, wait_until),
+                (response, block, touched, received),
+                (blocked_before, applied_scriptlets),
+                (events, context),
+            )
+            .await?
+        } else {
+            let judged = recovery::judge_with_read(&judging, &response, read).await;
+            let first = blocking_off::FirstLoad {
+                destination,
+                wait_until,
+                timeout,
+                response,
+                judged,
+                block: None,
+                touched,
+                consent_observed,
+            };
+            Box::pin(self.settle_navigation(
                 page_id,
                 page,
                 first,
                 (blocked_before, applied_scriptlets),
                 events,
                 context,
-            )
-            .await?;
+            ))
+            .await?
+        };
         if run_hooks {
             hooks::dispatch(
                 page_id,
@@ -2264,43 +2295,115 @@ impl Pages {
         Ok(navigated)
     }
 
-    /// Finishes the post-load checks of a navigation (blocking-off retry,
-    /// Page check, consent wall verdict and wall ask verdict), committing or
-    /// discarding any held main-frame Response cache entry accordingly
-    /// (ADR 0046).
-    async fn settle_navigation(
+    async fn finish_blocked_navigation(
         &self,
         page_id: &PageId,
         page: &OpenPage,
-        first: blocking_off::FirstLoad<'_>,
+        (destination, wait_until): (Destination<'_>, WaitUntil),
+        (response, block, touched, received): (PageResponse, Block, bool, std::time::SystemTime),
+        provenance: (u64, Option<crate::interception::AppliedScriptlets>),
+        (events, context): (&goodfetch_engine::events::Events, &CallContext),
+    ) -> Result<Navigated, CallError> {
+        stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
+        if !block.checks_the_browser() {
+            page.owner.interception().discard_cached_navigation();
+            return Err(blocked::blocked(block, &response, received));
+        }
+        let initial = challenge_ladder::ChallengeInitial {
+            response,
+            block,
+            touched,
+        };
+        let (navigated, consent_observed) = Box::pin(self.run_challenge_ladder(
+            page_id,
+            page,
+            destination,
+            wait_until,
+            initial,
+            Some(events),
+            context.form(),
+        ))
+        .await?;
+        self.complete_settled_navigation(
+            page_id,
+            page,
+            navigated,
+            consent_observed,
+            provenance,
+            context,
+        )
+        .await
+    }
+
+    /// When a fast inline JS redirect or challenge clearance script commits a
+    /// replacement document before `detect_navigation` reads the initial DOM,
+    /// fetches the initial response body via CDP and classifies it through the
+    /// `BlockClassifier` seam instead of hardcoding rules in `goodfetch-page`.
+    /// If the initial document was not a block, advances `response`/`received`
+    /// to the replacement document and classifies it instead.
+    async fn reclassify_replaced_document(
+        &self,
+        page: &OpenPage,
+        page_events: &PageEvents,
+        response: &mut PageResponse,
+        received: &mut std::time::SystemTime,
+        markers: &[String],
+    ) -> Option<Block> {
+        if !crate::blocks::enabled(&page.run.identity)
+            || self.blocks.markers(response.status).is_empty()
+        {
+            return None;
+        }
+        let (current_loader, current_response, current_received) = page_events.document()?;
+        if current_loader == PageEvents::loader_of(&response.request_id) {
+            return None;
+        }
+        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        if !block_plan.markers.is_empty() {
+            if let Some(body) = page_events.response_body_text(&response.request_id).await {
+                if let Some(found) = blocked::classify_document(
+                    &page.run,
+                    self.blocks.as_ref(),
+                    response,
+                    block_plan.party,
+                    &body,
+                ) {
+                    return Some(found);
+                }
+            } else if current_response.url == response.url
+                && current_response.status < 400
+                && let Some(found) = self
+                    .blocks
+                    .classify_self_reloaded(response, block_plan.party)
+            {
+                return Some(found);
+            }
+        }
+        page_events.judged(&current_response.request_id);
+        *response = current_response;
+        *received = current_received;
+        let current_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        blocked::classify(
+            &page.run,
+            self.blocks.as_ref(),
+            response,
+            current_plan.party,
+            markers,
+        )
+    }
+
+    /// Runs the shared post-settlement checks (consent verdict, wall ask
+    /// verdict, Response cache commit, navigation Provenance, and page state
+    /// persistence) once a navigation or its Challenge/recovery ladder passed.
+    async fn complete_settled_navigation(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        navigated: Navigated,
+        consent_observed: ConsentObserved,
         (blocked_before, applied_scriptlets): (u64, Option<crate::interception::AppliedScriptlets>),
-        events: &goodfetch_engine::events::Events,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
-        let destination = first.destination;
-        let wait_until = first.wait_until;
-        let timeout = first.timeout;
-        let (navigated, consent_observed) = match self
-            .unless_blocking_broke_it(page_id, page, first, events)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                page.owner.interception().discard_cached_navigation();
-                let recovered = Box::pin(self.recover_logged_out(
-                    page_id,
-                    page,
-                    destination,
-                    wait_until,
-                    page.driver.navigation_deadline(timeout)?,
-                    error,
-                    Some(events),
-                    Some(context),
-                ))
-                .await?;
-                (recovered, ConsentObserved::None)
-            }
-        };
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
@@ -2322,6 +2425,52 @@ impl Pages {
         .await;
         self.sessions.persist_page_state(page).await;
         Ok(navigated)
+    }
+
+    /// Finishes the post-load checks of a navigation (blocking-off retry,
+    /// Page check, consent wall verdict and wall ask verdict), committing or
+    /// discarding any held main-frame Response cache entry accordingly
+    /// (ADR 0046).
+    async fn settle_navigation(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        first: blocking_off::FirstLoad<'_>,
+        provenance: (u64, Option<crate::interception::AppliedScriptlets>),
+        events: &goodfetch_engine::events::Events,
+        context: &CallContext,
+    ) -> Result<Navigated, CallError> {
+        let destination = first.destination;
+        let wait_until = first.wait_until;
+        let timeout = first.timeout;
+        let (navigated, consent_observed) =
+            match Box::pin(self.unless_blocking_broke_it(page_id, page, first, events)).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    page.owner.interception().discard_cached_navigation();
+                    let recovered = Box::pin(self.recover_logged_out(
+                        page_id,
+                        page,
+                        destination,
+                        wait_until,
+                        page.driver.navigation_deadline(timeout)?,
+                        error,
+                        Some(events),
+                        Some(context),
+                    ))
+                    .await?;
+                    (recovered, ConsentObserved::None)
+                }
+            };
+        self.complete_settled_navigation(
+            page_id,
+            page,
+            navigated,
+            consent_observed,
+            provenance,
+            context,
+        )
+        .await
     }
 
     /// Returns the page's snapshotted `locator.test_id_attribute` (zero settings
@@ -2812,7 +2961,15 @@ impl Pages {
         page_id: &PageId,
         context: Option<&CallContext>,
     ) -> Result<OpenPage, CallError> {
-        let page = self.sessions.page(page_id).await?;
+        let mut page = self.sessions.page(page_id).await?;
+        if page.owner.challenge().is_active() {
+            tokio::select! {
+                biased;
+                () = page.owner.challenge().wait_until_idle() => {}
+                () = page.life.terminal() => {}
+            }
+            page = self.sessions.page(page_id).await?;
+        }
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
         }
@@ -3015,14 +3172,14 @@ impl Pages {
 
     /// Judges the document the main frame of `page`, the page `page_id`,
     /// committed last, unless a call judged it already, without running the
-    /// lost-login recovery ladder (used after a Human pause ends so pause and
-    /// recovery never recurse).
+    /// lost-login recovery ladder or Challenge ladder (used after a Human pause
+    /// ends so pause and ladders never recurse).
     async fn judge_unjudged_once(
         &self,
         page: &OpenPage,
         page_id: &PageId,
         waiting: Option<&'static str>,
-    ) -> Result<(), (CallError, Option<String>)> {
+    ) -> Result<(), UnjudgedOutcome> {
         let Some((response, received, requested)) = self
             .events(page_id)
             .ok()
@@ -3044,7 +3201,7 @@ impl Pages {
             },
         )
         .await
-        .map_err(|error| (error, None))?;
+        .map_err(UnjudgedOutcome::Error)?;
         if let Some(block) = blocked::classify(
             &page.run,
             self.blocks.as_ref(),
@@ -3054,7 +3211,19 @@ impl Pages {
         ) {
             stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
             page.owner.interception().discard_cached_navigation();
-            return Err((blocked::blocked(block, &response, received), None));
+            if block.checks_the_browser() {
+                return Err(UnjudgedOutcome::Challenge {
+                    initial: Box::new(challenge_ladder::ChallengeInitial {
+                        response,
+                        block,
+                        touched: false,
+                    }),
+                    requested,
+                });
+            }
+            return Err(UnjudgedOutcome::Error(blocked::blocked(
+                block, &response, received,
+            )));
         }
         match recovery::judge_with_read(&judging, &response, detected).await {
             Ok(()) => {
@@ -3063,15 +3232,16 @@ impl Pages {
             }
             Err(error) => {
                 page.owner.interception().discard_cached_navigation();
-                Err((error, Some(requested)))
+                Err(UnjudgedOutcome::Recoverable { error, requested })
             }
         }
     }
 
     /// Judges the document the main frame of `page`, the page `page_id`,
     /// committed last, unless a call judged it already, as every page of a
-    /// Session is judged (ADRs 0006 and 0092): its Block cause first, then
-    /// its Page check (with lost-login recovery ladder on `logged_out`).
+    /// Session is judged (ADRs 0006 and 0092): its Block cause first (running
+    /// the Challenge ladder on a Challenge or Captcha), then its Page check
+    /// (with lost-login recovery ladder on `logged_out`).
     fn judge_unjudged<'a>(
         &'a self,
         page: &'a OpenPage,
@@ -3083,7 +3253,23 @@ impl Pages {
         Box::pin(async move {
             match self.judge_unjudged_once(page, page_id, waiting).await {
                 Ok(()) => Ok(()),
-                Err((error, Some(requested))) => {
+                Err(UnjudgedOutcome::Challenge { initial, requested }) => {
+                    let events = context.map(CallContext::events);
+                    let form = context.map_or(Form::Catalog, CallContext::form);
+                    Box::pin(self.run_challenge_ladder(
+                        page_id,
+                        page,
+                        Destination::Url(&requested),
+                        WaitUntil::Load,
+                        *initial,
+                        events,
+                        form,
+                    ))
+                    .await?;
+                    page.owner.interception().commit_cached_navigation().await;
+                    Ok(())
+                }
+                Err(UnjudgedOutcome::Recoverable { error, requested }) => {
                     let events = context.map(CallContext::events);
                     let deadline = page.driver.navigation_deadline(None)?;
                     Box::pin(self.recover_logged_out(
@@ -3100,7 +3286,7 @@ impl Pages {
                     page.owner.interception().commit_cached_navigation().await;
                     Ok(())
                 }
-                Err((error, None)) => Err(error),
+                Err(UnjudgedOutcome::Error(error)) => Err(error),
             }
         })
     }

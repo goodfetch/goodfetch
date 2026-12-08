@@ -632,6 +632,8 @@ const SPELLING: Spelling = {
     action: "action",
     agent: "agent",
     ai: "ai",
+    challenge: "challenge",
+    challengeWait: "challenge_wait",
     close: "close",
     connect: "connect",
     datasetQuery: "dataset_query",

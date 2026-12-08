@@ -378,6 +378,24 @@ export type RunId = string;
 export type BlockCause =
   "challenge" | "captcha" | "rate_limit" | "ip_block" | "payment_required" | "consent_required" | (string & {});
 /**
+ * Why a site refused a page (ADR 0035), on the wire as written: Collie's
+ * causes, which Foxhound's `foxhound::block::BlockCause` adds `decoy` to.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `challenge`: A page that checks the browser before it lets it through.
+ * - `captcha`: A page that asks a person to prove they are human.
+ * - `rate_limit`: The site refused because too many requests came too fast.
+ * - `ip_block`: The site refused the address the request came from.
+ * - `payment_required`: The site asked to be paid for the page (ADR 0045).
+ * - `consent_required`: A wall that asks for consent before it shows the page (ADR 0048).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BlockCause2".
+ */
+export type BlockCause2 =
+  "challenge" | "captcha" | "rate_limit" | "ip_block" | "payment_required" | "consent_required" | (string & {});
+/**
  * A browser family, as ADR 0056 names them.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -623,6 +641,22 @@ export type CertificateFailure = KnownCertificateFailure | string;
  */
 export type KnownCertificateFailure =
   "expired" | "not_yet_valid" | "unknown_issuer" | "name_mismatch" | "self_signed" | "revoked";
+/**
+ * One step of the Challenge ladder (ADR 0035; spec #599).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeStep".
+ */
+export type ChallengeStep =
+  "filter_retry" | "timed_wait" | "replace_session" | "challenge_solver" | "ask_model" | "human_pause";
+/**
+ * How one step of the Challenge ladder ended (spec #599).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeStepOutcome".
+ */
+export type ChallengeStepOutcome =
+  "passed" | "skipped" | "timed_out" | "not_cleared" | "service_failed" | "needs_human_refused" | "cancelled";
 /**
  * What a model said of the work it was given (ADR 0100): a signal, never
  * proof.
@@ -4316,6 +4350,49 @@ export interface ChallengeSolverUnavailableDetails {
    * The Challenge solver's name.
    */
   solver: string;
+}
+/**
+ * One step recorded in `challenge_unsolved`'s `steps` detail (ADRs 0035 and
+ * 0092; spec #599).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeStepRecord".
+ */
+export interface ChallengeStepRecord {
+  /**
+   * How it ended.
+   */
+  outcome: ChallengeStepOutcome;
+  /**
+   * Why it ended, was skipped, or failed.
+   */
+  reason: string;
+  /**
+   * Which step of the Challenge ladder.
+   */
+  step: ChallengeStep;
+}
+/**
+ * What `challenge_unsolved` details (ADRs 0035, 0038, 0079 and 0092;
+ * spec #599).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ChallengeUnsolvedDetails".
+ */
+export interface ChallengeUnsolvedDetails {
+  /**
+   * The Block cause (`challenge` or `captcha`).
+   */
+  blockCause: BlockCause2;
+  /**
+   * Its HTTP status.
+   */
+  status: number;
+  /**
+   * Each step tried by the Challenge ladder, with its outcome and why it
+   * ended.
+   */
+  steps?: ChallengeStepRecord[];
 }
 /**
  * A Checkpoint as the engine reports it (ADRs 0002, 0102 and 0116): a

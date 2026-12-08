@@ -154,6 +154,19 @@ fn a_refused_pattern_raises_pattern_unsupported() {
 #[case::unclosed_char_class_containing_named_backref("[(?P=", PatternConstruct::Other)]
 #[case::escaped_named_backref_then_unclosed_group(r"\(?P=a(", PatternConstruct::Other)]
 #[case::utf8_unclosed_group("a(é", PatternConstruct::Other)]
+#[case::negated_caret_class_before_named_backref("[^^](?P=a)", PatternConstruct::Backreference)]
+#[case::negated_caret_class_before_js_named_backref(r"[^^]\k<a>", PatternConstruct::Backreference)]
+#[case::verbose_comment_bracket_before_named_backref(
+    "(?x)#[\n(?P=a)",
+    PatternConstruct::Backreference
+)]
+#[case::scoped_verbose_comment_bracket_before_named_backref(
+    "(?x:#[\n)(?P=a)",
+    PatternConstruct::Backreference
+)]
+#[case::disabled_verbose_does_not_ignore_bracket("(?x)(?-x)#[\n(?P=a)", PatternConstruct::Other)]
+#[case::js_named_backref_inside_class(r"[\k<a]", PatternConstruct::Other)]
+#[case::js_named_backref_inside_closed_class(r"[\k<a>]", PatternConstruct::Other)]
 fn refused_regex_construct_classification_handles_classes_and_utf8(
     #[case] pattern: &str,
     #[case] expected: PatternConstruct,

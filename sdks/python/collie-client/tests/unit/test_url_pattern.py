@@ -136,6 +136,16 @@ from goodfetch_collie_client.url_pattern import (
             id="rewrites_lazy_omitted_lower_bound_quantifier",
         ),
         pytest.param(
+            re.compile(r"/items/a{,}"),
+            r"/items/a{0,}",
+            id="rewrites_empty_bounds_quantifier",
+        ),
+        pytest.param(
+            re.compile(r"/items/a{,}?"),
+            r"/items/a{0,}?",
+            id="rewrites_lazy_empty_bounds_quantifier",
+        ),
+        pytest.param(
             re.compile(r"[ ]", re.VERBOSE),
             "(?x:[\\x20]\n)",
             id="verbose_space_in_class",
@@ -171,8 +181,8 @@ from goodfetch_collie_client.url_pattern import (
             id="verbose_and_ascii_whitespace_shorthands",
         ),
         pytest.param(
-            re.compile(r"a{foo}|b{,}|c}"),
-            r"a\{foo\}|b\{,\}|c\}",
+            re.compile(r"a{foo}|b{}|c}"),
+            r"a\{foo\}|b\{\}|c\}",
             id="escapes_non_quantifier_literal_braces",
         ),
     ],
@@ -197,6 +207,9 @@ def test_translate_regex_pattern(pattern: re.Pattern[str], expected: str) -> Non
         pytest.param(re.compile(r"a*+"), "other", id="possessive_star"),
         pytest.param(re.compile(r"a?+"), "other", id="possessive_question"),
         pytest.param(re.compile(r"a{1,3}+"), "other", id="possessive_braces"),
+        pytest.param(
+            re.compile(r"a{,}+"), "other", id="possessive_empty_bounds_braces"
+        ),
         pytest.param(re.compile(r"(?>a+)b"), "other", id="atomic_group"),
         pytest.param(re.compile(r"(a)?(?(1)b|c)"), "other", id="conditional_group"),
     ],

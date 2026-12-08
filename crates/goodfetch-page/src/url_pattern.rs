@@ -335,97 +335,234 @@ fn glob_source(glob: &str) -> Result<String, PatternConstruct> {
 /// How a back-reference by name opens: JavaScript's and Python's.
 const NAMED_BACK_REFERENCES: [&str; 2] = ["\\k<", "(?P="];
 
+/// Position immediately after `[` inside a character class, where `^` may
+/// negate the class once and `]` is a literal character rather than a closing
+/// delimiter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassStart {
+    /// Past the opening `[` (and any single leading `^`).
+    None,
+    /// Immediately after `[`: a `^` negates the class and `]` is literal.
+    AfterOpen,
+    /// Immediately after `[^`: `]` is still literal, while another `^` is literal.
+    AfterNegate,
+}
+
+/// Parsed inline flag toggle `(?flags)` or scoped flag group `(?flags:`.
+struct FlagGroup {
+    x_change: Option<bool>,
+    scoped: bool,
+    consumed: usize,
+}
+
+/// Parses an inline flag toggle `(?flags)` or scoped flag group `(?flags:` at
+/// the start of `rest`.
+fn parse_flag_group(rest: &str) -> Option<FlagGroup> {
+    let bytes = rest.as_bytes();
+    if bytes.get(..2) != Some(b"(?") {
+        return None;
+    }
+    let mut index = 2;
+    let mut negated = false;
+    let mut saw_flag = false;
+    let mut saw_negated_flag = false;
+    let mut x_change = None;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'i' | b'm' | b's' | b'u' | b'U' | b'R' => {
+                saw_flag = true;
+                if negated {
+                    saw_negated_flag = true;
+                }
+                index += 1;
+            }
+            b'x' => {
+                saw_flag = true;
+                if negated {
+                    saw_negated_flag = true;
+                }
+                x_change = Some(!negated);
+                index += 1;
+            }
+            b'-' if !negated => {
+                negated = true;
+                index += 1;
+            }
+            b')' if saw_flag && (!negated || saw_negated_flag) => {
+                return Some(FlagGroup {
+                    x_change,
+                    scoped: false,
+                    consumed: index + 1,
+                });
+            }
+            b':' if !negated || saw_negated_flag => {
+                return Some(FlagGroup {
+                    x_change,
+                    scoped: true,
+                    consumed: index + 1,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Whether byte offset `target` in `pattern` lies outside any `[...]`
-/// character class and is not backslash-escaped.
+/// character class, outside any `(?x)` `#...\n` comment, and is not
+/// backslash-escaped.
 fn outside_class_and_unescaped(pattern: &str, target: usize) -> bool {
     let mut class_depth: usize = 0;
     let mut escaped = false;
-    let mut class_start = false;
-    for (index, ch) in pattern.char_indices() {
+    let mut class_start = ClassStart::None;
+    let mut ignore_whitespace = false;
+    let mut in_comment = false;
+    let mut group_stack: Vec<bool> = Vec::new();
+    let mut index = 0;
+
+    while let Some(rest) = pattern.get(index..) {
         if index >= target {
-            return class_depth == 0 && !escaped;
+            return class_depth == 0 && !escaped && !in_comment;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            index += ch.len_utf8();
+            continue;
         }
         if escaped {
             escaped = false;
-            class_start = false;
+            class_start = ClassStart::None;
+            index += ch.len_utf8();
             continue;
+        }
+        if ignore_whitespace {
+            if ch == '#' {
+                in_comment = true;
+                index += 1;
+                continue;
+            }
+            if ch.is_whitespace() {
+                index += ch.len_utf8();
+                continue;
+            }
         }
         match ch {
             '\\' => {
                 escaped = true;
-                class_start = false;
+                class_start = ClassStart::None;
+                index += 1;
+            }
+            '(' if class_depth == 0 => {
+                if let Some(group) = parse_flag_group(rest) {
+                    if group.scoped {
+                        group_stack.push(ignore_whitespace);
+                    }
+                    if let Some(next_x) = group.x_change {
+                        ignore_whitespace = next_x;
+                    }
+                    index += group.consumed;
+                } else {
+                    group_stack.push(ignore_whitespace);
+                    index += 1;
+                }
+            }
+            ')' if class_depth == 0 => {
+                if let Some(previous) = group_stack.pop() {
+                    ignore_whitespace = previous;
+                }
+                index += 1;
             }
             '[' => {
                 class_depth += 1;
-                class_start = true;
+                class_start = ClassStart::AfterOpen;
+                index += 1;
             }
-            '^' if class_start => {}
-            ']' if class_depth > 0 && !class_start => {
-                class_depth -= 1;
+            '^' if class_start == ClassStart::AfterOpen => {
+                class_start = ClassStart::AfterNegate;
+                index += 1;
+            }
+            ']' if class_depth > 0 => {
+                if class_start == ClassStart::None {
+                    class_depth -= 1;
+                } else {
+                    class_start = ClassStart::None;
+                }
+                index += 1;
             }
             _ => {
-                class_start = false;
+                class_start = ClassStart::None;
+                index += ch.len_utf8();
             }
         }
     }
-    class_depth == 0 && !escaped
+    class_depth == 0 && !escaped && !in_comment
 }
 
-/// The text of the pattern from where the parser's `error` points on,
-/// or, for a `(?P=...)` group, from the group's opening.
-fn refused_text(error: &regex_syntax::ast::Error) -> &str {
+/// The byte offset in the pattern where the parser's `error` points, or, for a
+/// `(?P=...)` group, the group's opening offset.
+fn refused_start(error: &regex_syntax::ast::Error) -> usize {
     let pattern = error.pattern();
     let start = error.span().start.offset;
     // The parser points inside `(?P=name)`, past its opening (`(`/`?`/`P`/`=`).
     let within = pattern.ceil_char_boundary(start.saturating_add("(?P=".len()));
-    let group = pattern
+    pattern
         .get(..within)
         .and_then(|before| before.rfind("(?P="))
         .filter(|&opened| {
             start <= opened + "(?P=".len() && outside_class_and_unescaped(pattern, opened)
-        });
-    pattern.get(group.unwrap_or(start)..).unwrap_or_default()
+        })
+        .unwrap_or(start)
 }
 
 /// The construct of a regular expression the `regex` crate's parser
 /// refused, and how the message names it.
 pub(crate) fn construct_of(error: &regex_syntax::Error) -> (PatternConstruct, String) {
     match error {
-        regex_syntax::Error::Parse(error) => match error.kind() {
-            regex_syntax::ast::ErrorKind::UnsupportedLookAround => (
-                PatternConstruct::LookAround,
-                "look-around (a look-ahead or look-behind)".to_owned(),
-            ),
-            // JavaScript's `\0` is the null character, never a group.
-            regex_syntax::ast::ErrorKind::UnsupportedBackreference
-                if refused_text(error).starts_with("\\0") =>
-            {
-                (
-                    PatternConstruct::Other,
-                    "`\\0`, JavaScript's null character, which the `regex` crate writes `\\x00`"
-                        .to_owned(),
-                )
-            }
-            regex_syntax::ast::ErrorKind::UnsupportedBackreference => (
-                PatternConstruct::Backreference,
-                "a back-reference".to_owned(),
-            ),
-            // A back-reference by name, JavaScript's `\k<name>` or Python's
-            // `(?P=name)`, which the parser reads as another construct.
-            _ if NAMED_BACK_REFERENCES
-                .iter()
-                .any(|opening| refused_text(error).starts_with(opening)) =>
-            {
-                (
+        regex_syntax::Error::Parse(error) => {
+            let start = refused_start(error);
+            let text = error.pattern().get(start..).unwrap_or_default();
+            match error.kind() {
+                regex_syntax::ast::ErrorKind::UnsupportedLookAround => (
+                    PatternConstruct::LookAround,
+                    "look-around (a look-ahead or look-behind)".to_owned(),
+                ),
+                // JavaScript's `\0` is the null character, never a group.
+                regex_syntax::ast::ErrorKind::UnsupportedBackreference
+                    if text.starts_with("\\0") =>
+                {
+                    (
+                        PatternConstruct::Other,
+                        "`\\0`, JavaScript's null character, which the `regex` crate writes `\\x00`"
+                            .to_owned(),
+                    )
+                }
+                regex_syntax::ast::ErrorKind::UnsupportedBackreference => (
                     PatternConstruct::Backreference,
-                    "a back-reference by name".to_owned(),
-                )
+                    "a back-reference".to_owned(),
+                ),
+                // A back-reference by name, JavaScript's `\k<name>` or Python's
+                // `(?P=name)`, which the parser reads as another construct.
+                _ if NAMED_BACK_REFERENCES
+                    .iter()
+                    .any(|opening| text.starts_with(opening))
+                    && outside_class_and_unescaped(error.pattern(), start) =>
+                {
+                    (
+                        PatternConstruct::Backreference,
+                        "a back-reference by name".to_owned(),
+                    )
+                }
+                kind => (
+                    PatternConstruct::Other,
+                    format!("a construct outside the `regex` crate's syntax ({kind})"),
+                ),
             }
-            kind => (
-                PatternConstruct::Other,
-                format!("a construct outside the `regex` crate's syntax ({kind})"),
-            ),
-        },
+        }
         regex_syntax::Error::Translate(error) => (
             PatternConstruct::Other,
             format!(

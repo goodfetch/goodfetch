@@ -27,7 +27,7 @@ _VERBOSE_WHITESPACE_ESCAPES = {
     "\f": "\\x0c",
     "\v": "\\x0b",
 }
-_QUANTIFIER_RE = re.compile(r"\{(?:\d+(?:,\d*)?|,\d+)\}")
+_QUANTIFIER_RE = re.compile(r"\{(?:\d+(?:,\d*)?|,\d*)\}")
 _INLINE_FLAGS_RE = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]+))?([:)])")
 
 

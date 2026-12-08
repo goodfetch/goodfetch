@@ -141,6 +141,21 @@ describe("translateRegExp", () => {
       input: new RegExp("\\uD83D\\uDE00"),
       construct: "other",
     },
+    {
+      name: "braced high surrogate \\u{D800} under /u",
+      input: new RegExp("\\u{D800}", "u"),
+      construct: "other",
+    },
+    {
+      name: "braced low surrogate \\u{DFFF} under /u",
+      input: new RegExp("\\u{DFFF}", "u"),
+      construct: "other",
+    },
+    {
+      name: "braced surrogate inside class under /u",
+      input: new RegExp("[\\u{D800}]", "u"),
+      construct: "other",
+    },
   ])("refuses $name with pattern_unsupported", ({ input, construct }) => {
     let caught: unknown;
     try {

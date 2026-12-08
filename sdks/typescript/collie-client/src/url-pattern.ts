@@ -57,6 +57,10 @@ function translateSpecialEscape(
       if (close !== -1) {
         const hex = source.slice(escapeIndex + 2, close);
         if (HEX_RUN.test(hex)) {
+          const codePoint = Number.parseInt(hex, 16);
+          if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
+            throw unsupported(regex, "other", "a UTF-16 surrogate escape");
+          }
           const trimmed = hex.replace(/^0+/, "") || "0";
           return { text: `\\x{${trimmed}}`, nextIndex: close + 1, isClassShorthand: false };
         }

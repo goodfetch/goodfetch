@@ -82,6 +82,17 @@ impl BlockCause {
             arrived_in: ARRIVED_IN,
         }
     }
+
+    /// Whether this Block cause retires a non-exempt Session pool Session
+    /// (`challenge`, `captcha`, `rate_limit`, or `ip_block`; ADRs 0021, 0035,
+    /// 0045, 0048, and 0056). `decoy`, `payment_required`, `consent_required`,
+    /// and unknown causes never retire a Session.
+    pub const fn retires_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Challenge | Self::Captcha | Self::RateLimit | Self::IpBlock
+        )
+    }
 }
 
 /// A cause as Foxhound knows it, from one Collie's type read: a value

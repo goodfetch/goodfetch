@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use data_encoding::HEXLOWER;
 use goodfetch_protocol::browser_cache::BROWSER_EXECUTABLE_PATH;
-use goodfetch_protocol::catalog::ProtocolVersion;
+use goodfetch_protocol::catalog::{ProtocolVersion, ValueKind};
 use goodfetch_protocol::connection::{Form, Surface};
 use goodfetch_protocol::daemon::{ADVERTISE_URL, DaemonToken};
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
@@ -35,8 +35,9 @@ use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure, RequestId};
 use goodfetch_protocol::live_view::LiveViewScreen;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::run::{RunId, RunOwner};
+use goodfetch_protocol::setting_scopes::GROUP_MEMBER_SETTINGS;
 use goodfetch_protocol::settings::SESSION_SOURCE;
-use goodfetch_protocol::settings::session_source::SessionSource;
+use goodfetch_protocol::settings::session_source::{SESSION_SOURCE_SHAPE, SessionSource};
 use rustls::pki_types::CertificateDer;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -268,6 +269,29 @@ impl Peering {
                     && let Some(key) = machine_bound_source_key(&source)
                 {
                     caps.session_sources.push(key);
+                }
+                for setting in GROUP_MEMBER_SETTINGS {
+                    if !matches!(
+                        setting.kind,
+                        ValueKind::List(ValueKind::Shape(shape))
+                            if shape.name == SESSION_SOURCE_SHAPE.name
+                    ) {
+                        continue;
+                    }
+                    let Some(items) = resolved
+                        .effective(setting)
+                        .and_then(|effective| effective.value.as_array())
+                    else {
+                        continue;
+                    };
+                    for item in items {
+                        if let Ok(source) = serde_json::from_value::<SessionSource>(item.clone())
+                            && let Some(key) = machine_bound_source_key(&source)
+                            && !caps.session_sources.iter().any(|existing| existing == &key)
+                        {
+                            caps.session_sources.push(key);
+                        }
+                    }
                 }
             }
         }

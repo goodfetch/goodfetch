@@ -96,6 +96,22 @@ pub(crate) fn classify(
     blocks.classify(response, party, &holding.join("\n"))
 }
 
+/// Classifies the Block cause of `response` from raw document markup
+/// `document`; none when `browser.block_classification` is off (ADR 0138)
+/// or when no rule decides one.
+pub(crate) fn classify_document(
+    run: &BrowserRun,
+    blocks: &dyn BlockClassifier,
+    response: &PageResponse,
+    party: proxy::Party,
+    document: &str,
+) -> Option<Block> {
+    if !blocks::enabled(&run.identity) {
+        return None;
+    }
+    blocks.classify(response, party, document)
+}
+
 /// `blocked` with `consent_required` for the consent wall the Consent
 /// prompt runner left in a page's `walls`, the page whose events are
 /// `events`, taken so it is raised once; none when it left none in the

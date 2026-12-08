@@ -28,6 +28,8 @@ use std::time::Duration;
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};
+
+mod revalidation;
 use rstest::rstest;
 use serde_json::{Value, json};
 

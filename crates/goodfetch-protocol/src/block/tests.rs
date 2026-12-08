@@ -92,3 +92,18 @@ fn the_catalog_lists_no_block_cause_beyond_the_closed_list() {
         ]
     );
 }
+
+#[rstest]
+#[case::challenge(BlockCause::Challenge, true)]
+#[case::captcha(BlockCause::Captcha, true)]
+#[case::rate_limit(BlockCause::RateLimit, true)]
+#[case::ip_block(BlockCause::IpBlock, true)]
+#[case::payment_required(BlockCause::PaymentRequired, false)]
+#[case::consent_required(BlockCause::ConsentRequired, false)]
+#[case::unknown(serde_json::from_value(json!("a_newer_cause")).unwrap(), false)]
+fn retires_session_matches_the_four_retiring_block_causes(
+    #[case] cause: BlockCause,
+    #[case] expected: bool,
+) {
+    assert_eq!(cause.retires_session(), expected);
+}

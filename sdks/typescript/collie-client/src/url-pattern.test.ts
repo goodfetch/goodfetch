@@ -63,7 +63,12 @@ describe("translateRegExp", () => {
       input: new RegExp("\\u{1,3}"),
       expected: "u{1,3}",
     },
-    { name: "non-/u \\p{L} is literal p{L}", input: new RegExp("\\p{L}"), expected: "p{L}" },
+    { name: "non-/u \\p{L} is literal p{L}", input: new RegExp("\\p{L}"), expected: "p\\{L\\}" },
+    {
+      name: "non-/u literal braces outside quantifiers are escaped",
+      input: new RegExp("a{,2}|b{foo}|c}"),
+      expected: "a\\{,2\\}|b\\{foo\\}|c\\}",
+    },
     {
       name: "non-/u [\\u{41}] is literal chars",
       input: new RegExp("[\\u{41}]"),

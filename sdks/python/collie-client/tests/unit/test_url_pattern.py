@@ -170,6 +170,11 @@ from goodfetch_collie_client.url_pattern import (
             "(?x:[\\t\\n\\x0B\\f\\r\\x20][^\\t\\n\\x0B\\f\\r\\x20]\n)",
             id="verbose_and_ascii_whitespace_shorthands",
         ),
+        pytest.param(
+            re.compile(r"a{foo}|b{,}|c}"),
+            r"a\{foo\}|b\{,\}|c\}",
+            id="escapes_non_quantifier_literal_braces",
+        ),
     ],
 )
 def test_translate_regex_pattern(pattern: re.Pattern[str], expected: str) -> None:

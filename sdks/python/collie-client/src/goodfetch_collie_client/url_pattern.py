@@ -434,6 +434,16 @@ def translate_regex_pattern(pattern: re.Pattern[Any]) -> str:
                 after_quantifier = True
                 i = quant_match.end()
                 continue
+            out.append("\\{")
+            after_quantifier = False
+            i += 1
+            continue
+
+        if ch == "}":
+            out.append("\\}")
+            after_quantifier = False
+            i += 1
+            continue
 
         out.append(ch)
         after_quantifier = False

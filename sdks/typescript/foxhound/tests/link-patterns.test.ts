@@ -348,12 +348,11 @@ describe("Regex link patterns in TypeScript SDK (Attached engine)", { tags: ["he
             include: [pat],
           });
           edgeResults[name] = res.links
-            .filter(
-              (entry) =>
-                entry.kind === "added" ||
-                (entry.kind === "not_added" && entry.reason === "duplicate"),
+            .flatMap((entry) =>
+              entry.kind === "added" || (entry.kind === "not_added" && entry.reason === "duplicate")
+                ? [new URL(entry.url, answersUrl).href]
+                : [],
             )
-            .map((entry) => entry.url)
             .toSorted((left, right) => left.localeCompare(right));
         }
       });

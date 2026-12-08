@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import pytest
 from goodfetch_collie_client.generated.errors import PatternUnsupportedError
@@ -360,12 +360,16 @@ async def test_regex_sitemap_enqueue_links_and_unsupported_refusals(
         # are `out_of_scope`.
         cases: list[tuple[str, re.Pattern[str]]] = [
             ("omitted_lower_quantifier", re.compile(r"/answers/\d{,2}$")),
-            ("verbose_class_hash", re.compile(r"/answers/ [13#] # digits", re.VERBOSE)),
+            (
+                "verbose_class_hash",
+                re.compile(r"/answers/ [13#] $ # digits", re.VERBOSE),
+            ),
             ("verbose_space_class", re.compile(r"/answers/[ ]$", re.VERBOSE)),
             ("verbose_escaped_space", re.compile(r"/answers/1\ ", re.VERBOSE)),
             ("triple_ampersand", re.compile(r"/answers/[1&&&3]$")),
             ("triple_hyphen_tilde", re.compile(r"/answers/[---~~~1]$")),
             ("range_ending_in_hyphen", re.compile(r"/answers/[!--3]$")),
+            ("literal_braces", re.compile(r"/answers/{foo}$")),
         ]
         for name, pat in cases:
             res = await ctx.enqueue_links(
@@ -374,7 +378,7 @@ async def test_regex_sitemap_enqueue_links_and_unsupported_refusals(
                 include=[pat],
             )
             edge_results[name] = sorted(
-                entry.root.url
+                urljoin(answers_url, entry.root.url)
                 for entry in res.links
                 if entry.root.kind == "added"
                 or (entry.root.kind == "not_added" and entry.root.reason == "duplicate")
@@ -400,6 +404,7 @@ async def test_regex_sitemap_enqueue_links_and_unsupported_refusals(
         "triple_ampersand": [u1, u3],
         "triple_hyphen_tilde": [u1],
         "range_ending_in_hyphen": [u3],
+        "literal_braces": [],
     }
 
     # 3) Unsupported constructs fail start (crawl-wide) and enqueue_links (in handler).

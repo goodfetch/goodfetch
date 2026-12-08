@@ -400,6 +400,16 @@ export function translateRegExp(regex: RegExp): string {
         i += match[0].length;
         continue;
       }
+      out += "\\{";
+      afterQuantifier = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      out += "\\}";
+      afterQuantifier = false;
+      i += 1;
+      continue;
     }
 
     out += ch;

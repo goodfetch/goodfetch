@@ -73,7 +73,7 @@ pub(crate) struct MongoSinkError {
     /// Optional retry-after duration in milliseconds.
     pub(crate) retry_after_ms: Option<u64>,
     /// Secret-redacted diagnostic message.
-    pub(crate) message: String,
+    message: String,
 }
 
 impl MongoSinkError {
@@ -154,10 +154,60 @@ pub(crate) const fn classify_server_code(code: i32) -> SinkFailureKind {
         // NotPrimaryNoSecondaryOk, NotPrimaryOrSecondary
         6 | 7 | 24 | 50 | 89 | 91 | 112 | 189 | 251 | 9001 | 10107 | 11600 | 11602 | 13435
         | 13436 => SinkFailureKind::Transient,
+        // NamespaceNotFound, DatabaseDropPending
+        26 | 215 => SinkFailureKind::Gone,
         // IllegalOperation, InvalidNamespace
         20 | 73 => SinkFailureKind::Permanent,
         _ => SinkFailureKind::Unrecognized,
     }
+}
+
+/// Returns `true` strictly when `error` is a MongoDB duplicate-key violation
+/// (server error code `11000`, `DuplicateKey`).
+///
+/// Kept inside this single ADR 0127 translation module so `mongo.rs` never
+/// inspects MongoDB error codes directly and never mistakes other
+/// `RejectedRecords` errors (`BadValue`, `DocumentValidationFailure`,
+/// `BSONObjectTooLarge`, serialization errors) for an idempotent key race.
+#[must_use]
+pub(crate) fn is_duplicate_key(error: &MongoError) -> bool {
+    const DUPLICATE_KEY: i32 = 11000;
+    match error.kind.as_ref() {
+        ErrorKind::Command(CommandError { code, .. }) => *code == DUPLICATE_KEY,
+        ErrorKind::Write(WriteFailure::WriteError(WriteError { code, .. })) => {
+            *code == DUPLICATE_KEY
+        }
+        ErrorKind::BulkWrite(bw) => {
+            bw.write_concern_errors.is_empty()
+                && !bw.write_errors.is_empty()
+                && bw.write_errors.values().all(|e| e.code == DUPLICATE_KEY)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when MongoDB marked `error` as a retryable transaction
+/// conflict or transient transaction failure (`TransientTransactionError`).
+#[must_use]
+pub(crate) fn is_transient_transaction_error(error: &MongoError) -> bool {
+    error.contains_label(TRANSIENT_TRANSACTION_ERROR)
+        || matches!(
+            error.kind.as_ref(),
+            ErrorKind::Command(CommandError {
+                code: 112 | 251,
+                ..
+            }) | ErrorKind::Write(WriteFailure::WriteError(WriteError {
+                code: 112 | 251,
+                ..
+            }))
+        )
+}
+
+/// Returns `true` when MongoDB marked a transaction commit result as unknown
+/// (`UnknownTransactionCommitResult`).
+#[must_use]
+pub(crate) fn is_unknown_transaction_commit_result(error: &MongoError) -> bool {
+    error.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT)
 }
 
 /// Classifies a [`MongoError`] into [`SinkFailureKind`].
@@ -196,27 +246,195 @@ fn classify_mongo_error(error: &MongoError) -> SinkFailureKind {
     }
 }
 
-/// Strips any URI or embedded password/username from diagnostic text so
-/// credentials never escape through JSON-RPC errors or stderr logs (ADR 0067).
+/// Strips any URI or embedded password/username/query credentials from
+/// diagnostic text so credentials never escape through JSON-RPC errors or
+/// stderr logs (ADR 0067).
+///
+/// Parses userinfo (`user:pass@`, including multi-host replica-set seed lists
+/// and unescaped `#` fragments where `url::Url::parse` fails) and sensitive
+/// query parameters (`tlsCertificateKeyFilePassword`, `proxyPassword`,
+/// `authMechanismProperties` tokens) directly.
 #[must_use]
 pub(crate) fn redact_uri_credentials(raw: &str, uri: Option<&str>) -> String {
     let mut sanitized = raw.to_owned();
     if let Some(uri_text) = uri {
+        let trimmed = uri_text.trim();
         if !uri_text.is_empty() {
             sanitized = sanitized.replace(uri_text, "<redacted-uri>");
         }
-        if let Ok(parsed) = Url::parse(uri_text)
-            && let Some(password) = parsed.password()
-            && !password.is_empty()
-        {
-            sanitized = sanitized.replace(password, "<redacted>");
-            let decoded = percent_decode(password);
-            if decoded != password && !decoded.is_empty() {
-                sanitized = sanitized.replace(&decoded, "<redacted>");
+        if !trimmed.is_empty() && trimmed != uri_text {
+            sanitized = sanitized.replace(trimmed, "<redacted-uri>");
+        }
+        let mut secrets = extract_uri_secrets(trimmed);
+        if let Ok(parsed) = Url::parse(trimmed) {
+            if !parsed.username().is_empty() {
+                push_secret_variants(&mut secrets, parsed.username());
+            }
+            if let Some(password) = parsed.password() {
+                push_secret_variants(&mut secrets, password);
+            }
+            for (k, v) in parsed.query_pairs() {
+                collect_query_secret(&mut secrets, &k, &v);
+            }
+        }
+        // Scrub longer secrets first so shorter substrings do not partially
+        // corrupt replacement of longer tokens.
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+        for secret in secrets {
+            if !secret.is_empty() {
+                sanitized = sanitized.replace(&secret, "<redacted>");
             }
         }
     }
-    sanitized
+    scrub_inline_mongo_userinfo(&sanitized)
+}
+
+fn push_secret_variants(out: &mut Vec<String>, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    out.push(raw.to_owned());
+    let decoded = percent_decode(raw);
+    if !decoded.is_empty() && decoded != raw {
+        out.push(decoded);
+    }
+}
+
+fn extract_uri_secrets(uri: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let Some(scheme_pos) = uri.find("://") else {
+        return secrets;
+    };
+    let after_scheme = &uri[scheme_pos + 3..];
+    let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if let Some(at_pos) = authority.rfind('@') {
+        let userinfo = &authority[..at_pos];
+        if let Some(colon_pos) = userinfo.find(':') {
+            let username = &userinfo[..colon_pos];
+            let password = &userinfo[colon_pos + 1..];
+            push_secret_variants(&mut secrets, username);
+            push_secret_variants(&mut secrets, password);
+            if let Some((_, suffix)) = password.split_once('#') {
+                push_secret_variants(&mut secrets, suffix);
+            }
+        } else {
+            push_secret_variants(&mut secrets, userinfo);
+        }
+    }
+
+    if let Some(q_offset) = after_scheme[authority_end..].find('?') {
+        let query_start = authority_end + q_offset + 1;
+        let rest = &after_scheme[query_start..];
+        let query = rest.split_once('#').map_or(rest, |(q, _)| q);
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=') {
+                collect_query_secret(&mut secrets, key, value);
+            }
+        }
+    }
+    secrets
+}
+
+fn collect_query_secret(out: &mut Vec<String>, raw_key: &str, raw_value: &str) {
+    if raw_value.is_empty() {
+        return;
+    }
+    let key_lower = percent_decode(raw_key).to_ascii_lowercase();
+    if key_lower == "authmechanismproperties" {
+        for candidate in [raw_value.to_owned(), percent_decode(raw_value)] {
+            for prop in candidate.split(',') {
+                if let Some((prop_key, prop_val)) = prop.split_once(':') {
+                    let prop_lower = prop_key.trim().to_ascii_lowercase();
+                    if prop_lower == "aws_session_token"
+                        || prop_lower.contains("token")
+                        || prop_lower.contains("secret")
+                        || prop_lower.contains("password")
+                        || prop_lower.contains("credential")
+                        || prop_lower.contains("key")
+                    {
+                        push_secret_variants(out, prop_val.trim());
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if is_sensitive_query_key(&key_lower) {
+        push_secret_variants(out, raw_value);
+    }
+}
+
+fn is_sensitive_query_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "token"
+            | "secret"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "pwd"
+            | "access_token"
+            | "auth"
+            | "sig"
+            | "signature"
+            | "sas"
+            | "secret_access_key"
+            | "aws_secret_access_key"
+            | "aws_session_token"
+            | "client_secret"
+            | "credentials"
+            | "service_account_key"
+            | "tlscertificatekeyfilepassword"
+            | "proxypassword"
+    )
+}
+
+/// Scrubs userinfo from any reformatted `mongodb://` or `mongodb+srv://` URI
+/// echoed in driver error text.
+fn scrub_inline_mongo_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = find_mongo_scheme(rest) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let scheme_end = after
+            .find("://")
+            .expect("invariant: find_mongo_scheme matched ://")
+            + 3;
+        out.push_str(&after[..scheme_end]);
+        let tail = &after[scheme_end..];
+        let token_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+            .unwrap_or(tail.len());
+        let token = &tail[..token_end];
+        let authority_end = token.find(['/', '?']).unwrap_or(token.len());
+        let authority = &token[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<redacted>@");
+            out.push_str(&token[at_pos + 1..]);
+        } else {
+            out.push_str(token);
+        }
+        rest = &tail[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_mongo_scheme(haystack: &str) -> Option<usize> {
+    let lower = haystack.to_ascii_lowercase();
+    let a = lower.find("mongodb://");
+    let b = lower.find("mongodb+srv://");
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 /// Decodes `%XX` sequences in a URL password so decoded copies echoed by the
@@ -276,6 +494,8 @@ mod tests {
     #[case::max_time_ms(50, SinkFailureKind::Transient)]
     #[case::not_writable_primary(10107, SinkFailureKind::Transient)]
     #[case::write_conflict(112, SinkFailureKind::Transient)]
+    #[case::namespace_not_found(26, SinkFailureKind::Gone)]
+    #[case::database_drop_pending(215, SinkFailureKind::Gone)]
     #[case::invalid_namespace(73, SinkFailureKind::Permanent)]
     #[case::unknown_code(999_999, SinkFailureKind::Unrecognized)]
     fn classifies_mongodb_server_codes(#[case] code: i32, #[case] expected: SinkFailureKind) {
@@ -289,6 +509,36 @@ mod tests {
         let redacted = redact_uri_credentials(raw, Some(uri));
         assert!(!redacted.contains("s3cr@t/pass"), "{redacted}");
         assert!(!redacted.contains("s3cr%40t%2Fpass"), "{redacted}");
+        assert!(!redacted.contains("goodfetch"), "{redacted}");
+        assert!(redacted.contains("<redacted-uri>"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_multi_host_uri_credentials_query_secrets_and_hash_suffix() {
+        let uri = "  mongodb://svc_user:p%40ss#hashpart@169.254.169.254:27017,replica2.internal:27017/goodfetch?replicaSet=rs0&tlsCertificateKeyFilePassword=tls%2Fsecret99&proxyPassword=proxy_pw_77&authMechanismProperties=SERVICE_NAME:mongo,AWS_SESSION_TOKEN:aws%2Btok_88  ";
+        let raw = concat!(
+            "connect failed for mongodb://svc_user:p%40ss#hashpart@169.254.169.254:27017,replica2.internal:27017/goodfetch?replicaSet=rs0&tlsCertificateKeyFilePassword=tls%2Fsecret99&proxyPassword=proxy_pw_77&authMechanismProperties=SERVICE_NAME:mongo,AWS_SESSION_TOKEN:aws%2Btok_88: ",
+            "user=svc_user raw_pw=p%40ss#hashpart dec_pw=p@ss#hashpart ",
+            "tls=tls/secret99 tls_raw=tls%2Fsecret99 proxy=proxy_pw_77 ",
+            "aws_raw=aws%2Btok_88 aws_dec=aws+tok_88"
+        );
+        let redacted = redact_uri_credentials(raw, Some(uri));
+        for leaked in [
+            "svc_user",
+            "p%40ss#hashpart",
+            "p@ss#hashpart",
+            "hashpart",
+            "tls/secret99",
+            "tls%2Fsecret99",
+            "proxy_pw_77",
+            "aws%2Btok_88",
+            "aws+tok_88",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret `{leaked}` leaked in: {redacted}"
+            );
+        }
         assert!(redacted.contains("<redacted-uri>"), "{redacted}");
     }
 

@@ -11,9 +11,11 @@ mod mongo;
 mod protocol;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use goodfetch_protocol::plugin::{COOKIE, COOKIE_VARIABLE};
 use secrecy::SecretString;
+use tracing_subscriber::EnvFilter;
 
 use crate::error::StartupError;
 use crate::mongo::{DEFAULT_TARGET, MongoBackend, MongoConfig};
@@ -40,7 +42,9 @@ fn main() -> ExitCode {
     reason = "Sink process main reads plugin cookie/config env vars and binds stdio JSON-RPC + stderr tracing (ADRs 0033 and 0059)"
 )]
 fn run() -> Result<(), StartupError> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .with_target(false)
@@ -67,14 +71,14 @@ fn run() -> Result<(), StartupError> {
         .build()
         .map_err(|err| StartupError(format!("failed to build Tokio runtime: {err}")))?;
 
-    let mut backend = MongoBackend::new(MongoConfig {
+    let backend = Arc::new(MongoBackend::new(MongoConfig {
         uri,
         database,
         target,
-    });
+    }));
 
     runtime.block_on(async move {
-        protocol::serve_stdio(tokio::io::stdin(), tokio::io::stdout(), &mut backend)
+        protocol::serve_stdio(tokio::io::stdin(), tokio::io::stdout(), backend)
             .await
             .map_err(|err| StartupError(format!("stdio protocol error: {err}")))
     })

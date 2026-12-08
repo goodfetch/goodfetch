@@ -407,8 +407,9 @@ pub fn contribution_with(
     pages.product.opened(Arc::new(Opener {
         pages: pages.clone(),
     }));
-    // Route calls on Sessions driven through a Browser host over their link.
-    let contribution = contribution.guarded(&remote.guard());
+    // Route calls on Sessions driven through a Browser host over their link,
+    // settling remote `$/cancel` replies before answering the Client.
+    let contribution = contribution.guarded_settling_cancellation(&remote.guard());
     // A call on a page a fetch tier serves from a document is the
     // Product's to answer, serve or refuse (ADR 0093).
     let product = Arc::clone(&pages.product);

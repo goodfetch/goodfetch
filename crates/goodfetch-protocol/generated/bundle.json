@@ -47755,7 +47755,9 @@
                                 },
                                 "endpoint": {
                                   "arrived_in": "0.1",
-                                  "description": "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in); defaults to `https://email.<region>.amazonaws.com`.",
+                                  "description": "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://email.<region>.amazonaws.com`.",
+                                  "maxLength": 2048,
+                                  "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
                                   "type": [
                                     "string",
                                     "null"
@@ -47918,7 +47920,9 @@
                             },
                             "endpoint": {
                               "arrived_in": "0.1",
-                              "description": "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in); defaults to `https://sns.<region>.amazonaws.com/`.",
+                              "description": "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://sns.<region>.amazonaws.com/`.",
+                              "maxLength": 2048,
+                              "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
                               "type": [
                                 "string",
                                 "null"
@@ -55178,7 +55182,9 @@
                                 },
                                 "endpoint": {
                                   "arrived_in": "0.1",
-                                  "description": "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in); defaults to `https://email.<region>.amazonaws.com`.",
+                                  "description": "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://email.<region>.amazonaws.com`.",
+                                  "maxLength": 2048,
+                                  "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
                                   "type": [
                                     "string",
                                     "null"
@@ -55341,7 +55347,9 @@
                             },
                             "endpoint": {
                               "arrived_in": "0.1",
-                              "description": "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in); defaults to `https://sns.<region>.amazonaws.com/`.",
+                              "description": "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://sns.<region>.amazonaws.com/`.",
+                              "maxLength": 2048,
+                              "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
                               "type": [
                                 "string",
                                 "null"
@@ -63197,7 +63205,9 @@
                                 },
                                 "endpoint": {
                                   "arrived_in": "0.1",
-                                  "description": "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in); defaults to `https://email.<region>.amazonaws.com`.",
+                                  "description": "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://email.<region>.amazonaws.com`.",
+                                  "maxLength": 2048,
+                                  "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
                                   "type": [
                                     "string",
                                     "null"
@@ -63360,7 +63370,9 @@
                             },
                             "endpoint": {
                               "arrived_in": "0.1",
-                              "description": "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in); defaults to `https://sns.<region>.amazonaws.com/`.",
+                              "description": "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://sns.<region>.amazonaws.com/`.",
+                              "maxLength": 2048,
+                              "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
                               "type": [
                                 "string",
                                 "null"

@@ -88,7 +88,8 @@ impl Sns {
     ///
     /// [`ApiUnusable::Region`] or [`ApiUnusable::Topic`] when the region or
     /// the topic's ARN is unusable, [`ApiUnusable::Url`] for an endpoint URL
-    /// that is no `http` or `https` URL with a host, and
+    /// that is not an `https:` URL (or plain `http:` on loopback) with a host,
+    /// no credentials, query or fragment and a valid HTTP URI, and
     /// [`ApiUnusable::Refused`] when the egress policy refuses the endpoint
     /// (ADR 0017), so the configuration fails rather than each delivery.
     pub fn new(
@@ -109,6 +110,7 @@ impl Sns {
             None => Url::parse(&format!("https://sns.{region}.amazonaws.com/"))
                 .map_err(|_| ApiUnusable::Region)?,
         };
+        api::check_aws_endpoint_url(&url)?;
         api::usable_host(&url, &endpoint)?;
         Ok(Self {
             name: name.into(),

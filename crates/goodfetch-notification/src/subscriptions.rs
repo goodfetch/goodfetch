@@ -30,7 +30,7 @@ use goodfetch_protocol::notifications::{
     NotificationEvent, NotificationSubscribeParams, NotificationSubscribeResult,
     NotificationUnsubscribeParams, NotificationUnsubscribeResult,
 };
-use goodfetch_protocol::run::{RunAxes, RunId, RunReport};
+use goodfetch_protocol::run::{Lifecycle, RunAxes, RunId, RunReport};
 use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -173,20 +173,66 @@ struct SubscriptionRunEndObserver {
     rate_limit: OnceLock<Arc<RateLimit>>,
 }
 
-async fn has_configured_channels(check: &RunEndCheck<'_>) -> bool {
+fn possible_run_end_events(lifecycle: Lifecycle) -> &'static [NotificationEvent] {
+    match lifecycle {
+        Lifecycle::Running => &[],
+        Lifecycle::Finished => &[
+            NotificationEvent::RUN_FINISHED,
+            NotificationEvent::VERDICT_REJECTED,
+            NotificationEvent::VERDICT_NEEDS_REVIEW,
+            NotificationEvent::RUN_INCOMPLETE,
+        ],
+        Lifecycle::Stopped => &[
+            NotificationEvent::RUN_STOPPED,
+            NotificationEvent::VERDICT_REJECTED,
+            NotificationEvent::VERDICT_NEEDS_REVIEW,
+            NotificationEvent::RUN_INCOMPLETE,
+        ],
+        Lifecycle::Failed => &[
+            NotificationEvent::RUN_FAILED,
+            NotificationEvent::VERDICT_REJECTED,
+            NotificationEvent::VERDICT_NEEDS_REVIEW,
+            NotificationEvent::RUN_INCOMPLETE,
+        ],
+    }
+}
+
+fn resolved_has_matching_channel(
+    resolved: &Resolved,
+    check: &RunEndCheck<'_>,
+    possible: &[NotificationEvent],
+) -> bool {
+    if resolved
+        .value(&NOTIFICATIONS_CHANNELS)
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty)
+    {
+        return false;
+    }
+    let run_tags: Vec<String> = check
+        .tags
+        .iter()
+        .map(|tag| tag.as_str().to_owned())
+        .collect();
+    configured_channels(resolved).into_iter().any(|(_, cfg)| {
+        matches_runs(cfg.runs.as_deref(), &run_tags)
+            && possible
+                .iter()
+                .any(|event| cfg.receives_for(*event, check.product))
+    })
+}
+
+async fn has_matching_configured_channels(
+    check: &RunEndCheck<'_>,
+    possible: &[NotificationEvent],
+) -> bool {
     if let Some(resolved) = check.settings {
-        return resolved
-            .value(&NOTIFICATIONS_CHANNELS)
-            .as_object()
-            .is_some_and(|map| !map.is_empty());
+        return resolved_has_matching_channel(resolved, check, possible);
     }
     let snapshot = check.engine.settings().snapshot().await;
-    snapshot.resolved().is_ok_and(|resolved| {
-        resolved
-            .value(&NOTIFICATIONS_CHANNELS)
-            .as_object()
-            .is_some_and(|map| !map.is_empty())
-    })
+    snapshot
+        .resolved()
+        .is_ok_and(|resolved| resolved_has_matching_channel(resolved, check, possible))
 }
 
 fn run_end_message(
@@ -251,10 +297,20 @@ impl RunEndHandler for SubscriptionRunEndObserver {
         check: &'a RunEndCheck<'a>,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            if !self.store.is_empty().await {
+            let possible = possible_run_end_events(check.lifecycle);
+            if possible.is_empty() {
+                return false;
+            }
+            if self
+                .store
+                .list()
+                .await
+                .iter()
+                .any(|sub| possible.iter().any(|event| sub.receives(event)))
+            {
                 return true;
             }
-            has_configured_channels(check).await
+            has_matching_configured_channels(check, possible).await
         })
     }
 
@@ -462,10 +518,10 @@ async fn subscribe(
             format!("invalid webhook URL `{}`: {error}", params.url),
         )
     })?;
-    if url.host_str().is_none_or(str::is_empty) {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
-            "a webhook URL must include a host",
+            "a webhook URL must be an `http` or `https` URL with a host",
         ));
     }
 

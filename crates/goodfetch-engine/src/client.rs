@@ -110,6 +110,12 @@ pub struct SentRaw {
 }
 
 impl SentRaw {
+    /// The JSON-RPC request ID this call was sent under.
+    #[must_use]
+    pub(crate) fn id(&self) -> &RequestId {
+        &self.id
+    }
+
     /// The handler's raw JSON result in its original wire line.
     ///
     /// # Errors

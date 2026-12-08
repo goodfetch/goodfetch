@@ -155,9 +155,14 @@ pub struct ChannelSes {
     #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
     pub session_token: Option<String>,
     /// Optional SES endpoint URL override (such as a VPC endpoint or local
-    /// stand-in); defaults to `https://email.<region>.amazonaws.com`.
+    /// stand-in; plain `http:` is allowed only on loopback); defaults to
+    /// `https://email.<region>.amazonaws.com`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(
+        length(max = 2048),
+        pattern(AWS_ENDPOINT_PATTERN),
+        extend("arrived_in" = "0.1")
+    )]
     pub endpoint: Option<String>,
 }
 
@@ -264,9 +269,14 @@ pub struct ChannelSns {
     #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
     pub session_token: Option<String>,
     /// Optional SNS endpoint URL override (such as a VPC endpoint or local
-    /// stand-in); defaults to `https://sns.<region>.amazonaws.com/`.
+    /// stand-in; plain `http:` is allowed only on loopback); defaults to
+    /// `https://sns.<region>.amazonaws.com/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
+    #[schemars(
+        length(max = 2048),
+        pattern(AWS_ENDPOINT_PATTERN),
+        extend("arrived_in" = "0.1")
+    )]
     pub endpoint: Option<String>,
     // jscpd:ignore-end
 }
@@ -314,6 +324,17 @@ pub struct ChannelSettings {
 
 /// What `runs` holds.
 const RUNS_PATTERN: &str = "^(all|tagged:.+)$";
+
+/// Maximum byte length of an AWS Notification channel endpoint override URL
+/// (`email.ses.endpoint` or `sns.endpoint`), keeping constructed request URIs
+/// well below `http::uri::MAX_LEN` (65,535 bytes).
+pub const MAX_AWS_ENDPOINT_LEN: usize = 2048;
+
+/// What `email.ses.endpoint` and `sns.endpoint` hold in JSON Schema: an
+/// `http://` or `https://` URL with a non-empty authority, no embedded
+/// credentials, no query or fragment, and no whitespace. Rust validation
+/// further restricts plain `http://` to loopback hosts.
+const AWS_ENDPOINT_PATTERN: &str = "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$";
 
 impl ChannelSettings {
     /// Reads `value` as a channel's entry.
@@ -396,6 +417,11 @@ impl ChannelSettings {
         for (key, text) in references {
             reference(key, text)?;
         }
+        aws_endpoint(
+            "email.ses.endpoint",
+            ses.and_then(|ses| ses.endpoint.as_deref()),
+        )?;
+        aws_endpoint("sns.endpoint", sns.and_then(|sns| sns.endpoint.as_deref()))?;
         if settings.channel_type.as_deref() == Some(WEBHOOK) {
             if settings.url.is_none() {
                 return Err(
@@ -543,6 +569,113 @@ fn reference(key: &str, text: Option<&str>) -> Result<(), String> {
         )),
         None | Some(Ok(_)) => Ok(()),
     }
+}
+
+/// Whether `text`, the value of an AWS endpoint override (`email.ses.endpoint`
+/// or `sns.endpoint`), is an `https:` URL (or plain `http:` on loopback) with
+/// a non-empty host, valid optional port, no embedded credentials, no query or
+/// fragment, no whitespace/control/disallowed URI characters, and at most
+/// [`MAX_AWS_ENDPOINT_LEN`] bytes. Never repeats `text` on error.
+fn aws_endpoint(key: &str, text: Option<&str>) -> Result<(), String> {
+    let Some(raw) = text else {
+        return Ok(());
+    };
+    let refused = |detail: &str| {
+        Err(format!(
+            "a Notification channel's `{key}` must be an `https:` URL (or plain `http:` on loopback) with a host, no credentials, no query or fragment, and at most {MAX_AWS_ENDPOINT_LEN} bytes: {detail}"
+        ))
+    };
+    if raw.len() > MAX_AWS_ENDPOINT_LEN {
+        return refused("endpoint exceeds maximum length");
+    }
+    if raw.bytes().any(|byte| {
+        !byte.is_ascii_graphic()
+            || matches!(
+                byte,
+                b'?' | b'#' | b'\\' | b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`'
+            )
+    }) {
+        return refused("endpoint contains disallowed characters, query, fragment, or whitespace");
+    }
+    let (is_https, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return refused("scheme must be `https://` (or `http://` on loopback)");
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return refused("authority must name a host without embedded credentials");
+    }
+    if path.is_some_and(|path| path.contains('[') || path.contains(']')) {
+        return refused("path contains unencoded brackets");
+    }
+    let Some(is_loopback) = parse_endpoint_authority(authority) else {
+        return refused("host or port is invalid");
+    };
+    if !is_https && !is_loopback {
+        return refused(
+            "plain `http:` is allowed only for a loopback address (`localhost`, `127.0.0.0/8`, or `[::1]`)",
+        );
+    }
+    Ok(())
+}
+
+/// Validates an endpoint URL authority (`host[:port]` or `[ipv6][:port]`) and
+/// returns whether its host is loopback (`localhost`, `127.0.0.0/8`, or `[::1]`).
+fn parse_endpoint_authority(authority: &str) -> Option<bool> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, after_close) = after_open.split_once(']')?;
+        let ip: std::net::Ipv6Addr = addr.parse().ok()?;
+        validate_optional_port(after_close)?;
+        return Some(ip.is_loopback());
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
+    let (host, after_host) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = after_host {
+        validate_port(port)?;
+    }
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(true);
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.is_loopback());
+    }
+    Some(false)
+}
+
+fn validate_optional_port(after_close: &str) -> Option<()> {
+    if after_close.is_empty() {
+        return Some(());
+    }
+    let port = after_close.strip_prefix(':')?;
+    validate_port(port)
+}
+
+fn validate_port(port: &str) -> Option<()> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let _: u16 = port.parse().ok()?;
+    Some(())
 }
 
 impl crate::catalog::SettingJson for ChannelSettings {

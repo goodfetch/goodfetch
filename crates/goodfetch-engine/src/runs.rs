@@ -217,6 +217,13 @@ const COMMANDS: usize = 256;
 pub struct RunEndCheck<'a> {
     /// The engine's shared context (machine settings, clock).
     pub engine: &'a EngineContext,
+    /// The Product running this engine.
+    pub product: Product,
+    /// The Run's tags (for matching `notifications.channels.<name>.runs`).
+    pub tags: &'a Tags,
+    /// The Run's ending Lifecycle (for skipping observers whose events cannot
+    /// fire for this ending).
+    pub lifecycle: Lifecycle,
     /// The Run's resolved settings when its start resolved them.
     pub settings: Option<&'a Resolved>,
 }
@@ -8280,46 +8287,24 @@ struct Recording {
 impl Recording {
     /// Ends `closing`'s Run, then records its end; a stop its run file could
     /// not record goes to the registry alone, its Run index row left as it
-    /// was, as after a crash (ADR 0122). A critical storage stop raises ADR
-    /// 0027's `run_incomplete` Notification once per stop.
+    /// was, as after a crash (ADR 0122). Recorded stops deliver ADR 0027's
+    /// `run_stopped` / `run_incomplete` Notifications through the Run-end
+    /// observers and delivery ledger inside `closing.end()`; only an
+    /// unrecorded critical storage stop (where observers did not run)
+    /// dispatches `storage_critical_stop_notification` directly.
     async fn end(self, closing: Closing) {
         let run_id = closing.run.identity.id().clone();
         let ended = Box::pin(closing.end()).await;
-        match &ended {
-            Ended::Report(report)
-                if matches!(
-                    &report.stop_reason,
-                    Some(StopReason::Resources {
-                        resource: goodfetch_protocol::run::Resource::Storage,
-                        ..
-                    })
-                ) =>
-            {
-                let folder = match &report.stop_reason {
-                    Some(StopReason::Resources { folder, .. }) => folder.as_deref(),
-                    _ => None,
-                };
-                let notification = crate::notification::storage_critical_stop_notification(
-                    &run_id,
-                    self.epoch,
-                    self.product,
-                    folder,
-                    report.ended_at,
-                );
-                self.engine.dispatch_notification(notification).await;
-            }
-            Ended::Unrecorded(exhausted, _) => {
-                let folder = exhausted.folder.display().to_string();
-                let notification = crate::notification::storage_critical_stop_notification(
-                    &run_id,
-                    self.epoch,
-                    self.product,
-                    Some(folder.as_str()),
-                    self.clock.point_in_time(),
-                );
-                self.engine.dispatch_notification(notification).await;
-            }
-            _ => {}
+        if let Ended::Unrecorded(exhausted, _) = &ended {
+            let folder = exhausted.folder.display().to_string();
+            let notification = crate::notification::storage_critical_stop_notification(
+                &run_id,
+                self.epoch,
+                self.product,
+                Some(folder.as_str()),
+                self.clock.point_in_time(),
+            );
+            self.engine.dispatch_notification(notification).await;
         }
         let Some(report) = ended.report() else {
             if matches!(ended, Ended::Interrupted(_)) {
@@ -8862,6 +8847,9 @@ async fn write_end_and_notify(
 ) -> WriteEnd {
     let check = RunEndCheck {
         engine: inputs.engine,
+        product: inputs.product,
+        tags: inputs.tags,
+        lifecycle: facts.lifecycle,
         settings: inputs.settings,
     };
     let mut active_observers = Vec::new();

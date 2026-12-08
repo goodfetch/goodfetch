@@ -18,9 +18,9 @@ use goodfetch_protocol::plugin::notification::{
     NotificationSendParams, NotificationSendResult,
 };
 
-use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler};
+use super::{Accounts, Failure, PluginCall, Primitive};
 use crate::call_error::{CallError, named};
-use crate::client::Client;
+use crate::client::{Client, ClientRawError};
 use crate::clock::Clock;
 use crate::deadline::Deadline;
 use crate::plugin_host::instance::{
@@ -128,6 +128,52 @@ pub struct SdkNotificationChannel {
     clock: Clock,
 }
 
+/// RAII guard that reports an in-flight Effect-class SDK `notification.send`
+/// call uncertain at most once if abandoned by deadline expiry, Connection
+/// drop, or caller cancellation/drop.
+struct UncertainGuard {
+    state: Option<(Arc<dyn UncertainReporter>, UncertainCall)>,
+}
+
+impl UncertainGuard {
+    fn new(uncertain: Arc<dyn UncertainReporter>, plugin: String, call_id: RequestId) -> Self {
+        Self {
+            state: Some((
+                uncertain,
+                UncertainCall {
+                    plugin,
+                    call_id,
+                    method: NOTIFICATION_SEND.to_owned(),
+                    reason: UncertainReason::Interrupted,
+                },
+            )),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.state = None;
+    }
+
+    fn report_now(&mut self) {
+        if let Some((reporter, call)) = self.state.take() {
+            tracing::warn!(
+                plugin = %call.plugin,
+                call_id = ?call.call_id,
+                method = %call.method,
+                reason = call.reason.as_str(),
+                "an abandoned Effect-class SDK notification call is uncertain"
+            );
+            reporter.report(call);
+        }
+    }
+}
+
+impl Drop for UncertainGuard {
+    fn drop(&mut self) {
+        self.report_now();
+    }
+}
+
 impl SdkNotificationChannel {
     /// The SDK-handler Notification channel `name` (serving `channel`) served
     /// by `client`, timed on `clock`.
@@ -145,6 +191,7 @@ impl SdkNotificationChannel {
         &self,
         params: &NotificationSendParams,
         deadline: Option<&Deadline>,
+        uncertain: Option<Arc<dyn UncertainReporter>>,
     ) -> Result<Received, CallFailure> {
         let wire_params = NotificationSendParams {
             event_id: params.event_id.clone(),
@@ -153,23 +200,62 @@ impl SdkNotificationChannel {
             link: params.link.clone(),
             handler: Some(self.name.clone()),
         };
-        call_sdk_handler(
-            &self.client,
-            &self.clock,
-            NOTIFICATION_SEND,
-            &wire_params,
-            (deadline.map(|d| (d, WaitedFor::PLUGIN_ANSWER)), None),
-            || unavailable(&self.channel),
-            (
-                NOTIFICATION_HANDLER_FAILED.name,
-                &[
-                    ("channel", &self.channel),
-                    ("handler", &self.name),
-                    ("event_id", &params.event_id),
-                ],
-            ),
-        )
-        .await
+        let mut sent = self
+            .client
+            .send_raw(NOTIFICATION_SEND, &wire_params)
+            .await
+            .map_err(|_| CallFailure::Unavailable(unavailable(&self.channel)))?;
+        let mut guard = uncertain
+            .map(|reporter| UncertainGuard::new(reporter, self.name.clone(), sent.id().clone()));
+        let outcome = match deadline {
+            Some(deadline) => match deadline
+                .within(&self.clock, WaitedFor::PLUGIN_ANSWER, sent.answer())
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(exceeded) => {
+                    sent.cancel().await;
+                    if let Some(guard) = guard.as_mut() {
+                        guard.report_now();
+                    }
+                    return Err(CallFailure::DeadlineExceeded(exceeded));
+                }
+            },
+            None => sent.answer().await,
+        };
+        match outcome {
+            Ok(received) => {
+                if let Some(guard) = guard.as_mut() {
+                    guard.disarm();
+                }
+                Ok(received)
+            }
+            Err(ClientRawError::Answered(mut error)) => {
+                if let Some(guard) = guard.as_mut() {
+                    guard.disarm();
+                }
+                if error.data.code == NOTIFICATION_HANDLER_FAILED.name {
+                    for (key, value) in [
+                        ("channel", self.channel.as_str()),
+                        ("handler", self.name.as_str()),
+                        ("event_id", params.event_id.as_str()),
+                    ] {
+                        error
+                            .data
+                            .details
+                            .entry(key.to_owned())
+                            .or_insert_with(|| serde_json::Value::String(value.to_owned()));
+                    }
+                }
+                Err(CallFailure::Answered(error))
+            }
+            Err(_) => {
+                if let Some(guard) = guard.as_mut() {
+                    guard.report_now();
+                }
+                Err(CallFailure::Unavailable(unavailable(&self.channel)))
+            }
+        }
     }
 }
 
@@ -182,16 +268,20 @@ impl NotificationPrimitives for SdkNotificationChannel {
         &'call self,
         params: &'call NotificationSendParams,
     ) -> BoxFuture<'call, Result<Received, CallFailure>> {
-        Box::pin(self.call_client(params, None))
+        Box::pin(self.call_client(params, None, None))
     }
 
     fn send_under<'call>(
         &'call self,
         params: &'call NotificationSendParams,
         deadline: &'call Deadline,
-        _uncertain: Arc<dyn UncertainReporter>,
+        uncertain: Arc<dyn UncertainReporter>,
     ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
-        Some(Box::pin(self.call_client(params, Some(deadline))))
+        Some(Box::pin(self.call_client(
+            params,
+            Some(deadline),
+            Some(uncertain),
+        )))
     }
 }
 
@@ -491,3 +581,6 @@ pub fn unavailable(channel: &str) -> CallError {
         },
     )
 }
+
+#[cfg(test)]
+mod tests;

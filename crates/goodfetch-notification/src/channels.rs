@@ -24,7 +24,7 @@ use goodfetch_engine::run_state::RunStateError;
 use goodfetch_engine::sandbox_probe::SandboxProbe;
 use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::webhook_signing::{Signer, SigningKey};
+use goodfetch_engine::webhook_signing::{EndpointId, Scheme, Signer, SigningKey};
 use goodfetch_protocol::notifications::{
     ChannelEmail, ChannelSes, ChannelSettings, ChannelSns, ChannelTarget, EmailProvider,
     MailgunRegion, NOTIFICATIONS_CHANNELS, SmtpSecurity, WebhookPayload,
@@ -35,6 +35,7 @@ use goodfetch_protocol::secret_reference::SecretReference;
 use secrecy::{ExposeSecret as _, SecretString};
 use url::Url;
 
+use crate::api;
 use crate::chat::Chat;
 use crate::driver::{Channel, Driver};
 use crate::email::{
@@ -132,6 +133,14 @@ impl BuiltChannel {
     ///
     /// Returns a run-state error if the delivery ledger cannot be read or
     /// written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe: dropping the future mid-delivery may leave the
+    /// delivery ledger row in `sending` (or `delivered` if already settled)
+    /// and an in-flight HTTP, SMTP, or Plugin request partially executed; a
+    /// later call for the same `(event_id, channel)` reads the recorded ledger
+    /// state rather than resending blindly.
     pub async fn deliver_now(
         &self,
         driver: &Driver,
@@ -149,6 +158,13 @@ impl BuiltChannel {
 
     /// Sends `message` once with rate limiting (for engine-level notifications
     /// outside any Run file). Returns `true` on delivery, `false` on failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future while waiting on `rate_limit` cancels cleanly; once
+    /// the underlying channel's `send` has started, dropping it closes or
+    /// abandons the in-flight request, so the destination may or may not have
+    /// received the Notification.
     pub async fn send_once(&self, message: &Message, rate_limit: &RateLimit) -> bool {
         match self {
             Self::Webhook(channel) => send_one(channel, message, rate_limit).await,
@@ -192,6 +208,14 @@ pub fn matches_runs(runs: Option<&str>, run_tags: &[String]) -> bool {
 
 /// Builds a [`BuiltChannel`] from the `notifications.channels.<name>` entry
 /// `settings`, resolving every Secret reference through `inputs.secrets`.
+///
+/// # Cancel safety
+///
+/// Cancel-safe for built-in and SDK channels: resolving Secret references and
+/// validating endpoints produces no external delivery side effects. For a
+/// process Notification channel Plugin, dropping the future mid-launch cancels
+/// the caller's wait while the Run's [`RunPlugins`] owner manages any spawned
+/// process.
 pub async fn build_channel(
     name: &str,
     settings: &ChannelSettings,
@@ -310,16 +334,37 @@ async fn resolve_aws_credentials(
 }
 
 fn parse_optional_endpoint(name: &str, key: &str, raw: Option<&str>) -> Result<Option<Url>, ()> {
-    match raw {
-        None => Ok(None),
-        Some(text) => match Url::parse(text) {
-            Ok(url) => Ok(Some(url)),
-            Err(error) => {
-                tracing::warn!(channel = name, key, %error, "Notification channel endpoint URL is invalid");
-                Err(())
-            }
-        },
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    if text.len() > goodfetch_protocol::notifications::MAX_AWS_ENDPOINT_LEN
+        || text.bytes().any(|byte| !byte.is_ascii_graphic())
+    {
+        tracing::warn!(
+            channel = name,
+            key,
+            "Notification channel endpoint URL is invalid"
+        );
+        return Err(());
     }
+    let Ok(url) = Url::parse(text) else {
+        tracing::warn!(
+            channel = name,
+            key,
+            "Notification channel endpoint URL is invalid"
+        );
+        return Err(());
+    };
+    if let Err(error) = api::check_aws_endpoint_url(&url) {
+        tracing::warn!(
+            channel = name,
+            key,
+            %error,
+            "Notification channel endpoint URL is invalid"
+        );
+        return Err(());
+    }
+    Ok(Some(url))
 }
 
 async fn build_webhook(
@@ -355,7 +400,22 @@ async fn build_webhook(
         tracing::warn!(channel = name, "webhook signing key is invalid");
         return BuildOutcome::Failed;
     };
-    let Ok(signer) = Signer::new(vec![key], None) else {
+    let endpoint_id = if key.scheme() == Scheme::V2a {
+        match EndpointId::new(name) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                tracing::warn!(
+                    channel = name,
+                    %error,
+                    "webhook channel name cannot be used as a Standard Webhooks v2a endpoint ID"
+                );
+                return BuildOutcome::Failed;
+            }
+        }
+    } else {
+        EndpointId::new(name).ok()
+    };
+    let Ok(signer) = Signer::new(vec![key], endpoint_id) else {
         tracing::warn!(channel = name, "webhook signer could not be built");
         return BuildOutcome::Failed;
     };
@@ -478,48 +538,84 @@ async fn build_email_provider(
         EmailProvider::Ses => build_ses(name, email.ses.as_ref()?, inputs).await,
         EmailProvider::Resend => {
             let key = resolve_email_api_key(name, email.api_key.as_deref(), inputs).await?;
-            Resend::new(
+            match Resend::new(
                 &key,
                 inputs.overrides.resend.clone(),
                 inputs.endpoint.clone(),
-            )
-            .ok()
-            .map(Provider::Resend)
+            ) {
+                Ok(provider) => Some(Provider::Resend(provider)),
+                Err(error) => {
+                    tracing::warn!(
+                        channel = name,
+                        provider = "resend",
+                        %error,
+                        "email provider could not be constructed"
+                    );
+                    None
+                }
+            }
         }
         EmailProvider::Postmark => {
             let key = resolve_email_api_key(name, email.api_key.as_deref(), inputs).await?;
-            Postmark::new(
+            match Postmark::new(
                 &key,
                 inputs.overrides.postmark.clone(),
                 inputs.endpoint.clone(),
-            )
-            .ok()
-            .map(Provider::Postmark)
+            ) {
+                Ok(provider) => Some(Provider::Postmark(provider)),
+                Err(error) => {
+                    tracing::warn!(
+                        channel = name,
+                        provider = "postmark",
+                        %error,
+                        "email provider could not be constructed"
+                    );
+                    None
+                }
+            }
         }
         EmailProvider::Sendgrid => {
             let key = resolve_email_api_key(name, email.api_key.as_deref(), inputs).await?;
-            Sendgrid::new(
+            match Sendgrid::new(
                 &key,
                 inputs.overrides.sendgrid.clone(),
                 inputs.endpoint.clone(),
-            )
-            .ok()
-            .map(Provider::Sendgrid)
+            ) {
+                Ok(provider) => Some(Provider::Sendgrid(provider)),
+                Err(error) => {
+                    tracing::warn!(
+                        channel = name,
+                        provider = "sendgrid",
+                        %error,
+                        "email provider could not be constructed"
+                    );
+                    None
+                }
+            }
         }
         EmailProvider::Mailgun => {
             let mailgun = email.mailgun.as_ref()?;
             let domain = mailgun.domain.as_deref()?;
             let region = mailgun.region.unwrap_or(MailgunRegion::Us);
             let key = resolve_email_api_key(name, email.api_key.as_deref(), inputs).await?;
-            Mailgun::new(
+            match Mailgun::new(
                 &key,
                 domain,
                 region,
                 inputs.overrides.mailgun.clone(),
                 inputs.endpoint.clone(),
-            )
-            .ok()
-            .map(Provider::Mailgun)
+            ) {
+                Ok(provider) => Some(Provider::Mailgun(provider)),
+                Err(error) => {
+                    tracing::warn!(
+                        channel = name,
+                        provider = "mailgun",
+                        %error,
+                        "email provider could not be constructed"
+                    );
+                    None
+                }
+            }
         }
     }
 }

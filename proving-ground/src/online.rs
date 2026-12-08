@@ -17,8 +17,11 @@
 //!
 //! [recaptcha]
 //! site_key = "6Lc..."
+//! project_id = "my-gcp-project"
 //! secret_env = "PROVING_GROUND_RECAPTCHA_SECRET"
+//! mode = "score"
 //! min_score = 0.5
+//! expected_action = "proving_ground_verify"
 //!
 //! [hcaptcha]
 //! site_key = "..."
@@ -83,15 +86,20 @@
 //! never a pass (ADR 0064): an unreachable vendor, one out of quota, an
 //! error of its own or of the copy's keys, or a request that did not come
 //! through it.
+//!
+//! Size: one concern, the online copy's vendor dispatch, Siteverify/ALTCHA/
+//! Anubis/edge verifiers, and verdict storage.
 
 mod config;
 mod consent;
+mod recaptcha;
 mod trial;
 
 pub(crate) use self::config::Config;
+use self::recaptcha::Recaptcha;
 use self::trial::TrialVerdicts;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -117,9 +125,6 @@ const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest answer of a vendor's endpoint read.
 const ANSWER_LIMIT: usize = 64 * 1024;
 
-/// reCAPTCHA's own threshold when the configuration sets none.
-const RECAPTCHA_MIN_SCORE: f64 = 0.5;
-
 /// The bot score under which Cloudflare calls a request likely automated.
 const CLOUDFLARE_MIN_SCORE: f64 = 30.0;
 
@@ -131,6 +136,9 @@ const ALTCHA_LIFETIME_SECONDS: u64 = 600;
 
 /// The most ALTCHA challenges open at once; past it, none is issued.
 const ALTCHA_OPEN_LIMIT: usize = 10_000;
+
+/// The most Turnstile accepted-token digests kept for replay deduplication.
+const TURNSTILE_REPLAY_LIMIT: usize = 10_000;
 
 /// The cookie Anubis sets once a client passed its challenge.
 const ANUBIS_COOKIE: &str = "techaro.lol-anubis-auth";
@@ -200,11 +208,10 @@ impl Vendor {
     }
 }
 
-/// A vendor whose widget hands the tool a token the copy verifies.
+/// A vendor whose widget hands the tool a token verified via `siteverify`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TokenVendor {
     Turnstile,
-    Recaptcha,
     Hcaptcha,
     Cap,
 }
@@ -213,7 +220,6 @@ impl TokenVendor {
     fn vendor(self) -> Vendor {
         match self {
             Self::Turnstile => Vendor::Turnstile,
-            Self::Recaptcha => Vendor::Recaptcha,
             Self::Hcaptcha => Vendor::Hcaptcha,
             Self::Cap => Vendor::Cap,
         }
@@ -223,7 +229,6 @@ impl TokenVendor {
     fn field(self) -> &'static str {
         match self {
             Self::Turnstile => "cf-turnstile-response",
-            Self::Recaptcha => "g-recaptcha-response",
             Self::Hcaptcha => "h-captcha-response",
             Self::Cap => "cap-token",
         }
@@ -234,7 +239,6 @@ impl TokenVendor {
     fn siteverify(self) -> Option<&'static str> {
         match self {
             Self::Turnstile => Some("https://challenges.cloudflare.com/turnstile/v0/siteverify"),
-            Self::Recaptcha => Some("https://www.google.com/recaptcha/api/siteverify"),
             Self::Hcaptcha => Some("https://api.hcaptcha.com/siteverify"),
             Self::Cap => None,
         }
@@ -246,9 +250,6 @@ impl TokenVendor {
         match self {
             Self::Turnstile => format!(
                 r#"<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script><div class="cf-turnstile" data-sitekey="{key}"></div>"#
-            ),
-            Self::Recaptcha => format!(
-                r#"<script src="https://www.google.com/recaptcha/api.js" async defer></script><div class="g-recaptcha" data-sitekey="{key}"></div>"#
             ),
             Self::Hcaptcha => format!(
                 r#"<script src="https://js.hcaptcha.com/1/api.js" async defer></script><div class="h-captcha" data-sitekey="{key}"></div>"#
@@ -309,13 +310,45 @@ impl Verdict {
     }
 }
 
+/// Bounded FIFO cache of accepted Turnstile token SHA-256 digests.
+#[derive(Default)]
+struct ReplayCache {
+    seen: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl ReplayCache {
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.seen.contains(digest)
+    }
+
+    fn insert(&mut self, digest: [u8; 32]) -> bool {
+        if !self.seen.insert(digest) {
+            return false;
+        }
+        if self.order.len() >= TURNSTILE_REPLAY_LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.order.push_back(digest);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.seen.clear();
+        self.order.clear();
+    }
+}
+
 /// A configured token vendor, its secret read.
 struct Siteverify {
     vendor: TokenVendor,
     site_key: String,
     secret: String,
     endpoint: String,
-    min_score: f64,
+    expected_hostname: Option<String>,
+    replayed: Mutex<ReplayCache>,
 }
 
 /// ALTCHA's key, difficulty and the challenges it issued and has not
@@ -405,6 +438,7 @@ impl EdgeVendor {
 /// How one configured vendor is judged.
 enum Check {
     Siteverify(Siteverify),
+    Recaptcha(Recaptcha),
     Altcha(Altcha),
     Anubis { key: Vec<u8> },
     Edge(EdgeVendor),
@@ -415,6 +449,7 @@ impl Check {
     fn vendor(&self) -> Vendor {
         match self {
             Self::Siteverify(siteverify) => siteverify.vendor.vendor(),
+            Self::Recaptcha(_) => Vendor::Recaptcha,
             Self::Altcha(_) => Vendor::Altcha,
             Self::Anubis { .. } => Vendor::Anubis,
             Self::Edge(edge) => edge.vendor(),
@@ -447,6 +482,7 @@ struct SiteverifyAnswer {
     #[serde(default, rename = "error-codes")]
     error_codes: Vec<String>,
     score: Option<f64>,
+    hostname: Option<String>,
 }
 
 /// What ALTCHA's widget posts: the challenge it solved and its number.
@@ -481,36 +517,13 @@ impl Online {
                 .filter(|value| !value.is_empty())
                 .with_context(|| format!("the {vendor} secret's variable {variable} is unset"))
         };
-        let mut checks = Vec::new();
+        let origin_host = config
+            .origin
+            .as_deref()
+            .and_then(|origin| url::Url::parse(origin).ok())
+            .and_then(|parsed| parsed.host_str().map(str::to_owned));
+        let mut checks = build_token_checks(config, origin_host.as_deref(), &read)?;
         let mut edge_origins = Vec::new();
-        for (vendor, section) in [
-            (TokenVendor::Turnstile, &config.turnstile),
-            (TokenVendor::Recaptcha, &config.recaptcha),
-            (TokenVendor::Hcaptcha, &config.hcaptcha),
-            (TokenVendor::Cap, &config.cap),
-        ] {
-            let Some(section) = section else { continue };
-            let name = vendor.vendor().name();
-            let Some(endpoint) = section
-                .siteverify
-                .clone()
-                .or_else(|| vendor.siteverify().map(str::to_owned))
-            else {
-                bail!("the {name} section names no siteverify endpoint");
-            };
-            if section.min_score.is_some() && vendor != TokenVendor::Recaptcha {
-                bail!(
-                    "the {name} section sets min_score, which only reCAPTCHA and Cloudflare's bot score take"
-                );
-            }
-            checks.push(Check::Siteverify(Siteverify {
-                vendor,
-                site_key: section.site_key.clone(),
-                secret: read(name, &section.secret_env)?,
-                endpoint,
-                min_score: section.min_score.unwrap_or(RECAPTCHA_MIN_SCORE),
-            }));
-        }
         if let Some(section) = &config.altcha {
             checks.push(Check::Altcha(Altcha {
                 key: read("altcha", &section.secret_env)?.into_bytes(),
@@ -566,16 +579,24 @@ impl Online {
         })
     }
 
-    /// Clears recorded verdicts (unscoped and per-trial) and open ALTCHA
-    /// challenges so a previous attempt cannot leak into the next.
+    /// Clears recorded verdicts (unscoped and per-trial), open ALTCHA
+    /// challenges, and the Turnstile token-digest replay cache so a previous
+    /// attempt cannot leak into the next.
     pub(crate) fn reset(&self) {
         self.latest.lock().clear();
         self.trials.lock().clear();
         for check in &self.checks {
-            if let Check::Altcha(altcha) = check {
-                let mut issued = altcha.issued.lock();
-                issued.count = 0;
-                issued.open.clear();
+            match check {
+                Check::Altcha(altcha) => {
+                    let mut issued = altcha.issued.lock();
+                    issued.count = 0;
+                    issued.open.clear();
+                }
+                Check::Siteverify(siteverify) => {
+                    siteverify.replayed.lock().clear();
+                }
+                Check::Recaptcha(_) | Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) => {
+                }
             }
         }
     }
@@ -655,6 +676,14 @@ impl Online {
                         None => Verdict::new(check.vendor(), Outcome::Failed, "missing_token"),
                     }
                 }
+                Check::Recaptcha(recaptcha) => {
+                    match exchange::form_value(form(), "g-recaptcha-response")
+                        .filter(|token| !token.is_empty())
+                    {
+                        Some(token) => recaptcha.verify(&self.client, &token).await,
+                        None => Verdict::new(Vendor::Recaptcha, Outcome::Failed, "missing_token"),
+                    }
+                }
                 Check::Altcha(altcha) => altcha.verify(exchange::form_value(form(), "altcha")),
                 Check::Edge(edge) => self.edge(*edge, headers),
                 Check::Anubis { .. } | Check::Consent(_) => return None,
@@ -678,6 +707,13 @@ impl Online {
     /// Asks the vendor's endpoint about `token`.
     async fn verify(&self, siteverify: &Siteverify, token: &str) -> Verdict {
         let vendor = siteverify.vendor.vendor();
+        let digest: Option<[u8; 32]> = (siteverify.vendor == TokenVendor::Turnstile)
+            .then(|| Sha256::digest(token.as_bytes()).into());
+        if let Some(digest) = &digest
+            && siteverify.replayed.lock().contains(digest)
+        {
+            return Verdict::new(vendor, Outcome::Failed, "token_replayed");
+        }
         let request = self.client.post(&siteverify.endpoint);
         let request = if siteverify.vendor == TokenVendor::Cap {
             let body = serde_json::json!({ "secret": siteverify.secret, "response": token });
@@ -722,7 +758,14 @@ impl Online {
         let Ok(answer) = serde_json::from_slice::<SiteverifyAnswer>(&bytes) else {
             return Verdict::new(vendor, Outcome::Inconclusive, "malformed_answer");
         };
-        judge(siteverify, &answer)
+        let verdict = judge(siteverify, &answer);
+        if let Some(digest) = digest
+            && verdict.outcome == Outcome::Passed
+            && !siteverify.replayed.lock().insert(digest)
+        {
+            return Verdict::new(vendor, Outcome::Failed, "token_replayed");
+        }
+        verdict
     }
 
     /// The verdict the edge forwarded for `edge`, if the request came
@@ -745,10 +788,62 @@ impl Online {
     }
 }
 
-/// The verdict of a token vendor's answer.
+/// Builds configured Siteverify token vendor checks and Google reCAPTCHA Enterprise.
+fn build_token_checks(
+    config: &Config,
+    origin_host: Option<&str>,
+    read: &impl Fn(&str, &str) -> Result<String>,
+) -> Result<Vec<Check>> {
+    let mut checks = Vec::new();
+    for (vendor, section) in [
+        (TokenVendor::Turnstile, &config.turnstile),
+        (TokenVendor::Hcaptcha, &config.hcaptcha),
+        (TokenVendor::Cap, &config.cap),
+    ] {
+        let Some(section) = section else { continue };
+        let name = vendor.vendor().name();
+        let Some(endpoint) = section
+            .siteverify
+            .clone()
+            .or_else(|| vendor.siteverify().map(str::to_owned))
+        else {
+            bail!("the {name} section names no siteverify endpoint");
+        };
+        if section.expected_hostname.is_some() && vendor != TokenVendor::Turnstile {
+            bail!("the {name} section sets expected_hostname, which only turnstile takes");
+        }
+        let expected_hostname = (vendor == TokenVendor::Turnstile).then(|| {
+            section
+                .expected_hostname
+                .clone()
+                .or_else(|| origin_host.map(str::to_owned))
+                .unwrap_or_else(|| HOST.to_owned())
+        });
+        checks.push(Check::Siteverify(Siteverify {
+            vendor,
+            site_key: section.site_key.clone(),
+            secret: read(name, &section.secret_env)?,
+            endpoint,
+            expected_hostname,
+            replayed: Mutex::default(),
+        }));
+    }
+    if let Some(section) = &config.recaptcha {
+        checks.push(Check::Recaptcha(Recaptcha::new(
+            section,
+            read("recaptcha", &section.secret_env)?,
+            origin_host.map(str::to_owned),
+        )));
+    }
+    Ok(checks)
+}
+
+/// The verdict of a Siteverify token vendor's answer: any non-empty
+/// `error-codes` fails closed even when `success` is `true`, and Turnstile
+/// enforces a case-insensitive match on `hostname`.
 fn judge(siteverify: &Siteverify, answer: &SiteverifyAnswer) -> Verdict {
     let vendor = siteverify.vendor.vendor();
-    if !answer.success {
+    if !answer.error_codes.is_empty() {
         let outcome = if answer
             .error_codes
             .iter()
@@ -758,29 +853,32 @@ fn judge(siteverify: &Siteverify, answer: &SiteverifyAnswer) -> Verdict {
         } else {
             Outcome::Failed
         };
-        let reason = if answer.error_codes.is_empty() {
-            "refused".to_owned()
-        } else {
-            answer.error_codes.join(" ")
-        };
+        let reason = answer.error_codes.join(" ");
         return Verdict {
             score: answer.score,
             ..Verdict::new(vendor, outcome, &reason)
         };
     }
-    match answer.score {
-        Some(score)
-            if siteverify.vendor == TokenVendor::Recaptcha && score < siteverify.min_score =>
-        {
-            Verdict {
-                score: Some(score),
-                ..Verdict::new(vendor, Outcome::Failed, "score_below_threshold")
-            }
-        }
-        score => Verdict {
-            score,
-            ..Verdict::passed(vendor)
-        },
+    if !answer.success {
+        return Verdict {
+            score: answer.score,
+            ..Verdict::new(vendor, Outcome::Failed, "refused")
+        };
+    }
+    if let Some(expected_host) = &siteverify.expected_hostname
+        && !answer
+            .hostname
+            .as_deref()
+            .is_some_and(|host| host.eq_ignore_ascii_case(expected_host))
+    {
+        return Verdict {
+            score: answer.score,
+            ..Verdict::new(vendor, Outcome::Failed, "hostname_mismatch")
+        };
+    }
+    Verdict {
+        score: answer.score,
+        ..Verdict::passed(vendor)
     }
 }
 
@@ -960,6 +1058,7 @@ fn page(check: &Check, trial: Option<&str>) -> Reply {
     let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
     let widget = match check {
         Check::Siteverify(siteverify) => siteverify.vendor.widget(&siteverify.site_key),
+        Check::Recaptcha(recaptcha) => recaptcha.widget(),
         Check::Altcha(_) => altcha_widget(&suffix),
         Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) => String::new(),
     };

@@ -29,14 +29,16 @@ const SEED: u64 = 168;
 
 const HOST: &str = "challenges.test";
 
-/// What a stand-in received of one request: its `Content-Type` and body.
+/// What a stand-in received of one request: its target, headers, `Content-Type`, and body.
 struct Received {
+    target: String,
     content_type: String,
+    headers: Vec<(String, String)>,
     body: String,
 }
 
-/// A stand-in for a vendor's verification endpoint: answers one request
-/// with `status` and `body`, and hands over what it received.
+/// A stand-in for a vendor's verification endpoint: answers one or more requests
+/// with `(status, body)` pairs, and hands over what it received.
 struct StandIn {
     address: SocketAddr,
     received: Receiver<Received>,
@@ -44,6 +46,10 @@ struct StandIn {
 
 impl StandIn {
     fn answering(status: u16, body: &str) -> Self {
+        Self::answering_many(vec![(status, body.to_owned())])
+    }
+
+    fn answering_many(answers: Vec<(u16, String)>) -> Self {
         #[expect(
             clippy::disallowed_types,
             reason = "the stand-in is a vendor's endpoint the Proving ground calls"
@@ -51,37 +57,57 @@ impl StandIn {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let address = listener.local_addr().expect("a bound address");
         let (sender, received) = mpsc::channel();
-        let answer = format!(
-            "HTTP/1.1 {status} Stand-in\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
         std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("the Proving ground connects");
-            let mut reader = BufReader::new(stream);
-            let (mut content_type, mut length) = (String::new(), 0);
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).expect("a request head");
-                let line = line.trim_end();
-                if line.is_empty() {
+            for (status, body) in answers {
+                let Ok((stream, _)) = listener.accept() else {
                     break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    match name.to_ascii_lowercase().as_str() {
-                        "content-type" => value.trim().clone_into(&mut content_type),
-                        "content-length" => length = value.trim().parse().expect("a length"),
-                        _ => {}
+                };
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).expect("a request line");
+                let target = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let (mut content_type, mut length) = (String::new(), 0);
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("a request head");
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        let lower = name.to_ascii_lowercase();
+                        let trimmed = value.trim().to_owned();
+                        if lower == "content-type" {
+                            content_type.clone_from(&trimmed);
+                        } else if lower == "content-length" {
+                            length = trimmed.parse().expect("a length");
+                        }
+                        headers.push((lower, trimmed));
                     }
                 }
+                let mut body_bytes = vec![0; length];
+                reader.read_exact(&mut body_bytes).expect("a request body");
+                let answer = format!(
+                    "HTTP/1.1 {status} Stand-in\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(answer.as_bytes())
+                    .expect("the answer is written");
+                let body = String::from_utf8(body_bytes).expect("a UTF-8 body");
+                let _ = sender.send(Received {
+                    target,
+                    content_type,
+                    headers,
+                    body,
+                });
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).expect("a request body");
-            reader
-                .get_mut()
-                .write_all(answer.as_bytes())
-                .expect("the answer is written");
-            let body = String::from_utf8(body).expect("a UTF-8 body");
-            let _ = sender.send(Received { content_type, body });
         });
         Self { address, received }
     }
@@ -96,6 +122,16 @@ impl StandIn {
         self.received
             .recv_timeout(Duration::from_secs(10))
             .expect("the Proving ground called the stand-in")
+    }
+}
+
+impl Received {
+    fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| *k == lower)
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -135,11 +171,13 @@ fn verdicts(proving_ground: &ProvingGround) -> Value {
 /// Covers: story:2-38, story:2-49
 #[rstest]
 #[case::turnstile("turnstile", "cf-turnstile-response")]
-#[case::recaptcha("recaptcha", "g-recaptcha-response")]
 #[case::hcaptcha("hcaptcha", "h-captcha-response")]
 fn a_token_the_vendor_accepts_is_a_passed_verdict(#[case] vendor: &str, #[case] field: &str) {
     let env = TestEnv::new();
-    let stand_in = StandIn::answering(200, r#"{"success":true,"error-codes":[]}"#);
+    let stand_in = StandIn::answering(
+        200,
+        r#"{"success":true,"hostname":"challenges.test","error-codes":[]}"#,
+    );
     let config = format!(
         "[{vendor}]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
         stand_in.url()
@@ -320,16 +358,77 @@ fn a_missing_token_fails_without_asking_the_vendor() {
 
 /// Covers: story:2-38, story:2-49
 #[rstest]
-#[case::low_score(r#"{"success":true,"score":0.3}"#, json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.3, "reason": "score_below_threshold" }))]
-#[case::high_score(r#"{"success":true,"score":0.9}"#, json!({ "task": null, "vendor": "recaptcha", "outcome": "passed", "score": 0.9 }))]
-fn a_recaptcha_score_below_the_threshold_fails(#[case] body: &str, #[case] verdict: Value) {
+#[case::low_score(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"proving_ground_verify"},"riskAnalysis":{"score":0.3}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.3, "reason": "score_below_threshold" })
+)]
+#[case::high_score(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"proving_ground_verify"},"riskAnalysis":{"score":0.9}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "passed", "score": 0.9 })
+)]
+#[case::missing_score(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"proving_ground_verify"},"riskAnalysis":{}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "missing_score" })
+)]
+#[case::action_mismatch(
+    200,
+    r#"{"tokenProperties":{"valid":true,"action":"wrong_action"},"riskAnalysis":{"score":0.9}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.9, "reason": "action_mismatch" })
+)]
+#[case::expired_token(
+    200,
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"EXPIRED"},"riskAnalysis":{"score":0.0}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "score": 0.0, "reason": "expired" })
+)]
+#[case::site_mismatch(
+    200,
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"SITE_MISMATCH"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "site_mismatch" })
+)]
+#[case::invalid_key(
+    200,
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"INVALID_KEY"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "invalid_key" })
+)]
+#[case::http_429(
+    429,
+    r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "out_of_quota" })
+)]
+#[case::resource_exhausted_body(
+    400,
+    r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "inconclusive", "reason": "out_of_quota" })
+)]
+fn recaptcha_enterprise_score_mode_grades_create_assessment(
+    #[case] status: u16,
+    #[case] body: &str,
+    #[case] verdict: Value,
+) {
     let env = TestEnv::new();
-    let stand_in = StandIn::answering(200, body);
+    let stand_in = StandIn::answering(status, body);
     let config = format!(
-        "[recaptcha]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\nmin_score = 0.5\n",
+        "[recaptcha]\nsite_key = \"site-key\"\nproject_id = \"gcp-proj\"\nsecret_env = \"GCP_KEY\"\nendpoint = \"{}\"\nmin_score = 0.5\n",
         stand_in.url()
     );
-    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+    let proving_ground = online(&env, &config, ("GCP_KEY", "the-api-key"));
+
+    let page = proving_ground.get(&proving_ground.url(HOST, "/recaptcha"));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("https://www.google.com/recaptcha/enterprise.js?render=site-key"),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains("grecaptcha.enterprise.execute"),
+        "{}",
+        page.body
+    );
 
     proving_ground.post_form(
         &proving_ground.url(HOST, "/recaptcha/verify"),
@@ -337,8 +436,250 @@ fn a_recaptcha_score_below_the_threshold_fails(#[case] body: &str, #[case] verdi
         None,
     );
 
-    stand_in.received();
+    let received = stand_in.received();
+    assert_eq!(received.content_type, "application/json");
+    assert_eq!(received.header("x-goog-api-key"), Some("the-api-key"));
+    assert!(
+        !received.target.contains("the-api-key"),
+        "API key must never appear in request target: {}",
+        received.target
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&received.body).expect("JSON request"),
+        json!({
+            "event": {
+                "token": "the-token",
+                "siteKey": "site-key",
+                "expectedAction": "proving_ground_verify",
+            }
+        })
+    );
     assert_eq!(verdicts(&proving_ground), json!([verdict]));
+}
+
+#[rstest]
+#[case::valid_without_score(
+    r#"{"tokenProperties":{"valid":true}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "passed" })
+)]
+#[case::valid_with_low_score_passes_and_records_score(
+    r#"{"tokenProperties":{"valid":true},"riskAnalysis":{"score":0.1}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "passed", "score": 0.1 })
+)]
+#[case::invalid_checkbox(
+    r#"{"tokenProperties":{"valid":false,"invalidReason":"MALFORMED"}}"#,
+    json!({ "task": null, "vendor": "recaptcha", "outcome": "failed", "reason": "malformed" })
+)]
+fn recaptcha_enterprise_checkbox_mode_passes_valid_tokens_without_score_threshold(
+    #[case] body: &str,
+    #[case] verdict: Value,
+) {
+    let env = TestEnv::new();
+    let stand_in = StandIn::answering(200, body);
+    let config = format!(
+        "[recaptcha]\nsite_key = \"site-key\"\nproject_id = \"gcp-proj\"\nsecret_env = \"GCP_KEY\"\nendpoint = \"{}\"\nmode = \"checkbox\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("GCP_KEY", "the-api-key"));
+
+    let page = proving_ground.get(&proving_ground.url(HOST, "/recaptcha"));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains(r#"src="https://www.google.com/recaptcha/enterprise.js""#),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body
+            .contains(r#"<div class="g-recaptcha" data-sitekey="site-key"></div>"#),
+        "{}",
+        page.body
+    );
+
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/recaptcha/verify"),
+        &[("g-recaptcha-response", "the-token")],
+        None,
+    );
+
+    let received = stand_in.received();
+    assert_eq!(received.header("x-goog-api-key"), Some("the-api-key"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&received.body).expect("JSON request"),
+        json!({
+            "event": {
+                "token": "the-token",
+                "siteKey": "site-key",
+            }
+        })
+    );
+    assert_eq!(verdicts(&proving_ground), json!([verdict]));
+}
+
+#[rstest]
+#[case::missing_project_id(
+    "[recaptcha]\nsite_key = \"site-key\"\nsecret_env = \"GCP_KEY\"\n",
+    "project_id"
+)]
+#[case::min_score_in_checkbox_mode(
+    "[recaptcha]\nsite_key = \"site-key\"\nproject_id = \"gcp-proj\"\nsecret_env = \"GCP_KEY\"\nmode = \"checkbox\"\nmin_score = 0.5\n",
+    "min_score"
+)]
+fn invalid_recaptcha_config_is_refused_at_startup(#[case] config: &str, #[case] named: &str) {
+    let env = TestEnv::new();
+    let arguments = online_arguments(&env, config);
+
+    let stderr = refused(&arguments, &[("GCP_KEY", "the-api-key")]);
+
+    assert!(stderr.contains(named), "{stderr}");
+}
+
+#[rstest]
+#[case::turnstile_vendor_error(
+    "turnstile",
+    "cf-turnstile-response",
+    r#"{"success":true,"hostname":"challenges.test","error-codes":["invalid-input-secret"]}"#,
+    "inconclusive",
+    "invalid-input-secret"
+)]
+#[case::turnstile_token_error(
+    "turnstile",
+    "cf-turnstile-response",
+    r#"{"success":true,"hostname":"challenges.test","error-codes":["timeout-or-duplicate"]}"#,
+    "failed",
+    "timeout-or-duplicate"
+)]
+#[case::hcaptcha_token_error(
+    "hcaptcha",
+    "h-captcha-response",
+    r#"{"success":true,"error-codes":["invalid-input-response"]}"#,
+    "failed",
+    "invalid-input-response"
+)]
+#[case::cap_vendor_error(
+    "cap",
+    "cap-token",
+    r#"{"success":true,"error-codes":["internal-error"]}"#,
+    "inconclusive",
+    "internal-error"
+)]
+fn siteverify_non_empty_error_codes_fail_closed_even_when_success_true(
+    #[case] vendor: &str,
+    #[case] field: &str,
+    #[case] body: &str,
+    #[case] outcome: &str,
+    #[case] reason: &str,
+) {
+    let env = TestEnv::new();
+    let stand_in = StandIn::answering(200, body);
+    let config = format!(
+        "[{vendor}]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify")),
+        &[(field, "the-token")],
+        None,
+    );
+
+    stand_in.received();
+    assert_eq!(
+        verdicts(&proving_ground),
+        json!([{ "task": null, "vendor": vendor, "outcome": outcome, "reason": reason }])
+    );
+}
+
+#[rstest]
+#[case::missing_hostname(
+    r#"{"success":true,"error-codes":[]}"#,
+    "failed",
+    Some("hostname_mismatch")
+)]
+#[case::wrong_hostname(
+    r#"{"success":true,"hostname":"evil.example","error-codes":[]}"#,
+    "failed",
+    Some("hostname_mismatch")
+)]
+#[case::case_insensitive_match(
+    r#"{"success":true,"hostname":"CHALLENGES.TEST","error-codes":[]}"#,
+    "passed",
+    None
+)]
+fn turnstile_enforces_expected_hostname(
+    #[case] body: &str,
+    #[case] outcome: &str,
+    #[case] reason: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let stand_in = StandIn::answering(200, body);
+    let config = format!(
+        "[turnstile]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "the-token")],
+        None,
+    );
+
+    stand_in.received();
+    let mut expected = json!({ "task": null, "vendor": "turnstile", "outcome": outcome });
+    if let Some(reason) = reason {
+        expected["reason"] = json!(reason);
+    }
+    assert_eq!(verdicts(&proving_ground), json!([expected]));
+}
+
+#[test]
+fn turnstile_rejects_replayed_tokens_until_observations_reset() {
+    let env = TestEnv::new();
+    let ok = r#"{"success":true,"hostname":"challenges.test","error-codes":[]}"#.to_owned();
+    let stand_in = StandIn::answering_many(vec![(200, ok.clone()), (200, ok)]);
+    let config = format!(
+        "[turnstile]\nsite_key = \"site-key\"\nsecret_env = \"VENDOR_SECRET\"\nsiteverify = \"{}\"\n",
+        stand_in.url()
+    );
+    let proving_ground = online(&env, &config, ("VENDOR_SECRET", "the-secret"));
+
+    // First submission passes.
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "replay-me")],
+        None,
+    );
+    stand_in.received();
+
+    // Replay of the exact same token fails immediately with token_replayed.
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "replay-me")],
+        None,
+    );
+    assert_eq!(
+        verdicts(&proving_ground),
+        json!([
+            { "task": null, "vendor": "turnstile", "outcome": "passed" },
+            { "task": null, "vendor": "turnstile", "outcome": "failed", "reason": "token_replayed" },
+        ])
+    );
+
+    // Observations reset clears the Turnstile replay cache.
+    reset_observations(&proving_ground, "POST");
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "replay-me")],
+        None,
+    );
+    stand_in.received();
+    assert_eq!(
+        verdicts(&proving_ground),
+        json!([{ "task": null, "vendor": "turnstile", "outcome": "passed" }])
+    );
 }
 
 #[test]

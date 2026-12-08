@@ -93,6 +93,7 @@ http2 = []
 [submodules.online]
 config = []
 consent = ["config"]
+recaptcha = ["config"]
 trial = []
 
 [submodules.access]

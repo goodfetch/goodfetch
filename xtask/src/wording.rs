@@ -17,6 +17,11 @@
 //! messages of the generated catalog and JSON Schema bundle (the settings
 //! schema and the Error codes' messages among them), and every package's
 //! description and keywords (Cargo, npm and PyPI manifests). Frozen `rnd/` and fixtures are never read.
+//!
+//! Size: one concern, the repository wording policy checker (`wording.toml`
+//! term and clause-scoped combination matching, Goodfetch Cloud absence,
+//! opening-lead checks, Collie first-mention checks, and Markdown code/link
+//! blanking).
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"

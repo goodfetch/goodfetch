@@ -6,6 +6,7 @@
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
 
+use goodfetch_protocol::foxhound::frontier::LinkPattern;
 use proptest::prelude::*;
 use proptest::strategy::Strategy as _;
 use rstest::rstest;
@@ -19,8 +20,8 @@ fn url(text: &str) -> Url {
 }
 
 fn patterns(globs: &[&str]) -> Patterns {
-    let globs: Vec<String> = globs.iter().map(|glob| (*glob).to_owned()).collect();
-    Patterns::globs(&globs).unwrap()
+    let patterns: Vec<LinkPattern> = globs.iter().map(|glob| LinkPattern::glob(*glob)).collect();
+    Patterns::new(&patterns).unwrap()
 }
 
 /// An in-memory run file whose scope `seeds` widened.
@@ -214,8 +215,16 @@ fn the_scope_a_run_recorded_is_the_one_it_reads_back() {
     let connection = run_file();
     let recorded = Scope::new(
         Strategy::SameDomain,
-        patterns(&["**/shop/**"]),
-        patterns(&["**/shop/admin/**"]),
+        Patterns::new(&[
+            LinkPattern::glob("**/shop/**"),
+            LinkPattern::regex(r"/items/\d+$"),
+        ])
+        .unwrap(),
+        Patterns::new(&[
+            LinkPattern::glob("**/shop/admin/**"),
+            LinkPattern::regex(r"/items/0$"),
+        ])
+        .unwrap(),
     );
     recorded.record(&connection).unwrap();
     Scope::widen(&connection, &url("http://www.shop.test/")).unwrap();
@@ -230,11 +239,13 @@ fn the_scope_a_run_recorded_is_the_one_it_reads_back() {
         (
             read.strategy,
             admits("http://cdn.shop.test/shop/1"),
+            admits("http://cdn.shop.test/items/42"),
+            admits("http://cdn.shop.test/items/0"),
             admits("http://cdn.shop.test/about"),
             admits("http://cdn.shop.test/shop/admin/1"),
             admits("http://outlet.test/shop/1"),
         ),
-        (Strategy::SameDomain, true, false, false, false)
+        (Strategy::SameDomain, true, true, false, false, false, false)
     );
 }
 
@@ -356,7 +367,9 @@ proptest! {
         ],
     ) {
         let connection = seeded(&[&seed]);
-        let (include, exclude) = (Patterns::globs(&include).unwrap(), Patterns::globs(&exclude).unwrap());
+        let include: Vec<LinkPattern> = include.into_iter().map(LinkPattern::Glob).collect();
+        let exclude: Vec<LinkPattern> = exclude.into_iter().map(LinkPattern::Glob).collect();
+        let (include, exclude) = (Patterns::new(&include).unwrap(), Patterns::new(&exclude).unwrap());
         let scope = Scope::new(strategy, include.clone(), exclude.clone());
         let unnarrowed = Scope::new(strategy, Patterns::default(), Patterns::default());
 

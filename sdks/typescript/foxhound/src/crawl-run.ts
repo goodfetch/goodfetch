@@ -1170,6 +1170,7 @@ export class CrawlRun extends Run {
         signal.throwIfAborted();
         const name = declaredLabel(crawl, label);
         const given = payloadAndOptions(label, rest);
+        const linkOptions = enqueueLinksOptions(given.options ?? {});
         const on = { ...attempt, locator: idOfLocator(locator) };
         let payloads: Pick<CrawlRequestEnqueueLinksParams, "payload" | "payloads">;
         if (isLinkPayload(given.payload)) {
@@ -1194,7 +1195,7 @@ export class CrawlRun extends Run {
         }
         return calls.call(
           "crawl_request.enqueue_links",
-          { ...on, label: name, ...payloads, ...enqueueLinksOptions(given.options ?? {}) },
+          { ...on, label: name, ...payloads, ...linkOptions },
           options,
         );
       },

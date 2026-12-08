@@ -695,7 +695,7 @@ fn read_sitemap(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     let seed = SitemapSeed {
         sitemap: "https://maps.test/sitemap.xml".to_owned(),
         rules: vec![SitemapRule {
-            pattern: "**/books/*".to_owned(),
+            pattern: "**/books/*".into(),
             label: "home".to_owned(),
         }],
     };
@@ -769,7 +769,7 @@ fn read_syndication(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
         .expect("every host is a policy");
     let invariants = goodfetch_frontier::Invariants::read(connection)?;
     let rules = vec![SitemapRule {
-        pattern: "**/articles/*".to_owned(),
+        pattern: "**/articles/*".into(),
         label: "home".to_owned(),
     }];
     let good = SyndicationSeed {

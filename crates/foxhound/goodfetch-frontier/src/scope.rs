@@ -30,7 +30,7 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::frontier::{
-    CRAWL_SCOPE_EXCLUDE, CRAWL_SCOPE_INCLUDE, CRAWL_SCOPE_STRATEGY,
+    CRAWL_SCOPE_EXCLUDE, CRAWL_SCOPE_INCLUDE, CRAWL_SCOPE_STRATEGY, LinkPattern,
 };
 use rusqlite::{Connection, OptionalExtension as _};
 use url::{Host, Url};
@@ -247,50 +247,74 @@ fn origin_key(scheme: &str, host: &str, port: u16) -> String {
     format!("{scheme}://{host}:{port}")
 }
 
-/// URL patterns, each a glob read as Playwright reads one (ADR 0081),
-/// matched in the engine against a URL as the WHATWG parser serializes it.
+/// Compiles a [`LinkPattern`] (glob or `regex`-crate expression).
+pub(crate) fn compile_link_pattern(
+    pattern: &LinkPattern,
+) -> Result<UrlPattern, UnsupportedPattern> {
+    match pattern {
+        LinkPattern::Glob(glob) => UrlPattern::glob(glob),
+        LinkPattern::Matcher(matcher) => UrlPattern::from_matcher(matcher),
+    }
+}
+
+/// Compiles a [`LinkPattern`] through the engine's cache on `row` (ADR 0140).
+pub(crate) fn cached_link_pattern(
+    work: &CountedWork,
+    row: Row,
+    pattern: &LinkPattern,
+) -> Result<UrlPattern, UnsupportedPattern> {
+    match pattern {
+        LinkPattern::Glob(glob) => UrlPattern::cached_glob(work, row, glob),
+        LinkPattern::Matcher(matcher) => UrlPattern::cached_matcher(work, row, matcher),
+    }
+}
+
+/// URL patterns, each a [`LinkPattern`] (a glob read as Playwright reads one,
+/// or a regular expression in the `regex` crate's syntax; ADRs 0081, 0117 and
+/// 0120), matched in the engine against a URL as the WHATWG parser serializes
+/// it.
 #[derive(Clone, Debug, Default)]
 pub struct Patterns {
-    globs: Vec<String>,
+    patterns: Vec<LinkPattern>,
     compiled: Vec<UrlPattern>,
 }
 
 impl Patterns {
-    /// The patterns `globs`, compiled.
+    /// The patterns `patterns`, compiled.
     ///
     /// # Errors
     ///
-    /// The first glob the matcher cannot read, which the call that gave it
+    /// The first pattern the matcher cannot read, which the call that gave it
     /// raises as `pattern_unsupported`.
-    pub fn globs(globs: &[String]) -> Result<Self, UnsupportedPattern> {
-        let compiled = globs
+    pub fn new(patterns: &[LinkPattern]) -> Result<Self, UnsupportedPattern> {
+        let compiled = patterns
             .iter()
-            .map(|glob| UrlPattern::glob(glob))
+            .map(compile_link_pattern)
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            globs: globs.to_vec(),
+            patterns: patterns.to_vec(),
             compiled,
         })
     }
 
-    /// The patterns `globs`, each compiled from the engine's cache `work`
+    /// The patterns `patterns`, each compiled from the engine's cache `work`
     /// keeps for the Run, and counted on `row` only when it does not keep it
-    /// (ADR 0140): a second call with the same globs compiles nothing.
+    /// (ADR 0140): a second call with the same patterns compiles nothing.
     ///
     /// # Errors
     ///
-    /// As [`Self::globs`].
+    /// As [`Self::new`].
     pub fn cached(
         work: &CountedWork,
         row: Row,
-        globs: &[String],
+        patterns: &[LinkPattern],
     ) -> Result<Self, UnsupportedPattern> {
-        let compiled = globs
+        let compiled = patterns
             .iter()
-            .map(|glob| UrlPattern::cached_glob(work, row, glob))
+            .map(|pattern| cached_link_pattern(work, row, pattern))
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            globs: globs.to_vec(),
+            patterns: patterns.to_vec(),
             compiled,
         })
     }
@@ -320,7 +344,7 @@ impl Narrowing<'_> {
     /// No narrowing.
     pub fn none() -> Narrowing<'static> {
         static NONE: Patterns = Patterns {
-            globs: Vec::new(),
+            patterns: Vec::new(),
             compiled: Vec::new(),
         };
         Narrowing {
@@ -361,21 +385,13 @@ impl Scope {
     /// The first pattern the matcher cannot read, which the start raises as
     /// `pattern_unsupported`.
     pub fn of_settings(settings: &Resolved) -> Result<Self, UnsupportedPattern> {
-        let globs = |setting: &Setting| -> Vec<String> {
-            settings
-                .value(setting)
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|glob| glob.as_str().map(str::to_owned))
-                .collect()
-        };
+        let patterns = |setting: &Setting| LinkPattern::list(settings.value(setting));
         Ok(Self::new(
             Strategy::named(settings.get(&CRAWL_SCOPE_STRATEGY)).expect(
                 "invariant: the settings resolver lets only `crawl.scope.strategy`'s choices through",
             ),
-            Patterns::globs(&globs(&CRAWL_SCOPE_INCLUDE))?,
-            Patterns::globs(&globs(&CRAWL_SCOPE_EXCLUDE))?,
+            Patterns::new(&patterns(&CRAWL_SCOPE_INCLUDE))?,
+            Patterns::new(&patterns(&CRAWL_SCOPE_EXCLUDE))?,
         ))
     }
 
@@ -553,10 +569,10 @@ impl Scope {
             .and_then(|mut cached| {
                 cached.execute((
                     self.strategy.name(),
-                    serde_json::to_string(&self.include.globs)
-                        .expect("invariant: globs encode as JSON"),
-                    serde_json::to_string(&self.exclude.globs)
-                        .expect("invariant: globs encode as JSON"),
+                    serde_json::to_string(&self.include.patterns)
+                        .expect("invariant: link patterns encode as JSON"),
+                    serde_json::to_string(&self.exclude.patterns)
+                        .expect("invariant: link patterns encode as JSON"),
                 ))
             })?;
         Ok(())
@@ -587,10 +603,10 @@ impl Scope {
         let Some((strategy, include, exclude)) = row else {
             return Ok(Self::default());
         };
-        let patterns = |globs: &str| -> rusqlite::Result<Patterns> {
-            let globs: Vec<String> =
-                serde_json::from_str(globs).map_err(|error| invalid(Box::new(error)))?;
-            Patterns::globs(&globs).map_err(|error| invalid(Box::new(error)))
+        let patterns = |raw: &str| -> rusqlite::Result<Patterns> {
+            let parsed: Vec<LinkPattern> =
+                serde_json::from_str(raw).map_err(|error| invalid(Box::new(error)))?;
+            Patterns::new(&parsed).map_err(|error| invalid(Box::new(error)))
         };
         Ok(Self::new(
             Strategy::named(&strategy)

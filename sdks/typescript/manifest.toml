@@ -3548,6 +3548,33 @@ words = ["product", "package"]
 form = "type"
 
 [[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "WireLinkPattern"
+entry = "none"
+reason = "A crawl link pattern on the wire: a glob string or a tagged `UrlMatcher` (ADR 0120)."
+words = ["wire", "link", "pattern"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "linkPatternOnWire"
+entry = "none"
+reason = "Encodes a glob string, `RegExp` or `UrlMatcher` into the wire `LinkPattern` form (ADR 0120)."
+words = ["link", "pattern", "on", "wire"]
+form = "runtime"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "translateRegExp"
+entry = "none"
+reason = "Translates a JavaScript `RegExp` into the engine's `regex` crate syntax or throws `PatternUnsupportedError` (ADRs 0117 and 0120)."
+words = ["translate", "reg", "exp"]
+form = "runtime"
+
+[[member]]
 package = "@goodfetch/foxhound"
 receiver = "(module)"
 member = "Foxhound"
@@ -3809,6 +3836,16 @@ entry = "none"
 reason = "What `context.enqueueLinks` takes besides the locator, the Label and the Payload."
 only = "Rust's `enqueue_links` takes each as a builder method named after it, Python's as a keyword argument."
 words = ["enqueue", "links", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "(module)"
+member = "LinkPattern"
+entry = "none"
+reason = "A crawl link pattern: a glob string, a `RegExp`, or a `UrlMatcher` (ADR 0120)."
+only = "Rust re-exports `LinkPattern` from `goodfetch-protocol`, so its hand-written manifest does not list it."
+words = ["link", "pattern"]
 form = "type"
 
 [[member]]

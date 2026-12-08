@@ -483,100 +483,6 @@ class CrawlNotImportableDetails(BaseModel):
     """
 
 
-class CrawlRequestEnqueueLinksByClickingElementsParams(BaseModel):
-    """
-    What `crawl_request.enqueue_links_by_clicking_elements` takes: a locator on
-    the attempt's browser page whose matched elements are clicked in document
-    order through the guard to discover script-only links (ADR 0093; issue 1087).
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-        arbitrary_types_allowed=True,
-    )
-    crawl_request_id: str
-    """The ID of the crawl request whose attempt enqueues."""
-    exclude: list[str] | None = None
-    """URL patterns a link must match none of, besides the crawl's scope."""
-    include: list[str] | None = None
-    """
-    URL patterns, globs as `crawl.scope.include`'s, of which a link must
-    match one when there are any, besides the crawl's scope, which they
-    only narrow.
-    """
-    label: str
-    """Their Label."""
-    lease_epoch: Annotated[int, Field(ge=0)]
-    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
-    limit: Annotated[int | None, Field(ge=0)] = None
-    """
-    At most this many links are added; once they are, each later
-    discovered URL the Frontier would judge is not added, with
-    `link_limit`. None for no limit.
-    """
-    locator: Locator
-    """The locator, on the browser page `crawl_request.handle` gave."""
-    payload: Any | None = None
-    """The one Payload every discovered link takes."""
-    priority: int | None = 0
-    """
-    Their priority among the requests of their domain, as
-    `crawl_request.enqueue`'s; 0 by default.
-    """
-    run_id: RunId
-    """The crawl's Run."""
-
-
-class CrawlRequestEnqueueLinksParams(BaseModel):
-    """
-    What `crawl_request.enqueue_links` takes: every link a locator matches,
-    to add from one attempt under one Label (ADR 0093).
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-        arbitrary_types_allowed=True,
-    )
-    crawl_request_id: str
-    """The ID of the crawl request whose attempt enqueues."""
-    exclude: list[str] | None = None
-    """URL patterns a link must match none of, besides the crawl's scope."""
-    include: list[str] | None = None
-    """
-    URL patterns, globs as `crawl.scope.include`'s, of which a link must
-    match one when there are any, besides the crawl's scope, which they
-    only narrow.
-    """
-    label: str
-    """Their Label."""
-    lease_epoch: Annotated[int, Field(ge=0)]
-    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
-    limit: Annotated[int | None, Field(ge=0)] = None
-    """
-    At most this many links are added; once they are, each later
-    element whose link the Frontier would judge is not added, with
-    `link_limit`. None for no limit.
-    """
-    locator: Locator
-    """The locator, on the page `crawl_request.handle` gave."""
-    payload: Any | None = None
-    """The one Payload every link takes; never with `payloads`."""
-    payloads: list[Any] | None = None
-    """
-    Each matched element's own Payload, in the order
-    `crawl_request.links` answered them, as the program's Payload
-    function returned it: `null` skips that link, reported
-    `skipped_by_payload`. Never with `payload`.
-    """
-    priority: int | None = 0
-    """
-    Their priority among the requests of their domain, as
-    `crawl_request.enqueue`'s; 0 by default.
-    """
-    run_id: RunId
-    """The crawl's Run."""
-
-
 class CrawlRequestKeptResponseParams(BaseModel):
     """
     What `crawl_request.kept_response` takes: the attempt and the URL matcher
@@ -1359,28 +1265,6 @@ class FieldFilter(RootModel[FieldFilter1 | FieldFilter2]):
     """A condition on one top-level field of a Record."""
 
 
-class FollowRule(BaseModel):
-    """
-    The links a page of a declared Label enqueues, as `enqueueLinks` takes
-    them: each `links` matches, under `label`, narrowed by `include` and
-    `exclude`, at most `limit` of them.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    exclude: list[str] | None = None
-    """URL patterns a link must match none of."""
-    include: list[str] | None = None
-    """URL patterns of which a link must match one when there are any."""
-    label: str
-    """The Label of the requests it enqueues, one the declaration declares."""
-    limit: Annotated[int | None, Field(ge=0)] = None
-    """At most this many links of a page are added; none for no limit."""
-    links: str
-    """The CSS selector of the elements whose `href` it follows."""
-
-
 class ForcedBy(StrEnum):
     """Which scope's `fetch.tier` forced a tier."""
 
@@ -1754,6 +1638,17 @@ class LearnedRuleKind(StrEnum):
     A listing pages by a cursor as well as by an offset: its offset
     URLs not yet fetched are not added, with `duplicate`, and the cursor
     is followed.
+    """
+
+
+class LinkPattern(RootModel[str | UrlMatcher]):
+    root: str | UrlMatcher
+    """
+    A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
+    `**/products/**`), kept as a plain string for readability in project and
+    configuration files, or an explicit [`UrlMatcher`]
+    (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
+    matcher shape for regular expressions in the `regex` crate's syntax.
     """
 
 
@@ -3061,9 +2956,10 @@ class SitemapReport(BaseModel):
 
 class SitemapRule(BaseModel):
     """
-    One rule of a sitemap seed: a URL pattern, a glob as
-    `crawl.scope.include` takes them, matched in the engine, and the Label
-    it gives the entries it matches, which take no Payload.
+    One rule of a sitemap seed: a URL pattern ([`LinkPattern`], a glob or a
+    regular expression in the `regex` crate's syntax, as `crawl.scope.include`
+    takes them), matched in the engine, and the Label it gives the entries it
+    matches, which take no Payload.
     """
 
     model_config = ConfigDict(
@@ -3071,7 +2967,7 @@ class SitemapRule(BaseModel):
     )
     label: str
     """The Label of the entries it matches."""
-    pattern: str
+    pattern: LinkPattern
     """The URL pattern."""
 
 
@@ -3690,6 +3586,106 @@ class CrawlRequest(BaseModel):
     """Its URL."""
 
 
+class CrawlRequestEnqueueLinksByClickingElementsParams(BaseModel):
+    """
+    What `crawl_request.enqueue_links_by_clicking_elements` takes: a locator on
+    the attempt's browser page whose matched elements are clicked in document
+    order through the guard to discover script-only links (ADR 0093; issue 1087).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    crawl_request_id: str
+    """The ID of the crawl request whose attempt enqueues."""
+    exclude: list[LinkPattern] | None = None
+    """
+    URL patterns (`LinkPattern`) a link must match none of, besides the
+    crawl's scope.
+    """
+    include: list[LinkPattern] | None = None
+    """
+    URL patterns (`LinkPattern`, globs or regular expressions as
+    `crawl.scope.include`'s), of which a link must match one when there are
+    any, besides the crawl's scope, which they only narrow.
+    """
+    label: str
+    """Their Label."""
+    lease_epoch: Annotated[int, Field(ge=0)]
+    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """
+    At most this many links are added; once they are, each later
+    discovered URL the Frontier would judge is not added, with
+    `link_limit`. None for no limit.
+    """
+    locator: Locator
+    """The locator, on the browser page `crawl_request.handle` gave."""
+    payload: Any | None = None
+    """The one Payload every discovered link takes."""
+    priority: int | None = 0
+    """
+    Their priority among the requests of their domain, as
+    `crawl_request.enqueue`'s; 0 by default.
+    """
+    run_id: RunId
+    """The crawl's Run."""
+
+
+class CrawlRequestEnqueueLinksParams(BaseModel):
+    """
+    What `crawl_request.enqueue_links` takes: every link a locator matches,
+    to add from one attempt under one Label (ADR 0093).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    crawl_request_id: str
+    """The ID of the crawl request whose attempt enqueues."""
+    exclude: list[LinkPattern] | None = None
+    """
+    URL patterns (`LinkPattern`) a link must match none of, besides the
+    crawl's scope.
+    """
+    include: list[LinkPattern] | None = None
+    """
+    URL patterns (`LinkPattern`, globs or regular expressions as
+    `crawl.scope.include`'s), of which a link must match one when there are
+    any, besides the crawl's scope, which they only narrow.
+    """
+    label: str
+    """Their Label."""
+    lease_epoch: Annotated[int, Field(ge=0)]
+    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """
+    At most this many links are added; once they are, each later
+    element whose link the Frontier would judge is not added, with
+    `link_limit`. None for no limit.
+    """
+    locator: Locator
+    """The locator, on the page `crawl_request.handle` gave."""
+    payload: Any | None = None
+    """The one Payload every link takes; never with `payloads`."""
+    payloads: list[Any] | None = None
+    """
+    Each matched element's own Payload, in the order
+    `crawl_request.links` answered them, as the program's Payload
+    function returned it: `null` skips that link, reported
+    `skipped_by_payload`. Never with `payload`.
+    """
+    priority: int | None = 0
+    """
+    Their priority among the requests of their domain, as
+    `crawl_request.enqueue`'s; 0 by default.
+    """
+    run_id: RunId
+    """The crawl's Run."""
+
+
 class CrawlRequestEnqueueParams(BaseModel):
     """
     What `crawl_request.enqueue` takes: one request to add, from one attempt
@@ -4293,39 +4289,6 @@ class DatasetQueryResult(BaseModel):
     """How many rows the query produced, those not returned counted."""
 
 
-class DeclaredLabel(BaseModel):
-    """
-    One Label of a [`CrawlDeclaration`]: as `crawl.start`'s `labels` declare
-    one, with what each of its pages follows and extracts.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    extract: list[DeclaredExtract] | None = None
-    """
-    The Records each of its pages pushes, one per entry; none by
-    default.
-    """
-    follow: list[FollowRule] | None = None
-    """
-    The links each of its pages enqueues, rule by rule, each as
-    `enqueueLinks` admits them; none by default.
-    """
-    name: str
-    """Its name, unique among the declaration's Labels."""
-    payload_schema: Any | None = None
-    """
-    The JSON Schema its requests' Payloads are checked against; none
-    takes any Payload.
-    """
-    settings: dict[str, Any] | None = None
-    """
-    Its settings, nested by key, as a Label declared at the start takes
-    them.
-    """
-
-
 class EncodingProvenance(BaseModel):
     """
     The encoding a Record's document was read in, and where it came from
@@ -4443,6 +4406,31 @@ class FetchRequestResult(BaseModel):
     """The response's headers, in order."""
     status: Annotated[int, Field(ge=0, le=65535)]
     """The HTTP status code, 100 to 599."""
+
+
+class FollowRule(BaseModel):
+    """
+    The links a page of a declared Label enqueues, as `enqueueLinks` takes
+    them: each `links` matches, under `label`, narrowed by `include` and
+    `exclude`, at most `limit` of them.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    exclude: list[LinkPattern] | None = None
+    """URL patterns (`LinkPattern`) a link must match none of."""
+    include: list[LinkPattern] | None = None
+    """
+    URL patterns (`LinkPattern`) of which a link must match one when there
+    are any.
+    """
+    label: str
+    """The Label of the requests it enqueues, one the declaration declares."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """At most this many links of a page are added; none for no limit."""
+    links: str
+    """The CSS selector of the elements whose `href` it follows."""
 
 
 class FreshnessReport(BaseModel):
@@ -4940,39 +4928,6 @@ class TransformProvenance(BaseModel):
     """The transform."""
 
 
-class CrawlDeclaration(BaseModel):
-    """
-    A crawl declared as data: the engine handles each of its requests
-    itself, by the request's Label's `follow` and `extract`. A start naming
-    it declares no Label and no Dataset of its own, else it fails with
-    `invalid_params`, and never with `extraction` too, else it fails with
-    `setting_invalid`; `extraction` is its one-Label shorthand.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    datasets: list[DatasetDeclaration] | None = None
-    """
-    Its Datasets, as `crawl.start`'s `datasets`, which its Labels'
-    `extract` fills.
-    """
-    labels: list[DeclaredLabel]
-    """Its Labels, in order, each with what its pages follow and extract."""
-    seeds: list[Seed] | None = None
-    """
-    The requests the crawl starts from, after the start's own `seeds`,
-    of which the start still names at least one, each request seed
-    naming a Label it declares; none by default.
-    """
-    settings: dict[str, Any] | None = None
-    """
-    Its Run's settings, nested by key, only those a Recipe may set,
-    beneath the start's own `settings`, which win key by key, each
-    key's value whole.
-    """
-
-
 class CrawlHookHandleParams(BaseModel):
     """
     What `crawl_hook.handle` gives the program: one call of one Hook, for
@@ -5225,114 +5180,6 @@ class CrawlRunReport(RunReport):
     """Every setting that weakened a safeguard for it (ADR 0028)."""
 
 
-class CrawlStartParams(BaseModel):
-    """What `crawl.start` takes."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-        arbitrary_types_allowed=True,
-    )
-    checkpoint: str | None = None
-    """
-    A Checkpoint to resume from, a path on the engine's machine, which
-    becomes the Run's state in this engine's run folder (ADRs 0002 and
-    0104): lets a program whose crawl declares Hooks in code resume the
-    Run from a Checkpoint on another engine while declaring its Hooks
-    again. Requires `run_id`.
-    """
-    datasets: list[DatasetDeclaration] | None = None
-    """
-    The crawl's Datasets, each with its JSON Schema and its key (ADR
-    0103): a second of one name fails the start with
-    `dataset_duplicate`, and a key on a field the schema does not
-    require with `dataset_key_invalid`. Its handlers push Records only
-    into these.
-    """
-    declaration: CrawlDeclaration | None = None
-    """
-    The crawl as data (ADR 0103): its Labels, what each of their pages
-    follows and extracts, its Datasets, settings and more seeds, which
-    the engine handles itself as it does `extraction`, its one-Label
-    shorthand. Such a start declares no Label and no Dataset of its own,
-    else it fails with `invalid_params`, and names no `extraction`, else
-    it fails with `setting_invalid`.
-    """
-    detached: bool | None = None
-    """
-    Whether the Run outlives the Connection that started it (ADR 0102),
-    as a Recipe's run does: only a code-free crawl with no Hook, started
-    on a Daemon, detaches, and any other such start fails with
-    `detach_unsupported`.
-    """
-    extraction: CrawlExtraction | None = None
-    """
-    What a crawl with no handler reads from each page (a code-free
-    crawl, ADR 0103): the engine handles each request itself and
-    declares the Label and the Dataset it commits into, so such a start
-    declares no Dataset of its own, else it fails with
-    `invalid_params`. None for a crawl whose program handles its
-    requests.
-    """
-    group_member: str | None = None
-    """Optional Group member pin in a Daemon group (ADR 0055)."""
-    hooks: list[CrawlHookDeclaration] | None = None
-    """
-    The crawl's Hooks in code, in the order declared (ADR 0104). Never
-    kept in the Run's state: a start that resumes the Run declares them
-    again.
-    """
-    labels: dict[str, LabelDeclaration] | None = None
-    """
-    The crawl's Labels, by name, each with its Payload's JSON Schema or
-    none, and its own settings (ADRs 0082 and 0093): a scope between the
-    Run and its requests. A Payload of a declared schema is checked
-    against it at every enqueue. A seed, a sitemap rule or an enqueue
-    naming a Label the crawl does not declare fails with
-    `label_unknown`, and so does a start under the ID of a Run with
-    pending requests of a Label no longer declared, before any work; a
-    code-free crawl declares its own Label.
-    """
-    limits: list[RunLimit] | None = None
-    """
-    The Run's own Limits, as `run.start` takes them (ADRs 0041 and
-    0080): at most one per Usage kind and currency. A start that names
-    the Run again lowers them and never raises them (ADR 0102).
-    """
-    partitions: Partitions | None = None
-    """
-    Partition count for a Partitioned crawl (ADR 0054): a positive integer
-    or `"auto"` for one Partition per eligible Group member.
-    """
-    project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
-    recording: Recording | None = None
-    """The Response recording the crawl replays or records (ADR 0105)."""
-    recording_bytes: str | None = None
-    """
-    The Response recording's bytes in Base64, when the SDK read the file on
-    the program's machine for `mode: "replay"` (ADR 0105); empty string for
-    a test engine's empty replay recording.
-    """
-    run_id: Annotated[
-        str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
-    ] = None
-    """The Run's ID, as `run.start` takes it."""
-    seeds: Seeds
-    """The requests the crawl starts from."""
-    settings: dict[str, Any] | None = None
-    """The Run's settings, nested by key: the run layer (ADR 0083)."""
-    tags: Tags | None = None
-    """The Run's opaque tags."""
-    timeout: Annotated[int | None, Field(ge=0)] = None
-    """
-    How long the Run may last, in milliseconds, at least 1, as
-    `timeout.run` for this Run (ADR 0080): absent for the setting's
-    value, `null` for none. Past it, the Run checkpoints and stops at
-    its next safe point, resumable; a start that resumes it counts its
-    own on a fresh clock (ADR 0102).
-    """
-
-
 class DatasetPageParams(BaseModel):
     """What `dataset.page` takes."""
 
@@ -5363,6 +5210,39 @@ class DatasetPageParams(BaseModel):
     The previous page's `through`, so every page reads the Records
     committed when the first was read. Absent, the last number
     committed now.
+    """
+
+
+class DeclaredLabel(BaseModel):
+    """
+    One Label of a [`CrawlDeclaration`]: as `crawl.start`'s `labels` declare
+    one, with what each of its pages follows and extracts.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    extract: list[DeclaredExtract] | None = None
+    """
+    The Records each of its pages pushes, one per entry; none by
+    default.
+    """
+    follow: list[FollowRule] | None = None
+    """
+    The links each of its pages enqueues, rule by rule, each as
+    `enqueueLinks` admits them; none by default.
+    """
+    name: str
+    """Its name, unique among the declaration's Labels."""
+    payload_schema: Any | None = None
+    """
+    The JSON Schema its requests' Payloads are checked against; none
+    takes any Payload.
+    """
+    settings: dict[str, Any] | None = None
+    """
+    Its settings, nested by key, as a Label declared at the start takes
+    them.
     """
 
 
@@ -5529,6 +5409,147 @@ class SinkList(BaseModel):
     )
     sinks: list[SinkListEntry]
     """Each Sink, in name order."""
+
+
+class CrawlDeclaration(BaseModel):
+    """
+    A crawl declared as data: the engine handles each of its requests
+    itself, by the request's Label's `follow` and `extract`. A start naming
+    it declares no Label and no Dataset of its own, else it fails with
+    `invalid_params`, and never with `extraction` too, else it fails with
+    `setting_invalid`; `extraction` is its one-Label shorthand.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    datasets: list[DatasetDeclaration] | None = None
+    """
+    Its Datasets, as `crawl.start`'s `datasets`, which its Labels'
+    `extract` fills.
+    """
+    labels: list[DeclaredLabel]
+    """Its Labels, in order, each with what its pages follow and extract."""
+    seeds: list[Seed] | None = None
+    """
+    The requests the crawl starts from, after the start's own `seeds`,
+    of which the start still names at least one, each request seed
+    naming a Label it declares; none by default.
+    """
+    settings: dict[str, Any] | None = None
+    """
+    Its Run's settings, nested by key, only those a Recipe may set,
+    beneath the start's own `settings`, which win key by key, each
+    key's value whole.
+    """
+
+
+class CrawlStartParams(BaseModel):
+    """What `crawl.start` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    checkpoint: str | None = None
+    """
+    A Checkpoint to resume from, a path on the engine's machine, which
+    becomes the Run's state in this engine's run folder (ADRs 0002 and
+    0104): lets a program whose crawl declares Hooks in code resume the
+    Run from a Checkpoint on another engine while declaring its Hooks
+    again. Requires `run_id`.
+    """
+    datasets: list[DatasetDeclaration] | None = None
+    """
+    The crawl's Datasets, each with its JSON Schema and its key (ADR
+    0103): a second of one name fails the start with
+    `dataset_duplicate`, and a key on a field the schema does not
+    require with `dataset_key_invalid`. Its handlers push Records only
+    into these.
+    """
+    declaration: CrawlDeclaration | None = None
+    """
+    The crawl as data (ADR 0103): its Labels, what each of their pages
+    follows and extracts, its Datasets, settings and more seeds, which
+    the engine handles itself as it does `extraction`, its one-Label
+    shorthand. Such a start declares no Label and no Dataset of its own,
+    else it fails with `invalid_params`, and names no `extraction`, else
+    it fails with `setting_invalid`.
+    """
+    detached: bool | None = None
+    """
+    Whether the Run outlives the Connection that started it (ADR 0102),
+    as a Recipe's run does: only a code-free crawl with no Hook, started
+    on a Daemon, detaches, and any other such start fails with
+    `detach_unsupported`.
+    """
+    extraction: CrawlExtraction | None = None
+    """
+    What a crawl with no handler reads from each page (a code-free
+    crawl, ADR 0103): the engine handles each request itself and
+    declares the Label and the Dataset it commits into, so such a start
+    declares no Dataset of its own, else it fails with
+    `invalid_params`. None for a crawl whose program handles its
+    requests.
+    """
+    group_member: str | None = None
+    """Optional Group member pin in a Daemon group (ADR 0055)."""
+    hooks: list[CrawlHookDeclaration] | None = None
+    """
+    The crawl's Hooks in code, in the order declared (ADR 0104). Never
+    kept in the Run's state: a start that resumes the Run declares them
+    again.
+    """
+    labels: dict[str, LabelDeclaration] | None = None
+    """
+    The crawl's Labels, by name, each with its Payload's JSON Schema or
+    none, and its own settings (ADRs 0082 and 0093): a scope between the
+    Run and its requests. A Payload of a declared schema is checked
+    against it at every enqueue. A seed, a sitemap rule or an enqueue
+    naming a Label the crawl does not declare fails with
+    `label_unknown`, and so does a start under the ID of a Run with
+    pending requests of a Label no longer declared, before any work; a
+    code-free crawl declares its own Label.
+    """
+    limits: list[RunLimit] | None = None
+    """
+    The Run's own Limits, as `run.start` takes them (ADRs 0041 and
+    0080): at most one per Usage kind and currency. A start that names
+    the Run again lowers them and never raises them (ADR 0102).
+    """
+    partitions: Partitions | None = None
+    """
+    Partition count for a Partitioned crawl (ADR 0054): a positive integer
+    or `"auto"` for one Partition per eligible Group member.
+    """
+    project: ProjectSettings | None = None
+    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    recording: Recording | None = None
+    """The Response recording the crawl replays or records (ADR 0105)."""
+    recording_bytes: str | None = None
+    """
+    The Response recording's bytes in Base64, when the SDK read the file on
+    the program's machine for `mode: "replay"` (ADR 0105); empty string for
+    a test engine's empty replay recording.
+    """
+    run_id: Annotated[
+        str | None, Field(pattern="^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$")
+    ] = None
+    """The Run's ID, as `run.start` takes it."""
+    seeds: Seeds
+    """The requests the crawl starts from."""
+    settings: dict[str, Any] | None = None
+    """The Run's settings, nested by key: the run layer (ADR 0083)."""
+    tags: Tags | None = None
+    """The Run's opaque tags."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the Run may last, in milliseconds, at least 1, as
+    `timeout.run` for this Run (ADR 0080): absent for the setting's
+    value, `null` for none. Past it, the Run checkpoints and stops at
+    its next safe point, resumable; a start that resumes it counts its
+    own on a fresh clock (ADR 0102).
+    """
 
 
 class DatasetRecord(BaseModel):

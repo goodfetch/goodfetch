@@ -174,11 +174,11 @@ fn admits_entries_by_first_matching_rule_and_reports_unreadable_sources() {
         syndication: "http://shop.test/feed.xml".to_owned(),
         rules: vec![
             SitemapRule {
-                pattern: "http://shop.test/articles/*".to_owned(),
+                pattern: "http://shop.test/articles/*".into(),
                 label: "article".to_owned(),
             },
             SitemapRule {
-                pattern: "http://shop.test/articles/1".to_owned(),
+                pattern: "http://shop.test/articles/1".into(),
                 label: "second_rule".to_owned(),
             },
         ],
@@ -261,7 +261,7 @@ fn reports_out_of_scope_entries_and_source_failures() {
         format!("req-{next_id}")
     };
     let rules = vec![SitemapRule {
-        pattern: "**".to_owned(),
+        pattern: "**".into(),
         label: "article".to_owned(),
     }];
 
@@ -414,7 +414,7 @@ fn syndication_read_reports_changed_on_new_or_updated_entry() {
     let seed = SyndicationSeed {
         syndication: "http://shop.test/atom.xml".to_owned(),
         rules: vec![SitemapRule {
-            pattern: "**".to_owned(),
+            pattern: "**".into(),
             label: "article".to_owned(),
         }],
     };

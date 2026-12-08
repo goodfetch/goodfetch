@@ -85,7 +85,8 @@ pub use goodfetch_protocol::foxhound::export::{
 };
 pub use goodfetch_protocol::foxhound::fetch::FetchTier;
 pub use goodfetch_protocol::foxhound::frontier::{
-    Enqueued, EnqueuedLink, EnqueuedLinks, HttpBody, HttpMethod, MatchedLink, NotAddedReason,
+    Enqueued, EnqueuedLink, EnqueuedLinks, HttpBody, HttpMethod, LinkPattern, MatchedLink,
+    NotAddedReason, PathBudget,
 };
 pub use goodfetch_protocol::foxhound::hook::CrawlHookStage;
 /// Foxhound's Notification events, each a value of [`NotificationEvent`]

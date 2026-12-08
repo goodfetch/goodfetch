@@ -882,3 +882,67 @@ fn a_sitemap_seed_staged_by_a_failed_attempt_is_discarded_and_its_retry_commits_
         "{report}\n{answers:?}"
     );
 }
+
+/// A sitemap seed whose rules use regular expressions matches the exact same
+/// entries as glob rules of the same reach, and a sitemap rule using
+/// look-around or a back-reference fails `crawl.start` with
+/// `pattern_unsupported` naming the construct (#3707).
+///
+/// Covers: operation:crawl.start, error:pattern_unsupported
+#[test]
+fn a_sitemap_seed_with_regex_rules_matches_glob_reach_and_refuses_unsupported_regex() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let url = |host: &str, path: &str| proving_ground.url(host, path);
+    let index = url(SITE, "/sitemap-index.xml");
+    let seed = json!({
+        "sitemap": index,
+        "rules": [
+            { "pattern": { "kind": "regex", "pattern": r"/books/[^/]+$" }, "label": "book" },
+            { "pattern": { "kind": "regex", "pattern": r"/books/" }, "label": "shelf" },
+            { "pattern": { "kind": "regex", "pattern": r"/authors/[^/]+$" }, "label": "author" },
+        ],
+    });
+
+    let crawled = crawl_sitemap(&proving_ground, &seed, &json!({}));
+    assert_eq!(
+        crawled.handled,
+        handled(&[
+            ("author", &url(SITE, "/authors/1")),
+            ("author", &url(SITE, "/authors/2")),
+            ("book", &url(SITE, "/books/1")),
+            ("book", &url(SITE, "/books/2")),
+            ("book", &url(SITE, "/books/3")),
+        ])
+    );
+
+    for (pattern, expected_construct) in [
+        (r"/books/(?=\d+)", "look_around"),
+        (r"/books/(\d)\1", "backreference"),
+    ] {
+        let mut engine = crate::attached(&env);
+        let reply = engine.call(
+            "start",
+            "crawl.start",
+            &json!({
+                "labels": { "book": {} },
+                "run_id": format!("bad-sitemap-{expected_construct}"),
+                "seeds": [{
+                    "sitemap": index,
+                    "rules": [
+                        { "pattern": { "kind": "regex", "pattern": pattern }, "label": "book" },
+                    ],
+                }],
+            }),
+            &mut |_| None,
+        );
+        assert!(engine.finished());
+        assert_eq!(
+            (
+                &reply["error"]["data"]["code"],
+                &reply["error"]["data"]["construct"],
+            ),
+            (&json!("pattern_unsupported"), &json!(expected_construct))
+        );
+    }
+}

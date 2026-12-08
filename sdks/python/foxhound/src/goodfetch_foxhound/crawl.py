@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import re
 import threading
 import weakref
 from collections.abc import Mapping
@@ -29,6 +30,7 @@ from typing import (
     Literal,
     NoReturn,
     Protocol,
+    TypeAlias,
     TypedDict,
     TypeVar,
     cast,
@@ -47,6 +49,7 @@ from goodfetch_collie_client.generated.models import (
     SecretHeader,
     SecretHeader1,
     SecretHeader2,
+    UrlMatcher,
 )
 from goodfetch_collie_client.generated.models import Locator as LocatorId
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
@@ -61,6 +64,7 @@ from goodfetch_collie_client.schema import (
     schema_codec,
 )
 from goodfetch_collie_client.settings import settings_on_wire
+from goodfetch_collie_client.url_pattern import link_pattern_on_wire
 from pydantic import BaseModel
 
 from goodfetch_foxhound.generated.errors import (
@@ -118,7 +122,7 @@ if TYPE_CHECKING:
         Locator,
         Page,
     )
-    from goodfetch_collie_client.generated.models import PageId, RunId, UrlMatcher
+    from goodfetch_collie_client.generated.models import PageId, RunId
     from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
     from goodfetch_collie_client.json_values import JSONObject, JSONValue
     from goodfetch_collie_client.key_value_store import (
@@ -164,6 +168,7 @@ __all__ = [
     "Dataset",
     "DatasetRecord",
     "Label",
+    "LinkPattern",
     "PageHookContext",
     "RequestChange",
     "ResponseChange",
@@ -174,6 +179,13 @@ __all__ = [
 P = TypeVar("P")
 R = TypeVar("R")
 M = TypeVar("M", bound=BaseModel)
+
+LinkPattern: TypeAlias = str | re.Pattern[str] | UrlMatcher
+"""A crawl's URL pattern (ADRs 0081, 0117 and 0120).
+
+Either a glob string (such as `"**/products/**"`), a compiled `re.Pattern[str]`
+translated into the engine's `regex` crate syntax, or an explicit `UrlMatcher`.
+"""
 
 
 @final
@@ -1645,8 +1657,8 @@ class AsyncCrawlContext(Generic[P]):
         locator: AsyncLocator,
         label: Label[None],
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks: ...
@@ -1657,8 +1669,8 @@ class AsyncCrawlContext(Generic[P]):
         label: Label[M],
         payload: M | Callable[[MatchedLink], M | Awaitable[M | None] | None],
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks: ...
@@ -1670,8 +1682,8 @@ class AsyncCrawlContext(Generic[P]):
         payload: JSONObject
         | Callable[[MatchedLink], JSONObject | Awaitable[JSONObject | None] | None],
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks: ...
@@ -1681,8 +1693,8 @@ class AsyncCrawlContext(Generic[P]):
         label: Label[Any],
         payload: object = None,
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks:
@@ -2033,8 +2045,8 @@ class CrawlContext(Generic[P]):
         locator: Locator,
         label: Label[None],
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks: ...
@@ -2045,8 +2057,8 @@ class CrawlContext(Generic[P]):
         label: Label[M],
         payload: M | Callable[[MatchedLink], M | None],
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks: ...
@@ -2057,8 +2069,8 @@ class CrawlContext(Generic[P]):
         label: Label[JSONObject],
         payload: JSONObject | Callable[[MatchedLink], JSONObject | None],
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks: ...
@@ -2068,8 +2080,8 @@ class CrawlContext(Generic[P]):
         label: Label[Any],
         payload: object = None,
         *,
-        include: Sequence[str] | None = None,
-        exclude: Sequence[str] | None = None,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks:
@@ -3410,42 +3422,48 @@ def seed(
     return RequestSeed.model_validate(fields)
 
 
-def sitemap(url: str, rules: Iterable[tuple[str, Label[None]]]) -> SitemapSeed:
+def sitemap(url: str, rules: Iterable[tuple[LinkPattern, Label[None]]]) -> SitemapSeed:
     """A sitemap seed of a crawl: the entries of `url`'s sitemaps (ADR 0093).
 
     `url` names a sitemap, or a site's robots.txt, whose `Sitemap:` lines
     are read, and nested sitemap indexes are followed. Each `(pattern,
-    label)` of `rules`, in order, is a glob as `crawl.scope.include` takes
-    one and the Label it gives the entries it matches: the first that
-    matches an entry picks its Label, and an entry no rule matches is not
-    added, with `no_rule`. A sitemap entry carries no Payload, so a rule's
-    Label takes none. The engine reads the sitemap once the Run is running.
+    label)` of `rules`, in order, is a `LinkPattern` (a glob or regular
+    expression as `crawl.scope.include` takes one) and the Label it gives
+    the entries it matches: the first that matches an entry picks its Label,
+    and an entry no rule matches is not added, with `no_rule`. A sitemap
+    entry carries no Payload, so a rule's Label takes none. The engine reads
+    the sitemap once the Run is running.
     """
     return SitemapSeed.model_validate(
         {
             "sitemap": url,
             "rules": [
-                {"pattern": pattern, "label": label.name} for pattern, label in rules
+                {"pattern": link_pattern_on_wire(pattern), "label": label.name}
+                for pattern, label in rules
             ],
         }
     )
 
 
-def syndication(url: str, rules: Iterable[tuple[str, Label[None]]]) -> SyndicationSeed:
+def syndication(
+    url: str, rules: Iterable[tuple[LinkPattern, Label[None]]]
+) -> SyndicationSeed:
     """A syndication seed of a crawl: entries of the feed at `url` (ADRs 0093, 0139).
 
     `url` names an RSS 2.0, RSS 1.0 or Atom 1.0 feed. Each `(pattern, label)`
-    of `rules`, in order, is a glob as `crawl.scope.include` takes one and the
-    Label it gives the entries it matches: the first that matches an entry
-    picks its Label, and an entry no rule matches is not added, with `no_rule`.
-    A feed entry carries no Payload, so a rule's Label takes none. The engine
-    reads the feed once the Run is running.
+    of `rules`, in order, is a `LinkPattern` (a glob or regular expression as
+    `crawl.scope.include` takes one) and the Label it gives the entries it
+    matches: the first that matches an entry picks its Label, and an entry no
+    rule matches is not added, with `no_rule`. A feed entry carries no Payload,
+    so a rule's Label takes none. The engine reads the feed once the Run is
+    running.
     """
     return SyndicationSeed.model_validate(
         {
             "syndication": url,
             "rules": [
-                {"pattern": pattern, "label": label.name} for pattern, label in rules
+                {"pattern": link_pattern_on_wire(pattern), "label": label.name}
+                for pattern, label in rules
             ],
         }
     )
@@ -3557,17 +3575,17 @@ def _request_options(
 
 
 def _links_options(
-    include: Sequence[str] | None,
-    exclude: Sequence[str] | None,
+    include: Sequence[LinkPattern] | None,
+    exclude: Sequence[LinkPattern] | None,
     limit: int | None,
     priority: int | None,
 ) -> dict[str, object]:
     """The wire's fields of `enqueue_links`'s options, each one given."""
     options: dict[str, object] = {}
     if include is not None:
-        options["include"] = list(include)
+        options["include"] = [link_pattern_on_wire(item) for item in include]
     if exclude is not None:
-        options["exclude"] = list(exclude)
+        options["exclude"] = [link_pattern_on_wire(item) for item in exclude]
     if limit is not None:
         options["limit"] = limit
     if priority is not None:

@@ -249,7 +249,7 @@ fn crawl_url_caps_refuse_with_not_added_reasons_and_none_turns_them_off() {
             .settings(
                 Settings::new()
                     .set(crawl::scope::STRATEGY, crawl::scope::Strategy::SameHostname)
-                    .set(crawl::scope::EXCLUDE, vec!["**/skip/**".to_owned()])
+                    .set(crawl::scope::EXCLUDE, vec!["**/skip/**".into()])
                     .set(
                         crawl::MAX_URL_LENGTH,
                         Some(u64::try_from(seed_url.len() + 10).unwrap()),
@@ -294,7 +294,7 @@ fn crawl_url_caps_refuse_with_not_added_reasons_and_none_turns_them_off() {
             .start_crawl(&crawl, [Seed::new(&seed_url, &page, true)])
             .settings(
                 Settings::new()
-                    .set(crawl::scope::EXCLUDE, vec!["**/skip/**".to_owned()])
+                    .set(crawl::scope::EXCLUDE, vec!["**/skip/**".into()])
                     .set(crawl::HANDLE_STATUSES, vec![404_u64])
                     .set(crawl::MAX_URL_LENGTH, None)
                     .set(crawl::MAX_PATH_SEGMENTS, None)

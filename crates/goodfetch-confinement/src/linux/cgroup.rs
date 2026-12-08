@@ -509,15 +509,13 @@ fn sweep_stale_dirfd(root_fd: &OwnedFd) {
                 }
             }
             match unlinkat_dir(root_fd.as_raw_fd(), &c_name) {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
                 Err(error)
                     if error.raw_os_error() == Some(libc::EBUSY)
                         && attempt + 1 < REMOVE_RETRY_ATTEMPTS =>
                 {
                     std::thread::sleep(REMOVE_RETRY_DELAY);
                 }
-                Err(_) => break,
+                Ok(()) | Err(_) => break,
             }
         }
     }
@@ -662,7 +660,7 @@ fn resolve_explicit_path(
         .iter()
         .filter(|mount| path.starts_with(&mount.point))
         .collect();
-    matching_mounts.sort_by(|a, b| b.point.as_os_str().len().cmp(&a.point.as_os_str().len()));
+    matching_mounts.sort_by_key(|mount| std::cmp::Reverse(mount.point.as_os_str().len()));
     for mount in matching_mounts {
         let Ok(rel) = path.strip_prefix(&mount.point) else {
             continue;
@@ -698,23 +696,22 @@ fn resolve_explicit_path(
         let Some(rel) = mount.explicit_relative(&path_str) else {
             continue;
         };
-        match open_dir_under_mount(mount, &rel, verify_magic) {
-            Ok(dir_fd) => {
-                let candidate = join_clean(&mount.point, &rel);
-                if verify_magic && !is_fd_on_cgroup2(dir_fd.as_raw_fd()).unwrap_or(false) {
-                    return Err(CgroupError::NotCgroup2(candidate));
-                }
-                return Ok(DetectedRoot {
-                    root: candidate,
-                    dir_fd,
-                    mount: mount.clone(),
-                });
-            }
+        let dir_fd = match open_dir_under_mount(mount, &rel, verify_magic) {
+            Ok(dir_fd) => dir_fd,
             Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
                 return Err(CgroupError::InvalidPath(path.to_path_buf()));
             }
             Err(_) => continue,
+        };
+        let candidate = join_clean(&mount.point, &rel);
+        if verify_magic && !is_fd_on_cgroup2(dir_fd.as_raw_fd()).unwrap_or(false) {
+            return Err(CgroupError::NotCgroup2(candidate));
         }
+        return Ok(DetectedRoot {
+            root: candidate,
+            dir_fd,
+            mount: mount.clone(),
+        });
     }
 
     // 3. Path lies outside every `cgroup2` mount: reject symlinks as
@@ -837,64 +834,7 @@ fn ensure_controllers(
         return Ok(());
     }
 
-    // Satisfy cgroup v2's no-internal-process rule before enabling subtree
-    // controllers: move only the engine itself into `<root>/engine`, and
-    // refuse rather than moving foreign processes.
-    if let Ok(procs_text) = read_file_at(root_fd.as_raw_fd(), c"cgroup.procs") {
-        let my_pid = std::process::id();
-        let mut has_self = false;
-        let mut other_pids = Vec::new();
-        for line in procs_text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(pid) = trimmed.parse::<u32>() {
-                if pid == my_pid {
-                    has_self = true;
-                } else {
-                    other_pids.push(pid);
-                }
-            }
-        }
-        if !other_pids.is_empty() {
-            return Err(CgroupError::Busy {
-                root: root.to_path_buf(),
-                other_pids,
-            });
-        }
-        if has_self {
-            let engine_name = CString::new(ENGINE_LEAF).expect("invariant: ENGINE_LEAF has no NUL");
-            let engine_dir = root.join(ENGINE_LEAF);
-            match mkdirat_dir(root_fd.as_raw_fd(), &engine_name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(CgroupError::Io {
-                        path: engine_dir,
-                        error,
-                    });
-                }
-            }
-            let engine_fd =
-                open_dir_at_nofollow(root_fd.as_raw_fd(), &engine_name).map_err(|error| {
-                    CgroupError::Io {
-                        path: engine_dir.clone(),
-                        error,
-                    }
-                })?;
-            if verify_magic && !is_fd_on_cgroup2(engine_fd.as_raw_fd()).unwrap_or(false) {
-                return Err(CgroupError::NotCgroup2(engine_dir));
-            }
-            write_required_control_at(
-                engine_fd.as_raw_fd(),
-                &engine_dir,
-                c"cgroup.procs",
-                "0\n",
-                fake_fs,
-            )?;
-        }
-    }
+    evacuate_root_procs(root, root_fd, verify_magic)?;
 
     let enable_spec = to_enable
         .iter()
@@ -931,6 +871,73 @@ fn ensure_controllers(
         }
     }
     Ok(())
+}
+
+/// Satisfies cgroup v2's no-internal-process rule before enabling subtree
+/// controllers: moves only the engine itself into `<root>/engine`, and refuses
+/// rather than moving foreign processes.
+fn evacuate_root_procs(
+    root: &Path,
+    root_fd: &OwnedFd,
+    verify_magic: bool,
+) -> Result<(), CgroupError> {
+    let fake_fs = !verify_magic;
+    let Ok(procs_text) = read_file_at(root_fd.as_raw_fd(), c"cgroup.procs") else {
+        return Ok(());
+    };
+    let my_pid = std::process::id();
+    let mut has_self = false;
+    let mut other_pids = Vec::new();
+    for line in procs_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(pid) = trimmed.parse::<u32>() {
+            if pid == my_pid {
+                has_self = true;
+            } else {
+                other_pids.push(pid);
+            }
+        }
+    }
+    if !other_pids.is_empty() {
+        return Err(CgroupError::Busy {
+            root: root.to_path_buf(),
+            other_pids,
+        });
+    }
+    if !has_self {
+        return Ok(());
+    }
+    let engine_name = CString::new(ENGINE_LEAF).expect("invariant: ENGINE_LEAF has no NUL");
+    let engine_dir = root.join(ENGINE_LEAF);
+    match mkdirat_dir(root_fd.as_raw_fd(), &engine_name) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(CgroupError::Io {
+                path: engine_dir,
+                error,
+            });
+        }
+    }
+    let engine_fd = open_dir_at_nofollow(root_fd.as_raw_fd(), &engine_name).map_err(|error| {
+        CgroupError::Io {
+            path: engine_dir.clone(),
+            error,
+        }
+    })?;
+    if verify_magic && !is_fd_on_cgroup2(engine_fd.as_raw_fd()).unwrap_or(false) {
+        return Err(CgroupError::NotCgroup2(engine_dir));
+    }
+    write_required_control_at(
+        engine_fd.as_raw_fd(),
+        &engine_dir,
+        c"cgroup.procs",
+        "0\n",
+        fake_fs,
+    )
 }
 
 fn write_required_control_at(

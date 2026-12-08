@@ -1972,21 +1972,10 @@ impl Running {
             tokio::select! {
                 biased;
                 () = self.stopping.cancelled() => {
-                    let event = if self.owner.token().is_cancelled() {
-                        self.scope.ended()
-                    } else {
-                        InstanceEvent::Stop
-                    };
-                    return Exit::Stopped(event);
+                    return self.stopped_exit();
                 }
                 () = wait_cancelled(broker_stop.as_ref()), if broker_stop.is_some() => {
-                    return Exit::Crashed {
-                        ping_missed: false,
-                        reason: code(
-                            &PLUGIN_CRASHED,
-                            "the Windows filter broker service is stopping",
-                        ),
-                    };
+                    return broker_stopped_exit();
                 }
                 // Cancellations run ahead of unread stdout frames so a
                 // timed-out call is marked abandoned before any late result
@@ -2051,6 +2040,16 @@ impl Running {
                 }
             }
         }
+    }
+
+    /// Maps a `self.stopping` cancellation to the corresponding [`Exit::Stopped`].
+    fn stopped_exit(&self) -> Exit {
+        let event = if self.owner.token().is_cancelled() {
+            self.scope.ended()
+        } else {
+            InstanceEvent::Stop
+        };
+        Exit::Stopped(event)
     }
 
     /// Handles one `PING_INTERVAL` tick on a ready instance: counts missed
@@ -2972,6 +2971,16 @@ fn cancelled() -> CallError {
         &CALL_CANCELLED,
         "the Plugin's instance stopped with its run or its task",
     )
+}
+
+fn broker_stopped_exit() -> Exit {
+    Exit::Crashed {
+        ping_missed: false,
+        reason: code(
+            &PLUGIN_CRASHED,
+            "the Windows filter broker service is stopping",
+        ),
+    }
 }
 
 async fn wait_cancelled(token: Option<&CancellationToken>) {

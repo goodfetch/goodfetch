@@ -1600,6 +1600,48 @@ fn assert_live_instance_cgroup(scope_dir: &Path, memory_limit: u64, processes_li
 }
 
 #[cfg(target_os = "linux")]
+fn resolve_collie_scope_dir(explicit_root: Option<&Path>) -> std::path::PathBuf {
+    if let Some(root) = explicit_root {
+        return root.to_path_buf();
+    }
+    let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap();
+    let hierarchy = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .expect("cgroup v2 entry in /proc/self/cgroup");
+    let relative = hierarchy.trim_start_matches('/');
+    if relative.is_empty() {
+        std::path::PathBuf::from("/sys/fs/cgroup")
+    } else {
+        std::path::PathBuf::from("/sys/fs/cgroup").join(relative)
+    }
+}
+
+/// Spawns a live child process (simulating Chromium spawning before the first
+/// Plugin starts) and verifies eager startup moved us into `<scope>/engine` so
+/// `<scope>/cgroup.procs` stays empty and re-preparation never fails with `Busy`.
+#[cfg(target_os = "linux")]
+fn spawn_pre_plugin_child_and_verify_root_empty(scope_dir: &Path) -> std::process::Child {
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pre-Plugin child process");
+    let root_procs = fs::read_to_string(scope_dir.join("cgroup.procs")).unwrap_or_default();
+    assert!(
+        root_procs.trim().is_empty(),
+        "delegated root must stay empty of direct processes after eager startup + child spawn, got: {root_procs:?}"
+    );
+    let second_prepare = goodfetch_confinement::linux::cgroup::prepare(Some(scope_dir))
+        .expect("re-preparing after pre-Plugin child spawn must NOT fail with Busy")
+        .expect("delegated cgroup must stay active while child runs");
+    assert_eq!(second_prepare.root(), scope_dir);
+    child
+}
+
+#[cfg(target_os = "linux")]
 fn run_delegated_cgroup_v2_collie(explicit_root: Option<&Path>) {
     use goodfetch_engine::plugin_shim::cgroup::PluginCgroup;
 
@@ -1607,21 +1649,7 @@ fn run_delegated_cgroup_v2_collie(explicit_root: Option<&Path>) {
     let memory_limit = 16 * MIB;
     let processes_limit = 2_u32;
 
-    let scope_dir = if let Some(root) = explicit_root {
-        root.to_path_buf()
-    } else {
-        let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap();
-        let hierarchy = cgroups
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .expect("cgroup v2 entry in /proc/self/cgroup");
-        let relative = hierarchy.trim_start_matches('/');
-        if relative.is_empty() {
-            std::path::PathBuf::from("/sys/fs/cgroup")
-        } else {
-            std::path::PathBuf::from("/sys/fs/cgroup").join(relative)
-        }
-    };
+    let scope_dir = resolve_collie_scope_dir(explicit_root);
 
     // Eager startup preparation (matching `Engine::prepare_plugin_cgroup`)
     // migrates this process into `<scope>/engine` and enables `memory pids`
@@ -1639,26 +1667,7 @@ fn run_delegated_cgroup_v2_collie(explicit_root: Option<&Path>) {
         assert_eq!(declared, "cgroup_v2");
     }
 
-    // Spawn a live child process (simulating Chromium spawning before the
-    // first Plugin starts): because eager startup already moved us into
-    // `<scope>/engine`, the child inherits `<scope>/engine` rather than
-    // occupying `<scope>` and causing `CgroupError::Busy`.
-    let mut pre_plugin_child = Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn pre-Plugin child process");
-    let root_procs = fs::read_to_string(scope_dir.join("cgroup.procs")).unwrap_or_default();
-    assert!(
-        root_procs.trim().is_empty(),
-        "delegated root must stay empty of direct processes after eager startup + child spawn, got: {root_procs:?}"
-    );
-    let second_prepare = goodfetch_confinement::linux::cgroup::prepare(Some(&scope_dir))
-        .expect("re-preparing after pre-Plugin child spawn must NOT fail with Busy")
-        .expect("delegated cgroup must stay active while child runs");
-    assert_eq!(second_prepare.root(), scope_dir.as_path());
+    let mut pre_plugin_child = spawn_pre_plugin_child_and_verify_root_empty(&scope_dir);
 
     goodfetch_test_support::real_time_runtime().block_on(async {
         let root = TaskOwner::root(BlockingPolicy::Threads);

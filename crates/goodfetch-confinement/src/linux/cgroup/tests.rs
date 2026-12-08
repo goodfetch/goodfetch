@@ -27,7 +27,7 @@ use super::{
 
 /// Builds a stand-in `/proc` and cgroup2 mount tree under a temporary folder.
 struct FakeCgroupEnv {
-    _root: TempDir,
+    root: TempDir,
     proc: PathBuf,
     mount: PathBuf,
 }
@@ -52,11 +52,7 @@ impl FakeCgroupEnv {
         )
         .unwrap();
         fs::write(proc.join("self/cgroup"), format!("0::{self_cgroup_path}\n")).unwrap();
-        let env = Self {
-            _root: root,
-            proc,
-            mount,
-        };
+        let env = Self { root, proc, mount };
         env.ensure_procs_chain(Path::new(""));
         let rel = if mount_root == "/" {
             self_cgroup_path.trim_start_matches('/')
@@ -256,7 +252,7 @@ fn bind_mounted_cgroup2_rejects_unmatched_explicit_path_and_checks_all_mounts() 
 
     // 2. Multiple `cgroup2` mounts in `mountinfo`: first mount is bind-mounted
     // elsewhere, second mount covers `/` and holds the explicit path.
-    let second_mount = env._root.path().join("cgroup-full");
+    let second_mount = env.root.path().join("cgroup-full");
     let second_target = second_mount.join("app.slice/second.scope");
     fs::create_dir_all(&second_target).unwrap();
     fs::write(second_target.join("cgroup.procs"), "").unwrap();

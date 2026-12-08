@@ -55,11 +55,14 @@ impl std::fmt::Debug for PluginCgroup {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+type TestPreparer = Arc<dyn Fn(Option<&Path>) -> TestCgroupOutcome + Send + Sync>;
+
 #[cfg(target_os = "linux")]
 struct Inner {
     startup: Option<StartupPrepared>,
     #[cfg(test)]
-    test_preparer: Option<Arc<dyn Fn(Option<&Path>) -> TestCgroupOutcome + Send + Sync>>,
+    test_preparer: Option<TestPreparer>,
 }
 
 #[cfg(target_os = "linux")]

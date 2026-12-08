@@ -20,7 +20,6 @@ use std::fs;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::symlink;
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -413,9 +412,7 @@ fn in_a_delegated_cgroup_v2_child() {
 
 fn run_delegated_cgroup_v2_probes(declared: Option<&str>, explicit_root: Option<&Path>) {
     const MIB: usize = 1024 * 1024;
-    let scope_dir = explicit_root
-        .map(Path::to_path_buf)
-        .unwrap_or_else(current_cgroup_v2_dir);
+    let scope_dir = explicit_root.map_or_else(current_cgroup_v2_dir, Path::to_path_buf);
 
     // 1. Explicit `plugin.delegated_cgroup` path prepares the delegated scope
     // even when systemd omits `user.delegate` on a transient user scope.
@@ -627,10 +624,6 @@ fn assert_symlink_cgroup_procs_rejected(
     inst.remove().unwrap();
 }
 
-#[expect(
-    unsafe_code,
-    reason = "pre_exec duplicates the AF_UNIX relay control socket onto FD 3 for proxy_tcp"
-)]
 fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
     delegated: &cgroup::DelegatedCgroup,
     memory_limit: usize,
@@ -649,8 +642,14 @@ fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
         .create_instance(&proxy_plugin.policy.limits)
         .unwrap();
 
-    // 1. Unopened colliding `control_fd` (FD 3 not inherited) must fail cleanly
-    // with `LaunchError::Confine` (249), never abort via IO-safety double-close.
+    assert_proxy_tcp_collision_control_fd_fails_cleanly(&proxy_plugin, inst.path());
+    assert_proxy_tcp_live_relay_does_not_leak_cgroup_fd(&proxy_plugin, inst.path());
+    inst.remove().unwrap();
+}
+
+/// Unopened colliding `control_fd` (FD 3 not inherited) must fail cleanly
+/// with `LaunchError::Confine` (249), never abort via IO-safety double-close.
+fn assert_proxy_tcp_collision_control_fd_fails_cleanly(proxy_plugin: &Plugin, inst_path: &Path) {
     let collision_request = Request {
         probe: Probe::HoldUntilEof,
         policy: None,
@@ -669,7 +668,7 @@ fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
         }),
         proxy_loopback: None,
         windows_broker: None,
-        linux_cgroup: Some(inst.path().to_path_buf()),
+        linux_cgroup: Some(inst_path.to_path_buf()),
         reduced_confinement: false,
     };
     let collision_status = Command::new(PROBE)
@@ -692,14 +691,24 @@ fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
         Some(i32::from(LaunchError::Confine(String::new()).status())),
         "unopened colliding control_fd must exit with Confine (249): {collision_status:?}"
     );
+}
 
-    // 2. Real inherited `AF_UNIX` control socket on FD 3 + `linux_cgroup`:
-    // verify the forked `proxy_tcp` relay child holds NO `cgroup.procs` FD open.
-    // On hosts where AppArmor restricts unprivileged user namespaces, use
-    // `reduced_confinement: true` so `plugin-shim` still forks the exact same
-    // `relay::spawn_in_netns` / `run_relay_child` helper.
+/// Real inherited `AF_UNIX` control socket on FD 3 + `linux_cgroup`:
+/// verify the forked `proxy_tcp` relay child holds NO `cgroup.procs` FD open.
+/// On hosts where AppArmor restricts unprivileged user namespaces, use
+/// `reduced_confinement: true` so `plugin-shim` still forks the exact same
+/// `relay::spawn_in_netns` / `run_relay_child` helper.
+#[expect(
+    unsafe_code,
+    reason = "pre_exec duplicates the AF_UNIX relay control socket onto FD 3 for proxy_tcp"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test opens a local AF_UNIX socketpair to pass as proxy_relay.control_fd"
+)]
+fn assert_proxy_tcp_live_relay_does_not_leak_cgroup_fd(proxy_plugin: &Plugin, inst_path: &Path) {
     let userns_available = Plugin::unconfined(Probe::UserNamespace) == Report::Outcome(Outcome::Ok);
-    let (_engine_end, child_end) = UnixStream::pair().unwrap();
+    let (_engine_end, child_end) = std::os::unix::net::UnixStream::pair().unwrap();
     let child_fd = child_end.as_raw_fd();
     let hold_request = Request {
         probe: Probe::HoldUntilEof,
@@ -719,7 +728,7 @@ fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
         }),
         proxy_loopback: None,
         windows_broker: None,
-        linux_cgroup: Some(inst.path().to_path_buf()),
+        linux_cgroup: Some(inst_path.to_path_buf()),
         reduced_confinement: !userns_available,
     };
     let mut cmd = Command::new(PROBE);
@@ -748,14 +757,14 @@ fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
     let mut child = cmd.spawn().unwrap();
     drop(child_end);
 
-    let inst_name = inst.path().file_name().unwrap().to_str().unwrap();
+    let inst_name = inst_path.file_name().unwrap().to_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut descendants = Vec::new();
     while Instant::now() < deadline {
         if let Some(early) = child.try_wait().unwrap() {
             panic!("proxy_tcp + linux_cgroup child exited unexpectedly: {early:?}");
         }
-        let joined = fs::read_to_string(inst.path().join("cgroup.procs"))
+        let joined = fs::read_to_string(inst_path.join("cgroup.procs"))
             .unwrap_or_default()
             .lines()
             .any(|line| !line.trim().is_empty());
@@ -795,7 +804,6 @@ fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
         Some(0),
         "proxy_tcp + linux_cgroup probe must exit 0 cleanly, got {exit:?}"
     );
-    inst.remove().unwrap();
 }
 
 fn descendant_pids(root_pid: u32) -> Vec<u32> {

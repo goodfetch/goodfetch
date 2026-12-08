@@ -938,15 +938,15 @@ impl Engine {
         let (context, secrets) = self.engine_context(
             &mut dependencies,
             settings,
-            (
+            EngineContextParts {
                 needs_you,
                 sandbox_probe,
                 stores,
                 daemon,
-                events.clone(),
-                governor.clone(),
+                events: events.clone(),
+                governor: governor.clone(),
                 plugin_cgroup,
-            ),
+            },
             owner,
         );
         let runs = self.start_runs_registry(
@@ -1107,15 +1107,15 @@ impl Engine {
         &self,
         dependencies: &mut Dependencies,
         settings: Settings,
-        (needs_you, sandbox_probe, stores, daemon, events, governor, plugin_cgroup): (
-            NeedsYou,
-            SandboxProbe,
-            Stores,
-            Option<Arc<dyn ToTheDaemon>>,
-            Events,
-            Governor,
-            PluginCgroup,
-        ),
+        EngineContextParts {
+            needs_you,
+            sandbox_probe,
+            stores,
+            daemon,
+            events,
+            governor,
+            plugin_cgroup,
+        }: EngineContextParts,
         owner: &TaskOwner,
     ) -> (EngineContext, Secrets) {
         let audit = Arc::new(
@@ -1727,6 +1727,17 @@ async fn accept_private_connections(
             its_owner.stop().await;
         });
     }
+}
+
+/// Startup collaborators bundled for [`Engine::engine_context`].
+struct EngineContextParts {
+    needs_you: NeedsYou,
+    sandbox_probe: SandboxProbe,
+    stores: Stores,
+    daemon: Option<Arc<dyn ToTheDaemon>>,
+    events: Events,
+    governor: Governor,
+    plugin_cgroup: PluginCgroup,
 }
 
 /// Adds the Run's Response recording summary to its report when it ends

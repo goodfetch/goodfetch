@@ -310,11 +310,6 @@ fn start_sandbox(launch: &Launch) -> LaunchError {
 fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
     use std::os::unix::process::CommandExt as _;
 
-    use crate::linux::{
-        ConfineError, MechanismKind, confine_for_sandbox, confine_self_reduced,
-        confine_self_with_relay,
-    };
-
     if let Err(error) = crate::linux::close_beyond_stdio() {
         return LaunchError::Handles(error);
     }
@@ -345,41 +340,11 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         .map(crate::linux::cgroup::CgroupJoin::as_raw_fd)
         .into_iter()
         .collect();
-    let relay_port = if sandbox_helper {
-        // The helper never runs reduced confinement: its security boundary is
-        // that it always confines with capabilities dropped, `no_new_privs`,
-        // its baseline seccomp filter, and the caller's policy filter.
-        match confine_for_sandbox(
-            &launch.policy,
-            MechanismKind::of_kernel(),
-            control_fd,
-            &extra_close_fds,
-        ) {
-            Ok((_, port)) => port,
-            Err(ConfineError::Unavailable(reason)) => {
-                return LaunchError::Unavailable(reason.to_owned());
-            }
-            Err(error) => return LaunchError::Confine(error.to_string()),
-        }
-    } else if launch.reduced_confinement {
-        match confine_self_reduced(&launch.policy, control_fd, &extra_close_fds) {
+    let relay_port =
+        match apply_linux_confinement(launch, sandbox_helper, control_fd, &extra_close_fds) {
             Ok(port) => port,
-            Err(error) => return LaunchError::Confine(error.to_string()),
-        }
-    } else {
-        match confine_self_with_relay(
-            &launch.policy,
-            MechanismKind::of_kernel(),
-            control_fd,
-            &extra_close_fds,
-        ) {
-            Ok((_, port)) => port,
-            Err(ConfineError::Unavailable(reason)) => {
-                return LaunchError::Unavailable(reason.to_owned());
-            }
-            Err(error) => return LaunchError::Confine(error.to_string()),
-        }
-    };
+            Err(error) => return error,
+        };
     match std::env::current_dir() {
         Ok(working) if working == folder => {}
         Ok(working) => {
@@ -417,6 +382,53 @@ fn start_linux(launch: &Launch, sandbox_helper: bool) -> LaunchError {
         .envs(env)
         .exec();
     LaunchError::Start(error)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_confinement(
+    launch: &Launch,
+    sandbox_helper: bool,
+    control_fd: Option<std::os::fd::OwnedFd>,
+    extra_close_fds: &[std::os::fd::RawFd],
+) -> Result<Option<u16>, LaunchError> {
+    use crate::linux::{
+        ConfineError, MechanismKind, confine_for_sandbox, confine_self_reduced,
+        confine_self_with_relay,
+    };
+
+    if sandbox_helper {
+        // The helper never runs reduced confinement: its security boundary is
+        // that it always confines with capabilities dropped, `no_new_privs`,
+        // its baseline seccomp filter, and the caller's policy filter.
+        match confine_for_sandbox(
+            &launch.policy,
+            MechanismKind::of_kernel(),
+            control_fd,
+            extra_close_fds,
+        ) {
+            Ok((_, port)) => Ok(port),
+            Err(ConfineError::Unavailable(reason)) => {
+                Err(LaunchError::Unavailable(reason.to_owned()))
+            }
+            Err(error) => Err(LaunchError::Confine(error.to_string())),
+        }
+    } else if launch.reduced_confinement {
+        confine_self_reduced(&launch.policy, control_fd, extra_close_fds)
+            .map_err(|error| LaunchError::Confine(error.to_string()))
+    } else {
+        match confine_self_with_relay(
+            &launch.policy,
+            MechanismKind::of_kernel(),
+            control_fd,
+            extra_close_fds,
+        ) {
+            Ok((_, port)) => Ok(port),
+            Err(ConfineError::Unavailable(reason)) => {
+                Err(LaunchError::Unavailable(reason.to_owned()))
+            }
+            Err(error) => Err(LaunchError::Confine(error.to_string())),
+        }
+    }
 }
 
 /// Validates that an inherited `proxy_relay.control_fd` is an open `AF_UNIX`

@@ -562,7 +562,7 @@ fn bounds(max_requests: u64) -> Bounds {
     Bounds {
         max_requests: Some(max_requests),
         path_budgets: vec![PathBudget {
-            pattern: "/b/*".to_owned(),
+            pattern: "/b/*".into(),
             max_requests: 1,
         }],
         ..Bounds::default()

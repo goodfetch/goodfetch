@@ -12,11 +12,13 @@ passes reaches the engine, which refuses it with `setting_unknown` or
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import cast
 
 from goodfetch_collie_client.handle import whole_milliseconds
+from goodfetch_collie_client.url_pattern import link_pattern_on_wire
 
 __all__ = ["settings_on_wire"]
 
@@ -30,6 +32,8 @@ def _on_wire(value: object) -> object:
     """One value as the wire takes it."""
     if isinstance(value, timedelta):
         return whole_milliseconds(value)
+    if isinstance(value, re.Pattern):
+        return link_pattern_on_wire(cast("re.Pattern[str]", value))
     if isinstance(value, Mapping):
         entries = cast("Mapping[object, object]", value)
         return {key: _on_wire(inner) for key, inner in entries.items()}

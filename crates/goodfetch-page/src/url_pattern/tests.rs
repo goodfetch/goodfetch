@@ -142,6 +142,39 @@ fn a_refused_pattern_raises_pattern_unsupported() {
     assert_eq!(CallError::from(refused).code(), "pattern_unsupported");
 }
 
+/// Covers: error:pattern_unsupported
+#[test]
+fn cached_regex_compiles_once_and_reuses_the_engine_cache() {
+    let work = goodfetch_counted_work::CountedWork::default();
+    let row = goodfetch_counted_work::Row::BatchCompilations;
+
+    let first = UrlPattern::cached_regex(&work, row, r"/items/(?-u:\d+)").unwrap();
+    let second = UrlPattern::cached_regex(&work, row, r"/items/(?-u:\d+)").unwrap();
+
+    assert!(first.matches("https://shop.test/items/42"));
+    assert!(second.matches("https://shop.test/items/99"));
+    assert!(!second.matches("https://shop.test/items/abc"));
+    assert_eq!(work.read(row), 1);
+}
+
+#[rstest]
+#[case::ascii_digit(r"(?-u:\d)+", "https://x.test/123", true)]
+#[case::ascii_digit_rejects_unicode(r"^(?-u:\d)+$", "\u{0661}\u{0662}", false)]
+#[case::ascii_word(r"^(?-u:\w)+$", "abc_123", true)]
+#[case::ascii_word_rejects_unicode(r"^(?-u:\w)+$", "café", false)]
+#[case::ascii_negated_digit(r"^[^0-9]+$", "café", true)]
+#[case::nested_class(r"^[[^0-9]a]+$", "aé", true)]
+#[case::empty_class_equiv(r"[a&&b]", "a", false)]
+#[case::dotall_any(r"(?s:.)", "\n", true)]
+fn translated_regex_constructs_compile_and_match_in_engine(
+    #[case] source: &str,
+    #[case] input: &str,
+    #[case] expected: bool,
+) {
+    let pattern = UrlPattern::regex(source).unwrap();
+    assert_eq!(pattern.matches(input), expected);
+}
+
 /// A URL's path segment: no `/`, `?`, `#`, `%`, glob character or dot
 /// segment.
 fn segment() -> impl Strategy<Value = String> {

@@ -108,7 +108,7 @@ fn rules(rules: &[(&str, &str)]) -> Rules {
         &rules
             .iter()
             .map(|(pattern, label)| SitemapRule {
-                pattern: (*pattern).to_owned(),
+                pattern: (*pattern).into(),
                 label: (*label).to_owned(),
             })
             .collect::<Vec<_>>(),
@@ -141,11 +141,17 @@ fn the_first_matching_rule_gives_an_entry_its_label(
 #[test]
 fn a_rule_the_engine_cannot_match_is_refused() {
     let refused = Rules::of(&[SitemapRule {
-        pattern: "**/{a,{b,c}}".to_owned(),
+        pattern: "**/{a,{b,c}}".into(),
         label: "page".to_owned(),
     }]);
 
     assert!(refused.is_err());
+
+    let refused_regex = Rules::of(&[SitemapRule {
+        pattern: goodfetch_protocol::foxhound::frontier::LinkPattern::regex("(?=lookahead)"),
+        label: "page".to_owned(),
+    }]);
+    assert!(refused_regex.is_err());
 }
 
 /// The URL the files below are read from.
@@ -637,7 +643,7 @@ fn sitemap_read_filters_max_entry_age_and_detects_changes() {
     let seed = SitemapSeed {
         sitemap: "http://shop.test/sitemap.xml".to_owned(),
         rules: vec![SitemapRule {
-            pattern: "**".to_owned(),
+            pattern: "**".into(),
             label: "article".to_owned(),
         }],
     };

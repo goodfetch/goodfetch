@@ -408,6 +408,9 @@ fn schema_members(schema: &Value) -> Result<Vec<String>> {
         for alternative in alternatives.as_array().context("`anyOf` lists schemas")? {
             members.extend(schema_members(alternative)?);
         }
+        if is_link_pattern_schema(schema) {
+            members.insert(1, "RegExp".to_owned());
+        }
         return Ok(members);
     }
     let types: Vec<&str> = match object.get("type") {
@@ -500,6 +503,17 @@ fn property_key(name: &str) -> String {
     } else {
         format!("{name:?}")
     }
+}
+
+/// Whether `schema` is the JSON Schema of a `LinkPattern` or `KeptResponseUrl`
+/// (a glob string or a tagged `UrlMatcher`), which TypeScript callers may also
+/// pass as a `RegExp` translated to the engine's syntax (ADRs 0081 and 0120).
+fn is_link_pattern_schema(schema: &Value) -> bool {
+    let link = (goodfetch_protocol::foxhound::frontier::LINK_PATTERN_SHAPE.schema)();
+    let kept = (goodfetch_protocol::foxhound::fetch::KEPT_RESPONSE_URL_SHAPE.schema)();
+    let same_any_of =
+        |other: &Value| schema.get("anyOf").is_some() && schema.get("anyOf") == other.get("anyOf");
+    same_any_of(&link) || same_any_of(&kept)
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ export {
   type HookOptions,
   type LabelOptions,
   type LabelPayload,
+  type LinkPattern,
   type LinkPayload,
   type LinksPayload,
   type PageHook,

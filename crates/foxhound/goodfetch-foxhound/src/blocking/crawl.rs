@@ -1007,7 +1007,7 @@ impl EnqueueLinks {
     pub fn include<I>(self, patterns: I) -> Self
     where
         I: IntoIterator,
-        I::Item: Into<String>,
+        I::Item: Into<crate::LinkPattern>,
     {
         self.with(|enqueue| enqueue.include(patterns))
     }
@@ -1017,7 +1017,7 @@ impl EnqueueLinks {
     pub fn exclude<I>(self, patterns: I) -> Self
     where
         I: IntoIterator,
-        I::Item: Into<String>,
+        I::Item: Into<crate::LinkPattern>,
     {
         self.with(|enqueue| enqueue.exclude(patterns))
     }

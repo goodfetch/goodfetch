@@ -2532,6 +2532,16 @@ form = "read"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "(module)"
+member = "LinkPattern"
+entry = "none"
+reason = "A crawl link pattern: a glob string, a `re.Pattern`, or a `UrlMatcher` (ADR 0120)."
+only = "Rust re-exports `LinkPattern` from `goodfetch-protocol`, so its hand-written manifest does not list it."
+words = ["link", "pattern"]
+form = "type"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "(module)"
 member = "sitemap"
 entry = "none"
 reason = "Builds a sitemap seed, one of the seeds `crawl.start` carries, whose rules give each entry the Label of the first that matches it (ADRs 0093 and 0120), with no round trip."
@@ -4260,6 +4270,24 @@ member = "settings_on_wire"
 entry = "none"
 reason = "Settings as the wire takes them, by segment with durations in milliseconds (ADR 0083), which a Product's generated handles send."
 words = ["settings", "on", "wire"]
+form = "runtime"
+
+[[member]]
+package = "goodfetch_collie_client.url_pattern"
+receiver = "(module)"
+member = "link_pattern_on_wire"
+entry = "none"
+reason = "Encodes a glob string, `re.Pattern` or `UrlMatcher` into the wire `LinkPattern` form (ADR 0120)."
+words = ["link", "pattern", "on", "wire"]
+form = "runtime"
+
+[[member]]
+package = "goodfetch_collie_client.url_pattern"
+receiver = "(module)"
+member = "translate_regex_pattern"
+entry = "none"
+reason = "Translates a Python `re.Pattern` into the engine's `regex` crate syntax or raises `PatternUnsupportedError` (ADRs 0117 and 0120)."
+words = ["translate", "regex", "pattern"]
 form = "runtime"
 
 [[member]]

@@ -4953,17 +4953,17 @@
         },
         "exclude": {
           "arrived_in": "0.1",
-          "description": "URL patterns a link must match none of, besides the crawl's scope.",
+          "description": "URL patterns (`LinkPattern`) a link must match none of, besides the\ncrawl's scope.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/LinkPattern"
           },
           "type": "array"
         },
         "include": {
           "arrived_in": "0.1",
-          "description": "URL patterns, globs as `crawl.scope.include`'s, of which a link must\nmatch one when there are any, besides the crawl's scope, which they\nonly narrow.",
+          "description": "URL patterns (`LinkPattern`, globs or regular expressions as\n`crawl.scope.include`'s), of which a link must match one when there are\nany, besides the crawl's scope, which they only narrow.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/LinkPattern"
           },
           "type": "array"
         },
@@ -5035,17 +5035,17 @@
         },
         "exclude": {
           "arrived_in": "0.1",
-          "description": "URL patterns a link must match none of, besides the crawl's scope.",
+          "description": "URL patterns (`LinkPattern`) a link must match none of, besides the\ncrawl's scope.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/LinkPattern"
           },
           "type": "array"
         },
         "include": {
           "arrived_in": "0.1",
-          "description": "URL patterns, globs as `crawl.scope.include`'s, of which a link must\nmatch one when there are any, besides the crawl's scope, which they\nonly narrow.",
+          "description": "URL patterns (`LinkPattern`, globs or regular expressions as\n`crawl.scope.include`'s), of which a link must match one when there are\nany, besides the crawl's scope, which they only narrow.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/LinkPattern"
           },
           "type": "array"
         },
@@ -10818,17 +10818,17 @@
       "properties": {
         "exclude": {
           "arrived_in": "0.1",
-          "description": "URL patterns a link must match none of.",
+          "description": "URL patterns (`LinkPattern`) a link must match none of.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/LinkPattern"
           },
           "type": "array"
         },
         "include": {
           "arrived_in": "0.1",
-          "description": "URL patterns of which a link must match one when there are any.",
+          "description": "URL patterns (`LinkPattern`) of which a link must match one when there\nare any.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/LinkPattern"
           },
           "type": "array"
         },
@@ -14202,6 +14202,19 @@
         "rel"
       ],
       "type": "object"
+    },
+    "LinkPattern": {
+      "anyOf": [
+        {
+          "description": "A glob, read as Playwright reads one.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/UrlMatcher",
+          "description": "An explicit glob or `regex`-crate expression."
+        }
+      ],
+      "description": "A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as\n`**/products/**`), kept as a plain string for readability in project and\nconfiguration files, or an explicit [`UrlMatcher`]\n(`{ \"kind\": \"glob\" | \"regex\", \"pattern\": \"...\" }`) reusing Collie's tagged\nmatcher shape for regular expressions in the `regex` crate's syntax."
     },
     "ListEnded": {
       "description": "How a scroll collection ended, open (ADR 0079).",
@@ -31999,7 +32012,7 @@
     },
     "SitemapRule": {
       "additionalProperties": false,
-      "description": "One rule of a sitemap seed: a URL pattern, a glob as\n`crawl.scope.include` takes them, matched in the engine, and the Label\nit gives the entries it matches, which take no Payload.",
+      "description": "One rule of a sitemap seed: a URL pattern ([`LinkPattern`], a glob or a\nregular expression in the `regex` crate's syntax, as `crawl.scope.include`\ntakes them), matched in the engine, and the Label it gives the entries it\nmatches, which take no Payload.",
       "properties": {
         "label": {
           "arrived_in": "0.1",
@@ -32007,9 +32020,9 @@
           "type": "string"
         },
         "pattern": {
+          "$ref": "#/$defs/LinkPattern",
           "arrived_in": "0.1",
-          "description": "The URL pattern.",
-          "type": "string"
+          "description": "The URL pattern."
         }
       },
       "required": [
@@ -46768,7 +46781,7 @@
       "clearable": false,
       "default": [],
       "deprecated": null,
-      "description": "Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.",
+      "description": "Budgets for sections of a site, each a table of `pattern` (`LinkPattern`: a glob string such as `\"/shop?*\"` or a regular expression matcher such as `{ \"kind\": \"regex\", \"pattern\": \"^/shop\\\\?\" }`, or in TOML `{ kind = \"regex\", pattern = \"^/shop\\\\?\" }`, matched in the engine against a URL's path and query) and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.",
       "fixed_for_run": false,
       "name": "crawl.path_budgets",
       "product": "foxhound",
@@ -46789,8 +46802,58 @@
               "type": "integer"
             },
             "pattern": {
-              "description": "A glob read as Playwright reads one, such as `/shop?*`, matched in the engine against a URL's path and query.",
-              "type": "string"
+              "anyOf": [
+                {
+                  "description": "A glob, read as Playwright reads one.",
+                  "type": "string"
+                },
+                {
+                  "description": "An explicit glob or `regex`-crate expression.",
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "A glob, such as `**/*.png`.",
+                      "properties": {
+                        "kind": {
+                          "const": "glob",
+                          "type": "string"
+                        },
+                        "pattern": {
+                          "arrived_in": "0.1",
+                          "description": "The glob.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "pattern"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "description": "A regular expression, matched anywhere in the URL.",
+                      "properties": {
+                        "kind": {
+                          "const": "regex",
+                          "type": "string"
+                        },
+                        "pattern": {
+                          "arrived_in": "0.1",
+                          "description": "The expression's source.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "pattern"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              ],
+              "description": "A glob string (such as `/shop?*`) or a matcher (`{\"kind\": \"glob\" | \"regex\", \"pattern\": \"...\"}`), matched in the engine against a URL's path and query."
             }
           },
           "required": [
@@ -46989,7 +47052,7 @@
       "clearable": false,
       "default": [],
       "deprecated": null,
-      "description": "URL patterns, each a glob read as Playwright reads one and matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.",
+      "description": "URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `\"**/admin/**\"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ \"kind\": \"regex\", \"pattern\": \"[?&](?:colour|sort)=\" }`, or in TOML `{ kind = \"regex\", pattern = \"[?&](?:colour|sort)=\" }`), matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.",
       "fixed_for_run": true,
       "name": "crawl.scope.exclude",
       "product": "foxhound",
@@ -47002,7 +47065,58 @@
       ],
       "value": {
         "items": {
-          "type": "string"
+          "anyOf": [
+            {
+              "description": "A glob, read as Playwright reads one.",
+              "type": "string"
+            },
+            {
+              "description": "An explicit glob or `regex`-crate expression.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "A glob, such as `**/*.png`.",
+                  "properties": {
+                    "kind": {
+                      "const": "glob",
+                      "type": "string"
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "The glob.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pattern"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "A regular expression, matched anywhere in the URL.",
+                  "properties": {
+                    "kind": {
+                      "const": "regex",
+                      "type": "string"
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "The expression's source.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pattern"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          ],
+          "description": "A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as\n`**/products/**`), kept as a plain string for readability in project and\nconfiguration files, or an explicit [`UrlMatcher`]\n(`{ \"kind\": \"glob\" | \"regex\", \"pattern\": \"...\" }`) reusing Collie's tagged\nmatcher shape for regular expressions in the `regex` crate's syntax."
         },
         "type": "array"
       },
@@ -47015,7 +47129,7 @@
       "clearable": false,
       "default": [],
       "deprecated": null,
-      "description": "URL patterns, each a glob read as Playwright reads one and matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.",
+      "description": "URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `\"**/products/**\"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ \"kind\": \"regex\", \"pattern\": \"/items/\\\\d+\" }`, or in TOML `{ kind = \"regex\", pattern = \"/items/\\\\d+\" }`), matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.",
       "fixed_for_run": true,
       "name": "crawl.scope.include",
       "product": "foxhound",
@@ -47028,7 +47142,58 @@
       ],
       "value": {
         "items": {
-          "type": "string"
+          "anyOf": [
+            {
+              "description": "A glob, read as Playwright reads one.",
+              "type": "string"
+            },
+            {
+              "description": "An explicit glob or `regex`-crate expression.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "A glob, such as `**/*.png`.",
+                  "properties": {
+                    "kind": {
+                      "const": "glob",
+                      "type": "string"
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "The glob.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pattern"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "A regular expression, matched anywhere in the URL.",
+                  "properties": {
+                    "kind": {
+                      "const": "regex",
+                      "type": "string"
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "The expression's source.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pattern"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          ],
+          "description": "A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as\n`**/products/**`), kept as a plain string for readability in project and\nconfiguration files, or an explicit [`UrlMatcher`]\n(`{ \"kind\": \"glob\" | \"regex\", \"pattern\": \"...\" }`) reusing Collie's tagged\nmatcher shape for regular expressions in the `regex` crate's syntax."
         },
         "type": "array"
       },

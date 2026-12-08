@@ -254,7 +254,7 @@ pub(crate) fn admit_discovered_feeds(
     }
     let mut positions = Positions::keying(connection, keys.clone())?;
     let rules = vec![goodfetch_protocol::foxhound::crawl::SitemapRule {
-        pattern: "**".to_owned(),
+        pattern: "**".into(),
         label: label.to_owned(),
     }];
     let no_hints = SitemapHintPolicy::default();

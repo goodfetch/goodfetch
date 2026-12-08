@@ -151,8 +151,21 @@ fn a_crawl_follows_only_the_links_its_scope_strategy_reaches(
     &["added", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope"],
     &["scope.test"],
 )]
+#[case::include_regex(
+    json!({ "include": [
+        { "kind": "regex", "pattern": "/about$" },
+        { "kind": "regex", "pattern": "/offsite$" },
+    ] }),
+    &["added", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope", "out_of_scope"],
+    &["scope.test"],
+)]
 #[case::exclude(
     json!({ "exclude": ["**/about"] }),
+    &["out_of_scope", "added", "out_of_scope", "added", "out_of_scope", "out_of_scope"],
+    &["scope.test", "www.scope.test"],
+)]
+#[case::exclude_regex(
+    json!({ "exclude": [{ "kind": "regex", "pattern": "/about$" }] }),
     &["out_of_scope", "added", "out_of_scope", "added", "out_of_scope", "out_of_scope"],
     &["scope.test", "www.scope.test"],
 )]
@@ -221,12 +234,28 @@ fn a_domain_policy_entry_that_is_no_host_fails_the_start() {
     );
 }
 
-/// A `crawl.scope.include` pattern the engine cannot match fails the start
-/// with `pattern_unsupported`, before the Run begins.
+/// A `crawl.scope.include` or `crawl.scope.exclude` pattern the engine cannot
+/// match fails the start with `pattern_unsupported`, naming the construct,
+/// before the Run begins.
 ///
-/// Covers: story:6-225, setting:crawl.scope.include, error:pattern_unsupported
-#[test]
-fn a_scope_pattern_the_engine_cannot_match_fails_the_start() {
+/// Covers: story:6-225, setting:crawl.scope.include, setting:crawl.scope.exclude, error:pattern_unsupported
+#[rstest]
+#[case::nested_braces_glob(
+    json!({ "include": ["https://shop.test/{a,{b,c}}"] }),
+    "nested_braces",
+)]
+#[case::look_around_regex_include(
+    json!({ "include": [{ "kind": "regex", "pattern": "/shop(?=/)"}] }),
+    "look_around",
+)]
+#[case::backreference_regex_exclude(
+    json!({ "exclude": [{ "kind": "regex", "pattern": r"/(a)\1" }] }),
+    "backreference",
+)]
+fn a_scope_pattern_the_engine_cannot_match_fails_the_start(
+    #[case] scope: Value,
+    #[case] construct: &str,
+) {
     let env = TestEnv::new();
     let mut engine = attached(&env);
 
@@ -237,7 +266,7 @@ fn a_scope_pattern_the_engine_cannot_match_fails_the_start() {
             "labels": { "page": {} },
             "run_id": "unmatched",
             "seeds": [{ "url": "https://shop.test/", "label": "page" }],
-            "settings": { "crawl": { "scope": { "include": ["https://shop.test/{a,{b,c}}"] } } },
+            "settings": { "crawl": { "scope": scope } },
         }),
         &mut |_| None,
     );
@@ -250,11 +279,7 @@ fn a_scope_pattern_the_engine_cannot_match_fails_the_start() {
             &answer["error"]["data"]["construct"],
             begun
         ),
-        (
-            &json!("pattern_unsupported"),
-            &json!("nested_braces"),
-            false
-        )
+        (&json!("pattern_unsupported"), &json!(construct), false)
     );
 }
 

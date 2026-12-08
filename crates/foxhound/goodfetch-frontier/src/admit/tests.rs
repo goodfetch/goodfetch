@@ -261,7 +261,10 @@ fn a_links_href_is_admitted_at_its_url_in_its_documents_encoding() {
     let mut frontier = Frontier::new();
     frontier.seed("http://shop.test/");
     let base = Url::parse("http://shop.test/books/").unwrap();
-    let only_search = Patterns::globs(&["**/search?*".to_owned()]).unwrap();
+    let only_search = Patterns::new(&[goodfetch_protocol::foxhound::frontier::LinkPattern::glob(
+        "**/search?*",
+    )])
+    .unwrap();
     let none = Patterns::default();
     let mut link = |href: &str| {
         frontier.admit(Candidate::Href {
@@ -596,7 +599,7 @@ fn a_cap_refuses_what_would_otherwise_be_admitted_and_leaves_the_run_unverified(
 
 fn budget(pattern: &str, max_requests: u64) -> PathBudget {
     PathBudget {
-        pattern: pattern.to_owned(),
+        pattern: pattern.into(),
         max_requests,
     }
 }

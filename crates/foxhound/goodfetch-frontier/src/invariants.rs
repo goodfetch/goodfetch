@@ -31,7 +31,7 @@ use crate::bounds::{Bounds, SoFar, count_refused, keep_counts};
 use crate::identity::{self, Fixed, Hop, Identities, VisitedStore, keep_learned};
 use crate::learn::EndMerged;
 use crate::rules;
-use crate::scope::{Asked, Narrowing, Scope};
+use crate::scope::{Asked, Narrowing, Scope, compile_link_pattern};
 use crate::staged::{Admitting, Staged};
 use crate::unwritten::{self, Holding, SharedBudget, UnwrittenVisits};
 
@@ -684,7 +684,7 @@ impl Rules {
     pub(crate) fn of(rules: &[SitemapRule]) -> Result<Self, UnsupportedPattern> {
         let compiled = rules
             .iter()
-            .map(|rule| Ok((UrlPattern::glob(&rule.pattern)?, rule.label.clone())))
+            .map(|rule| Ok((compile_link_pattern(&rule.pattern)?, rule.label.clone())))
             .collect::<Result<_, UnsupportedPattern>>()?;
         Ok(Self { compiled })
     }

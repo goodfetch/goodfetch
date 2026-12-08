@@ -515,8 +515,8 @@ spare_page_idle = 30000
 
 [settings.crawl.scope]
 strategy = "same_hostname"
-include = ["example"]
-exclude = ["example"]
+include = ["**/products/**"]
+exclude = ["**/products/**"]
 
 [settings.crawl.payload]
 max_size = 4
@@ -1152,8 +1152,8 @@ spare_page_idle = 30000
 
 [lock.crawl.scope]
 strategy = "same_hostname"
-include = ["example"]
-exclude = ["example"]
+include = ["**/products/**"]
+exclude = ["**/products/**"]
 
 [lock.crawl.payload]
 max_size = 4

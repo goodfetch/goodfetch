@@ -1760,6 +1760,41 @@ export type LimitSetting = "network.max_body_size" | "network.max_decompression_
  */
 export type LimitStanding = "held" | "foxhound" | "not_understood";
 /**
+ * A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
+ * `** /products/**`), kept as a plain string for readability in project and
+ * configuration files, or an explicit [`UrlMatcher`]
+ * (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
+ * matcher shape for regular expressions in the `regex` crate's syntax.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LinkPattern".
+ */
+export type LinkPattern = string | UrlMatcher;
+/**
+ * A URL pattern the engine matches (ADR 0081): a glob as Playwright reads
+ * one, or a regular expression in the `regex` crate's syntax. A predicate
+ * runs in the program, which routes every URL and falls back for the
+ * requests it does not match.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "UrlMatcher".
+ */
+export type UrlMatcher =
+  | {
+      kind: "glob";
+      /**
+       * The glob.
+       */
+      pattern: string;
+    }
+  | {
+      kind: "regex";
+      /**
+       * The expression's source.
+       */
+      pattern: string;
+    };
+/**
  * How a scroll collection ended, open (ADR 0079).
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -2008,30 +2043,6 @@ export type PauseUntil =
        * The URL matcher, as `page.wait_for_url` takes it.
        */
       url: UrlMatcher;
-    };
-/**
- * A URL pattern the engine matches (ADR 0081): a glob as Playwright reads
- * one, or a regular expression in the `regex` crate's syntax. A predicate
- * runs in the program, which routes every URL and falls back for the
- * requests it does not match.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "UrlMatcher".
- */
-export type UrlMatcher =
-  | {
-      kind: "glob";
-      /**
-       * The glob.
-       */
-      pattern: string;
-    }
-  | {
-      kind: "regex";
-      /**
-       * The expression's source.
-       */
-      pattern: string;
     };
 /**
  * A header value that holds a Secret placeholder (ADR 0092). The value
@@ -15014,9 +15025,10 @@ export interface SitemapSeed {
   sitemap: string;
 }
 /**
- * One rule of a sitemap seed: a URL pattern, a glob as
- * `crawl.scope.include` takes them, matched in the engine, and the Label
- * it gives the entries it matches, which take no Payload.
+ * One rule of a sitemap seed: a URL pattern ([`LinkPattern`], a glob or a
+ * regular expression in the `regex` crate's syntax, as `crawl.scope.include`
+ * takes them), matched in the engine, and the Label it gives the entries it
+ * matches, which take no Payload.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SitemapRule".
@@ -15029,7 +15041,7 @@ export interface SitemapRule {
   /**
    * The URL pattern.
    */
-  pattern: string;
+  pattern: LinkPattern;
 }
 /**
  * A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an

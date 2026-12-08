@@ -42,7 +42,7 @@ use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::frontier::{
     CRAWL_MAX_DEPTH, CRAWL_MAX_PATH_SEGMENTS, CRAWL_MAX_REQUESTS, CRAWL_MAX_SEGMENT_REPEATS,
     CRAWL_MAX_SITEMAP_NESTING, CRAWL_MAX_URL_LENGTH, CRAWL_PATH_BUDGETS, FRONTIER_LEARNING,
-    NotAddedReason, PathBudget,
+    LinkPattern, NotAddedReason, PathBudget,
 };
 use goodfetch_protocol::run::{AxisReason, Completeness};
 use rusqlite::{Connection, OptionalExtension as _};
@@ -51,6 +51,13 @@ use url::{Position, Url};
 use crate::identity::{Identities, Seen, seen};
 use crate::staged::{Admitting, Staged};
 use crate::unwritten::{Counts, Holding};
+
+fn compile_pattern(pattern: &LinkPattern) -> Result<UrlPattern, UnsupportedPattern> {
+    match pattern {
+        LinkPattern::Glob(glob) => UrlPattern::glob(glob),
+        LinkPattern::Matcher(matcher) => UrlPattern::from_matcher(matcher),
+    }
+}
 
 /// The bounds' values and `frontier.learning`, one row, and the path
 /// budgets, in order; the count
@@ -156,13 +163,12 @@ impl Bounds {
     /// `pattern_unsupported`.
     pub fn check(&self) -> Result<(), UnsupportedPattern> {
         for budget in &self.path_budgets {
-            UrlPattern::glob(&budget.pattern)?;
+            compile_pattern(&budget.pattern)?;
         }
         Ok(())
     }
 
-    /// Compiles each path budget's glob pattern in order, paired with its
-    /// budget.
+    /// Compiles each path budget's pattern in order, paired with its budget.
     ///
     /// # Errors
     ///
@@ -172,7 +178,7 @@ impl Bounds {
     ) -> Result<Vec<(UrlPattern, PathBudget)>, UnsupportedPattern> {
         self.path_budgets
             .iter()
-            .map(|budget| Ok((UrlPattern::glob(&budget.pattern)?, budget.clone())))
+            .map(|budget| Ok((compile_pattern(&budget.pattern)?, budget.clone())))
             .collect()
     }
 
@@ -224,7 +230,7 @@ impl Bounds {
                 .and_then(|mut cached| {
                     cached.execute((
                         sql(u64::try_from(position).unwrap_or(u64::MAX)),
-                        &budget.pattern,
+                        budget.pattern.storage_key(),
                         sql(budget.max_requests),
                     ))
                 })?;
@@ -265,8 +271,9 @@ impl Bounds {
         )?;
         bounds.path_budgets = statement
             .query_map([], |row| {
+                let raw: String = row.get(0)?;
                 Ok(PathBudget {
-                    pattern: row.get(0)?,
+                    pattern: LinkPattern::from_storage_key(&raw),
                     max_requests: count(row.get(1)?),
                 })
             })?
@@ -309,7 +316,7 @@ impl Bounds {
             return Ok(Some(NotAddedReason::MaxRequests));
         }
         if let Some(budget) = budget
-            && so_far.reached(budget.max_requests, Some(&budget.pattern))?
+            && so_far.reached(budget.max_requests, Some(&budget.pattern.storage_key()))?
         {
             return Ok(Some(NotAddedReason::PathBudget));
         }
@@ -517,7 +524,7 @@ pub(crate) fn count_admitted(
                 "INSERT INTO bounds_path_counts (pattern, admitted, refused) VALUES (?1, 1, 0)
                  ON CONFLICT (pattern) DO UPDATE SET admitted = admitted + 1",
             )?
-            .execute([&budget.pattern])?;
+            .execute([budget.pattern.storage_key()])?;
     }
     Ok(())
 }
@@ -541,7 +548,7 @@ pub(crate) fn count_refused(
                 "INSERT INTO bounds_path_counts (pattern, admitted, refused) VALUES (?1, 0, 1)
                  ON CONFLICT (pattern) DO UPDATE SET refused = refused + 1",
             )?
-            .execute([&budget.pattern])?;
+            .execute([budget.pattern.storage_key()])?;
         return Ok(());
     }
     let Some(setting) = cut_by(reason) else {
@@ -615,6 +622,7 @@ fn budget_reasons(connection: &Connection) -> rusqlite::Result<Vec<CompletenessR
     };
     rows.map(|row| {
         let (pattern, refused, max_requests) = row?;
+        let display = LinkPattern::from_storage_key(&pattern);
         let past = max_requests.map_or_else(String::new, |max| {
             format!(" past its {}", plural(max, "request", "requests"))
         });
@@ -623,8 +631,9 @@ fn budget_reasons(connection: &Connection) -> rusqlite::Result<Vec<CompletenessR
             reason: AxisReason {
                 code: CRAWL_PATH_BUDGETS.name.to_owned(),
                 message: format!(
-                    "`{}`'s entry `{pattern}` refused {}{past} the crawl would otherwise have admitted.",
+                    "`{}`'s entry `{}` refused {}{past} the crawl would otherwise have admitted.",
                     CRAWL_PATH_BUDGETS.name,
+                    display.display_text(),
                     plural(refused, "URL", "URLs"),
                 ),
                 count: Some(refused),

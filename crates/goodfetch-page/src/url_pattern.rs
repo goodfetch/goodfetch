@@ -9,6 +9,7 @@
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
+use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{PATTERN_UNSUPPORTED, PatternConstruct, PatternUnsupportedDetails};
 use regex::Regex;
 use url::Url;
@@ -86,6 +87,49 @@ impl UrlPattern {
         Self::regex_compiled(source, uncounted)
     }
 
+    /// [`Self::regex`], its expression from the engine's cache, compiled and
+    /// counted on `row` only when the cache does not keep it (ADR 0140).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::regex`].
+    pub fn cached_regex(
+        work: &CountedWork,
+        row: Row,
+        source: &str,
+    ) -> Result<Self, UnsupportedPattern> {
+        Self::regex_compiled(source, |source| work.regex(row, source))
+    }
+
+    /// Compiles a tagged [`UrlMatcher`] (glob or `regex`-crate expression).
+    ///
+    /// # Errors
+    ///
+    /// [`UnsupportedPattern`] when the matcher's pattern cannot be compiled.
+    pub fn from_matcher(matcher: &UrlMatcher) -> Result<Self, UnsupportedPattern> {
+        match matcher {
+            UrlMatcher::Glob { pattern } => Self::glob(pattern),
+            UrlMatcher::Regex { pattern } => Self::regex(pattern),
+        }
+    }
+
+    /// Compiles a tagged [`UrlMatcher`] through `work`'s cache on `row`
+    /// (ADR 0140).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_matcher`].
+    pub fn cached_matcher(
+        work: &CountedWork,
+        row: Row,
+        matcher: &UrlMatcher,
+    ) -> Result<Self, UnsupportedPattern> {
+        match matcher {
+            UrlMatcher::Glob { pattern } => Self::cached_glob(work, row, pattern),
+            UrlMatcher::Regex { pattern } => Self::cached_regex(work, row, pattern),
+        }
+    }
+
     /// [`Self::regex`], compiled by `compile`.
     fn regex_compiled(
         source: &str,
@@ -96,17 +140,19 @@ impl UrlPattern {
             construct,
             description,
         };
-        if let Err(error) = regex_syntax::Parser::new().parse(source) {
-            let (construct, description) = construct_of(&error);
-            return Err(unsupported(construct, description));
+        match compile(source) {
+            Ok(regex) => Ok(Self { regex }),
+            Err(error) => {
+                if let Err(syntax_error) = regex_syntax::Parser::new().parse(source) {
+                    let (construct, description) = construct_of(&syntax_error);
+                    return Err(unsupported(construct, description));
+                }
+                Err(unsupported(
+                    PatternConstruct::Other,
+                    format!("a regular expression too large to compile ({error})"),
+                ))
+            }
         }
-        let regex = compile(source).map_err(|error| {
-            unsupported(
-                PatternConstruct::Other,
-                format!("a regular expression too large to compile ({error})"),
-            )
-        })?;
-        Ok(Self { regex })
     }
 
     /// Whether `url` matches.

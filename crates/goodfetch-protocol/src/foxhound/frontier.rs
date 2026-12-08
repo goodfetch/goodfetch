@@ -29,6 +29,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +43,7 @@ use crate::jsonrpc::RequestId;
 use crate::open_value::UnknownValue;
 use crate::page::PageId;
 use crate::page::request::SecretHeader;
+use crate::page::route::UrlMatcher;
 use crate::run::RunId;
 
 mod links;
@@ -499,15 +501,159 @@ pub struct SitemapSeed {
     pub rules: Vec<SitemapRule>,
 }
 
-/// One rule of a sitemap seed: a URL pattern, a glob as
-/// `crawl.scope.include` takes them, matched in the engine, and the Label
-/// it gives the entries it matches, which take no Payload.
+/// A crawl's URL pattern (ADRs 0081, 0117 and 0120): a glob string (such as
+/// `**/products/**`), kept as a plain string for readability in project and
+/// configuration files, or an explicit [`UrlMatcher`]
+/// (`{ "kind": "glob" | "regex", "pattern": "..." }`) reusing Collie's tagged
+/// matcher shape for regular expressions in the `regex` crate's syntax.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum LinkPattern {
+    /// A glob, read as Playwright reads one.
+    Glob(String),
+    /// An explicit glob or `regex`-crate expression.
+    Matcher(UrlMatcher),
+}
+
+impl LinkPattern {
+    /// A glob pattern, read as Playwright reads one.
+    #[must_use]
+    pub fn glob(pattern: impl Into<String>) -> Self {
+        Self::Glob(pattern.into())
+    }
+
+    /// A regular expression in the `regex` crate's syntax.
+    #[must_use]
+    pub fn regex(pattern: impl Into<String>) -> Self {
+        Self::Matcher(UrlMatcher::Regex {
+            pattern: pattern.into(),
+        })
+    }
+
+    /// Reads one [`LinkPattern`] from a setting value.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with it, for a `setting_invalid` message.
+    pub fn read(value: &Value) -> Result<Self, String> {
+        serde_json::from_value::<Self>(value.clone()).map_err(|error| {
+            format!(
+                "expected a URL glob string or a matcher (`{{\"kind\": \"glob\" | \"regex\", \"pattern\": \"...\"}}`): {error}"
+            )
+        })
+    }
+
+    /// The entries of a list of [`LinkPattern`] values, in order, skipping any
+    /// that is not one, which the settings refused before.
+    #[must_use]
+    pub fn list(value: &Value) -> Vec<Self> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Self::read(entry).ok())
+            .collect()
+    }
+
+    /// Canonical key for storing and counting this pattern in SQLite tables
+    /// (`bounds_path_budgets`, `bounds_path_counts`): plain glob text for
+    /// globs (preserving compatibility with existing run files) and compact
+    /// JSON `{"kind":"regex","pattern":"..."}` for regular expressions.
+    #[must_use]
+    pub fn storage_key(&self) -> String {
+        match self {
+            Self::Glob(pattern) | Self::Matcher(UrlMatcher::Glob { pattern }) => pattern.clone(),
+            Self::Matcher(matcher @ UrlMatcher::Regex { .. }) => {
+                serde_json::to_string(matcher).expect("invariant: a URL matcher encodes as JSON")
+            }
+        }
+    }
+
+    /// Reads a pattern back from [`Self::storage_key`].
+    #[must_use]
+    pub fn from_storage_key(raw: &str) -> Self {
+        if raw.starts_with('{')
+            && let Ok(matcher) = serde_json::from_str::<UrlMatcher>(raw)
+        {
+            return Self::Matcher(matcher);
+        }
+        Self::Glob(raw.to_owned())
+    }
+
+    /// Human-readable representation of this pattern for Completeness reasons
+    /// and diagnostics: the glob as written, or `regex:<source>` for a regular
+    /// expression.
+    #[must_use]
+    pub fn display_text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Glob(pattern) | Self::Matcher(UrlMatcher::Glob { pattern }) => {
+                Cow::Borrowed(pattern.as_str())
+            }
+            Self::Matcher(UrlMatcher::Regex { pattern }) => Cow::Owned(format!("regex:{pattern}")),
+        }
+    }
+}
+
+impl From<String> for LinkPattern {
+    fn from(pattern: String) -> Self {
+        Self::Glob(pattern)
+    }
+}
+
+impl From<&str> for LinkPattern {
+    fn from(pattern: &str) -> Self {
+        Self::Glob(pattern.to_owned())
+    }
+}
+
+impl From<UrlMatcher> for LinkPattern {
+    fn from(matcher: UrlMatcher) -> Self {
+        Self::Matcher(matcher)
+    }
+}
+
+impl crate::catalog::SettingJson for LinkPattern {
+    fn into_setting_json(self) -> Value {
+        crate::catalog::shape_json(self)
+    }
+}
+
+/// The item shape of `crawl.scope.include` and `crawl.scope.exclude`: a
+/// [`LinkPattern`].
+pub const LINK_PATTERN_SHAPE: ValueShape = ValueShape {
+    name: "LinkPattern",
+    check: |value| LinkPattern::read(value).map(drop),
+    schema: || {
+        let schema = SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<LinkPattern>();
+        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
+        if let Some(object) = schema.as_object_mut() {
+            object.remove("$schema");
+            object.remove("title");
+        }
+        schema
+    },
+    examples: || {
+        vec![
+            json!("**/products/**"),
+            json!({ "kind": "regex", "pattern": "/items/\\d+" }),
+            json!({ "kind": "glob", "pattern": "**/about" }),
+        ]
+    },
+};
+
+/// One rule of a sitemap seed: a URL pattern ([`LinkPattern`], a glob or a
+/// regular expression in the `regex` crate's syntax, as `crawl.scope.include`
+/// takes them), matched in the engine, and the Label it gives the entries it
+/// matches, which take no Payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SitemapRule {
     /// The URL pattern.
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub pattern: String,
+    pub pattern: LinkPattern,
     /// The Label of the entries it matches.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub label: String,
@@ -839,11 +985,11 @@ pub const CRAWL_SCOPE_STRATEGY: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `crawl.scope.include` (ADRs 0081 and 0093).
+/// `crawl.scope.include` (ADRs 0081, 0093, 0117 and 0120).
 pub const CRAWL_SCOPE_INCLUDE: Setting = Setting {
     name: "crawl.scope.include",
-    description: "URL patterns, each a glob read as Playwright reads one and matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.",
-    kind: ValueKind::List(&ValueKind::Text),
+    description: "URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `\"**/products/**\"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ \"kind\": \"regex\", \"pattern\": \"/items/\\\\d+\" }`, or in TOML `{ kind = \"regex\", pattern = \"/items/\\\\d+\" }`), matched in the engine, of which a link must match one when there are any, besides `crawl.scope.strategy`, which they never replace. None by default. Fixed for a Run's life.",
+    kind: ValueKind::List(&ValueKind::Shape(&LINK_PATTERN_SHAPE)),
     default: no_patterns,
     clearable: false,
     authority: Authority::Every,
@@ -854,11 +1000,11 @@ pub const CRAWL_SCOPE_INCLUDE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `crawl.scope.exclude` (ADRs 0081 and 0093).
+/// `crawl.scope.exclude` (ADRs 0081, 0093, 0117 and 0120).
 pub const CRAWL_SCOPE_EXCLUDE: Setting = Setting {
     name: "crawl.scope.exclude",
-    description: "URL patterns, each a glob read as Playwright reads one and matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.",
-    kind: ValueKind::List(&ValueKind::Text),
+    description: "URL patterns (`LinkPattern`), each a glob string read as Playwright reads one (such as `\"**/admin/**\"`) or a regular expression matcher in the `regex` crate's syntax (such as `{ \"kind\": \"regex\", \"pattern\": \"[?&](?:colour|sort)=\" }`, or in TOML `{ kind = \"regex\", pattern = \"[?&](?:colour|sort)=\" }`), matched in the engine, none of which a link may match, besides `crawl.scope.strategy` and `crawl.scope.include`. None by default. Fixed for a Run's life.",
+    kind: ValueKind::List(&ValueKind::Shape(&LINK_PATTERN_SHAPE)),
     default: no_patterns,
     clearable: false,
     authority: Authority::Every,
@@ -959,13 +1105,15 @@ pub const CRAWL_MAX_SITEMAP_NESTING: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// One entry of `crawl.path_budgets` (CO-08): a pattern, a glob read as
-/// Playwright reads one and matched in the engine against a URL's path and
-/// query, and how many requests it admits.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// One entry of `crawl.path_budgets` (CO-08; ADRs 0117 and 0120): a pattern
+/// ([`LinkPattern`], a glob or a regular expression in the `regex` crate's
+/// syntax), matched in the engine against a URL's path and query, and how many
+/// requests it admits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathBudget {
-    /// The glob, such as `/shop?*`, matched against the path and query.
-    pub pattern: String,
+    /// The pattern, such as `"/shop?*"` or `{ kind: "regex", pattern: "^/shop\\?" }`,
+    /// matched against the path and query.
+    pub pattern: LinkPattern,
     /// How many requests whose URL it matches first the crawl admits.
     pub max_requests: u64,
 }
@@ -997,14 +1145,18 @@ impl PathBudget {
                 "a path budget takes `pattern` and `max_requests`, not `{unknown}`"
             ));
         }
-        let Some(pattern) = entry.get("pattern").and_then(Value::as_str) else {
-            return Err("a path budget's `pattern` is a glob, such as `/shop?*`".to_owned());
+        let Some(raw_pattern) = entry.get("pattern") else {
+            return Err(
+                "a path budget's `pattern` is a glob string (such as `/shop?*`) or a matcher (`{\"kind\": \"glob\" | \"regex\", \"pattern\": \"...\"}`)"
+                    .to_owned(),
+            );
         };
+        let pattern = LinkPattern::read(raw_pattern)?;
         let Some(max_requests) = entry.get("max_requests").and_then(Value::as_u64) else {
             return Err("a path budget's `max_requests` is a whole number from 0".to_owned());
         };
         Ok(Self {
-            pattern: pattern.to_owned(),
+            pattern,
             max_requests,
         })
     }
@@ -1026,15 +1178,21 @@ pub const PATH_BUDGET_SHAPE: ValueShape = ValueShape {
     name: "PathBudget",
     check: |value| PathBudget::read(value).map(drop),
     schema: || {
+        let mut pattern = (LINK_PATTERN_SHAPE.schema)();
+        if let Some(object) = pattern.as_object_mut() {
+            object.insert(
+                "description".to_owned(),
+                json!(
+                    "A glob string (such as `/shop?*`) or a matcher (`{\"kind\": \"glob\" | \"regex\", \"pattern\": \"...\"}`), matched in the engine against a URL's path and query."
+                ),
+            );
+        }
         json!({
             "type": "object",
             "additionalProperties": false,
             "required": PATH_BUDGET_FIELDS,
             "properties": {
-                "pattern": {
-                    "type": "string",
-                    "description": "A glob read as Playwright reads one, such as `/shop?*`, matched in the engine against a URL's path and query.",
-                },
+                "pattern": pattern,
                 "max_requests": {
                     "type": "integer",
                     "minimum": 0,
@@ -1043,13 +1201,18 @@ pub const PATH_BUDGET_SHAPE: ValueShape = ValueShape {
             },
         })
     },
-    examples: || vec![json!({ "pattern": "/shop?*", "max_requests": 100 })],
+    examples: || {
+        vec![
+            json!({ "pattern": "/shop?*", "max_requests": 100 }),
+            json!({ "pattern": { "kind": "regex", "pattern": "^/shop\\?" }, "max_requests": 100 }),
+        ]
+    },
 };
 
-/// `crawl.path_budgets` (CO-08; Spider's `with_budget`).
+/// `crawl.path_budgets` (CO-08; Spider's `with_budget`; ADRs 0117 and 0120).
 pub const CRAWL_PATH_BUDGETS: Setting = Setting {
     name: "crawl.path_budgets",
-    description: "Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.",
+    description: "Budgets for sections of a site, each a table of `pattern` (`LinkPattern`: a glob string such as `\"/shop?*\"` or a regular expression matcher such as `{ \"kind\": \"regex\", \"pattern\": \"^/shop\\\\?\" }`, or in TOML `{ kind = \"regex\", pattern = \"^/shop\\\\?\" }`, matched in the engine against a URL's path and query) and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.",
     kind: ValueKind::List(&ValueKind::Shape(&PATH_BUDGET_SHAPE)),
     default: no_patterns,
     clearable: false,

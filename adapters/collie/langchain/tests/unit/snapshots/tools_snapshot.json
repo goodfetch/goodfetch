@@ -92,6 +92,13 @@
       "read_only": true
     },
     {
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).",
+      "has_object_schema": true,
+      "name": "locator_observe",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "has_object_schema": true,
       "name": "locator_press",
@@ -272,6 +279,13 @@
       "name": "page_mouse_wheel",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).",
+      "has_object_schema": true,
+      "name": "page_observe",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.",
@@ -458,6 +472,13 @@
       "read_only": true
     },
     {
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).",
+      "has_object_schema": true,
+      "name": "locator_observe",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "has_object_schema": true,
       "name": "locator_press",
@@ -638,6 +659,13 @@
       "name": "page_mouse_wheel",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).",
+      "has_object_schema": true,
+      "name": "page_observe",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.",
@@ -1014,6 +1042,13 @@
       "read_only": true
     },
     {
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements inside the element this locator matches that fit `instruction` without acting, returning each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits; the scope locator must match one element. A read never scrolls (ADR 0121).",
+      "has_object_schema": true,
+      "name": "locator_observe",
+      "operation_class": "read",
+      "read_only": true
+    },
+    {
       "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).",
       "has_object_schema": true,
       "name": "locator_press",
@@ -1208,6 +1243,13 @@
       "name": "page_mouse_wheel",
       "operation_class": "effect",
       "read_only": false
+    },
+    {
+      "description": "Needs a model unless its Plan entry replays: pass `model` or set `ai.model`. Finds elements matching `instruction` on the page without acting and returns each candidate with a plain locator, the model's description and its page API `code` in the caller's language, or an empty list when nothing fits. A read never scrolls (ADR 0121).",
+      "has_object_schema": true,
+      "name": "page_observe",
+      "operation_class": "read",
+      "read_only": true
     },
     {
       "description": "Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.",

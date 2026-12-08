@@ -6560,7 +6560,7 @@
     {
       "id": "operation:locator.observe",
       "kind": "operation",
-      "area": 5,
+      "area": null,
       "milestone": null,
       "status": "active",
       "products": [
@@ -15635,6 +15635,16 @@
     },
     {
       "id": "setting:session.pool.session_concurrency",
+      "kind": "setting",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:session.pool.sources",
       "kind": "setting",
       "area": 6,
       "milestone": null,
@@ -30720,6 +30730,36 @@
       "kind": "story",
       "area": 6,
       "milestone": "M1 Core",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:6-252",
+      "kind": "story",
+      "area": 6,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:6-253",
+      "kind": "story",
+      "area": 6,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:6-254",
+      "kind": "story",
+      "area": 6,
+      "milestone": "M3 Browser automation",
       "status": "active",
       "products": [
         "foxhound"

@@ -7,13 +7,25 @@
 use goodfetch_engine::settings::{LOWEST_MINOR_KEY, rewrite};
 use goodfetch_protocol::catalog::{Setting, ValueKind};
 use goodfetch_protocol::entries::MODULES;
+use goodfetch_protocol::model::AI_PROVIDERS;
 use serde_json::{Value, json};
 
 /// The key of a table's one entry in a sample.
 const MAP_KEY: &str = "example.test";
 
+/// The key of a table's one entry for `setting`: `ai.providers` keys are
+/// provider names (`is_valid_provider_name`, no dots), while other maps use
+/// a host-like key (`example.test`).
+fn map_key_for(setting: &Setting) -> &'static str {
+    if setting.name == AI_PROVIDERS.name {
+        "example"
+    } else {
+        MAP_KEY
+    }
+}
+
 /// A value of `kind`, with an entry in each list and table.
-pub(crate) fn sample(kind: &ValueKind) -> Value {
+fn sample(kind: &ValueKind, map_key: &str) -> Value {
     match kind {
         ValueKind::Boolean => json!(true),
         ValueKind::Count | ValueKind::CountUpTo(_) | ValueKind::CountFromOne => json!(4),
@@ -22,9 +34,9 @@ pub(crate) fn sample(kind: &ValueKind) -> Value {
         ValueKind::Choice(words) => json!(words.first().copied().unwrap_or_default()),
         ValueKind::Price => json!("0.05 USD"),
         ValueKind::Address => json!("127.0.0.1"),
-        ValueKind::List(kind) => json!([sample(kind)]),
-        ValueKind::Map(kind) => json!({ MAP_KEY: sample(kind) }),
-        ValueKind::Optional(kind) => sample(kind),
+        ValueKind::List(kind) => json!([sample(kind, map_key)]),
+        ValueKind::Map(kind) => json!({ map_key: sample(kind, map_key) }),
+        ValueKind::Optional(kind) => sample(kind, map_key),
         ValueKind::SecretReference => json!("env:EXAMPLE"),
         ValueKind::Shape(shape) => (shape.examples)().into_iter().next().unwrap_or(Value::Null),
     }
@@ -53,13 +65,16 @@ pub(crate) fn shaped_examples_under(
         .filter(|setting| holds(setting))
         .filter_map(|setting| match setting.kind {
             ValueKind::Shape(shape) => Some((setting, (shape.examples)())),
-            ValueKind::Map(ValueKind::Shape(shape)) => Some((
-                setting,
-                (shape.examples)()
-                    .into_iter()
-                    .map(|example| json!({ MAP_KEY: example }))
-                    .collect(),
-            )),
+            ValueKind::Map(ValueKind::Shape(shape)) => {
+                let map_key = map_key_for(setting);
+                Some((
+                    setting,
+                    (shape.examples)()
+                        .into_iter()
+                        .map(|example| json!({ map_key: example }))
+                        .collect(),
+                ))
+            }
             ValueKind::List(ValueKind::Shape(shape)) => Some((
                 setting,
                 (shape.examples)()
@@ -121,8 +136,13 @@ pub(crate) fn add_keys(
             Some(p) => format!("{p}.{}", setting.name),
             None => setting.name.to_owned(),
         };
-        text = rewrite(&text, table, &key, &sample(&setting.kind))
-            .expect("invariant: a sample value is one TOML holds");
+        text = rewrite(
+            &text,
+            table,
+            &key,
+            &sample(&setting.kind, map_key_for(setting)),
+        )
+        .expect("invariant: a sample value is one TOML holds");
     }
     text
 }

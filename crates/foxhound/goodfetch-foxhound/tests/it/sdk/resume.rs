@@ -598,7 +598,9 @@ fn resume_validates_labels_datasets_keys_and_fixed_scope_settings() {
     let second_url = site.url("shop.test", "/empty");
     let run_id = RunId::parse("resume-validation").unwrap();
     let origin = first_url.rsplit_once('/').unwrap().0;
-    let scope_include = vec![format!("{origin}/**")];
+    let scope_include = vec![goodfetch_foxhound::LinkPattern::glob(format!(
+        "{origin}/**"
+    ))];
 
     real_time_runtime().block_on(async {
         let foxhound = Foxhound::connect(options(&env, &site)).await.unwrap();
@@ -695,7 +697,12 @@ fn resume_validates_labels_datasets_keys_and_fixed_scope_settings() {
         let changed_scope = site_settings(&site)
             .set(run_state::DURABILITY, Durability::Full)
             .set(handler::CONCURRENCY, 1)
-            .set(scope::INCLUDE, vec!["https://other.test/**".to_owned()]);
+            .set(
+                scope::INCLUDE,
+                vec![goodfetch_foxhound::LinkPattern::glob(
+                    "https://other.test/**",
+                )],
+            );
         let err = foxhound
             .start_crawl(&crawl, [Seed::new(&first_url, &first_label, ())])
             .run_id(&run_id)

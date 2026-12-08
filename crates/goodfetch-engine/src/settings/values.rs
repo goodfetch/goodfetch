@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use goodfetch_protocol::catalog::{Product, Setting};
+use goodfetch_protocol::catalog::{Product, Setting, ValueKind};
 use goodfetch_protocol::entries::others_part;
 use goodfetch_protocol::model::{AI_PROVIDERS, is_valid_provider_name};
 use goodfetch_protocol::page::LOCATOR_TEST_ID_ATTRIBUTE;
@@ -20,7 +20,7 @@ use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
 use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use goodfetch_protocol::settings::http_credentials::HttpCredential;
-use goodfetch_protocol::settings::session_source::SessionSource;
+use goodfetch_protocol::settings::session_source::{SESSION_SOURCE_SHAPE, SessionSource};
 use goodfetch_protocol::settings::{
     RunOrigin, SESSION_HTTP_CREDENTIALS, SESSION_SOURCE, SettingsLayer,
 };
@@ -286,6 +286,33 @@ fn leaf(
     {
         check_session_source(&source, Some(layer))?;
     }
+    if matches!(
+        key.setting.kind,
+        ValueKind::List(ValueKind::Shape(shape)) if shape.name == SESSION_SOURCE_SHAPE.name
+    ) && let Some(items) = value.as_array()
+    {
+        let mut parsed = Vec::with_capacity(items.len());
+        for item in items {
+            if let Ok(source) = serde_json::from_value::<SessionSource>(item.clone()) {
+                check_session_source_for_key(name, &source, Some(layer))?;
+                parsed.push(source);
+            }
+        }
+        if items.len() > 1
+            && let Some(exempt) = parsed
+                .iter()
+                .find(|source| source.is_exempt_from_pool_rotation())
+        {
+            return Err(SettingsError::Invalid {
+                key: name.to_owned(),
+                layer: Some(layer),
+                reason: format!(
+                    "`{}` sources (`profile_directory`, `running_browser`, `cdp_url`) are never rotated and cannot be combined with other entries in `{name}`",
+                    exempt.kind(),
+                ),
+            });
+        }
+    }
     if name == SESSION_HTTP_CREDENTIALS.name
         && let Ok(entries) = serde_json::from_value::<Vec<HttpCredential>>(value.clone())
     {
@@ -381,13 +408,28 @@ pub fn check_session_source(
     source: &SessionSource,
     layer: Option<SettingsLayer>,
 ) -> Result<(), SettingsError> {
+    check_session_source_for_key(SESSION_SOURCE.name, source, layer)
+}
+
+/// Checks that each of `source`'s `domains` is a registrable domain (ADR
+/// 0056), naming `key` in any [`SettingsError::NotRegistrable`] refusal.
+///
+/// # Errors
+///
+/// [`SettingsError::NotRegistrable`] for the first domain that lies below
+/// its registrable domain, naming that registrable domain.
+pub fn check_session_source_for_key(
+    key: &str,
+    source: &SessionSource,
+    layer: Option<SettingsLayer>,
+) -> Result<(), SettingsError> {
     source.domains().iter().try_for_each(|domain| {
-        let Some(key) = host_name::key(domain) else {
+        let Some(host_key) = host_name::key(domain) else {
             return Ok(());
         };
-        match host_name::registrable(&key) {
-            Some(registrable) if registrable != key => Err(SettingsError::NotRegistrable {
-                key: SESSION_SOURCE.name.to_owned(),
+        match host_name::registrable(&host_key) {
+            Some(registrable) if registrable != host_key => Err(SettingsError::NotRegistrable {
+                key: key.to_owned(),
                 layer,
                 domain: domain.clone(),
                 registrable: registrable.to_owned(),

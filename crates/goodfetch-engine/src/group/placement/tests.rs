@@ -421,3 +421,50 @@ fn placement_isolates_preview_minor_lines_via_run_state_rule() {
         err.message()
     );
 }
+
+/// Machine-bound `session.pool.sources` entries place a Run onto a Group member
+/// advertising every required source and refuse `session_bound_to_machine` when
+/// no member hosts them (ADR 0056).
+///
+/// Covers: story:6-252, story:6-254
+#[test]
+fn placement_routes_and_refuses_machine_bound_session_pool_sources() {
+    let profile = SessionSource::ProfileDirectory {
+        path: "/home/ops/chrome-pool".to_owned(),
+        browser: BrowserName::Chrome,
+        chromium_profile: None,
+        domains: vec!["example.com".to_owned()],
+    };
+    let profile_key = machine_bound_source_key(&profile).unwrap();
+
+    let m1 = member("member-a", 2, 40, 40);
+    let mut m2 = member("member-b", 2, 5, 5);
+    m2.capabilities.session_sources = vec![profile_key];
+    let members = vec![m1, m2];
+
+    let req_hosted = PlacementRequest {
+        receiving_member: "member-a".to_owned(),
+        session_sources: vec![profile],
+        ..PlacementRequest::default()
+    };
+    assert_eq!(
+        select_member(&members, &req_hosted).unwrap().member,
+        "member-b"
+    );
+
+    let unhosted_cdp = SessionSource::CdpUrl {
+        url: "ws://127.0.0.1:9333/devtools/browser/1".to_owned(),
+        headers: None,
+        exclusive: None,
+        domains: Some(vec!["example.com".to_owned()]),
+    };
+    let req_unhosted = PlacementRequest {
+        receiving_member: "member-a".to_owned(),
+        session_sources: vec![unhosted_cdp],
+        ..PlacementRequest::default()
+    };
+    assert_eq!(
+        select_member(&members, &req_unhosted).unwrap_err().code(),
+        "session_bound_to_machine"
+    );
+}

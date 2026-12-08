@@ -293,6 +293,17 @@ impl SessionSource {
         Self::kind_is_borrowed(self.kind())
     }
 
+    /// Whether a Session pool never rotates, retires, or escalates a Session
+    /// opened from this source: a Profile directory used in place or a
+    /// Borrowed browser (ADR 0056).
+    #[must_use]
+    pub const fn is_exempt_from_pool_rotation(&self) -> bool {
+        matches!(
+            self,
+            Self::ProfileDirectory { .. } | Self::RunningBrowser { .. } | Self::CdpUrl { .. }
+        )
+    }
+
     /// The registrable domains its kind lists in `domains`, as written;
     /// none for a kind without them or a source that leaves them out.
     pub fn domains(&self) -> &[String] {
@@ -413,7 +424,7 @@ pub const SESSION_SOURCE_SHAPE: ValueShape = ValueShape {
 mod tests {
     use serde_json::json;
 
-    use super::SessionSource;
+    use super::{BrowserName, SessionSource};
 
     const COOKIE_CANARY: &str = "goodfetch-test-cookie-canary-value";
 
@@ -447,6 +458,66 @@ mod tests {
                 "header": "[REDACTED]",
                 "domain": "example.com",
             })
+        );
+    }
+
+    /// Profile directories used in place and Borrowed browsers (`running_browser`,
+    /// `cdp_url`) are exempt from Session pool rotation and retirement (ADR 0056);
+    /// imported and saved sources rotate normally.
+    ///
+    /// Covers: story:6-254
+    #[test]
+    fn pool_rotation_exemption_matches_adr_0056() {
+        let exempt = [
+            SessionSource::ProfileDirectory {
+                path: "/tmp/profile".to_owned(),
+                browser: BrowserName::Chrome,
+                chromium_profile: None,
+                domains: vec!["example.com".to_owned()],
+            },
+            SessionSource::RunningBrowser {
+                browser: BrowserName::Chrome,
+                domains: vec!["example.com".to_owned()],
+                path: None,
+            },
+            SessionSource::CdpUrl {
+                url: "ws://127.0.0.1:9222/devtools/browser/example".to_owned(),
+                headers: None,
+                domains: Some(vec!["example.com".to_owned()]),
+                exclusive: None,
+            },
+        ];
+        let rotatable = [
+            SessionSource::SavedIdentity {
+                name: "account".to_owned(),
+            },
+            SessionSource::StateFile {
+                path: "state.json".to_owned(),
+                format: None,
+                key: None,
+                domains: None,
+            },
+            SessionSource::CookieHeader {
+                header: "a=1".to_owned(),
+                domain: "example.com".to_owned(),
+            },
+            SessionSource::InstalledBrowser {
+                browser: BrowserName::Chrome,
+                chromium_profile: None,
+                domains: vec!["example.com".to_owned()],
+                path: None,
+                executable: None,
+            },
+        ];
+        assert!(
+            exempt
+                .iter()
+                .all(SessionSource::is_exempt_from_pool_rotation)
+        );
+        assert!(
+            rotatable
+                .iter()
+                .all(|source| !source.is_exempt_from_pool_rotation())
         );
     }
 }

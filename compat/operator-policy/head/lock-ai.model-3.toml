@@ -1,0 +1,5 @@
+version = "0.1"
+lowest_minor = 0
+
+[lock.ai]
+model = "vercel/anthropic/claude-sonnet-4.5"

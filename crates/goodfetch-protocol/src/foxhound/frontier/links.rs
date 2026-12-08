@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ARRIVED_IN, NotAddedReason};
+use super::{ARRIVED_IN, LinkPattern, NotAddedReason};
 use crate::catalog::{Operation, OperationClass, OperationKind, Reach, Stability, schema_of};
 use crate::page::Locator;
 use crate::run::RunId;
@@ -95,16 +95,17 @@ pub struct CrawlRequestEnqueueLinksParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub payloads: Option<Vec<Value>>,
-    /// URL patterns, globs as `crawl.scope.include`'s, of which a link must
-    /// match one when there are any, besides the crawl's scope, which they
-    /// only narrow.
+    /// URL patterns (`LinkPattern`, globs or regular expressions as
+    /// `crawl.scope.include`'s), of which a link must match one when there are
+    /// any, besides the crawl's scope, which they only narrow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub include: Vec<String>,
-    /// URL patterns a link must match none of, besides the crawl's scope.
+    pub include: Vec<LinkPattern>,
+    /// URL patterns (`LinkPattern`) a link must match none of, besides the
+    /// crawl's scope.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub exclude: Vec<String>,
+    pub exclude: Vec<LinkPattern>,
     /// At most this many links are added; once they are, each later
     /// element whose link the Frontier would judge is not added, with
     /// `link_limit`. None for no limit.
@@ -220,16 +221,17 @@ pub struct CrawlRequestEnqueueLinksByClickingElementsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub payload: Option<Value>,
-    /// URL patterns, globs as `crawl.scope.include`'s, of which a link must
-    /// match one when there are any, besides the crawl's scope, which they
-    /// only narrow.
+    /// URL patterns (`LinkPattern`, globs or regular expressions as
+    /// `crawl.scope.include`'s), of which a link must match one when there are
+    /// any, besides the crawl's scope, which they only narrow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub include: Vec<String>,
-    /// URL patterns a link must match none of, besides the crawl's scope.
+    pub include: Vec<LinkPattern>,
+    /// URL patterns (`LinkPattern`) a link must match none of, besides the
+    /// crawl's scope.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub exclude: Vec<String>,
+    pub exclude: Vec<LinkPattern>,
     /// At most this many links are added; once they are, each later
     /// discovered URL the Frontier would judge is not added, with
     /// `link_limit`. None for no limit.

@@ -96,6 +96,7 @@ fn details(value: Value) -> Map<String, Value> {
     Why::PageCheckFailed { noindex: Some((URL.to_owned(), 200)) }
 )]
 #[case::page_check("page_check_failed", json!({ "url": URL }), Why::PageCheckFailed { noindex: None })]
+#[case::logged_out("logged_out", json!({ "url": URL, "status": 200 }), Why::LoggedOut)]
 #[case::handler(HANDLER_FAILED.name, json!({}), Why::Handler)]
 #[case::a_hooks_own_exception("hook_failed", json!({ "wrapped_code": null }), Why::Hook)]
 #[case::a_hooks_wrapped_code("hook_failed", json!({ "wrapped_code": "header_forbidden" }), Why::Other)]

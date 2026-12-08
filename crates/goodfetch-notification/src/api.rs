@@ -157,10 +157,49 @@ pub(crate) fn usable_host<'a>(
     let ("http" | "https", Some(host)) = (url.scheme(), url.host_str()) else {
         return Err(ApiUnusable::Url);
     };
+    if host.is_empty() {
+        return Err(ApiUnusable::Url);
+    }
     endpoint
         .judge(url)
         .map_err(|refused| ApiUnusable::Refused(refused.rule))?;
     Ok(host)
+}
+
+/// Checks that `url` obeys the AWS endpoint override rules (matching
+/// `secret_providers::endpoint::server_url` and `ChannelSettings::read`):
+/// `https:` off loopback, plain `http:` only on loopback (`localhost`,
+/// `127.0.0.0/8`, or `[::1]`), non-empty host, no embedded credentials, no
+/// query or fragment, bounded length, and a valid `http::Uri` so
+/// `aws_signing` cannot panic.
+///
+/// # Errors
+///
+/// [`ApiUnusable::Url`] when `url` violates any rule.
+pub(crate) fn check_aws_endpoint_url(url: &Url) -> Result<(), ApiUnusable> {
+    if url.as_str().len() > goodfetch_protocol::notifications::MAX_AWS_ENDPOINT_LEN {
+        return Err(ApiUnusable::Url);
+    }
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ApiUnusable::Url);
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => std::net::IpAddr::V4(address).is_loopback(),
+        Some(url::Host::Ipv6(address)) => std::net::IpAddr::V6(address).is_loopback(),
+        None => return Err(ApiUnusable::Url),
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        _ => return Err(ApiUnusable::Url),
+    }
+    Uri::try_from(url.as_str()).map_err(|_| ApiUnusable::Url)?;
+    Ok(())
 }
 
 /// The URL of `path` at `base` when given, else at the party's own API

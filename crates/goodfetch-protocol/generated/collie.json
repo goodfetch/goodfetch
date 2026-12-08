@@ -37587,9 +37587,46 @@
                   "arrived_in": "0.1",
                   "description": "The SES region, for the `ses` provider.",
                   "properties": {
+                    "access_key_id": {
+                      "arrived_in": "0.1",
+                      "description": "The Secret reference of the AWS access key ID.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "endpoint": {
+                      "arrived_in": "0.1",
+                      "description": "Optional SES endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://email.<region>.amazonaws.com`.",
+                      "maxLength": 2048,
+                      "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "region": {
                       "arrived_in": "0.1",
                       "description": "The AWS region, such as `eu-west-1`.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "secret_access_key": {
+                      "arrived_in": "0.1",
+                      "description": "The Secret reference of the AWS secret access key.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "session_token": {
+                      "arrived_in": "0.1",
+                      "description": "Optional Secret reference of the AWS session token for temporary\ncredentials.",
+                      "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
                       "type": [
                         "string",
                         "null"
@@ -37715,9 +37752,46 @@
               "arrived_in": "0.1",
               "description": "An `sns` channel's keys.",
               "properties": {
+                "access_key_id": {
+                  "arrived_in": "0.1",
+                  "description": "The Secret reference of the AWS access key ID.",
+                  "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "endpoint": {
+                  "arrived_in": "0.1",
+                  "description": "Optional SNS endpoint URL override (such as a VPC endpoint or local\nstand-in; plain `http:` is allowed only on loopback); defaults to\n`https://sns.<region>.amazonaws.com/`.",
+                  "maxLength": 2048,
+                  "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "region": {
                   "arrived_in": "0.1",
                   "description": "The topic's AWS region.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "secret_access_key": {
+                  "arrived_in": "0.1",
+                  "description": "The Secret reference of the AWS secret access key.",
+                  "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "session_token": {
+                  "arrived_in": "0.1",
+                  "description": "Optional Secret reference of the AWS session token for temporary\ncredentials.",
+                  "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
                   "type": [
                     "string",
                     "null"

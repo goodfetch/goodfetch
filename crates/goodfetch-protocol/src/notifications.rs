@@ -6,6 +6,10 @@
 //! files, since a channel names a destination and the secrets that reach it.
 //! A destination's URL and every credential are Secret references, never
 //! the value itself.
+//!
+//! Size: one catalog module holding the Notification channel settings shapes,
+//! validation, open event vocabulary, and subscription operations together so
+//! `ENTRIES` and `CHANNEL_SHAPE` stay in one place.
 
 use std::borrow::Cow;
 
@@ -43,6 +47,9 @@ pub const WEBHOOK: &str = "webhook";
 
 /// The `type` of the `email` channel.
 const EMAIL: &str = "email";
+
+/// The `type` of the `sns` channel.
+const SNS: &str = "sns";
 
 /// What a `webhook` channel's delivery carries in its `data`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -124,7 +131,9 @@ pub struct ChannelSmtp {
     pub password: Option<String>,
 }
 
-/// An `email` channel's Amazon SES region.
+/// An `email` channel's Amazon SES settings: its AWS region, credentials
+/// (Secret references) and optional endpoint URL override (such as a VPC
+/// endpoint or local stand-in).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelSes {
@@ -132,6 +141,29 @@ pub struct ChannelSes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub region: Option<String>,
+    /// The Secret reference of the AWS access key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub access_key_id: Option<String>,
+    /// The Secret reference of the AWS secret access key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub secret_access_key: Option<String>,
+    /// Optional Secret reference of the AWS session token for temporary
+    /// credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub session_token: Option<String>,
+    /// Optional SES endpoint URL override (such as a VPC endpoint or local
+    /// stand-in; plain `http:` is allowed only on loopback); defaults to
+    /// `https://email.<region>.amazonaws.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(max = 2048),
+        pattern(AWS_ENDPOINT_PATTERN),
+        extend("arrived_in" = "0.1")
+    )]
+    pub endpoint: Option<String>,
 }
 
 /// An `email` channel's Mailgun domain and region.
@@ -206,7 +238,8 @@ pub struct ChannelTelegram {
     pub bot_token: Option<String>,
 }
 
-/// An `sns` channel's topic (#3680).
+/// An `sns` channel's topic, AWS credentials (Secret references) and optional
+/// endpoint URL override (#3680, #3955).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelSns {
@@ -218,6 +251,34 @@ pub struct ChannelSns {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub region: Option<String>,
+    // Issue #3955 names AWS credentials and endpoint identically on
+    // `ChannelSes` and `ChannelSns`; `#[serde(deny_unknown_fields)]`
+    // prevents `#[serde(flatten)]`, so these flat fields stay inline.
+    // jscpd:ignore-start
+    /// The Secret reference of the AWS access key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub access_key_id: Option<String>,
+    /// The Secret reference of the AWS secret access key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub secret_access_key: Option<String>,
+    /// Optional Secret reference of the AWS session token for temporary
+    /// credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(REFERENCE_PATTERN), extend("arrived_in" = "0.1"))]
+    pub session_token: Option<String>,
+    /// Optional SNS endpoint URL override (such as a VPC endpoint or local
+    /// stand-in; plain `http:` is allowed only on loopback); defaults to
+    /// `https://sns.<region>.amazonaws.com/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(max = 2048),
+        pattern(AWS_ENDPOINT_PATTERN),
+        extend("arrived_in" = "0.1")
+    )]
+    pub endpoint: Option<String>,
+    // jscpd:ignore-end
 }
 
 /// One Notification channel, the entry of its name in
@@ -264,6 +325,17 @@ pub struct ChannelSettings {
 /// What `runs` holds.
 const RUNS_PATTERN: &str = "^(all|tagged:.+)$";
 
+/// Maximum byte length of an AWS Notification channel endpoint override URL
+/// (`email.ses.endpoint` or `sns.endpoint`), keeping constructed request URIs
+/// well below `http::uri::MAX_LEN` (65,535 bytes).
+pub const MAX_AWS_ENDPOINT_LEN: usize = 2048;
+
+/// What `email.ses.endpoint` and `sns.endpoint` hold in JSON Schema: an
+/// `http://` or `https://` URL with a non-empty authority, no embedded
+/// credentials, no query or fragment, and no whitespace. Rust validation
+/// further restricts plain `http://` to loopback hosts.
+const AWS_ENDPOINT_PATTERN: &str = "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$";
+
 impl ChannelSettings {
     /// Reads `value` as a channel's entry.
     ///
@@ -287,6 +359,8 @@ impl ChannelSettings {
         }
         let email = settings.email.as_ref();
         let smtp = email.and_then(|email| email.smtp.as_ref());
+        let ses = email.and_then(|email| email.ses.as_ref());
+        let sns = settings.sns.as_ref();
         let references = [
             ("url", settings.url.as_deref()),
             (
@@ -309,36 +383,53 @@ impl ChannelSettings {
                 smtp.and_then(|smtp| smtp.password.as_deref()),
             ),
             (
+                "email.ses.access_key_id",
+                ses.and_then(|ses| ses.access_key_id.as_deref()),
+            ),
+            (
+                "email.ses.secret_access_key",
+                ses.and_then(|ses| ses.secret_access_key.as_deref()),
+            ),
+            (
+                "email.ses.session_token",
+                ses.and_then(|ses| ses.session_token.as_deref()),
+            ),
+            (
                 "telegram.bot_token",
                 settings
                     .telegram
                     .as_ref()
                     .and_then(|telegram| telegram.bot_token.as_deref()),
             ),
+            (
+                "sns.access_key_id",
+                sns.and_then(|sns| sns.access_key_id.as_deref()),
+            ),
+            (
+                "sns.secret_access_key",
+                sns.and_then(|sns| sns.secret_access_key.as_deref()),
+            ),
+            (
+                "sns.session_token",
+                sns.and_then(|sns| sns.session_token.as_deref()),
+            ),
         ];
         for (key, text) in references {
             reference(key, text)?;
         }
+        aws_endpoint(
+            "email.ses.endpoint",
+            ses.and_then(|ses| ses.endpoint.as_deref()),
+        )?;
+        aws_endpoint("sns.endpoint", sns.and_then(|sns| sns.endpoint.as_deref()))?;
         if settings.channel_type.as_deref() == Some(WEBHOOK) {
-            if settings.url.is_none() {
-                return Err(
-                    "a `webhook` channel names its `url`, a Secret reference such as `env:HOOK_URL`"
-                        .to_owned(),
-                );
-            }
-            if settings
-                .webhook
-                .as_ref()
-                .is_none_or(|webhook| webhook.secret.is_none())
-            {
-                return Err(
-                    "a `webhook` channel names its `webhook.secret`, a Secret reference such as `env:HOOK_SECRET`"
-                        .to_owned(),
-                );
-            }
+            webhook_needs(&settings)?;
         }
         if settings.channel_type.as_deref() == Some(EMAIL) {
             email_needs(settings.email.as_ref())?;
+        }
+        if settings.channel_type.as_deref() == Some(SNS) {
+            sns_needs(settings.sns.as_ref())?;
         }
         Ok(settings)
     }
@@ -355,6 +446,28 @@ impl ChannelSettings {
         let secret = webhook.secret.as_deref()?;
         Some((url, secret, webhook.payload.unwrap_or_default()))
     }
+}
+
+/// Whether a `webhook` channel's keys name its URL and signing-secret
+/// references, or the first key it misses.
+fn webhook_needs(settings: &ChannelSettings) -> Result<(), String> {
+    if settings.url.is_none() {
+        return Err(
+            "a `webhook` channel names its `url`, a Secret reference such as `env:HOOK_URL`"
+                .to_owned(),
+        );
+    }
+    if settings
+        .webhook
+        .as_ref()
+        .is_none_or(|webhook| webhook.secret.is_none())
+    {
+        return Err(
+            "a `webhook` channel names its `webhook.secret`, a Secret reference such as `env:HOOK_SECRET`"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// Whether an `email` channel's keys name its provider, its addresses and
@@ -381,6 +494,22 @@ fn email_needs(email: Option<&ChannelEmail>) -> Result<(), String> {
         EmailProvider::Ses if email.ses.as_ref().is_none_or(|ses| ses.region.is_none()) => {
             missing("email.ses.region", "`eu-west-1`")
         }
+        EmailProvider::Ses
+            if email
+                .ses
+                .as_ref()
+                .is_none_or(|ses| ses.access_key_id.is_none()) =>
+        {
+            missing("email.ses.access_key_id", "`env:SES_ACCESS_KEY_ID`")
+        }
+        EmailProvider::Ses
+            if email
+                .ses
+                .as_ref()
+                .is_none_or(|ses| ses.secret_access_key.is_none()) =>
+        {
+            missing("email.ses.secret_access_key", "`env:SES_SECRET_ACCESS_KEY`")
+        }
         EmailProvider::Resend
         | EmailProvider::Postmark
         | EmailProvider::Sendgrid
@@ -406,6 +535,38 @@ fn email_needs(email: Option<&ChannelEmail>) -> Result<(), String> {
     }
 }
 
+/// Whether an `sns` channel's keys name its topic ARN, region and AWS
+/// credential Secret references, or the first key it misses.
+fn sns_needs(sns: Option<&ChannelSns>) -> Result<(), String> {
+    let missing = |key: &str, example: &str| {
+        Err(format!(
+            "an `sns` channel names its `{key}`, such as {example}"
+        ))
+    };
+    let Some(sns) = sns else {
+        return missing(
+            "sns.topic_arn",
+            "`arn:aws:sns:eu-west-1:123456789012:goodfetch`",
+        );
+    };
+    if sns.topic_arn.is_none() {
+        return missing(
+            "sns.topic_arn",
+            "`arn:aws:sns:eu-west-1:123456789012:goodfetch`",
+        );
+    }
+    if sns.region.is_none() {
+        return missing("sns.region", "`eu-west-1`");
+    }
+    if sns.access_key_id.is_none() {
+        return missing("sns.access_key_id", "`env:SNS_ACCESS_KEY_ID`");
+    }
+    if sns.secret_access_key.is_none() {
+        return missing("sns.secret_access_key", "`env:SNS_SECRET_ACCESS_KEY`");
+    }
+    Ok(())
+}
+
 /// Whether `text`, the value of the key `key` names, is a Secret reference
 /// when given, or why not, never repeating it.
 fn reference(key: &str, text: Option<&str>) -> Result<(), String> {
@@ -415,6 +576,113 @@ fn reference(key: &str, text: Option<&str>) -> Result<(), String> {
         )),
         None | Some(Ok(_)) => Ok(()),
     }
+}
+
+/// Whether `text`, the value of an AWS endpoint override (`email.ses.endpoint`
+/// or `sns.endpoint`), is an `https:` URL (or plain `http:` on loopback) with
+/// a non-empty host, valid optional port, no embedded credentials, no query or
+/// fragment, no whitespace/control/disallowed URI characters, and at most
+/// [`MAX_AWS_ENDPOINT_LEN`] bytes. Never repeats `text` on error.
+fn aws_endpoint(key: &str, text: Option<&str>) -> Result<(), String> {
+    let Some(raw) = text else {
+        return Ok(());
+    };
+    let refused = |detail: &str| {
+        Err(format!(
+            "a Notification channel's `{key}` must be an `https:` URL (or plain `http:` on loopback) with a host, no credentials, no query or fragment, and at most {MAX_AWS_ENDPOINT_LEN} bytes: {detail}"
+        ))
+    };
+    if raw.len() > MAX_AWS_ENDPOINT_LEN {
+        return refused("endpoint exceeds maximum length");
+    }
+    if raw.bytes().any(|byte| {
+        !byte.is_ascii_graphic()
+            || matches!(
+                byte,
+                b'?' | b'#' | b'\\' | b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`'
+            )
+    }) {
+        return refused("endpoint contains disallowed characters, query, fragment, or whitespace");
+    }
+    let (is_https, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return refused("scheme must be `https://` (or `http://` on loopback)");
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return refused("authority must name a host without embedded credentials");
+    }
+    if path.is_some_and(|path| path.contains('[') || path.contains(']')) {
+        return refused("path contains unencoded brackets");
+    }
+    let Some(is_loopback) = parse_endpoint_authority(authority) else {
+        return refused("host or port is invalid");
+    };
+    if !is_https && !is_loopback {
+        return refused(
+            "plain `http:` is allowed only for a loopback address (`localhost`, `127.0.0.0/8`, or `[::1]`)",
+        );
+    }
+    Ok(())
+}
+
+/// Validates an endpoint URL authority (`host[:port]` or `[ipv6][:port]`) and
+/// returns whether its host is loopback (`localhost`, `127.0.0.0/8`, or `[::1]`).
+fn parse_endpoint_authority(authority: &str) -> Option<bool> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, after_close) = after_open.split_once(']')?;
+        let ip: std::net::Ipv6Addr = addr.parse().ok()?;
+        validate_optional_port(after_close)?;
+        return Some(ip.is_loopback());
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
+    let (host, after_host) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = after_host {
+        validate_port(port)?;
+    }
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(true);
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.is_loopback());
+    }
+    Some(false)
+}
+
+fn validate_optional_port(after_close: &str) -> Option<()> {
+    if after_close.is_empty() {
+        return Some(());
+    }
+    let port = after_close.strip_prefix(':')?;
+    validate_port(port)
+}
+
+fn validate_port(port: &str) -> Option<()> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let _: u16 = port.parse().ok()?;
+    Some(())
 }
 
 impl crate::catalog::SettingJson for ChannelSettings {
@@ -459,12 +727,25 @@ pub const CHANNEL_SHAPE: ValueShape = ValueShape {
                         "username": "env:SMTP_USER",
                         "password": "env:SMTP_PASSWORD",
                     },
-                    "ses": { "region": "eu-west-1" },
+                    "ses": {
+                        "region": "eu-west-1",
+                        "access_key_id": "env:SES_ACCESS_KEY_ID",
+                        "secret_access_key": "env:SES_SECRET_ACCESS_KEY",
+                        "session_token": "env:SES_SESSION_TOKEN",
+                        "endpoint": "https://email.eu-west-1.amazonaws.com",
+                    },
                     "api_key": "env:EMAIL_API_KEY",
                     "mailgun": { "domain": "mg.example.com", "region": "eu" },
                 },
                 "telegram": { "chat_id": "-1001234567890", "bot_token": "env:TELEGRAM_TOKEN" },
-                "sns": { "topic_arn": "arn:aws:sns:eu-west-1:123456789012:goodfetch", "region": "eu-west-1" },
+                "sns": {
+                    "topic_arn": "arn:aws:sns:eu-west-1:123456789012:goodfetch",
+                    "region": "eu-west-1",
+                    "access_key_id": "env:SNS_ACCESS_KEY_ID",
+                    "secret_access_key": "env:SNS_SECRET_ACCESS_KEY",
+                    "session_token": "env:SNS_SESSION_TOKEN",
+                    "endpoint": "https://sns.eu-west-1.amazonaws.com",
+                },
                 "webhook": { "secret": "env:HOOK_SECRET", "payload": "thin" },
             }),
             json!({
@@ -656,9 +937,11 @@ pub enum ChannelTarget<'a> {
     },
     /// An `email` channel with its provider configuration.
     Email(&'a ChannelEmail),
+    /// An `sns` channel with its topic, region and AWS credentials.
+    Sns(&'a ChannelSns),
     /// A built-in channel type whose required fields are missing.
     Incomplete,
-    /// Any other channel type (such as `sns` or a Plugin short name).
+    /// Any other channel type (a Plugin short name).
     Other(&'a str),
 }
 
@@ -753,6 +1036,11 @@ impl ChannelSettings {
                 self.email
                     .as_ref()
                     .map_or(ChannelTarget::Incomplete, ChannelTarget::Email),
+            ),
+            "sns" => Some(
+                self.sns
+                    .as_ref()
+                    .map_or(ChannelTarget::Incomplete, ChannelTarget::Sns),
             ),
             other => Some(ChannelTarget::Other(other)),
         }

@@ -910,6 +910,174 @@ fn a_recipe_never_sets_session_source() {
     assert_eq!(refused.code(), "setting_locked");
 }
 
+/// Covers: story:6-252, setting:session.pool.sources
+#[test]
+fn a_plugin_manifest_cannot_set_session_pool_sources() {
+    let refused = serde_json::from_value::<goodfetch_protocol::plugin::PluginManifest>(json!({
+        "manifest_version": { "major": 0, "minor": 1 },
+        "name": "bad-plugin",
+        "version": "0.1.0",
+        "kinds": ["hook"],
+        "protocol": { "min": { "major": 0, "minor": 1 }, "max": { "major": 0, "minor": 1 } },
+        "entrypoint": "plugin.js",
+        "settings": {
+            "session": {
+                "pool": {
+                    "sources": [{ "kind": "saved_identity", "name": "work" }]
+                }
+            }
+        }
+    }));
+
+    assert!(
+        refused.is_err(),
+        "Plugin manifests must never declare engine settings"
+    );
+}
+
+/// Covers: story:6-252, setting:session.pool.sources
+#[test]
+fn a_recipe_never_sets_session_pool_sources() {
+    let layers = only(
+        SettingsLayer::Recipe,
+        "session.pool.sources",
+        &json!([
+            { "kind": "saved_identity", "name": "work" },
+            { "kind": "saved_identity", "name": "alt" },
+        ]),
+    );
+
+    let refused = refusal(&layers);
+
+    assert_eq!(refused.code(), "setting_locked");
+}
+
+/// Covers: story:6-252, setting:session.pool.sources
+#[test]
+fn a_recipe_exposes_session_pool_sources_for_its_users_to_set() {
+    let sources = json!([
+        { "kind": "saved_identity", "name": "work" },
+        { "kind": "saved_identity", "name": "alt" },
+    ]);
+    let layers = Layers {
+        recipe: Some(recipe(
+            json!({}),
+            &[("session.pool.sources", Exposure::default())],
+        )),
+        run: values(
+            SettingsLayer::Run,
+            json!({ "session": { "pool": { "sources": sources } } }),
+        ),
+        ..Layers::default()
+    };
+
+    let effective = resolved(&layers);
+
+    assert_eq!(
+        (
+            effective.value(catalog_key("session.pool.sources")),
+            effective
+                .effective(catalog_key("session.pool.sources"))
+                .unwrap()
+                .locked_by
+        ),
+        (&sources, None)
+    );
+}
+
+/// Covers: story:6-252, setting:session.pool.sources, error:setting_invalid
+#[test]
+fn session_pool_sources_refuses_a_subdomain_in_domains() {
+    let refused = Values::read(
+        SettingsLayer::Run,
+        &json!({
+            "session": {
+                "pool": {
+                    "sources": [{
+                        "kind": "state_file",
+                        "path": "/tmp/state.json",
+                        "domains": ["www.example.com"],
+                    }]
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        Product::Foxhound,
+    )
+    .expect_err("subdomain in session.pool.sources must be refused");
+
+    assert!(
+        matches!(
+            refused,
+            SettingsError::NotRegistrable {
+                ref key,
+                ref domain,
+                ref registrable,
+                ..
+            } if key == "session.pool.sources"
+                && domain == "www.example.com"
+                && registrable == "example.com"
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Covers: story:6-252, story:6-254, setting:session.pool.sources, error:setting_invalid
+#[test]
+fn session_pool_sources_refuses_exempt_sources_in_multi_entry_list_and_allows_single_entry() {
+    for list in [
+        json!([
+            { "kind": "saved_identity", "name": "alice" },
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] }
+        ]),
+        json!([
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] },
+            { "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/1", "domains": ["example.com"] }
+        ]),
+    ] {
+        let refused = Values::read(
+            SettingsLayer::Run,
+            &json!({ "session": { "pool": { "sources": list } } })
+                .as_object()
+                .unwrap()
+                .clone(),
+            Product::Foxhound,
+        )
+        .expect_err("multi-entry session.pool.sources with an exempt source must be refused");
+
+        assert!(
+            matches!(
+                refused,
+                SettingsError::Invalid { ref key, .. } if key == "session.pool.sources"
+            ),
+            "{refused:?}"
+        );
+    }
+
+    Values::read(
+        SettingsLayer::Run,
+        &json!({
+            "session": {
+                "pool": {
+                    "sources": [{
+                        "kind": "profile_directory",
+                        "path": "/tmp/profile",
+                        "browser": "chrome",
+                        "domains": ["example.com"],
+                    }]
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        Product::Foxhound,
+    )
+    .expect("single-entry exempt session.pool.sources remains valid");
+}
+
 /// Covers: story:3-90, setting:session.source
 #[test]
 fn a_recipe_exposes_session_source_for_its_users_to_set() {

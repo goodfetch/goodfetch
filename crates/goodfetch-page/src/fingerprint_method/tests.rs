@@ -141,15 +141,51 @@ fn a_stealth_session_with_a_built_method_has_a_plan(
     );
 }
 
-/// Every built method shares a browser process as contexts.
+/// A Chrome identity on this machine's operating system, whose reduced user
+/// agent matches the host browser's window user agent.
+fn host_chrome_profile() -> IdentityProfile {
+    let constraints = Constraints::narrowed(
+        EngineFamily::Chromium,
+        &[crate::access_mode::HOST_OS.to_owned()],
+        &["desktop".to_owned()],
+        &["chrome".to_owned()],
+    )
+    .expect("the population holds a host-OS desktop Chrome");
+    generate(IdentitySeed(7), &constraints, ExitFacts::default())
+}
+
+/// Every built method shares a browser process as contexts when its identity
+/// matches the host browser's reduced window user agent.
 #[rstest]
 fn every_built_method_shares_a_browser_process(
     #[values(Method::None, Method::JsInjection, Method::Basic)] method: Method,
 ) {
-    assert_eq!(
-        plan(method, SET, Some(identity_profile())).placement(),
-        Placement::Shared
-    );
+    let mut profile = host_chrome_profile();
+    profile.user_agent = if cfg!(target_os = "windows") {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    } else if cfg!(target_os = "macos") {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+    .to_owned();
+    let fp = plan(method, SET, Some(profile));
+    assert_eq!(fp.placement(), Placement::Shared);
+    assert_eq!(fp.launch_user_agent(), None);
+}
+
+/// A `basic` Session whose drawn identity has a different user agent from the
+/// host browser's reduced window user agent (such as an Edge identity) runs in
+/// its own browser process with `--user-agent` so shared and service workers
+/// read the same `navigator.userAgent` (#4001).
+#[test]
+fn basic_with_custom_user_agent_gets_its_own_browser_process() {
+    let mut profile = host_chrome_profile();
+    let edge_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+    profile.user_agent = edge_ua.to_owned();
+    let fp = plan(Method::Basic, SET, Some(profile));
+    assert_eq!(fp.placement(), Placement::OwnProcess);
+    assert_eq!(fp.launch_user_agent(), Some(edge_ua));
 }
 
 /// `basic` shows its Identity profile through the browser's overrides and

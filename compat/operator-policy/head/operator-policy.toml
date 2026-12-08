@@ -186,7 +186,7 @@ client_certificates = { "example.test" = { certificate = "client.pem", key = "en
 accept_invalid_certs = { "example.test" = "example" }
 
 [settings.notifications]
-channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { region = "eu-west-1" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { region = "eu-west-1", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
+channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { access_key_id = "env:SES_ACCESS_KEY_ID", endpoint = "https://email.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SES_SECRET_ACCESS_KEY", session_token = "env:SES_SESSION_TOKEN" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { access_key_id = "env:SNS_ACCESS_KEY_ID", endpoint = "https://sns.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SNS_SECRET_ACCESS_KEY", session_token = "env:SNS_SESSION_TOKEN", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
 
 [settings.live_view]
 hiding = "auto"
@@ -389,6 +389,7 @@ max_error_score = 4
 growth = "on_demand"
 session_concurrency = 4
 affinity = "host"
+sources = [{ kind = "saved_identity", name = "example" }]
 
 [settings.webhook]
 signing = true
@@ -399,6 +400,10 @@ max_requests_per_minute = 4
 [settings.usage]
 ledger_read_interval = 30000
 thresholds = [4]
+
+[settings.ai]
+model = "lab/qwen3"
+providers = { example = { api_key = "env:LAB_API_KEY", base_url = "http://127.0.0.1:8080/v1", format = "openai", headers = { x-tenant = "env:LAB_TENANT" } } }
 
 [settings.version]
 age_notice = true
@@ -517,8 +522,8 @@ spare_page_idle = 30000
 
 [settings.crawl.scope]
 strategy = "same_hostname"
-include = ["example"]
-exclude = ["example"]
+include = ["**/products/**"]
+exclude = ["**/products/**"]
 
 [settings.crawl.payload]
 max_size = 4
@@ -825,7 +830,7 @@ client_certificates = { "example.test" = { certificate = "client.pem", key = "en
 accept_invalid_certs = { "example.test" = "example" }
 
 [lock.notifications]
-channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { region = "eu-west-1" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { region = "eu-west-1", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
+channels = { "example.test" = { email = { api_key = "env:EMAIL_API_KEY", from = "goodfetch@example.com", mailgun = { domain = "mg.example.com", region = "eu" }, provider = "smtp", ses = { access_key_id = "env:SES_ACCESS_KEY_ID", endpoint = "https://email.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SES_SECRET_ACCESS_KEY", session_token = "env:SES_SESSION_TOKEN" }, smtp = { host = "smtp.example.com", password = "env:SMTP_PASSWORD", port = 465, security = "tls", username = "env:SMTP_USER" }, to = ["ops@example.com"] }, events = ["run_failed", "human_pause_waiting"], runs = "tagged:nightly", sns = { access_key_id = "env:SNS_ACCESS_KEY_ID", endpoint = "https://sns.eu-west-1.amazonaws.com", region = "eu-west-1", secret_access_key = "env:SNS_SECRET_ACCESS_KEY", session_token = "env:SNS_SESSION_TOKEN", topic_arn = "arn:aws:sns:eu-west-1:123456789012:goodfetch" }, telegram = { bot_token = "env:TELEGRAM_TOKEN", chat_id = "-1001234567890" }, type = "email", url = "env:CHANNEL_URL", webhook = { payload = "thin", secret = "env:HOOK_SECRET" } } }
 
 [lock.live_view]
 hiding = "auto"
@@ -1028,6 +1033,7 @@ max_error_score = 4
 growth = "on_demand"
 session_concurrency = 4
 affinity = "host"
+sources = [{ kind = "saved_identity", name = "example" }]
 
 [lock.webhook]
 signing = true
@@ -1038,6 +1044,10 @@ max_requests_per_minute = 4
 [lock.usage]
 ledger_read_interval = 30000
 thresholds = [4]
+
+[lock.ai]
+model = "lab/qwen3"
+providers = { example = { api_key = "env:LAB_API_KEY", base_url = "http://127.0.0.1:8080/v1", format = "openai", headers = { x-tenant = "env:LAB_TENANT" } } }
 
 [lock.version]
 age_notice = true
@@ -1156,8 +1166,8 @@ spare_page_idle = 30000
 
 [lock.crawl.scope]
 strategy = "same_hostname"
-include = ["example"]
-exclude = ["example"]
+include = ["**/products/**"]
+exclude = ["**/products/**"]
 
 [lock.crawl.payload]
 max_size = 4
@@ -1543,6 +1553,9 @@ client_certificates = { "example.test" = { certificate = "client.pem", key = "en
 
 [group_member.member-a.session]
 source = { kind = "saved_identity", name = "example" }
+
+[group_member.member-a.session.pool]
+sources = [{ kind = "saved_identity", name = "example" }]
 
 [managed]
 install_limits = [{ usage_kind = "paid_solves", currency = "USD", period = { every = "month", time_zone = "UTC" }, amount = 20000000 }]

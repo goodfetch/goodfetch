@@ -5,6 +5,7 @@ use crate::catalog::SettingScope::{Connection, Label, Page, Run, Session};
 use crate::catalog::{Setting, SettingScope};
 use crate::entries::MODULES;
 use crate::foxhound::fetch::{FETCH_TIER, FETCH_TIER_RACE, IDENTIFIED_CONTACT};
+use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
 use crate::model::{AI_MODEL, AI_PROVIDERS};
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_SIGNING_KEY, STEALTH_ITEMS};
@@ -37,6 +38,7 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::a_contact_is_the_runs_alone(&IDENTIFIED_CONTACT, &[Connection, Run])]
 #[case::a_session_proxy_is_chosen_as_it_opens(&PROXY_SERVER, &[Connection, Run, Session])]
 #[case::a_session_source_is_its_own_argument(&SESSION_SOURCE, &[Connection, Run, Label])]
+#[case::session_pool_sources_matches_session_source_scopes(&SESSION_POOL_SOURCES, &[Connection, Run, Label])]
 #[case::secret_placeholders_apply_to_a_label_and_a_session(&SECRETS_PLACEHOLDERS, &[Connection, Run, Label, Session])]
 #[case::a_label_forces_its_own_tier(&FETCH_TIER, &[Connection, Run, Label])]
 #[case::the_tier_race_is_the_runs_alone(&FETCH_TIER_RACE, &[Connection, Run])]

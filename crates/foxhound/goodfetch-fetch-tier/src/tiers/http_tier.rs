@@ -401,7 +401,10 @@ async fn transport_identity(
     host_lang: Option<&str>,
     settings: &Resolved,
 ) -> Result<Option<TransportIdentity>, CallError> {
-    if let Some(plan) = goodfetch_page::run_signing_plan(settings, context)? {
+    let pool_sources = super::run_pool_sources(settings);
+    if let Some(plan) =
+        goodfetch_page::run_signing_plan_for_sources(settings, &pool_sources, context)?
+    {
         let signer = goodfetch_page::open_signing_plan(run, &plan, context).await?;
         let product = Product::Foxhound.executable_name();
         let version = &context.identity().product_version;

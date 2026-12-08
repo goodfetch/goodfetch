@@ -3559,6 +3559,7 @@ fn pooled(name: &str) -> PooledSession {
     PooledSession {
         id: SessionId(name.to_owned()),
         source: Some(None),
+        source_origin: None,
         address_ordinal: None,
         proxy_kind: None,
         place: HeldPlace::default(),

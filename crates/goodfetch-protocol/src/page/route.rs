@@ -33,7 +33,7 @@ use crate::jsonrpc::RequestId;
 /// one, or a regular expression in the `regex` crate's syntax. A predicate
 /// runs in the program, which routes every URL and falls back for the
 /// requests it does not match.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UrlMatcher {
     /// A glob, such as `**/*.png`.

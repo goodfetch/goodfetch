@@ -252,7 +252,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 161804,
+    "wireBytes": 162368,
   },
   "data": {
     "count": 10,
@@ -401,7 +401,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 240238,
+    "wireBytes": 240802,
   },
   "run": {
     "count": 22,

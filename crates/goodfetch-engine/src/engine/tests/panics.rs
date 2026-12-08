@@ -915,10 +915,6 @@ const DRIVER_NOTES_TABLES: RunStateTables = RunStateTables {
 struct ObservedEnds(Arc<crate::sync::AsyncMutex<Vec<(String, Lifecycle)>>>);
 
 impl RunEndHandler for ObservedEnds {
-    fn has_work(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async { true })
-    }
-
     fn on_run_end<'a>(
         &'a self,
         context: &'a RunEndedContext<'a>,

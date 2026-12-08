@@ -31,7 +31,7 @@ pub use mailgun::Mailgun;
 pub use postmark::Postmark;
 pub use resend::Resend;
 pub use sendgrid::Sendgrid;
-pub use ses::{RegionUnusable, Ses, SesFailure};
+pub use ses::{Ses, SesFailure};
 pub use smtp::{Login, Smtp, SmtpFailure};
 
 /// How long a delivery waits for its provider to take the message before

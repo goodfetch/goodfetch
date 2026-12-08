@@ -999,6 +999,34 @@ impl crate::notification::NotificationDispatcher for RecordingStorageNotifier {
     }
 }
 
+#[derive(Clone, Default)]
+struct RecordingRunEndStops {
+    reports: Arc<crate::sync::Mutex<Vec<goodfetch_protocol::run::RunReport>>>,
+}
+
+impl RecordingRunEndStops {
+    fn reports(&self) -> Vec<goodfetch_protocol::run::RunReport> {
+        self.reports.lock().clone()
+    }
+}
+
+impl crate::runs::RunEndHandler for RecordingRunEndStops {
+    fn has_work<'a>(
+        &'a self,
+        _check: &'a crate::runs::RunEndCheck<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { true })
+    }
+
+    fn on_run_end<'a>(
+        &'a self,
+        context: &'a crate::runs::RunEndedContext<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        self.reports.lock().push(context.report.clone());
+        Box::pin(async {})
+    }
+}
+
 /// A Run whose trace folder's filesystem reaches `critical` stops its trace
 /// with ADR 0031's `"no_trace"` mark, writes the stop marker so a later read
 /// of the trace shows where it stopped, and ignores later entries while the
@@ -1178,27 +1206,36 @@ fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_wr
     assert!(std::path::Path::new(location).exists(), "{succeeded}");
 }
 
-/// Stopping a Run at the `critical` storage level raises ADR 0027's
-/// `run_incomplete` Notification once per stop, even across multiple critical
-/// governor samples, and raises a distinct Notification if resumed and stopped
-/// at `critical` again (ADRs 0027 and 0122).
+/// Stopping a Run at the `critical` storage level notifies Run-end observers
+/// once per recorded stop (`lifecycle: stopped`, `completeness: incomplete`)
+/// without duplicating `run_incomplete` through `NotificationDispatcher`; only
+/// an unrecorded critical storage stop (where the run file could not commit
+/// and observers could not run) dispatches `storage_critical_stop_notification`
+/// directly (ADRs 0027 and 0122).
 ///
 /// Covers: row:RT-03, setting:storage.critical_free
 #[test]
 fn a_critical_storage_stop_raises_adr_0027_notification_once_per_stop() {
+    assert_recorded_critical_storage_stops();
+    assert_unrecorded_critical_storage_stop();
+}
+
+fn assert_recorded_critical_storage_stops() {
     let env = TestEnv::new();
     configure(&env, LEVELS);
     let view = DiskView::default();
     let disk = view.mount(env.home(), 100 * MB, 50 * MB);
     let toggle = view.clone();
     let notifier = Arc::new(RecordingStorageNotifier::default());
+    let observer = RecordingRunEndStops::default();
     let engine = engine_with(
         Product::Collie,
         Some(
             Contribution::new("test-storage-notifier")
                 .with_notification_dispatcher(
                     Arc::clone(&notifier) as Arc<dyn crate::notification::NotificationDispatcher>
-                ),
+                )
+                .with_run_end_observer(crate::runs::RunEndObserver::new(observer.clone())),
         ),
     )
     .with_governor(view.system());
@@ -1247,18 +1284,121 @@ fn a_critical_storage_stop_raises_adr_0027_notification_once_per_stop() {
         json!("storage")
     );
 
-    let sent = notifier.sent();
+    let reports = observer.reports();
+    assert_eq!(
+        reports.len(),
+        2,
+        "expected 1 RunEndObserver invocation per recorded stop: {reports:?}"
+    );
+    for report in &reports {
+        assert_eq!(report.run_id.as_str(), "notified");
+        assert_eq!(
+            report.lifecycle,
+            goodfetch_protocol::run::Lifecycle::Stopped
+        );
+        assert_eq!(
+            report.completeness,
+            goodfetch_protocol::run::Completeness::Incomplete
+        );
+        assert!(matches!(
+            &report.stop_reason,
+            Some(goodfetch_protocol::run::StopReason::Resources {
+                resource: goodfetch_protocol::run::Resource::Storage,
+                folder: Some(reported_folder),
+            }) if reported_folder == &folder
+        ));
+    }
+    assert!(
+        notifier.sent().is_empty(),
+        "recorded critical stops must not duplicate run_incomplete via NotificationDispatcher: {:?}",
+        notifier.sent()
+    );
+}
+
+fn assert_unrecorded_critical_storage_stop() {
+    // When the run file itself cannot record the stop (`Ended::Unrecorded`),
+    // observers cannot run, so `Recording::end` dispatches the storage-critical
+    // `run_incomplete` Notification directly.
+    let unrecorded_env = TestEnv::new();
+    configure(&unrecorded_env, "");
+    let vfs = CrashVfs::register(
+        &unrecorded_env.unique_name("unrecorded-notify"),
+        unrecorded_env.seed(),
+    )
+    .unwrap();
+    let faulted = vfs.clone();
+    let unrecorded_notifier = Arc::new(RecordingStorageNotifier::default());
+    let unrecorded_observer = RecordingRunEndStops::default();
+    let unrecorded_engine = engine_with(
+        Product::Collie,
+        Some(
+            Contribution::new("test-unrecorded-storage-notifier")
+                .with_notification_dispatcher(Arc::clone(&unrecorded_notifier)
+                    as Arc<dyn crate::notification::NotificationDispatcher>)
+                .with_run_end_observer(crate::runs::RunEndObserver::new(
+                    unrecorded_observer.clone(),
+                )),
+        ),
+    );
+    let vfs_name = vfs.name().to_owned();
+    let unrecorded_reply = attached_with(
+        &unrecorded_engine,
+        || {
+            let mut deps = dependencies(&unrecorded_env);
+            deps.blocking = BlockingPolicy::Inline;
+            deps.run_state = RunStateOptions {
+                vfs: Some(vfs_name),
+                ..RunStateOptions::default()
+            };
+            deps
+        },
+        |mut client| async move {
+            opened(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "unrecorded-notified" }),
+            )
+            .await;
+            faulted.fail_at(faulted.operations(), IoFault::Full);
+            call(
+                &mut client,
+                2,
+                "run.finish",
+                json!({ "run_id": "unrecorded-notified" }),
+            )
+            .await
+        },
+    );
+    assert_eq!(
+        unrecorded_reply["error"]["data"]["code"],
+        json!("resources_exhausted"),
+        "{unrecorded_reply}"
+    );
+    assert!(
+        unrecorded_observer.reports().is_empty(),
+        "unrecorded stop must not invoke RunEndObserver"
+    );
+    let sent = unrecorded_notifier.sent();
     assert_eq!(
         sent.len(),
-        2,
-        "expected 1 Notification per critical stop: {sent:?}"
+        1,
+        "unrecorded critical stop must dispatch 1 storage_critical_stop_notification: {sent:?}"
     );
     assert_eq!(sent[0].event, NotificationEvent::RUN_INCOMPLETE);
-    assert_eq!(sent[1].event, NotificationEvent::RUN_INCOMPLETE);
-    assert_eq!(sent[0].run_id.as_ref().map(RunId::as_str), Some("notified"));
-    assert_eq!(sent[1].run_id.as_ref().map(RunId::as_str), Some("notified"));
-    assert_ne!(sent[0].event_id, sent[1].event_id);
-    assert!(sent[0].text.contains(&folder), "{}", sent[0].text);
+    assert_eq!(
+        sent[0].run_id.as_ref().map(RunId::as_str),
+        Some("unrecorded-notified")
+    );
+    let unrecorded_folder = run_folder(&unrecorded_env, "unrecorded-notified")
+        .display()
+        .to_string();
+    assert!(
+        sent[0].text.contains(&unrecorded_folder),
+        "{}",
+        sent[0].text
+    );
 }
 
 /// With the crash VFS's full disk at a Run-state batch's write, the Run stops

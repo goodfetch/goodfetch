@@ -1860,3 +1860,144 @@ fn documents_only_observer_skips_subresources_carries_request_fields_and_flushes
         tokio::join!(engine, connection);
     });
 }
+
+/// An unjudged main-frame document that arrived after an HTTP 302 redirect
+/// carries its `ResponseRedirect` hops on `PageResponse::redirect_chain` so
+/// `BlockClassifier` classifies paywall redirects on click-driven and waited
+/// navigations identically to `page.goto` (ADRs 0045 and 0088; #712).
+#[test]
+fn unjudged_redirected_document_carries_its_redirect_chain() {
+    use goodfetch_protocol::page::ResponseRedirect;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+
+        let check = async {
+            let loader = "loader-paywall";
+            let first_url = "https://publisher.test/article";
+            let final_url = "https://tollbit.publisher.test/article";
+            let batch = [
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": loader,
+                        "loaderId": loader,
+                        "documentURL": first_url,
+                        "request": {
+                            "url": first_url,
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.0,
+                        "wallTime": 1.0,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": loader,
+                        "loaderId": loader,
+                        "documentURL": final_url,
+                        "request": {
+                            "url": final_url,
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.1,
+                        "wallTime": 1.1,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "redirectResponse": {
+                            "url": first_url,
+                            "status": 302,
+                            "statusText": "Found",
+                            "headers": { "Location": final_url },
+                            "mimeType": "text/plain",
+                            "charset": "",
+                            "connectionReused": false,
+                            "connectionId": 1.0,
+                            "encodedDataLength": 0.0,
+                            "securityState": "neutral",
+                        },
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": loader,
+                        "loaderId": loader,
+                        "timestamp": 1.2,
+                        "type": "Document",
+                        "response": {
+                            "url": final_url,
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": { "Content-Type": "text/html" },
+                            "mimeType": "text/html",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 2.0,
+                            "encodedDataLength": 32.0,
+                            "securityState": "neutral",
+                        },
+                        "hasExtraInfo": false,
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                frame_navigated_event(replay::FRAME, loader, final_url),
+                lifecycle_event(replay::FRAME, loader, "load", 1.3),
+            ];
+            let deadline = events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait");
+            let waited = events.wait_for_url_for(
+                UrlPattern::glob("https://tollbit.publisher.test/*")
+                    .expect("invariant: valid glob"),
+                LoadState::Load,
+                deadline,
+                false,
+            );
+            assert!(played.send(&batch).await);
+            waited.await.expect("redirected document commits and loads");
+
+            let (response, _received, requested) = events
+                .take_unjudged()
+                .expect("redirected document is available for judgement");
+            assert_eq!(requested, first_url);
+            assert_eq!(response.url, final_url);
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.redirect_chain,
+                vec![ResponseRedirect {
+                    url: first_url.to_owned(),
+                    status: 302,
+                    refresh: false,
+                }]
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}

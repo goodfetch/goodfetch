@@ -11,9 +11,9 @@ use goodfetch_cdp::{RawEvent, Subscription, SubscriptionEnd};
 use goodfetch_engine::CallError;
 use goodfetch_engine::mask::Masks;
 use goodfetch_protocol::page::events::{ConsoleMessage, WebError};
-use goodfetch_protocol::page::{PageId, PageResponse};
+use goodfetch_protocol::page::{PageId, PageResponse, ResponseRedirect};
 
-use super::driver::cdp_response::{bytes_of, from_the_network, headers, response_of};
+use super::driver::cdp_response::{bytes_of, from_the_network, headers, response_of, status};
 use super::paused::{LoadingFailed, NotTaken, is_navigation, post_data, resource_type};
 use super::runtime_values::{console_message, web_error};
 use super::{CdpPage, TargetSession};
@@ -235,6 +235,15 @@ impl BrowserResponse<'_> {
     /// service worker.
     pub(crate) fn came_from_the_network(&self) -> bool {
         from_the_network(self.0)
+    }
+
+    /// This redirect response as a [`ResponseRedirect`] hop (ADR 0118).
+    pub(crate) fn redirect_hop(&self) -> ResponseRedirect {
+        ResponseRedirect {
+            url: self.0.url.clone(),
+            status: status(self.0.status),
+            refresh: false,
+        }
     }
 }
 

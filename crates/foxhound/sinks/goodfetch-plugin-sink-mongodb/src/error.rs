@@ -326,8 +326,7 @@ fn extract_uri_secrets(uri: &str) -> Vec<String> {
 
     if let Some(q_offset) = after_scheme[authority_end..].find('?') {
         let query_start = authority_end + q_offset + 1;
-        let rest = &after_scheme[query_start..];
-        let query = rest.split_once('#').map_or(rest, |(q, _)| q);
+        let query = &after_scheme[query_start..];
         for pair in query.split('&') {
             if let Some((key, value)) = pair.split_once('=') {
                 collect_query_secret(&mut secrets, key, value);
@@ -540,6 +539,19 @@ mod tests {
             );
         }
         assert!(redacted.contains("<redacted-uri>"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_query_secrets_after_hash_in_query() {
+        let uri = "mongodb://host1.example:27017/goodfetch?appName=a#b&authMechanismProperties=AWS_SESSION_TOKEN:aws_hash_tok_99&proxyPassword=proxy_after_hash_44";
+        let raw = "auth failed: token=aws_hash_tok_99 proxy=proxy_after_hash_44";
+        let redacted = redact_uri_credentials(raw, Some(uri));
+        for leaked in ["aws_hash_tok_99", "proxy_after_hash_44"] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret `{leaked}` leaked in: {redacted}"
+            );
+        }
     }
 
     #[test]

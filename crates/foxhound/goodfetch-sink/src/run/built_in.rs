@@ -1060,7 +1060,13 @@ fn parse_mongodb_host_entry(entry: &str, refused: &str) -> Result<MongoHostEntry
         };
         return Ok(MongoHostEntry::Tcp(ipv6.to_owned(), port));
     }
-    if crate::contract::percent_decode(entry).starts_with('/') {
+    let decoded = crate::contract::percent_decode(entry);
+    if decoded.starts_with('/')
+        || std::path::Path::new(&decoded)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sock"))
+        || decoded.eq_ignore_ascii_case(".sock")
+    {
         return Ok(MongoHostEntry::UnixSocket);
     }
     let (raw_name, port) = if let Some((h, p)) = entry.split_once(':') {
@@ -1141,8 +1147,7 @@ async fn judge_mongodb_uri_with(
     }
 
     if let Some(q_offset) = after_scheme[authority_end..].find('?') {
-        let rest = &after_scheme[authority_end + q_offset + 1..];
-        let query = rest.split_once('#').map_or(rest, |(q, _)| q);
+        let query = &after_scheme[authority_end + q_offset + 1..];
         if let Some(proxy_target) = parse_mongodb_query_proxy(query)? {
             targets.push(proxy_target);
         }
@@ -1373,8 +1378,7 @@ fn mask_destination_components(placeholder: &str, destination: &str, mask: &Mask
             }
         }
         if let Some(q_offset) = after_scheme[authority_end..].find('?') {
-            let rest = &after_scheme[authority_end + q_offset + 1..];
-            let query = rest.split_once('#').map_or(rest, |(q, _)| q);
+            let query = &after_scheme[authority_end + q_offset + 1..];
             for pair in query.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
                     mask_query_secret(mask, placeholder, key, value);
@@ -1498,9 +1502,12 @@ mod tests {
                 "  mongodb://user:p%23ss@93.184.216.34:27017,169.254.169.254:27017/goodfetch?replicaSet=rs0  ",
                 "mongodb://93.184.216.34:27017,[::1]:27017/goodfetch",
                 "mongodb://93.184.216.34:27017/goodfetch?proxyHost=127.0.0.1&proxyPort=1080",
+                "mongodb://93.184.216.34:27017/goodfetch?appName=a#b&proxyHost=127.0.0.1&proxyPort=1080",
                 "mongodb+srv://cluster0.example.net/goodfetch",
                 "MONGODB+SRV://cluster0.example.net/goodfetch",
                 "mongodb://%2Ftmp%2Fmongodb-27017.sock/goodfetch",
+                "mongodb://mongodb-27017.sock/goodfetch",
+                "mongodb://run%2Fmongodb-27017.sock/goodfetch",
                 "mongodb:///goodfetch",
                 "mongodb://93.184.216.34:0/goodfetch",
                 "mongodb://93.184.216.34:notaport/goodfetch",
@@ -1549,6 +1556,13 @@ mod tests {
             )
             .await
             .expect("mongodb+srv allowed when no_private_endpoints is false");
+            judge_destination_endpoint_with(
+                &relaxed,
+                false,
+                "mongodb://mongodb-27017.sock/goodfetch",
+            )
+            .await
+            .expect("relative .sock Unix socket allowed when no_private_endpoints is false");
         });
     }
 
@@ -1580,13 +1594,17 @@ mod tests {
             );
         }
 
-        // Unescaped `#` in password on multi-host URI.
+        // Unescaped `#` in password on multi-host URI, and `#` inside query values before secrets.
         let masks2 = Masks::new();
         let run_mask2 = masks2.for_run(Redaction::On);
-        let hash_uri =
-            "mongodb://user_hash_881:raw#pass_canary_882@h1.example:27017,h2.example:27017/db";
+        let hash_uri = "mongodb://user_hash_881:raw#pass_canary_882@h1.example:27017,h2.example:27017/db?appName=a#b&authMechanismProperties=AWS_SESSION_TOKEN:aws_after_hash_canary_664";
         mask_destination_components("sinks.mongo.destination", hash_uri, &run_mask2);
-        for secret in ["user_hash_881", "raw#pass_canary_882", "pass_canary_882"] {
+        for secret in [
+            "user_hash_881",
+            "raw#pass_canary_882",
+            "pass_canary_882",
+            "aws_after_hash_canary_664",
+        ] {
             let line = format!("err {secret}");
             let masked = masks2.apply(&line, MaskScope::Kept);
             assert!(

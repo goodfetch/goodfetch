@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "51"
+version = "52"
 
 [[capability]]
 name = "sessions.default"
@@ -412,6 +412,14 @@ covers = ["story:5-16", "operation:locator.evaluate_all"]
 [[capability.case]]
 id = "playwright-selector-engines-and-extensions-fail-with-selector-invalid"
 covers = ["story:5-13", "error:selector_invalid", "operation:locator.click", "operation:locator.evaluate_all"]
+
+[[capability.case]]
+id = "closed-shadow-roots-match-click-and-strict-count-without-exposing-shadow-root"
+covers = ["story:5-17", "operation:locator.click", "operation:locator.count", "operation:locator.is_visible", "operation:locator.evaluate_all", "error:target_not_unique"]
+
+[[capability.case]]
+id = "locator-evaluate-reaches-closed-shadow-roots-in-either-world"
+covers = ["story:5-17", "operation:locator.evaluate", "error:target_not_unique", "error:page_value_invalid", "error:page_function_failed"]
 
 [[capability]]
 name = "locators.questions"

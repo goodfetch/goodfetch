@@ -15175,6 +15175,28 @@ class LocatorEvaluateAllParams(BaseModel):
     """Where it runs; the main world when absent."""
 
 
+class LocatorEvaluateParams(BaseModel):
+    """
+    What `locator.evaluate` takes: the locator, the function's source,
+    its argument and its world (ADRs 0085 and 0121).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    arg: Any | None = None
+    """Its one argument, JSON; absent for none."""
+    function: str
+    """
+    The page function's JavaScript source: a function, called with the
+    matched element and `arg`, or an expression, which takes neither.
+    """
+    locator: Locator
+    """The locator, whose one matched element the function takes first."""
+    world: World | None = None
+    """Where it runs; the main world when absent."""
+
+
 class LocatorQuery(BaseModel):
     """
     A page-independent locator chain used inside composed steps (`filter.has`,

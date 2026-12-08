@@ -31,9 +31,9 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::functions::{
-    Evaluated, LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_EVALUATE, PAGE_FUNCTION_FAILED,
-    PAGE_VALUE_INVALID, PageFunctionFailedDetails, PageValueDirection, PageValueInvalidDetails,
-    PageValueKind, World,
+    Evaluated, LOCATOR_EVALUATE, LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_EVALUATE,
+    PAGE_FUNCTION_FAILED, PAGE_VALUE_INVALID, PageFunctionFailedDetails, PageValueDirection,
+    PageValueInvalidDetails, PageValueKind, World,
 };
 use goodfetch_protocol::page::waits::{LOCATOR_WAIT_FOR_FUNCTION, PAGE_WAIT_FOR_FUNCTION};
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -87,12 +87,33 @@ impl Prepared {
 /// The one-time `Runtime.callFunctionOn` installer that builds and returns
 /// the walker helper object (`{ walk, targets, collect, resolveLocator }`) in
 /// an isolated page-functions context so every subsequent call invokes it by
-/// handle.
+/// handle. A lightweight passive `MutationObserver` flags `dom_mutated` only
+/// when DOM nodes are added or removed so closed-shadow-root caches stay fresh
+/// with zero extra CDP commands on static documents.
 pub(crate) fn walker_installer() -> &'static str {
     static INSTALLER: LazyLock<String> = LazyLock::new(|| {
         let resolve = locator::RESOLVE_JS;
         format!(
-            "function() {{ return {{ walk: ({WALK}), targets: ({TARGETS}), collect: ({COLLECT}), resolveLocator: ({resolve}) }}; }}"
+            "function() {{ \
+                const domState = {{ mutated: false, armed: false }}; \
+                const armDom = () => {{ \
+                    if (domState.armed || typeof MutationObserver !== \"function\" || typeof document === \"undefined\" || !document) return; \
+                    domState.armed = true; \
+                    const obs = new MutationObserver(() => {{ domState.mutated = true; domState.armed = false; obs.disconnect(); }}); \
+                    obs.observe(document, {{ childList: true, subtree: true }}); \
+                }}; \
+                armDom(); \
+                const rawWalk = ({WALK}); \
+                const walk = async function(thunk, argument, given, targets, wrap) {{ \
+                    const res = await rawWalk(thunk, argument, given, targets, wrap); \
+                    const mutated = domState.mutated; \
+                    domState.mutated = false; \
+                    armDom(); \
+                    if (mutated && res && typeof res === \"object\") {{ res.dom_mutated = true; }} \
+                    return res; \
+                }}; \
+                return {{ walk, targets: ({TARGETS}), collect: ({COLLECT}), resolveLocator: ({resolve}) }}; \
+            }}"
         )
     });
     &INSTALLER
@@ -117,6 +138,76 @@ pub(crate) enum Matches {
     /// The one match (`locator.wait_for_function`); none or several make
     /// the check answer no value.
     One,
+}
+
+/// Prepares a `Runtime.callFunctionOn` body invoked on a resolved `Element`
+/// (`this`) for `locator.evaluate` in `world`: in `World::Main`, inlines
+/// `walk.js` and passes `this`; in `World::Isolated`, expects the context's
+/// installed walker handle as `arguments[0]` so no wrapper variable enters the
+/// user function's lexical scope (ADR 0085).
+pub(crate) fn prepare_on_element(function: &str, arg: Option<&Value>, world: World) -> String {
+    let text = arg.map_or_else(|| "null".to_owned(), Value::to_string);
+    let literal = Value::String(text).to_string();
+    let given = arg.is_some();
+    match world {
+        World::Main => format!(
+            "function() {{ return ({WALK})(function() {{ return (\n{function}\n); }}.bind(globalThis), JSON.parse({literal}), {given}, () => ({{ __proto__: null, target: this }})); }}"
+        ),
+        World::Isolated => format!(
+            "function() {{ return arguments[0].walk(function() {{ return (\n{function}\n); }}.bind(globalThis), JSON.parse({literal}), {given}, () => ({{ __proto__: null, target: this }}), undefined); }}"
+        ),
+    }
+}
+
+/// Prepares a main-world `Runtime.callFunctionOn` body invoked on the first
+/// resolved element (`this`) with any remaining resolved elements passed as
+/// `arguments`, keeping the user function isolated from all wrapper locals
+/// (ADRs 0085 and 0121).
+fn on_elements_main(function: &str, arg: Option<&Value>, wrap: &str) -> String {
+    let text = arg.map_or_else(|| "null".to_owned(), Value::to_string);
+    let literal = Value::String(text).to_string();
+    let given = arg.is_some();
+    format!(
+        "function() {{ return ({WALK})(function() {{ return (\n{function}\n); }}.bind(globalThis), JSON.parse({literal}), {given}, () => {{ const a = [this]; for (let i = 0; i < arguments.length; i += 1) a[i + 1] = arguments[i]; return {{ __proto__: null, target: a }}; }}, {wrap}); }}"
+    )
+}
+
+/// Prepares a main-world `Runtime.callFunctionOn` body invoked on the first
+/// resolved element (`this`) with any remaining resolved elements passed as
+/// `arguments`, for `locator.evaluate_all` on documents holding closed shadow
+/// roots (ADR 0121).
+pub(crate) fn prepare_on_elements_main(function: &str, arg: Option<&Value>) -> String {
+    on_elements_main(function, arg, "undefined")
+}
+
+/// Prepares a main-world `Runtime.callFunctionOn` body invoked on the first
+/// resolved element (`this`) with any remaining resolved elements passed as
+/// `arguments`, wrapped by `collect.js`, for `locator.scroll_collect` on
+/// documents holding closed shadow roots (ADR 0121).
+pub(crate) fn prepare_scroll_collect_on_elements_main(
+    function: &str,
+    arg: Option<&Value>,
+) -> String {
+    on_elements_main(function, arg, &format!("({COLLECT})"))
+}
+
+/// Prepares a main-world `locator.evaluate_all` call with an empty match array.
+pub(crate) fn prepare_empty_elements_main(function: &str, arg: Option<&Value>) -> Prepared {
+    Prepared::Main(called(
+        function,
+        arg,
+        "() => ({ __proto__: null, target: [] })",
+    ))
+}
+
+/// Prepares a main-world `locator.scroll_collect` step with an empty match array.
+pub(crate) fn prepare_empty_scroll_collect_main(function: &str, arg: Option<&Value>) -> Prepared {
+    let text = arg.map_or_else(|| "null".to_owned(), Value::to_string);
+    let literal = Value::String(text).to_string();
+    let given = arg.is_some();
+    Prepared::Main(format!(
+        "({WALK})(() => (\n{function}\n), JSON.parse({literal}), {given}, () => ({{ __proto__: null, target: [] }}), ({COLLECT}))"
+    ))
 }
 
 /// Prepares `function` for `locator`, with `arg`, in `world`: the locator's
@@ -440,6 +531,7 @@ pub(crate) fn error_message(name: Option<&str>, description: &str) -> String {
 /// matches first and the argument second.
 fn passing(missing: &str, (form, operation): (Form, &'static str)) -> String {
     let (operation, matches) = match operation {
+        name if name == LOCATOR_EVALUATE.name => (name, Some("element")),
         name if name == LOCATOR_EVALUATE_ALL.name => (name, Some("elements")),
         name if name == LOCATOR_WAIT_FOR_FUNCTION.name => (name, Some("element")),
         name if name == LOCATOR_SCROLL_COLLECT.name => (name, Some("row")),
@@ -718,6 +810,8 @@ pub(crate) enum Injection {
     InitScript,
     /// A main-world `page.wait_for_function`.
     WaitForFunction,
+    /// A main-world `locator.evaluate`.
+    EvaluateLocator,
     /// A main-world `locator.evaluate_all`.
     EvaluateAll,
     /// A main-world `locator.wait_for_function`.
@@ -736,6 +830,7 @@ impl Injection {
             Self::Evaluate => PAGE_EVALUATE.name,
             Self::InitScript => goodfetch_protocol::page::functions::PAGE_ADD_INIT_SCRIPT.name,
             Self::WaitForFunction => PAGE_WAIT_FOR_FUNCTION.name,
+            Self::EvaluateLocator => LOCATOR_EVALUATE.name,
             Self::EvaluateAll => LOCATOR_EVALUATE_ALL.name,
             Self::LocatorWaitForFunction => LOCATOR_WAIT_FOR_FUNCTION.name,
             Self::ScrollCollect => LOCATOR_SCROLL_COLLECT.name,

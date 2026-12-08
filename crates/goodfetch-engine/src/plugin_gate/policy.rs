@@ -30,9 +30,10 @@ pub enum PluginAction {
     /// A read-only `page.*` / `locator.*` inspection that runs no page script
     /// and reads no form values, storage or cookies.
     PageRead,
-    /// Running script in a page (`page.evaluate`, `locator.evaluate_all`,
-    /// `page.add_init_script`, `page.wait_for_function`,
-    /// `locator.wait_for_function`) or reading form values, storage or cookies.
+    /// Running script in a page (`page.evaluate`, `locator.evaluate`,
+    /// `locator.evaluate_all`, `page.add_init_script`,
+    /// `page.wait_for_function`, `locator.wait_for_function`) or reading form
+    /// values, storage or cookies.
     PageScript,
     /// A `page.*` / `locator.*` action that changes the page (`click`, `fill`,
     /// `press`, `submit`).
@@ -60,6 +61,7 @@ impl PluginAction {
 pub fn classify_page_method(method: &str) -> Option<PluginAction> {
     match method {
         "page.evaluate"
+        | "locator.evaluate"
         | "locator.evaluate_all"
         | "page.add_init_script"
         | "page.wait_for_function"

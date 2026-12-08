@@ -8624,6 +8624,34 @@ export interface LocatorEvaluateAllParams {
   world?: World | null;
 }
 /**
+ * What `locator.evaluate` takes: the locator, the function's source,
+ * its argument and its world (ADRs 0085 and 0121).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorEvaluateParams".
+ */
+export interface LocatorEvaluateParams {
+  /**
+   * Its one argument, JSON; absent for none.
+   */
+  arg?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The page function's JavaScript source: a function, called with the
+   * matched element and `arg`, or an expression, which takes neither.
+   */
+  function: string;
+  /**
+   * The locator, whose one matched element the function takes first.
+   */
+  locator: Locator;
+  /**
+   * Where it runs; the main world when absent.
+   */
+  world?: World | null;
+}
+/**
  * What a non-waiting locator question takes: the locator to check once.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema

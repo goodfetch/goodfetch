@@ -5,21 +5,100 @@
 //! of the Page API reads once its Page's owner granted it ([`Reads`], from
 //! `PageOwner::reads`), one round trip; the Page's own work, its
 //! navigations' judgements and its parts' reads, reads as the owner's own.
+//!
+//! Size: one concern, the single `Reads` boundary that pairs a page's
+//! [`PageWorlds`] with CDP document reads, guard-world gesture calls, and
+//! closed-shadow cross-world evaluation transfers.
 
 use std::sync::Arc;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
+use goodfetch_engine::sync::{AtomicU64, Ordering};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::cdp::{CdpPage, CurrentDocument, KeyPress, NotTaken, SerializedDocument, TargetSession};
+use crate::cdp::{
+    CdpPage, ClosedRootsSync, CurrentDocument, KeyPress, NotTaken, SerializedDocument,
+    TargetSession,
+};
 use crate::errors::{Call, Unanswered};
 use crate::gesture_order::GestureTurn;
 use crate::page_functions::{self, Prepared, Returned};
 use crate::page_worlds::PageWorlds;
+use goodfetch_protocol::page::functions::World;
+use serde_json::json;
+
+/// A captured single element in a frame's guard world awaiting cross-world
+/// evaluation (`locator.evaluate`, ADR 0121).
+pub(crate) struct CapturedTarget<'a> {
+    /// Target session owning the frame (`None` for the page's main session).
+    pub(crate) target: Option<&'a TargetSession>,
+    /// CDP frame ID inside `target`.
+    pub(crate) frame: &'a str,
+    /// Guard world execution context ID owning `guard_bundle`.
+    pub(crate) guard_context: i64,
+    /// Kept guard bundle handle (`objectId`) that owns `eval_handle`.
+    pub(crate) guard_bundle: &'a str,
+    /// Handle key in `goodfetch.guard.evalTargets`.
+    pub(crate) eval_handle: u64,
+}
+
+/// All matched elements captured in the main frame's guard world awaiting
+/// main-world transfer (`locator.evaluate_all`, `locator.wait_for_function`,
+/// `locator.scroll_collect`, ADR 0121).
+pub(crate) struct CapturedAll {
+    /// Guard world execution context ID owning `guard_bundle`.
+    pub(crate) guard_context: i64,
+    /// Kept guard bundle handle (`objectId`) that owns `eval_handle`.
+    pub(crate) guard_bundle: Arc<str>,
+    /// Handle key in `goodfetch.guard.evalTargets` (`0` when `count == 0`).
+    pub(crate) eval_handle: u64,
+    /// Number of matched elements.
+    pub(crate) count: u64,
+}
+
+/// Parameters for transferring a [`CapturedAll`] match array into the main
+/// world and invoking a page function on it.
+pub(crate) struct MainEvalAll<'a> {
+    /// Guard bundle method retrieving item `i` of `eval_handle`.
+    pub(crate) get_item_call: &'a str,
+    /// Guard bundle method releasing `eval_handle`.
+    pub(crate) drop_call: &'a str,
+    /// User page function source.
+    pub(crate) function: &'a str,
+    /// Optional explicit JSON argument.
+    pub(crate) arg: Option<&'a Value>,
+    /// Protocol operation name for error reporting.
+    pub(crate) operation: &'static str,
+    /// Whether to wrap `function` with `collect.js` (`locator.scroll_collect`).
+    pub(crate) scroll_collect: bool,
+}
+
+/// How an isolated page-function read synchronizes closed author shadow roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedRootSync {
+    /// Do not touch closed shadow roots (page-level calls and pure XPath).
+    None,
+    /// Honor per-document `ClosedRootsStatus::None` cache (0 extra CDP commands
+    /// on normal documents; 1 `DOM.getDocument` on closed-root documents).
+    Cached,
+    /// Force a fresh `DOM.getDocument` probe even if `None` was cached (for
+    /// polling fallbacks discovering dynamically attached closed roots).
+    Force,
+}
+
+/// Monotonic counter minting a unique per-call CDP `objectGroup` suffix so
+/// concurrent `PageEvent::read` calls never release each other's live
+/// `objectId`s via `Runtime.releaseObjectGroup`.
+static NEXT_EVAL_ALL_GROUP: AtomicU64 = AtomicU64::new(1);
+
+fn next_eval_all_object_group() -> String {
+    let id = NEXT_EVAL_ALL_GROUP.fetch_add(1, Ordering::Relaxed);
+    format!("goodfetch-eval-all-{id}")
+}
 
 /// The engine's reads of one Page's frames: the locator waits' checks,
 /// `page.read`'s fields and a handler page's reads, granted by its owner,
@@ -164,6 +243,27 @@ impl Reads {
         argument: &A,
         operation: &'static str,
     ) -> Result<Option<R>, CallError> {
+        Ok(self
+            .call_guard_with_bundle(installer, call, argument, operation)
+            .await?
+            .map(|(value, _, _)| value))
+    }
+
+    /// As [`Self::call_guard`], also returning the active `(context, bundle)`
+    /// handle that actually executed the call (including after a `ContextGone`
+    /// retry) so callers holding captured `evalTargets` handles never retain a
+    /// stale pre-retry bundle.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn call_guard_with_bundle<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        installer: &str,
+        call: &str,
+        argument: &A,
+        operation: &'static str,
+    ) -> Result<Option<(R, i64, Arc<str>)>, CallError> {
         let work = self.cdp.work();
         let frame = self.cdp.main_frame();
         let worlds = self.cdp.worlds();
@@ -182,7 +282,11 @@ impl Reads {
                 .call_on_handle::<A, R>(&bundle, call, argument, true)
                 .await
             {
-                Ok(value) => return Ok(value.unwrap_or(None)),
+                Ok(value) => {
+                    return Ok(value
+                        .unwrap_or(None)
+                        .map(|decoded| (decoded, context, bundle)));
+                }
                 Err(not_taken) if not_taken.context_gone() => {
                     worlds.forget_main_guard(frame, context);
                     if attempt == 0 {
@@ -302,6 +406,17 @@ impl Reads {
         }
     }
 
+    /// Ensures the guard isolated world and helper bundle are installed in the
+    /// main frame, returning `(context, bundle_object_id)` or `Ok(None)` when
+    /// the document went away.
+    pub(crate) async fn ensure_main_guard_bundle(
+        &self,
+        installer: &str,
+        operation: &'static str,
+    ) -> Result<Option<(i64, Arc<str>)>, CallError> {
+        self.ensure_guard_bundle(installer, operation).await
+    }
+
     /// Evaluates a prepared page function `prepared` in the main frame of
     /// this page: in the main world via `Runtime.evaluate`, or in the
     /// page-functions isolated world kept per frame and document in
@@ -316,7 +431,465 @@ impl Reads {
         prepared: &Prepared,
         operation: &'static str,
     ) -> Result<Returned, CallError> {
-        evaluate(&self.cdp, prepared, operation).await
+        self.evaluate_with_closed_roots(prepared, operation, ClosedRootSync::None)
+            .await
+    }
+
+    /// As [`Self::evaluate`], optionally synchronizing closed author shadow
+    /// roots into the page-functions isolated world before evaluating a
+    /// locator-backed isolated page function (ADR 0121).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of the operation `operation`.
+    pub(crate) async fn evaluate_with_closed_roots(
+        &self,
+        prepared: &Prepared,
+        operation: &'static str,
+        sync_closed: ClosedRootSync,
+    ) -> Result<Returned, CallError> {
+        evaluate(&self.cdp, prepared, operation, sync_closed).await
+    }
+
+    /// Transfers a single element captured in the guard world via
+    /// `DOM.describeNode` + `DOM.resolveNode` into `world` (`World::Main` or
+    /// `World::Isolated`) and runs `function` with `arg` through `walk.js`
+    /// (ADRs 0085 and 0121). Returns `Ok(None)` if the element or document
+    /// went away before evaluation so the caller may retry within its deadline.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of `operation`.
+    pub(crate) async fn evaluate_captured_element(
+        &self,
+        captured: CapturedTarget<'_>,
+        take_call: &str,
+        function: &str,
+        arg: Option<&Value>,
+        world: World,
+        operation: &'static str,
+    ) -> Result<Option<Returned>, CallError> {
+        let call = &Call::Action { operation };
+        let source_object_id = match self
+            .cdp
+            .call_handle_for_object(
+                captured.target,
+                captured.guard_bundle,
+                take_call,
+                vec![json!(captured.eval_handle)],
+            )
+            .await
+        {
+            Ok(Some(object_id)) => object_id,
+            Ok(None) => return Ok(None),
+            Err(not_taken) if not_taken.context_gone() => {
+                self.forget_guard_on(captured.target, captured.frame, captured.guard_context);
+                return Ok(None);
+            }
+            Err(not_taken) => return Err(self.cdp.raised(call, &not_taken).await),
+        };
+
+        let (target_context, walker_arg) = match world {
+            World::Main => (None, Vec::new()),
+            World::Isolated => match self
+                .ensure_page_function_on(captured.target, captured.frame, call)
+                .await
+            {
+                Ok(Some((pf_context, pf_walker))) => {
+                    (Some(pf_context), vec![pf_walker.to_string()])
+                }
+                Ok(None) => {
+                    self.cdp
+                        .release_object(captured.target, source_object_id)
+                        .await;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.cdp
+                        .release_object(captured.target, source_object_id)
+                        .await;
+                    return Err(error);
+                }
+            },
+        };
+
+        let target_object_id = match self
+            .cdp
+            .resolve_object_to_world(captured.target, source_object_id, target_context, None)
+            .await
+        {
+            Ok(Some(object_id)) => object_id,
+            Ok(None) => return Ok(None),
+            Err(not_taken) if not_taken.context_gone() => {
+                if let Some(pf_context) = target_context {
+                    self.forget_page_function_on(captured.target, captured.frame, pf_context);
+                }
+                return Ok(None);
+            }
+            Err(not_taken) => return Err(self.cdp.raised(call, &not_taken).await),
+        };
+
+        let declaration = page_functions::prepare_on_element(function, arg, world);
+        let outcome = self
+            .cdp
+            .call_page_function_on_object(
+                captured.target,
+                &target_object_id,
+                &declaration,
+                &walker_arg,
+            )
+            .await;
+        self.cdp
+            .release_object(captured.target, target_object_id)
+            .await;
+        match outcome {
+            Ok(mut returned) => {
+                strip_dom_mutated(&mut returned);
+                if world == World::Main {
+                    self.cdp.worlds().invalidate_closed_roots_if_none(
+                        captured.target.map(|session| session.0.as_str()),
+                        captured.frame,
+                    );
+                }
+                Ok(Some(returned))
+            }
+            Err(not_taken) if not_taken.context_gone() => {
+                if let Some(pf_context) = target_context {
+                    self.forget_page_function_on(captured.target, captured.frame, pf_context);
+                }
+                Ok(None)
+            }
+            Err(not_taken) => Err(self.cdp.raised(call, &not_taken).await),
+        }
+    }
+
+    /// Transfers all elements captured by `collect_eval` in the main frame's
+    /// guard world into the main world via `DOM.describeNode` +
+    /// `DOM.resolveNode` and invokes `locator.evaluate_all` or
+    /// `locator.scroll_collect` with them without exposing `element.shadowRoot`
+    /// to page scripts (ADR 0121).
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of `eval.operation`.
+    async fn drop_eval_handle(&self, captured: &CapturedAll, drop_call: &str) {
+        let _ = self
+            .cdp
+            .call_on_handle::<_, serde::de::IgnoredAny>(
+                &captured.guard_bundle,
+                drop_call,
+                &captured.eval_handle,
+                false,
+            )
+            .await;
+    }
+
+    pub(crate) async fn evaluate_captured_all_main(
+        &self,
+        captured: &CapturedAll,
+        eval: MainEvalAll<'_>,
+    ) -> Result<Returned, CallError> {
+        let call = &Call::Action {
+            operation: eval.operation,
+        };
+        if captured.count == 0 {
+            return self
+                .evaluate(&prepare_empty_all_main(&eval), eval.operation)
+                .await;
+        }
+        let object_group = next_eval_all_object_group();
+        let mut resolved = Vec::with_capacity(usize::try_from(captured.count).unwrap_or(0));
+        for index in 0..captured.count {
+            let src = match self
+                .cdp
+                .call_handle_for_object(
+                    None,
+                    &captured.guard_bundle,
+                    eval.get_item_call,
+                    vec![json!(captured.eval_handle), json!(index)],
+                )
+                .await
+            {
+                Ok(Some(object_id)) => object_id,
+                Ok(None) => continue,
+                Err(not_taken) => {
+                    if not_taken.context_gone() {
+                        self.cdp.forget_main_guard_world(captured.guard_context);
+                    }
+                    self.cdp.release_object_group(None, &object_group).await;
+                    self.drop_eval_handle(captured, eval.drop_call).await;
+                    return Err(self.cdp.raised(call, &not_taken).await);
+                }
+            };
+            match self
+                .cdp
+                .resolve_object_to_world(None, src, None, Some(&object_group))
+                .await
+            {
+                Ok(Some(main_id)) => resolved.push(main_id),
+                Ok(None) => {}
+                Err(not_taken) => {
+                    self.cdp.release_object_group(None, &object_group).await;
+                    self.drop_eval_handle(captured, eval.drop_call).await;
+                    return Err(self.cdp.raised(call, &not_taken).await);
+                }
+            }
+        }
+        self.drop_eval_handle(captured, eval.drop_call).await;
+
+        let Some((first, rest)) = resolved.split_first() else {
+            self.cdp.release_object_group(None, &object_group).await;
+            return self
+                .evaluate(&prepare_empty_all_main(&eval), eval.operation)
+                .await;
+        };
+        let declaration = if eval.scroll_collect {
+            page_functions::prepare_scroll_collect_on_elements_main(eval.function, eval.arg)
+        } else {
+            page_functions::prepare_on_elements_main(eval.function, eval.arg)
+        };
+        let outcome = self
+            .cdp
+            .call_page_function_on_object(None, first, &declaration, rest)
+            .await;
+        self.cdp.release_object_group(None, &object_group).await;
+        match outcome {
+            Ok(returned) => {
+                self.cdp
+                    .worlds()
+                    .invalidate_closed_roots_if_none(None, self.cdp.main_frame());
+                Ok(returned)
+            }
+            Err(not_taken) => Err(self.cdp.raised(call, &not_taken).await),
+        }
+    }
+
+    /// Evaluates a single captured match (`captured.count == 1`) in `World::Main`
+    /// for `locator.wait_for_function` on documents holding closed shadow roots
+    /// (ADR 0121). When `captured.count != 1` or the element/context went away
+    /// mid-transfer, releases any guard handle and answers `{ missing: count }`
+    /// so `until_truthy` keeps polling cleanly.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure as the code of `eval.operation`.
+    pub(crate) async fn evaluate_captured_single_main(
+        &self,
+        captured: &CapturedAll,
+        eval: MainEvalAll<'_>,
+    ) -> Result<Returned, CallError> {
+        let call = &Call::Action {
+            operation: eval.operation,
+        };
+        if captured.count != 1 {
+            if captured.count > 0 {
+                let _ = self
+                    .cdp
+                    .call_on_handle::<_, serde::de::IgnoredAny>(
+                        &captured.guard_bundle,
+                        eval.drop_call,
+                        &captured.eval_handle,
+                        false,
+                    )
+                    .await;
+            }
+            return Ok(Returned::Walked(json!({ "missing": captured.count })));
+        }
+        let src = match self
+            .cdp
+            .call_handle_for_object(
+                None,
+                &captured.guard_bundle,
+                eval.get_item_call,
+                vec![json!(captured.eval_handle), json!(0)],
+            )
+            .await
+        {
+            Ok(Some(object_id)) => {
+                let _ = self
+                    .cdp
+                    .call_on_handle::<_, serde::de::IgnoredAny>(
+                        &captured.guard_bundle,
+                        eval.drop_call,
+                        &captured.eval_handle,
+                        false,
+                    )
+                    .await;
+                object_id
+            }
+            Ok(None) => {
+                let _ = self
+                    .cdp
+                    .call_on_handle::<_, serde::de::IgnoredAny>(
+                        &captured.guard_bundle,
+                        eval.drop_call,
+                        &captured.eval_handle,
+                        false,
+                    )
+                    .await;
+                return Ok(Returned::Walked(json!({ "missing": 0 })));
+            }
+            Err(not_taken) if not_taken.context_gone() => {
+                self.cdp.forget_main_guard_world(captured.guard_context);
+                return Ok(Returned::Walked(json!({ "missing": 0 })));
+            }
+            Err(not_taken) => {
+                let _ = self
+                    .cdp
+                    .call_on_handle::<_, serde::de::IgnoredAny>(
+                        &captured.guard_bundle,
+                        eval.drop_call,
+                        &captured.eval_handle,
+                        false,
+                    )
+                    .await;
+                return Err(self.cdp.raised(call, &not_taken).await);
+            }
+        };
+        let main_id = match self
+            .cdp
+            .resolve_object_to_world(None, src, None, None)
+            .await
+        {
+            Ok(Some(object_id)) => object_id,
+            Ok(None) => return Ok(Returned::Walked(json!({ "missing": 0 }))),
+            Err(not_taken) if not_taken.context_gone() => {
+                return Ok(Returned::Walked(json!({ "missing": 0 })));
+            }
+            Err(not_taken) => return Err(self.cdp.raised(call, &not_taken).await),
+        };
+        let declaration = page_functions::prepare_on_element(eval.function, eval.arg, World::Main);
+        let outcome = self
+            .cdp
+            .call_page_function_on_object(None, &main_id, &declaration, &[])
+            .await;
+        self.cdp.release_object(None, main_id).await;
+        match outcome {
+            Ok(returned) => {
+                self.cdp
+                    .worlds()
+                    .invalidate_closed_roots_if_none(None, self.cdp.main_frame());
+                Ok(returned)
+            }
+            Err(not_taken) if not_taken.context_gone() => {
+                Ok(Returned::Walked(json!({ "missing": 0 })))
+            }
+            Err(not_taken) => Err(self.cdp.raised(call, &not_taken).await),
+        }
+    }
+
+    async fn ensure_page_function_on(
+        &self,
+        target: Option<&TargetSession>,
+        frame: &str,
+        call: &Call,
+    ) -> Result<Option<(i64, Arc<str>)>, CallError> {
+        let work = self.cdp.work();
+        let worlds = self.cdp.worlds();
+        let (kept_context, kept_walker, generation) = match target {
+            Some(session) => worlds.page_function(&session.0, frame),
+            None => worlds.main_page_function(frame),
+        };
+        let context = if let Some(context) = kept_context {
+            context
+        } else {
+            work.count(Row::PageReadCommands);
+            work.count(Row::PageReadDocumentWorlds);
+            let made = match self.cdp.page_function_world_on(target, frame).await {
+                Ok(made) => made,
+                Err(not_taken) if not_taken.context_gone() => return Ok(None),
+                Err(not_taken) => return Err(self.cdp.raised(call, &not_taken).await),
+            };
+            let already_created = match target {
+                Some(session) => {
+                    worlds.keep_page_function_world(&session.0, frame, made, generation)
+                }
+                None => worlds.keep_main_page_function_world(frame, made, generation),
+            };
+            if already_created {
+                work.count(Row::PageReadWorldCreations);
+            }
+            made
+        };
+        if let Some(walker) = kept_walker {
+            return Ok(Some((context, walker)));
+        }
+        work.count(Row::PageReadCommands);
+        match self
+            .cdp
+            .install_page_function_walker_on(target, context, page_functions::walker_installer())
+            .await
+        {
+            Ok(Ok(Some(object_id))) => {
+                let handle: Arc<str> = Arc::from(object_id);
+                match target {
+                    Some(session) => {
+                        worlds.keep_page_function_walker(
+                            &session.0,
+                            frame,
+                            context,
+                            Arc::clone(&handle),
+                            generation,
+                        );
+                    }
+                    None => {
+                        worlds.keep_main_page_function_walker(
+                            frame,
+                            context,
+                            Arc::clone(&handle),
+                            generation,
+                        );
+                    }
+                }
+                Ok(Some((context, handle)))
+            }
+            Ok(Ok(None)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "the browser returned no remote-object handle for the page-function walker",
+            )),
+            Ok(Err(thrown)) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "installing the page-function walker threw in the page: {}",
+                    thrown.0
+                ),
+            )),
+            Err(not_taken) if not_taken.context_gone() => {
+                self.forget_page_function_on(target, frame, context);
+                Ok(None)
+            }
+            Err(not_taken) => Err(self.cdp.raised(call, &not_taken).await),
+        }
+    }
+
+    fn forget_guard_on(&self, target: Option<&TargetSession>, frame: &str, context: i64) {
+        match target {
+            Some(session) => self.cdp.forget_guard_world_on((session, frame), context),
+            None => self.cdp.forget_main_guard_world(context),
+        }
+    }
+
+    fn forget_page_function_on(&self, target: Option<&TargetSession>, frame: &str, context: i64) {
+        match target {
+            Some(session) => self
+                .cdp
+                .worlds()
+                .forget_page_function(&session.0, frame, context),
+            None => self.cdp.worlds().forget_main_page_function(frame, context),
+        }
+    }
+}
+
+/// Removes the internal `dom_mutated` flag emitted by the isolated walker when
+/// DOM nodes were added or removed since the last check, returning whether it
+/// was set.
+fn strip_dom_mutated(returned: &mut Returned) -> bool {
+    match returned {
+        Returned::Walked(Value::Object(map)) => map
+            .remove("dom_mutated")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -336,6 +909,7 @@ async fn evaluate(
     cdp: &CdpPage,
     prepared: &Prepared,
     operation: &'static str,
+    sync_closed: ClosedRootSync,
 ) -> Result<Returned, CallError> {
     let call = &Call::Action { operation };
     match prepared {
@@ -344,14 +918,101 @@ async fn evaluate(
             loop {
                 tries -= 1;
                 match cdp.evaluate(expression).await {
-                    Ok(returned) => return Ok(returned),
+                    Ok(returned) => {
+                        cdp.worlds()
+                            .invalidate_closed_roots_if_none(None, cdp.main_frame());
+                        return Ok(returned);
+                    }
                     Err(not_taken) if not_taken.context_gone() && tries > 0 => {}
                     Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
                 }
             }
         }
-        Prepared::Isolated(call_on_handle) => evaluate_isolated(cdp, call_on_handle, call).await,
+        Prepared::Isolated(call_on_handle) => {
+            evaluate_isolated(cdp, call_on_handle, call, sync_closed).await
+        }
     }
+}
+
+fn prepare_empty_all_main(eval: &MainEvalAll<'_>) -> Prepared {
+    if eval.scroll_collect {
+        page_functions::prepare_empty_scroll_collect_main(eval.function, eval.arg)
+    } else {
+        page_functions::prepare_empty_elements_main(eval.function, eval.arg)
+    }
+}
+
+/// Ensures the main frame's kept page-functions isolated world and walker
+/// handle exist, returning `Ok(None)` when `ContextGone` asks the caller to
+/// retry on attempt 0.
+async fn ensure_main_page_function_world(
+    cdp: &CdpPage,
+    call: &Call,
+    attempt: usize,
+) -> Result<Option<(crate::cdp::ExecutionContextId, Arc<str>)>, CallError> {
+    let work = cdp.work();
+    let frame = cdp.main_frame();
+    let worlds = cdp.worlds();
+    let (kept_context, kept_walker, generation) = worlds.main_page_function(frame);
+    let context = if let Some(context) = kept_context {
+        context
+    } else {
+        work.count(Row::PageReadCommands);
+        work.count(Row::PageReadDocumentWorlds);
+        let made = match cdp.page_function_world().await {
+            Ok(made) => made,
+            Err(not_taken) if not_taken.context_gone() && attempt == 0 => return Ok(None),
+            Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+        };
+        if worlds.keep_main_page_function_world(frame, made, generation) {
+            work.count(Row::PageReadWorldCreations);
+        }
+        made
+    };
+    let walker = if let Some(walker) = kept_walker {
+        walker
+    } else {
+        work.count(Row::PageReadCommands);
+        match cdp
+            .install_page_function_walker(context, page_functions::walker_installer())
+            .await
+        {
+            Ok(Ok(Some(object_id))) => {
+                let handle: Arc<str> = Arc::from(object_id);
+                worlds.keep_main_page_function_walker(
+                    frame,
+                    context,
+                    Arc::clone(&handle),
+                    generation,
+                );
+                handle
+            }
+            Ok(Ok(None)) => {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "the browser returned no remote-object handle for the page-function walker",
+                ));
+            }
+            Ok(Err(thrown)) => {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "installing the page-function walker threw in the page: {}",
+                        thrown.0
+                    ),
+                ));
+            }
+            Err(not_taken) if not_taken.context_gone() => {
+                worlds.forget_main_page_function(frame, context);
+                if attempt == 0 {
+                    return Ok(None);
+                }
+                return Err(cdp.raised(call, &not_taken).await);
+            }
+            Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+        }
+    };
+    Ok(Some((context, walker)))
 }
 
 /// Runs an isolated-world page function `call_on_handle` in the main frame's
@@ -362,74 +1023,58 @@ async fn evaluate_isolated(
     cdp: &CdpPage,
     call_on_handle: &str,
     call: &Call,
+    sync_closed: ClosedRootSync,
 ) -> Result<Returned, CallError> {
     let work = cdp.work();
     let frame = cdp.main_frame();
     let worlds = cdp.worlds();
 
     for attempt in 0..2 {
-        let (kept_context, kept_walker, generation) = worlds.main_page_function(frame);
-        let context = if let Some(context) = kept_context {
-            context
-        } else {
-            work.count(Row::PageReadCommands);
-            work.count(Row::PageReadDocumentWorlds);
-            let made = match cdp.page_function_world().await {
-                Ok(made) => made,
-                Err(not_taken) if not_taken.context_gone() && attempt == 0 => continue,
-                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
-            };
-            if worlds.keep_main_page_function_world(frame, made, generation) {
-                work.count(Row::PageReadWorldCreations);
-            }
-            made
+        let Some((context, walker)) = ensure_main_page_function_world(cdp, call, attempt).await?
+        else {
+            continue;
         };
-        let walker = if let Some(walker) = kept_walker {
-            walker
-        } else {
-            work.count(Row::PageReadCommands);
-            match cdp
-                .install_page_function_walker(context, page_functions::walker_installer())
-                .await
-            {
-                Ok(Ok(Some(object_id))) => {
-                    let handle: Arc<str> = Arc::from(object_id);
-                    worlds.keep_main_page_function_walker(
-                        frame,
-                        context,
-                        Arc::clone(&handle),
-                        generation,
-                    );
-                    handle
-                }
-                Ok(Ok(None)) => {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        "the browser returned no remote-object handle for the page-function walker",
-                    ));
-                }
-                Ok(Err(thrown)) => {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!(
-                            "installing the page-function walker threw in the page: {}",
-                            thrown.0
-                        ),
-                    ));
-                }
-                Err(not_taken) if not_taken.context_gone() => {
-                    worlds.forget_main_page_function(frame, context);
-                    if attempt == 0 {
-                        continue;
-                    }
-                    return Err(cdp.raised(call, &not_taken).await);
-                }
-                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+        let sync = match sync_closed {
+            ClosedRootSync::None => ClosedRootsSync::SkippedNone,
+            ClosedRootSync::Cached => {
+                cdp.sync_main_page_function_closed_shadow_roots(context, false)
+                    .await
+            }
+            ClosedRootSync::Force => {
+                cdp.sync_main_page_function_closed_shadow_roots(context, true)
+                    .await
             }
         };
         work.count(Row::PageReadCommands);
         match cdp.call_page_function(&walker, call_on_handle).await {
-            Ok(returned) => return Ok(returned),
+            Ok(mut returned) => {
+                let dom_mutated = strip_dom_mutated(&mut returned);
+                if dom_mutated
+                    && sync_closed != ClosedRootSync::None
+                    && !sync.probed()
+                    && cdp
+                        .sync_main_page_function_closed_shadow_roots(context, true)
+                        .await
+                        .is_present()
+                {
+                    work.count(Row::PageReadCommands);
+                    match cdp.call_page_function(&walker, call_on_handle).await {
+                        Ok(mut rechecked) => {
+                            strip_dom_mutated(&mut rechecked);
+                            return Ok(rechecked);
+                        }
+                        Err(not_taken) if not_taken.context_gone() => {
+                            worlds.forget_main_page_function(frame, context);
+                            if attempt == 0 {
+                                continue;
+                            }
+                            return Err(cdp.raised(call, &not_taken).await);
+                        }
+                        Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+                    }
+                }
+                return Ok(returned);
+            }
             Err(not_taken) if not_taken.context_gone() => {
                 worlds.forget_main_page_function(frame, context);
                 if attempt == 0 {
@@ -545,30 +1190,8 @@ impl Turn {
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the guard's isolated world of the active target frame (or the page's
     /// main frame), decoding its result straight into `R` from the CDP frame's
-    /// bytes (ADR 0140's C1).
-    pub(crate) async fn call_typed<A: Serialize + Sync, R: DeserializeOwned>(
-        &mut self,
-        function: &str,
-        argument: &A,
-    ) -> Result<Option<R>, Unanswered> {
-        if let Some((session, frame_id, context)) = self.target_frame.clone() {
-            return self
-                .called_typed_in(
-                    Some(&session),
-                    &frame_id,
-                    context,
-                    function,
-                    argument,
-                    false,
-                )
-                .await;
-        }
-        let context = self.guard_world().await?;
-        self.called_typed(function, argument, context, false).await
-    }
-
-    /// As [`call_typed`](Self::call_typed), answering `Ok(None)` when the
-    /// document answered a shape that does not decode as `R`.
+    /// bytes (ADR 0140's C1), answering `Ok(None)` when the document answered a
+    /// shape that does not decode as `R`.
     pub(crate) async fn call_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         function: &str,

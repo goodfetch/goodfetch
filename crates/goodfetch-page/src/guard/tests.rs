@@ -869,3 +869,378 @@ fn wait_argument_serializes_exact_wire_json() {
         })
     );
 }
+
+/// Short timeouts (`<= SLICE`) reserve headroom on the first unprobed check so
+/// fallback closed-root and child-frame probes can still run before deadline.
+#[test]
+fn check_slice_reserves_headroom_for_first_isolated_probe() {
+    assert_eq!(
+        super::check_slice(Duration::from_millis(750), true),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        super::check_slice(Duration::from_millis(200), true),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        super::check_slice(Duration::from_millis(750), false),
+        Duration::from_millis(750)
+    );
+    assert_eq!(
+        super::check_slice(Duration::from_secs(5), false),
+        Duration::from_secs(1)
+    );
+}
+
+/// Proves C2 command budgets through the real `guard::count` (0-match),
+/// `guard::ask(IsHidden)`, and `guard::wait` (`hidden`, `detached`, `count`)
+/// entry points:
+/// - Normal document (`ClosedRootsStatus::None` cached, 0 iframes): **1 CDP
+///   command** (`Runtime.callFunctionOn`), 0 `DOM.getDocument`, 0
+///   `Page.getFrameTree`.
+/// - Closed-root document (`ClosedRootsStatus::Present`, 0 iframes): **2 CDP
+///   commands (`<= 3`)** (`DOM.getDocument` + `Runtime.callFunctionOn`), no
+///   double-sync and no `Page.getFrameTree`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies guard::count, guard::ask(IsHidden), and guard::wait command budgets on both normal and closed-root documents"
+)]
+fn guard_count_ask_and_wait_meet_c2_command_budgets_on_normal_and_closed_root_docs() {
+    use goodfetch_protocol::page::waits::{Count, ElementState};
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-1".to_owned());
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let parts = page_owner_tests::parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+        let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session_tasks, session_tasks.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            CallError::new(
+                &CLOSED,
+                "the page is closed",
+                &json!({ "page_id": page_id }),
+            ),
+            &Metrics::default(),
+        );
+
+        let mut next_ctx = 0i64;
+        let mut closed_roots: Vec<i64> = Vec::new();
+        let mut commands: Vec<String> = Vec::new();
+
+        macro_rules! run_op {
+            ($fut:expr, $reply_val:expr) => {{
+                let fut = $fut;
+                tokio::pin!(fut);
+                let reply_val: Value = $reply_val;
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut fut => break res,
+                        () = &mut engine => panic!("engine ended early"),
+                        () = &mut connection => panic!("connection ended early"),
+                        command = played.command() => {
+                            let method = command["method"].as_str().unwrap_or_default().to_owned();
+                            commands.push(method.clone());
+                            let response = match method.as_str() {
+                                "Page.createIsolatedWorld" => {
+                                    next_ctx += 1;
+                                    replay::answer(&command, json!({ "executionContextId": next_ctx }))
+                                }
+                                "Runtime.evaluate" => replay::answer(
+                                    &command,
+                                    json!({ "result": { "type": "object", "objectId": format!("guard-{next_ctx}") } }),
+                                ),
+                                "DOM.getDocument" => {
+                                    let children: Vec<Value> = closed_roots
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, &bid)| {
+                                            let base = 10 + i64::try_from(i).unwrap_or(0) * 2;
+                                            json!({
+                                                "nodeId": base,
+                                                "backendNodeId": base,
+                                                "nodeType": 1,
+                                                "nodeName": "DIV",
+                                                "localName": "div",
+                                                "nodeValue": "",
+                                                "shadowRoots": [{
+                                                    "nodeId": base + 1,
+                                                    "backendNodeId": bid,
+                                                    "nodeType": 11,
+                                                    "nodeName": "#document-fragment",
+                                                    "localName": "",
+                                                    "nodeValue": "",
+                                                    "shadowRootType": "closed",
+                                                }]
+                                            })
+                                        })
+                                        .collect();
+                                    replay::answer(&command, json!({
+                                        "root": {
+                                            "nodeId": 1,
+                                            "backendNodeId": 1,
+                                            "nodeType": 9,
+                                            "nodeName": "#document",
+                                            "localName": "",
+                                            "nodeValue": "",
+                                            "children": children,
+                                        }
+                                    }))
+                                }
+                                "DOM.resolveNode" => {
+                                    let bid = command["params"]["backendNodeId"].as_i64().unwrap_or(0);
+                                    replay::answer(&command, json!({
+                                        "object": { "type": "object", "objectId": format!("closed-{bid}") }
+                                    }))
+                                }
+                                "Runtime.callFunctionOn" => {
+                                    let is_register = command["params"]["functionDeclaration"]
+                                        .as_str()
+                                        .is_some_and(|s| s.contains("goodfetch.guard.closedRoots"));
+                                    if is_register {
+                                        replay::answer(&command, json!({ "result": { "type": "undefined" } }))
+                                    } else {
+                                        replay::answer(&command, json!({
+                                            "result": { "type": "object", "value": reply_val }
+                                        }))
+                                    }
+                                }
+                                _ => replay::answer(&command, json!({})),
+                            };
+                            played.send(&[response]).await;
+                        }
+                    }
+                }
+            }};
+        }
+
+        let missing = crate::locator::LocatorRef {
+            selector: "#missing",
+            by: None,
+            steps: &[],
+        };
+        let test_id = goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE;
+
+        // Warm normal document (caches ClosedRootsStatus::None + ChildFramesStatus::None).
+        let warmed = run_op!(
+            super::count(&driver, &owner, "locator.count", missing, test_id),
+            json!({ "state": "count", "count": 0 })
+        )
+        .expect("warmup count");
+        assert_eq!(warmed, 0);
+
+        // 1. Normal document steady-state reads must each be 1 CDP command.
+        let before = commands.len();
+        let n = run_op!(
+            super::count(&driver, &owner, "locator.count", missing, test_id),
+            json!({ "state": "count", "count": 0 })
+        )
+        .expect("normal 0-match count");
+        assert_eq!(n, 0);
+        assert_eq!(
+            &commands[before..],
+            ["Runtime.callFunctionOn"],
+            "normal doc 0-match guard::count must send 1 CDP command"
+        );
+
+        let before = commands.len();
+        let hidden = run_op!(
+            super::ask(
+                &driver,
+                &owner,
+                "locator.is_hidden",
+                missing,
+                test_id,
+                Form::Rust,
+                super::Question::IsHidden,
+            ),
+            json!({ "state": "answer", "value": true })
+        )
+        .expect("normal is_hidden");
+        assert!(hidden);
+        assert_eq!(
+            &commands[before..],
+            ["Runtime.callFunctionOn"],
+            "normal doc guard::ask(IsHidden) must send 1 CDP command"
+        );
+
+        for (op, awaited, reply) in [
+            (
+                "locator.wait_for",
+                super::Awaited::State(ElementState::Hidden),
+                json!({ "state": "ready" }),
+            ),
+            (
+                "locator.wait_for",
+                super::Awaited::State(ElementState::Detached),
+                json!({ "state": "ready" }),
+            ),
+            (
+                "locator.wait_for_count",
+                super::Awaited::Count(Count {
+                    min: Some(0),
+                    max: Some(0),
+                }),
+                json!({ "state": "ready", "count": 0 }),
+            ),
+        ] {
+            let before = commands.len();
+            let _ = run_op!(
+                super::wait(
+                    &driver,
+                    super::Wait {
+                        operation: op,
+                        locator: missing,
+                        awaited,
+                        window: None,
+                        form: Form::Rust,
+                        owner: &owner,
+                        test_id_attribute: test_id,
+                    },
+                    &clock,
+                ),
+                reply
+            )
+            .expect("normal wait ready");
+            assert_eq!(
+                &commands[before..],
+                ["Runtime.callFunctionOn"],
+                "normal doc {op} when ready must send 1 CDP command"
+            );
+        }
+
+        // 2. Navigate to a document holding closed author shadow roots.
+        closed_roots = vec![100, 101];
+        let mut nav_sub = driver.events();
+        played
+            .send(&[json!({
+                "method": "Page.frameNavigated",
+                "sessionId": replay::SESSION,
+                "params": {
+                    "frame": {
+                        "id": replay::FRAME,
+                        "loaderId": "loader-2",
+                        "url": "https://closed.test/",
+                        "domainAndRegistry": "closed.test",
+                        "securityOrigin": "https://closed.test",
+                        "mimeType": "text/html",
+                        "adFrameStatus": { "adFrameType": "none" },
+                        "secureContextType": "Secure",
+                        "crossOriginIsolatedContextType": "NotIsolated",
+                        "gatedAPIFeatures": [],
+                    },
+                    "type": "Navigation"
+                }
+            })])
+            .await;
+        let _ = run_op!(nav_sub.next(), json!({}));
+
+        // Warm closed-root document (registers roots 100, 101 once).
+        let _ = run_op!(
+            super::count(&driver, &owner, "locator.count", missing, test_id),
+            json!({ "state": "count", "count": 0 })
+        )
+        .expect("closed-root warmup count");
+
+        // Steady-state closed-root reads must send <= 3 commands (exactly 2).
+        let before = commands.len();
+        let n = run_op!(
+            super::count(&driver, &owner, "locator.count", missing, test_id),
+            json!({ "state": "count", "count": 0 })
+        )
+        .expect("closed-root 0-match count");
+        assert_eq!(n, 0);
+        assert_eq!(
+            &commands[before..],
+            ["DOM.getDocument", "Runtime.callFunctionOn"],
+            "closed-root 0-match guard::count must not double-sync (<= 3 cmds)"
+        );
+
+        let before = commands.len();
+        let hidden = run_op!(
+            super::ask(
+                &driver,
+                &owner,
+                "locator.is_hidden",
+                missing,
+                test_id,
+                Form::Rust,
+                super::Question::IsHidden,
+            ),
+            json!({ "state": "answer", "value": true })
+        )
+        .expect("closed-root is_hidden");
+        assert!(hidden);
+        assert_eq!(
+            &commands[before..],
+            ["DOM.getDocument", "Runtime.callFunctionOn"],
+            "closed-root guard::ask(IsHidden) must not double-sync (<= 3 cmds)"
+        );
+
+        for (op, awaited, reply) in [
+            (
+                "locator.wait_for",
+                super::Awaited::State(ElementState::Hidden),
+                json!({ "state": "ready" }),
+            ),
+            (
+                "locator.wait_for",
+                super::Awaited::State(ElementState::Detached),
+                json!({ "state": "ready" }),
+            ),
+            (
+                "locator.wait_for_count",
+                super::Awaited::Count(Count {
+                    min: Some(0),
+                    max: Some(0),
+                }),
+                json!({ "state": "ready", "count": 0 }),
+            ),
+        ] {
+            let before = commands.len();
+            let _ = run_op!(
+                super::wait(
+                    &driver,
+                    super::Wait {
+                        operation: op,
+                        locator: missing,
+                        awaited,
+                        window: None,
+                        form: Form::Rust,
+                        owner: &owner,
+                        test_id_attribute: test_id,
+                    },
+                    &clock,
+                ),
+                reply
+            )
+            .expect("closed-root wait ready");
+            assert_eq!(
+                &commands[before..],
+                ["DOM.getDocument", "Runtime.callFunctionOn"],
+                "closed-root {op} when ready must stay <= 3 CDP commands"
+            );
+        }
+
+        drop(nav_sub);
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}

@@ -4,17 +4,21 @@
 //! target, and releases — always releasing the button if anything fails in
 //! between.
 
+use std::time::Duration;
+
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::page::Locator;
 
-use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
-use super::{
-    Acted, ActionBudget, Asked, CheckOutcome, Landed, Request, SLICE, at_deadline, check_once,
-    deadline_error, landed, lift_hiding, lift_hiding_for, mismatched, settled,
+use super::check::{
+    self, CALL_CHECK, CheckExtras, DRAG_SOURCE_EVENTS, GUARD_BUNDLE, GuardReply, Seen, Step, Target,
 };
-use crate::cdp::CdpPage;
+use super::{
+    Acted, ActionBudget, Asked, CheckOutcome, Landed, Request, at_deadline, check_once,
+    check_slice, deadline_error, landed, lift_hiding, lift_hiding_for, mismatched, settled,
+};
 use crate::cdp::driver::PageDriver;
+use crate::cdp::{CdpPage, ClosedRootsSync};
 use crate::errors::Call;
 use crate::locator::{self, LocatorRef};
 use crate::page_reads::Turn;
@@ -47,6 +51,8 @@ pub(super) async fn run(
     // Phase 1: wait for source to be ready and press left button down on it.
     let mut last_source = Seen::waiting(Step::Attached, "the drag source was not checked yet");
     let mut answered_source = false;
+    let mut probed_source = false;
+    let source_sync_closed = !locator::is_pure_xpath(request.locator);
     let (sx, sy) = loop {
         if budget
             .run_before_deadline(turn.lend_pointer())
@@ -59,7 +65,20 @@ pub(super) async fn run(
         if remaining.is_zero() {
             return Err(deadline_error(request, last_source, budget.spent()));
         }
-        let slice = remaining.min(SLICE);
+        let sync = if source_sync_closed && let Ok(main_ctx) = turn.main_guard_world().await {
+            cdp.sync_main_closed_shadow_roots(main_ctx, false).await
+        } else {
+            ClosedRootsSync::SkippedNone
+        };
+        let slice = check_slice(
+            remaining,
+            !probed_source && source_sync_closed && !sync.probed(),
+        );
+        let source_extras = CheckExtras {
+            force: request.force,
+            events: &DRAG_SOURCE_EVENTS,
+            ..CheckExtras::default()
+        };
         let argument = check::argument(
             Target::Locator(
                 request.locator.selector,
@@ -70,13 +89,9 @@ pub(super) async fn run(
             slice,
             false,
             request.test_id_attribute,
-            CheckExtras {
-                force: request.force,
-                events: &DRAG_SOURCE_EVENTS,
-                ..CheckExtras::default()
-            },
+            source_extras,
         );
-        let seen = match check_once(
+        let reply = match check_once(
             &mut turn,
             &argument,
             budget,
@@ -85,12 +100,54 @@ pub(super) async fn run(
         )
         .await?
         {
-            CheckOutcome::Seen(seen) => seen,
+            CheckOutcome::Seen(reply) => reply,
             CheckOutcome::WorldGone => continue,
             CheckOutcome::TimedOut => {
                 return Err(deadline_error(request, last_source, budget.spent()));
             }
         };
+        let mut seen = reply.seen;
+        let missing = matches!(
+            seen,
+            Seen::Waiting {
+                step: Step::Attached,
+                ..
+            }
+        );
+        if source_sync_closed && !sync.probed() && (missing || reply.dom_mutated) {
+            if missing {
+                probed_source = true;
+            }
+            if let Ok(main_ctx) = turn.main_guard_world().await
+                && let Some(forced) = budget
+                    .run_before_deadline(cdp.sync_main_closed_shadow_roots(main_ctx, true))
+                    .await
+                && forced.is_present()
+            {
+                let probe_arg = check::argument(
+                    Target::Locator(
+                        request.locator.selector,
+                        request.locator.by,
+                        request.locator.steps,
+                    ),
+                    "drag_source",
+                    Duration::ZERO,
+                    false,
+                    request.test_id_attribute,
+                    source_extras,
+                );
+                if let Some(Ok(Some(rechecked))) = budget
+                    .run_before_deadline(turn.check::<_, GuardReply>(
+                        &GUARD_BUNDLE,
+                        CALL_CHECK,
+                        &probe_arg,
+                    ))
+                    .await
+                {
+                    seen = rechecked.seen;
+                }
+            }
+        }
         match seen {
             Seen::Armed { x, y, forced, .. } => {
                 request.sent.mark(request.operation).await?;
@@ -142,24 +199,35 @@ pub(super) async fn run(
     let target_result = async {
         let mut last_target = Seen::waiting(Step::Attached, "the drag target was not checked yet");
         let mut answered_target = false;
+        let mut probed_target = false;
+        let target_sync_closed = !locator::is_pure_xpath(target_ref);
         let (tx, ty) = loop {
             let remaining = budget.remaining();
             if remaining.is_zero() {
                 return Err(target_deadline(request, target_ref, last_target, budget));
             }
-            let slice = remaining.min(SLICE);
+            let sync = if target_sync_closed && let Ok(main_ctx) = turn.main_guard_world().await {
+                cdp.sync_main_closed_shadow_roots(main_ctx, false).await
+            } else {
+                ClosedRootsSync::SkippedNone
+            };
+            let slice = check_slice(
+                remaining,
+                !probed_target && target_sync_closed && !sync.probed(),
+            );
+            let target_extras = CheckExtras {
+                force: request.force,
+                ..CheckExtras::default()
+            };
             let argument = check::argument(
                 Target::Locator(target_ref.selector, target_ref.by, target_ref.steps),
                 "drag_target",
                 slice,
                 false,
                 request.test_id_attribute,
-                CheckExtras {
-                    force: request.force,
-                    ..CheckExtras::default()
-                },
+                target_extras,
             );
-            let seen = match check_once(
+            let reply = match check_once(
                 &mut turn,
                 &argument,
                 budget,
@@ -168,12 +236,50 @@ pub(super) async fn run(
             )
             .await?
             {
-                CheckOutcome::Seen(seen) => seen,
+                CheckOutcome::Seen(reply) => reply,
                 CheckOutcome::WorldGone => continue,
                 CheckOutcome::TimedOut => {
                     return Err(target_deadline(request, target_ref, last_target, budget));
                 }
             };
+            let mut seen = reply.seen;
+            let missing = matches!(
+                seen,
+                Seen::Waiting {
+                    step: Step::Attached,
+                    ..
+                }
+            );
+            if target_sync_closed && !sync.probed() && (missing || reply.dom_mutated) {
+                if missing {
+                    probed_target = true;
+                }
+                if let Ok(main_ctx) = turn.main_guard_world().await
+                    && let Some(forced) = budget
+                        .run_before_deadline(cdp.sync_main_closed_shadow_roots(main_ctx, true))
+                        .await
+                    && forced.is_present()
+                {
+                    let probe_arg = check::argument(
+                        Target::Locator(target_ref.selector, target_ref.by, target_ref.steps),
+                        "drag_target",
+                        Duration::ZERO,
+                        false,
+                        request.test_id_attribute,
+                        target_extras,
+                    );
+                    if let Some(Ok(Some(rechecked))) = budget
+                        .run_before_deadline(turn.check::<_, GuardReply>(
+                            &GUARD_BUNDLE,
+                            CALL_CHECK,
+                            &probe_arg,
+                        ))
+                        .await
+                    {
+                        seen = rechecked.seen;
+                    }
+                }
+            }
             match seen {
                 Seen::Armed { x, y, .. } => break (x, y),
                 Seen::Invalid { selector, message } => {

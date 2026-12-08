@@ -19,14 +19,17 @@ use goodfetch_protocol::page::waits::{
     WaitForLoadStateParams, WaitForUrlParams,
 };
 use goodfetch_protocol::page::{Locator, PageId};
+use serde_json::{Value, json};
 
 use super::{Pages, in_call, pattern_of};
 use crate::cdp::CdpPage;
 use crate::guard::{self, Awaited, Wait, Waited, Window};
 use crate::locator::LocatorRef;
 use crate::page_events::WaitDeadline;
-use crate::page_functions::{self, Injection, Matches};
-use crate::sessions::PageEvent;
+use crate::page_functions::{self, Injection, Matches, Returned};
+use crate::page_reads::{ClosedRootSync, MainEvalAll, Reads};
+use crate::sessions::{OpenPage, PageEvent};
+use crate::sync::Mutex;
 
 /// How long `page.wait_for_function` leaves between two checks when the
 /// call names no interval: about one frame's.
@@ -216,6 +219,7 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                     let wait = FunctionWait {
                         page_id: &params.page_id,
                         prepared: &prepared,
+                        locator: None,
                         polling_interval: params.polling_interval,
                         timeout: params.timeout,
                         by: (Injection::WaitForFunction, PAGE_WAIT_FOR_FUNCTION.name),
@@ -233,16 +237,23 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                     async move {
                         let world = params.world.unwrap_or_default();
                         let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
+                        let locator_ref = LocatorRef::of(&params.locator);
                         let prepared = page_functions::prepare_on_locator(
                             &params.function,
                             params.arg.as_ref(),
-                            (LocatorRef::of(&params.locator), Matches::One),
+                            (locator_ref, Matches::One),
                             &test_id_attribute,
                             world,
                         )?;
                         let wait = FunctionWait {
                             page_id: &params.locator.page_id,
                             prepared: &prepared,
+                            locator: Some(LocatorWait {
+                                locator: locator_ref,
+                                function: &params.function,
+                                arg: params.arg.as_ref(),
+                                test_id_attribute: &test_id_attribute,
+                            }),
                             polling_interval: params.polling_interval,
                             timeout: params.timeout,
                             by: (
@@ -257,12 +268,23 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
         ))
 }
 
+/// Locator context carried for `locator.wait_for_function` so main-world waits
+/// bridge closed shadow roots through the guard's isolated world and pure XPath
+/// locators skip closed-root probing (ADR 0121).
+struct LocatorWait<'a> {
+    locator: LocatorRef<'a>,
+    function: &'a str,
+    arg: Option<&'a Value>,
+    test_id_attribute: &'a str,
+}
+
 /// A function wait: its page, its page function's call as
 /// `page_functions` built it, its interval and its deadline, as
 /// its call gave them, and the operation it is with its Provenance mark.
 struct FunctionWait<'a> {
     page_id: &'a PageId,
     prepared: &'a page_functions::Prepared,
+    locator: Option<LocatorWait<'a>>,
     polling_interval: Option<u64>,
     #[expect(
         clippy::option_option,
@@ -270,6 +292,88 @@ struct FunctionWait<'a> {
     )]
     timeout: Option<Option<u64>>,
     by: (Injection, &'static str),
+}
+
+fn is_missing_target(returned: &Returned) -> bool {
+    matches!(returned, Returned::Walked(Value::Object(map)) if map.contains_key("missing"))
+}
+
+/// Evaluates one poll step of `wait_for_function`, bridging closed shadow roots
+/// through the guard world when waiting on a non-XPath locator in `World::Main`
+/// and reprobing after an initial miss when closed roots were cached `None`.
+async fn eval_wait_function_step(
+    page: &OpenPage,
+    cdp: &CdpPage,
+    reads: &Reads,
+    wait: &FunctionWait<'_>,
+    sync_closed: bool,
+    reprobe_closed: &Mutex<bool>,
+) -> Result<Returned, CallError> {
+    let operation = wait.by.1;
+    if wait.prepared.world() == World::Main && sync_closed {
+        let loc = wait
+            .locator
+            .as_ref()
+            .expect("invariant: sync_closed implies locator wait");
+        let force = *reprobe_closed.lock();
+        let eval_single = || async {
+            let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
+                &page.driver,
+                reads,
+                operation,
+                loc.locator,
+                loc.test_id_attribute,
+            ))
+            .await?
+            else {
+                return Ok(Returned::Walked(json!({ "missing": 0 })));
+            };
+            Box::pin(reads.evaluate_captured_single_main(
+                &captured,
+                MainEvalAll {
+                    get_item_call: guard::CALL_GET_EVAL_ITEM,
+                    drop_call: guard::CALL_DROP_EVAL_TARGET,
+                    function: loc.function,
+                    arg: loc.arg,
+                    operation,
+                    scroll_collect: false,
+                },
+            ))
+            .await
+        };
+        if cdp.probe_main_closed_shadow_roots(force).await {
+            return eval_single().await;
+        }
+        let returned = reads.evaluate(wait.prepared, operation).await?;
+        if is_missing_target(&returned) {
+            *reprobe_closed.lock() = true;
+            if !force && cdp.probe_main_closed_shadow_roots(true).await {
+                return eval_single().await;
+            }
+        }
+        return Ok(returned);
+    }
+    if wait.prepared.world() == World::Isolated && sync_closed {
+        let force = *reprobe_closed.lock();
+        let sync_mode = if force {
+            ClosedRootSync::Force
+        } else {
+            ClosedRootSync::Cached
+        };
+        let returned = reads
+            .evaluate_with_closed_roots(wait.prepared, operation, sync_mode)
+            .await?;
+        if is_missing_target(&returned) {
+            *reprobe_closed.lock() = true;
+            if !force && cdp.main_closed_roots_cached_none() {
+                return reads
+                    .evaluate_with_closed_roots(wait.prepared, operation, ClosedRootSync::Force)
+                    .await;
+            }
+        }
+        return Ok(returned);
+    }
+    reads.evaluate(wait.prepared, operation).await
 }
 
 /// `count`, or `invalid_params` when its least is above its most.
@@ -350,9 +454,24 @@ impl Pages {
         }
         page.life
             .call(PageEvent::read(context.surface().acts_for_model()), async {
-                let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
+                let cdp = CdpPage::of(&page.driver);
+                let reads = page.owner.reads(cdp.clone()).await?;
+                let sync_closed = wait
+                    .locator
+                    .as_ref()
+                    .is_some_and(|loc| !crate::locator::is_pure_xpath(loc.locator));
+                let reprobe_closed = Mutex::new(false);
                 let truthy = Box::pin(page_functions::until_truthy(
-                    || reads.evaluate(wait.prepared, operation),
+                    || {
+                        eval_wait_function_step(
+                            &page,
+                            &cdp,
+                            &reads,
+                            &wait,
+                            sync_closed,
+                            &reprobe_closed,
+                        )
+                    },
                     operation,
                     (interval, deadline.clock()),
                     form,
@@ -398,7 +517,7 @@ impl Pages {
         page.life
             .call(
                 PageEvent::read(context.surface().acts_for_model()),
-                guard::wait(&page.driver, wait, &page.clock),
+                Box::pin(guard::wait(&page.driver, wait, &page.clock)),
             )
             .await
     }

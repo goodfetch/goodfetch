@@ -55,6 +55,10 @@ struct FakeBrowser {
     runtime_enabled: bool,
     next_call_result: Option<Value>,
     rendered_html: Option<(String, String)>,
+    commands: Vec<String>,
+    closed_shadow_root_ids: Vec<i64>,
+    resolved_nodes: Vec<i64>,
+    released_object_groups: Vec<String>,
 }
 
 impl FakeBrowser {
@@ -75,6 +79,7 @@ impl FakeBrowser {
     )]
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
+        self.commands.push(method.to_owned());
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
         match method {
             "Runtime.enable" => {
@@ -190,21 +195,76 @@ impl FakeBrowser {
                     .rendered_html
                     .as_ref()
                     .map_or("https://example.test/", |(url, _)| url.as_str());
+                let mut root = json!({
+                    "nodeId": 1,
+                    "backendNodeId": 1,
+                    "nodeType": 9,
+                    "nodeName": "#document",
+                    "localName": "",
+                    "nodeValue": "",
+                    "documentURL": url,
+                    "baseURL": url,
+                });
+                if !self.closed_shadow_root_ids.is_empty() {
+                    let mut children = vec![json!({
+                        "nodeId": 2,
+                        "backendNodeId": 2,
+                        "nodeType": 1,
+                        "nodeName": "INPUT",
+                        "localName": "input",
+                        "nodeValue": "",
+                        "shadowRoots": [{
+                            "nodeId": 3,
+                            "backendNodeId": 999,
+                            "nodeType": 11,
+                            "nodeName": "#document-fragment",
+                            "localName": "",
+                            "nodeValue": "",
+                            "shadowRootType": "user-agent",
+                        }],
+                    })];
+                    for (idx, &backend_id) in self.closed_shadow_root_ids.iter().enumerate() {
+                        let base = 10 + i64::try_from(idx).unwrap_or(0) * 2;
+                        children.push(json!({
+                            "nodeId": base,
+                            "backendNodeId": base,
+                            "nodeType": 1,
+                            "nodeName": "DIV",
+                            "localName": "div",
+                            "nodeValue": "",
+                            "shadowRoots": [{
+                                "nodeId": base + 1,
+                                "backendNodeId": backend_id,
+                                "nodeType": 11,
+                                "nodeName": "#document-fragment",
+                                "localName": "",
+                                "nodeValue": "",
+                                "shadowRootType": "closed",
+                            }],
+                        }));
+                    }
+                    root["children"] = Value::Array(children);
+                }
+                replay::answer(command, json!({ "root": root }))
+            }
+            "DOM.resolveNode" => {
+                let backend_id = command["params"]["backendNodeId"].as_i64().unwrap_or(0);
+                self.resolved_nodes.push(backend_id);
                 replay::answer(
                     command,
                     json!({
-                        "root": {
-                            "nodeId": 1,
-                            "backendNodeId": 1,
-                            "nodeType": 9,
-                            "nodeName": "#document",
-                            "localName": "",
-                            "nodeValue": "",
-                            "documentURL": url,
-                            "baseURL": url,
+                        "object": {
+                            "type": "object",
+                            "objectId": format!("closed-root-{backend_id}")
                         }
                     }),
                 )
+            }
+            "Runtime.releaseObjectGroup" => {
+                if let Some(group) = command["params"]["objectGroup"].as_str() {
+                    self.released_object_groups.push(group.to_owned());
+                }
+                replay::answer(command, json!({}))
             }
             "DOM.getOuterHTML" => {
                 let html = self
@@ -1571,12 +1631,12 @@ fn turn_focus_child_frame_routes_follow_ups_and_check_resets_to_main_frame() {
         let child_typed: Option<i64> = drive(
             &mut played,
             &mut connection,
-            turn.call_typed(FN_UNIT, &()),
+            turn.call_if_readable(FN_UNIT, &()),
             &mut browser,
         )
         .await
         .ok()
-        .expect("call_typed in child");
+        .expect("call_if_readable in child");
         assert_eq!(
             (child_guard, child_no_args, child_typed),
             (
@@ -1600,12 +1660,12 @@ fn turn_focus_child_frame_routes_follow_ups_and_check_resets_to_main_frame() {
         let after_check_typed: Option<i64> = drive(
             &mut played,
             &mut connection,
-            turn.call_typed(FN_UNIT, &()),
+            turn.call_if_readable(FN_UNIT, &()),
             &mut browser,
         )
         .await
         .ok()
-        .expect("call_typed in main");
+        .expect("call_if_readable in main");
         assert_eq!(
             (main_check, after_check_typed),
             (Some(ContextReply { value: 1 }), Some(1))
@@ -1628,6 +1688,414 @@ fn turn_focus_child_frame_routes_follow_ups_and_check_resets_to_main_frame() {
         );
 
         drop((turn, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Shared paths C2 budget proof (ADR 0140, `#3286`):
+/// - On a document with no closed shadow roots, once probed, each subsequent
+///   read sends 1 CDP command (`C2.commands == 1`) with 0 `DOM.getDocument`,
+///   0 `DOM.resolveNode`, and 0 extra world creations (`C2.world_creations == 0`).
+/// - On a document holding closed author shadow roots, user-agent roots are
+///   skipped, closed author roots are registered once per world, and each
+///   subsequent read sends <= 3 CDP commands (`C2.closed_root_commands <= 3`,
+///   specifically 2: `DOM.getDocument` + `Runtime.callFunctionOn`) with 0
+///   redundant `DOM.resolveNode` calls and 0 extra world creations.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies normal and closed-root document C2 command and world budgets across guard and page-function worlds in one session"
+)]
+fn closed_shadow_root_reads_meet_c2_command_and_world_budgets() {
+    #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
+    struct GuardReply {
+        value: i64,
+    }
+
+    const BUNDLE: &str = "(() => ({}))()";
+    const FN_ARG: &str = "function(a){return a}";
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let mut events = driver.events();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // 1. Normal document (no closed shadow roots): warm guard world & probe once.
+        let (guard_ctx, _) = drive(
+            &mut played,
+            &mut connection,
+            reads.ensure_main_guard_bundle(BUNDLE, "locator.count"),
+            &mut browser,
+        )
+        .await
+        .expect("ensure guard bundle")
+        .expect("guard bundle present");
+        let has_closed = drive(
+            &mut played,
+            &mut connection,
+            cdp.sync_main_closed_shadow_roots(guard_ctx, false),
+            &mut browser,
+        )
+        .await;
+        assert!(
+            !has_closed.is_present(),
+            "normal document has no closed shadow roots"
+        );
+
+        // Subsequent guard reads in the normal document take 1 CDP command each.
+        for _ in 0..3 {
+            let before = browser.commands.len();
+            let synced = drive(
+                &mut played,
+                &mut connection,
+                cdp.sync_main_closed_shadow_roots(guard_ctx, false),
+                &mut browser,
+            )
+            .await;
+            assert!(!synced.is_present());
+            assert!(!synced.probed());
+            let reply: Option<GuardReply> = drive(
+                &mut played,
+                &mut connection,
+                reads.call_guard(BUNDLE, FN_ARG, &(), "locator.count"),
+                &mut browser,
+            )
+            .await
+            .expect("normal guard read succeeds");
+            assert_eq!(reply, Some(GuardReply { value: guard_ctx }));
+            let sent = &browser.commands[before..];
+            assert_eq!(
+                sent,
+                ["Runtime.callFunctionOn"],
+                "normal document read must stay at C2.commands == 1: {sent:?}"
+            );
+        }
+
+        // Subsequent isolated page-function reads in the normal document also take 1 CDP command.
+        let isolated = page_functions::prepare("() => 1", None, World::Isolated);
+        browser.next_call_result = Some(json!({
+            "result": { "type": "object", "value": { "kind": "value", "value": 1 } }
+        }));
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate_with_closed_roots(
+                &isolated,
+                "locator.evaluate_all",
+                super::ClosedRootSync::Cached,
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("warm isolated page-function world");
+        for _ in 0..2 {
+            let before = browser.commands.len();
+            browser.next_call_result = Some(json!({
+                "result": { "type": "object", "value": { "kind": "value", "value": 1 } }
+            }));
+            let returned = drive(
+                &mut played,
+                &mut connection,
+                reads.evaluate_with_closed_roots(
+                    &isolated,
+                    "locator.evaluate_all",
+                    super::ClosedRootSync::Cached,
+                ),
+                &mut browser,
+            )
+            .await
+            .expect("normal isolated read succeeds");
+            assert!(
+                matches!(returned, Returned::Walked(v) if v == json!({ "kind": "value", "value": 1 }))
+            );
+            let sent = &browser.commands[before..];
+            assert_eq!(
+                sent,
+                ["Runtime.callFunctionOn"],
+                "normal document isolated read must stay at C2.commands == 1: {sent:?}"
+            );
+        }
+        assert_eq!(browser.resolved_nodes, [] as [i64; 0]);
+        assert_eq!(driver.work().read(Row::PageReadWorldCreations), 0);
+
+        // 2. Navigate to a document holding 2 closed author shadow roots + 1 user-agent root.
+        browser.closed_shadow_root_ids = vec![100, 101];
+        played
+            .send(&[frame_navigated(
+                replay::SESSION,
+                replay::FRAME,
+                "https://closed.test/doc",
+            )])
+            .await;
+        let received = drive(&mut played, &mut connection, events.next(), &mut browser).await;
+        assert!(received.is_some(), "Page.frameNavigated delivered");
+
+        let (closed_guard_ctx, _) = drive(
+            &mut played,
+            &mut connection,
+            reads.ensure_main_guard_bundle(BUNDLE, "locator.count"),
+            &mut browser,
+        )
+        .await
+        .expect("ensure guard bundle after navigation")
+        .expect("guard bundle present");
+        assert_ne!(closed_guard_ctx, guard_ctx);
+
+        // First sync discovers & resolves only the 2 closed author roots (skipping user-agent 999).
+        let has_closed = drive(
+            &mut played,
+            &mut connection,
+            cdp.sync_main_closed_shadow_roots(closed_guard_ctx, false),
+            &mut browser,
+        )
+        .await;
+        assert!(
+            has_closed.is_present(),
+            "closed-root document must report present"
+        );
+        assert_eq!(
+            browser.resolved_nodes,
+            vec![100, 101],
+            "must resolve only closed author roots and skip user-agent root 999"
+        );
+
+        // Subsequent guard reads in the closed-root document stay within C2.closed_root_commands <= 3.
+        for _ in 0..3 {
+            let before = browser.commands.len();
+            let resolved_before = browser.resolved_nodes.len();
+            let synced = drive(
+                &mut played,
+                &mut connection,
+                cdp.sync_main_closed_shadow_roots(closed_guard_ctx, false),
+                &mut browser,
+            )
+            .await;
+            assert!(synced.is_present());
+            let reply: Option<GuardReply> = drive(
+                &mut played,
+                &mut connection,
+                reads.call_guard(BUNDLE, FN_ARG, &(), "locator.count"),
+                &mut browser,
+            )
+            .await
+            .expect("closed-root guard read succeeds");
+            assert_eq!(reply, Some(GuardReply { value: closed_guard_ctx }));
+            let sent = &browser.commands[before..];
+            assert!(
+                sent.len() <= 3,
+                "closed-root read exceeded C2.closed_root_commands cap (3): {sent:?}"
+            );
+            assert_eq!(sent, ["DOM.getDocument", "Runtime.callFunctionOn"]);
+            assert_eq!(
+                browser.resolved_nodes.len(),
+                resolved_before,
+                "already-registered closed roots must not be re-resolved"
+            );
+        }
+
+        // Warm isolated page-function world on closed-root doc, then verify subsequent reads <= 3 cmds.
+        browser.next_call_result = Some(json!({
+            "result": { "type": "object", "value": { "kind": "value", "value": 2 } }
+        }));
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate_with_closed_roots(
+                &isolated,
+                "locator.evaluate_all",
+                super::ClosedRootSync::Cached,
+            ),
+            &mut browser,
+        )
+        .await
+        .expect("warm isolated page-function world on closed-root doc");
+        assert_eq!(
+            browser.resolved_nodes,
+            vec![100, 101, 100, 101],
+            "isolated page-function world resolves closed author roots once"
+        );
+        for _ in 0..2 {
+            let before = browser.commands.len();
+            let resolved_before = browser.resolved_nodes.len();
+            browser.next_call_result = Some(json!({
+                "result": { "type": "object", "value": { "kind": "value", "value": 2 } }
+            }));
+            let returned = drive(
+                &mut played,
+                &mut connection,
+                reads.evaluate_with_closed_roots(
+                    &isolated,
+                    "locator.evaluate_all",
+                    super::ClosedRootSync::Cached,
+                ),
+                &mut browser,
+            )
+            .await
+            .expect("closed-root isolated read succeeds");
+            assert!(
+                matches!(returned, Returned::Walked(v) if v == json!({ "kind": "value", "value": 2 }))
+            );
+            let sent = &browser.commands[before..];
+            assert!(
+                sent.len() <= 3,
+                "closed-root isolated read exceeded C2.closed_root_commands cap (3): {sent:?}"
+            );
+            assert_eq!(sent, ["DOM.getDocument", "Runtime.callFunctionOn"]);
+            assert_eq!(browser.resolved_nodes.len(), resolved_before);
+        }
+
+        assert_eq!(
+            driver.work().read(Row::PageReadWorldCreations),
+            0,
+            "C2.world_creations must remain 0"
+        );
+        assert!(!browser.runtime_enabled, "Runtime.enable must never be called");
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Verifies two M3 `#3286` review fixes:
+/// 1. `call_guard_with_bundle` returns the post-`ContextGone`-retry `(ctx, bundle)`
+///    rather than a stale pre-retry bundle handle.
+/// 2. `register_closed_shadow_roots` mints a distinct CDP `objectGroup` per call
+///    so concurrent `PageEvent::read` syncs cannot release each other's handles.
+#[test]
+fn guard_bundle_retry_and_unique_object_groups() {
+    #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
+    struct GuardReply {
+        value: i64,
+    }
+
+    const BUNDLE: &str = "(() => ({}))()";
+    const FN_ARG: &str = "function(a){return a}";
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // 1. `call_guard_with_bundle` returns the fresh bundle after ContextGone recovery.
+        let (ctx1, bundle1) = drive(
+            &mut played,
+            &mut connection,
+            reads.ensure_main_guard_bundle(BUNDLE, "locator.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("initial bundle")
+        .expect("bundle present");
+        browser.dropped_contexts.insert(ctx1);
+
+        let (reply, ctx2, bundle2) = drive(
+            &mut played,
+            &mut connection,
+            reads.call_guard_with_bundle::<_, GuardReply>(BUNDLE, FN_ARG, &(), "locator.evaluate"),
+            &mut browser,
+        )
+        .await
+        .expect("retry succeeds")
+        .expect("reply present");
+        assert_ne!(ctx2, ctx1, "must recreate guard context after ContextGone");
+        assert_ne!(
+            bundle2, bundle1,
+            "must return newly installed bundle handle, not stale pre-retry handle"
+        );
+        assert_eq!(reply, GuardReply { value: ctx2 });
+
+        // 2. Distinct object groups across closed-root registrations.
+        browser.closed_shadow_root_ids = vec![200];
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            cdp.sync_main_closed_shadow_roots(ctx2, true),
+            &mut browser,
+        )
+        .await;
+        browser.closed_shadow_root_ids = vec![200, 201];
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            cdp.sync_main_closed_shadow_roots(ctx2, true),
+            &mut browser,
+        )
+        .await;
+        assert_eq!(browser.released_object_groups.len(), 2);
+        assert_ne!(
+            browser.released_object_groups[0], browser.released_object_groups[1],
+            "each closed-root registration must mint a unique CDP objectGroup"
+        );
+
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Verifies `ensure_page_function_on` counts `Row::PageReadCommands`,
+/// `Row::PageReadDocumentWorlds`, and `Row::PageReadWorldCreations` (ADR 0140).
+#[test]
+fn ensure_page_function_on_counts_c2_world_and_command_rows() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        let call = crate::errors::Call::Action {
+            operation: "locator.evaluate",
+        };
+        let cmds_before = driver.work().read(Row::PageReadCommands);
+        let doc_worlds_before = driver.work().read(Row::PageReadDocumentWorlds);
+        let extra_creations_before = driver.work().read(Row::PageReadWorldCreations);
+
+        let (pf_ctx1, _) = drive(
+            &mut played,
+            &mut connection,
+            reads.ensure_page_function_on(None, replay::FRAME, &call),
+            &mut browser,
+        )
+        .await
+        .expect("first ensure_page_function_on")
+        .expect("page function world present");
+        assert_eq!(
+            driver.work().read(Row::PageReadCommands) - cmds_before,
+            2,
+            "first ensure_page_function_on must count world creation + walker install"
+        );
+        assert_eq!(
+            driver.work().read(Row::PageReadDocumentWorlds) - doc_worlds_before,
+            1
+        );
+        assert_eq!(
+            driver.work().read(Row::PageReadWorldCreations) - extra_creations_before,
+            0
+        );
+
+        // Dropping and recreating in the same document increments PageReadWorldCreations.
+        reads.forget_page_function_on(None, replay::FRAME, pf_ctx1);
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            reads.ensure_page_function_on(None, replay::FRAME, &call),
+            &mut browser,
+        )
+        .await
+        .expect("second ensure_page_function_on")
+        .expect("recreated world present");
+        assert_eq!(
+            driver.work().read(Row::PageReadWorldCreations) - extra_creations_before,
+            1,
+            "recreating page-function world in same document must increment PageReadWorldCreations"
+        );
+
+        drop((reads, cdp, driver, played));
         connection.await;
     });
 }

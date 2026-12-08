@@ -990,6 +990,19 @@ class AsyncLocator(AsyncLocatorMethods):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.drag_to", params))
 
+    async def evaluate(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
+        """Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.evaluate")
+        params = models.LocatorEvaluateParams(locator=self._host.id, function=function)
+        if not isinstance(arg, NotGiven):
+            params.arg = arg
+        if not isinstance(world, NotGiven):
+            params.world = None if world is None else models.World(world)
+        return result_of(models.Evaluated, await self._host.call("locator.evaluate", params)).value
+
     async def evaluate_all(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
 
@@ -2234,6 +2247,19 @@ class Locator(LocatorMethods):
         if not isinstance(force, NotGiven):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.drag_to", params))
+
+    def evaluate(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
+        """Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.evaluate")
+        params = models.LocatorEvaluateParams(locator=self._host.id, function=function)
+        if not isinstance(arg, NotGiven):
+            params.arg = arg
+        if not isinstance(world, NotGiven):
+            params.world = None if world is None else models.World(world)
+        return result_of(models.Evaluated, self._host.call("locator.evaluate", params)).value
 
     def evaluate_all(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.

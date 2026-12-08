@@ -579,7 +579,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 179] = [
+    const COLLIE: [&str; 180] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -663,6 +663,7 @@ mod tests {
         "session.pages",
         "page.close",
         "page.evaluate",
+        "locator.evaluate",
         "locator.evaluate_all",
         "locator.scroll_collect",
         "page.add_init_script",

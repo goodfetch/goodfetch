@@ -6459,6 +6459,17 @@
       ]
     },
     {
+      "id": "operation:locator.evaluate",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:locator.evaluate_all",
       "kind": "operation",
       "area": 5,

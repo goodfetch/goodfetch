@@ -204,6 +204,12 @@ async fn read(
                     .worlds
                     .frame_navigated(&session.0, &navigated.frame.id);
             }
+        } else if let Some(attached) = event.read::<page::FrameAttachedEvent>()
+            && let Some(session) = session_of(shared, &event)
+        {
+            shared
+                .worlds
+                .frame_attached(&session.0, &attached.parent_frame_id);
         } else if let Some(detached) = event.read::<page::FrameDetachedEvent>()
             && let Some(session) = session_of(shared, &event)
         {

@@ -86,6 +86,28 @@ pub fn is_xpath(selector: &str) -> bool {
     trimmed.starts_with("//") || trimmed.starts_with("..") || trimmed.starts_with("xpath=")
 }
 
+/// Whether `locator` and all nested sub-locators in its steps use only XPath
+/// (which never pierces open or closed shadow roots per ADR 0121).
+#[must_use]
+pub(crate) fn is_pure_xpath(locator: LocatorRef<'_>) -> bool {
+    if locator.by.is_some() || !is_xpath(locator.selector) {
+        return false;
+    }
+    locator.steps.iter().all(|step| match step {
+        LocatorStep::Filter { has, has_not, .. } => {
+            has.as_deref()
+                .is_none_or(|sub| is_pure_xpath(LocatorRef::of_query(sub)))
+                && has_not
+                    .as_deref()
+                    .is_none_or(|sub| is_pure_xpath(LocatorRef::of_query(sub)))
+        }
+        LocatorStep::And { locator: sub }
+        | LocatorStep::Or { locator: sub }
+        | LocatorStep::Locator { locator: sub } => is_pure_xpath(LocatorRef::of_query(sub)),
+        LocatorStep::First | LocatorStep::Last | LocatorStep::Nth { .. } => true,
+    })
+}
+
 /// `invalid_params` for an unparsed CSS selector, XPath expression, or invalid
 /// locator pattern.
 #[must_use]

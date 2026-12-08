@@ -1818,6 +1818,36 @@ impl Locator {
         )
     }
 
+    /// Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn evaluate(
+        &self,
+        function: impl Into<String>,
+    ) -> crate::Call<
+        Option<::serde_json::Value>,
+        ::goodfetch_protocol::page::functions::LocatorEvaluateParams,
+    > {
+        crate::markers::warn("locator.evaluate", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::functions::Evaluated,
+            ::goodfetch_protocol::page::functions::LocatorEvaluateParams,
+        > = self.host.call(
+            "locator.evaluate",
+            ::goodfetch_protocol::page::functions::LocatorEvaluateParams {
+                locator: self.host.id().clone(),
+                function: function.into(),
+                arg: None,
+                world: None,
+            },
+        );
+        call.map(|result| result.value)
+    }
+
     /// Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -2626,6 +2656,17 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::functions::EvaluateParams> {
 }
 
 impl<T> crate::Call<T, ::goodfetch_protocol::page::functions::LocatorEvaluateAllParams> {
+    /// Its one argument, JSON; absent for none.
+    pub fn arg(self, arg: ::serde_json::Value) -> Self {
+        self.edit(move |request| request.arg = Some(arg))
+    }
+    /// Where it runs; the main world when absent.
+    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
+        self.edit(move |request| request.world = Some(world))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::functions::LocatorEvaluateParams> {
     /// Its one argument, JSON; absent for none.
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
         self.edit(move |request| request.arg = Some(arg))

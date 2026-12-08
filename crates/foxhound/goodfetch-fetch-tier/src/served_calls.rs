@@ -51,7 +51,8 @@ use goodfetch_protocol::page::cdp_session::{
 use goodfetch_protocol::page::dialog::{DIALOG_ACCEPT, DIALOG_DISMISS, PAGE_ON_DIALOG};
 use goodfetch_protocol::page::events::{PAGE_ON, PAGE_WAIT_FOR_REQUEST_FINISHED, RESPONSE_BODY};
 use goodfetch_protocol::page::functions::{
-    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE,
+    LOCATOR_EVALUATE, LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT,
+    PAGE_EVALUATE,
 };
 use goodfetch_protocol::page::input::{
     PAGE_KEYBOARD_DOWN, PAGE_KEYBOARD_INSERT_TEXT, PAGE_KEYBOARD_PRESS, PAGE_KEYBOARD_TYPE,
@@ -86,7 +87,7 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 94] = [
+const ROWS: [(&Operation, Row); 95] = [
     (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
@@ -113,6 +114,7 @@ const ROWS: [(&Operation, Row); 94] = [
     (&ROUTE_FETCH, Row::NetworkWait),
     (&PAGE_EVALUATE, Row::Script),
     (&PAGE_WAIT_FOR_FUNCTION, Row::Script),
+    (&LOCATOR_EVALUATE, Row::Script),
     (&LOCATOR_EVALUATE_ALL, Row::Script),
     (&LOCATOR_WAIT_FOR_FUNCTION, Row::Script),
     (&PAGE_ADD_INIT_SCRIPT, Row::Script),

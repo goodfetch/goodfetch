@@ -77,6 +77,22 @@ pub(crate) enum ClosedRootsStatus {
     Present,
 }
 
+/// Whether a frame's current document is known to hold child frames
+/// (same-origin `<iframe>`s or OOPIFs). Populated on the document's first
+/// `DOM.getDocument` / `Page.getFrameTree` probe, flipped to `Present` on
+/// `Page.frameAttached`, and dropped on navigation/detach so zero-iframe
+/// documents skip redundant `Page.getFrameTree` round trips (ADR 0140).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ChildFramesStatus {
+    /// Not probed yet in this document.
+    #[default]
+    Unknown,
+    /// Probed in this document and found zero child frames.
+    None,
+    /// Probed or observed via `Page.frameAttached` to hold child frames.
+    Present,
+}
+
 /// Which isolated world of a frame holds a registered closed-shadow-root
 /// `WeakMap`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +110,8 @@ struct FrameWorld {
     generation: WorldGeneration,
     /// Whether this document is known to hold closed author shadow roots.
     closed_roots: ClosedRootsStatus,
+    /// Whether this document is known to hold child frames.
+    child_frames: ChildFramesStatus,
     /// The guard's isolated world in this frame's current document.
     guard: GuardWorld,
     /// The page-functions isolated world and its installed walker handle in
@@ -269,6 +287,7 @@ impl State {
             .or_insert_with(|| FrameWorld {
                 generation,
                 closed_roots: ClosedRootsStatus::Unknown,
+                child_frames: ChildFramesStatus::Unknown,
                 guard: GuardWorld::default(),
                 page_function: PageFunctionWorld::default(),
             })
@@ -492,6 +511,56 @@ impl State {
         }
     }
 
+    fn invalidate_closed_roots_if_none(&mut self, session: &str, frame: &str) {
+        if let Some(entry) = self.entry_existing_mut(session, frame)
+            && entry.closed_roots == ClosedRootsStatus::None
+        {
+            entry.closed_roots = ClosedRootsStatus::Unknown;
+        }
+    }
+
+    fn child_frames_status(
+        &mut self,
+        session: &str,
+        frame: &str,
+    ) -> (ChildFramesStatus, WorldGeneration) {
+        let entry = self.entry_mut(session, frame);
+        (entry.child_frames, entry.generation)
+    }
+
+    fn record_child_frames_status(
+        &mut self,
+        session: &str,
+        frame: &str,
+        generation: WorldGeneration,
+        present: bool,
+    ) {
+        if let Some(entry) = self.entry_existing_mut(session, frame)
+            && entry.generation == generation
+        {
+            entry.child_frames = if present {
+                ChildFramesStatus::Present
+            } else {
+                ChildFramesStatus::None
+            };
+        }
+    }
+
+    fn mark_child_frames_present(&mut self, session: &str, parent_frame: &str) {
+        if let Some(frames) = self.sessions.get_mut(session) {
+            for entry in frames.values_mut() {
+                entry.child_frames = ChildFramesStatus::Present;
+            }
+            if !frames.contains_key(parent_frame) {
+                let entry = self.entry_mut(session, parent_frame);
+                entry.child_frames = ChildFramesStatus::Present;
+            }
+        } else {
+            let entry = self.entry_mut(session, parent_frame);
+            entry.child_frames = ChildFramesStatus::Present;
+        }
+    }
+
     fn unregistered_closed_roots(
         &self,
         session: &str,
@@ -698,6 +767,11 @@ impl PageWorlds {
             .forget_page_function(session, frame, context);
     }
 
+    /// The page's main target session ID.
+    pub(crate) fn main_session(&self) -> &str {
+        &self.main_session
+    }
+
     /// The closed-shadow-root probe status and generation token for `(session,
     /// frame)`, using the page's main session when `session` is `None`.
     pub(crate) fn closed_roots_status(
@@ -722,6 +796,52 @@ impl PageWorlds {
         self.state
             .lock()
             .record_closed_roots_status(session, frame, generation, present);
+    }
+
+    /// Resets `ClosedRootsStatus::None` back to `Unknown` for `(session, frame)`
+    /// after a main-world script ran (it may have called
+    /// `element.attachShadow({ mode: "closed" })` on an existing host without
+    /// any light-DOM mutation). Leaves `Present` and `Unknown` untouched.
+    pub(crate) fn invalidate_closed_roots_if_none(&self, session: Option<&str>, frame: &str) {
+        let session = session.unwrap_or(&self.main_session);
+        self.state
+            .lock()
+            .invalidate_closed_roots_if_none(session, frame);
+    }
+
+    /// The child-frame presence status and generation token for `frame` on the
+    /// page's main session.
+    pub(crate) fn main_child_frames_status(
+        &self,
+        frame: &str,
+    ) -> (ChildFramesStatus, WorldGeneration) {
+        self.state
+            .lock()
+            .child_frames_status(&self.main_session, frame)
+    }
+
+    /// Records whether child frames exist in `frame` on the page's main
+    /// session for `generation`.
+    pub(crate) fn record_main_child_frames_status(
+        &self,
+        frame: &str,
+        generation: WorldGeneration,
+        present: bool,
+    ) {
+        self.state.lock().record_child_frames_status(
+            &self.main_session,
+            frame,
+            generation,
+            present,
+        );
+    }
+
+    /// Records that a child frame attached under `parent_frame` on `session`
+    /// (`Page.frameAttached`).
+    pub(crate) fn frame_attached(&self, session: &str, parent_frame: &str) {
+        self.state
+            .lock()
+            .mark_child_frames_present(session, parent_frame);
     }
 
     /// Returns the subset of `discovered` closed shadow root `backendNodeId`s

@@ -18,11 +18,21 @@ use goodfetch_protocol::page::Locator;
 use goodfetch_protocol::page::functions::{
     Declared, LOCATOR_SCROLL_COLLECT, ListEnded, LocatorScrollCollectParams, ScrollCollected, World,
 };
+use serde_json::Value;
+#[expect(
+    clippy::disallowed_types,
+    reason = "single-flag closed-root reprobe tracker outside loom tests"
+)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use super::{Pages, gesture, in_call};
 use crate::cdp::CdpPage;
-use crate::guard::Action;
-use crate::page_functions::{self, Collected, Injection};
+use crate::guard::{self, Action};
+use crate::locator::{self, LocatorRef};
+use crate::page_functions::{self, Collected, Injection, Returned};
+use crate::page_reads::{ClosedRootSync, MainEvalAll};
+use crate::page_worlds::ClosedRootsStatus;
 use crate::sessions::{OpenPage, PageEvent};
 
 mod kept;
@@ -54,9 +64,26 @@ pub(super) fn with_scroll_collect_handler(
 struct Collection<'a> {
     page: &'a OpenPage,
     locator: &'a Locator,
+    function: &'a str,
+    arg: Option<&'a Value>,
+    world: World,
+    sync_closed: bool,
+    reprobe_closed: AtomicBool,
     prepared: page_functions::Prepared,
     form: Form,
     for_model: bool,
+}
+
+fn is_empty_scroll_collect(returned: &Returned) -> bool {
+    matches!(
+        returned,
+        Returned::Walked(Value::Object(map))
+            if map
+                .get("value")
+                .and_then(|value| value.get("matched"))
+                .and_then(Value::as_u64)
+                == Some(0)
+    )
 }
 
 impl Collection<'_> {
@@ -67,12 +94,75 @@ impl Collection<'_> {
             .page
             .life
             .call(PageEvent::read(self.for_model), async {
-                self.page
-                    .owner
-                    .reads(CdpPage::of(&self.page.driver))
-                    .await?
-                    .evaluate_with_closed_roots(&self.prepared, operation, true)
-                    .await
+                let cdp = CdpPage::of(&self.page.driver);
+                let reads = self.page.owner.reads(cdp.clone()).await?;
+                if self.world == World::Main && self.sync_closed {
+                    let force = self.reprobe_closed.load(Ordering::Relaxed);
+                    let eval_all = || async {
+                        let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
+                            &self.page.driver,
+                            &reads,
+                            operation,
+                            LocatorRef::of(self.locator),
+                            &self.page.test_id_attribute,
+                        ))
+                        .await?
+                        else {
+                            return reads.evaluate(&self.prepared, operation).await;
+                        };
+                        Box::pin(reads.evaluate_captured_all_main(
+                            &captured,
+                            MainEvalAll {
+                                get_item_call: guard::CALL_GET_EVAL_ITEM,
+                                drop_call: guard::CALL_DROP_EVAL_TARGET,
+                                function: self.function,
+                                arg: self.arg,
+                                operation,
+                                scroll_collect: true,
+                            },
+                        ))
+                        .await
+                    };
+                    if cdp.probe_main_closed_shadow_roots(force).await {
+                        return eval_all().await;
+                    }
+                    let returned = reads.evaluate(&self.prepared, operation).await?;
+                    if is_empty_scroll_collect(&returned) {
+                        self.reprobe_closed.store(true, Ordering::Relaxed);
+                        if !force && cdp.probe_main_closed_shadow_roots(true).await {
+                            return eval_all().await;
+                        }
+                    }
+                    return Ok(returned);
+                }
+                if self.world == World::Isolated && self.sync_closed {
+                    let force = self.reprobe_closed.load(Ordering::Relaxed);
+                    let sync_mode = if force {
+                        ClosedRootSync::Force
+                    } else {
+                        ClosedRootSync::Cached
+                    };
+                    let returned = reads
+                        .evaluate_with_closed_roots(&self.prepared, operation, sync_mode)
+                        .await?;
+                    if is_empty_scroll_collect(&returned) {
+                        self.reprobe_closed.store(true, Ordering::Relaxed);
+                        if !force
+                            && cdp.worlds().closed_roots_status(None, cdp.main_frame()).0
+                                == ClosedRootsStatus::None
+                        {
+                            return reads
+                                .evaluate_with_closed_roots(
+                                    &self.prepared,
+                                    operation,
+                                    ClosedRootSync::Force,
+                                )
+                                .await;
+                        }
+                    }
+                    return Ok(returned);
+                }
+                reads.evaluate(&self.prepared, operation).await
             })
             .await?;
         page_functions::collected(page_functions::answered(returns, (self.form, operation))?)
@@ -181,13 +271,19 @@ impl Pages {
                 .await;
         }
         page.sending(LOCATOR_SCROLL_COLLECT.name).await?;
+        let locator_ref = LocatorRef::of(&params.locator);
         let collection = Collection {
             page: &page,
             locator: &params.locator,
+            function: &params.function,
+            arg: params.arg.as_ref(),
+            world,
+            sync_closed: !locator::is_pure_xpath(locator_ref),
+            reprobe_closed: AtomicBool::new(false),
             prepared: page_functions::prepare_scroll_collect(
                 &params.function,
                 params.arg.as_ref(),
-                crate::locator::LocatorRef::of(&params.locator),
+                locator_ref,
                 &page.test_id_attribute,
                 world,
             )?,

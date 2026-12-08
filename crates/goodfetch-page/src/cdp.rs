@@ -97,6 +97,7 @@ mod failures;
 mod followed;
 mod functions;
 mod guard_frames;
+pub(crate) use self::guard_frames::ClosedRootsSync;
 mod hiding;
 mod hop;
 pub(crate) mod import;

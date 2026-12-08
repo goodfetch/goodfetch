@@ -184,6 +184,14 @@ async function check(
     accepts,
     found: describe(foundElement),
   });
+  const storeEval = (v) => {
+    const k = Symbol.for("goodfetch.guard.evalTargets");
+    const s = Symbol.for("goodfetch.guard.evalSeq");
+    const id = (world[s] ?? 0) + 1;
+    world[s] = id;
+    (world[k] ??= new Map()).set(id, v);
+    return id;
+  };
   // A locator wait's state, which acts on nothing.
   const reached = (found) => {
     const count = found.length;
@@ -198,11 +206,7 @@ async function check(
     if (action === "capture") {
       if (count > 1) return { ...waiting("unique", `${count} elements match`), matches: found };
       if (count === 0) return waiting("attached", "no element matches");
-      const targets = (world[Symbol.for("goodfetch.guard.evalTargets")] ??= new Map());
-      const nextId = (world[Symbol.for("goodfetch.guard.evalSeq")] ?? 0) + 1;
-      world[Symbol.for("goodfetch.guard.evalSeq")] = nextId;
-      targets.set(nextId, found[0]);
-      return { state: "captured", eval_handle: nextId };
+      return { state: "captured", eval_handle: storeEval(found[0]) };
     }
     if (count > 1) return { ...waiting("unique", `${count} elements match`), matches: found };
     const element = found[0];
@@ -233,11 +237,7 @@ async function check(
     }
     if (action === "collect_eval") {
       if (found.length === 0) return { state: "captured_all", eval_handle: 0, count: 0 };
-      const targets = (world[Symbol.for("goodfetch.guard.evalTargets")] ??= new Map());
-      const nextId = (world[Symbol.for("goodfetch.guard.evalSeq")] ?? 0) + 1;
-      world[Symbol.for("goodfetch.guard.evalSeq")] = nextId;
-      targets.set(nextId, found);
-      return { state: "captured_all", eval_handle: nextId, count: found.length };
+      return { state: "captured_all", eval_handle: storeEval(found), count: found.length };
     }
     if (QUESTIONS.includes(action)) {
       if (found.length > 1) {

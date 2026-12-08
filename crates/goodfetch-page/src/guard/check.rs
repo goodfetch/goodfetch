@@ -35,7 +35,7 @@ const BUNDLE_PARTS: [&str; 6] = [
     CHECK,
     DISARM,
     SET_VALUE,
-    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},takeEvalTarget(id){const m=globalThis[Symbol.for('goodfetch.guard.evalTargets')];const v=m?.get(id);m?.delete(id);return v;},getEvalItem(id,i){return globalThis[Symbol.for('goodfetch.guard.evalTargets')]?.get(id)?.[i];},dropEvalTarget(id){globalThis[Symbol.for('goodfetch.guard.evalTargets')]?.delete(id);}};})()",
+    "let d=0,o=typeof MutationObserver==='function'&&new MutationObserver(()=>{d=1;o.disconnect();});const a=()=>o&&typeof document!=='undefined'&&o.observe(document,{childList:true,subtree:true});a();const e=()=>globalThis[Symbol.for('goodfetch.guard.evalTargets')];return {async check(arg){const r=await check(arg,resolveLocator);if(d){d=0;a();if(r)r.dom_mutated=true;}return r;},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},takeEvalTarget(i){const m=e(),v=m?.get(i);m?.delete(i);return v;},getEvalItem(i,n){return e()?.get(i)?.[n];},dropEvalTarget(i){e()?.delete(i);}};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);
@@ -255,6 +255,18 @@ const fn default_width() -> f64 {
 
 const fn default_height() -> f64 {
     720.0
+}
+
+/// Wire reply from `GUARD_BUNDLE.check(arg)`, pairing the observed [`Seen`]
+/// state with whether a light-DOM `childList` mutation occurred since the
+/// previous check so cached `ClosedRootsStatus::None` stays fresh without extra
+/// CDP commands on static documents.
+#[derive(Debug, Deserialize)]
+pub(crate) struct GuardReply {
+    #[serde(flatten)]
+    pub(crate) seen: Seen,
+    #[serde(default)]
+    pub(crate) dom_mutated: bool,
 }
 
 /// What one check saw.

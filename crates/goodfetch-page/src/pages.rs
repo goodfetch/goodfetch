@@ -2757,6 +2757,7 @@ impl Pages {
                         page_reads::CapturedTarget {
                             target: captured.target.as_ref(),
                             frame: &captured.frame,
+                            guard_context: captured.guard_context,
                             guard_bundle: &captured.guard_bundle,
                             eval_handle: captured.eval_handle,
                         },
@@ -2820,14 +2821,11 @@ impl Pages {
         let returns = page
             .life
             .call(PageEvent::read(context.surface().acts_for_model()), async {
-                let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
-                if world == World::Main
-                    && sync_closed
-                    && CdpPage::of(&page.driver)
-                        .probe_main_closed_shadow_roots(false)
-                        .await
-                    && let Some((bundle, eval_handle, count)) =
-                        Box::pin(guard::collect_for_evaluate_all(
+                let cdp = CdpPage::of(&page.driver);
+                let reads = page.owner.reads(cdp.clone()).await?;
+                if world == World::Main && sync_closed {
+                    let eval_captured = || async {
+                        let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
                             &page.driver,
                             &reads,
                             LOCATOR_EVALUATE_ALL.name,
@@ -2835,21 +2833,48 @@ impl Pages {
                             &page.test_id_attribute,
                         ))
                         .await?
-                {
-                    return Box::pin(reads.evaluate_captured_all_main(
-                        &bundle,
-                        eval_handle,
-                        count,
-                        guard::CALL_GET_EVAL_ITEM,
-                        guard::CALL_DROP_EVAL_TARGET,
-                        &params.function,
-                        params.arg.as_ref(),
-                        LOCATOR_EVALUATE_ALL.name,
-                    ))
-                    .await;
+                        else {
+                            return Ok(None);
+                        };
+                        let returned = Box::pin(reads.evaluate_captured_all_main(
+                            &captured,
+                            page_reads::MainEvalAll {
+                                get_item_call: guard::CALL_GET_EVAL_ITEM,
+                                drop_call: guard::CALL_DROP_EVAL_TARGET,
+                                function: &params.function,
+                                arg: params.arg.as_ref(),
+                                operation: LOCATOR_EVALUATE_ALL.name,
+                                scroll_collect: false,
+                            },
+                        ))
+                        .await?;
+                        Ok::<_, CallError>(Some(returned))
+                    };
+                    let has_closed = cdp.probe_main_closed_shadow_roots(false).await;
+                    if has_closed && let Some(returned) = eval_captured().await? {
+                        return Ok(returned);
+                    }
+                    let returned = reads.evaluate(&prepared, LOCATOR_EVALUATE_ALL.name).await?;
+                    if !has_closed
+                        && matches!(
+                            &returned,
+                            page_functions::Returned::Walked(serde_json::Value::Object(map))
+                                if map.get("value").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty)
+                        )
+                        && cdp.probe_main_closed_shadow_roots(true).await
+                        && let Some(rechecked) = eval_captured().await?
+                    {
+                        return Ok(rechecked);
+                    }
+                    return Ok(returned);
                 }
+                let sync_mode = if sync_closed {
+                    page_reads::ClosedRootSync::Cached
+                } else {
+                    page_reads::ClosedRootSync::None
+                };
                 reads
-                    .evaluate_with_closed_roots(&prepared, LOCATOR_EVALUATE_ALL.name, sync_closed)
+                    .evaluate_with_closed_roots(&prepared, LOCATOR_EVALUATE_ALL.name, sync_mode)
                     .await
             })
             .await?;

@@ -1,25 +1,62 @@
 //! Guard support for closed author shadow roots and cross-origin out-of-process
-//! iframes (OOPIFs) over CDP (spec `#4190`, `#4227` / `#726`).
+//! iframes (OOPIFs) over CDP (spec `#4190`, `#4227` / `#726`, `#3286`).
 //!
-//! Invoked strictly on fallback when the main frame's light DOM and open shadow
-//! roots find no match, so normal `C3` guard actions add zero extra CDP commands.
-//! Closed author shadow roots are resolved into the guard's isolated world via
-//! `DOM.getDocument(depth: -1, pierce: true)` and `DOM.resolveNode`, never
-//! touching the page's main world (`element.shadowRoot` remains `null` and
-//! `attachShadow` remains native), and user-agent shadow roots are skipped.
+//! Per-document [`ClosedRootsStatus`] caching probes each document once with
+//! `DOM.getDocument(depth: -1, pierce: true)` so subsequent reads on normal
+//! documents (zero closed roots) add zero extra CDP commands (`C2.commands == 1`),
+//! while documents holding closed author shadow roots resolve each root once
+//! per isolated world via `DOM.resolveNode` and keep steady-state reads within
+//! `C2.closed_root_commands <= 3`. Dynamically attached closed roots trigger a
+//! targeted re-probe, and child frames / OOPIFs are probed on fallback. The
+//! page's main world is never modified (`element.shadowRoot` remains `null` and
+//! `attachShadow` remains native), and user-agent shadow roots and inert
+//! `<template>` content are skipped (ADR 0121).
 
 use std::collections::BTreeMap;
 
 use goodfetch_cdp::generated::{dom, input, page, runtime};
 use goodfetch_engine::CallError;
+use goodfetch_engine::sync::{AtomicU64, Ordering};
 
 use super::{CdpPage, TargetSession};
 use crate::errors::Call;
-use crate::page_worlds::{ClosedRootWorld, ClosedRootsStatus};
+use crate::page_worlds::{ChildFramesStatus, ClosedRootWorld, ClosedRootsStatus};
 
-/// Temporary CDP remote-object group used while registering newly discovered
-/// closed author shadow roots into an isolated world.
-const CLOSED_ROOTS_OBJECT_GROUP: &str = "goodfetch-closed-roots";
+/// Monotonic counter minting a unique per-call CDP `objectGroup` suffix so
+/// concurrent `PageEvent::read` syncs on the same session never invalidate each
+/// other's live `objectId`s via `Runtime.releaseObjectGroup`.
+static NEXT_CLOSED_ROOTS_GROUP: AtomicU64 = AtomicU64::new(1);
+
+fn next_closed_roots_object_group() -> String {
+    let id = NEXT_CLOSED_ROOTS_GROUP.fetch_add(1, Ordering::Relaxed);
+    format!("goodfetch-closed-roots-{id}")
+}
+
+/// Outcome of synchronizing closed author shadow roots in a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedRootsSync {
+    /// Cached `ClosedRootsStatus::None` skipped `DOM.getDocument` (0 CDP commands).
+    SkippedNone,
+    /// `DOM.getDocument` ran on this call and found zero closed author shadow roots.
+    ProbedNone,
+    /// `DOM.getDocument` ran on this call, found at least one closed author
+    /// shadow root, and ensured all discovered roots are registered in the
+    /// target isolated world.
+    Present,
+}
+
+impl ClosedRootsSync {
+    /// Whether the frame's document holds at least one closed author shadow root.
+    pub(crate) const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+
+    /// Whether `DOM.getDocument` actually ran on this call (so a caller must
+    /// not run a second `force: true` sync on the same check).
+    pub(crate) const fn probed(self) -> bool {
+        !matches!(self, Self::SkippedNone)
+    }
+}
 
 /// Registers one or more resolved closed `ShadowRoot`s (`this` plus any
 /// trailing `arguments`) on their respective `.host` elements inside an
@@ -57,9 +94,11 @@ impl CdpPage {
     /// closed roots, sends zero CDP commands (`C2.commands == 1`). When closed
     /// roots are already registered in `context`, sends only one
     /// `DOM.getDocument(depth: -1, pierce: true)` (`C2.closed_root_commands <= 3`).
-    ///
-    /// Returns `true` if the document holds at least one closed author shadow root.
-    pub(crate) async fn sync_main_closed_shadow_roots(&self, context: i64, force: bool) -> bool {
+    pub(crate) async fn sync_main_closed_shadow_roots(
+        &self,
+        context: i64,
+        force: bool,
+    ) -> ClosedRootsSync {
         let frame_id = self.main_frame().to_owned();
         self.sync_closed_shadow_roots_in(None, &frame_id, ClosedRootWorld::Guard, context, force)
             .await
@@ -72,7 +111,7 @@ impl CdpPage {
         &self,
         context: i64,
         force: bool,
-    ) -> bool {
+    ) -> ClosedRootsSync {
         let frame_id = self.main_frame().to_owned();
         self.sync_closed_shadow_roots_in(
             None,
@@ -89,16 +128,13 @@ impl CdpPage {
     /// unregistered ones in the guard's isolated world `context` via
     /// `DOM.resolveNode`. Never modifies the page's main world and skips
     /// user-agent shadow roots and inert `<template>` content.
-    ///
-    /// Returns `true` if the frame's document holds at least one closed author
-    /// shadow root.
     pub(crate) async fn sync_closed_shadow_roots(
         &self,
         session: &TargetSession,
         frame_id: &str,
         context: i64,
         force: bool,
-    ) -> bool {
+    ) -> ClosedRootsSync {
         self.sync_closed_shadow_roots_in(
             Some(session),
             frame_id,
@@ -140,7 +176,38 @@ impl CdpPage {
         collect_closed_shadow_roots(&doc.root, &mut root_ids);
         let present = !root_ids.is_empty();
         worlds.record_closed_roots_status(None, frame_id, generation, present);
+        worlds.record_main_child_frames_status(
+            frame_id,
+            generation,
+            has_child_frame_nodes(&doc.root),
+        );
         present
+    }
+
+    /// Whether the page's current main document might hold any child frames
+    /// (same-origin iframes or OOPIFs). Returns `false` with zero CDP commands
+    /// once the document was probed with zero child frames and no
+    /// `Page.frameAttached` or OOPIF attach has arrived since.
+    pub(crate) fn may_have_child_frames(&self) -> bool {
+        let worlds = self.page.worlds();
+        if !worlds.oopifs().is_empty() {
+            return true;
+        }
+        let (status, _) = worlds.main_child_frames_status(self.main_frame());
+        status != ChildFramesStatus::None
+    }
+
+    /// Whether child frames (same-origin iframes or OOPIFs) are positively
+    /// known to exist in the main document, used to reserve check-slice
+    /// headroom before a child-frame probe without shortening slices on
+    /// single-frame documents.
+    pub(crate) fn has_known_child_frames(&self) -> bool {
+        let worlds = self.page.worlds();
+        if !worlds.oopifs().is_empty() {
+            return true;
+        }
+        let (status, _) = worlds.main_child_frames_status(self.main_frame());
+        status == ChildFramesStatus::Present
     }
 
     async fn sync_closed_shadow_roots_in(
@@ -150,12 +217,12 @@ impl CdpPage {
         world: ClosedRootWorld,
         context: i64,
         force: bool,
-    ) -> bool {
+    ) -> ClosedRootsSync {
         let session_key = target.map(|session| session.0.as_str());
         let worlds = self.page.worlds();
         let (status, generation) = worlds.closed_roots_status(session_key, frame_id);
         if !force && status == ClosedRootsStatus::None {
-            return false;
+            return ClosedRootsSync::SkippedNone;
         }
 
         let Ok(doc) = self
@@ -169,13 +236,43 @@ impl CdpPage {
             )
             .await
         else {
-            return false;
+            return ClosedRootsSync::ProbedNone;
         };
 
-        let root_node = if target.is_some() && frame_id != self.main_frame() {
-            find_frame_document(&doc.root, frame_id).unwrap_or(&doc.root)
-        } else {
-            &doc.root
+        let root_node = match target {
+            None => {
+                worlds.record_main_child_frames_status(
+                    frame_id,
+                    generation,
+                    has_child_frame_nodes(&doc.root),
+                );
+                &doc.root
+            }
+            Some(session) if session.0 == worlds.main_session() => {
+                if frame_id == self.main_frame() {
+                    &doc.root
+                } else {
+                    // Same-origin child frame in the main session: if it
+                    // detached before `DOM.getDocument`, never fall back to
+                    // the main document's root.
+                    let Some(found) = find_frame_document(&doc.root, frame_id) else {
+                        return ClosedRootsSync::ProbedNone;
+                    };
+                    found
+                }
+            }
+            Some(_) => {
+                // Out-of-process iframe session: match a nested same-origin
+                // child frame if present, or fall back to `&doc.root` only
+                // when targeting the OOPIF's own root document.
+                if let Some(found) = find_frame_document(&doc.root, frame_id) {
+                    found
+                } else if doc.root.frame_id.as_deref().is_none_or(|id| id == frame_id) {
+                    &doc.root
+                } else {
+                    return ClosedRootsSync::ProbedNone;
+                }
+            }
         };
 
         let mut root_ids = Vec::new();
@@ -183,7 +280,7 @@ impl CdpPage {
         let present = !root_ids.is_empty();
         worlds.record_closed_roots_status(session_key, frame_id, generation, present);
         if !present {
-            return false;
+            return ClosedRootsSync::ProbedNone;
         }
 
         let missing =
@@ -195,7 +292,7 @@ impl CdpPage {
             .await;
         }
 
-        true
+        ClosedRootsSync::Present
     }
 
     async fn register_closed_shadow_roots(
@@ -207,6 +304,7 @@ impl CdpPage {
         generation: crate::page_worlds::WorldGeneration,
         missing: &[i64],
     ) {
+        let object_group = next_closed_roots_object_group();
         let mut resolved_ids = Vec::with_capacity(missing.len());
         let mut resolved_objects = Vec::with_capacity(missing.len());
         for &root_backend_id in missing {
@@ -217,7 +315,7 @@ impl CdpPage {
                     &dom::ResolveNodeParams {
                         node_id: None,
                         backend_node_id: Some(root_backend_id),
-                        object_group: Some(CLOSED_ROOTS_OBJECT_GROUP.to_owned()),
+                        object_group: Some(object_group.clone()),
                         execution_context_id: Some(context),
                     },
                 )
@@ -265,12 +363,7 @@ impl CdpPage {
             .await;
         let _ = self
             .page
-            .command_target(
-                target,
-                &runtime::ReleaseObjectGroupParams {
-                    object_group: CLOSED_ROOTS_OBJECT_GROUP.to_owned(),
-                },
-            )
+            .command_target(target, &runtime::ReleaseObjectGroupParams { object_group })
             .await;
         if called.is_ok() {
             let session_key = target.map(|session| session.0.as_str());
@@ -289,7 +382,12 @@ impl CdpPage {
     /// subframes in the main session's frame tree and cross-origin OOPIFs
     /// tracked in [`PageWorlds`].
     pub(crate) async fn child_frames(&self) -> Vec<ChildFrameTarget> {
-        let oopifs = self.page.worlds().oopifs();
+        if !self.may_have_child_frames() {
+            return Vec::new();
+        }
+        let worlds = self.page.worlds();
+        let (_, generation) = worlds.main_child_frames_status(self.main_frame());
+        let oopifs = worlds.oopifs();
         let mut oopif_map: BTreeMap<String, OopifInfo> = BTreeMap::new();
         for entry in &oopifs {
             let child_session = TargetSession(entry.session.clone());
@@ -357,6 +455,7 @@ impl CdpPage {
             }
         }
 
+        worlds.record_main_child_frames_status(self.main_frame(), generation, !targets.is_empty());
         targets
     }
 
@@ -430,6 +529,33 @@ fn find_frame_document<'a>(node: &'a dom::Node, frame_id: &str) -> Option<&'a do
         return Some(found);
     }
     None
+}
+
+fn has_child_frame_nodes(node: &dom::Node) -> bool {
+    if node.content_document.is_some()
+        || node.local_name.eq_ignore_ascii_case("iframe")
+        || node.local_name.eq_ignore_ascii_case("frame")
+    {
+        return true;
+    }
+    if let Some(roots) = &node.shadow_roots {
+        for root in roots {
+            if matches!(root.shadow_root_type, Some(dom::ShadowRootType::UserAgent)) {
+                continue;
+            }
+            if has_child_frame_nodes(root) {
+                return true;
+            }
+        }
+    }
+    if let Some(children) = &node.children {
+        for child in children {
+            if has_child_frame_nodes(child) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn collect_closed_shadow_roots(node: &dom::Node, out: &mut Vec<i64>) {

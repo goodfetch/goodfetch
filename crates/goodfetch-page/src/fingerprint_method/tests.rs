@@ -631,3 +631,150 @@ fn changing_the_wpt_identity_seed_changes_the_generated_launch_args() {
         second_doc["methods"]["js_injection"]["init_script"]
     );
 }
+
+/// Runs `FingerprintPlan::reapply` against a played page and live Run, returning
+/// the CDP method names sent, the new script identifier (if any), and the
+/// `fingerprint_reapplied` Provenance entries written to the Run's trace.
+fn reapplied(
+    plan: &FingerprintPlan,
+    previous_script: Option<&str>,
+) -> (Vec<String>, Option<String>, Vec<Value>) {
+    runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let (live, served) = crate::live_run::LiveRun::start(&env).await;
+        let run = std::sync::Arc::clone(&live.run);
+        let run_folder = run.identity.folder().to_path_buf();
+        let (driver, mut played, mut connection) = played_page();
+        let cdp_page = CdpPage::of(&driver);
+        let session = SessionId("session-1".to_owned());
+        let page_id = goodfetch_protocol::page::PageId("page-1".to_owned());
+        let injections = crate::page_functions::Injections::default();
+
+        let work = async {
+            let mut methods = Vec::new();
+            let outcome = {
+                let fut = plan.reapply(
+                    &cdp_page,
+                    (&run, &session, &page_id),
+                    &injections,
+                    previous_script,
+                );
+                tokio::pin!(fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut fut => break res,
+                        command = played.command() => {
+                            let method = command["method"].as_str().unwrap_or_default().to_owned();
+                            let answer = if method == "Page.addScriptToEvaluateOnNewDocument" {
+                                json!({ "id": command["id"], "sessionId": command["sessionId"], "result": { "identifier": "reapplied-script-2" } })
+                            } else {
+                                json!({ "id": command["id"], "sessionId": command["sessionId"], "result": {} })
+                            };
+                            methods.push(method);
+                            assert!(played.send(&[answer]).await);
+                        }
+                        () = &mut connection => panic!("the page's connection ended before the test"),
+                    }
+                }
+            };
+            let new_script = outcome.expect("reapply succeeds");
+            drop((cdp_page, driver, played, live, run));
+            connection.await;
+            (methods, new_script)
+        };
+        let ((methods, new_script), ()) = tokio::join!(work, served);
+
+        let prov_path = run_folder.join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test reads its own temporary Run trace after the async work finished"
+        )]
+        let raw = std::fs::read_to_string(&prov_path).unwrap_or_default();
+        let entries: Vec<Value> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid provenance json"))
+            .filter(|entry| entry.get("action").and_then(Value::as_str) == Some("fingerprint_reapplied"))
+            .collect();
+        (methods, new_script, entries)
+    })
+}
+
+/// Each Fingerprint method's re-apply step restores its overrides after a
+/// Lent page's attach ends and records `fingerprint_reapplied` in Provenance
+/// (ADR 0089; ticket #921).
+/// Covers: story:8-101
+#[rstest]
+#[case::basic(
+    Method::Basic,
+    Some(at_the_exit()),
+    None,
+    &[
+        "Emulation.setUserAgentOverride",
+        "Emulation.setDeviceMetricsOverride",
+        "Emulation.setTimezoneOverride",
+        "Emulation.setLocaleOverride",
+        "Emulation.setLocaleOverride",
+        "Emulation.setGeolocationOverride",
+        "Emulation.setHardwareConcurrencyOverride",
+    ],
+    None,
+    true,
+)]
+#[case::js_injection_replaces_previous_script(
+    Method::JsInjection,
+    Some(at_the_exit()),
+    Some("initial-script-1"),
+    &[
+        "Page.removeScriptToEvaluateOnNewDocument",
+        "Page.addScriptToEvaluateOnNewDocument",
+    ],
+    Some("reapplied-script-2"),
+    true,
+)]
+#[case::none_sends_nothing_but_records_provenance(
+    Method::None,
+    Some(at_the_exit()),
+    None,
+    &[],
+    None,
+    false,
+)]
+#[case::basic_without_generated_identity_sends_nothing(
+    Method::Basic,
+    None,
+    None,
+    &[],
+    None,
+    false,
+)]
+fn each_fingerprint_method_reapplies_overrides_and_records_provenance(
+    #[case] method: Method,
+    #[case] identity: Option<IdentityProfile>,
+    #[case] previous_script: Option<&str>,
+    #[case] expected_methods: &[&str],
+    #[case] expected_new_script: Option<&str>,
+    #[case] expected_applied: bool,
+) {
+    let plan = plan(method, SET, identity);
+    let (methods, new_script, entries) = reapplied(&plan, previous_script);
+
+    assert_eq!(
+        methods,
+        expected_methods
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(new_script.as_deref(), expected_new_script);
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one fingerprint_reapplied entry: {entries:?}"
+    );
+    assert_eq!(entries[0]["method"], json!(method.as_str()));
+    assert_eq!(entries[0]["session_id"], json!("session-1"));
+    assert_eq!(entries[0]["page_id"], json!("page-1"));
+    assert_eq!(entries[0]["applied"], json!(expected_applied));
+}

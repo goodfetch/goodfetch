@@ -20,6 +20,7 @@ mod browser_fetch;
 mod browser_host;
 mod browser_run;
 mod cdp;
+mod challenge_ladder;
 mod clean_up_versions;
 mod code_sources;
 mod consent;

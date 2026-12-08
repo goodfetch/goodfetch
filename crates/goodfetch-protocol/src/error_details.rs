@@ -216,6 +216,7 @@ details! {
     crate::page::cdp_url::CdpUrlNotBrowserDetails => ErrorCode::CDP_URL_NOT_BROWSER,
     crate::page::cdp_url::CdpUrlUnauthorizedDetails => ErrorCode::CDP_URL_UNAUTHORIZED,
     crate::page::cdp_url::CdpUrlUnreachableDetails => ErrorCode::CDP_URL_UNREACHABLE,
+    crate::page::challenge::ChallengeUnsolvedDetails => ErrorCode::CHALLENGE_UNSOLVED,
     crate::page::dialog::DialogAlreadyHandledDetails => ErrorCode::DIALOG_ALREADY_HANDLED,
     crate::page::events::BodyUnavailableDetails => ErrorCode::BODY_UNAVAILABLE,
     crate::page::functions::PageFunctionFailedDetails => ErrorCode::PAGE_FUNCTION_FAILED,

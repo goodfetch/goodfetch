@@ -3265,6 +3265,18 @@ class ConnectionTimeoutSettings(TypedDict):
     `timeout.ai`.
     """
 
+    challenge: NotRequired[timedelta]
+    """How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.
+
+    `timeout.challenge`.
+    """
+
+    challenge_wait: NotRequired[timedelta]
+    """How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.
+
+    `timeout.challenge_wait`.
+    """
+
     close: NotRequired[timedelta]
     """How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
 
@@ -5619,6 +5631,18 @@ class RunTimeoutSettings(TypedDict):
     """How long an AI verb may take from its call to its return, its model calls and a Repair included, before it fails with `deadline_exceeded`: 120 s.
 
     `timeout.ai`.
+    """
+
+    challenge: NotRequired[timedelta]
+    """How long the whole Challenge ladder, excluding any Human pause, may run before ending with `challenge_unsolved`: 3 min. Its time counts against neither `timeout.navigation` nor `timeout.handler`.
+
+    `timeout.challenge`.
+    """
+
+    challenge_wait: NotRequired[timedelta]
+    """How long the Challenge ladder's timed wait gives an invisible challenge to clear in the browser before moving to the next step: 15 s.
+
+    `timeout.challenge_wait`.
     """
 
     close: NotRequired[timedelta]

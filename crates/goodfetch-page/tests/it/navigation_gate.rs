@@ -20,7 +20,9 @@ use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_support::path_of;
 use serde_json::{Map, Value, json};
 
-use crate::handler_page::{Program, RUN, settled, settled_or, with_handler_page};
+use crate::handler_page::{
+    Program, RUN, settled, settled_or, with_handler_page, with_handler_page_and_blocks,
+};
 
 /// The navigation test whose page links to `/b`.
 const HISTORY: &str = "2.navigation.test";
@@ -552,6 +554,65 @@ fn a_permit_wait_counts_against_no_timeout_and_holds_the_lease() {
                     Some("/held-request".to_owned())
                 ],
             )
+        );
+    });
+}
+
+/// Running the Challenge ladder on a crawl handler page acquires and releases
+/// `Lease::permit_wait` via `begin_excluded_wait`, preventing `timeout.handler`
+/// from expiring while the ladder runs (ADR 0035, spec #599, #1058 AC 3).
+/// Covers: story:8-77
+#[test]
+fn challenge_ladder_holds_permit_wait_to_exclude_handler_timeout() {
+    use std::sync::Arc;
+
+    use goodfetch_page::Party;
+    use goodfetch_page::blocks::{Block, BlockClassifier};
+    use goodfetch_protocol::block::BlockCause;
+    use goodfetch_protocol::page::PageResponse;
+
+    struct ChallengeOn403;
+
+    impl BlockClassifier for ChallengeOn403 {
+        fn classify(&self, response: &PageResponse, _party: Party, _markup: &str) -> Option<Block> {
+            (response.status == 403).then_some(Block {
+                cause: BlockCause::Challenge,
+                rule: "test_challenge",
+            })
+        }
+    }
+
+    let gate = RecordingGate::new();
+    let settings = Map::from_iter([
+        (
+            "timeout".to_owned(),
+            json!({ "challenge_wait": 250, "challenge": 2_000 }),
+        ),
+        (
+            "session".to_owned(),
+            json!({ "recovery": { "human_pause": false } }),
+        ),
+    ]);
+    with_handler_page_and_blocks(&gate, Arc::new(ChallengeOn403), settings, async |program| {
+        let url = program
+            .proving_ground
+            .url("5.access.test", "/corpus/interstitial");
+        let reply = program.on_page("page.goto", json!({ "url": url })).await;
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!("challenge_unsolved"),
+            "expected challenge_unsolved on 403 challenge: {reply}"
+        );
+        let waits: Vec<(Option<String>, bool)> = gate
+            .waits()
+            .into_iter()
+            .map(|wait| (path_of(&wait.url).map(str::to_owned), wait.ended))
+            .collect();
+        assert!(
+            waits
+                .iter()
+                .any(|(path, ended)| path.as_deref() == Some("/corpus/interstitial") && *ended),
+            "expected Challenge ladder to acquire and release Lease::permit_wait: {waits:?}"
         );
     });
 }

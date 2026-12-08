@@ -4,15 +4,19 @@
 //! waits run, ending when `until` holds or a person answers via
 //! `page.pause_answer`, and returning [`HumanPauseResult`].
 
+use std::time::Duration;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::locator::{Locator, LocatorBy, LocatorQuery, LocatorStep};
 use super::route::UrlMatcher;
 use super::{ARRIVED_IN, PageId};
 use crate::catalog::{
     ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind, Reach, SharedType,
     SharedTypeValue, Stability, schema_of,
 };
+use crate::milliseconds::Milliseconds;
 
 /// The condition that ends a Human pause by itself (ADR 0092): a locator
 /// becoming visible on the page, or the page's URL matching a `UrlMatcher`.
@@ -21,9 +25,18 @@ use crate::catalog::{
 pub enum PauseUntil {
     /// A locator on the page becomes visible.
     Visible {
-        /// The locator's selector.
+        /// The locator's CSS selector or XPath expression; empty when `by` is set.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         #[schemars(extend("arrived_in" = "0.1"))]
         selector: String,
+        /// Optional Playwright semantic constructor (`getBy*`, ADR 0085).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        by: Option<LocatorBy>,
+        /// Ordered composition steps applied after matching the root.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        steps: Vec<LocatorStep>,
     },
     /// The page's URL matches `url`.
     Url {
@@ -31,6 +44,60 @@ pub enum PauseUntil {
         #[schemars(extend("arrived_in" = "0.1"))]
         url: UrlMatcher,
     },
+}
+
+impl From<UrlMatcher> for PauseUntil {
+    fn from(url: UrlMatcher) -> Self {
+        Self::Url { url }
+    }
+}
+
+impl From<&str> for PauseUntil {
+    fn from(glob: &str) -> Self {
+        Self::Url {
+            url: UrlMatcher::Glob {
+                pattern: glob.to_owned(),
+            },
+        }
+    }
+}
+
+impl From<String> for PauseUntil {
+    fn from(pattern: String) -> Self {
+        Self::Url {
+            url: UrlMatcher::Glob { pattern },
+        }
+    }
+}
+
+impl From<&String> for PauseUntil {
+    fn from(pattern: &String) -> Self {
+        Self::Url {
+            url: UrlMatcher::Glob {
+                pattern: pattern.clone(),
+            },
+        }
+    }
+}
+
+impl From<&Locator> for PauseUntil {
+    fn from(locator: &Locator) -> Self {
+        Self::Visible {
+            selector: locator.selector.clone(),
+            by: locator.by.clone(),
+            steps: locator.steps.clone(),
+        }
+    }
+}
+
+impl From<LocatorQuery> for PauseUntil {
+    fn from(query: LocatorQuery) -> Self {
+        Self::Visible {
+            selector: query.selector,
+            by: query.by,
+            steps: query.steps,
+        }
+    }
 }
 
 /// What `page.pause` takes: the page, why it waits, the optional `until`
@@ -82,9 +149,10 @@ pub struct HumanPauseResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub person: Option<String>,
-    /// How long the pause waited, in milliseconds.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub waited: u64,
+    /// How long the pause waited.
+    #[serde(with = "crate::milliseconds")]
+    #[schemars(with = "Milliseconds", extend("arrived_in" = "0.1"))]
+    pub waited: Duration,
 }
 
 /// A person's answer to a waiting Human pause (ADR 0092).
@@ -261,3 +329,100 @@ pub const NEEDS_YOU_ANSWER_APPROVAL: Operation = Operation {
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::{HumanPauseResult, PauseResolvedBy, PauseUntil};
+    use crate::page::PageId;
+    use crate::page::locator::{AriaRole, Locator, LocatorBy, LocatorStep, LocatorText};
+    use crate::page::route::UrlMatcher;
+
+    /// `HumanPauseResult::waited` is Rust's `Duration` and crosses the wire as
+    /// whole milliseconds (ADR 0080, ADR 0092).
+    #[test]
+    fn human_pause_result_waited_serializes_as_milliseconds_duration() {
+        let result = HumanPauseResult {
+            resolved_by: PauseResolvedBy::Person,
+            person: Some("alice".to_owned()),
+            waited: Duration::from_millis(5_250),
+        };
+        let wire = serde_json::to_value(&result).expect("serializes");
+        assert_eq!(
+            wire,
+            json!({
+                "resolved_by": "person",
+                "person": "alice",
+                "waited": 5_250,
+            })
+        );
+        let decoded: HumanPauseResult = serde_json::from_value(wire).expect("deserializes");
+        assert_eq!(decoded, result);
+    }
+
+    /// `PauseUntil` accepts a URL glob, a `UrlMatcher`, a plain `Locator`, or a
+    /// composed/semantic `Locator` (ADR 0092, ADR 0099).
+    #[test]
+    fn pause_until_conversions_cover_glob_matcher_and_composed_locator() {
+        assert_eq!(
+            PauseUntil::from("**/account"),
+            PauseUntil::Url {
+                url: UrlMatcher::Glob {
+                    pattern: "**/account".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            PauseUntil::from(UrlMatcher::Regex {
+                pattern: r"/account$".to_owned(),
+            }),
+            PauseUntil::Url {
+                url: UrlMatcher::Regex {
+                    pattern: r"/account$".to_owned(),
+                },
+            }
+        );
+
+        let semantic = Locator {
+            page_id: PageId("page-1".to_owned()),
+            selector: String::new(),
+            by: Some(LocatorBy::Role {
+                role: AriaRole::Heading,
+                name: Some(LocatorText::Text("Welcome".to_owned())),
+                exact: None,
+                checked: None,
+                disabled: None,
+                expanded: None,
+                include_hidden: None,
+                level: None,
+                pressed: None,
+                selected: None,
+            }),
+            steps: vec![LocatorStep::First],
+        };
+        let until = PauseUntil::from(&semantic);
+        let wire = serde_json::to_value(&until).expect("serializes");
+        assert_eq!(wire["kind"], json!("visible"));
+        assert!(wire.get("selector").is_none());
+        assert_eq!(wire["by"]["kind"], json!("role"));
+        assert_eq!(wire["steps"][0]["kind"], json!("first"));
+        let decoded: PauseUntil = serde_json::from_value(wire).expect("deserializes");
+        assert_eq!(decoded, until);
+
+        // Plain selector form stays wire-compatible.
+        let plain: PauseUntil =
+            serde_json::from_value(json!({ "kind": "visible", "selector": "#dashboard" }))
+                .expect("deserializes plain visible");
+        assert_eq!(
+            plain,
+            PauseUntil::Visible {
+                selector: "#dashboard".to_owned(),
+                by: None,
+                steps: Vec::new(),
+            }
+        );
+    }
+}

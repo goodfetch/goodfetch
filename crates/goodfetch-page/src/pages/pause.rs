@@ -36,7 +36,7 @@ use goodfetch_protocol::page::pause::{
     PauseResolvedBy, PauseUntil,
 };
 use goodfetch_protocol::page::waits::{ElementState, LoadState};
-use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::page::{LocatorQuery, PageId, SessionId};
 use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin};
 use goodfetch_protocol::schedule::{SCHEDULE_PAUSE_TIMEOUT, SchedulePauseTimeout};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
@@ -296,14 +296,26 @@ pub(super) fn with_pause_handlers(contribution: Contribution, pages: &Pages) -> 
 
 /// Compiled `until` condition for a Human pause.
 enum CompiledUntil {
-    Visible { selector: String },
+    Visible { query: LocatorQuery },
     Url { pattern: UrlPattern, text: String },
 }
 
 impl CompiledUntil {
     fn compile(until: PauseUntil) -> Result<Self, CallError> {
         match until {
-            PauseUntil::Visible { selector } => Ok(Self::Visible { selector }),
+            PauseUntil::Visible {
+                selector,
+                by,
+                steps,
+            } => {
+                let query = LocatorQuery {
+                    selector,
+                    by,
+                    steps,
+                };
+                crate::locator::validate(crate::locator::LocatorRef::of_query(&query))?;
+                Ok(Self::Visible { query })
+            }
             PauseUntil::Url { url } => {
                 let text = format!("{url:?}");
                 let pattern = pattern_of(&url)?;
@@ -312,9 +324,15 @@ impl CompiledUntil {
         }
     }
 
-    fn description(&self) -> String {
+    fn description(&self, form: Form) -> String {
         match self {
-            Self::Visible { selector } => format!("visible: {selector}"),
+            Self::Visible { query } if query.by.is_none() && query.steps.is_empty() => {
+                format!("visible: {}", query.selector)
+            }
+            Self::Visible { query } => format!(
+                "visible: {}",
+                crate::locator::render(form, crate::locator::LocatorRef::of_query(query), None)
+            ),
             Self::Url { text, .. } => format!("url: {text}"),
         }
     }
@@ -322,10 +340,10 @@ impl CompiledUntil {
     /// Returns whether this condition currently holds on `page` right now.
     async fn holds_now(&self, page: &OpenPage, form: Form) -> bool {
         match self {
-            Self::Visible { selector } => {
+            Self::Visible { query } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    locator: crate::locator::LocatorRef::plain(selector),
+                    locator: crate::locator::LocatorRef::of_query(query),
                     awaited: Awaited::State(ElementState::Visible),
                     window: Some(Window {
                         limit: page.action_timeout.0.clone(),
@@ -360,10 +378,10 @@ impl CompiledUntil {
     /// does or `Err(CallError)` if the wait cannot continue.
     async fn wait(&self, page: &OpenPage, form: Form) -> Result<(), CallError> {
         match self {
-            Self::Visible { selector } => {
+            Self::Visible { query } => {
                 let wait = Wait {
                     operation: PAGE_PAUSE.name,
-                    locator: crate::locator::LocatorRef::plain(selector),
+                    locator: crate::locator::LocatorRef::of_query(query),
                     awaited: Awaited::State(ElementState::Visible),
                     window: None,
                     form,
@@ -543,7 +561,7 @@ impl Pages {
         let page = self.sessions.page(&params.page_id).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let deadline = pause_deadline(&page, params.timeout)?;
-        let until_text = compiled_until.as_ref().map(CompiledUntil::description);
+        let until_text = compiled_until.as_ref().map(|u| u.description(form));
 
         if let Some(reason) = &params.reason {
             tracing::info!(
@@ -686,7 +704,7 @@ impl Pages {
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Condition,
                     person: None,
-                    waited,
+                    waited: Duration::from_millis(waited),
                 })
             }
             Ok(PauseOutcome::Person {
@@ -714,7 +732,7 @@ impl Pages {
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),
-                    waited,
+                    waited: Duration::from_millis(waited),
                 })
             }
             Ok(PauseOutcome::Declined {

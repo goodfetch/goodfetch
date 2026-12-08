@@ -61,7 +61,8 @@ impl<'a> LocatorRef<'a> {
     }
 
     /// Borrows a `LocatorQuery`.
-    fn of_query(query: &'a LocatorQuery) -> Self {
+    #[must_use]
+    pub fn of_query(query: &'a LocatorQuery) -> Self {
         Self {
             selector: &query.selector,
             by: query.by.as_ref(),

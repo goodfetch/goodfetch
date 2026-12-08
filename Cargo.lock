@@ -4196,6 +4196,7 @@ dependencies = [
  "goodfetch-engine",
  "goodfetch-notification",
  "goodfetch-protocol",
+ "goodfetch-runtime",
  "goodfetch-simulation",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",

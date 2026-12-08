@@ -489,15 +489,7 @@ impl CdpPage {
                 },
             )
             .await;
-        let _ = self
-            .page
-            .command_on(
-                session,
-                &runtime::ReleaseObjectParams {
-                    object_id: isolated_doc_id,
-                },
-            )
-            .await;
+        self.release_object_on(session, isolated_doc_id).await;
         let described = match described {
             Ok(described) => described,
             Err(failure) => {
@@ -528,16 +520,16 @@ impl CdpPage {
             .page
             .command_on(session, &call_walker(&main_doc_id, &declaration))
             .await;
+        self.release_object_on(session, main_doc_id).await;
+        Ok(Some(called_returned(called?)))
+    }
+
+    /// Best-effort release of a remote-object handle on `session`.
+    async fn release_object_on(&self, session: &super::TargetSession, object_id: String) {
         let _ = self
             .page
-            .command_on(
-                session,
-                &runtime::ReleaseObjectParams {
-                    object_id: main_doc_id,
-                },
-            )
+            .command_on(session, &runtime::ReleaseObjectParams { object_id })
             .await;
-        Ok(Some(called_returned(called?)))
     }
 
     /// Makes the page functions' world in the main frame's current

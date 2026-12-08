@@ -29,33 +29,24 @@ pub(crate) const DISARM: &str = include_str!("disarm.js");
 /// The fill of an input whose value a person picks rather than types.
 pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
 
-const FRAME_OWNER_HELPER: &str = r#"const frameMatches=new Map();
-let nextFrameToken=1;
-function frameOwner({selector,by,steps,test_id_attribute,keep_matches}){
-  let found;
-  try{found=resolveLocator(document,selector,steps,undefined,by,test_id_attribute);}
-  catch(error){return JSON.stringify({state:"invalid",selector:error?.goodfetchSelector??null,message:String(error?.message??error)});}
-  if(found.length===0)return null;
-  if(found.length===1)return found[0];
-  const clip=(t,n)=>(t.length>n?`${t.slice(0,n-1)}…`:t);
-  const desc=(el)=>{
-    const attrs=[...el.attributes].filter((a)=>a.name!=="style").map((a)=>a.value?` ${a.name}="${clip(a.value,50)}"`:` ${a.name}`).join("");
-    return `<${el.localName}${attrs}>`;
-  };
-  let token=null;
-  if(keep_matches){
-    token=nextFrameToken++;
-    const timer=setTimeout(()=>frameMatches.delete(token),30000);
-    frameMatches.set(token,{found,timer});
-  }
-  return JSON.stringify({state:"many",count:found.length,token,matches:found.map(desc)});
+const FRAME_OWNER_HELPER: &str = r#"const fm=new Map();
+let ft=1;
+function frameOwner({selector:s,by,steps:st,test_id_attribute:ta,keep_matches:km}){
+  let f;
+  try{f=resolveLocator(document,s,st,void 0,by,ta);}
+  catch(e){return JSON.stringify({state:"invalid",selector:e?.goodfetchSelector??null,message:String(e?.message??e)});}
+  if(!f.length)return null;
+  if(f.length===1)return f[0];
+  const d=e=>`<${e.localName}${[...e.attributes].filter(a=>a.name!=="style").map(a=>a.value?` ${a.name}="${a.value.length>50?a.value.slice(0,49)+"…":a.value}"`:` ${a.name}`).join("")}>`;
+  const k=km?ft++:null;
+  if(k)fm.set(k,{f,t:setTimeout(()=>fm.delete(k),3e4)});
+  return JSON.stringify({state:"many",count:f.length,token:k,matches:f.map(d)});
 }
-function frameMatchAt({token,index,release}){
-  const entry=frameMatches.get(token);
-  if(!entry)return null;
-  const el=entry.found[index]??null;
-  if(release){clearTimeout(entry.timer);frameMatches.delete(token);}
-  return el;
+function frameMatchAt({token:k,index:i,release:r}){
+  const e=fm.get(k);
+  if(!e)return null;
+  if(r){clearTimeout(e.t);fm.delete(k);}
+  return e.f[i]??null;
 }"#;
 
 const BUNDLE_PARTS: [&str; 7] = [
@@ -65,7 +56,7 @@ const BUNDLE_PARTS: [&str; 7] = [
     DISARM,
     SET_VALUE,
     FRAME_OWNER_HELPER,
-    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},frameOwner(arg){return frameOwner(arg);},frameMatchAt(i){return frameMatchAt(i);}};})()",
+    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},frameOwner,frameMatchAt};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);

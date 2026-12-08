@@ -145,7 +145,6 @@ impl FakeBrowser {
                 command,
                 json!({ "object": { "type": "object", "objectId": "main-doc-1" } }),
             ),
-            "Runtime.releaseObject" => replay::answer(command, json!({})),
             "Runtime.callFunctionOn" => {
                 if let Some(object_id) = command["params"]["objectId"].as_str() {
                     let function = command["params"]["functionDeclaration"]

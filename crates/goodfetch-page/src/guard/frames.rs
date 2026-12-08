@@ -1102,12 +1102,12 @@ fn visible_frame_center(
     let top = oy.clamp(0.0, mh);
     let bottom = (oy + fh).clamp(0.0, mh);
     let ax = if right > left {
-        (left + right) / 2.0
+        f64::midpoint(left, right)
     } else {
         (ox + fw / 2.0).clamp(0.0, (mw - 1.0).max(0.0))
     };
     let ay = if bottom > top {
-        (top + bottom) / 2.0
+        f64::midpoint(top, bottom)
     } else {
         (oy + fh / 2.0).clamp(0.0, (mh - 1.0).max(0.0))
     };

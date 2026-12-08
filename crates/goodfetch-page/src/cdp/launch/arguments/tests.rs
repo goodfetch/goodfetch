@@ -12,7 +12,8 @@ use goodfetch_engine::pinned_download::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, Chromiu
 use super::shared_memory_of;
 use super::{
     Arguments, Disposition, GlobalPrivacyControl, Launch, PLAYWRIGHT_SWITCHES, ProfileMode,
-    SwitchKind, Warning, arguments, host_window_user_agent, is_host_window_user_agent,
+    SwitchKind, Warning, arguments, host_window_user_agent, host_window_user_agent_for,
+    is_host_window_user_agent,
 };
 
 const MEBIBYTE: u64 = 1024 * 1024;
@@ -114,19 +115,45 @@ fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
 
 #[test]
 fn only_a_launch_with_a_user_agent_passes_user_agent_flag() {
-    let ua = host_window_user_agent(156);
-    let with_ua = arguments(&Launch {
-        user_agent: Some(&ua),
+    let user_agent = host_window_user_agent(156);
+    let with_user_agent = arguments(&Launch {
+        user_agent: Some(&user_agent),
         ..launch(true, None)
     });
-    let without_ua = arguments(&launch(true, None));
+    let without_user_agent = arguments(&launch(true, None));
+    let blank_user_agent = arguments(&Launch {
+        user_agent: Some("   "),
+        ..launch(true, None)
+    });
 
-    assert!(has(&with_ua, &format!("--user-agent={ua}")));
+    assert!(has(&with_user_agent, &format!("--user-agent={user_agent}")));
     assert!(
-        !without_ua
+        !without_user_agent
             .command_line
             .iter()
             .any(|arg| arg.starts_with("--user-agent="))
+    );
+    assert!(
+        !blank_user_agent
+            .command_line
+            .iter()
+            .any(|arg| arg.starts_with("--user-agent="))
+    );
+}
+
+#[test]
+fn host_window_user_agent_for_keeps_edge_token_and_chrome_default() {
+    let chrome = host_window_user_agent(156);
+    assert_eq!(
+        host_window_user_agent_for("chrome_for_testing", 156),
+        chrome
+    );
+    assert_eq!(host_window_user_agent_for("chrome", 156), chrome);
+    assert_eq!(host_window_user_agent_for("chromium", 156), chrome);
+    assert_eq!(host_window_user_agent_for("brave", 156), chrome);
+    assert_eq!(
+        host_window_user_agent_for("edge", 156),
+        format!("{chrome} Edg/156.0.0.0")
     );
 }
 

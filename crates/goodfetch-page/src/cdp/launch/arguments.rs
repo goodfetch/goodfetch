@@ -428,7 +428,7 @@ pub(crate) enum ProfileMode<'a> {
 
 /// The reduced platform token Chromium puts inside `Mozilla/5.0 (…)` on
 /// this operating system (`GetUnifiedPlatformForUserAgentReduction`).
-const HOST_UA_PLATFORM: &str = if cfg!(target_os = "windows") {
+const HOST_USER_AGENT_PLATFORM: &str = if cfg!(target_os = "windows") {
     "Windows NT 10.0; Win64; x64"
 } else if cfg!(target_os = "macos") {
     "Macintosh; Intel Mac OS X 10_15_7"
@@ -442,8 +442,21 @@ const HOST_UA_PLATFORM: &str = if cfg!(target_os = "windows") {
 /// than `HeadlessChrome/<major>.0.0.0`.
 pub(crate) fn host_window_user_agent(major: u32) -> String {
     format!(
-        "Mozilla/5.0 ({HOST_UA_PLATFORM}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        "Mozilla/5.0 ({HOST_USER_AGENT_PLATFORM}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
     )
+}
+
+/// The reduced window user agent for a browser of `kind` on this operating
+/// system at `major`: Microsoft Edge appends `Edg/<major>.0.0.0` to the
+/// Chromium token, while Chrome, Chromium and Brave use
+/// [`host_window_user_agent`].
+pub(crate) fn host_window_user_agent_for(kind: &str, major: u32) -> String {
+    let base = host_window_user_agent(major);
+    if kind == "edge" {
+        format!("{base} Edg/{major}.0.0.0")
+    } else {
+        base
+    }
 }
 
 /// Whether `user_agent` matches Chromium's reduced window user agent on this
@@ -453,7 +466,7 @@ pub(crate) fn host_window_user_agent(major: u32) -> String {
 pub(crate) fn is_host_window_user_agent(user_agent: &str) -> bool {
     let Some(rest) = user_agent
         .strip_prefix("Mozilla/5.0 (")
-        .and_then(|rest| rest.strip_prefix(HOST_UA_PLATFORM))
+        .and_then(|rest| rest.strip_prefix(HOST_USER_AGENT_PLATFORM))
         .and_then(|rest| rest.strip_prefix(") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"))
         .and_then(|rest| rest.strip_suffix(".0.0.0 Safari/537.36"))
     else {
@@ -589,7 +602,10 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
         arguments.push("--headless".to_owned());
         arguments.push("--window-size=1280,720".to_owned());
     }
-    if let Some(user_agent) = launch.user_agent {
+    if let Some(user_agent) = launch
+        .user_agent
+        .filter(|user_agent| !user_agent.trim().is_empty())
+    {
         arguments.push(format!("--user-agent={user_agent}"));
     }
     append_base_switches(&mut arguments, in_place_profile);

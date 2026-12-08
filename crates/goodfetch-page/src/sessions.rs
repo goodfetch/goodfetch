@@ -5649,8 +5649,9 @@ fn open_seat(
 /// says, and whose Global Privacy Control plan is `gpc`, is placed in its
 /// Run's browser pool (ADRs 0048 and 0129), and the window its browser shows
 /// them in: a `stealth` Session's own, and otherwise the one its
-/// `browser.headless` (own over the Run's) asks for. A dedicated GPC or
-/// profile browser is never shared with another Session.
+/// `browser.headless` (own over the Run's) asks for. A dedicated GPC,
+/// profile, or custom `user_agent` (`#4001`) browser is never shared with
+/// another Session.
 fn placement(
     run: &BrowserRun,
     own: &Values,

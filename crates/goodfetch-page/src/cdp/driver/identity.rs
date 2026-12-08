@@ -149,13 +149,20 @@ const WINDOW_PRODUCT: &str = "Chrome/";
 const SECURE_PAGE: &str = "chrome://version/";
 
 /// What the page reads: every client hint `navigator.userAgentData` gives,
-/// in the shape of CDP's `UserAgentMetadata`.
+/// in the shape of CDP's `UserAgentMetadata`, plus the OS version text
+/// `chrome://version/` displays so macOS and Windows `platformVersion` can be
+/// restored when `--user-agent` blanks high-entropy hints (#4001).
 const READ_HINTS: &str = r#"(async () => {
   const data = navigator.userAgentData;
   const high = await data.getHighEntropyValues([
     "architecture", "bitness", "formFactors", "fullVersionList", "model",
     "platformVersion", "wow64",
   ]);
+  const osVersion = typeof document === "undefined"
+    ? ""
+    : (document.getElementById("os_version")?.textContent?.trim()
+      || document.getElementById("os_type")?.textContent?.trim()
+      || "");
   return {
     brands: data.brands,
     fullVersionList: high.fullVersionList,
@@ -167,8 +174,19 @@ const READ_HINTS: &str = r#"(async () => {
     bitness: high.bitness,
     wow64: high.wow64,
     formFactors: high.formFactors,
+    osVersion,
   };
 })()"#;
+
+/// What [`READ_HINTS`] returns on `chrome://version/`: the browser's client
+/// hints plus its OS version text (absent in scripted browsers).
+#[derive(serde::Deserialize)]
+struct ReadHints {
+    #[serde(flatten)]
+    hints: emulation::UserAgentMetadata,
+    #[serde(default, rename = "osVersion")]
+    os_version: String,
+}
 
 /// The identity a headless browser's pages show: its window's.
 #[derive(Clone, Debug)]
@@ -259,13 +277,110 @@ const fn host_hint_bitness() -> &'static str {
     if usize::BITS == 64 { "64" } else { "32" }
 }
 
+/// Parses a `major.minor[.patch]` macOS version from `chrome://version/`'s OS
+/// version text (e.g. `Version 14.6.1 (Build 23G93)` -> `14.6.1`,
+/// `Version 15.2 (Build 24C101)` -> `15.2.0`), matching Chromium's
+/// `Sec-CH-UA-Platform-Version` formatting.
+fn parse_macos_platform_version(os_version: &str) -> Option<String> {
+    let before_build = os_version.split('(').next().unwrap_or(os_version);
+    for token in before_build.split_whitespace() {
+        let mut parts = token.split('.');
+        let Some(major_str) = parts.next() else {
+            continue;
+        };
+        let Some(minor_str) = parts.next() else {
+            continue;
+        };
+        let patch_str = parts.next().unwrap_or("0");
+        if parts.next().is_some() {
+            continue;
+        }
+        let Ok(major) = major_str.parse::<u32>() else {
+            continue;
+        };
+        if major > 0 && minor_str.parse::<u32>().is_ok() && patch_str.parse::<u32>().is_ok() {
+            return Some(format!("{major}.{minor_str}.{patch_str}"));
+        }
+    }
+    None
+}
+
+/// Extracts the Windows OS build number from `chrome://version/`'s OS version
+/// text (e.g. `11 Version 23H2 (Build 22631.4602)` -> `22631`).
+fn parse_windows_build(os_version: &str) -> Option<u32> {
+    let leading_digits = |text: &str| {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    };
+    if let Some((_, rest)) = os_version.split_once("Build ")
+        && let Some(build) = leading_digits(rest.trim_start())
+    {
+        return Some(build);
+    }
+    if let Some((_, inside)) = os_version.split_once('(') {
+        let inside = inside.split(')').next().unwrap_or(inside);
+        for token in inside.split_whitespace() {
+            if let Some(build) = leading_digits(token)
+                && build >= 10240
+            {
+                return Some(build);
+            }
+        }
+    }
+    None
+}
+
+/// Maps a Windows build number to Chromium's `UniversalApiContract`
+/// `Sec-CH-UA-Platform-Version` value.
+const fn windows_platform_version(build: u32) -> &'static str {
+    match build {
+        26100.. => "19.0.0",
+        22621.. => "15.0.0",
+        22000.. => "14.0.0",
+        19041.. => "10.0.0",
+        18362.. => "8.0.0",
+        17763.. => "7.0.0",
+        17134.. => "6.0.0",
+        16299.. => "5.0.0",
+        15063.. => "4.0.0",
+        14393.. => "3.0.0",
+        10586.. => "2.0.0",
+        10240.. => "1.0.0",
+        _ => "0.3.0",
+    }
+}
+
+/// Restores Chromium's real-window `platformVersion` for `platform` when
+/// `--user-agent` cleared high-entropy hints: Linux stays `""` (matching
+/// Chromium's real window behavior), while macOS and Windows derive their
+/// version from `chrome://version/`'s OS text with platform defaults.
+fn platform_version_for(platform: &str, os_version: &str) -> Option<String> {
+    match platform {
+        "macOS" => {
+            Some(parse_macos_platform_version(os_version).unwrap_or_else(|| "15.0.0".to_owned()))
+        }
+        "Windows" => {
+            let version = if let Some(build) = parse_windows_build(os_version) {
+                windows_platform_version(build)
+            } else if os_version.starts_with("11 ") || os_version.contains("Windows 11") {
+                "15.0.0"
+            } else {
+                "10.0.0"
+            };
+            Some(version.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Restores the high-entropy client hints that Chromium clears when launched
-/// with `--user-agent` (`fullVersionList`, `fullVersion`, `architecture`,
-/// `bitness`, `formFactors`), leaving already-populated hints and empty-brand
-/// scripted browsers untouched (#4001).
+/// with `--user-agent` (`fullVersionList`, `fullVersion`, `platformVersion`
+/// on macOS and Windows, `architecture`, `bitness`, `formFactors`), leaving
+/// already-populated hints and empty-brand scripted browsers untouched (#4001).
 fn complete_high_entropy_hints(
     mut hints: emulation::UserAgentMetadata,
     product: &str,
+    os_version: &str,
 ) -> emulation::UserAgentMetadata {
     let Some(brands) = hints.brands.as_deref().filter(|brands| !brands.is_empty()) else {
         return hints;
@@ -298,6 +413,11 @@ fn complete_high_entropy_hints(
         if hints.full_version.as_deref().is_none_or(str::is_empty) {
             hints.full_version = Some(full.to_owned());
         }
+    }
+    if hints.platform_version.is_empty()
+        && let Some(platform_version) = platform_version_for(&hints.platform, os_version)
+    {
+        hints.platform_version = platform_version;
     }
     if hints.architecture.is_empty() {
         host_hint_architecture().clone_into(&mut hints.architecture);
@@ -358,17 +478,15 @@ pub(super) async fn read(
             &opening,
         )
         .await;
+    let read = hints?;
     Ok(Identity {
         user_agent: window_user_agent(user_agent),
-        hints: complete_high_entropy_hints(hints?, product),
+        hints: complete_high_entropy_hints(read.hints, product, &read.os_version),
     })
 }
 
 /// Loads the secure page on `session` and reads its client hints.
-async fn hints_of(
-    browser: &Browser,
-    session: &TargetSession,
-) -> Result<emulation::UserAgentMetadata, CallError> {
+async fn hints_of(browser: &Browser, session: &TargetSession) -> Result<ReadHints, CallError> {
     let opening = browser.launching();
     let mut events = browser.connection.subscribe(Some(session));
     browser
@@ -525,7 +643,7 @@ mod tests {
             form_factors: Some(Vec::new()),
         };
 
-        let completed = complete_high_entropy_hints(cleared, "Chrome/156.0.8078.4");
+        let completed = complete_high_entropy_hints(cleared, "Chrome/156.0.8078.4", "Linux");
 
         assert_eq!(
             completed.full_version_list,
@@ -541,9 +659,100 @@ mod tests {
             ])
         );
         assert_eq!(completed.full_version.as_deref(), Some("156.0.8078.4"));
+        assert_eq!(completed.platform_version, "");
         assert_ne!(completed.architecture, "");
         assert!(completed.bitness.as_deref().is_some_and(|b| !b.is_empty()));
         assert_eq!(completed.form_factors, Some(vec!["Desktop".to_owned()]));
+    }
+
+    #[test]
+    fn complete_high_entropy_hints_restores_platform_version_on_macos_and_windows() {
+        let cleared = |platform: &str| emulation::UserAgentMetadata {
+            brands: Some(vec![emulation::UserAgentBrandVersion {
+                brand: "Chromium".to_owned(),
+                version: "156".to_owned(),
+            }]),
+            full_version_list: Some(Vec::new()),
+            full_version: None,
+            platform: platform.to_owned(),
+            platform_version: String::new(),
+            architecture: String::new(),
+            model: String::new(),
+            mobile: false,
+            bitness: Some(String::new()),
+            wow64: Some(false),
+            form_factors: Some(Vec::new()),
+        };
+
+        assert_eq!(
+            complete_high_entropy_hints(
+                cleared("macOS"),
+                "Chrome/156.0.8078.4",
+                "Version 14.6.1 (Build 23G93)",
+            )
+            .platform_version,
+            "14.6.1"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(
+                cleared("macOS"),
+                "Chrome/156.0.8078.4",
+                "Version 15.2 (Build 24C101)",
+            )
+            .platform_version,
+            "15.2.0"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(cleared("macOS"), "Chrome/156.0.8078.4", "")
+                .platform_version,
+            "15.0.0"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(
+                cleared("Windows"),
+                "Chrome/156.0.8078.4",
+                "10 Version 22H2 (Build 19045.5011)",
+            )
+            .platform_version,
+            "10.0.0"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(
+                cleared("Windows"),
+                "Chrome/156.0.8078.4",
+                "11 Version 21H2 (Build 22000.2538)",
+            )
+            .platform_version,
+            "14.0.0"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(
+                cleared("Windows"),
+                "Chrome/156.0.8078.4",
+                "11 Version 23H2 (Build 22631.4602)",
+            )
+            .platform_version,
+            "15.0.0"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(
+                cleared("Windows"),
+                "Chrome/156.0.8078.4",
+                "11 Version 24H2 (Build 26100.2033)",
+            )
+            .platform_version,
+            "19.0.0"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(cleared("Windows"), "Chrome/156.0.8078.4", "")
+                .platform_version,
+            "10.0.0"
+        );
+        assert_eq!(
+            complete_high_entropy_hints(cleared("Linux"), "Chrome/156.0.8078.4", "Linux")
+                .platform_version,
+            ""
+        );
     }
 
     #[test]
@@ -558,8 +767,8 @@ mod tests {
                 version: "156.0.8078.4".to_owned(),
             }]),
             full_version: Some("156.0.8078.4".to_owned()),
-            platform: "Linux".to_owned(),
-            platform_version: "6.8.0".to_owned(),
+            platform: "macOS".to_owned(),
+            platform_version: "14.5.0".to_owned(),
             architecture: "arm".to_owned(),
             model: String::new(),
             mobile: false,
@@ -568,7 +777,11 @@ mod tests {
             form_factors: Some(vec!["Desktop".to_owned()]),
         };
         assert_eq!(
-            complete_high_entropy_hints(populated.clone(), "Chrome/156.0.8078.4"),
+            complete_high_entropy_hints(
+                populated.clone(),
+                "Chrome/156.0.8078.4",
+                "Version 15.2 (Build 24C101)",
+            ),
             populated
         );
 
@@ -576,7 +789,7 @@ mod tests {
             brands: Some(Vec::new()),
             full_version_list: Some(Vec::new()),
             full_version: None,
-            platform: "Linux".to_owned(),
+            platform: "macOS".to_owned(),
             platform_version: String::new(),
             architecture: String::new(),
             model: String::new(),
@@ -586,7 +799,11 @@ mod tests {
             form_factors: None,
         };
         assert_eq!(
-            complete_high_entropy_hints(scripted.clone(), "Chrome/156.0.8078.4"),
+            complete_high_entropy_hints(
+                scripted.clone(),
+                "Chrome/156.0.8078.4",
+                "Version 15.2 (Build 24C101)",
+            ),
             scripted
         );
     }

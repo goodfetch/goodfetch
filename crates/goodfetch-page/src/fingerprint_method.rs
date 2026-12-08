@@ -4,12 +4,14 @@
 //! fills only its primitives: where its Sessions are placed, its CDP
 //! Emulation values and its init script.
 //!
-//! `none`, `js_injection` and `basic` share a browser process as contexts,
-//! and none adds a Chromium launch flag of its own yet; [`wpt_launch_args`]
-//! emits the engine's Chromium launch arguments for `none` and `js_injection`
-//! with [`WPT_IDENTITY_SEED`] for `xtask codegen` (ADR 0074; ticket #395),
-//! and `engine`'s flags join it when the Goodfetch Chromium build lands
-//! (#969). `basic` has each page show its values
+//! `none` and `js_injection` share a browser process as contexts and add no
+//! Chromium launch flag of their own; `basic` shares a browser process when
+//! its drawn user agent matches the host browser's reduced window user agent
+//! and otherwise runs in its own process with its drawn `--user-agent`
+//! (#4001). [`wpt_launch_args`] emits the engine's Chromium launch arguments
+//! for `none` and `js_injection` with [`WPT_IDENTITY_SEED`] for
+//! `xtask codegen` (ADR 0074; ticket #395), and `engine`'s flags join it when
+//! the Goodfetch Chromium build lands (#969). `basic` has each page show its values
 //! through the browser's own overrides, and `js_injection` through a script
 //! run in the main world of each document of the page's own process, which
 //! Provenance marks as a main-world injection (ADRs 0019 and 0048). None of
@@ -96,9 +98,11 @@ impl Method {
         }
     }
 
-    /// Method-specific Chromium launch arguments derived from `profile`.
-    /// `none`, `js_injection` and `basic` share a browser process and need no
-    /// extra flags of their own; `engine`'s flags join here in #969.
+    /// Method-specific Chromium launch arguments derived from `profile` for
+    /// [`wpt_launch_args`]: `none`, `js_injection` and `basic` add no static
+    /// WPT flags here (`basic`'s per-Session `--user-agent` override is applied
+    /// by [`FingerprintPlan::launch_user_agent`] on an `OwnProcess` launch,
+    /// #4001); `engine`'s flags join here in #969.
     fn launch_arguments(self, _profile: &IdentityProfile) -> Vec<String> {
         match self {
             Self::None | Self::JsInjection | Self::Basic => Vec::new(),

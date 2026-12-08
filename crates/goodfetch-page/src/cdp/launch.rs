@@ -403,49 +403,44 @@ async fn executable(
 /// Extracts the major version from a pinned build ID or `executable --version`
 /// line (e.g. `156.0.8078.4-linux64` or `Google Chrome for Testing 156.0.8078.4`).
 fn parse_major_version(text: &str) -> Option<u32> {
-    text.split_whitespace()
-        .find_map(|token| {
-            let candidate = token.split('-').next()?;
-            candidate
-                .contains('.')
-                .then(|| goodfetch_identity_profile::BrowserVersion::parse(candidate))
-                .flatten()
-        })
-        .map(|version| version.major())
+    text.split_whitespace().find_map(|token| {
+        let candidate = token.split('-').next()?;
+        candidate
+            .contains('.')
+            .then(|| goodfetch_identity_profile::BrowserVersion::parse(candidate))
+            .flatten()
+            .map(|version| version.major())
+            .filter(|&major| major > 0)
+    })
 }
 
 /// Reads the Chromium major version from `executable --version` when launching
 /// an unpinned installed browser that needs a version-matched `--user-agent`.
-async fn probe_browser_major(executable: &Path) -> Option<u32> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Command::new(executable)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    parse_major_version(&String::from_utf8_lossy(&output.stdout))
+/// Delegates to [`crate::document_request::printed_version`] so the child runs
+/// inside a [`Children`] process group / Job Object with bounded stdout, an
+/// `ExitStatus::success` check, and `clock`-driven deadline cleanup.
+async fn probe_browser_major(executable: &Path, clock: &Clock) -> Option<u32> {
+    let printed = crate::document_request::printed_version(executable, clock)
+        .await
+        .ok()??;
+    parse_major_version(&printed)
 }
 
 /// Computes the process-level `--user-agent` argument for a Chromium launch so
 /// shared and service workers read one `navigator.userAgent` with no
-/// `HeadlessChrome` (#4001): a Session's custom identity UA (refreshed to the
-/// launched browser's major version) when one is requested, else the host's
-/// reduced window UA for a headless full-build launch.
+/// `HeadlessChrome` (#4001): a Session's custom identity user agent (refreshed
+/// to the launched browser's major version) when one is requested, else the
+/// host's reduced window user agent for `kind` on a headless full-build launch.
 async fn launch_user_agent(
-    executable: &Path,
-    pinned_major: Option<u32>,
+    (executable, kind, pinned_major): (&Path, &str, Option<u32>),
+    clock: &Clock,
     (headless, headless_shell): (bool, bool),
     custom_user_agent: Option<&str>,
 ) -> Option<String> {
-    if let Some(template) = custom_user_agent {
+    if let Some(template) = custom_user_agent.filter(|text| !text.trim().is_empty()) {
         let major = match pinned_major {
             Some(major) => Some(major),
-            None => probe_browser_major(executable).await,
+            None => probe_browser_major(executable, clock).await,
         };
         return Some(major.map_or_else(
             || template.to_owned(),
@@ -455,9 +450,9 @@ async fn launch_user_agent(
     if headless && !headless_shell {
         let major = match pinned_major {
             Some(major) => Some(major),
-            None => probe_browser_major(executable).await,
+            None => probe_browser_major(executable, clock).await,
         };
-        return major.map(arguments::host_window_user_agent);
+        return major.map(|major| arguments::host_window_user_agent_for(kind, major));
     }
     None
 }
@@ -575,8 +570,8 @@ pub(crate) async fn launch(
     let data_folder = prepare_data_folder(run, on, number, profile, &executable).await?;
     let remove_data_folder = profile.is_none().then(|| data_folder.clone());
     let user_agent = launch_user_agent(
-        &executable,
-        pinned_major,
+        (&executable, kind, pinned_major),
+        &on.clock(),
         (headless, shell.is_some()),
         custom_user_agent,
     )
@@ -1483,30 +1478,86 @@ mod tests {
             parse_major_version("Chromium 131.0.6778.85 Arch Linux"),
             Some(131)
         );
+        assert_eq!(parse_major_version("0.1.0"), None);
+        assert_eq!(parse_major_version("0.0.0.0"), None);
+        assert_eq!(parse_major_version("0.1.0 156.0.8078.4"), Some(156));
         assert_eq!(parse_major_version("64-bit no version here"), None);
     }
 
     #[test]
-    fn launch_user_agent_matches_headless_full_build_and_custom_identity() {
+    fn launch_user_agent_matches_headless_full_build_edge_and_custom_identity() {
         let rt = goodfetch_runtime::current_thread()
             .enable_all()
             .build()
             .expect("invariant: runtime starts");
         let missing = Path::new("/nonexistent/chrome");
+        let clock = goodfetch_engine::clock::Clock::system();
         rt.block_on(async {
-            let headless = launch_user_agent(missing, Some(156), (true, false), None).await;
+            let headless = launch_user_agent(
+                (missing, "chrome_for_testing", Some(156)),
+                &clock,
+                (true, false),
+                None,
+            )
+            .await;
             assert_eq!(headless, Some(arguments::host_window_user_agent(156)));
+            let headless_edge = launch_user_agent(
+                (missing, "edge", Some(156)),
+                &clock,
+                (true, false),
+                None,
+            )
+            .await;
             assert_eq!(
-                launch_user_agent(missing, Some(156), (true, true), None).await,
+                headless_edge,
+                Some(format!(
+                    "{} Edg/156.0.0.0",
+                    arguments::host_window_user_agent(156)
+                ))
+            );
+            assert_eq!(
+                launch_user_agent(
+                    (missing, "chrome_headless_shell", Some(156)),
+                    &clock,
+                    (true, true),
+                    None,
+                )
+                .await,
                 None
             );
             assert_eq!(
-                launch_user_agent(missing, Some(156), (false, false), None).await,
+                launch_user_agent(
+                    (missing, "chrome_for_testing", Some(156)),
+                    &clock,
+                    (false, false),
+                    None,
+                )
+                .await,
                 None
+            );
+            assert_eq!(
+                launch_user_agent(
+                    (missing, "chrome_for_testing", Some(156)),
+                    &clock,
+                    (false, false),
+                    Some("   "),
+                )
+                .await,
+                None
+            );
+            assert_eq!(
+                launch_user_agent(
+                    (missing, "chrome_for_testing", Some(156)),
+                    &clock,
+                    (true, false),
+                    Some(""),
+                )
+                .await,
+                Some(arguments::host_window_user_agent(156))
             );
             let custom = launch_user_agent(
-                missing,
-                Some(156),
+                (missing, "chrome_for_testing", Some(156)),
+                &clock,
                 (false, false),
                 Some(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",

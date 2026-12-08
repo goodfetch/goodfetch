@@ -86,8 +86,9 @@ use rules::{Limits, Opens, Seats, Stage, Use};
 
 /// How a Session's seat is placed in its Run's browser pool: shared with
 /// other Sessions of the Run, or in a browser process of its own, which
-/// alone may enable browser-wide Global Privacy Control (`gpc`, ADR 0048)
-/// or launch on an in-place Profile directory (ADR 0056, ticket #737).
+/// alone may enable browser-wide Global Privacy Control (`gpc`, ADR 0048),
+/// launch on an in-place Profile directory (ADR 0056, ticket #737), or pass
+/// a Session-specific `--user-agent` (`user_agent`, #4001).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BrowserPlacement {
     /// Shares the first browser of the Run with room.

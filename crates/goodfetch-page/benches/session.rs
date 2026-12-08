@@ -619,13 +619,16 @@ impl Reading {
     }
 }
 
-/// The browser's one page: its frame's document, by its loader, each
-/// isolated world it made, by its context, with the document it was made in,
-/// and each installed page-function walker handle (`objectId`), with its
-/// frame, document loader, and context.
+/// The browser's one page: its frame's current document URL and unique
+/// per-navigation `loaderId`, each isolated world it made (by its context,
+/// with the frame and document loader it was made in), and each installed
+/// page-function walker or guard handle (`objectId`, with its frame, document
+/// loader, and context).
 #[derive(Default)]
 pub(crate) struct Page {
+    url: String,
     loader: String,
+    next_loader: u64,
     worlds: BTreeMap<u64, (String, String)>,
     walkers: BTreeMap<String, (String, String, u64)>,
     guards: BTreeMap<String, (String, String, u64)>,
@@ -638,6 +641,26 @@ impl Page {
             loader: "loader".to_owned(),
             ..Self::default()
         }
+    }
+
+    /// Advances to a fresh unique `loaderId` for a navigation to `url`,
+    /// matching Chromium's distinct `devtools_navigation_token` per
+    /// cross-document load even when reloading the same URL.
+    fn navigate_to(&mut self, url: &str) -> String {
+        self.next_loader += 1;
+        url.clone_into(&mut self.url);
+        self.loader = format!("loader-{}", self.next_loader);
+        self.loader.clone()
+    }
+
+    /// Resets per-target document state when a new non-background target opens,
+    /// keeping `next_loader` monotonic across targets in the browser session.
+    fn reset_document(&mut self) {
+        self.url.clear();
+        "loader".clone_into(&mut self.loader);
+        self.worlds.clear();
+        self.walkers.clear();
+        self.guards.clear();
     }
 }
 
@@ -737,6 +760,7 @@ enum RequestPhase {
 /// A request the browser paused, by its interception ID.
 struct Request {
     url: String,
+    loader: String,
     network_id: String,
     frame_id: String,
     kind: &'static str,
@@ -798,6 +822,7 @@ impl Requests {
             id.clone(),
             Request {
                 url: url.to_owned(),
+                loader: url.to_owned(),
                 network_id: network_id.clone(),
                 frame_id: FRAME.to_owned(),
                 kind: "Document",
@@ -830,6 +855,7 @@ impl Requests {
     fn navigate_unpaused(
         &mut self,
         url: &str,
+        loader: &str,
         frame_id: &str,
         context_id: &str,
         units: &Units,
@@ -838,7 +864,7 @@ impl Requests {
         let network_id = format!("network-{}", self.next);
         // 1 Document + 5 subresources, matching `answered`'s `subresources`.
         units.requests.fetch_add(6, Ordering::Relaxed);
-        let mut events = navigated(url, &network_id, frame_id, false);
+        let mut events = navigated(url, loader, &network_id, frame_id, false);
         if let Some(attached) = self.attach_service_worker_if_due(url, context_id, units) {
             events.push(attached);
         }
@@ -892,6 +918,7 @@ impl Requests {
             id.clone(),
             Request {
                 url: url.to_owned(),
+                loader: String::new(),
                 network_id: network_id.clone(),
                 frame_id: SERVICE_WORKER_TARGET.to_owned(),
                 kind,
@@ -924,7 +951,7 @@ impl Requests {
         &mut self,
         url: &str,
         kind: &'static str,
-        document: &str,
+        (document, loader): (&str, &str),
         frame_id: &str,
         hidden: bool,
         units: &Units,
@@ -953,7 +980,7 @@ impl Requests {
                 "sessionId": SESSION,
                 "params": {
                     "requestId": network_id,
-                    "loaderId": document,
+                    "loaderId": loader,
                     "documentURL": document,
                     "request": request,
                     "timestamp": 0.0,
@@ -982,6 +1009,7 @@ impl Requests {
             id,
             Request {
                 url: url.to_owned(),
+                loader: loader.to_owned(),
                 network_id,
                 frame_id: frame_id.to_owned(),
                 kind,
@@ -998,9 +1026,10 @@ impl Requests {
     /// (ADR 0140, #2381).
     fn pause_gated_navigation(&mut self, url: &str, frame_id: &str, units: &Units) -> Vec<Value> {
         self.next += 1;
-        let (id, network_id) = (
+        let (id, network_id, loader) = (
             format!("interception-{}", self.next),
             format!("network-{}", self.next),
+            format!("gated-loader-{}", self.next),
         );
         let request = json!({
             "url": url,
@@ -1015,7 +1044,7 @@ impl Requests {
                 "sessionId": SESSION,
                 "params": {
                     "requestId": network_id,
-                    "loaderId": url,
+                    "loaderId": loader,
                     "documentURL": url,
                     "request": request,
                     "timestamp": 0.0,
@@ -1044,6 +1073,7 @@ impl Requests {
             id,
             Request {
                 url: url.to_owned(),
+                loader,
                 network_id,
                 frame_id: frame_id.to_owned(),
                 kind: "Document",
@@ -1079,7 +1109,7 @@ impl Requests {
                     },
                 },
             })],
-            "Fetch.continueWithAuth" => navigated(url, network_id, FRAME, false),
+            "Fetch.continueWithAuth" => navigated(url, url, network_id, FRAME, false),
             _ => Vec::new(),
         }
     }
@@ -1241,6 +1271,7 @@ impl Requests {
             }
             "Fetch.continueResponse" if request.hidden => {
                 let url = request.url.clone();
+                let loader = request.loader.clone();
                 let network_id = request.network_id.clone();
                 vec![
                     json!({
@@ -1248,7 +1279,7 @@ impl Requests {
                         "sessionId": SESSION,
                         "params": {
                             "requestId": network_id,
-                            "loaderId": url,
+                            "loaderId": loader,
                             "timestamp": 0.0,
                             "type": "Document",
                             "response": {
@@ -1281,8 +1312,15 @@ impl Requests {
             }
             "Fetch.continueResponse" if request.kind == "Document" => {
                 let url = request.url.clone();
+                let loader = request.loader.clone();
                 let frame_id = request.frame_id.clone();
-                let mut events = navigated(&url, &request.network_id, &frame_id, proxy_auth_armed);
+                let mut events = navigated(
+                    &url,
+                    &loader,
+                    &request.network_id,
+                    &frame_id,
+                    proxy_auth_armed,
+                );
                 // The page's subresources, before its `load`: an egress-refused
                 // image, a Filter-list-blocked script, a redirect stand-in
                 // script, a plain image that `browser.block_resources` blocks
@@ -1301,7 +1339,14 @@ impl Requests {
                     .expect("invariant: a navigation loads");
                 let load = events.split_off(at);
                 for (sub_url, kind) in subresources {
-                    events.extend(self.pause(sub_url, kind, &url, &frame_id, false, units));
+                    events.extend(self.pause(
+                        sub_url,
+                        kind,
+                        (&url, &loader),
+                        &frame_id,
+                        false,
+                        units,
+                    ));
                 }
                 if let Some(attached) = self.attach_service_worker_if_due(&url, context_id, units) {
                     events.push(attached);
@@ -1355,7 +1400,7 @@ impl Requests {
         method: &str,
         session_id: Option<&str>,
         params: &Value,
-        (frame_id, context_id, hop): (&str, &str, bool),
+        (frame_id, context_id, loader, hop): (&str, &str, &str, bool),
         units: &Units,
     ) -> Vec<Value> {
         if session_id == Some(SERVICE_WORKER_SESSION) && method.starts_with("Fetch.") {
@@ -1398,9 +1443,9 @@ impl Requests {
                 return self.pause_auth_probe(url);
             }
             if session_id.is_some_and(|session_id| self.fetch_enabled.contains(session_id)) {
-                return self.pause(url, "Document", url, frame_id, hop, units);
+                return self.pause(url, "Document", (url, loader), frame_id, hop, units);
             }
-            return self.navigate_unpaused(url, frame_id, context_id, units);
+            return self.navigate_unpaused(url, loader, frame_id, context_id, units);
         }
         if method == "Fetch.continueRequest" {
             let is_probe = params["requestId"]
@@ -1534,11 +1579,14 @@ fn benchmark_answered(
                     Vec::new(),
                 )));
             }
-            url.clone_into(&mut page.loader);
+            let loader = page.navigate_to(url);
             if url.starts_with(BUILDS_OWN) || url == "about:blank" {
                 return Some(Ok((json!({ "frameId": frame_id }), Vec::new())));
             }
-            (json!({ "frameId": frame_id, "loaderId": url }), Vec::new())
+            (
+                json!({ "frameId": frame_id, "loaderId": loader }),
+                Vec::new(),
+            )
         }
         "DOM.getDocument" => (
             json!({ "root": {
@@ -1548,13 +1596,13 @@ fn benchmark_answered(
                 "nodeName": "#document",
                 "localName": "",
                 "nodeValue": "",
-                "documentURL": page.loader,
-                "baseURL": page.loader,
+                "documentURL": page.url,
+                "baseURL": page.url,
             } }),
             Vec::new(),
         ),
         "DOM.getOuterHTML" => {
-            let outer_html = if page.loader == SHIFT_JIS_PAGE {
+            let outer_html = if page.url == SHIFT_JIS_PAGE {
                 SHIFT_JIS_SERIALIZED
             } else {
                 SERIALIZED
@@ -1650,7 +1698,7 @@ fn call_function_on(
             Vec::new(),
         ));
     }
-    Ok(called(params, &page.loader))
+    Ok(called(params, &page.url))
 }
 
 /// The browser's error for a call on `object_id`, a guard bundle handle of a
@@ -1857,7 +1905,13 @@ fn socket_and_console_events(request: &str) -> [Value; 6] {
 
 /// Document network events (`requestWillBeSent`, `responseReceived`,
 /// `dataReceived`, `loadingFinished`) for a document navigation to `url`.
-fn document_network_events(url: &str, request: &str, frame_id: &str, proxied: bool) -> [Value; 4] {
+fn document_network_events(
+    url: &str,
+    loader: &str,
+    request: &str,
+    frame_id: &str,
+    proxied: bool,
+) -> [Value; 4] {
     let (status, status_text) = if url == CHALLENGE_PAGE {
         (403, "Forbidden")
     } else {
@@ -1879,7 +1933,7 @@ fn document_network_events(url: &str, request: &str, frame_id: &str, proxied: bo
             "sessionId": SESSION,
             "params": {
                 "requestId": request,
-                "loaderId": url,
+                "loaderId": loader,
                 "documentURL": url,
                 "request": {
                     "url": url,
@@ -1901,7 +1955,7 @@ fn document_network_events(url: &str, request: &str, frame_id: &str, proxied: bo
             "sessionId": SESSION,
             "params": {
                 "requestId": request,
-                "loaderId": url,
+                "loaderId": loader,
                 "timestamp": 0.0,
                 "type": "Document",
                 "response": {
@@ -1946,10 +2000,10 @@ fn document_network_events(url: &str, request: &str, frame_id: &str, proxied: bo
 /// the network answered with a 200, and that committed and loaded, firing
 /// every network, WebSocket, lifecycle, console, and uncaught-exception event
 /// a page can produce (`C1.page_events_no_listener`, ADR 0140, #2374).
-fn navigated(url: &str, request: &str, frame_id: &str, proxied: bool) -> Vec<Value> {
+fn navigated(url: &str, loader: &str, request: &str, frame_id: &str, proxied: bool) -> Vec<Value> {
     let frame = json!({
         "id": frame_id,
-        "loaderId": url,
+        "loaderId": loader,
         "url": url,
         "domainAndRegistry": "",
         "securityOrigin": url,
@@ -1963,11 +2017,13 @@ fn navigated(url: &str, request: &str, frame_id: &str, proxied: bool) -> Vec<Val
         json!({
             "method": "Page.lifecycleEvent",
             "sessionId": SESSION,
-            "params": { "frameId": frame_id, "loaderId": url, "name": name, "timestamp": 0.0 },
+            "params": { "frameId": frame_id, "loaderId": loader, "name": name, "timestamp": 0.0 },
         })
     };
     let mut events = vec![lifecycle("init")];
-    events.extend(document_network_events(url, request, frame_id, proxied));
+    events.extend(document_network_events(
+        url, loader, request, frame_id, proxied,
+    ));
     events.extend([
         json!({
             "method": "Page.frameNavigated",
@@ -2314,7 +2370,7 @@ fn record_target_command(
         attachments.background_next = background;
         attachments.hidden_next = !background && hidden;
         if !background {
-            *page = Page::blank();
+            page.reset_document();
             counts.pages.fetch_add(1, Ordering::Relaxed);
             if hidden {
                 counts.hidden_pages.fetch_add(1, Ordering::Relaxed);
@@ -2402,7 +2458,7 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
                 method,
                 session_id,
                 &command["params"],
-                (&frame_id, &context_id, on_hop),
+                (&frame_id, &context_id, &page.loader, on_hop),
                 &counts.units,
             ));
             let on_background = session_id.is_some_and(|s| attachments.background.contains(s));

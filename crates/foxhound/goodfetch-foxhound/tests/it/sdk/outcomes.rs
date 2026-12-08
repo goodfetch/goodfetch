@@ -257,10 +257,13 @@ fn build_outcomes_crawl(
 fn outcomes_filter_stalled_reader_and_retry_failed_supersedes_by_request_id() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let ok_url = site.url("access.test", "/corpus/article?n=1");
-    let skip_url = site.url("access.test", "/corpus/article?n=2");
-    let fail_url = site.url("access.test", "/corpus/article?n=3");
-    let block_url = site.url("access.test", "/corpus/article?n=4");
+    // Use distinct pages with distinct content so Frontier's `no_effect_parameter`
+    // learning (ADR 0005: 3 matching pairs) never merges `block_url` as a
+    // `duplicate` skip before its handler runs.
+    let ok_url = site.url("catalog.test", "/catalog/1");
+    let skip_url = site.url("catalog.test", "/catalog/2");
+    let fail_url = site.url("catalog.test", "/catalog/3");
+    let block_url = site.url("catalog.test", "/catalog/4");
     let run_id = RunId::parse("rust-outcomes-retry").unwrap();
 
     let retry_entered = Arc::new(tokio::sync::Notify::new());

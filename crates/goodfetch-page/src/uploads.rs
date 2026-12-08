@@ -245,12 +245,63 @@ pub(crate) async fn stage_streamed(
 
     let open_dir = dir.clone();
     let open_partial = partial_path.clone();
-    let mut file = identity
+    let file = identity
         .owner()
         .blocking(move || create_partial_file(&open_dir, &open_partial))
         .await
         .map_err(|error| storage_io_error(identity, &error, "create staged upload file"))?;
 
+    let (file, total_size, sha256) =
+        match receive_streamed_chunks(identity, &params.name, file, context).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                cleanup_dir(identity, dir).await;
+                return Err(error);
+            }
+        };
+
+    let rename_from = partial_path;
+    let rename_to = final_path.clone();
+    if let Err(error) = identity
+        .owner()
+        .blocking(move || finalize_partial_file(file, &rename_from, &rename_to))
+        .await
+    {
+        cleanup_dir(identity, dir).await;
+        return Err(storage_io_error(
+            identity,
+            &error,
+            "finalize staged upload file",
+        ));
+    }
+
+    uploads.register(
+        upload_id.clone(),
+        StagedUpload {
+            path: final_path,
+            name: params.name.clone(),
+            mime_type: params.mime_type,
+            size: total_size,
+            sha256: sha256.clone(),
+        },
+    );
+
+    Ok(UploadedFile {
+        upload_id,
+        name: params.name,
+        size: total_size,
+        sha256,
+    })
+}
+
+/// Receives credited `$/upload_chunk` notifications into `file`, returning the
+/// completed handle, total decoded byte count, and lowercase hex SHA-256.
+async fn receive_streamed_chunks(
+    identity: &RunIdentity,
+    name: &str,
+    mut file: std::fs::File,
+    context: &CallContext,
+) -> Result<(std::fs::File, u64, String), CallError> {
     let input = context.input();
     let mut credits = UPLOAD_CHUNK_CREDITS;
     let granted = input
@@ -263,7 +314,6 @@ pub(crate) async fn stage_streamed(
         )
         .await;
     if !granted {
-        cleanup_dir(identity, dir).await;
         return Err(upload_cancelled());
     }
 
@@ -272,48 +322,25 @@ pub(crate) async fn stage_streamed(
     let mut finished = false;
 
     loop {
-        let next = match input.next().await {
-            Ok(Some(msg)) => msg,
-            Ok(None) => break,
-            Err(error) => {
-                drop(file);
-                cleanup_dir(identity, dir).await;
-                return Err(error);
-            }
+        let Some(next) = input.next().await? else {
+            break;
         };
-        let chunk: UploadChunkParams = match next.read() {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                drop(file);
-                cleanup_dir(identity, dir).await;
-                return Err(invalid(format!(
-                    "invalid `$/upload_chunk` payload: {error}"
-                )));
-            }
-        };
+        let chunk: UploadChunkParams = next
+            .read()
+            .map_err(|error| invalid(format!("invalid `$/upload_chunk` payload: {error}")))?;
         if credits == 0 {
-            drop(file);
-            cleanup_dir(identity, dir).await;
             return Err(invalid(
                 "a `$/upload_chunk` arrived with 0 credits granted: honour `$/credit` grants",
             ));
         }
         credits -= 1;
 
-        let bytes = match BASE64.decode(chunk.data_base64.as_bytes()) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                drop(file);
-                cleanup_dir(identity, dir).await;
-                return Err(invalid(format!(
-                    "upload `{}` has invalid Base64 in `$/upload_chunk`",
-                    params.name
-                )));
-            }
+        let Ok(bytes) = BASE64.decode(chunk.data_base64.as_bytes()) else {
+            return Err(invalid(format!(
+                "upload `{name}` has invalid Base64 in `$/upload_chunk`"
+            )));
         };
         if bytes.len() > CHUNK_BYTES {
-            drop(file);
-            cleanup_dir(identity, dir).await;
             return Err(invalid(format!(
                 "upload chunk of {} bytes exceeds the {CHUNK_BYTES}-byte limit",
                 bytes.len()
@@ -323,17 +350,15 @@ pub(crate) async fn stage_streamed(
         if !bytes.is_empty() {
             hasher.update(&bytes);
             total_size = total_size.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-            let write_result = identity
+            let (returned, write_res) = identity
                 .owner()
                 .blocking(move || {
                     let res = file.write_all(&bytes);
                     (file, res)
                 })
                 .await;
-            file = write_result.0;
-            if let Err(error) = write_result.1 {
-                drop(file);
-                cleanup_dir(identity, dir).await;
+            file = returned;
+            if let Err(error) = write_res {
                 return Err(storage_io_error(identity, &error, "write upload chunk"));
             }
         }
@@ -359,8 +384,6 @@ pub(crate) async fn stage_streamed(
     }
 
     if !finished {
-        drop(file);
-        cleanup_dir(identity, dir).await;
         if context.is_cancelled() {
             return Err(upload_cancelled());
         }
@@ -369,39 +392,7 @@ pub(crate) async fn stage_streamed(
         ));
     }
 
-    let rename_from = partial_path;
-    let rename_to = final_path.clone();
-    if let Err(error) = identity
-        .owner()
-        .blocking(move || finalize_partial_file(file, &rename_from, &rename_to))
-        .await
-    {
-        cleanup_dir(identity, dir).await;
-        return Err(storage_io_error(
-            identity,
-            &error,
-            "finalize staged upload file",
-        ));
-    }
-
-    let sha256 = hex_lower(&hasher.finalize());
-    uploads.register(
-        upload_id.clone(),
-        StagedUpload {
-            path: final_path,
-            name: params.name.clone(),
-            mime_type: params.mime_type,
-            size: total_size,
-            sha256: sha256.clone(),
-        },
-    );
-
-    Ok(UploadedFile {
-        upload_id,
-        name: params.name,
-        size: total_size,
-        sha256,
-    })
+    Ok((file, total_size, hex_lower(&hasher.finalize())))
 }
 
 /// Resolves and stages `files` into absolute paths inside `<run_folder>/uploads/...`
@@ -431,32 +422,12 @@ pub(crate) async fn resolve_input_files(
     for (index, item) in parsed.into_iter().enumerate() {
         match item {
             ParsedInputFile::Uploaded(upload_id) => {
-                let Some((owner_run, _)) = upload_id.split() else {
-                    return Err(invalid(format!("unknown upload `{}`", upload_id.0)));
-                };
-                if owner_run != *identity.id() {
-                    return Err(invalid(format!(
-                        "upload `{}` does not belong to Run `{}`",
-                        upload_id.0,
-                        identity.id()
-                    )));
-                }
-                let Some(entry) = uploads.lookup(&upload_id) else {
-                    return Err(invalid(format!(
-                        "unknown upload `{}`: stage it with `run.upload_file` first",
-                        upload_id.0
-                    )));
-                };
-                resolved.push(entry.path.to_string_lossy().into_owned());
+                resolved.push(resolve_uploaded(identity, uploads, &upload_id)?);
             }
             ParsedInputFile::InMemory { name, bytes } => {
                 check_storage_not_critical(identity, run_files)?;
                 let seq = *batch_seq.get_or_insert_with(|| uploads.next_seq());
-                let dir = identity
-                    .folder()
-                    .join(UPLOADS_DIR)
-                    .join(format!("batch-{seq}"))
-                    .join(index.to_string());
+                let dir = batch_item_dir(identity, seq, index);
                 let target = dir.join(&name);
                 let write_target = target.clone();
                 identity
@@ -470,56 +441,88 @@ pub(crate) async fn resolve_input_files(
             }
             ParsedInputFile::LocalPath { path, name } => {
                 check_storage_not_critical(identity, run_files)?;
-                let source = PathBuf::from(&path);
-                let file_name = match name {
-                    Some(explicit) => explicit,
-                    None => {
-                        let derived = source
-                            .file_name()
-                            .and_then(|segment| segment.to_str())
-                            .ok_or_else(|| {
-                                invalid(format!(
-                                    "upload path `{path}` does not end in a valid UTF-8 file name"
-                                ))
-                            })?
-                            .to_owned();
-                        validate_file_name(&derived)?;
-                        derived
-                    }
-                };
                 let seq = *batch_seq.get_or_insert_with(|| uploads.next_seq());
-                let dir = identity
-                    .folder()
-                    .join(UPLOADS_DIR)
-                    .join(format!("batch-{seq}"))
-                    .join(index.to_string());
-                let target = dir.join(&file_name);
-                let copy_target = target.clone();
-                let copy_path = path.clone();
-                let outcome = identity
-                    .owner()
-                    .blocking(move || copy_local_upload(&source, &dir, &copy_target))
-                    .await;
-                match outcome {
-                    Ok(()) => resolved.push(target.to_string_lossy().into_owned()),
-                    Err(LocalCopyError::Source(error)) => {
-                        return Err(invalid(format!(
-                            "could not read upload file `{copy_path}`: {error}"
-                        )));
-                    }
-                    Err(LocalCopyError::Staging(error)) => {
-                        return Err(storage_io_error(
-                            identity,
-                            &error,
-                            "copy local upload into Run directory",
-                        ));
-                    }
-                }
+                let dir = batch_item_dir(identity, seq, index);
+                resolved.push(stage_local_path(identity, dir, path, name).await?);
             }
         }
     }
 
     Ok(resolved)
+}
+
+fn batch_item_dir(identity: &RunIdentity, seq: u64, index: usize) -> PathBuf {
+    identity
+        .folder()
+        .join(UPLOADS_DIR)
+        .join(format!("batch-{seq}"))
+        .join(index.to_string())
+}
+
+fn resolve_uploaded(
+    identity: &RunIdentity,
+    uploads: &RunUploads,
+    upload_id: &UploadId,
+) -> Result<String, CallError> {
+    let Some((owner_run, _)) = upload_id.split() else {
+        return Err(invalid(format!("unknown upload `{}`", upload_id.0)));
+    };
+    if owner_run != *identity.id() {
+        return Err(invalid(format!(
+            "upload `{}` does not belong to Run `{}`",
+            upload_id.0,
+            identity.id()
+        )));
+    }
+    let Some(entry) = uploads.lookup(upload_id) else {
+        return Err(invalid(format!(
+            "unknown upload `{}`: stage it with `run.upload_file` first",
+            upload_id.0
+        )));
+    };
+    Ok(entry.path.to_string_lossy().into_owned())
+}
+
+async fn stage_local_path(
+    identity: &RunIdentity,
+    dir: PathBuf,
+    path: String,
+    name: Option<String>,
+) -> Result<String, CallError> {
+    let source = PathBuf::from(&path);
+    let file_name = if let Some(explicit) = name {
+        explicit
+    } else {
+        let derived = source
+            .file_name()
+            .and_then(|segment| segment.to_str())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "upload path `{path}` does not end in a valid UTF-8 file name"
+                ))
+            })?
+            .to_owned();
+        validate_file_name(&derived)?;
+        derived
+    };
+    let target = dir.join(&file_name);
+    let copy_target = target.clone();
+    let copy_path = path.clone();
+    let outcome = identity
+        .owner()
+        .blocking(move || copy_local_upload(&source, &dir, &copy_target))
+        .await;
+    match outcome {
+        Ok(()) => Ok(target.to_string_lossy().into_owned()),
+        Err(LocalCopyError::Source(error)) => Err(invalid(format!(
+            "could not read upload file `{copy_path}`: {error}"
+        ))),
+        Err(LocalCopyError::Staging(error)) => Err(storage_io_error(
+            identity,
+            &error,
+            "copy local upload into Run directory",
+        )),
+    }
 }
 
 enum LocalCopyError {

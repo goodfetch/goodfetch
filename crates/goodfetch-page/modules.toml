@@ -218,6 +218,7 @@ recovery_ladder = ["arrival", "pause"]
 scroll_collect = []
 served_formats = ["clean_up"]
 storage = []
+uploads = []
 waits = []
 
 # Which of `clean_up_versions' own modules may import which.

@@ -6208,7 +6208,7 @@
     {
       "id": "operation:file_chooser.set_files",
       "kind": "operation",
-      "area": null,
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [
@@ -7692,7 +7692,7 @@
     {
       "id": "operation:run.upload_file",
       "kind": "operation",
-      "area": null,
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [

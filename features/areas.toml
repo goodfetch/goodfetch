@@ -1557,6 +1557,17 @@ number = 5
 kind = "operation"
 prefix = "page.touchscreen."
 
+# File uploads and file choosers (#3287).
+[[area]]
+number = 5
+kind = "operation"
+prefix = "run.upload_file"
+
+[[area]]
+number = 5
+kind = "operation"
+prefix = "file_chooser."
+
 [[area]]
 number = 5
 kind = "error"

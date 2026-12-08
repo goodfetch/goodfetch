@@ -194,7 +194,6 @@ mod tls;
 #[cfg(unix)]
 mod turns;
 mod upgrade_files;
-mod uploads;
 mod upstream;
 mod usage;
 mod views;

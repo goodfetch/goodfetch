@@ -14,14 +14,6 @@
 //!   emits `page.file_chooser`, and `file_chooser.set_files` attaches
 //!   chosen files through `DOM.setFileInputFiles` (enforcing single-file
 //!   multiplicity immediately with `target_unsupported`).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration tests stage local fixture files, inspect staged uploads, and poll the Proving ground oracle on their own thread"
-)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -50,7 +42,7 @@ const UPLOAD_BYTES: &[u8] = b"goodfetch-upload\n";
 /// A JSON-RPC Client talking to either an Attached engine over stdio or a
 /// Daemon over its socket / TCP listener.
 enum Peer {
-    Attached(Attached),
+    Attached(Box<Attached>),
     Daemon(DaemonClient),
 }
 
@@ -270,7 +262,7 @@ fn start_attached(env: &TestEnv, cache: &Path) -> Session {
     });
     let opened = engine.open(&Hello::needing(Product::Collie).surface(Surface::SdkTypescript));
     assert!(opened.get("result").is_some(), "{opened}");
-    Session::new(Peer::Attached(engine))
+    Session::new(Peer::Attached(Box::new(engine)))
 }
 
 fn start_local_daemon<'a>(
@@ -648,6 +640,26 @@ fn file_chooser_and_multi_chunk_streaming_work_through_daemon() {
 
     // 3. Multi-chunk binary upload (150 KiB across 3 chunks, exercising `$/credit` refill)
     //    attached alongside an in-memory file through a multi-file chooser.
+    assert_multi_chunk_stream_via_file_chooser(&mut session, run_id, &page_id, listen_id);
+
+    session.notify("$/cancel", &json!({ "id": listen_id }));
+    let cancelled = session.answer(listen_id);
+    assert_eq!(
+        cancelled["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{cancelled}"
+    );
+    let finished = session.call("run.finish", &json!({ "run_id": run_id }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    session.finish();
+}
+
+fn assert_multi_chunk_stream_via_file_chooser(
+    session: &mut Session,
+    run_id: &str,
+    page_id: &str,
+    listen_id: i64,
+) {
     let large_bytes: Vec<u8> = (0..150_000usize)
         .map(|i| u8::try_from((i * 31 + 7) % 251).unwrap())
         .collect();
@@ -667,11 +679,11 @@ fn file_chooser_and_multi_chunk_streaming_work_through_daemon() {
     );
 
     let _ = session.eval(
-        &page_id,
+        page_id,
         "() => { const el = document.createElement('input'); el.id = 'multi'; el.type = 'file'; el.multiple = true; document.body.appendChild(el); return true; }",
     );
     let (multi_clicked, multi_chooser) =
-        session.click_for_file_chooser(&page_id, "#multi", listen_id);
+        session.click_for_file_chooser(page_id, "#multi", listen_id);
     assert_eq!(multi_clicked["result"], json!({}), "{multi_clicked}");
     assert_eq!(multi_chooser["is_multiple"], json!(true), "{multi_chooser}");
     let multi_chooser_id = multi_chooser["file_chooser_id"]
@@ -696,8 +708,8 @@ fn file_chooser_and_multi_chunk_streaming_work_through_daemon() {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });
     let browser_check = session.eval(
-        &page_id,
-        r#"async () => {
+        page_id,
+        r"async () => {
             const files = Array.from(document.querySelector('#multi').files);
             const bytes = new Uint8Array(await files[0].arrayBuffer());
             let hash = 0x811c9dc5 >>> 0;
@@ -709,7 +721,7 @@ fn file_chooser_and_multi_chunk_streaming_work_through_daemon() {
                 first: { name: files[0].name, size: files[0].size, fnv32: hash },
                 second: { name: files[1].name, text: await files[1].text() },
             };
-        }"#,
+        }",
     );
     assert_eq!(
         browser_check,
@@ -719,15 +731,4 @@ fn file_chooser_and_multi_chunk_streaming_work_through_daemon() {
             "second": { "name": "note.txt", "text": "hello-multi" },
         })
     );
-
-    session.notify("$/cancel", &json!({ "id": listen_id }));
-    let cancelled = session.answer(listen_id);
-    assert_eq!(
-        cancelled["error"]["data"]["code"],
-        json!("call_cancelled"),
-        "{cancelled}"
-    );
-    let finished = session.call("run.finish", &json!({ "run_id": run_id }));
-    assert!(finished.get("result").is_some(), "{finished}");
-    session.finish();
 }

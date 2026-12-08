@@ -246,12 +246,13 @@ fn wait_for_file_chooser(
             click_answer = Some(message);
             continue;
         }
-        if message["method"] == EVENTS && message["params"]["id"] == json!(listen_id) {
-            if let Some(events) = message["params"]["events"].as_array() {
-                for event in events {
-                    if event["event"] == PAGE_FILE_CHOOSER.name && chooser_event.is_none() {
-                        chooser_event = Some(event["data"].clone());
-                    }
+        if message["method"] == EVENTS
+            && message["params"]["id"] == json!(listen_id)
+            && let Some(events) = message["params"]["events"].as_array()
+        {
+            for event in events {
+                if event["event"] == PAGE_FILE_CHOOSER.name && chooser_event.is_none() {
+                    chooser_event = Some(event["data"].clone());
                 }
             }
         }

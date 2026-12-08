@@ -4872,3 +4872,143 @@ entry = "none"
 reason = "Blocking twin of `Locator::all` (ADRs 0081, 0085)."
 words = ["all"]
 form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "Waiter"
+entry = "none"
+reason = "An app-state wait that arms before driving a trigger action through `during`, filters with `matching`, and can be awaited alone (ADRs 0080, 0081)."
+only = "Rust futures are lazy, so Rust uses a `Waiter<T, P>` builder with `.during(action)`; TypeScript arms synchronously on call and Python uses `expect_*` context managers (ADR 0080)."
+words = ["waiter"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Waiter"
+member = "timeout"
+entry = "none"
+reason = "Bounds the wait to `timeout`, failing with `deadline_exceeded` once it passes (ADR 0080)."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Waiter"
+member = "no_timeout"
+entry = "none"
+reason = "Clears the wait's own timeout while keeping enclosing timeouts (ADR 0080)."
+words = ["no", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Waiter"
+member = "matching"
+entry = "none"
+reason = "Filters awaited values with a client-side predicate (ADR 0081)."
+words = ["matching"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Waiter"
+member = "during"
+entry = "none"
+reason = "Arms the waiter on the wire first, then drives the triggering action concurrently and returns both outcomes (ADR 0080)."
+words = ["during"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "wait_for_event"
+entry = "none"
+reason = "Waits for one matching page event by arming `page.on` and cancelling it once matched (ADRs 0080, 0081)."
+only = "TypeScript `waitForEvent` and Python `wait_for_event` / `expect_event` land in the next #1299 slice."
+words = ["wait", "for", "event"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Page"
+member = "wait_for_timeout"
+entry = "none"
+reason = "Compile-time tombstone taking `Infallible` whose deprecation names the app-state waits and the host's own timer (ADR 0080)."
+only = "TypeScript `waitForTimeout` and Python `wait_for_timeout` tombstones land in the next #1299 slice."
+words = ["wait", "for", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking"
+member = "Waiter"
+entry = "none"
+reason = "Blocking twin of `Waiter`, sent via `send()` or `during(...)` (ADRs 0080, 0081)."
+words = ["waiter"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Waiter"
+member = "timeout"
+entry = "none"
+reason = "Blocking twin of `Waiter::timeout` (ADR 0080)."
+words = ["timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Waiter"
+member = "no_timeout"
+entry = "none"
+reason = "Blocking twin of `Waiter::no_timeout` (ADR 0080)."
+words = ["no", "timeout"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Waiter"
+member = "matching"
+entry = "none"
+reason = "Blocking twin of `Waiter::matching` (ADR 0081)."
+words = ["matching"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Waiter"
+member = "send"
+entry = "none"
+reason = "Sends the waiter and blocks the calling thread until it resolves (ADRs 0080, 0081)."
+words = ["send"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Waiter"
+member = "during"
+entry = "none"
+reason = "Arms the waiter on the wire first, then runs the trigger closure on the calling thread and returns both outcomes (ADRs 0080, 0081)."
+words = ["during"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "wait_for_event"
+entry = "none"
+reason = "Blocking twin of `Page::wait_for_event` (ADRs 0080, 0081)."
+only = "TypeScript `waitForEvent` and Python `wait_for_event` / `expect_event` land in the next #1299 slice."
+words = ["wait", "for", "event"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Page"
+member = "wait_for_timeout"
+entry = "none"
+reason = "Blocking twin of `Page::wait_for_timeout` (ADR 0080)."
+only = "TypeScript `waitForTimeout` and Python `wait_for_timeout` tombstones land in the next #1299 slice."
+words = ["wait", "for", "timeout"]
+form = "read"

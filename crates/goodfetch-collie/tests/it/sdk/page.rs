@@ -626,12 +626,12 @@ fn goto_and_waiters_keep_shift_jis_wire_bytes_and_decode_text() {
         let run = collie.start().await.unwrap();
         let page = run.new_page().await.unwrap();
 
-        let waiting_response = page.wait_for_response().url(UrlMatcher::Glob {
-            pattern: "**/text/shift-jis".to_owned(),
-        });
-        let (responded, went) = tokio::join!(waiting_response, page.goto(&shift_jis));
-        let went = went.unwrap().unwrap();
-        let responded = responded.unwrap();
+        let (responded, went) = page
+            .wait_for_response("**/text/shift-jis")
+            .during(page.goto(&shift_jis))
+            .await
+            .unwrap();
+        let went = went.unwrap();
 
         let goto_encoding = went.encoding().map(str::to_owned);
         let goto_body = went.body().await.unwrap();
@@ -639,11 +639,11 @@ fn goto_and_waiters_keep_shift_jis_wire_bytes_and_decode_text() {
         let waited_response_body = responded.response().body().await.unwrap();
         let waited_response_text = responded.response().text().await.unwrap();
 
-        let waiting_finished = page.wait_for_request_finished().url(UrlMatcher::Glob {
-            pattern: "**/text/shift-jis?kept=1".to_owned(),
-        });
-        let (finished, _) = tokio::join!(waiting_finished, page.goto(&shift_jis_kept));
-        let finished = finished.unwrap();
+        let (finished, _) = page
+            .wait_for_request_finished("**/text/shift-jis?kept=1")
+            .during(page.goto(&shift_jis_kept))
+            .await
+            .unwrap();
         let waited_finished_body = finished.response().body().await.unwrap();
         let waited_finished_text = finished.response().text().await.unwrap();
 
@@ -676,11 +676,11 @@ fn a_finished_requests_response_reads_whole_after_the_page_moves_on() {
         let run = collie.start().await.unwrap();
         let page = run.new_page().await.unwrap();
 
-        let finished = page.wait_for_request_finished().url(UrlMatcher::Glob {
-            pattern: product.clone(),
-        });
-        let (exchange, _) = tokio::join!(finished, page.goto(&product));
-        let exchange = exchange.unwrap();
+        let (exchange, _) = page
+            .wait_for_request_finished(&product)
+            .during(page.goto(&product))
+            .await
+            .unwrap();
         page.goto(&then).await.unwrap();
         let text = exchange.response().text().await;
         run.finish().await.unwrap();

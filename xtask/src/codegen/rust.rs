@@ -86,12 +86,14 @@ const TIMEOUT: &str = "timeout";
 /// its engine through, in either twin.
 const HANDLE_NAMES: [&str; 4] = ["host", "id", "inner", "new"];
 
-/// The methods `Call` and `Query` already have, which no option may
+/// The methods `Call`, `Query`, and `Waiter` already have, which no option may
 /// shadow.
-const BUILDER_NAMES: [&str; 10] = [
+const BUILDER_NAMES: [&str; 12] = [
+    "during",
     "edit",
     "into_future",
     "map",
+    "matching",
     "new",
     "no_timeout",
     "send",
@@ -100,6 +102,12 @@ const BUILDER_NAMES: [&str; 10] = [
     "typed",
     "wire_timeout",
 ];
+
+/// A URL matcher parameter type that accepts `impl Into<UrlMatcher>` in Rust.
+const URL_MATCHER: &str = "::goodfetch_protocol::page::route::UrlMatcher";
+
+/// A locator match count parameter type that accepts `impl Into<Count>` in Rust.
+const COUNT: &str = "::goodfetch_protocol::page::waits::Count";
 
 /// The protocol's response to a page's request, which a member answers as
 /// the crate's `Response` (ADR 0085).
@@ -208,15 +216,16 @@ struct Setter {
 enum Builds {
     Call,
     Query,
+    Waiter,
 }
 
 impl Builds {
     /// The builder a member of `form` returns.
     fn of(form: &Form) -> Self {
-        if *form == Form::Query {
-            Self::Query
-        } else {
-            Self::Call
+        match form {
+            Form::Query => Self::Query,
+            Form::Waiter => Self::Waiter,
+            _ => Self::Call,
         }
     }
 
@@ -224,6 +233,7 @@ impl Builds {
         match self {
             Self::Call => "Call",
             Self::Query => "Query",
+            Self::Waiter => "Waiter",
         }
     }
 }
@@ -308,11 +318,11 @@ impl Responds {
     fn wrapped(self, value: &str) -> String {
         match self {
             Self::No => value.to_owned(),
-            Self::Always => format!("crate::Response::new(host, {value})"),
+            Self::Always => format!("crate::Response::new(host.clone(), {value})"),
             Self::Optionally => {
-                format!("{value}.map(|response| crate::Response::new(host, response))")
+                format!("{value}.map(|response| crate::Response::new(host.clone(), response))")
             }
-            Self::Exchanged => format!("crate::Exchange::new(host, {value})"),
+            Self::Exchanged => format!("crate::Exchange::new(host.clone(), {value})"),
             Self::Checkpoint => {
                 format!("host.checkpoint({value})")
             }
@@ -609,18 +619,53 @@ fn field<'a>(fields: &'a [Field], name: &str, owner: &str) -> Result<&'a Field> 
         })
 }
 
-/// The positional parameters of `parameters` and the struct literal of
-/// `params` that sets the handle's ID, each positional one by its argument
+/// Inputs for constructing a Rust handle member's positional arguments and
+/// params struct literal.
+struct LiteralSpec<'a> {
+    params: &'a str,
+    parameters: &'a Parameters,
+    id: &'a HandleId,
+    secret_params: &'a BTreeMap<String, String>,
+    handle_params: &'a BTreeMap<String, &'static str>,
+    promote_optional_url: bool,
+    owner: &'a str,
+}
+
+/// The Rust parameter type and conversion expression for a positional argument.
+fn positional_arg(item: &Field) -> (String, String) {
+    if item.ty == "String" {
+        (
+            "impl Into<String>".to_owned(),
+            format!("{}.into()", item.ident),
+        )
+    } else if item.ty == URL_MATCHER {
+        (
+            format!("impl Into<{URL_MATCHER}>"),
+            format!("{}.into()", item.ident),
+        )
+    } else if item.ty == COUNT {
+        (
+            format!("impl Into<{COUNT}>"),
+            format!("{}.into()", item.ident),
+        )
+    } else {
+        (item.ty.clone(), item.ident.clone())
+    }
+}
+
+/// The positional parameters of `spec.parameters` and the struct literal of
+/// `spec.params` that sets the handle's ID, each positional one by its argument
 /// and every other field to its default.
-fn literal(
-    index: &Index,
-    params: &str,
-    parameters: &Parameters,
-    id: &HandleId,
-    secret_params: &BTreeMap<String, String>,
-    handle_params: &BTreeMap<String, &'static str>,
-    owner: &str,
-) -> Result<(Vec<Positional>, String)> {
+fn literal(index: &Index, spec: &LiteralSpec<'_>) -> Result<(Vec<Positional>, String)> {
+    let LiteralSpec {
+        params,
+        parameters,
+        id,
+        secret_params,
+        handle_params,
+        promote_optional_url,
+        owner,
+    } = *spec;
     let fields = index
         .fields(params)
         .with_context(|| format!("{owner}: reading its params type `{params}`"))?;
@@ -664,14 +709,7 @@ fn literal(
                 forward: format!("&{}.inner", item.ident),
             });
         } else if parameters.positional.contains(&item.wire) {
-            let (declared, passed) = if item.ty == "String" {
-                (
-                    "impl Into<String>".to_owned(),
-                    format!("{}.into()", item.ident),
-                )
-            } else {
-                (item.ty.clone(), item.ident.clone())
-            };
+            let (declared, passed) = positional_arg(item);
             entries.push(if passed == item.ident {
                 passed
             } else {
@@ -680,6 +718,13 @@ fn literal(
             positional.push(Positional {
                 ident: item.ident.clone(),
                 declared,
+                forward: item.ident.clone(),
+            });
+        } else if promote_optional_url && item.ty == format!("Option<{URL_MATCHER}>") {
+            entries.push(format!("{}: Some({}.into())", item.ident, item.ident));
+            positional.push(Positional {
+                ident: item.ident.clone(),
+                declared: format!("impl Into<{URL_MATCHER}>"),
                 forward: item.ident.clone(),
             });
         } else if item.ty.starts_with("Option<") {
@@ -750,40 +795,31 @@ fn wire_timeout(member: &Member<'_>, owner: &str) -> Result<Option<String>> {
     Ok(Some(setting))
 }
 
-fn member_model(
+fn collect_setters(
     index: &Index,
     layer: &Layer,
     member: &Member<'_>,
-    id: &HandleId,
+    params: &str,
+    builds: Builds,
+    promote_optional_url: bool,
     setters: &mut BTreeMap<(Builds, String), BTreeMap<String, Setter>>,
-) -> Result<MemberModel> {
-    let operation = member.operation;
-    let owner = format!("operation `{}`", operation.name);
-    let params_name = &operation.params.0;
-    let (positional, literal) = literal(
-        index,
-        params_name,
-        &member.parameters,
-        id,
-        &member.secret_params,
-        &member.handle_params,
-        &owner,
-    )?;
-    let params = index.type_path(params_name)?;
-    let result = index.type_path(&operation.result.0)?;
-    let parameters = &member.parameters;
-    let wire_timeout = wire_timeout(member, &owner)?;
-    let builds = Builds::of(&member.form);
+) -> Result<()> {
+    let params_name = &member.operation.params.0;
+    let owner = format!("operation `{}`", member.operation.name);
     let fields = index.fields(params_name)?;
     let schema = layer.definitions.get(params_name);
-    let own = setters.entry((builds, params.clone())).or_default();
-    for name in parameters
+    let own = setters.entry((builds, params.to_owned())).or_default();
+    for name in member
+        .parameters
         .named
         .iter()
-        .chain(&parameters.optional)
+        .chain(&member.parameters.optional)
         .filter(|name| *name != TIMEOUT)
     {
         let field = field(&fields, name, &owner)?;
+        if promote_optional_url && field.ty == format!("Option<{URL_MATCHER}>") {
+            continue;
+        }
         if BUILDER_NAMES.contains(&field.ident.as_str()) {
             bail!(
                 "{owner}: its parameter `{name}` would shadow the builder's own `{name}`, so the catalog renames it (ADR 0099)"
@@ -796,6 +832,46 @@ fn member_model(
             .unwrap_or_else(|| setter(field, comment(&description)));
         own.entry(field.ident.clone()).or_insert(made);
     }
+    Ok(())
+}
+
+fn member_model(
+    index: &Index,
+    layer: &Layer,
+    member: &Member<'_>,
+    id: &HandleId,
+    setters: &mut BTreeMap<(Builds, String), BTreeMap<String, Setter>>,
+) -> Result<MemberModel> {
+    let operation = member.operation;
+    let owner = format!("operation `{}`", operation.name);
+    let params_name = &operation.params.0;
+    let promote_optional_url =
+        member.form == Form::Waiter && member.parameters.positional.is_empty();
+    let (positional, literal) = literal(
+        index,
+        &LiteralSpec {
+            params: params_name,
+            parameters: &member.parameters,
+            id,
+            secret_params: &member.secret_params,
+            handle_params: &member.handle_params,
+            promote_optional_url,
+            owner: &owner,
+        },
+    )?;
+    let params = index.type_path(params_name)?;
+    let result = index.type_path(&operation.result.0)?;
+    let wire_timeout = wire_timeout(member, &owner)?;
+    let builds = Builds::of(&member.form);
+    collect_setters(
+        index,
+        layer,
+        member,
+        &params,
+        builds,
+        promote_optional_url,
+        setters,
+    )?;
     let answers = match (&member.form, &member.unwrapped) {
         (Form::Opens(opened), _) => {
             let results = index.fields(&operation.result.0)?;
@@ -828,7 +904,7 @@ fn member_model(
             operation.stability,
             operation.deprecated.as_ref(),
             Some(match builds {
-                Builds::Call => CALL_ERRORS,
+                Builds::Call | Builds::Waiter => CALL_ERRORS,
                 Builds::Query => QUERY_ERRORS,
             }),
         ),
@@ -896,12 +972,15 @@ fn builder_model(index: &Index, built: &Builder, id: &HandleId) -> Result<Builde
     let empty_handles = BTreeMap::new();
     let (positional, literal) = literal(
         index,
-        &built.type_name,
-        &built.parameters,
-        id,
-        &empty_secrets,
-        &empty_handles,
-        &owner,
+        &LiteralSpec {
+            params: &built.type_name,
+            parameters: &built.parameters,
+            id,
+            secret_params: &empty_secrets,
+            handle_params: &empty_handles,
+            promote_optional_url: false,
+            owner: &owner,
+        },
     )?;
     Ok(BuilderModel {
         ident: ident(&built.builds, &owner)?,
@@ -1162,6 +1241,12 @@ impl Module {
                     .wire_timeout
                     .as_ref()
                     .map_or_else(String::new, |setting| format!(".wire_timeout({setting:?})"));
+                let builder_ty = member.builds().name();
+                let host_fn = if member.form == Form::Waiter {
+                    "waiter"
+                } else {
+                    "call"
+                };
                 match (&member.form, &member.answers) {
                     (Form::Closes, _) => format!("self.host.close({sent})"),
                     (Form::Query, Answers::Field { ident, .. }) => format!(
@@ -1179,7 +1264,7 @@ impl Module {
                     ) => Holder::opened(
                         holder.as_ref(),
                         &format!(
-                            "let call: crate::Call<{}, {}> = self.host.call({sent});\n        call{wire}",
+                            "let call: crate::{builder_ty}<{}, {}> = self.host.{host_fn}({sent});\n        call{wire}",
                             member.result, member.params
                         ),
                         handle,
@@ -1187,23 +1272,23 @@ impl Module {
                     ),
                     (_, Answers::Field { ident, .. }) if member.responds != Responds::No => {
                         format!(
-                            "let host = self.host.clone();\n        let call: crate::Call<{}, {}> = self.host.call({sent});\n        call{wire}.map(move |result| {})",
+                            "let host = self.host.clone();\n        let call: crate::{builder_ty}<{}, {}> = self.host.{host_fn}({sent});\n        call{wire}.map(move |result| {})",
                             member.result,
                             member.params,
                             member.responds.wrapped(&format!("result.{ident}"))
                         )
                     }
                     (_, Answers::Field { ident, .. }) => format!(
-                        "let call: crate::Call<{}, {}> = self.host.call({sent});\n        call{wire}.map(|result| result.{ident})",
+                        "let call: crate::{builder_ty}<{}, {}> = self.host.{host_fn}({sent});\n        call{wire}.map(|result| result.{ident})",
                         member.result, member.params
                     ),
                     (_, Answers::Result) if member.responds != Responds::No => format!(
-                        "let host = self.host.clone();\n        let call: crate::Call<{}, {}> = self.host.call({sent});\n        call{wire}.map(move |result| {})",
+                        "let host = self.host.clone();\n        let call: crate::{builder_ty}<{}, {}> = self.host.{host_fn}({sent});\n        call{wire}.map(move |result| {})",
                         member.result,
                         member.params,
                         member.responds.wrapped("result")
                     ),
-                    (_, Answers::Result) => format!("self.host.call({sent}){wire}"),
+                    (_, Answers::Result) => format!("self.host.{host_fn}({sent}){wire}"),
                 }
             }
             Twin::Blocking => {

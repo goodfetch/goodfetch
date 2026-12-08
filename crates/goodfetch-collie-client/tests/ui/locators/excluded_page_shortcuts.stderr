@@ -10,17 +10,27 @@ error[E0599]: no method named `fill` found for reference `&goodfetch_collie_clie
 7 |     let _ = page.fill("#email", "a@example.com");
   |                  ^^^^ method not found in `&goodfetch_collie_client::Page`
 
-error[E0599]: no method named `wait_for_timeout` found for reference `&goodfetch_collie_client::Page` in the current scope
+warning: use of deprecated method `goodfetch_collie_client::page_waiters::<impl goodfetch_collie_client::Page>::wait_for_timeout`: Fixed sleeps are removed (ADR 0080): use an app-state wait (`wait_for_url`, `wait_for_response`, `wait_for_request`, `wait_for_request_finished`, `wait_for_load_state`, `wait_for_function`, `wait_for_event`, `locator.wait_for`, `locator.wait_for_count`), or the host's own timer (`tokio::time::sleep` / `std::thread::sleep`).
  --> tests/ui/locators/excluded_page_shortcuts.rs:8:18
   |
 8 |     let _ = page.wait_for_timeout(100);
   |                  ^^^^^^^^^^^^^^^^
   |
-help: there is a method `wait_for_url` with a similar name
+  = note: `#[warn(deprecated)]` on by default
+
+error[E0308]: mismatched types
+ --> tests/ui/locators/excluded_page_shortcuts.rs:8:35
   |
-8 -     let _ = page.wait_for_timeout(100);
-8 +     let _ = page.wait_for_url(100);
+8 |     let _ = page.wait_for_timeout(100);
+  |                  ---------------- ^^^ expected `Infallible`, found integer
+  |                  |
+  |                  arguments to this method are incorrect
   |
+note: method defined here
+ --> src/page_waiters.rs
+  |
+  |     pub fn wait_for_timeout(&self, never: Infallible) -> ! {
+  |            ^^^^^^^^^^^^^^^^
 
 error[E0599]: no method named `click` found for reference `&goodfetch_collie_client::blocking::Page` in the current scope
   --> tests/ui/locators/excluded_page_shortcuts.rs:12:18
@@ -34,14 +44,22 @@ error[E0599]: no method named `fill` found for reference `&goodfetch_collie_clie
 13 |     let _ = page.fill("#email", "a@example.com");
    |                  ^^^^ method not found in `&goodfetch_collie_client::blocking::Page`
 
-error[E0599]: no method named `wait_for_timeout` found for reference `&goodfetch_collie_client::blocking::Page` in the current scope
+warning: use of deprecated method `goodfetch_collie_client::blocking::waiter::<impl goodfetch_collie_client::blocking::Page>::wait_for_timeout`: Fixed sleeps are removed (ADR 0080): use an app-state wait (`wait_for_url`, `wait_for_response`, `wait_for_request`, `wait_for_request_finished`, `wait_for_load_state`, `wait_for_function`, `wait_for_event`, `locator.wait_for`, `locator.wait_for_count`), or the host's own timer (`std::thread::sleep`).
   --> tests/ui/locators/excluded_page_shortcuts.rs:14:18
    |
 14 |     let _ = page.wait_for_timeout(100);
    |                  ^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/locators/excluded_page_shortcuts.rs:14:35
    |
-help: there is a method `wait_for_url` with a similar name
+14 |     let _ = page.wait_for_timeout(100);
+   |                  ---------------- ^^^ expected `Infallible`, found integer
+   |                  |
+   |                  arguments to this method are incorrect
    |
-14 -     let _ = page.wait_for_timeout(100);
-14 +     let _ = page.wait_for_url(100);
+note: method defined here
+  --> src/blocking/waiter.rs
    |
+   |     pub fn wait_for_timeout(&self, never: Infallible) -> ! {
+   |            ^^^^^^^^^^^^^^^^

@@ -454,7 +454,7 @@ pub(super) fn blocking_module(listeners: &[ListenerModel]) -> String {
         return String::new();
     }
     let mut text = String::from(
-        "\n/// Blocking faces of the event markers in [`crate::events`], implemented\n/// only for this crate's markers.\n#[expect(\n    private_interfaces,\n    reason = \"sealed blocking event traits live in a pub(super) module; BlockingRuntime stays crate-internal\"\n)]\npub mod events {\n    pub(super) mod sealed {\n",
+        "\n/// Blocking faces of the event markers in [`crate::events`], implemented\n/// only for this crate's markers.\n#[expect(\n    private_interfaces,\n    reason = \"sealed blocking event traits live in a pub(crate) module; BlockingRuntime stays crate-internal\"\n)]\npub mod events {\n    pub(crate) mod sealed {\n",
     );
     for (index, listener) in wrapped.iter().enumerate() {
         if index > 0 {
@@ -492,8 +492,8 @@ impl ListenerModel {
         if self.opening.is_some() {
             let _ = write!(
                 text,
-                "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n\n        /// The stream of what `host`'s call with `params`, sent now,\n        /// hands of the event.\n        fn listen(\n            host: &crate::host::Host<{}>,\n            params: {},\n        ) -> crate::EventStream<Self::Built>;\n",
-                self.id_type, self.params
+                "\n        /// What a stream hands of the event.\n        type Built: Send + 'static;\n\n        /// The stream of what `host`'s call with `params`, sent now,\n        /// hands of the event.\n        fn listen(\n            host: &crate::host::Host<{}>,\n            params: {},\n        ) -> crate::EventStream<Self::Built> {{\n            Self::listen_with_sent(host, params, None)\n        }}\n\n        /// As [`Self::listen`], firing `on_sent` right after the call's\n        /// wire line is enqueued (ADR 0080).\n        fn listen_with_sent(\n            host: &crate::host::Host<{}>,\n            params: {},\n            on_sent: Option<::tokio::sync::oneshot::Sender<()>>,\n        ) -> crate::EventStream<Self::Built>;\n",
+                self.id_type, self.params, self.id_type, self.params
             );
         }
         text.push_str("    }\n");
@@ -671,18 +671,18 @@ impl ListenerModel {
                 (
                     format!("crate::{value_name}"),
                     format!(
-                        "let opens = crate::event_stream::Opens {{ opener: Self::NAME, namespace: {:?}, id: {:?}, events: &[{own}] }};\n        host.listen_opening({method:?}, params, opens, |opened: {payload}, events| crate::{value_name} {{ {idents}events }})",
+                        "let opens = crate::event_stream::Opens {{ opener: Self::NAME, namespace: {:?}, id: {:?}, events: &[{own}] }};\n        host.listen_opening_with_sent({method:?}, params, opens, on_sent, |opened: {payload}, events| crate::{value_name} {{ {idents}events }})",
                         value.namespace, value.id
                     ),
                 )
             }
             None => (
                 payload.clone(),
-                format!("host.listen({method:?}, params, Self::NAME)"),
+                format!("host.listen_with_sent({method:?}, params, Self::NAME, on_sent)"),
             ),
         };
         format!(
-            "\nimpl {trait_name} for {name} {{\n    type Data = {data};\n}}\n\nimpl sealed::{trait_name} for {name} {{\n{constants}\n    type Built = {data};\n\n    fn listen(host: &crate::host::Host<{id_type}>, params: {params}) -> crate::EventStream<{data}> {{\n        {listen}\n    }}\n}}\n"
+            "\nimpl {trait_name} for {name} {{\n    type Data = {data};\n}}\n\nimpl sealed::{trait_name} for {name} {{\n{constants}\n    type Built = {data};\n\n    fn listen_with_sent(host: &crate::host::Host<{id_type}>, params: {params}, on_sent: Option<::tokio::sync::oneshot::Sender<()>>) -> crate::EventStream<{data}> {{\n        {listen}\n    }}\n}}\n"
         )
     }
 }

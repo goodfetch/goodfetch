@@ -539,7 +539,7 @@ impl<P: Serialize> Request<P> {
 /// Whether the catalog says a Client may cancel a call of `method` in
 /// flight; the engine ignores `$/cancel` for any other call, including one
 /// of a method the catalog does not know.
-fn cancellable(method: &str) -> bool {
+pub(crate) fn cancellable(method: &str) -> bool {
     entries::operations_of(Product::Foxhound)
         .any(|operation| operation.name == method && operation.cancellable)
 }
@@ -548,10 +548,10 @@ fn cancellable(method: &str) -> bool {
 /// caller drops the call's future, it cancels the call without waiting,
 /// so that one still queued is never sent and one sent gets `$/cancel`
 /// when the engine cancels it (ADR 0080).
-struct Waiting {
-    sender: Sender,
-    call: CallId,
-    replied: bool,
+pub(crate) struct Waiting {
+    pub(crate) sender: Sender,
+    pub(crate) call: CallId,
+    pub(crate) replied: bool,
 }
 
 impl Drop for Waiting {
@@ -570,7 +570,7 @@ fn read<T: DeserializeOwned>() -> Read<T> {
 /// Sets the operation's own `timeout` in `params` (ADR 0080): the engine's
 /// default leaves it out, no timeout sends it null, and a duration sends
 /// it in milliseconds, rounded up.
-fn set_wire_timeout(params: &mut Value, timeout: Timeout) {
+pub(crate) fn set_wire_timeout(params: &mut Value, timeout: Timeout) {
     let Value::Object(members) = params else {
         return;
     };

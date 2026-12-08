@@ -993,11 +993,11 @@ impl Page {
     pub fn wait_for_function(
         &self,
         function: impl Into<String>,
-    ) -> crate::blocking::Call<
+    ) -> crate::blocking::Waiter<
         Option<::serde_json::Value>,
         ::goodfetch_protocol::page::waits::WaitForFunctionParams,
     > {
-        crate::blocking::Call::new(
+        crate::blocking::Waiter::new(
             self.inner.wait_for_function(function),
             self.inner.host.runtime(),
         )
@@ -1012,11 +1012,11 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_load_state(
         &self,
-    ) -> crate::blocking::Call<
+    ) -> crate::blocking::Waiter<
         crate::Answer<::goodfetch_protocol::page::waits::Reached>,
         ::goodfetch_protocol::page::waits::WaitForLoadStateParams,
     > {
-        crate::blocking::Call::new(self.inner.wait_for_load_state(), self.inner.host.runtime())
+        crate::blocking::Waiter::new(self.inner.wait_for_load_state(), self.inner.host.runtime())
     }
 
     /// Waits, armed when the call arrives, until the page sends a request whose URL matches, and answers it, so a request an action triggers is caught by a waiter sent before the action. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1028,11 +1028,12 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_request(
         &self,
-    ) -> crate::blocking::Call<
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::blocking::Waiter<
         crate::Answer<::goodfetch_protocol::page::events::PageRequest>,
         ::goodfetch_protocol::page::waits::WaitForExchangeParams,
     > {
-        crate::blocking::Call::new(self.inner.wait_for_request(), self.inner.host.runtime())
+        crate::blocking::Waiter::new(self.inner.wait_for_request(url), self.inner.host.runtime())
     }
 
     /// Waits, armed when the call arrives, until a request of the page whose URL matches has finished, a hop that a redirect ended included, and answers it with its response, whose body the engine reads and keeps, so `response.body` never fails for it but for a redirect's, which has none. A request that fails is not waited for. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1044,13 +1045,14 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_request_finished(
         &self,
-    ) -> crate::blocking::Call<
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::blocking::Waiter<
         crate::blocking::Exchange,
         ::goodfetch_protocol::page::events::WaitForRequestFinishedParams,
     > {
-        crate::blocking::Call::new(
+        crate::blocking::Waiter::new(
             self.inner
-                .wait_for_request_finished()
+                .wait_for_request_finished(url)
                 .map(crate::blocking::Exchange::new),
             self.inner.host.runtime(),
         )
@@ -1065,13 +1067,14 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_response(
         &self,
-    ) -> crate::blocking::Call<
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::blocking::Waiter<
         crate::blocking::Exchange,
         ::goodfetch_protocol::page::waits::WaitForExchangeParams,
     > {
-        crate::blocking::Call::new(
+        crate::blocking::Waiter::new(
             self.inner
-                .wait_for_response()
+                .wait_for_response(url)
                 .map(crate::blocking::Exchange::new),
             self.inner.host.runtime(),
         )
@@ -1086,12 +1089,12 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_url(
         &self,
-        url: ::goodfetch_protocol::page::route::UrlMatcher,
-    ) -> crate::blocking::Call<
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::blocking::Waiter<
         crate::Answer<::goodfetch_protocol::page::waits::Reached>,
         ::goodfetch_protocol::page::waits::WaitForUrlParams,
     > {
-        crate::blocking::Call::new(self.inner.wait_for_url(url), self.inner.host.runtime())
+        crate::blocking::Waiter::new(self.inner.wait_for_url(url), self.inner.host.runtime())
     }
 
     /// Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
@@ -1582,11 +1585,11 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for(
         &self,
-    ) -> crate::blocking::Call<
+    ) -> crate::blocking::Waiter<
         crate::Answer<::goodfetch_protocol::page::waits::Reached>,
         ::goodfetch_protocol::page::waits::LocatorWaitForParams,
     > {
-        crate::blocking::Call::new(self.inner.wait_for(), self.inner.host.runtime())
+        crate::blocking::Waiter::new(self.inner.wait_for(), self.inner.host.runtime())
     }
 
     /// Waits until the number of elements the locator matches is within the count, and answers it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1598,9 +1601,9 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_count(
         &self,
-        count: ::goodfetch_protocol::page::waits::Count,
-    ) -> crate::blocking::Call<u64, ::goodfetch_protocol::page::waits::WaitForCountParams> {
-        crate::blocking::Call::new(self.inner.wait_for_count(count), self.inner.host.runtime())
+        count: impl Into<::goodfetch_protocol::page::waits::Count>,
+    ) -> crate::blocking::Waiter<u64, ::goodfetch_protocol::page::waits::WaitForCountParams> {
+        crate::blocking::Waiter::new(self.inner.wait_for_count(count), self.inner.host.runtime())
     }
 
     /// Waits, checking from when the call arrives, until a page function called with the one element the locator matches first and its one JSON argument second answers a truthy result, and answers that result as JSON, as `page.wait_for_function` does. The locator is resolved again at each check, so a re-render that replaces its element changes nothing, and a check while none or several elements match counts as falsy. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`, and a selector the page does not parse `invalid_params`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1613,11 +1616,11 @@ impl Locator {
     pub fn wait_for_function(
         &self,
         function: impl Into<String>,
-    ) -> crate::blocking::Call<
+    ) -> crate::blocking::Waiter<
         Option<::serde_json::Value>,
         ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams,
     > {
-        crate::blocking::Call::new(
+        crate::blocking::Waiter::new(
             self.inner.wait_for_function(function),
             self.inner.host.runtime(),
         )
@@ -1897,13 +1900,6 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::cdp_session::CdpSes
     }
 }
 
-impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::events::WaitForRequestFinishedParams> {
-    /// The URLs it waits for.
-    pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
-        self.edit(move |request| request.url = Some(url))
-    }
-}
-
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::functions::EvaluateParams> {
     /// Its one argument, JSON; absent for none.
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
@@ -2160,67 +2156,6 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::storage::SessionCoo
     }
 }
 
-impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams> {
-    /// Its one argument, JSON; absent for none.
-    pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |request| request.arg = Some(arg))
-    }
-    /// The milliseconds between two checks, at least 1; absent, about one
-    /// frame's, 16.
-    pub fn polling_interval(self, polling_interval: u64) -> Self {
-        self.edit(move |request| request.polling_interval = Some(polling_interval))
-    }
-    /// Where it runs; the main world when absent.
-    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |request| request.world = Some(world))
-    }
-}
-
-impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForParams> {
-    /// The state; `visible` when absent.
-    pub fn state(self, state: ::goodfetch_protocol::page::waits::ElementState) -> Self {
-        self.edit(move |request| request.state = Some(state))
-    }
-}
-
-impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForExchangeParams> {
-    /// The URLs it waits for.
-    pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
-        self.edit(move |request| request.url = Some(url))
-    }
-}
-
-impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForFunctionParams> {
-    /// Its one argument, JSON; absent for none.
-    pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |request| request.arg = Some(arg))
-    }
-    /// The milliseconds between two checks, at least 1; absent, about one
-    /// frame's, 16.
-    pub fn polling_interval(self, polling_interval: u64) -> Self {
-        self.edit(move |request| request.polling_interval = Some(polling_interval))
-    }
-    /// Where it runs; the main world when absent.
-    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |request| request.world = Some(world))
-    }
-}
-
-impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForLoadStateParams> {
-    /// The state; `load` when absent.
-    pub fn state(self, state: ::goodfetch_protocol::page::waits::LoadState) -> Self {
-        self.edit(move |request| request.state = Some(state))
-    }
-}
-
-impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForUrlParams> {
-    /// The state a new document at that URL must reach; `load` when
-    /// absent. A change within the document waits for none.
-    pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::waits::LoadState) -> Self {
-        self.edit(move |request| request.wait_until = Some(wait_until))
-    }
-}
-
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     /// Set by an engine that forwards the abort to the owner the Run index
     /// names (ADR 0031): an engine that does not own the Run then answers
@@ -2230,14 +2165,70 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     }
 }
 
+impl<T>
+    crate::blocking::Waiter<T, ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams>
+{
+    /// Its one argument, JSON; absent for none.
+    pub fn arg(self, arg: ::serde_json::Value) -> Self {
+        self.edit(move |request| request.arg = Some(arg))
+    }
+    /// The milliseconds between two checks, at least 1; absent, about one
+    /// frame's, 16.
+    pub fn polling_interval(self, polling_interval: u64) -> Self {
+        self.edit(move |request| request.polling_interval = Some(polling_interval))
+    }
+    /// Where it runs; the main world when absent.
+    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
+        self.edit(move |request| request.world = Some(world))
+    }
+}
+
+impl<T> crate::blocking::Waiter<T, ::goodfetch_protocol::page::waits::LocatorWaitForParams> {
+    /// The state; `visible` when absent.
+    pub fn state(self, state: ::goodfetch_protocol::page::waits::ElementState) -> Self {
+        self.edit(move |request| request.state = Some(state))
+    }
+}
+
+impl<T> crate::blocking::Waiter<T, ::goodfetch_protocol::page::waits::WaitForFunctionParams> {
+    /// Its one argument, JSON; absent for none.
+    pub fn arg(self, arg: ::serde_json::Value) -> Self {
+        self.edit(move |request| request.arg = Some(arg))
+    }
+    /// The milliseconds between two checks, at least 1; absent, about one
+    /// frame's, 16.
+    pub fn polling_interval(self, polling_interval: u64) -> Self {
+        self.edit(move |request| request.polling_interval = Some(polling_interval))
+    }
+    /// Where it runs; the main world when absent.
+    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
+        self.edit(move |request| request.world = Some(world))
+    }
+}
+
+impl<T> crate::blocking::Waiter<T, ::goodfetch_protocol::page::waits::WaitForLoadStateParams> {
+    /// The state; `load` when absent.
+    pub fn state(self, state: ::goodfetch_protocol::page::waits::LoadState) -> Self {
+        self.edit(move |request| request.state = Some(state))
+    }
+}
+
+impl<T> crate::blocking::Waiter<T, ::goodfetch_protocol::page::waits::WaitForUrlParams> {
+    /// The state a new document at that URL must reach; `load` when
+    /// absent. A change within the document waits for none.
+    pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::waits::LoadState) -> Self {
+        self.edit(move |request| request.wait_until = Some(wait_until))
+    }
+}
+
 /// Blocking faces of the event markers in [`crate::events`], implemented
 /// only for this crate's markers.
 #[expect(
     private_interfaces,
-    reason = "sealed blocking event traits live in a pub(super) module; BlockingRuntime stays crate-internal"
+    reason = "sealed blocking event traits live in a pub(crate) module; BlockingRuntime stays crate-internal"
 )]
 pub mod events {
-    pub(super) mod sealed {
+    pub(crate) mod sealed {
         /// Blocking twin conversion for a `SessionEvent`.
         pub trait SessionEvent: crate::events::SessionEvent {
             /// What a blocking iterator hands of it.

@@ -1171,9 +1171,56 @@ impl BlockingRuntime {
         );
         ended.recv().unwrap_or_else(|_| Err(Error::closed()))
     }
+
+    /// Runs `future` on the Connection's runtime, blocks until `armed` signals
+    /// the waiter is enqueued on the wire, then runs `action` on the calling
+    /// thread and returns both outcomes (ADR 0080). Dropping or failing
+    /// `action` cancels the waiter without waiting.
+    pub(crate) fn wait_during<T, R>(
+        &self,
+        armed: &std::sync::mpsc::Receiver<()>,
+        future: impl Future<Output = Result<T, Error>> + Send + 'static,
+        action: impl FnOnce() -> Result<R, Error>,
+    ) -> Result<(T, R), Error>
+    where
+        T: Send + 'static,
+    {
+        if !self.sender.in_opener() {
+            return Err(Error::connection_forked());
+        }
+        let (done, ended) = std::sync::mpsc::sync_channel(1);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let callers = self.sender.trace_context();
+        self.handed.spawn_on(
+            trace_context::as_callers(callers, async move {
+                let outcome = tokio::select! {
+                    biased;
+                    res = future => res,
+                    _ = cancel_rx => return,
+                };
+                let _gone = done.send(outcome);
+            }),
+            &self.handle,
+        );
+        if armed.recv().is_err() {
+            let early = ended.recv().unwrap_or_else(|_| Err(Error::closed()))?;
+            let acted = action()?;
+            return Ok((early, acted));
+        }
+        // Keep `cancel_tx` alive across `action()` so a panic or early `Err`
+        // drops it and cancels the spawned waiter task immediately.
+        let acted = action()?;
+        let waited = ended.recv().unwrap_or_else(|_| Err(Error::closed()))?;
+        drop(cancel_tx);
+        Ok((waited, acted))
+    }
 }
 
 impl Core {
+    pub(crate) fn handle(&self) -> Handle {
+        self.0.handle.clone()
+    }
+
     pub(crate) fn runtime(&self) -> BlockingRuntime {
         BlockingRuntime {
             handle: self.0.handle.clone(),

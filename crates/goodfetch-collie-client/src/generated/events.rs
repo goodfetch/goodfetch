@@ -54,6 +54,16 @@ pub(crate) mod sealed {
         fn listen(
             host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
             params: ::goodfetch_protocol::page::events::PageOnParams,
+        ) -> crate::EventStream<Self::Built> {
+            Self::listen_with_sent(host, params, None)
+        }
+
+        /// As [`Self::listen`], firing `on_sent` right after the call's
+        /// wire line is enqueued (ADR 0080).
+        fn listen_with_sent(
+            host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
+            params: ::goodfetch_protocol::page::events::PageOnParams,
+            on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
         ) -> crate::EventStream<Self::Built>;
     }
 }
@@ -127,11 +137,12 @@ impl sealed::PageEvent for Console {
 
     type Built = ::goodfetch_protocol::page::events::ConsoleMessage;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::ConsoleMessage> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -154,11 +165,12 @@ impl sealed::PageEvent for WebError {
 
     type Built = ::goodfetch_protocol::page::events::WebError;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::WebError> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -181,11 +193,12 @@ impl sealed::PageEvent for Request {
 
     type Built = ::goodfetch_protocol::page::events::PageRequest;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageRequest> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -208,11 +221,12 @@ impl sealed::PageEvent for RequestFinished {
 
     type Built = ::goodfetch_protocol::page::events::PageRequest;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageRequest> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -235,11 +249,12 @@ impl sealed::PageEvent for RequestFailed {
 
     type Built = ::goodfetch_protocol::page::events::PageRequest;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageRequest> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -262,11 +277,12 @@ impl sealed::PageEvent for Response {
 
     type Built = ::goodfetch_protocol::page::events::PageExchange;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageExchange> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -289,9 +305,10 @@ impl sealed::PageEvent for WebSocket {
 
     type Built = crate::WebSocket;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<crate::WebSocket> {
         let opens = crate::event_stream::Opens {
             opener: Self::NAME,
@@ -303,10 +320,11 @@ impl sealed::PageEvent for WebSocket {
                 "web_socket.frame_sent",
             ],
         };
-        host.listen_opening(
+        host.listen_opening_with_sent(
             "page.on",
             params,
             opens,
+            on_sent,
             |opened: ::goodfetch_protocol::page::events::PageWebSocket, events| crate::WebSocket {
                 url: opened.url,
                 web_socket_id: opened.web_socket_id,
@@ -335,11 +353,12 @@ impl sealed::PageEvent for Load {
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -362,11 +381,12 @@ impl sealed::PageEvent for DomContentLoaded {
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -389,11 +409,12 @@ impl sealed::PageEvent for Crash {
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -416,11 +437,12 @@ impl sealed::PageEvent for Close {
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }
 
@@ -443,10 +465,11 @@ impl sealed::PageEvent for Popup {
 
     type Built = ::goodfetch_protocol::page::session_pages::PagePopup;
 
-    fn listen(
+    fn listen_with_sent(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
+        on_sent: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> crate::EventStream<::goodfetch_protocol::page::session_pages::PagePopup> {
-        host.listen("page.on", params, Self::NAME)
+        host.listen_with_sent("page.on", params, Self::NAME, on_sent)
     }
 }

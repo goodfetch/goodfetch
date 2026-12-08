@@ -5,6 +5,9 @@
 //! handle of a closed Run, or of a value closed with its parent, fails
 //! with `closed` before it is sent, and a reply that says the Run
 //! ended notes it, which `close()` and the handle's drop read (ADR 0078).
+//!
+//! Size: `Host`, `ConnectionHost`, `HeldRun`, and `HeldValue` share the
+//! single handle-lifecycle and close-propagation state machine.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,7 @@ use crate::published::Interest;
 use crate::raw_call::{RawCall, RawValue};
 use crate::run_copies::{Checkpoint, RunTrace};
 use crate::sync::{AtomicBool, Mutex, MutexGuard};
+use crate::waiter::Waiter;
 
 /// What a handle reaches its engine through: the Run it belongs to and its
 /// own ID. Cloning it is cheap and every clone reaches the same value.
@@ -85,6 +89,11 @@ impl<Id> Host<Id> {
     /// The narrow runtime handle blocking twins use to wait on futures.
     pub(crate) fn runtime(&self) -> BlockingRuntime {
         self.run.runtime()
+    }
+
+    /// The Connection's Tokio runtime handle, used to anchor timers on any executor.
+    pub(crate) fn handle(&self) -> tokio::runtime::Handle {
+        self.run.handle()
     }
 
     /// Runs `future` on the Connection's runtime and blocks until it finishes.
@@ -226,37 +235,50 @@ impl<Id> Host<Id> {
         self.run.open_query(method, self.open(params))
     }
 
+    /// The app-state waiter of `method` with `params`, whose answer reads as `T`.
+    pub(crate) fn waiter<T, P>(&self, method: &'static str, params: P) -> Waiter<T, P>
+    where
+        T: DeserializeOwned + Send + 'static,
+        P: Serialize + Send + 'static,
+    {
+        self.run.open_waiter(method, self.open(params))
+    }
+
     /// The stream of the events named `event` the call of `method` with
-    /// `params` streams, which is sent now; once the value is closed it
+    /// `params` streams, which is sent now, firing `on_sent` right after the
+    /// call's wire line is enqueued (ADR 0080); once the value is closed it
     /// sends nothing and the stream hands `closed` once.
-    pub(crate) fn listen<T, P>(
+    pub(crate) fn listen_with_sent<T, P>(
         &self,
         method: &str,
         params: P,
         event: &'static str,
+        on_sent: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> EventStream<T>
     where
         T: DeserializeOwned,
         P: Serialize,
     {
-        self.run.open_listen(
+        self.run.open_listen_with_sent(
             method,
             self.params(params),
             event,
+            on_sent,
             Box::new(|data| serde_json::from_value(data).map_err(Error::shape)),
         )
     }
 
     /// The stream of the values that the events of the call of `method`
-    /// with `params`, which is sent now, open as `opens` says: each is
-    /// `build` of its opening payload and of the stream of its own events.
+    /// with `params`, which is sent now, open as `opens` says, firing
+    /// `on_sent` right after the call's wire line is enqueued (ADR 0080).
     /// Once the value is closed it sends nothing and the stream hands
     /// `closed` once.
-    pub(crate) fn listen_opening<T, D, U, P>(
+    pub(crate) fn listen_opening_with_sent<T, D, U, P>(
         &self,
         method: &str,
         params: P,
         opens: Opens,
+        on_sent: Option<tokio::sync::oneshot::Sender<()>>,
         build: impl Fn(D, EventStream<U>) -> T + Send + Sync + 'static,
     ) -> EventStream<T>
     where
@@ -264,10 +286,11 @@ impl<Id> Host<Id> {
         U: DeserializeOwned + 'static,
         P: Serialize,
     {
-        self.run.open_listen_opening(
+        self.run.open_listen_opening_with_sent(
             method,
             self.params(params),
             opens,
+            on_sent,
             Box::new(move |data, events| {
                 let opened = serde_json::from_value(data).map_err(Error::shape)?;
                 let events =
@@ -703,36 +726,58 @@ impl HeldRun {
         )
     }
 
-    fn open_listen<T>(
+    fn open_waiter<T, P>(&self, method: &'static str, params: Result<P, Error>) -> Waiter<T, P>
+    where
+        T: DeserializeOwned + Send + 'static,
+        P: Serialize + Send + 'static,
+    {
+        Waiter::call(
+            self.connection.sender(),
+            self.connection.redirect_slot(),
+            self.connection.handle(),
+            method,
+            params,
+        )
+    }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.connection.handle()
+    }
+
+    fn open_listen_with_sent<T>(
         &self,
         method: &str,
         params: Result<Value, Error>,
         event: &'static str,
+        on_sent: Option<tokio::sync::oneshot::Sender<()>>,
         decode: Box<dyn Fn(Value) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::open(
+        EventStream::open_with_sent(
             self.connection.sender(),
             self.connection.redirect_slot(),
             method,
             params,
             event,
+            on_sent,
             decode,
         )
     }
 
-    fn open_listen_opening<T>(
+    fn open_listen_opening_with_sent<T>(
         &self,
         method: &str,
         params: Result<Value, Error>,
         opens: Opens,
+        on_sent: Option<tokio::sync::oneshot::Sender<()>>,
         build: Box<dyn Fn(Value, EventStream<Value>) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::opening(
+        EventStream::opening_with_sent(
             self.connection.sender(),
             self.connection.redirect_slot(),
             method,
             params,
             opens,
+            on_sent,
             build,
         )
     }

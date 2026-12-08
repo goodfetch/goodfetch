@@ -64,14 +64,14 @@ pub use crawl::{
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{
-    Answer, AriaRole, BoxError, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
-    Effect, EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
-    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits, Locator,
-    LocatorFilterOptions, LocatorQuery, LocatorRegex, Money, MoneyError, Page, Query, RawCall,
-    Response, RoleOptions, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Schema,
-    SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
-    TextMatch, TextOptions, UsageKind, VerifyWebhookOptions, events, logging, schemars, secret,
-    verify_webhook, verify_webhook_with,
+    Answer, AriaRole, BoxError, Call, Checkpoint, Connection, Count, CreatedSchedule,
+    DeclareEffect, Effect, EffectResult, ElementState, Error, ErrorCode, ErrorDetails, EventStream,
+    Exchange, FieldValues, HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits,
+    LoadState, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money, MoneyError, Page,
+    Query, RawCall, Response, RoleOptions, Run, RunTrace, RunView, SaveFile, Schedule, Schedules,
+    Schema, SchemaError, SecretPlaceholder, SecretRequest, Session, Start, StoredBytes, TextInput,
+    TextMatch, TextOptions, UrlMatcher, UsageKind, VerifyWebhookOptions, Waiter, events, logging,
+    schemars, secret, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
 pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;

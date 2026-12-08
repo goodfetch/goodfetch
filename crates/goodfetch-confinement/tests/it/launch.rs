@@ -17,12 +17,18 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
-use goodfetch_confinement::launch::{LAUNCH_VARIABLE, Launch, SHIM_COMMAND};
+use goodfetch_confinement::launch::{
+    LAUNCH_VARIABLE, Launch, LaunchError, ProxyRelay, SHIM_COMMAND,
+};
 use goodfetch_confinement::linux::MechanismKind;
 use goodfetch_confinement::linux::cgroup;
 use goodfetch_confinement::linux::limits::Resource;
@@ -61,6 +67,11 @@ impl Plugin {
 
     /// A Plugin whose manifest sets `limits`.
     fn limited(limits: &serde_json::Value) -> Self {
+        Self::limited_with_network(limits, "none")
+    }
+
+    /// A Plugin whose manifest sets `limits` and `network_level`.
+    fn limited_with_network(limits: &serde_json::Value, network_level: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let layout = Layout::under(&fs::canonicalize(root.path()).unwrap());
         for folder in [&layout.bundle, &layout.runtime, &layout.instance] {
@@ -76,7 +87,7 @@ impl Plugin {
             "kinds": ["proxy"],
             "protocol": { "min": "0.1", "max": "0.1" },
             "entrypoint": "probe",
-            "network_level": "none",
+            "network_level": network_level,
             "limits": limits,
         });
         let manifest = PluginManifest::read(manifest.to_string().as_bytes()).unwrap();
@@ -381,8 +392,8 @@ fn in_a_delegated_cgroup_v2_memory_and_processes_limits_are_enforced_and_cleaned
             );
         }
         other => {
-            if cgroup::detect(None).ok().flatten().is_some() {
-                run_delegated_cgroup_v2_probes(Some("cgroup_v2"));
+            if let Some(detected_root) = cgroup::detect(None).ok().flatten() {
+                run_delegated_cgroup_v2_probes(Some("cgroup_v2"), Some(&detected_root));
             } else {
                 panic!(
                     "delegated cgroup v2 test requires `systemd-run --user --scope -p Delegate=yes` \
@@ -397,12 +408,14 @@ fn in_a_delegated_cgroup_v2_memory_and_processes_limits_are_enforced_and_cleaned
 #[ignore = "run as a child by launch::in_a_delegated_cgroup_v2_memory_and_processes_limits_are_enforced_and_cleaned_up"]
 fn in_a_delegated_cgroup_v2_child() {
     let declared = std::env::var(DECLARED_LIMITS).ok();
-    run_delegated_cgroup_v2_probes(declared.as_deref());
+    run_delegated_cgroup_v2_probes(declared.as_deref(), None);
 }
 
-fn run_delegated_cgroup_v2_probes(declared: Option<&str>) {
+fn run_delegated_cgroup_v2_probes(declared: Option<&str>, explicit_root: Option<&Path>) {
     const MIB: usize = 1024 * 1024;
-    let scope_dir = current_cgroup_v2_dir();
+    let scope_dir = explicit_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(current_cgroup_v2_dir);
 
     // 1. Explicit `plugin.delegated_cgroup` path prepares the delegated scope
     // even when systemd omits `user.delegate` on a transient user scope.
@@ -444,6 +457,21 @@ fn run_delegated_cgroup_v2_probes(declared: Option<&str>) {
     // 5. Inside a cgroup, `RLIMIT_CPU` and `RLIMIT_NOFILE` still hold while
     // `RLIMIT_DATA` is NOT capped (so memory is governed by `memory.max`).
     assert_cgroup_rlimits_split(&delegated, &plugin, 64 * MIB as u64);
+
+    // 6. Symlink `cgroup.procs` in a non-cgroup2 dir is refused by `plugin-shim`.
+    assert_symlink_cgroup_procs_rejected(&delegated, &plugin, 24 * MIB);
+
+    // 7. `proxy_tcp` + `linux_cgroup`: relay child closes `cgroup.procs`, and
+    // an unopened colliding `control_fd` fails cleanly with exit 249 (no abort).
+    assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
+        &delegated,
+        memory_limit,
+        processes_limit,
+    );
+
+    // 8. `sweep_stale_in` kills a live task inside a stale dead-PID cgroup and
+    // retries `rmdir` on `EBUSY` until the stale directory is removed.
+    assert_sweep_stale_reaps_live_process(&delegated);
 }
 
 fn assert_cgroup_memory_probe(
@@ -568,5 +596,275 @@ fn assert_cgroup_rlimits_split(
     assert!(
         !rlimit_inst_path.exists(),
         "rlimit-check instance cgroup directory must be removed once stopped"
+    );
+}
+
+fn assert_symlink_cgroup_procs_rejected(
+    delegated: &cgroup::DelegatedCgroup,
+    plugin: &Plugin,
+    over_limit_bytes: usize,
+) {
+    let inst = delegated.create_instance(&plugin.policy.limits).unwrap();
+    let fake_dir = tempfile::tempdir().unwrap();
+    symlink(
+        inst.path().join("cgroup.procs"),
+        fake_dir.path().join("cgroup.procs"),
+    )
+    .unwrap();
+    let status = plugin.launched_status(
+        Probe::AllocateMemory {
+            bytes: over_limit_bytes,
+        },
+        Some(fake_dir.path()),
+    );
+    assert_eq!(
+        status.code(),
+        Some(i32::from(
+            LaunchError::Limits(std::io::Error::other("")).status()
+        )),
+        "plugin-shim must refuse symlinked cgroup.procs with Limits status (253), got {status:?}"
+    );
+    inst.remove().unwrap();
+}
+
+#[expect(
+    unsafe_code,
+    reason = "pre_exec duplicates the AF_UNIX relay control socket onto FD 3 for proxy_tcp"
+)]
+fn assert_proxy_tcp_relay_does_not_leak_cgroup_fd_or_abort_on_collision(
+    delegated: &cgroup::DelegatedCgroup,
+    memory_limit: usize,
+    processes_limit: u32,
+) {
+    let proxy_plugin = Plugin::limited_with_network(
+        &json!({
+            "memory": memory_limit,
+            "cpu_time": 60,
+            "open_files": 32,
+            "processes": processes_limit,
+        }),
+        "proxy_tcp",
+    );
+    let inst = delegated
+        .create_instance(&proxy_plugin.policy.limits)
+        .unwrap();
+
+    // 1. Unopened colliding `control_fd` (FD 3 not inherited) must fail cleanly
+    // with `LaunchError::Confine` (249), never abort via IO-safety double-close.
+    let collision_request = Request {
+        probe: Probe::HoldUntilEof,
+        policy: None,
+        mechanism: None,
+        sandbox_baseline: false,
+    };
+    let collision_launch = Launch {
+        policy: proxy_plugin.policy.clone(),
+        program: proxy_plugin.layout.bundle.join("probe"),
+        args: vec![serde_json::to_string(&collision_request).unwrap()],
+        folder: proxy_plugin.layout.instance.clone(),
+        proxy_relay: Some(ProxyRelay {
+            control_fd: 3,
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+        }),
+        proxy_loopback: None,
+        windows_broker: None,
+        linux_cgroup: Some(inst.path().to_path_buf()),
+        reduced_confinement: false,
+    };
+    let collision_status = Command::new(PROBE)
+        .arg(SHIM_COMMAND)
+        .env_clear()
+        .env(
+            LAUNCH_VARIABLE,
+            serde_json::to_string(&collision_launch).unwrap(),
+        )
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(
+        collision_status.signal(),
+        None,
+        "colliding control_fd must not abort with a signal: {collision_status:?}"
+    );
+    assert_eq!(
+        collision_status.code(),
+        Some(i32::from(LaunchError::Confine(String::new()).status())),
+        "unopened colliding control_fd must exit with Confine (249): {collision_status:?}"
+    );
+
+    // 2. Real inherited `AF_UNIX` control socket on FD 3 + `linux_cgroup`:
+    // verify the forked `proxy_tcp` relay child holds NO `cgroup.procs` FD open.
+    // On hosts where AppArmor restricts unprivileged user namespaces, use
+    // `reduced_confinement: true` so `plugin-shim` still forks the exact same
+    // `relay::spawn_in_netns` / `run_relay_child` helper.
+    let userns_available = Plugin::unconfined(Probe::UserNamespace) == Report::Outcome(Outcome::Ok);
+    let (_engine_end, child_end) = UnixStream::pair().unwrap();
+    let child_fd = child_end.as_raw_fd();
+    let hold_request = Request {
+        probe: Probe::HoldUntilEof,
+        policy: None,
+        mechanism: None,
+        sandbox_baseline: false,
+    };
+    let live_launch = Launch {
+        policy: proxy_plugin.policy.clone(),
+        program: proxy_plugin.layout.bundle.join("probe"),
+        args: vec![serde_json::to_string(&hold_request).unwrap()],
+        folder: proxy_plugin.layout.instance.clone(),
+        proxy_relay: Some(ProxyRelay {
+            control_fd: 3,
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+        }),
+        proxy_loopback: None,
+        windows_broker: None,
+        linux_cgroup: Some(inst.path().to_path_buf()),
+        reduced_confinement: !userns_available,
+    };
+    let mut cmd = Command::new(PROBE);
+    cmd.arg(SHIM_COMMAND)
+        .env_clear()
+        .env(
+            LAUNCH_VARIABLE,
+            serde_json::to_string(&live_launch).unwrap(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `dup2` + `fcntl(F_SETFD, 0)` are async-signal-safe and run in the
+    // forked child before `exec` to expose `child_fd` at FD 3.
+    unsafe {
+        cmd.pre_exec(move || {
+            if child_fd != 3 && libc::dup2(child_fd, 3) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(3, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(child_end);
+
+    let inst_name = inst.path().file_name().unwrap().to_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut descendants = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(early) = child.try_wait().unwrap() {
+            panic!("proxy_tcp + linux_cgroup child exited unexpectedly: {early:?}");
+        }
+        let joined = fs::read_to_string(inst.path().join("cgroup.procs"))
+            .unwrap_or_default()
+            .lines()
+            .any(|line| !line.trim().is_empty());
+        if joined {
+            descendants = descendant_pids(child.id());
+            if !descendants.is_empty() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !descendants.is_empty(),
+        "expected forked proxy_tcp relay child beneath shim PID {} (cgroup `{inst_name}`)",
+        child.id()
+    );
+    for pid in std::iter::once(child.id()).chain(descendants.iter().copied()) {
+        if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
+            for entry in entries.flatten() {
+                if let Ok(target) = fs::read_link(entry.path()) {
+                    let target_str = target.to_string_lossy();
+                    assert!(
+                        !target_str.contains("cgroup.procs")
+                            && !target_str.starts_with("/sys/fs/cgroup"),
+                        "process {pid} leaked cgroup FD `{}` -> `{target_str}`",
+                        entry.file_name().to_string_lossy()
+                    );
+                }
+            }
+        }
+    }
+
+    drop(child.stdin.take());
+    let exit = child.wait().unwrap();
+    assert_eq!(
+        exit.code(),
+        Some(0),
+        "proxy_tcp + linux_cgroup probe must exit 0 cleanly, got {exit:?}"
+    );
+    inst.remove().unwrap();
+}
+
+fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut seen = Vec::new();
+    let mut queue = vec![root_pid];
+    while let Some(pid) = queue.pop() {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let Ok(text) = fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for tok in text.split_whitespace() {
+                if let Ok(child_pid) = tok.parse::<u32>()
+                    && !seen.contains(&child_pid)
+                {
+                    seen.push(child_pid);
+                    queue.push(child_pid);
+                }
+            }
+        }
+    }
+    seen
+}
+
+#[expect(
+    unsafe_code,
+    reason = "finding an unused PID for the stale-cgroup sweep test uses kill(pid, 0)"
+)]
+fn unused_dead_pid() -> u32 {
+    for candidate in [4_000_000_u32, 3_500_000, 2_500_000, 999_999] {
+        // SAFETY: signal 0 checks process existence without delivering a signal.
+        let rc = unsafe { libc::kill(candidate.cast_signed(), 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return candidate;
+        }
+    }
+    panic!("could not find an unused PID for stale-cgroup test");
+}
+
+fn assert_sweep_stale_reaps_live_process(delegated: &cgroup::DelegatedCgroup) {
+    let dead = unused_dead_pid();
+    let stale_dir = delegated
+        .root()
+        .join(format!("goodfetch-plugin-{dead}-999999"));
+    fs::create_dir(&stale_dir).unwrap();
+    let hold_request = Request {
+        probe: Probe::HoldUntilEof,
+        policy: None,
+        mechanism: None,
+        sandbox_baseline: false,
+    };
+    let mut child = Command::new(PROBE)
+        .arg(serde_json::to_string(&hold_request).unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Place the live child into the stale cgroup so `sweep_stale_in` must
+    // trigger `cgroup.kill` and retry `rmdir` past `EBUSY`.
+    fs::write(stale_dir.join("cgroup.procs"), format!("{}\n", child.id())).unwrap();
+
+    cgroup::sweep_stale_in(delegated.root());
+    let _ = child.wait();
+    assert!(
+        !stale_dir.exists(),
+        "sweep_stale_in must kill live processes and retry rmdir past EBUSY: {}",
+        stale_dir.display()
     );
 }

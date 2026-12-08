@@ -59,6 +59,7 @@ use crate::metrics::Metrics;
 use crate::needs_you::{NeedsYou, NeedsYouError};
 use crate::plugin_provenance::AttestationTrustRoot;
 use crate::plugin_shim::PluginShim;
+use crate::plugin_shim::cgroup::PluginCgroup;
 use crate::response_cache::{Bounds, ResponseCache, ResponseSource};
 use crate::response_recording::{Recordings, Replayed};
 use crate::run_index::RunIndex;
@@ -646,6 +647,9 @@ pub(crate) struct Host {
     /// for Attached/Daemon engines; env var or pinned download for linked
     /// Rust engines, ADR 0051, issue 1077).
     pub(crate) plugin_shim: PluginShim,
+    /// Eagerly prepared delegated cgroup v2 state for process Plugins on Linux
+    /// (ADR 0033, issue 3960).
+    pub(crate) plugin_cgroup: PluginCgroup,
     /// The engine's Secret masks, shared across its Runs and log writers.
     pub(crate) masks: Masks,
 }
@@ -799,6 +803,7 @@ struct Held {
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
+    plugin_cgroup: PluginCgroup,
     masks: Masks,
     http_listener_active: AtomicBool,
     code_source_webhook: Mutex<Option<CodeSourceWebhookHandler>>,
@@ -855,6 +860,7 @@ impl EngineContext {
             plugin_index_trust_root,
             plugin_attestation_trust_root,
             plugin_shim,
+            plugin_cgroup,
             masks,
         } = host;
         let engine_owner = stores.owner.state_owner();
@@ -897,6 +903,7 @@ impl EngineContext {
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
                 plugin_shim,
+                plugin_cgroup,
                 masks,
                 http_listener_active: AtomicBool::new(false),
                 code_source_webhook: Mutex::new(None),
@@ -923,6 +930,13 @@ impl EngineContext {
     #[must_use]
     pub(crate) fn plugin_shim(&self) -> &PluginShim {
         &self.held.plugin_shim
+    }
+
+    /// Eagerly prepared Linux delegated cgroup v2 state shared across this
+    /// engine's Runs (ADR 0033, issue 3960).
+    #[must_use]
+    pub fn plugin_cgroup(&self) -> &PluginCgroup {
+        &self.held.plugin_cgroup
     }
 
     /// The trust root used to verify signed Plugin indexes (bundled with the

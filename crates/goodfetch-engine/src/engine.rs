@@ -52,6 +52,7 @@ use crate::needs_you::{NeedsYou, NeedsYouSource, SourceContext};
 use crate::ops::{self, Health, OpsOptions};
 use crate::plugin_provenance::AttestationTrustRoot;
 use crate::plugin_shim::PluginShim;
+use crate::plugin_shim::cgroup::PluginCgroup;
 use crate::politeness::{PolitenessOptions, PolitenessTables};
 use crate::product::Identity;
 use crate::response_recording::Recordings;
@@ -498,6 +499,7 @@ impl Engine {
         shutdown: CancellationToken,
     ) -> Result<(), TransportError> {
         let owner = TaskOwner::root(dependencies.blocking);
+        let plugin_cgroup = self.prepare_plugin_cgroup(&dependencies.home, &owner).await;
         let trace_mirror = crate::run_trace::TraceMirror::default();
         let (runs, events, context) = self.start_runs_with_trace_mirror(
             dependencies,
@@ -505,6 +507,7 @@ impl Engine {
             None,
             None,
             Some(trace_mirror.clone()),
+            plugin_cgroup,
         );
         let token: Arc<str> = Arc::from(token);
         let mut outcome = Ok(());
@@ -624,6 +627,7 @@ impl Engine {
         }
         let connection = Connection::rejoin(reader, writer);
         let owner = TaskOwner::root(dependencies.blocking);
+        let plugin_cgroup = self.prepare_plugin_cgroup(&dependencies.home, &owner).await;
         let trace_mirror = crate::run_trace::TraceMirror::default();
         let (runs, events, context) = self.start_runs_with_trace_mirror(
             dependencies,
@@ -631,6 +635,7 @@ impl Engine {
             None,
             None,
             Some(trace_mirror.clone()),
+            plugin_cgroup,
         );
         let connection_owner = owner.child_for(OwnerKind::Connection);
         tokio::select! {
@@ -718,11 +723,14 @@ impl Engine {
         on_ready: Option<&mut (dyn FnMut() -> bool + Send)>,
     ) -> DaemonEnd {
         let owner = TaskOwner::root(dependencies.blocking);
-        let (runs, events, context) = self.start_runs(
+        let plugin_cgroup = self.prepare_plugin_cgroup(&dependencies.home, &owner).await;
+        let (runs, events, context) = self.start_runs_with_trace_mirror(
             dependencies,
             &owner,
             Some(RunOwner::Daemon(options.endpoint.clone())),
             options.install.take(),
+            None,
+            plugin_cgroup,
         );
         // A Daemon in a Daemon group serves its peer link again before
         // accepting calls, so its listener and lead-confirmation state are
@@ -828,12 +836,36 @@ impl Engine {
         governor
     }
 
+    /// Eagerly prepares Linux delegated cgroup v2 state at engine startup
+    /// before any child process (probe, browser, or Plugin) spawns, migrating
+    /// the engine out of its delegated root into `<root>/engine` so later
+    /// child spawns never cause `CgroupError::Busy` (ADR 0033, issue 3960).
+    async fn prepare_plugin_cgroup(&self, home: &Home, owner: &TaskOwner) -> PluginCgroup {
+        #[cfg(target_os = "linux")]
+        {
+            let files = SettingsFiles::of(home, &self.identity().product_version);
+            let product = self.identity().product;
+            owner
+                .blocking(move || {
+                    let explicit = files.startup_delegated_cgroup(product);
+                    PluginCgroup::prepare_startup(explicit.as_deref())
+                })
+                .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (home, owner);
+            PluginCgroup::unprepared()
+        }
+    }
+
     /// The engine's event stream, Runs registry and what its Runs and
     /// calls are given, tasks of `owner`; the Run index names `reached_at`
     /// as the owner of its live Runs, whose run state is in `install` in
     /// the per-install layout. On any engine but a Daemon, the calls the
     /// major's Daemon keeps go to the Daemon its reach reaches, if it has
     /// one.
+    #[cfg(test)]
     fn start_runs(
         &self,
         dependencies: Dependencies,
@@ -841,7 +873,14 @@ impl Engine {
         reached_at: Option<RunOwner>,
         install: Option<InstallDatabase>,
     ) -> (Runs, Events, EngineContext) {
-        self.start_runs_with_trace_mirror(dependencies, owner, reached_at, install, None)
+        self.start_runs_with_trace_mirror(
+            dependencies,
+            owner,
+            reached_at,
+            install,
+            None,
+            PluginCgroup::unprepared(),
+        )
     }
 
     fn start_runs_with_trace_mirror(
@@ -851,6 +890,7 @@ impl Engine {
         reached_at: Option<RunOwner>,
         install: Option<InstallDatabase>,
         trace_mirror: Option<crate::run_trace::TraceMirror>,
+        plugin_cgroup: PluginCgroup,
     ) -> (Runs, Events, EngineContext) {
         self.dispatch
             .masks
@@ -905,6 +945,7 @@ impl Engine {
                 daemon,
                 events.clone(),
                 governor.clone(),
+                plugin_cgroup,
             ),
             owner,
         );
@@ -1066,13 +1107,14 @@ impl Engine {
         &self,
         dependencies: &mut Dependencies,
         settings: Settings,
-        (needs_you, sandbox_probe, stores, daemon, events, governor): (
+        (needs_you, sandbox_probe, stores, daemon, events, governor, plugin_cgroup): (
             NeedsYou,
             SandboxProbe,
             Stores,
             Option<Arc<dyn ToTheDaemon>>,
             Events,
             Governor,
+            PluginCgroup,
         ),
         owner: &TaskOwner,
     ) -> (EngineContext, Secrets) {
@@ -1126,6 +1168,7 @@ impl Engine {
                     .plugin_shim
                     .clone()
                     .with_environment(&dependencies.environment),
+                plugin_cgroup,
                 masks: self.dispatch.masks.clone(),
             },
         );
@@ -1253,19 +1296,22 @@ impl Engine {
         let parent = on_the_os.then(ParentWatch::start);
         let connection = network.attached_connection().await?;
         let owner = TaskOwner::root(dependencies.blocking);
+        let plugin_cgroup = self.prepare_plugin_cgroup(&dependencies.home, &owner).await;
         let clock = dependencies.clock;
         let private = if on_the_os {
             private_endpoint(network, &owner).await
         } else {
             None
         };
-        let (runs, events, context) = self.start_runs(
+        let (runs, events, context) = self.start_runs_with_trace_mirror(
             dependencies,
             &owner,
             private
                 .as_ref()
                 .map(|(_, endpoint, _)| RunOwner::Attached(endpoint.clone())),
             None,
+            None,
+            plugin_cgroup,
         );
         let connection_owner = owner.child_for(OwnerKind::Connection);
         let reported = private.as_ref().map(|(_, endpoint, _)| endpoint.clone());

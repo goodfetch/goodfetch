@@ -1045,9 +1045,9 @@ enum Backend {
 impl Backend {
     /// Waits for a process backend to end; an in-memory backend ends when
     /// its stdout closes.
-    async fn ended(&mut self) -> std::io::Result<Ended> {
+    async fn ended(&mut self, blocking: &crate::tasks::BlockingThreads) -> std::io::Result<Ended> {
         match self {
-            Self::Process(process) => process.ended().await,
+            Self::Process(process) => process.ended_with(blocking).await,
             Self::InMemory => std::future::pending().await,
         }
     }
@@ -1750,7 +1750,7 @@ impl Running {
         drop(stdin);
         drop(guards);
         if let Backend::Process(process) = backend {
-            process.kill_group_with(&self.owner).await;
+            process.kill_group(&self.owner.blocking_threads()).await;
         }
         exit
     }
@@ -1960,6 +1960,7 @@ impl Running {
             return exit;
         }
         let clock = self.clock;
+        let blocking = self.owner.blocking_threads();
         let stream_credits = self.streams.credits_notify();
         loop {
             if self.state == InstanceState::Ready && next_ping.is_none() {
@@ -2007,7 +2008,7 @@ impl Running {
                         return exit;
                     }
                 }
-                ended = backend.ended() => {
+                ended = backend.ended(&blocking) => {
                     return self.exit_from_ended(ended, backend.program());
                 }
                 () = clock.sleep_until(ping_at), if next_ping.is_some() => {

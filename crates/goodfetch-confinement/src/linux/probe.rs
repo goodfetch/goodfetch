@@ -69,6 +69,10 @@ pub enum Probe {
     /// started: succeeds unconfined and up to `pids.max - 1`, and returns
     /// `EAGAIN` past `pids.max` (ADR 0033, issue 3960).
     SpawnThreads { count: u32 },
+    /// Block reading stdin until EOF, then return `Outcome::Ok`, letting an
+    /// integration test inspect live `/proc/<pid>/fd` of the confined process
+    /// and its forked relay child (ADR 0033, issue 3960).
+    HoldUntilEof,
 }
 
 /// What a probe reports through its exit status.

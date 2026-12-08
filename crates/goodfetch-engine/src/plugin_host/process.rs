@@ -19,7 +19,7 @@ use goodfetch_protocol::plugin::PluginResourceLimit;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::children::Children;
-use crate::tasks::TaskOwner;
+use crate::tasks::{BlockingThreads, TaskOwner};
 
 /// A started instance's process, killed when dropped.
 #[derive(Debug)]
@@ -234,7 +234,8 @@ impl PluginProcess {
         &self.program
     }
 
-    /// Waits for the instance to end by itself.
+    /// Waits for an external command (without an attached Linux cgroup) to end
+    /// by itself.
     ///
     /// # Errors
     ///
@@ -245,44 +246,58 @@ impl PluginProcess {
     /// Cancel-safe: dropping the future leaves the instance running.
     pub async fn ended(&mut self) -> io::Result<Ended> {
         let status = self.child.wait().await?;
+        Ok(Ended::of_with_oom(status, false))
+    }
+
+    /// Waits for the instance to end by itself, checking `memory.events` on
+    /// `blocking` when Linux `SIGKILL` ends a cgroup-confined process.
+    ///
+    /// # Errors
+    ///
+    /// When the OS cannot tell how it ended.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future leaves the instance running.
+    pub(crate) async fn ended_with(&mut self, blocking: &BlockingThreads) -> io::Result<Ended> {
+        let status = self.child.wait().await?;
         #[cfg(target_os = "linux")]
-        let oom_killed = self
-            .cgroup
-            .as_ref()
-            .is_some_and(goodfetch_confinement::linux::cgroup::InstanceCgroup::oom_killed);
+        let oom_killed = {
+            use std::os::unix::process::ExitStatusExt as _;
+            if status.signal() == Some(libc::SIGKILL)
+                && let Some(cgroup) = &self.cgroup
+            {
+                let handle = cgroup.handle();
+                blocking.run(move || handle.oom_killed()).await
+            } else {
+                false
+            }
+        };
         #[cfg(not(target_os = "linux"))]
-        let oom_killed = false;
+        let oom_killed = {
+            let _ = blocking;
+            false
+        };
         Ok(Ended::of_with_oom(status, oom_killed))
     }
 
-    /// Kills the instance with every process of its group and waits for it,
-    /// leaving its private temporary folder intact for a restart.
-    pub async fn kill_group(mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(cgroup) = &self.cgroup {
-            cgroup.kill_all();
-        }
-        self.group.kill_all();
-        let _ = self.child.wait().await;
-    }
-
     /// Kills the instance with every process of its group, waits for it, and
-    /// removes its dedicated Linux cgroup v2 (when attached) on `owner`'s
-    /// blocking policy, leaving its private temporary folder intact for a
-    /// restart.
-    pub(crate) async fn kill_group_with(mut self, owner: &TaskOwner) {
+    /// removes its dedicated Linux cgroup v2 (when attached) on `blocking`,
+    /// leaving its private temporary folder intact for a restart.
+    pub async fn kill_group(mut self, blocking: &BlockingThreads) {
         #[cfg(target_os = "linux")]
         if let Some(cgroup) = &self.cgroup {
-            cgroup.kill_all();
+            let handle = cgroup.handle();
+            blocking.run(move || handle.kill_all()).await;
         }
         self.group.kill_all();
         let _ = self.child.wait().await;
         #[cfg(target_os = "linux")]
         if let Some(cgroup) = self.cgroup.take() {
-            let _ = owner.blocking(move || cgroup.remove()).await;
+            let _ = blocking.run(move || cgroup.remove()).await;
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = owner;
+        let _ = blocking;
     }
 
     /// Kills the instance with every process of its group, waits for it,
@@ -295,7 +310,8 @@ impl PluginProcess {
     pub async fn stop(mut self, owner: &TaskOwner) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(cgroup) = &self.cgroup {
-            cgroup.kill_all();
+            let handle = cgroup.handle();
+            owner.blocking(move || handle.kill_all()).await;
         }
         self.group.kill_all();
         // Already ended or killed: the status no longer matters.

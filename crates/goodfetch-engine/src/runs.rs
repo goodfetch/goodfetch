@@ -2389,7 +2389,8 @@ impl Runs {
             .with_audit(self.engine.audit().clone())
             .with_shim(self.engine.plugin_shim().clone())
             .with_sdk_handlers(sdk_handlers)
-            .with_sandbox_probe(self.engine.sandbox_probe().clone()),
+            .with_sandbox_probe(self.engine.sandbox_probe().clone())
+            .with_plugin_cgroup(self.engine.plugin_cgroup().clone()),
         )
     }
 
@@ -6296,7 +6297,8 @@ impl Registry {
             .with_shim(self.setup.engine.plugin_shim().clone())
             .with_governor(self.setup.governor.clone())
             .with_sdk_handlers(sdk_handlers)
-            .with_sandbox_probe(self.setup.engine.sandbox_probe().clone()),
+            .with_sandbox_probe(self.setup.engine.sandbox_probe().clone())
+            .with_plugin_cgroup(self.setup.engine.plugin_cgroup().clone()),
         );
         secrets.set_plugin_provider(Arc::new(PluginSecretResolver::new(
             Arc::clone(&plugins),

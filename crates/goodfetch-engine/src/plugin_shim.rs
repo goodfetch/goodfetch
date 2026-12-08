@@ -26,6 +26,8 @@ use crate::call_error::CallError;
 use crate::pinned_download::{Digest, Fetching};
 use crate::tasks::BlockingThreads;
 
+pub mod cgroup;
+
 /// Where Goodfetch release executables download from by default.
 const RELEASES: &str = "https://github.com/goodfetch/goodfetch/releases/download";
 

@@ -32,6 +32,7 @@ pub mod relay;
 
 use std::collections::BTreeMap;
 use std::io;
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 use goodfetch_protocol::plugin::NetworkLevel;
@@ -134,17 +135,20 @@ pub fn confine_self(policy: &Policy) -> Result<Mechanism, ConfineError> {
 /// and ends as it ends. On an error, the process may be confined in part
 /// and must start nothing.
 pub fn confine_self_with(policy: &Policy, kind: MechanismKind) -> Result<Mechanism, ConfineError> {
-    confine_self_with_relay(policy, kind, None).map(|(mechanism, _)| mechanism)
+    confine_self_with_relay(policy, kind, None, &[]).map(|(mechanism, _)| mechanism)
 }
 
 /// Confines the calling process to `policy` with `kind`, and when
 /// `proxy_control_fd` is given at [`NetworkLevel::ProxyTcp`], starts the
 /// loopback relay child inside the new network namespace before installing
-/// Landlock and seccomp, returning the bound loopback port.
+/// Landlock and seccomp, returning the bound loopback port. Any descriptor in
+/// `extra_close_fds` (such as a pre-opened `cgroup.procs`) is closed in forked
+/// namespace/relay helpers without affecting the confined Plugin process.
 pub(crate) fn confine_self_with_relay(
     policy: &Policy,
     kind: MechanismKind,
-    proxy_control_fd: Option<libc::c_int>,
+    proxy_control_fd: Option<OwnedFd>,
+    extra_close_fds: &[RawFd],
 ) -> Result<(Mechanism, Option<u16>), ConfineError> {
     let rules = seccomp::rules(policy.network_level);
     if rules.is_empty() {
@@ -153,6 +157,10 @@ pub(crate) fn confine_self_with_relay(
     let programs = programs(&rules)?;
     let isolate_network = policy.network_level == NetworkLevel::ProxyTcp;
     let bind_relay = isolate_network && proxy_control_fd.is_some();
+    let mut parent_close_fds = extra_close_fds.to_vec();
+    if let Some(fd) = &proxy_control_fd {
+        parent_close_fds.push(fd.as_raw_fd());
+    }
     let (mechanism, bound) = match kind {
         MechanismKind::Landlock => {
             let bound = if isolate_network {
@@ -166,18 +174,21 @@ pub(crate) fn confine_self_with_relay(
             if kernel_abi() == 0 {
                 return Err(not_enabled());
             }
-            let bound = namespaces::enter(None, isolate_network, bind_relay)?;
+            let bound = namespaces::enter(None, isolate_network, bind_relay, &parent_close_fds)?;
             (restrict_files(policy, false)?, bound)
         }
         MechanismKind::MountNamespace => {
-            let bound = namespaces::enter(Some(policy), isolate_network, bind_relay)?;
+            let bound =
+                namespaces::enter(Some(policy), isolate_network, bind_relay, &parent_close_fds)?;
             (Mechanism::MountNamespace, bound)
         }
     };
     let relay_port = if let (Some(control_fd), Some((listener, port))) = (proxy_control_fd, bound) {
-        relay::spawn_in_netns(control_fd, listener).map_err(|error| ConfineError::Namespace {
-            call: "fork(relay)",
-            error,
+        relay::spawn_in_netns(control_fd, listener, extra_close_fds).map_err(|error| {
+            ConfineError::Namespace {
+                call: "fork(relay)",
+                error,
+            }
         })?;
         Some(port)
     } else {
@@ -209,7 +220,8 @@ pub fn apply_sandbox_baseline() -> Result<(), ConfineError> {
 pub(crate) fn confine_for_sandbox(
     policy: &Policy,
     kind: MechanismKind,
-    proxy_control_fd: Option<libc::c_int>,
+    proxy_control_fd: Option<OwnedFd>,
+    extra_close_fds: &[RawFd],
 ) -> Result<(Mechanism, Option<u16>), ConfineError> {
     let rules = seccomp::rules(policy.network_level);
     if rules.is_empty() {
@@ -219,6 +231,10 @@ pub(crate) fn confine_for_sandbox(
     let caller_programs = programs(&rules)?;
     let isolate_network = policy.network_level == NetworkLevel::ProxyTcp;
     let bind_relay = isolate_network && proxy_control_fd.is_some();
+    let mut parent_close_fds = extra_close_fds.to_vec();
+    if let Some(fd) = &proxy_control_fd {
+        parent_close_fds.push(fd.as_raw_fd());
+    }
     let bound = match kind {
         MechanismKind::Landlock => {
             if isolate_network {
@@ -231,10 +247,10 @@ pub(crate) fn confine_for_sandbox(
             if kernel_abi() == 0 {
                 return Err(not_enabled());
             }
-            namespaces::enter(None, isolate_network, bind_relay)?
+            namespaces::enter(None, isolate_network, bind_relay, &parent_close_fds)?
         }
         MechanismKind::MountNamespace => {
-            namespaces::enter(Some(policy), isolate_network, bind_relay)?
+            namespaces::enter(Some(policy), isolate_network, bind_relay, &parent_close_fds)?
         }
     };
     // Always drop every capability and set `no_new_privs`, even when Landlock
@@ -244,9 +260,11 @@ pub(crate) fn confine_for_sandbox(
         seccompiler::apply_filter(program)?;
     }
     let relay_port = if let (Some(control_fd), Some((listener, port))) = (proxy_control_fd, bound) {
-        relay::spawn_in_netns(control_fd, listener).map_err(|error| ConfineError::Namespace {
-            call: "fork(relay)",
-            error,
+        relay::spawn_in_netns(control_fd, listener, extra_close_fds).map_err(|error| {
+            ConfineError::Namespace {
+                call: "fork(relay)",
+                error,
+            }
         })?;
         Some(port)
     } else {
@@ -271,7 +289,8 @@ pub(crate) fn confine_for_sandbox(
 /// and applies seccomp filters whenever the kernel accepts them.
 pub(crate) fn confine_self_reduced(
     policy: &Policy,
-    proxy_control_fd: Option<libc::c_int>,
+    proxy_control_fd: Option<OwnedFd>,
+    extra_close_fds: &[RawFd],
 ) -> Result<Option<u16>, ConfineError> {
     let rules = seccomp::rules(policy.network_level);
     let programs = if rules.is_empty() {
@@ -306,9 +325,11 @@ pub(crate) fn confine_self_reduced(
             }
             Err(error) => return Err(error),
         };
-        relay::spawn_in_netns(control_fd, bound.0).map_err(|error| ConfineError::Namespace {
-            call: "fork(relay)",
-            error,
+        relay::spawn_in_netns(control_fd, bound.0, extra_close_fds).map_err(|error| {
+            ConfineError::Namespace {
+                call: "fork(relay)",
+                error,
+            }
         })?;
         Some(bound.1)
     } else {

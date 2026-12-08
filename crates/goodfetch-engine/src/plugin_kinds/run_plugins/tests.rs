@@ -439,7 +439,10 @@ fn start_direct(
         .with_audit((*audit).clone())
         .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
         #[cfg(target_os = "linux")]
-        let plugins = plugins.with_cgroup_proc(env.folder().join("no-proc"));
+        let plugins =
+            plugins.with_plugin_cgroup(crate::plugin_shim::cgroup::PluginCgroup::for_test(|_| {
+                crate::plugin_shim::cgroup::TestCgroupOutcome::None
+            }));
         let started = plugins
             .notification_channel(name, "alerts", Some(&resolved), &secrets, &probe)
             .await
@@ -801,7 +804,10 @@ fn start_on_unconfining_host(
         .with_audit((**audit).clone())
         .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
         #[cfg(target_os = "linux")]
-        let plugins = plugins.with_cgroup_proc(env.folder().join("no-proc"));
+        let plugins =
+            plugins.with_plugin_cgroup(crate::plugin_shim::cgroup::PluginCgroup::for_test(|_| {
+                crate::plugin_shim::cgroup::TestCgroupOutcome::None
+            }));
         let started = plugins
             .notification_channel(plugin_name, "alerts", Some(&resolved), &secrets, &probe)
             .await
@@ -1011,9 +1017,9 @@ fn expected_default_resource_limits() -> goodfetch_protocol::run::PluginResource
 fn start_with_cgroup_policy(
     env: &TestEnv,
     home: &Home,
-    fake_proc: &std::path::Path,
+    cgroup: crate::plugin_shim::cgroup::PluginCgroup,
     operator_policy: Value,
-) -> goodfetch_protocol::run::PluginResourceLimits {
+) -> Result<goodfetch_protocol::run::PluginResourceLimits, super::StartError> {
     use goodfetch_confinement::deny_list::Places;
     use goodfetch_protocol::run::PluginRun;
 
@@ -1063,7 +1069,7 @@ fn start_with_cgroup_policy(
     });
     let recorder = Arc::new(Recorded(crate::sync::AsyncMutex::new(Vec::new())));
     let run_id = RunId::parse("cgroup-report-test").unwrap();
-    let plugins_started = goodfetch_test_support::runtime().block_on(async {
+    let (started, entries) = goodfetch_test_support::runtime().block_on(async {
         let secrets = Secrets::new(
             Carried {
                 environment: BTreeMap::new(),
@@ -1085,32 +1091,47 @@ fn start_with_cgroup_policy(
         )
         .with_audit((*audit).clone())
         .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>)
-        .with_cgroup_proc(fake_proc.to_path_buf());
+        .with_plugin_cgroup(cgroup);
         let started = plugins
             .notification_channel("cloud-notify", "alerts", Some(&resolved), &secrets, &probe)
             .await;
-        assert!(started.is_ok(), "{started:?}");
         let entries = recorder.0.lock().await.clone();
         owner.stop().await;
-        entries
+        (started, entries)
     });
-    assert_eq!(plugins_started.len(), 1);
-    plugins_started[0]
-        .resource_limits
-        .expect("process Plugin reports resource_limits")
+    match started {
+        Ok(_) => {
+            assert_eq!(entries.len(), 1);
+            Ok(entries[0]
+                .resource_limits
+                .expect("process Plugin reports resource_limits"))
+        }
+        Err(error) => {
+            assert!(
+                entries.is_empty(),
+                "refused Plugin start must not be recorded in RunReport: {entries:?}"
+            );
+            Err(error)
+        }
+    }
 }
 
 /// On Linux, a process Plugin started when a delegated cgroup v2 is configured
 /// via Operator policy (`plugin.delegated_cgroup`) reports `cgroup_v2` in
-/// `RunReport::plugins`, and falls back to `rlimits` when unavailable or
-/// unconfigured (ADR 0033, issue 3960).
+/// `RunReport::plugins`, falls back to `rlimits` only when unconfigured, fails
+/// closed (`confinement_unavailable`) when an explicit `plugin.delegated_cgroup`
+/// cannot be prepared or returns `None`, and never swallows
+/// `CgroupError::LockInterrupted` (ADRs 0033 and 0148, issue 3960).
 ///
-/// Covers: story:7-21, setting:plugin.delegated_cgroup
+/// Covers: story:7-21, setting:plugin.delegated_cgroup, error:confinement_unavailable
 #[cfg(target_os = "linux")]
 #[test]
-fn run_reports_cgroup_v2_when_delegated_and_rlimits_otherwise() {
+fn run_reports_cgroup_v2_when_delegated_falls_back_when_unconfigured_and_fails_closed_on_explicit_or_lock_error()
+ {
     use goodfetch_protocol::plugin::approvals::Origin;
     use goodfetch_protocol::run::PluginResourceLimits;
+
+    use crate::plugin_shim::cgroup::{PluginCgroup, TestCgroupOutcome};
 
     let env = TestEnv::new();
     let home = Home::new(env.home().to_path_buf());
@@ -1122,50 +1143,79 @@ fn run_reports_cgroup_v2_when_delegated_and_rlimits_otherwise() {
         jiff::Timestamp::try_from(env.start_time()).unwrap(),
     );
 
-    let fake_proc = env.folder().join("fake-proc");
-    let fake_mount = env.folder().join("fake-cgroup");
-    let delegated_root = fake_mount.join("app.slice/goodfetch.scope");
-    std::fs::create_dir_all(fake_proc.join("self")).unwrap();
-    std::fs::create_dir_all(&delegated_root).unwrap();
-    std::fs::write(
-        fake_proc.join("self/mountinfo"),
-        format!(
-            "29 24 0:26 / {} rw,nosuid,nodev,noexec - cgroup2 cgroup2 rw\n",
-            fake_mount.display()
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        fake_proc.join("self/cgroup"),
-        "0::/app.slice/goodfetch.scope/engine\n",
-    )
-    .unwrap();
-    std::fs::write(delegated_root.join("cgroup.controllers"), "memory pids\n").unwrap();
-    std::fs::write(
-        delegated_root.join("cgroup.subtree_control"),
-        "memory pids\n",
-    )
-    .unwrap();
-
-    // 1. Explicit `plugin.delegated_cgroup` in Operator policy -> `cgroup_v2`.
+    // 1. Explicit `plugin.delegated_cgroup` succeeds -> `cgroup_v2`.
     let with_cgroup = start_with_cgroup_policy(
         &env,
         &home,
-        &fake_proc,
-        json!({ "plugin": { "delegated_cgroup": delegated_root.to_str().unwrap() } }),
-    );
+        PluginCgroup::for_test(|explicit| {
+            assert_eq!(
+                explicit,
+                Some(std::path::Path::new("/app.slice/goodfetch.scope"))
+            );
+            TestCgroupOutcome::CgroupV2
+        }),
+        json!({ "plugin": { "delegated_cgroup": "/app.slice/goodfetch.scope" } }),
+    )
+    .unwrap();
     assert_eq!(with_cgroup, PluginResourceLimits::CgroupV2);
 
-    // 2. Without delegation or xattr -> falls back to `rlimits`.
-    let without_cgroup = start_with_cgroup_policy(&env, &home, &fake_proc, json!({}));
-    assert_eq!(without_cgroup, PluginResourceLimits::Rlimits);
-
-    // 3. Invalid explicit path -> warns and falls back to `rlimits`.
-    let with_invalid = start_with_cgroup_policy(
+    // 2. Without explicit delegation and no auto-detected cgroup -> `rlimits`.
+    let without_cgroup = start_with_cgroup_policy(
         &env,
         &home,
-        &fake_proc,
+        PluginCgroup::for_test(|explicit| {
+            assert!(explicit.is_none());
+            TestCgroupOutcome::None
+        }),
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(without_cgroup, PluginResourceLimits::Rlimits);
+
+    // 3. Auto-detection failure (explicit unset) warns and falls back to `rlimits`.
+    let auto_error = start_with_cgroup_policy(
+        &env,
+        &home,
+        PluginCgroup::for_test(|_| TestCgroupOutcome::Failed("busy".to_owned())),
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(auto_error, PluginResourceLimits::Rlimits);
+
+    // 4. Explicit `plugin.delegated_cgroup` failure MUST fail closed with
+    // `confinement_unavailable` (never downgrade to `rlimits`).
+    let explicit_error = start_with_cgroup_policy(
+        &env,
+        &home,
+        PluginCgroup::for_test(|_| TestCgroupOutcome::Failed("not writable".to_owned())),
         json!({ "plugin": { "delegated_cgroup": "/does/not/exist" } }),
     );
-    assert_eq!(with_invalid, PluginResourceLimits::Rlimits);
+    assert_eq!(
+        refusal(explicit_error.map(|_| ())).0,
+        "confinement_unavailable"
+    );
+
+    // 5. Explicit `plugin.delegated_cgroup` returning `Ok(None)` MUST also fail closed.
+    let explicit_none = start_with_cgroup_policy(
+        &env,
+        &home,
+        PluginCgroup::for_test(|_| TestCgroupOutcome::None),
+        json!({ "plugin": { "delegated_cgroup": "/app.slice/missing.scope" } }),
+    );
+    assert_eq!(
+        refusal(explicit_none.map(|_| ())).0,
+        "confinement_unavailable"
+    );
+
+    // 6. `CgroupError::LockInterrupted` MUST fail closed even when explicit is unset (ADR 0148).
+    let lock_interrupted = start_with_cgroup_policy(
+        &env,
+        &home,
+        PluginCgroup::for_test(|_| TestCgroupOutcome::LockInterrupted),
+        json!({}),
+    );
+    assert_eq!(
+        refusal(lock_interrupted.map(|_| ())).0,
+        "confinement_unavailable"
+    );
 }

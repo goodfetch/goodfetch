@@ -203,50 +203,53 @@ pub(crate) fn bind_loopback() -> io::Result<(TcpListener, u16)> {
 
 /// Forks the relay child inside the isolated network namespace before the
 /// Plugin process applies Landlock and seccomp. The parent (soon-to-be Plugin)
-/// closes `listener` and `control_fd` and returns immediately; the child
-/// serves TCP connections until its parent exits.
+/// drops `listener` and `control_fd` and returns immediately; the child closes
+/// every non-relay descriptor (including stdin, stdout, and `extra_close_fds`
+/// such as a pre-opened `cgroup.procs`) and serves TCP connections until its
+/// parent exits.
 ///
 /// # Errors
 ///
 /// When `fork` fails.
-pub(crate) fn spawn_in_netns(control_fd: RawFd, listener: TcpListener) -> io::Result<()> {
+pub(crate) fn spawn_in_netns(
+    control_fd: OwnedFd,
+    listener: TcpListener,
+    extra_close_fds: &[RawFd],
+) -> io::Result<()> {
     // SAFETY: `plugin-shim` has one thread at this point, so `fork` inherits
     // no locks held by other threads.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
-        0 => run_relay_child(control_fd, &listener),
+        0 => run_relay_child(control_fd.into_raw_fd(), &listener, extra_close_fds),
         _child => {
             drop(listener);
-            // SAFETY: parent no longer needs the engine control socket; closing
-            // it ensures the confined Plugin never holds it even before `exec`.
-            unsafe {
-                libc::close(control_fd);
-            }
+            drop(control_fd);
             Ok(())
         }
     }
 }
 
 /// Entry point of the forked relay child process: detaches from the Plugin's
-/// stdio pipes, ties its lifetime to its parent via `PR_SET_PDEATHSIG`, and
-/// bridges every accepted TCP connection to the engine via `SCM_RIGHTS`.
+/// stdio pipes and any pre-opened descriptors (such as `cgroup.procs`), ties
+/// its lifetime to its parent via `PR_SET_PDEATHSIG`, and bridges every
+/// accepted TCP connection to the engine via `SCM_RIGHTS`.
 #[expect(
     clippy::disallowed_methods,
     reason = "the plugin-shim Linux proxy_tcp relay spawns OS threads in its dedicated non-Tokio process (ADR 0033)"
 )]
-fn run_relay_child(control_fd: RawFd, listener: &TcpListener) -> ! {
+fn run_relay_child(control_fd: RawFd, listener: &TcpListener, extra_close_fds: &[RawFd]) -> ! {
     // SAFETY: `prctl` takes scalar flags only.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == -1 {
         // SAFETY: immediate child exit with no destructors.
         unsafe { libc::_exit(1) };
     }
-    // Close inherited stdin/stdout so the relay never keeps the Plugin's
-    // JSON-RPC pipes open or touches them.
-    // SAFETY: closing standard descriptors in the relay child.
-    unsafe {
-        libc::close(libc::STDIN_FILENO);
-        libc::close(libc::STDOUT_FILENO);
-    }
+    // Close inherited stdin/stdout and every other non-needed FD (such as a
+    // pre-opened writable `cgroup.procs`) so the relay never keeps the Plugin's
+    // JSON-RPC pipes or cgroup control descriptors open.
+    close_except(
+        &[libc::STDERR_FILENO, control_fd, listener.as_raw_fd()],
+        extra_close_fds,
+    );
     // SAFETY: `control_fd` is owned exclusively by the relay child after fork.
     let control = Arc::new(Mutex::new(unsafe { UnixStream::from_raw_fd(control_fd) }));
     let active = Arc::new(AtomicUsize::new(0));
@@ -279,6 +282,70 @@ fn run_relay_child(control_fd: RawFd, listener: &TcpListener) -> ! {
     }
     // SAFETY: relay child terminates immediately when the listener closes.
     unsafe { libc::_exit(0) }
+}
+
+/// Closes every file descriptor except those in `keep` using `close_range`,
+/// falling back to closing stdin/stdout and `fallback_close` if `close_range`
+/// is unavailable. Called only in the forked relay child before `_exit`.
+fn close_except(keep: &[RawFd], fallback_close: &[RawFd]) {
+    let mut kept: Vec<u32> = keep
+        .iter()
+        .filter_map(|&fd| u32::try_from(fd).ok())
+        .collect();
+    kept.sort_unstable();
+    kept.dedup();
+    let mut close_range_failed = false;
+    let mut next: u32 = 0;
+    for fd in &kept {
+        if next < *fd {
+            let end = fd - 1;
+            // SAFETY: `close_range` closes `[next, end]` in the forked relay child.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    libc::c_ulong::from(next),
+                    libc::c_ulong::from(end),
+                    0 as libc::c_ulong,
+                )
+            } == -1
+            {
+                close_range_failed = true;
+            }
+        }
+        next = fd.saturating_add(1);
+    }
+    if next < u32::MAX {
+        // SAFETY: `close_range` closes `[next, u32::MAX]` in the forked relay child.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                libc::c_ulong::from(next),
+                libc::c_ulong::from(u32::MAX),
+                0 as libc::c_ulong,
+            )
+        } == -1
+        {
+            close_range_failed = true;
+        }
+    }
+    if close_range_failed {
+        for &fd in &[libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+            if !keep.contains(&fd) {
+                // SAFETY: closing standard descriptors in the forked relay child.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+        for &fd in fallback_close {
+            if !keep.contains(&fd) {
+                // SAFETY: closing extra non-relay descriptors in the forked relay child.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
 }
 
 struct RelayConnectionGuard(Arc<AtomicUsize>);

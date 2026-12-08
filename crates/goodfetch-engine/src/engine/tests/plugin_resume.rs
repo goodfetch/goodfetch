@@ -89,8 +89,8 @@ fn record_plugins_contribution() -> Contribution {
                             serde_json::to_string(&plugin.confinement_missing).unwrap();
                         connection.execute(
                             "INSERT OR REPLACE INTO run_plugins \
-                             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                             (name, form, kind, origin, digest, network_level, confinement, confinement_missing, resource_limits) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             (
                                 &plugin.name,
                                 plugin.form.as_str(),
@@ -100,6 +100,9 @@ fn record_plugins_contribution() -> Contribution {
                                 &plugin.network_level,
                                 plugin.confinement.as_str(),
                                 missing,
+                                plugin
+                                    .resource_limits
+                                    .map(goodfetch_protocol::run::PluginResourceLimits::as_str),
                             ),
                         )?;
                     }
@@ -177,7 +180,8 @@ fn run_state_records_plugins_with_digest_and_sdk_handlers_as_sdk_handler() {
                     "origin": "third_party",
                     "digest": DIGEST_A,
                     "network_level": "none",
-                    "confinement": "full"
+                    "confinement": "full",
+                    "resource_limits": "cgroup_v2"
                 }],
                 "sdk_handler": "inline-extract"
             }),
@@ -188,6 +192,14 @@ fn run_state_records_plugins_with_digest_and_sdk_handlers_as_sdk_handler() {
         finished["result"].clone()
     });
     assert_eq!(report["plugins"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["plugins"][0]["resource_limits"], "cgroup_v2",
+        "RunReport must preserve recorded resource_limits: {report}"
+    );
+    assert!(
+        report["plugins"][1].get("resource_limits").is_none(),
+        "SDK handler must omit resource_limits: {report}"
+    );
 
     let conn = Connection::open(run_file_of(env.home(), "rec-1")).unwrap();
     let mut stmt = conn
@@ -399,7 +411,8 @@ fn checkpoint_resumes_on_another_os_with_the_same_multi_platform_index_pin() {
                     "origin": "third_party",
                     "digest": DIGEST_A,
                     "network_level": "none",
-                    "confinement": "full"
+                    "confinement": "full",
+                    "resource_limits": "cgroup_v2"
                 }]
             }),
         )
@@ -440,6 +453,10 @@ fn checkpoint_resumes_on_another_os_with_the_same_multi_platform_index_pin() {
     assert_eq!(resumed["result"]["started_as"], "resumed", "got {resumed}");
     assert_eq!(report["result"]["plugins"][0]["name"], "acme-extract");
     assert_eq!(report["result"]["plugins"][0]["digest"], DIGEST_A);
+    assert_eq!(
+        report["result"]["plugins"][0]["resource_limits"], "cgroup_v2",
+        "checkpoint resume must preserve recorded resource_limits: {report}"
+    );
 }
 
 fn hello_with_handlers(surface: &str, handlers: &Value, settings: &Value) -> Value {

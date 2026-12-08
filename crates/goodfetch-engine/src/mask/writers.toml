@@ -193,11 +193,6 @@ count = 4
 how = "holds no value: the confinement probe maps its own user ID in `/proc/self/uid_map` (numbers only) and opens probe target paths to test whether the OS confinement refuses writes"
 
 [[writer]]
-path = "crates/goodfetch-confinement/src/linux/cgroup.rs"
-count = 7
-how = "holds no value: Linux cgroup v2 control files (`cgroup.subtree_control`, `cgroup.procs`, `cgroup.kill`, `memory.max`, `memory.swap.max`, `memory.oom.group`, `pids.max`), numbers and controller names only"
-
-[[writer]]
 path = "crates/goodfetch-confinement/src/linux/mounts.rs"
 count = 1
 how = "holds no value: an empty file the Plugin's mount namespace binds a granted file over; no bytes are written"

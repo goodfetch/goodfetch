@@ -1458,13 +1458,15 @@ async fn job_object_limit_exit_statuses_end_in_plugin_limit_exceeded() {
 
 /// End-to-end on Linux inside a real delegated cgroup v2 (`systemd-run --user
 /// --scope -p Delegate=yes` declaring `GOODFETCH_TEST_PLUGIN_LIMITS=cgroup_v2`),
-/// a confined Plugin started through Collie's `plugin-shim` runs in its own
-/// child cgroup with `memory.max`, `memory.swap.max = 0`, and `pids.max`
-/// matching its manifest, inherits no extra descriptors beyond stdio, is killed
-/// by cgroup OOM as non-retryable `plugin_limit_exceeded` (`memory`), removes
-/// its instance cgroup once stopped, and `RunPlugins` records
-/// `resource_limits = cgroup_v2` (and `rlimits` outside a delegated cgroup)
-/// (ADRs 0033 and 0067, issue 3960).
+/// eager startup preparation (`PluginCgroup::prepare_startup`) migrates the
+/// engine out of the delegated root into `<root>/engine` so spawning a child
+/// process (like Chromium) before the first Plugin still runs the confined
+/// Collie Plugin under `cgroup_v2` with `memory.max`, `memory.swap.max = 0`,
+/// and `pids.max` matching its manifest, inherits no extra descriptors beyond
+/// stdio, is killed by cgroup OOM as non-retryable `plugin_limit_exceeded`
+/// (`memory`), and removes its instance cgroup once stopped (`RunPlugins`
+/// `RunReport` recording is covered in `goodfetch-engine`'s
+/// `run_plugins/tests.rs`) (ADRs 0033 and 0067, issue 3960).
 ///
 /// Covers: story:7-21, story:7-30, setting:plugin.delegated_cgroup, error:plugin_limit_exceeded
 #[cfg(target_os = "linux")]
@@ -1528,12 +1530,11 @@ fn delegated_cgroup_v2_enforces_plugin_memory_limit_reports_mechanism_and_cleans
             );
         }
         other => {
-            if goodfetch_confinement::linux::cgroup::detect(None)
+            if let Some(detected_root) = goodfetch_confinement::linux::cgroup::detect(None)
                 .ok()
                 .flatten()
-                .is_some()
             {
-                run_delegated_cgroup_v2_collie();
+                run_delegated_cgroup_v2_collie(Some(&detected_root));
             } else {
                 panic!(
                     "delegated cgroup v2 test requires `systemd-run --user --scope -p Delegate=yes` \
@@ -1548,7 +1549,7 @@ fn delegated_cgroup_v2_enforces_plugin_memory_limit_reports_mechanism_and_cleans
 #[test]
 #[ignore = "run as a child by plugin_host::delegated_cgroup_v2_enforces_plugin_memory_limit_reports_mechanism_and_cleans_up"]
 fn delegated_cgroup_v2_collie_child() {
-    run_delegated_cgroup_v2_collie();
+    run_delegated_cgroup_v2_collie(None);
 }
 
 #[cfg(target_os = "linux")]
@@ -1599,31 +1600,65 @@ fn assert_live_instance_cgroup(scope_dir: &Path, memory_limit: u64, processes_li
 }
 
 #[cfg(target_os = "linux")]
-fn run_delegated_cgroup_v2_collie() {
-    use goodfetch_confinement::linux::cgroup;
+fn run_delegated_cgroup_v2_collie(explicit_root: Option<&Path>) {
+    use goodfetch_engine::plugin_shim::cgroup::PluginCgroup;
 
     const MIB: u64 = 1 << 20;
     let memory_limit = 16 * MIB;
     let processes_limit = 2_u32;
 
-    let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap();
-    let hierarchy = cgroups
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .expect("cgroup v2 entry in /proc/self/cgroup");
-    let relative = hierarchy.trim_start_matches('/');
-    let scope_dir = if relative.is_empty() {
-        std::path::PathBuf::from("/sys/fs/cgroup")
+    let scope_dir = if let Some(root) = explicit_root {
+        root.to_path_buf()
     } else {
-        std::path::PathBuf::from("/sys/fs/cgroup").join(relative)
+        let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let hierarchy = cgroups
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .expect("cgroup v2 entry in /proc/self/cgroup");
+        let relative = hierarchy.trim_start_matches('/');
+        if relative.is_empty() {
+            std::path::PathBuf::from("/sys/fs/cgroup")
+        } else {
+            std::path::PathBuf::from("/sys/fs/cgroup").join(relative)
+        }
     };
 
-    let delegated = cgroup::prepare(Some(&scope_dir))
-        .expect("delegated cgroup v2 preparation must succeed")
+    // Eager startup preparation (matching `Engine::prepare_plugin_cgroup`)
+    // migrates this process into `<scope>/engine` and enables `memory pids`
+    // BEFORE any child process (such as Chromium) spawns.
+    let plugin_cgroup = PluginCgroup::prepare_startup(Some(&scope_dir));
+    assert_eq!(
+        plugin_cgroup.prepared_root(),
+        Some(scope_dir.as_path()),
+        "eager startup preparation must prepare the delegated root"
+    );
+    let delegated = plugin_cgroup
+        .prepared_delegated()
         .expect("delegated cgroup v2 must be active");
     if let Ok(declared) = std::env::var("GOODFETCH_TEST_PLUGIN_LIMITS") {
         assert_eq!(declared, "cgroup_v2");
     }
+
+    // Spawn a live child process (simulating Chromium spawning before the
+    // first Plugin starts): because eager startup already moved us into
+    // `<scope>/engine`, the child inherits `<scope>/engine` rather than
+    // occupying `<scope>` and causing `CgroupError::Busy`.
+    let mut pre_plugin_child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pre-Plugin child process");
+    let root_procs = fs::read_to_string(scope_dir.join("cgroup.procs")).unwrap_or_default();
+    assert!(
+        root_procs.trim().is_empty(),
+        "delegated root must stay empty of direct processes after eager startup + child spawn, got: {root_procs:?}"
+    );
+    let second_prepare = goodfetch_confinement::linux::cgroup::prepare(Some(&scope_dir))
+        .expect("re-preparing after pre-Plugin child spawn must NOT fail with Busy")
+        .expect("delegated cgroup must stay active while child runs");
+    assert_eq!(second_prepare.root(), scope_dir.as_path());
 
     goodfetch_test_support::real_time_runtime().block_on(async {
         let root = TaskOwner::root(BlockingPolicy::Threads);
@@ -1692,4 +1727,7 @@ fn run_delegated_cgroup_v2_collie() {
             "instance cgroup must be removed once stopped, remaining: {remaining:?}"
         );
     });
+
+    let _ = pre_plugin_child.kill();
+    let _ = pre_plugin_child.wait();
 }

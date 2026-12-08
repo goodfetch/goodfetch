@@ -709,7 +709,7 @@ impl BridgeSink {
         let result = tokio::select! {
             res = work => res,
             () = self.clock.sleep(timeout) => {
-                process.kill_group().await;
+                process.kill_group(&self.blocking).await;
                 Err(BridgeSinkError::TimedOut(timeout))
             }
         };

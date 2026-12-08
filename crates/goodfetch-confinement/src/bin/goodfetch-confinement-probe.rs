@@ -96,6 +96,7 @@ mod linux {
             (Probe::Capabilities, _) => capabilities(),
             (Probe::AllocateMemory { bytes }, _) => allocate_memory(bytes),
             (Probe::SpawnThreads { count }, _) => spawn_threads(count),
+            (Probe::HoldUntilEof, _) => hold_until_eof(),
             (Probe::Mechanism, None) | (Probe::KernelAbi | Probe::UserNamespace, Some(_)) => {
                 Report::Fault(Fault::Request)
             }
@@ -442,6 +443,24 @@ mod linux {
             libc::close(read_fd);
         }
         error_report.unwrap_or(Report::Outcome(Outcome::Ok))
+    }
+
+    fn hold_until_eof() -> Report {
+        let mut buf = [0_u8; 64];
+        loop {
+            // SAFETY: reads stdin into stack buffer `buf` until EOF.
+            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == 0 {
+                return Report::Outcome(Outcome::Ok);
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return last_errno();
+            }
+        }
     }
 
     fn last_errno() -> Report {

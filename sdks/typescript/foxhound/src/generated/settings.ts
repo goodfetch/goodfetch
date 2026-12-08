@@ -570,6 +570,7 @@ const SPELLING: Spelling = {
       maxSize: "max_size",
       maxUses: "max_uses",
       sessionConcurrency: "session_concurrency",
+      sources: { setting: "sources", value: { items: { fields: { "chromium_profile": "chromiumProfile" } } } },
     }],
     recovery: ["recovery", {
       agent: "agent",

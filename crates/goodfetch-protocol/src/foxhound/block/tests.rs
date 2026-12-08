@@ -48,3 +48,19 @@ fn a_cause_neither_product_knows_stays_unknown() {
         (true, "a_newer_cause")
     );
 }
+
+#[rstest]
+#[case::challenge(BlockCause::Challenge, true)]
+#[case::captcha(BlockCause::Captcha, true)]
+#[case::rate_limit(BlockCause::RateLimit, true)]
+#[case::ip_block(BlockCause::IpBlock, true)]
+#[case::decoy(BlockCause::Decoy, false)]
+#[case::payment_required(BlockCause::PaymentRequired, false)]
+#[case::consent_required(BlockCause::ConsentRequired, false)]
+#[case::unknown(serde_json::from_value(json!("a_newer_cause")).unwrap(), false)]
+fn foxhound_retires_session_matches_the_four_retiring_block_causes(
+    #[case] cause: BlockCause,
+    #[case] expected: bool,
+) {
+    assert_eq!(cause.retires_session(), expected);
+}

@@ -22,6 +22,8 @@ use serde_json::{Map, Value, json};
 use crate::endpoint::audit_entries;
 use crate::page::{opened, started_with};
 
+mod challenge_ladder;
+
 const SEED: u64 = 857;
 
 /// Settings map with `browser.block_classification: false` and offline egress.
@@ -45,11 +47,15 @@ fn string_field<'a>(report: &'a Value, array: &str, field: &str) -> Vec<&'a str>
         .collect()
 }
 
-/// Positive control: at default (`true`), `/corpus/captcha` raises `blocked`
+/// Positive control: at default (`true`), `/corpus/captcha` enters the
+/// Challenge ladder and raises `challenge_unsolved` with `block_cause: "captcha"`,
 /// and the Run reports no weakening, no `block_classification_off` warning,
 /// and Verdict `verified`.
 fn assert_default_classifies_corpus(env: &TestEnv, cache: &Path, proving_ground: &ProvingGround) {
-    let on_settings = Map::from_iter([("egress".to_owned(), json!({ "offline": true }))]);
+    let on_settings = Map::from_iter([
+        ("egress".to_owned(), json!({ "offline": true })),
+        ("timeout".to_owned(), json!({ "challenge_wait": 100 })),
+    ]);
     let mut on_engine = started_with(env, cache, proving_ground, "block-on", &on_settings, |_| {});
     let page = opened(&on_engine.ask(2, "run.new_page", &json!({ "run_id": "block-on" }))).page_id;
     let captcha_url = proving_ground.url("5.access.test", "/corpus/captcha");
@@ -60,12 +66,18 @@ fn assert_default_classifies_corpus(env: &TestEnv, cache: &Path, proving_ground:
     );
     assert_eq!(
         blocked["error"]["data"]["code"],
-        json!("blocked"),
+        json!("challenge_unsolved"),
         "{blocked}"
     );
     assert_eq!(
-        blocked["error"]["data"]["cause"],
+        blocked["error"]["data"]["block_cause"],
         json!("captcha"),
+        "{blocked}"
+    );
+    assert!(
+        blocked["error"]["data"]["steps"]
+            .as_array()
+            .is_some_and(|steps| !steps.is_empty()),
         "{blocked}"
     );
     let on_finished = on_engine.ask(4, "run.finish", &json!({ "run_id": "block-on" }));

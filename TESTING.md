@@ -252,7 +252,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C2.owner_round_trips` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 5, fill 2, press 4; a scroll collection's scroll, human-like input and typing not run yet (#807, #1018, #1022) | must not grow | 0 | — |
 | `C3.owner_round_trips` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
-| `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | 1 | 1.334 | must not grow | 0 | X12 |
+| `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | 1 | 1.167 | must not grow | 0 | X12 |
 | `C5.fetch_messages_no_rule` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C5.spawns` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C5.matches` | C5 | B2 | `marginal_slope` | `counts_fast` | 1 | 0.667 | must not grow | 0 | — |

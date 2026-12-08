@@ -112,7 +112,9 @@ use goodfetch_protocol::catalog::{
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::live_view::CHANNEL_PATH;
-use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse, SessionId, SitePreference};
+use goodfetch_protocol::page::{
+    CHALLENGE_UNSOLVED, PageId, PageResponse, SessionId, SitePreference,
+};
 use goodfetch_protocol::run::RunId;
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_support::CertifiedFakeCdp;
@@ -2668,7 +2670,30 @@ impl Client {
     /// Opens the Connection with [`TOKEN`], which the scenario's Daemon
     /// asks for and an engine with no token ignores, and starts the Run
     /// [`RUN`] with `settings`.
-    pub(crate) async fn start_run(&mut self, settings: Map<String, Value>) {
+    pub(crate) async fn start_run(&mut self, mut settings: Map<String, Value>) {
+        // Keep B2's static fake `CHALLENGE_PAGE` from waiting 15 s on the
+        // wall clock or pausing for a person while still exercising the full
+        // Challenge ladder (#1058, #1067).
+        let timeout = settings
+            .entry("timeout".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(obj) = timeout.as_object_mut() {
+            obj.entry("challenge_wait".to_owned())
+                .or_insert_with(|| json!(1));
+        }
+        let session = settings
+            .entry("session".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(session_obj) = session.as_object_mut() {
+            let recovery = session_obj
+                .entry("recovery".to_owned())
+                .or_insert_with(|| json!({}));
+            if let Some(recovery_obj) = recovery.as_object_mut() {
+                recovery_obj
+                    .entry("human_pause".to_owned())
+                    .or_insert_with(|| json!(false));
+            }
+        }
         self.call(
             "hello",
             &json!({
@@ -2972,17 +2997,17 @@ async fn daemon(
     );
 }
 
-/// Verifies that `reply` is a `blocked` JSON-RPC error carrying
-/// `BlockCause::Challenge` for [`CHALLENGE_PAGE`].
+/// Verifies that `reply` is a `challenge_unsolved` JSON-RPC error carrying
+/// `BlockCause::Challenge` for [`CHALLENGE_PAGE`] (#1058).
 fn assert_challenge_blocked(method: &str, reply: &Value) {
     let data = &reply["error"]["data"];
     assert_eq!(
         data["code"].as_str(),
-        Some(BLOCKED.name),
-        "`{method}` on {CHALLENGE_PAGE} expected `blocked`, got: {reply}"
+        Some(CHALLENGE_UNSOLVED.name),
+        "`{method}` on {CHALLENGE_PAGE} expected `challenge_unsolved`, got: {reply}"
     );
     assert_eq!(
-        data["cause"].as_str(),
+        data["block_cause"].as_str(),
         Some(BlockCause::Challenge.as_str()),
         "`{method}` on {CHALLENGE_PAGE} expected `challenge` cause, got: {reply}"
     );
@@ -2995,6 +3020,12 @@ fn assert_challenge_blocked(method: &str, reply: &Value) {
         data["url"].as_str(),
         Some(CHALLENGE_PAGE),
         "`{method}` on {CHALLENGE_PAGE} expected url {CHALLENGE_PAGE}, got: {reply}"
+    );
+    assert!(
+        data["steps"]
+            .as_array()
+            .is_some_and(|steps| !steps.is_empty()),
+        "`{method}` on {CHALLENGE_PAGE} expected non-empty steps, got: {reply}"
     );
 }
 
@@ -3528,6 +3559,7 @@ fn pooled(name: &str) -> PooledSession {
     PooledSession {
         id: SessionId(name.to_owned()),
         source: Some(None),
+        source_origin: None,
         address_ordinal: None,
         proxy_kind: None,
         place: HeldPlace::default(),

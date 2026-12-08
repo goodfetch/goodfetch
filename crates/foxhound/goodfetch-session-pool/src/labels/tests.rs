@@ -28,6 +28,7 @@ fn declared(settings: &Value) -> BTreeMap<String, LabelDeclaration> {
 /// Covers: story:5-136
 #[rstest]
 #[case::session_source(json!({ "session": { "source": null } }), true)]
+#[case::session_pool_sources(json!({ "session": { "pool": { "sources": [{ "kind": "saved_identity", "name": "alice" }] } } }), true)]
 #[case::http_credentials(json!({ "session": { "http_credentials": { "user": "a" } } }), true)]
 #[case::a_secret(json!({ "secrets": { "api": { "ref": "env:API" } } }), true)]
 #[case::secret_placeholders_nested(json!({ "secrets": { "placeholders": { "api": { "reference": "env:API", "domains": ["example.com"] } } } }), true)]
@@ -191,4 +192,225 @@ fn a_labels_pool_holds_a_login_from_its_source_or_its_login_step(
 
     let own = held.0.map(|login| serde_json::to_value(login).unwrap());
     assert_eq!((own, held.1), (expected, None));
+}
+
+/// Covers: story:6-252, story:6-253, setting:session.pool.sources
+#[test]
+fn session_pool_sources_rotates_in_turn_on_both_run_and_label_pools() {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let alice = SessionSource::SavedIdentity {
+        name: "alice".to_owned(),
+    };
+    let bob = SessionSource::SavedIdentity {
+        name: "bob".to_owned(),
+    };
+    let carol = SessionSource::SavedIdentity {
+        name: "carol".to_owned(),
+    };
+    let dave = SessionSource::SavedIdentity {
+        name: "dave".to_owned(),
+    };
+    let pools = LabelPools::of(&declared(&json!({
+        "session": {
+            "pool": {
+                "sources": [
+                    { "kind": "saved_identity", "name": "carol" },
+                    { "kind": "saved_identity", "name": "dave" },
+                ]
+            }
+        }
+    })))
+    .unwrap()
+    .with_run_sources(vec![alice.clone(), bob.clone()]);
+
+    let run = PoolKey::Run;
+    let label = PoolKey::Label("account".to_owned());
+    assert_eq!(
+        (
+            pools.source_at(&run, Some(0)),
+            pools.source_at(&run, Some(1)),
+            pools.source_at(&run, Some(2)),
+            pools.source_at(&label, Some(0)),
+            pools.source_at(&label, Some(1)),
+            pools.source_at(&label, Some(2)),
+            pools.login(&label).map(|limit| limit.key.as_str()),
+        ),
+        (
+            Some(Some(alice.clone())),
+            Some(Some(bob)),
+            Some(Some(alice)),
+            Some(Some(carol.clone())),
+            Some(Some(dave)),
+            Some(Some(carol)),
+            Some("session.pool.sources"),
+        )
+    );
+}
+
+/// Covers: story:6-252, setting:session.pool.sources, error:setting_invalid
+#[test]
+fn a_labels_session_pool_sources_below_its_registrable_domain_is_refused() {
+    let error = LabelPools::of(&declared(&json!({
+        "session": {
+            "pool": {
+                "sources": [{
+                    "kind": "state_file",
+                    "path": "/tmp/state.json",
+                    "domains": ["www.example.com"],
+                }]
+            }
+        }
+    })))
+    .expect_err("subdomain in Label session.pool.sources must be refused");
+
+    let data = error.details().unwrap();
+    assert_eq!(
+        (error.code(), data["key"].clone(), data["layer"].clone()),
+        (
+            SETTING_INVALID.name,
+            json!("session.pool.sources"),
+            json!("run")
+        ),
+        "{}\n{data:?}",
+        error.message()
+    );
+}
+
+/// Covers: story:6-252, story:6-254, setting:session.pool.sources, error:setting_invalid
+#[test]
+fn a_labels_multi_entry_session_pool_sources_refuses_exempt_sources_and_allows_single_entry() {
+    for list in [
+        json!([
+            { "kind": "saved_identity", "name": "alice" },
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] }
+        ]),
+        json!([
+            { "kind": "profile_directory", "path": "/tmp/profile", "browser": "chrome", "domains": ["example.com"] },
+            { "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/1", "domains": ["example.com"] }
+        ]),
+    ] {
+        let error = LabelPools::of(&declared(&json!({
+            "session": { "pool": { "sources": list } }
+        })))
+        .expect_err("multi-entry Label session.pool.sources with an exempt source must be refused");
+
+        let data = error.details().unwrap();
+        assert_eq!(
+            (error.code(), data["key"].clone(), data["layer"].clone()),
+            (
+                SETTING_INVALID.name,
+                json!("session.pool.sources"),
+                json!("run")
+            ),
+            "{}\n{data:?}",
+            error.message()
+        );
+    }
+
+    let pools = LabelPools::of(&declared(&json!({
+        "session": {
+            "pool": {
+                "sources": [{
+                    "kind": "profile_directory",
+                    "path": "/tmp/profile",
+                    "browser": "chrome",
+                    "domains": ["example.com"],
+                }]
+            }
+        }
+    })))
+    .expect("single-entry exempt Label session.pool.sources remains valid");
+    assert!(
+        pools
+            .exempt_pools(None)
+            .contains(&PoolKey::Label("account".to_owned()))
+    );
+}
+
+/// Covers: story:6-254
+#[test]
+fn exempt_pools_marks_profile_directory_and_borrowed_browser_pools_only() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let labels = BTreeMap::from([
+        (
+            "profile".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": {
+                        "source": {
+                            "kind": "profile_directory",
+                            "path": "/tmp/profile",
+                            "browser": "chromium",
+                            "domains": ["example.com"],
+                        }
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "borrowed".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": {
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": "ws://127.0.0.1:9222/devtools/browser/1",
+                        }
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "fresh".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": { "source": null }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "saved".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": {
+                        "source": { "kind": "saved_identity", "name": "alice" }
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+    ]);
+
+    let pools = LabelPools::of(&labels).unwrap();
+    let run_running = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["example.com".to_owned()],
+        path: None,
+    };
+    assert_eq!(
+        pools.exempt_pools(Some(&run_running)),
+        BTreeSet::from([
+            PoolKey::Run,
+            PoolKey::Label("profile".to_owned()),
+            PoolKey::Label("borrowed".to_owned()),
+        ])
+    );
+    assert_eq!(
+        pools.exempt_pools(None),
+        BTreeSet::from([
+            PoolKey::Label("profile".to_owned()),
+            PoolKey::Label("borrowed".to_owned()),
+        ])
+    );
 }

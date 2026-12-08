@@ -293,9 +293,8 @@ fn session_source_is_refused_in_a_sessions_own_settings_and_the_runs_is_the_defa
         "session".to_owned(),
         json!({
             "source": {
-                "kind": "cdp_url",
-                "url": "http://127.0.0.1:9222",
-                "headers": { "X-Auth": "env:TOKEN" },
+                "kind": "running_browser",
+                "browser": "firefox",
                 "domains": ["scope.test"],
             }
         }),
@@ -338,20 +337,24 @@ fn session_source_is_refused_in_a_sessions_own_settings_and_the_runs_is_the_defa
 
     let refused =
         |code: &str, key: &str, kind: Value| (json!(code), json!(key), json!("run"), kind);
+    let unsupported_running = |answer: &Value| {
+        let data = &answer["error"]["data"];
+        (data["code"].clone(), data["browser"].clone())
+    };
     assert_eq!(
         (
             refusal_of(&in_settings),
             refusal_of(&other_setting),
-            refusal_of(&inherited),
-            refusal_of(&default_inherited),
+            unsupported_running(&inherited),
+            unsupported_running(&default_inherited),
             refusal_of(&own),
             stored,
         ),
         (
             refused("setting_not_applicable", "session.source", Value::Null),
             refused("setting_not_applicable", "browser.headless", Value::Null),
-            refused("capability_unavailable", "session.source", json!("cdp_url")),
-            refused("capability_unavailable", "session.source", json!("cdp_url")),
+            (json!("running_browser_unsupported"), json!("firefox")),
+            (json!("running_browser_unsupported"), json!("firefox")),
             refused(
                 "capability_unavailable",
                 "session.source",

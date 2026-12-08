@@ -141,15 +141,51 @@ fn a_stealth_session_with_a_built_method_has_a_plan(
     );
 }
 
-/// Every built method shares a browser process as contexts.
+/// A Chrome identity on this machine's operating system, whose reduced user
+/// agent matches the host browser's window user agent.
+fn host_chrome_profile() -> IdentityProfile {
+    let constraints = Constraints::narrowed(
+        EngineFamily::Chromium,
+        &[crate::access_mode::HOST_OS.to_owned()],
+        &["desktop".to_owned()],
+        &["chrome".to_owned()],
+    )
+    .expect("the population holds a host-OS desktop Chrome");
+    generate(IdentitySeed(7), &constraints, ExitFacts::default())
+}
+
+/// Every built method shares a browser process as contexts when its identity
+/// matches the host browser's reduced window user agent.
 #[rstest]
 fn every_built_method_shares_a_browser_process(
     #[values(Method::None, Method::JsInjection, Method::Basic)] method: Method,
 ) {
-    assert_eq!(
-        plan(method, SET, Some(identity_profile())).placement(),
-        Placement::Shared
-    );
+    let mut profile = host_chrome_profile();
+    profile.user_agent = if cfg!(target_os = "windows") {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    } else if cfg!(target_os = "macos") {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+    .to_owned();
+    let fp = plan(method, SET, Some(profile));
+    assert_eq!(fp.placement(), Placement::Shared);
+    assert_eq!(fp.launch_user_agent(), None);
+}
+
+/// A `basic` Session whose drawn identity has a different user agent from the
+/// host browser's reduced window user agent (such as an Edge identity) runs in
+/// its own browser process with `--user-agent` so shared and service workers
+/// read the same `navigator.userAgent` (#4001).
+#[test]
+fn basic_with_custom_user_agent_gets_its_own_browser_process() {
+    let mut profile = host_chrome_profile();
+    let edge_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+    profile.user_agent = edge_ua.to_owned();
+    let fp = plan(Method::Basic, SET, Some(profile));
+    assert_eq!(fp.placement(), Placement::OwnProcess);
+    assert_eq!(fp.launch_user_agent(), Some(edge_ua));
 }
 
 /// `basic` shows its Identity profile through the browser's overrides and
@@ -630,4 +666,151 @@ fn changing_the_wpt_identity_seed_changes_the_generated_launch_args() {
         first_doc["methods"]["js_injection"]["init_script"],
         second_doc["methods"]["js_injection"]["init_script"]
     );
+}
+
+/// Runs `FingerprintPlan::reapply` against a played page and live Run, returning
+/// the CDP method names sent, the new script identifier (if any), and the
+/// `fingerprint_reapplied` Provenance entries written to the Run's trace.
+fn reapplied(
+    plan: &FingerprintPlan,
+    previous_script: Option<&str>,
+) -> (Vec<String>, Option<String>, Vec<Value>) {
+    runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let (live, served) = crate::live_run::LiveRun::start(&env).await;
+        let run = std::sync::Arc::clone(&live.run);
+        let run_folder = run.identity.folder().to_path_buf();
+        let (driver, mut played, mut connection) = played_page();
+        let cdp_page = CdpPage::of(&driver);
+        let session = SessionId("session-1".to_owned());
+        let page_id = goodfetch_protocol::page::PageId("page-1".to_owned());
+        let injections = crate::page_functions::Injections::default();
+
+        let work = async {
+            let mut methods = Vec::new();
+            let outcome = {
+                let fut = plan.reapply(
+                    &cdp_page,
+                    (&run, &session, &page_id),
+                    &injections,
+                    previous_script,
+                );
+                tokio::pin!(fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut fut => break res,
+                        command = played.command() => {
+                            let method = command["method"].as_str().unwrap_or_default().to_owned();
+                            let answer = if method == "Page.addScriptToEvaluateOnNewDocument" {
+                                json!({ "id": command["id"], "sessionId": command["sessionId"], "result": { "identifier": "reapplied-script-2" } })
+                            } else {
+                                json!({ "id": command["id"], "sessionId": command["sessionId"], "result": {} })
+                            };
+                            methods.push(method);
+                            assert!(played.send(&[answer]).await);
+                        }
+                        () = &mut connection => panic!("the page's connection ended before the test"),
+                    }
+                }
+            };
+            let new_script = outcome.expect("reapply succeeds");
+            drop((cdp_page, driver, played, live, run));
+            connection.await;
+            (methods, new_script)
+        };
+        let ((methods, new_script), ()) = tokio::join!(work, served);
+
+        let prov_path = run_folder.join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test reads its own temporary Run trace after the async work finished"
+        )]
+        let raw = std::fs::read_to_string(&prov_path).unwrap_or_default();
+        let entries: Vec<Value> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid provenance json"))
+            .filter(|entry| entry.get("action").and_then(Value::as_str) == Some("fingerprint_reapplied"))
+            .collect();
+        (methods, new_script, entries)
+    })
+}
+
+/// Each Fingerprint method's re-apply step restores its overrides after a
+/// Lent page's attach ends and records `fingerprint_reapplied` in Provenance
+/// (ADR 0089; ticket #921).
+/// Covers: story:8-101
+#[rstest]
+#[case::basic(
+    Method::Basic,
+    Some(at_the_exit()),
+    None,
+    &[
+        "Emulation.setUserAgentOverride",
+        "Emulation.setDeviceMetricsOverride",
+        "Emulation.setTimezoneOverride",
+        "Emulation.setLocaleOverride",
+        "Emulation.setLocaleOverride",
+        "Emulation.setGeolocationOverride",
+        "Emulation.setHardwareConcurrencyOverride",
+    ],
+    None,
+    true,
+)]
+#[case::js_injection_replaces_previous_script(
+    Method::JsInjection,
+    Some(at_the_exit()),
+    Some("initial-script-1"),
+    &[
+        "Page.removeScriptToEvaluateOnNewDocument",
+        "Page.addScriptToEvaluateOnNewDocument",
+    ],
+    Some("reapplied-script-2"),
+    true,
+)]
+#[case::none_sends_nothing_but_records_provenance(
+    Method::None,
+    Some(at_the_exit()),
+    None,
+    &[],
+    None,
+    false,
+)]
+#[case::basic_without_generated_identity_sends_nothing(
+    Method::Basic,
+    None,
+    None,
+    &[],
+    None,
+    false,
+)]
+fn each_fingerprint_method_reapplies_overrides_and_records_provenance(
+    #[case] method: Method,
+    #[case] identity: Option<IdentityProfile>,
+    #[case] previous_script: Option<&str>,
+    #[case] expected_methods: &[&str],
+    #[case] expected_new_script: Option<&str>,
+    #[case] expected_applied: bool,
+) {
+    let plan = plan(method, SET, identity);
+    let (methods, new_script, entries) = reapplied(&plan, previous_script);
+
+    assert_eq!(
+        methods,
+        expected_methods
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(new_script.as_deref(), expected_new_script);
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one fingerprint_reapplied entry: {entries:?}"
+    );
+    assert_eq!(entries[0]["method"], json!(method.as_str()));
+    assert_eq!(entries[0]["session_id"], json!("session-1"));
+    assert_eq!(entries[0]["page_id"], json!("page-1"));
+    assert_eq!(entries[0]["applied"], json!(expected_applied));
 }

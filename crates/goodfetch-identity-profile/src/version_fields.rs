@@ -4,6 +4,18 @@
 use crate::population::{Brand, EngineFamily};
 use crate::profile::{BrandVersion, BrowserVersion, IdentityProfile};
 
+/// Replaces Chromium's reduced `Chrome/` and `Edg/`/`EdgA/` version tokens
+/// in `user_agent` with `{major}.0.0.0`.
+#[must_use]
+pub fn refresh_chromium_user_agent(user_agent: &str, major: u32) -> String {
+    let reduced = format!("{major}.0.0.0");
+    let mut updated = replace_token(user_agent, "Chrome/", &reduced);
+    for edge in ["Edg/", "EdgA/"] {
+        updated = replace_token(&updated, edge, &reduced);
+    }
+    updated
+}
+
 /// Sets `profile`'s browser version to `version`: the user agent, the
 /// client hints' brands and full version, `navigator.appVersion` on
 /// Chromium, and the `user-agent` and `sec-ch-ua` headers. Everything else
@@ -12,11 +24,7 @@ pub fn refresh_version_fields(profile: &mut IdentityProfile, version: BrowserVer
     let major = version.major();
     match profile.family {
         EngineFamily::Chromium => {
-            let reduced = format!("{major}.0.0.0");
-            let mut user_agent = replace_token(&profile.user_agent, "Chrome/", &reduced);
-            for edge in ["Edg/", "EdgA/"] {
-                user_agent = replace_token(&user_agent, edge, &reduced);
-            }
+            let user_agent = refresh_chromium_user_agent(&profile.user_agent, major);
             profile.navigator.app_version = user_agent
                 .strip_prefix("Mozilla/")
                 .unwrap_or(&user_agent)

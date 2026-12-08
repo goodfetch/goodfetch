@@ -570,6 +570,7 @@ const SPELLING: Spelling = {
       maxSize: "max_size",
       maxUses: "max_uses",
       sessionConcurrency: "session_concurrency",
+      sources: { setting: "sources", value: { items: { fields: { "chromium_profile": "chromiumProfile" } } } },
     }],
     recovery: ["recovery", {
       agent: "agent",
@@ -616,6 +617,8 @@ const SPELLING: Spelling = {
     action: "action",
     agent: "agent",
     ai: "ai",
+    challenge: "challenge",
+    challengeWait: "challenge_wait",
     close: "close",
     connect: "connect",
     datasetQuery: "dataset_query",

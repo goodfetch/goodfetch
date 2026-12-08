@@ -581,3 +581,161 @@ fn lent_page_listener_passes_endpoint_table() {
     let _ = engine.ask(3, "run.finish", &json!({ "run_id": "lend-endpoint-run" }));
     engine.finish();
 }
+
+/// A `stealth` (`basic`) Lent page keeps its Identity profile after a library
+/// attaches, mutates overrides, and detaches, with re-apply running before the
+/// next engine action and recorded in Provenance (ADR 0089; ticket #921).
+/// Covers: story:8-101, setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.allow_runtime, operation:page.lend
+#[test]
+fn stealth_basic_lent_page_keeps_identity_and_records_reapply_in_provenance() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 2).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let mut run_settings = Map::new();
+    run_settings.insert(
+        "browser".to_owned(),
+        json!({ "access_mode": "stealth", "headless": true }),
+    );
+    run_settings.insert(
+        "stealth".to_owned(),
+        json!({
+            "fingerprint_method": "basic",
+            "human_input": false,
+            "allow_runtime": true
+        }),
+    );
+
+    let run_id = "lend-stealth-basic";
+    let mut engine = started_with(&env, &cache, &proving_ground, run_id, &run_settings, |_| {});
+    let page = opened(&engine.ask(1, "run.new_page", &json!({ "run_id": run_id })));
+    let probe_url = proving_ground.url("scope.test", "/rendered/1");
+    let first = engine.ask(
+        2,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": probe_url }),
+    );
+    assert!(
+        first["error"].is_null(),
+        "initial page.goto failed: {first}"
+    );
+
+    let read_identity = "() => ({ ua: navigator.userAgent, platform: navigator.platform, cores: navigator.hardwareConcurrency, w: screen.width, h: screen.height, wd: navigator.webdriver })";
+    let before = engine.ask(
+        3,
+        "page.evaluate",
+        &json!({ "page_id": page.page_id, "function": read_identity }),
+    );
+    assert!(
+        before["error"].is_null(),
+        "before evaluate failed: {before}"
+    );
+    let before_val = &before["result"]["value"];
+    assert_ne!(before_val["wd"], json!(true));
+    assert!(
+        !before_val["ua"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HeadlessChrome"),
+        "before UA must not contain HeadlessChrome: {before_val}"
+    );
+
+    // Lend the stealth page, attach, mutate UA/screen overrides, enable Runtime, and detach via Browser.close.
+    let lent = engine.ask(4, "page.lend", &json!({ "page_id": page.page_id }));
+    assert!(lent["error"].is_null(), "page.lend failed: {lent}");
+    let url = lent["result"]["url"].as_str().unwrap().to_owned();
+    let auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut ws = connect_lend(&url, &auth).expect("connect to lent stealth page");
+    let targets = cdp_call(&mut ws, 1, None, "Target.getTargets", &json!({}));
+    let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let attached = cdp_call(
+        &mut ws,
+        2,
+        None,
+        "Target.attachToTarget",
+        &json!({ "targetId": lent_tid, "flatten": true }),
+    );
+    let client_sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let _ = cdp_call(&mut ws, 3, Some(&client_sid), "Runtime.enable", &json!({}));
+    let _ = cdp_call(
+        &mut ws,
+        4,
+        Some(&client_sid),
+        "Emulation.setUserAgentOverride",
+        &json!({ "userAgent": "LibraryMutated/1.0", "platform": "MutatedOS" }),
+    );
+    let _ = cdp_call(
+        &mut ws,
+        5,
+        Some(&client_sid),
+        "Emulation.setDeviceMetricsOverride",
+        &json!({
+            "width": 412,
+            "height": 317,
+            "deviceScaleFactor": 1,
+            "mobile": false,
+            "screenWidth": 412,
+            "screenHeight": 317
+        }),
+    );
+    let close_reply = cdp_call(&mut ws, 6, None, "Browser.close", &json!({}));
+    assert!(
+        close_reply["error"].is_null(),
+        "Browser.close: {close_reply}"
+    );
+    drop(ws);
+
+    // Immediately after Browser.close (no sleep), Provenance already records fingerprint_reapplied
+    // and lent_page_ended, before any next engine action runs.
+    let prov = read_provenance(env.home(), run_id);
+    assert!(
+        prov.iter().any(|e| {
+            e.get("action").and_then(Value::as_str) == Some("fingerprint_reapplied")
+                && e.get("method").and_then(Value::as_str) == Some("basic")
+                && e.get("page_id").and_then(Value::as_str) == Some(page.page_id.0.as_str())
+                && e.get("applied").and_then(Value::as_bool) == Some(true)
+        }),
+        "Provenance must show fingerprint_reapplied immediately after detach: {prov:?}"
+    );
+    assert!(
+        prov.iter().any(|e| {
+            e.get("action").and_then(Value::as_str) == Some("lent_page_ended")
+                && e.get("reapplied").and_then(Value::as_bool) == Some(true)
+        }),
+        "Provenance must show lent_page_ended with reapplied=true: {prov:?}"
+    );
+
+    // Next engine action immediately reads the restored Identity profile values, never
+    // the library's overrides or the machine's own values.
+    let second = engine.ask(
+        5,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": probe_url }),
+    );
+    assert!(
+        second["error"].is_null(),
+        "after-detach page.goto failed: {second}"
+    );
+    let after = engine.ask(
+        6,
+        "page.evaluate",
+        &json!({ "page_id": page.page_id, "function": read_identity }),
+    );
+    assert!(after["error"].is_null(), "after evaluate failed: {after}");
+    let after_val = &after["result"]["value"];
+    assert_eq!(
+        after_val, before_val,
+        "Identity profile must match before and after lend detach"
+    );
+
+    let _ = engine.ask(7, "run.finish", &json!({ "run_id": run_id }));
+    engine.finish();
+}

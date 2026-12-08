@@ -34,3 +34,39 @@ fn the_declared_labels_read_back_as_the_start_recorded_them() {
 
     assert_eq!(read(&connection).unwrap(), declared);
 }
+
+/// A Label declaring `"login"` in its settings gives its own pool a login so
+/// `Declared::pool_holds_login` matches `Declared::login` (even when `source_at`
+/// returns `Some(None)`).
+///
+/// Covers: story:6-255
+#[test]
+fn label_declaring_login_step_marks_pool_as_holding_a_login() {
+    use goodfetch_session_pool::{LabelPools, PoolKey};
+
+    use super::Declared;
+
+    let labels = BTreeMap::from([
+        (
+            "account".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({ "login": { "url": "https://app.test/login" } })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            },
+        ),
+        ("public".to_owned(), LabelDeclaration::default()),
+    ]);
+    let pools = LabelPools::of(&labels).unwrap();
+    let declared = Declared {
+        pools,
+        ..Declared::default()
+    };
+
+    assert!(declared.login("account").is_some());
+    assert!(declared.pool_holds_login(&PoolKey::Label("account".to_owned())));
+    assert!(declared.login("public").is_none());
+    assert!(!declared.pool_holds_login(&PoolKey::Run));
+}

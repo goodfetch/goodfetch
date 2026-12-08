@@ -122,7 +122,7 @@ struct Extensions {
     types: Vec<u16>,
     sni: Option<String>,
     alpn: Vec<String>,
-    /// Raw wire bytes of the first ALPN protocol entry, preserved for FoxIO JA4
+    /// Raw wire bytes of the first ALPN protocol entry, preserved for `FoxIO` JA4
     /// non-alphanumeric hex-nibble fallback.
     first_alpn_raw: Option<Vec<u8>>,
     versions: Vec<u16>,
@@ -252,11 +252,11 @@ impl Extensions {
     }
 }
 
-/// FoxIO JA4 placeholder hash when a filtered cipher or extension-plus-signature
+/// `FoxIO` JA4 placeholder hash when a filtered cipher or extension-plus-signature
 /// input list is empty.
 const EMPTY_HASH: &str = "000000000000";
 
-/// FoxIO JA4 2-character ALPN identifier from the raw bytes of the first ALPN
+/// `FoxIO` JA4 2-character ALPN identifier from the raw bytes of the first ALPN
 /// entry: `"00"` when absent or empty, the first and last ASCII characters when
 /// both are ASCII alphanumeric, otherwise the first lowercase hex nibble of the
 /// first byte and the last lowercase hex nibble of the last byte.

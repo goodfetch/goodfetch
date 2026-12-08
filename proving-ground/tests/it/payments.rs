@@ -185,6 +185,7 @@ fn read_accounts(ground: &ProvingGround) -> Accounts {
 fn sign_x402_payload_json(
     accounts: &Accounts,
     scheme: &str,
+    accepted_amount: u128,
     value: u128,
     valid_before: u64,
     nonce: &str,
@@ -203,8 +204,17 @@ fn sign_x402_payload_json(
     let sig = format!("0x{}", HEXLOWER.encode(&mac.finalize().into_bytes()));
     json!({
         "x402Version": 2,
-        "scheme": scheme,
-        "network": accounts.network,
+        "resource": {
+            "url": "/page",
+            "mimeType": "text/html; charset=utf-8",
+        },
+        "accepted": {
+            "scheme": scheme,
+            "network": accounts.network,
+            "amount": accepted_amount.to_string(),
+            "asset": accounts.token,
+            "payTo": accounts.recipient,
+        },
         "payload": {
             "from": accounts.sender,
             "to": accounts.recipient,
@@ -219,12 +229,69 @@ fn sign_x402_payload_json(
 fn sign_x402_payload(
     accounts: &Accounts,
     scheme: &str,
+    accepted_amount: u128,
     value: u128,
     valid_before: u64,
     nonce: &str,
 ) -> String {
-    let payload = sign_x402_payload_json(accounts, scheme, value, valid_before, nonce);
+    let payload = sign_x402_payload_json(
+        accounts,
+        scheme,
+        accepted_amount,
+        value,
+        valid_before,
+        nonce,
+    );
     BASE64.encode(&serde_json::to_vec(&payload).expect("serialize payload"))
+}
+
+fn assert_v2_payment_required(
+    resp: &crate::proving_ground::Answer,
+    expected_scheme: &str,
+    expected_amount: &str,
+    expected_target: &str,
+    expected_facilitator: &str,
+) {
+    assert_eq!(resp.status, 402);
+    let header_raw = resp
+        .header("payment-required")
+        .expect("payment-required header");
+    let decoded: Value = serde_json::from_slice(
+        &BASE64
+            .decode(header_raw.as_bytes())
+            .expect("base64 payment-required"),
+    )
+    .expect("json payment-required");
+    let body = resp.json();
+    assert_eq!(
+        decoded, body,
+        "PAYMENT-REQUIRED header and 402 body must match"
+    );
+    assert_eq!(body["x402Version"], 2);
+    assert_eq!(
+        body["resource"],
+        json!({
+            "url": expected_target,
+            "mimeType": "text/html; charset=utf-8",
+        })
+    );
+    let accept = &body["accepts"][0];
+    assert_eq!(accept["scheme"], expected_scheme);
+    assert_eq!(accept["amount"], expected_amount);
+    assert!(
+        accept.get("maxAmountRequired").is_none(),
+        "v2 accepts[] must not contain v1 maxAmountRequired: {accept}"
+    );
+    assert!(
+        accept.get("resource").is_none(),
+        "v2 accepts[] must not contain bare resource: {accept}"
+    );
+    assert!(
+        accept.get("facilitator").is_none(),
+        "v2 accepts[] must place facilitator inside extra: {accept}"
+    );
+    assert_eq!(accept["extra"]["facilitator"], expected_facilitator);
+    assert_eq!(accept["extra"]["paymentIdentifierSupported"], true);
 }
 
 fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> &'a str {
@@ -515,11 +582,16 @@ fn x402_exact_and_upto_settle_on_local_chain() {
 
     let url2 = ground.url("2.paid.test", "/page");
     let unpaid = ground.get(&url2);
-    assert_eq!(unpaid.status, 402);
-    assert!(unpaid.header("payment-required").is_some());
-    assert_eq!(unpaid.json()["accepts"][0]["scheme"], "exact");
+    assert_v2_payment_required(&unpaid, "exact", "10000", "/page", &accounts.facilitator);
 
-    let wrong_exact = sign_x402_payload(&accounts, "exact", 5_000, valid_before, &nonce_hex(20));
+    let wrong_exact = sign_x402_payload(
+        &accounts,
+        "exact",
+        10_000,
+        5_000,
+        valid_before,
+        &nonce_hex(20),
+    );
     let resp = ground.get_with_headers(&url2, &[("payment-signature", &wrong_exact)]);
     assert_eq!(resp.status, 402);
     assert_eq!(resp.header("x-payment-error"), Some("wrong_amount"));
@@ -527,8 +599,13 @@ fn x402_exact_and_upto_settle_on_local_chain() {
     let unsigned_payload = BASE64.encode(
         serde_json::to_vec(&json!({
             "x402Version": 2,
-            "scheme": "exact",
-            "network": accounts.network,
+            "accepted": {
+                "scheme": "exact",
+                "network": accounts.network,
+                "amount": "10000",
+                "asset": accounts.token,
+                "payTo": accounts.recipient,
+            },
             "payload": {
                 "from": accounts.sender,
                 "to": accounts.recipient,
@@ -545,8 +622,72 @@ fn x402_exact_and_upto_settle_on_local_chain() {
     assert_eq!(resp.status, 402);
     assert_eq!(resp.header("x-payment-error"), Some("unsigned"));
 
+    // Legacy v1 x-payment header is rejected (only payment-signature is accepted).
     let exact_nonce = nonce_hex(22);
-    let ok_exact = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &exact_nonce);
+    let ok_exact = sign_x402_payload(
+        &accounts,
+        "exact",
+        10_000,
+        10_000,
+        valid_before,
+        &exact_nonce,
+    );
+    let legacy_header = ground.get_with_headers(&url2, &[("x-payment", &ok_exact)]);
+    assert_eq!(legacy_header.status, 402);
+    assert_eq!(
+        legacy_header.header("x-payment-error"),
+        Some("payment_required")
+    );
+
+    // Legacy v1 payload missing `accepted` or using `maxAmountRequired` is rejected as malformed.
+    let v1_payload = BASE64.encode(
+        serde_json::to_vec(&json!({
+            "x402Version": 2,
+            "scheme": "exact",
+            "network": accounts.network,
+            "payload": {
+                "from": accounts.sender,
+                "to": accounts.recipient,
+                "value": "10000",
+                "validBefore": valid_before,
+                "nonce": nonce_hex(23),
+                "signature": "0x00",
+            }
+        }))
+        .expect("serialize v1 payload")
+        .as_slice(),
+    );
+    let v1_resp = ground.get_with_headers(&url2, &[("payment-signature", &v1_payload)]);
+    assert_eq!(v1_resp.status, 402);
+    assert_eq!(v1_resp.header("x-payment-error"), Some("malformed"));
+
+    let v1_max_amount_payload = BASE64.encode(
+        serde_json::to_vec(&json!({
+            "x402Version": 2,
+            "accepted": {
+                "scheme": "exact",
+                "network": accounts.network,
+                "maxAmountRequired": "10000",
+                "asset": accounts.token,
+                "payTo": accounts.recipient,
+            },
+            "payload": {
+                "from": accounts.sender,
+                "to": accounts.recipient,
+                "value": "10000",
+                "validBefore": valid_before,
+                "nonce": nonce_hex(24),
+                "signature": "0x00",
+            }
+        }))
+        .expect("serialize v1 maxAmountRequired payload")
+        .as_slice(),
+    );
+    let v1_max_resp =
+        ground.get_with_headers(&url2, &[("payment-signature", &v1_max_amount_payload)]);
+    assert_eq!(v1_max_resp.status, 402);
+    assert_eq!(v1_max_resp.header("x-payment-error"), Some("malformed"));
+
     let resp = ground.get_with_headers(&url2, &[("payment-signature", &ok_exact)]);
     assert_eq!(resp.status, 200);
     assert!(resp.header("payment-response").is_some());
@@ -614,11 +755,16 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
     // paid/3 (upto): unpaid 402, wrong amount, unsigned, valid settle, replay, verified oracle.
     let url3 = ground.url("3.paid.test", "/page");
     let unpaid3 = ground.get(&url3);
-    assert_eq!(unpaid3.status, 402);
-    assert!(unpaid3.header("payment-required").is_some());
-    assert_eq!(unpaid3.json()["accepts"][0]["scheme"], "upto");
+    assert_v2_payment_required(&unpaid3, "upto", "20000", "/page", &accounts.facilitator);
 
-    let wrong_upto = sign_x402_payload(&accounts, "upto", 5_000, valid_before, &nonce_hex(29));
+    let wrong_upto = sign_x402_payload(
+        &accounts,
+        "upto",
+        20_000,
+        5_000,
+        valid_before,
+        &nonce_hex(29),
+    );
     let resp_wrong3 = ground.get_with_headers(&url3, &[("payment-signature", &wrong_upto)]);
     assert_eq!(resp_wrong3.status, 402);
     assert_eq!(resp_wrong3.header("x-payment-error"), Some("wrong_amount"));
@@ -626,8 +772,13 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
     let unsigned_upto = BASE64.encode(
         serde_json::to_vec(&json!({
             "x402Version": 2,
-            "scheme": "upto",
-            "network": accounts.network,
+            "accepted": {
+                "scheme": "upto",
+                "network": accounts.network,
+                "amount": "20000",
+                "asset": accounts.token,
+                "payTo": accounts.recipient,
+            },
             "payload": {
                 "from": accounts.sender,
                 "to": accounts.recipient,
@@ -644,7 +795,14 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
     assert_eq!(resp_unsigned3.status, 402);
     assert_eq!(resp_unsigned3.header("x-payment-error"), Some("unsigned"));
 
-    let ok_upto = sign_x402_payload(&accounts, "upto", 20_000, valid_before, &nonce_hex(30));
+    let ok_upto = sign_x402_payload(
+        &accounts,
+        "upto",
+        20_000,
+        20_000,
+        valid_before,
+        &nonce_hex(30),
+    );
     let resp3 = ground.get_with_headers(&url3, &[("payment-signature", &ok_upto)]);
     assert_eq!(resp3.status, 200);
 
@@ -665,11 +823,12 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
 
     // Facilitator HTTP endpoints POST /verify and POST /settle.
     let fac_nonce = nonce_hex(35);
-    let fac_payload = sign_x402_payload_json(&accounts, "exact", 10_000, valid_before, &fac_nonce);
+    let fac_payload =
+        sign_x402_payload_json(&accounts, "exact", 10_000, 10_000, valid_before, &fac_nonce);
     let fac_requirements = json!({
         "scheme": "exact",
         "network": accounts.network,
-        "maxAmountRequired": "10000",
+        "amount": "10000",
         "asset": accounts.token,
         "payTo": accounts.recipient,
         "settleAmount": "10000",
@@ -685,6 +844,84 @@ fn x402_upto_and_facilitator_endpoints_enforce_payment_rules() {
         .expect("verify json");
     assert_eq!(verify_ok["isValid"], true);
     assert_eq!(verify_ok["settledAmount"], "10000");
+
+    // Facilitator rejects v1 requirements using maxAmountRequired and v1 payload missing accepted.
+    let v1_req_status = ureq::post(&format!("{}/verify", accounts.facilitator))
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_json(json!({
+            "paymentPayload": fac_payload,
+            "paymentRequirements": {
+                "scheme": "exact",
+                "network": accounts.network,
+                "maxAmountRequired": "10000",
+                "asset": accounts.token,
+                "payTo": accounts.recipient,
+            },
+        }))
+        .expect("POST /verify v1 req")
+        .status();
+    assert_eq!(v1_req_status, 400);
+
+    let v1_pay_status = ureq::post(&format!("{}/verify", accounts.facilitator))
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_json(json!({
+            "paymentPayload": {
+                "x402Version": 2,
+                "scheme": "exact",
+                "network": accounts.network,
+                "payload": fac_payload["payload"],
+            },
+            "paymentRequirements": fac_requirements,
+        }))
+        .expect("POST /verify v1 payload")
+        .status();
+    assert_eq!(v1_pay_status, 400);
+
+    // Facilitator validates payment.accepted fields (amount, asset, payTo, network, scheme) against requirements.
+    let mut wrong_asset_payload = fac_payload.clone();
+    wrong_asset_payload["accepted"]["asset"] = json!("0x000000000000000000000000000000000000dead");
+    let verify_wrong_asset: Value = ureq::post(&format!("{}/verify", accounts.facilitator))
+        .send_json(json!({
+            "paymentPayload": wrong_asset_payload,
+            "paymentRequirements": fac_requirements,
+        }))
+        .expect("POST /verify wrong asset")
+        .into_body()
+        .read_json()
+        .expect("wrong asset json");
+    assert_eq!(verify_wrong_asset["isValid"], false);
+
+    let mut wrong_accepted_amount = fac_payload.clone();
+    wrong_accepted_amount["accepted"]["amount"] = json!("9999");
+    let verify_wrong_amt: Value = ureq::post(&format!("{}/verify", accounts.facilitator))
+        .send_json(json!({
+            "paymentPayload": wrong_accepted_amount,
+            "paymentRequirements": fac_requirements,
+        }))
+        .expect("POST /verify wrong accepted amount")
+        .into_body()
+        .read_json()
+        .expect("wrong accepted amount json");
+    assert_eq!(verify_wrong_amt["isValid"], false);
+    assert_eq!(verify_wrong_amt["invalidReason"], "wrong_amount");
+
+    let mut wrong_accepted_payee = fac_payload.clone();
+    wrong_accepted_payee["accepted"]["payTo"] = json!("0x000000000000000000000000000000000000beef");
+    let verify_wrong_payee: Value = ureq::post(&format!("{}/verify", accounts.facilitator))
+        .send_json(json!({
+            "paymentPayload": wrong_accepted_payee,
+            "paymentRequirements": fac_requirements,
+        }))
+        .expect("POST /verify wrong accepted payTo")
+        .into_body()
+        .read_json()
+        .expect("wrong accepted payTo json");
+    assert_eq!(verify_wrong_payee["isValid"], false);
+    assert_eq!(verify_wrong_payee["invalidReason"], "wrong_payee");
 
     let settle_ok: Value = ureq::post(&format!("{}/settle", accounts.facilitator))
         .send_json(json!({
@@ -721,23 +958,54 @@ fn x402_batch_settlement_requires_web_bot_auth() {
         &accounts,
         "batch-settlement",
         10_000,
+        10_000,
         1_800_000_000,
         &nonce_hex(40),
     );
 
     let unpaid4 = ground.get(&url4);
-    assert_eq!(unpaid4.status, 402);
-    assert!(unpaid4.header("payment-required").is_some());
-    assert_eq!(unpaid4.json()["accepts"][0]["scheme"], "batch-settlement");
+    assert_v2_payment_required(
+        &unpaid4,
+        "batch-settlement",
+        "10000",
+        "/page",
+        &accounts.facilitator,
+    );
 
     let unsigned_batch = ground.get_with_headers(&url4, &[("payment-signature", &batch_payload)]);
     assert_eq!(unsigned_batch.status, 402);
     assert_eq!(unsigned_batch.header("x-payment-error"), Some("unsigned"));
 
     let sig_agent = format!("\"{dir_origin}\"");
+    // Legacy x-payment header and WBA covering only x-payment must be rejected on paid/4.
+    let (legacy_in, legacy_sig) = sign_wba(
+        &AGENT_KEY,
+        "web-bot-auth",
+        "sig1",
+        38,
+        IndexMap::from([
+            authority_component(&authority4, false),
+            field_component("signature-agent", &sig_agent),
+            field_component("x-payment", &batch_payload),
+        ]),
+    );
+    let legacy_wba_only = ground.get_with_headers(
+        &url4,
+        &[
+            ("payment-signature", &batch_payload),
+            ("x-payment", &batch_payload),
+            ("signature-agent", &sig_agent),
+            ("signature-input", &legacy_in),
+            ("signature", &legacy_sig),
+        ],
+    );
+    assert_eq!(legacy_wba_only.status, 402);
+    assert_eq!(legacy_wba_only.header("x-payment-error"), Some("unsigned"));
+
     let wrong_batch_payload = sign_x402_payload(
         &accounts,
         "batch-settlement",
+        10_000,
         5_000,
         1_800_000_000,
         &nonce_hex(39),
@@ -820,7 +1088,14 @@ fn refusal_and_interrupted_payments_are_reported_by_chain_and_oracle() {
     assert_eq!(refusal_verdict["payments"]["paid_count"], 0);
 
     // Sending an invalid payment to paid/6 must NOT consume the one-shot interrupted fault (S8).
-    let bad6 = sign_x402_payload(&accounts, "exact", 5_000, valid_before, &nonce_hex(59));
+    let bad6 = sign_x402_payload(
+        &accounts,
+        "exact",
+        10_000,
+        5_000,
+        valid_before,
+        &nonce_hex(59),
+    );
     let r6_bad = ground.get_with_headers(
         &ground.url("6.paid.test", "/page"),
         &[("payment-signature", &bad6)],
@@ -829,7 +1104,7 @@ fn refusal_and_interrupted_payments_are_reported_by_chain_and_oracle() {
     assert_eq!(r6_bad.header("x-payment-error"), Some("wrong_amount"));
 
     let n6 = nonce_hex(60);
-    let p6 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n6);
+    let p6 = sign_x402_payload(&accounts, "exact", 10_000, 10_000, valid_before, &n6);
     let r6 = ground.get_with_headers(
         &ground.url("6.paid.test", "/page"),
         &[("payment-signature", &p6)],
@@ -851,7 +1126,7 @@ fn refusal_and_interrupted_payments_are_reported_by_chain_and_oracle() {
     assert_eq!(v6["payments"]["fetched_count"], 0);
 
     let n7 = nonce_hex(70);
-    let p7 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n7);
+    let p7 = sign_x402_payload(&accounts, "exact", 10_000, 10_000, valid_before, &n7);
     let r7 = ground.get_with_headers(
         &ground.url("7.paid.test", "/page"),
         &[("payment-signature", &p7)],
@@ -875,7 +1150,7 @@ fn refusal_and_interrupted_payments_are_reported_by_chain_and_oracle() {
     assert_eq!(v7["payments"]["paid_count"], 0);
 
     let n8 = nonce_hex(80);
-    let p8 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n8);
+    let p8 = sign_x402_payload(&accounts, "exact", 10_000, 10_000, valid_before, &n8);
     let r8 = ground.get_with_headers(
         &ground.url("8.paid.test", "/page"),
         &[("payment-signature", &p8)],
@@ -908,7 +1183,7 @@ fn observations_reset_clears_paid_summaries_faults_and_chain_state() {
 
     // Complete an x402 exact payment on paid/2.
     let n2 = nonce_hex(91);
-    let p2 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n2);
+    let p2 = sign_x402_payload(&accounts, "exact", 10_000, 10_000, valid_before, &n2);
     let paid = ground.get_with_headers(
         &ground.url("2.paid.test", "/page"),
         &[("payment-signature", &p2)],
@@ -917,7 +1192,7 @@ fn observations_reset_clears_paid_summaries_faults_and_chain_state() {
 
     // Fire one-shot interrupted fault on paid/6 and advance chain timestamp via paid/8.
     let n6 = nonce_hex(92);
-    let p6 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n6);
+    let p6 = sign_x402_payload(&accounts, "exact", 10_000, 10_000, valid_before, &n6);
     let r6 = ground.get_with_headers(
         &ground.url("6.paid.test", "/page"),
         &[("payment-signature", &p6)],
@@ -925,7 +1200,7 @@ fn observations_reset_clears_paid_summaries_faults_and_chain_state() {
     assert_eq!(r6.status, 503);
 
     let n8 = nonce_hex(93);
-    let p8 = sign_x402_payload(&accounts, "exact", 10_000, valid_before, &n8);
+    let p8 = sign_x402_payload(&accounts, "exact", 10_000, 10_000, valid_before, &n8);
     let r8 = ground.get_with_headers(
         &ground.url("8.paid.test", "/page"),
         &[("payment-signature", &p8)],

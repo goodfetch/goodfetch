@@ -203,8 +203,9 @@ pub struct InputFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub name: Option<String>,
-    /// The MIME type exposed on `File.type` (e.g. `"text/plain"`); inferred
-    /// from the file name when absent.
+    /// Optional MIME type metadata (e.g. `"text/plain"`). Chromium's
+    /// `DOM.setFileInputFiles` infers `File.type` from the staged file name's
+    /// extension rather than this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub mime_type: Option<String>,

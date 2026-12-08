@@ -66,6 +66,12 @@ impl Peer {
             let _ = engine.finish();
         }
     }
+
+    fn kill(self) {
+        if let Self::Attached(engine) = self {
+            engine.kill();
+        }
+    }
 }
 
 /// Thin JSON-RPC exchange helper over [`Peer`] supporting streaming
@@ -220,6 +226,27 @@ impl Session {
     fn finish(self) {
         self.peer.finish();
     }
+
+    fn kill(self) {
+        self.peer.kill();
+    }
+
+    /// Waits for the next `$/credit` grant for an in-flight `run.upload_file`
+    /// call.
+    fn wait_for_upload_credit(&mut self, request_id: i64) -> u64 {
+        loop {
+            let message = self.peer.next();
+            if message["method"] == json!("$/credit")
+                && message["params"]["id"] == json!(request_id)
+            {
+                return message["params"]["credits"].as_u64().unwrap_or(0);
+            }
+            assert!(
+                !(message.get("method").is_none() && message["id"] == json!(request_id)),
+                "upload call answered before granting credits: {message}"
+            );
+        }
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -308,10 +335,42 @@ fn start_run_on_upload_page(
     page.page_id.0
 }
 
-fn has_staged_upload(env: &TestEnv, run_id: &str, expected_name: &str) -> bool {
-    let uploads_dir = HomeLayout::of(env.home())
+fn run_uploads_dir(env: &TestEnv, run_id: &str) -> PathBuf {
+    HomeLayout::of(env.home())
         .run_folder(run_id)
-        .join("uploads");
+        .join("uploads")
+}
+
+fn upload_subdirs(env: &TestEnv, run_id: &str, prefix: &str) -> Vec<String> {
+    let dir = run_uploads_dir(env, run_id);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+fn wait_until(deadline: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if check() {
+            return true;
+        }
+        if started.elapsed() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn has_staged_upload(env: &TestEnv, run_id: &str, expected_name: &str) -> bool {
+    let uploads_dir = run_uploads_dir(env, run_id);
     if !uploads_dir.is_dir() {
         return false;
     }
@@ -731,4 +790,378 @@ fn assert_multi_chunk_stream_via_file_chooser(
             "second": { "name": "note.txt", "text": "hello-multi" },
         })
     );
+}
+
+/// Regression tests for streamed `run.upload_file` error and lifecycle cleanup:
+/// - `$/cancel` mid-stream removes the partial `stream-<seq>` staging dir.
+/// - An empty non-final `$/upload_chunk` (`end: false`) is rejected with
+///   `invalid_params` and leaves no partial `stream-<seq>` dir behind.
+/// - `run.finish` removes `<run_folder>/uploads/` even when no browser Session
+///   was ever opened.
+///
+/// Covers: story:5-36, operation:run.upload_file, error:call_cancelled
+#[test]
+fn upload_stream_cancel_empty_chunk_and_no_session_run_end_cleanup() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let run_id = "upload-stream-cleanup";
+    let mut session = start_attached(&env, &cache);
+
+    let started = session.call("run.start", &json!({ "run_id": run_id }));
+    assert!(started.get("result").is_some(), "{started}");
+
+    // 1. `$/cancel` mid-stream removes its `stream-<seq>` staging directory.
+    let cancel_req = session.request(
+        "run.upload_file",
+        &json!({ "run_id": run_id, "name": "cancelled.bin" }),
+    );
+    assert!(session.wait_for_upload_credit(cancel_req) > 0);
+    assert!(
+        !upload_subdirs(&env, run_id, "stream-").is_empty(),
+        "staging directory must exist once credits are granted"
+    );
+    session.notify(
+        "$/upload_chunk",
+        &json!({
+            "id": cancel_req,
+            "data_base64": BASE64.encode(b"partial-bytes"),
+            "end": false,
+        }),
+    );
+    session.notify("$/cancel", &json!({ "id": cancel_req }));
+    let cancelled = session.answer(cancel_req);
+    assert_eq!(
+        cancelled["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{cancelled}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            upload_subdirs(&env, run_id, "stream-").is_empty()
+        }),
+        "leftover stream dirs after $/cancel: {:?}",
+        upload_subdirs(&env, run_id, "stream-")
+    );
+
+    // 2. Empty non-final chunk (`end: false`, empty `data_base64`) is refused
+    //    with `invalid_params` and cleans up its staging directory.
+    let empty_req = session.request(
+        "run.upload_file",
+        &json!({ "run_id": run_id, "name": "empty-mid.bin" }),
+    );
+    assert!(session.wait_for_upload_credit(empty_req) > 0);
+    session.notify(
+        "$/upload_chunk",
+        &json!({ "id": empty_req, "data_base64": "", "end": false }),
+    );
+    let empty_err = session.answer(empty_req);
+    assert_eq!(
+        empty_err["error"]["data"]["code"],
+        json!("invalid_params"),
+        "{empty_err}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            upload_subdirs(&env, run_id, "stream-").is_empty()
+        }),
+        "leftover stream dirs after empty chunk rejection: {:?}",
+        upload_subdirs(&env, run_id, "stream-")
+    );
+
+    // 3. Stage one completed upload (with no browser Session opened) and verify
+    //    `run.finish` removes `<run_folder>/uploads/`.
+    let ok = session.upload_file(run_id, "kept.txt", Some("text/plain"), b"done\n", 4);
+    assert!(ok.get("result").is_some(), "{ok}");
+    let uploads_dir = run_uploads_dir(&env, run_id);
+    assert!(uploads_dir.is_dir(), "expected {}", uploads_dir.display());
+
+    let finished = session.call("run.finish", &json!({ "run_id": run_id }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    assert!(
+        wait_until(Duration::from_secs(3), || !uploads_dir.exists()),
+        "uploads dir survived run.finish without Session: {}",
+        uploads_dir.display()
+    );
+    session.finish();
+}
+
+/// Regression tests for `batch-<seq>` failure cleanup, 255-byte `NAME_MAX`
+/// filenames, `file_chooser.set_files` clearing and single-use / navigation
+/// invalidation, and Run-end `uploads/` cleanup with an active browser Session.
+///
+/// Covers: story:5-36, operation:run.upload_file, operation:locator.set_input_files, operation:page.on, event:page.file_chooser, operation:file_chooser.set_files, error:target_unsupported
+#[test]
+fn upload_batch_cleanup_long_name_and_file_chooser_lifecycle() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 3).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let run_id = "upload-lifecycle";
+    let mut session = start_attached(&env, &cache);
+    let page_id = start_run_on_upload_page(&mut session, &proving_ground, run_id);
+
+    // 1. `locator.set_input_files` hitting `target_unsupported` cleans up its
+    //    staged `batch-<seq>` directory.
+    let too_many = session.call(
+        "locator.set_input_files",
+        &json!({
+            "locator": { "page_id": page_id, "selector": "#file" },
+            "files": [
+                { "name": "one.txt", "content_base64": BASE64.encode(b"1") },
+                { "name": "two.txt", "content_base64": BASE64.encode(b"2") },
+            ],
+        }),
+    );
+    assert_eq!(
+        too_many["error"]["data"]["code"],
+        json!("target_unsupported"),
+        "{too_many}"
+    );
+    assert!(
+        upload_subdirs(&env, run_id, "batch-").is_empty(),
+        "leftover batch dirs after target_unsupported: {:?}",
+        upload_subdirs(&env, run_id, "batch-")
+    );
+
+    // 2. 255-byte filename (Linux `NAME_MAX`) succeeds for both streamed
+    //    `run.upload_file` and in-memory `locator.set_input_files`.
+    assert_max_length_filenames(&mut session, run_id, &page_id);
+
+    // 3. `file_chooser.set_files` clears a populated input on `{ files: [] }`,
+    //    rejects handle reuse, and rejects handles invalidated by main-frame
+    //    navigation.
+    let listen_id = session.listen_file_chooser(&page_id);
+    assert_file_chooser_clear_reuse_and_navigation(
+        &mut session,
+        &proving_ground,
+        &page_id,
+        listen_id,
+    );
+
+    // 4. Run-end cleanup removes `<run_folder>/uploads/` after `run.finish`.
+    let uploads_dir = run_uploads_dir(&env, run_id);
+    assert!(uploads_dir.is_dir(), "expected {}", uploads_dir.display());
+    session.notify("$/cancel", &json!({ "id": listen_id }));
+    let cancelled = session.answer(listen_id);
+    assert_eq!(
+        cancelled["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{cancelled}"
+    );
+    let finished = session.call("run.finish", &json!({ "run_id": run_id }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    assert!(
+        wait_until(Duration::from_secs(3), || !uploads_dir.exists()),
+        "uploads dir survived run.finish with Session: {}",
+        uploads_dir.display()
+    );
+    session.finish();
+}
+
+fn assert_max_length_filenames(session: &mut Session, run_id: &str, page_id: &str) {
+    let stream_name = format!("{}.txt", "a".repeat(251));
+    assert_eq!(stream_name.len(), 255);
+    let streamed = session.upload_file(run_id, &stream_name, Some("text/plain"), b"long-stream", 8);
+    assert!(streamed.get("result").is_some(), "{streamed}");
+    assert_eq!(streamed["result"]["name"], json!(stream_name));
+    let set_stream = session.call(
+        "locator.set_input_files",
+        &json!({
+            "locator": { "page_id": page_id, "selector": "#file" },
+            "files": [{ "upload_id": streamed["result"]["upload_id"] }],
+        }),
+    );
+    assert_eq!(set_stream["result"], json!({}), "{set_stream}");
+    assert_eq!(
+        session.eval(
+            page_id,
+            "async () => { const f = document.querySelector('#file').files[0]; return { name: f.name, len: f.name.length, text: await f.text() }; }",
+        ),
+        json!({ "name": stream_name, "len": 255, "text": "long-stream" })
+    );
+
+    let memory_name = format!("{}.txt", "b".repeat(251));
+    assert_eq!(memory_name.len(), 255);
+    let set_mem = session.call(
+        "locator.set_input_files",
+        &json!({
+            "locator": { "page_id": page_id, "selector": "#file" },
+            "files": [{
+                "name": memory_name,
+                "content_base64": BASE64.encode(b"long-mem"),
+            }],
+        }),
+    );
+    assert_eq!(set_mem["result"], json!({}), "{set_mem}");
+    assert_eq!(
+        session.eval(
+            page_id,
+            "async () => { const f = document.querySelector('#file').files[0]; return { name: f.name, len: f.name.length, text: await f.text() }; }",
+        ),
+        json!({ "name": memory_name, "len": 255, "text": "long-mem" })
+    );
+}
+
+fn assert_file_chooser_clear_reuse_and_navigation(
+    session: &mut Session,
+    proving_ground: &ProvingGround,
+    page_id: &str,
+    listen_id: i64,
+) {
+    // `#file` is populated from the previous step; clearing with `files: []`
+    // must empty `input.files`.
+    assert_eq!(
+        session.eval(
+            page_id,
+            "() => document.querySelector('#file').files.length"
+        ),
+        json!(1)
+    );
+    let (clear_click, clear_chooser) = session.click_for_file_chooser(page_id, "#file", listen_id);
+    assert_eq!(clear_click["result"], json!({}), "{clear_click}");
+    let clear_id = clear_chooser["file_chooser_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cleared = session.call(
+        "file_chooser.set_files",
+        &json!({ "file_chooser_id": clear_id, "files": [] }),
+    );
+    assert_eq!(cleared["result"], json!({}), "{cleared}");
+    assert_eq!(
+        session.eval(
+            page_id,
+            "() => document.querySelector('#file').files.length"
+        ),
+        json!(0)
+    );
+
+    // Reusing a consumed `file_chooser_id` is rejected with `invalid_params`.
+    let reused = session.call(
+        "file_chooser.set_files",
+        &json!({
+            "file_chooser_id": clear_id,
+            "files": [{ "name": "again.txt", "content_base64": BASE64.encode(b"again") }],
+        }),
+    );
+    assert_eq!(
+        reused["error"]["data"]["code"],
+        json!("invalid_params"),
+        "{reused}"
+    );
+
+    // Main-frame navigation invalidates pending `file_chooser_id` handles.
+    let (nav_click, nav_chooser) = session.click_for_file_chooser(page_id, "#file", listen_id);
+    assert_eq!(nav_click["result"], json!({}), "{nav_click}");
+    let nav_id = nav_chooser["file_chooser_id"].as_str().unwrap().to_owned();
+    let url = proving_ground.start_url("navigation/6").unwrap();
+    let went = session.call("page.goto", &json!({ "page_id": page_id, "url": url }));
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+    let stale = session.call(
+        "file_chooser.set_files",
+        &json!({
+            "file_chooser_id": nav_id,
+            "files": [{ "name": "stale.txt", "content_base64": BASE64.encode(b"stale") }],
+        }),
+    );
+    assert_eq!(
+        stale["error"]["data"]["code"],
+        json!("invalid_params"),
+        "{stale}"
+    );
+}
+
+/// After an unclean engine stop leaves `stream-<N>` and `batch-<N>` folders in
+/// `<run_folder>/uploads/`, `run.resume` seeds its upload sequence counter past
+/// the highest existing directory so new streamed and in-memory uploads never
+/// collide with `EEXIST` or overwrite earlier staged files.
+///
+/// Covers: story:5-36, operation:run.resume, operation:run.upload_file, operation:locator.set_input_files
+#[test]
+fn upload_run_resume_seeds_sequence_past_existing_dirs() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 4).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let run_id = "upload-resume-seed";
+
+    // Engine 1: stage `stream-1/before.txt` and `batch-2/before-batch.txt`,
+    // then kill the engine uncleanly so the staging directories remain on disk.
+    let mut first = start_attached(&env, &cache);
+    let first_page = start_run_on_upload_page(&mut first, &proving_ground, run_id);
+    let before_stream = first.upload_file(run_id, "before.txt", Some("text/plain"), b"before-1", 4);
+    assert!(before_stream.get("result").is_some(), "{before_stream}");
+    let before_batch = first.call(
+        "locator.set_input_files",
+        &json!({
+            "locator": { "page_id": first_page, "selector": "#file" },
+            "files": [{ "name": "before-batch.txt", "content_base64": BASE64.encode(b"before-2") }],
+        }),
+    );
+    assert_eq!(before_batch["result"], json!({}), "{before_batch}");
+    first.kill();
+
+    let uploads_dir = run_uploads_dir(&env, run_id);
+    let first_stream_file = uploads_dir.join("stream-1").join("before.txt");
+    let first_batch_file = uploads_dir
+        .join("batch-2")
+        .join("0")
+        .join("before-batch.txt");
+    assert!(
+        first_stream_file.is_file(),
+        "{}",
+        first_stream_file.display()
+    );
+    assert!(first_batch_file.is_file(), "{}", first_batch_file.display());
+
+    // Engine 2: `run.resume` must seed past `2` and allocate `stream-3` / `batch-4`.
+    let mut resumed = start_attached(&env, &cache);
+    let resumed_run = resumed.call(
+        "run.resume",
+        &json!({ "run_id": run_id, "settings": run_settings(&proving_ground) }),
+    );
+    assert!(resumed_run.get("result").is_some(), "{resumed_run}");
+
+    let after_stream = resumed.upload_file(run_id, "after.txt", Some("text/plain"), b"after-3", 4);
+    assert!(after_stream.get("result").is_some(), "{after_stream}");
+    assert!(
+        uploads_dir.join("stream-3").join("after.txt").is_file(),
+        "expected stream-3/after.txt; found streams {:?}, batches {:?}",
+        upload_subdirs(&env, run_id, "stream-"),
+        upload_subdirs(&env, run_id, "batch-")
+    );
+
+    let opened = resumed.call("run.new_page", &json!({ "run_id": run_id }));
+    let page: PageOpened = serde_json::from_value(opened["result"].clone())
+        .unwrap_or_else(|error| panic!("{error}: {opened}"));
+    let url = proving_ground.start_url("navigation/6").unwrap();
+    let went = resumed.call("page.goto", &json!({ "page_id": page.page_id, "url": url }));
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+
+    let after_batch = resumed.call(
+        "locator.set_input_files",
+        &json!({
+            "locator": { "page_id": page.page_id, "selector": "#file" },
+            "files": [{ "name": "after-batch.txt", "content_base64": BASE64.encode(b"after-4") }],
+        }),
+    );
+    assert_eq!(after_batch["result"], json!({}), "{after_batch}");
+    assert!(
+        uploads_dir
+            .join("batch-4")
+            .join("0")
+            .join("after-batch.txt")
+            .is_file(),
+        "expected batch-4/0/after-batch.txt; found batches {:?}",
+        upload_subdirs(&env, run_id, "batch-")
+    );
+    assert_eq!(std::fs::read(&first_stream_file).unwrap(), b"before-1");
+    assert_eq!(std::fs::read(&first_batch_file).unwrap(), b"before-2");
+
+    let finished = resumed.call("run.finish", &json!({ "run_id": run_id }));
+    assert!(finished.get("result").is_some(), "{finished}");
+    assert!(
+        wait_until(Duration::from_secs(3), || !uploads_dir.exists()),
+        "uploads dir survived run.finish after resume: {}",
+        uploads_dir.display()
+    );
+    resumed.finish();
 }

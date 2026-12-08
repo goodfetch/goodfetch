@@ -65,17 +65,17 @@ const MAX_RUN_STAGED_BYTES: u64 = 256 * 1024 * 1024;
 /// Upper bounds for staged uploads in one Run (ADR 0040).
 #[derive(Clone, Copy, Debug)]
 struct UploadLimits {
-    max_entries: usize,
-    max_file_bytes: u64,
-    max_run_bytes: u64,
+    entries: usize,
+    file_bytes: u64,
+    run_bytes: u64,
 }
 
 impl Default for UploadLimits {
     fn default() -> Self {
         Self {
-            max_entries: MAX_STAGED_UPLOADS,
-            max_file_bytes: MAX_UPLOAD_BYTES,
-            max_run_bytes: MAX_RUN_STAGED_BYTES,
+            entries: MAX_STAGED_UPLOADS,
+            file_bytes: MAX_UPLOAD_BYTES,
+            run_bytes: MAX_RUN_STAGED_BYTES,
         }
     }
 }
@@ -136,12 +136,7 @@ impl RunUploads {
     }
 
     #[cfg(test)]
-    fn with_limits(
-        next_seq: u64,
-        max_entries: usize,
-        max_file_bytes: u64,
-        max_run_bytes: u64,
-    ) -> Self {
+    fn with_limits(next_seq: u64, entries: usize, file_bytes: u64, run_bytes: u64) -> Self {
         Self {
             inner: Arc::new(Mutex::new(UploadsState {
                 next_seq,
@@ -149,9 +144,9 @@ impl RunUploads {
                 in_flight_entries: 0,
                 total_bytes: 0,
                 limits: UploadLimits {
-                    max_entries,
-                    max_file_bytes,
-                    max_run_bytes,
+                    entries,
+                    file_bytes,
+                    run_bytes,
                 },
             })),
         }
@@ -169,16 +164,16 @@ impl RunUploads {
 
     fn remaining_run_bytes(&self) -> u64 {
         let state = self.inner.lock();
-        state.limits.max_run_bytes.saturating_sub(state.total_bytes)
+        state.limits.run_bytes.saturating_sub(state.total_bytes)
     }
 
     fn reserve_stream(&self) -> Result<StreamReservation, CallError> {
         let mut state = self.inner.lock();
         let active = state.staged.len().saturating_add(state.in_flight_entries);
-        if active >= state.limits.max_entries {
+        if active >= state.limits.entries {
             return Err(invalid(format!(
                 "Run has reached the limit of {} staged uploads",
-                state.limits.max_entries
+                state.limits.entries
             )));
         }
         state.in_flight_entries += 1;
@@ -218,17 +213,17 @@ impl StreamReservation {
         }
         let mut state = self.uploads.inner.lock();
         let next_file = self.bytes.saturating_add(chunk_bytes);
-        if next_file > state.limits.max_file_bytes {
+        if next_file > state.limits.file_bytes {
             return Err(invalid(format!(
                 "upload exceeds the {}-byte file limit",
-                state.limits.max_file_bytes
+                state.limits.file_bytes
             )));
         }
         let next_run = state.total_bytes.saturating_add(chunk_bytes);
-        if next_run > state.limits.max_run_bytes {
+        if next_run > state.limits.run_bytes {
             return Err(invalid(format!(
                 "Run staged uploads exceed the {}-byte limit",
-                state.limits.max_run_bytes
+                state.limits.run_bytes
             )));
         }
         self.bytes = next_file;
@@ -272,17 +267,17 @@ impl BatchReservation {
             return Ok(());
         }
         let mut state = self.uploads.inner.lock();
-        if file_bytes > state.limits.max_file_bytes {
+        if file_bytes > state.limits.file_bytes {
             return Err(invalid(format!(
                 "upload file exceeds the {}-byte file limit",
-                state.limits.max_file_bytes
+                state.limits.file_bytes
             )));
         }
         let next_run = state.total_bytes.saturating_add(file_bytes);
-        if next_run > state.limits.max_run_bytes {
+        if next_run > state.limits.run_bytes {
             return Err(invalid(format!(
                 "Run staged uploads exceed the {}-byte limit",
-                state.limits.max_run_bytes
+                state.limits.run_bytes
             )));
         }
         self.bytes = self.bytes.saturating_add(file_bytes);
@@ -622,33 +617,11 @@ pub(crate) async fn stage_streamed(
     let mut dir_guard = StagingDirGuard::new(dir.clone());
     let cancelled = dir_guard.cancelled();
 
-    let open_dir = dir.clone();
-    let open_partial = partial_path.clone();
-    let open_cancelled = cancelled.clone();
-    let file = match identity
-        .owner()
-        .blocking(move || {
-            let res = create_partial_file(&open_dir, &open_partial);
-            if open_cancelled.is_cancelled() {
-                drop(res);
-                remove_dir_best_effort(&open_dir);
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "upload cancelled",
-                ));
-            }
-            res
-        })
-        .await
-    {
+    let file = match open_staged_partial(identity, &dir, &partial_path, &cancelled).await {
         Ok(file) => file,
         Err(error) => {
             dir_guard.remove(identity).await;
-            return Err(storage_io_error(
-                identity,
-                &error,
-                "create staged upload file",
-            ));
+            return Err(error);
         }
     };
 
@@ -671,30 +644,18 @@ pub(crate) async fn stage_streamed(
         }
     };
 
-    let finalize_dir = dir.clone();
-    let rename_from = partial_path;
-    let rename_to = final_path.clone();
-    if let Err(error) = identity
-        .owner()
-        .blocking(move || {
-            let res = finalize_partial_file(file, &rename_from, &rename_to);
-            if cancelled.is_cancelled() {
-                remove_dir_best_effort(&finalize_dir);
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "upload cancelled",
-                ));
-            }
-            res
-        })
-        .await
+    if let Err(error) = finalize_staged_stream(
+        identity,
+        file,
+        &dir,
+        partial_path,
+        final_path.clone(),
+        cancelled,
+    )
+    .await
     {
         dir_guard.remove(identity).await;
-        return Err(storage_io_error(
-            identity,
-            &error,
-            "finalize staged upload file",
-        ));
+        return Err(error);
     }
 
     reservation.commit(
@@ -715,6 +676,59 @@ pub(crate) async fn stage_streamed(
         size: total_size,
         sha256,
     })
+}
+
+async fn open_staged_partial(
+    identity: &RunIdentity,
+    dir: &Path,
+    partial_path: &Path,
+    cancelled: &CancellationToken,
+) -> Result<std::fs::File, CallError> {
+    let open_dir = dir.to_path_buf();
+    let open_partial = partial_path.to_path_buf();
+    let open_cancelled = cancelled.clone();
+    identity
+        .owner()
+        .blocking(move || {
+            let res = create_partial_file(&open_dir, &open_partial);
+            if open_cancelled.is_cancelled() {
+                drop(res);
+                remove_dir_best_effort(&open_dir);
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "upload cancelled",
+                ));
+            }
+            res
+        })
+        .await
+        .map_err(|error| storage_io_error(identity, &error, "create staged upload file"))
+}
+
+async fn finalize_staged_stream(
+    identity: &RunIdentity,
+    file: std::fs::File,
+    dir: &Path,
+    rename_from: PathBuf,
+    rename_to: PathBuf,
+    cancelled: CancellationToken,
+) -> Result<(), CallError> {
+    let finalize_dir = dir.to_path_buf();
+    identity
+        .owner()
+        .blocking(move || {
+            let res = finalize_partial_file(file, &rename_from, &rename_to);
+            if cancelled.is_cancelled() {
+                remove_dir_best_effort(&finalize_dir);
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "upload cancelled",
+                ));
+            }
+            res
+        })
+        .await
+        .map_err(|error| storage_io_error(identity, &error, "finalize staged upload file"))
 }
 
 /// Validates and decodes one `$/upload_chunk` payload before touching disk:
@@ -877,7 +891,7 @@ pub(crate) async fn resolve_input_files(
     let limits = uploads.limits();
     let parsed: Vec<ParsedInputFile> = files
         .iter()
-        .map(|file| parse_input_file(file, shared_host, limits.max_file_bytes))
+        .map(|file| parse_input_file(file, shared_host, limits.file_bytes))
         .collect::<Result<Vec<_>, _>>()?;
 
     // Validate every `upload_id` before staging any in-memory or local file.
@@ -1132,14 +1146,14 @@ fn copy_local_upload(
         )));
     }
     let declared_len = metadata.len();
-    if declared_len > limits.max_file_bytes {
-        return Err(LocalCopyError::ExceedsFileLimit(limits.max_file_bytes));
+    if declared_len > limits.file_bytes {
+        return Err(LocalCopyError::ExceedsFileLimit(limits.file_bytes));
     }
     if declared_len > remaining_run_bytes {
-        return Err(LocalCopyError::ExceedsRunLimit(limits.max_run_bytes));
+        return Err(LocalCopyError::ExceedsRunLimit(limits.run_bytes));
     }
     let reader = std::fs::File::open(source).map_err(LocalCopyError::Source)?;
-    let copy_cap = limits.max_file_bytes.min(remaining_run_bytes);
+    let copy_cap = limits.file_bytes.min(remaining_run_bytes);
     let mut limited = reader.take(copy_cap.saturating_add(1));
 
     std::fs::create_dir_all(dir).map_err(LocalCopyError::Staging)?;
@@ -1161,13 +1175,13 @@ fn copy_local_upload(
             return Err(LocalCopyError::Staging(error));
         }
     };
-    if copied > limits.max_file_bytes {
+    if copied > limits.file_bytes {
         let _ = std::fs::remove_file(&partial);
-        return Err(LocalCopyError::ExceedsFileLimit(limits.max_file_bytes));
+        return Err(LocalCopyError::ExceedsFileLimit(limits.file_bytes));
     }
     if copied > remaining_run_bytes {
         let _ = std::fs::remove_file(&partial);
-        return Err(LocalCopyError::ExceedsRunLimit(limits.max_run_bytes));
+        return Err(LocalCopyError::ExceedsRunLimit(limits.run_bytes));
     }
     if let Err(error) = std::fs::rename(&partial, target) {
         let _ = std::fs::remove_file(&partial);
@@ -1328,11 +1342,7 @@ mod tests {
             data_base64: String::new(),
             end: true,
         };
-        assert!(
-            decode_upload_chunk(&empty_final, "a.bin")
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(decode_upload_chunk(&empty_final, "a.bin").unwrap(), b"");
 
         // Encoded ceiling (MAX_CHUNK_BASE64_BYTES = 87_384) is checked before Base64 decode.
         let oversized_encoded = UploadChunkParams {
@@ -1430,6 +1440,10 @@ mod tests {
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous unit test fixture setup"
+    )]
     #[test]
     fn max_existing_seq_seeds_past_prior_stream_and_batch_dirs_and_drop_guard_removes_dir() {
         let temp = tempfile::tempdir().unwrap();

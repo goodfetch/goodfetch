@@ -139,32 +139,23 @@ impl Pages {
             ));
         };
         if params.files.len() > 1 && !chooser.is_multiple {
-            return Err(CallError::new(
-                &TARGET_UNSUPPORTED,
+            return Err(file_chooser_unsupported(
                 format!(
                     "{} accepts an <input type=\"file\" multiple> element for multiple files, but matched a single-file chooser.",
                     FILE_CHOOSER_SET_FILES.name
                 ),
-                &TargetUnsupportedDetails {
-                    action: FILE_CHOOSER_SET_FILES.name.to_owned(),
-                    accepts: "an <input type=\"file\" multiple> element for multiple files"
-                        .to_owned(),
-                    found: "single-file chooser".to_owned(),
-                },
+                "an <input type=\"file\" multiple> element for multiple files",
+                "single-file chooser",
             ));
         }
         let Some(backend_node_id) = chooser.backend_node_id else {
-            return Err(CallError::new(
-                &TARGET_UNSUPPORTED,
+            return Err(file_chooser_unsupported(
                 format!(
                     "{} requires a file chooser backed by an <input type=\"file\"> element.",
                     FILE_CHOOSER_SET_FILES.name
                 ),
-                &TargetUnsupportedDetails {
-                    action: FILE_CHOOSER_SET_FILES.name.to_owned(),
-                    accepts: "an <input type=\"file\"> file chooser".to_owned(),
-                    found: "file chooser without DOM node".to_owned(),
-                },
+                "an <input type=\"file\"> file chooser",
+                "file chooser without DOM node",
             ));
         };
         let shared_host = uploads::is_shared_host(&page.run.identity, context);
@@ -221,4 +212,16 @@ impl Pages {
         self.sessions.persist_page_state(&page).await;
         Ok(Acted {})
     }
+}
+
+fn file_chooser_unsupported(message: String, accepts: &str, found: &str) -> CallError {
+    CallError::new(
+        &TARGET_UNSUPPORTED,
+        message,
+        &TargetUnsupportedDetails {
+            action: FILE_CHOOSER_SET_FILES.name.to_owned(),
+            accepts: accepts.to_owned(),
+            found: found.to_owned(),
+        },
+    )
 }

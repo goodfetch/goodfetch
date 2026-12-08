@@ -14863,7 +14863,7 @@
         },
         "mime_type": {
           "arrived_in": "0.1",
-          "description": "The MIME type exposed on `File.type` (e.g. `\"text/plain\"`); inferred\nfrom the file name when absent.",
+          "description": "Optional MIME type metadata (e.g. `\"text/plain\"`). Chromium's\n`DOM.setFileInputFiles` infers `File.type` from the staged file name's\nextension rather than this field.",
           "type": [
             "string",
             "null"

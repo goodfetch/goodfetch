@@ -10532,8 +10532,9 @@ class InputFile(BaseModel):
     """
     mime_type: str | None = None
     """
-    The MIME type exposed on `File.type` (e.g. `"text/plain"`); inferred
-    from the file name when absent.
+    Optional MIME type metadata (e.g. `"text/plain"`). Chromium's
+    `DOM.setFileInputFiles` infers `File.type` from the staged file name's
+    extension rather than this field.
     """
     name: str | None = None
     """

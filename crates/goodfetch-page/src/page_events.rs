@@ -1194,10 +1194,8 @@ impl PageEvents {
         drop(state);
         let armed = if runtime {
             Some(arm_runtime(&self.shared))
-        } else if let Some(generation) = file_chooser_gen {
-            Some(arm_file_chooser(&self.shared, generation))
         } else {
-            None
+            file_chooser_gen.map(|generation| arm_file_chooser(&self.shared, generation))
         };
         Listening {
             shared: Arc::clone(&self.shared),

@@ -699,3 +699,27 @@ reason = "`Locator` inherits hand-written locator chaining constructors and comb
 [[announced]]
 entry = "typescript @goodfetch/foxhound Page"
 reason = "`Page` inherits hand-written semantic locator constructors (`getBy*`) from `PageLocators` (which extends `Handle`, keeping `instanceof Handle` true; ADR 0085, issue 1237)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound PageEvents"
+reason = "`PageEvents` gains the `filechooser` event emitted when `page.on` watches `file_chooser` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated PageEventName"
+reason = "`PageEventName` gains `\"file_chooser\"` for file chooser interception via `page.on` (ADR 0085, issue 3287)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types PageEventName"
+reason = "`PageEventName` gains `\"file_chooser\"` for file chooser interception via `page.on` (ADR 0085, issue 3287)."

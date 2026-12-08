@@ -60,10 +60,16 @@ impl CloseGate {
     }
 }
 
-fn navigation_events(session_id: &str, frame_id: &str, url: &str, request_id: &str) -> Vec<Value> {
+fn navigation_events(
+    session_id: &str,
+    frame_id: &str,
+    url: &str,
+    loader: &str,
+    request_id: &str,
+) -> Vec<Value> {
     let frame = json!({
         "id": frame_id,
-        "loaderId": url,
+        "loaderId": loader,
         "url": url,
         "domainAndRegistry": "",
         "securityOrigin": url,
@@ -77,7 +83,7 @@ fn navigation_events(session_id: &str, frame_id: &str, url: &str, request_id: &s
         json!({
             "method": "Page.lifecycleEvent",
             "sessionId": session_id,
-            "params": { "frameId": frame_id, "loaderId": url, "name": name, "timestamp": 0.0 },
+            "params": { "frameId": frame_id, "loaderId": loader, "name": name, "timestamp": 0.0 },
         })
     };
     vec![
@@ -87,7 +93,7 @@ fn navigation_events(session_id: &str, frame_id: &str, url: &str, request_id: &s
             "sessionId": session_id,
             "params": {
                 "requestId": request_id,
-                "loaderId": url,
+                "loaderId": loader,
                 "documentURL": url,
                 "request": {
                     "url": url,
@@ -109,7 +115,7 @@ fn navigation_events(session_id: &str, frame_id: &str, url: &str, request_id: &s
             "sessionId": session_id,
             "params": {
                 "requestId": request_id,
-                "loaderId": url,
+                "loaderId": loader,
                 "timestamp": 0.0,
                 "type": "Document",
                 "response": {
@@ -158,7 +164,7 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
     let mut background_next = false;
     let mut background_targets: BTreeSet<String> = BTreeSet::new();
     let mut held_closes: Vec<(Value, Value)> = Vec::new();
-    let mut paused_urls: BTreeMap<String, String> = BTreeMap::new();
+    let mut paused_urls: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut next_request = 0_u64;
 
     loop {
@@ -266,7 +272,11 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
             if !url.starts_with("data:") {
                 next_request += 1;
                 let req_id = format!("req-{next_request}");
-                paused_urls.insert(req_id.clone(), url.to_owned());
+                let loader = answer["result"]["loaderId"]
+                    .as_str()
+                    .unwrap_or(url)
+                    .to_owned();
+                paused_urls.insert(req_id.clone(), (url.to_owned(), loader));
                 events.push(json!({
                     "method": "Fetch.requestPaused",
                     "sessionId": session,
@@ -288,9 +298,9 @@ async fn gated_browser(mut wire: Wire, gate: CloseGate) {
         } else if method == "Fetch.continueRequest"
             && let Some(session) = session_id
             && let Some(req_id) = params["requestId"].as_str()
-            && let Some(url) = paused_urls.remove(req_id)
+            && let Some((url, loader)) = paused_urls.remove(req_id)
         {
-            events.extend(navigation_events(session, &frame_id, &url, req_id));
+            events.extend(navigation_events(session, &frame_id, &url, &loader, req_id));
         }
 
         if !wire.send(answer.to_string()).await {

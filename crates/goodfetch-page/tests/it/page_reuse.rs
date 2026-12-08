@@ -232,10 +232,16 @@ impl BrowserSpy {
     }
 }
 
-fn nav_events(session_id: &str, frame_id: &str, url: &str, request_id: &str) -> Vec<Value> {
+fn nav_events(
+    session_id: &str,
+    frame_id: &str,
+    url: &str,
+    loader: &str,
+    request_id: &str,
+) -> Vec<Value> {
     let frame = json!({
         "id": frame_id,
-        "loaderId": url,
+        "loaderId": loader,
         "url": url,
         "domainAndRegistry": "",
         "securityOrigin": url,
@@ -249,7 +255,7 @@ fn nav_events(session_id: &str, frame_id: &str, url: &str, request_id: &str) -> 
         json!({
             "method": "Page.lifecycleEvent",
             "sessionId": session_id,
-            "params": { "frameId": frame_id, "loaderId": url, "name": name, "timestamp": 0.0 },
+            "params": { "frameId": frame_id, "loaderId": loader, "name": name, "timestamp": 0.0 },
         })
     };
     vec![
@@ -259,7 +265,7 @@ fn nav_events(session_id: &str, frame_id: &str, url: &str, request_id: &str) -> 
             "sessionId": session_id,
             "params": {
                 "requestId": request_id,
-                "loaderId": url,
+                "loaderId": loader,
                 "documentURL": url,
                 "request": {
                     "url": url,
@@ -281,7 +287,7 @@ fn nav_events(session_id: &str, frame_id: &str, url: &str, request_id: &str) -> 
             "sessionId": session_id,
             "params": {
                 "requestId": request_id,
-                "loaderId": url,
+                "loaderId": loader,
                 "timestamp": 0.0,
                 "type": "Document",
                 "response": {
@@ -323,7 +329,7 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
     let mut fg_sessions: Vec<String> = Vec::new();
     let mut background_targets: BTreeSet<String> = BTreeSet::new();
     let mut background_sessions: BTreeSet<String> = BTreeSet::new();
-    let mut paused_urls: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut paused_urls: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut held_answers: Vec<Value> = Vec::new();
     let mut next_request = 0_u64;
     let mut next_script = 0_u64;
@@ -560,7 +566,11 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
             if !url.starts_with("data:") && url != "about:blank" {
                 next_request += 1;
                 let req_id = format!("req-{next_request}");
-                paused_urls.insert(req_id.clone(), (frame_id.clone(), url.to_owned()));
+                let loader = answer["result"]["loaderId"]
+                    .as_str()
+                    .unwrap_or(url)
+                    .to_owned();
+                paused_urls.insert(req_id.clone(), (frame_id.clone(), url.to_owned(), loader));
                 events.push(json!({
                     "method": "Fetch.requestPaused",
                     "sessionId": sid,
@@ -582,9 +592,9 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
         } else if method == "Fetch.continueRequest"
             && let Some(sid) = session_id
             && let Some(req_id) = params["requestId"].as_str()
-            && let Some((frame_id, url)) = paused_urls.remove(req_id)
+            && let Some((frame_id, url, loader)) = paused_urls.remove(req_id)
         {
-            events.extend(nav_events(sid, &frame_id, &url, req_id));
+            events.extend(nav_events(sid, &frame_id, &url, &loader, req_id));
         }
 
         if !wire.send(answer.to_string()).await {

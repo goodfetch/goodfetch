@@ -5286,7 +5286,21 @@ fn step_that_dirties_worktree_fails_immediately_names_files_and_does_not_record_
     let workspace = Workspace::from_fixture("empty");
     init_clean_git_fixture(&workspace);
     let stand_in = stand_in_just(&workspace);
-    std::fs::write(stand_in.join("plan"), no_earlier_run(&workspace, "planned")).unwrap();
+    // Reuse the concurrent non-Cargo docs steps in `Stage::QuickAndLint`
+    // (`R-7`, #4529) so `lint` runs alone in Stage 2 and its dirty worktree
+    // cannot race an unrelated `docs-site-build` `_gate-record` call.
+    let dirty_plan = plan(
+        &workspace,
+        "earlier",
+        "planned",
+        "-",
+        "-",
+        &[
+            ("docs-site-build", "reuse", "-", "green earlier"),
+            ("docs-site-links", "reuse", "-", "green earlier"),
+        ],
+    );
+    std::fs::write(stand_in.join("plan"), dirty_plan).unwrap();
 
     let just_path = stand_in.join("just");
     let orig = std::fs::read_to_string(&just_path).unwrap();
@@ -5335,8 +5349,8 @@ fi
         run.stderr
     );
     assert!(
-        run.stderr.contains("error: the gate is red:")
-            && run.stderr.contains("(worktree dirtied by "),
+        run.stderr
+            .contains("error: the gate is red: 1 step failed (worktree dirtied by lint)"),
         "conclude summary must still run even when _gate-record exits 1 on dirty tree:\nstdout:{}\nstderr:{}",
         run.stdout,
         run.stderr

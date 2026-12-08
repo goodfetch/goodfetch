@@ -39,6 +39,11 @@
 //!   JSON line per call a Plugin kind's driver made into an implementation,
 //!   with the implementation, the kind, the method, the class the engine
 //!   gave the call, its time and the Error code it failed with, if it did.
+//! - **The Notification failure log** (ADRs 0027 and 0129; issue 3892),
+//!   `trace/notifications.jsonl`: one JSON line per failed Notification
+//!   delivery attempt, with the channel name, the failure name, the event ID,
+//!   the event name, the attempt number, whether the failure is transient, and
+//!   the UTC timestamp — next to the delivery ledger's settled outcome.
 //!
 //! Every Provenance, request-log, settings-log and Plugin-call line passes
 //! through the Run's `Mask` as a kept output (spec #564): no value a Run
@@ -73,9 +78,9 @@ use std::time::SystemTime;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Event;
 use goodfetch_protocol::home::{
-    RUN_TRACE_CALLS, RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PAUSES, RUN_TRACE_PLUGIN_CALLS,
-    RUN_TRACE_PLUGIN_STREAMS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS, RUN_TRACE_SETTINGS,
-    RUN_TRACE_STOPPED,
+    RUN_TRACE_CALLS, RUN_TRACE_CDP_COMMANDS, RUN_TRACE_NOTIFICATIONS, RUN_TRACE_PAUSES,
+    RUN_TRACE_PLUGIN_CALLS, RUN_TRACE_PLUGIN_STREAMS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS,
+    RUN_TRACE_SETTINGS, RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_protocol::page::{RequestFailed, SERVICE_WORKER_REQUEST, ServiceWorkerRequest};
@@ -200,6 +205,34 @@ pub struct TraceStopped {
     pub files: BTreeMap<String, u64>,
 }
 
+/// One failed Notification delivery attempt recorded in the Run trace
+/// (`trace/notifications.jsonl`, ADRs 0027 and 0129; issue 3892).
+///
+/// Each failed attempt appends one JSON line carrying the channel name, the
+/// bounded failure name, the delivery ledger's event ID, the Notification
+/// event name, the zero-based attempt number, whether the failure is
+/// transient, and the UTC timestamp — never the party's raw error text or any
+/// resolved Secret value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationFailure {
+    /// The configured Notification channel's name.
+    pub channel: String,
+    /// The failure's bounded name (`unreachable`, `timeout`, `rate_limited`,
+    /// `server_error`, `unauthorized`, `gone`, `rejected`, `unrecognized`).
+    pub failure: String,
+    /// The Notification event's ID in the delivery ledger.
+    pub event_id: String,
+    /// The Notification event's catalog name (for example `run_failed`).
+    pub event: String,
+    /// The zero-based attempt number that failed.
+    pub attempt: u32,
+    /// Whether the failure is transient and eligible for retry.
+    pub transient: bool,
+    /// When the failed attempt ended, as RFC 3339 UTC.
+    #[serde(with = "goodfetch_protocol::point_in_time")]
+    pub occurred_at: SystemTime,
+}
+
 /// What every handle of a Run's Run trace shares.
 #[derive(Debug)]
 struct Trace {
@@ -272,10 +305,11 @@ enum Log {
     PluginCalls,
     PluginStreams,
     Pauses,
+    Notifications,
 }
 
 impl Log {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Provenance,
         Self::Requests,
         Self::CdpCommands,
@@ -284,6 +318,7 @@ impl Log {
         Self::PluginCalls,
         Self::PluginStreams,
         Self::Pauses,
+        Self::Notifications,
     ];
 
     /// How many files the writer holds.
@@ -300,6 +335,7 @@ impl Log {
             Self::PluginCalls => 5,
             Self::PluginStreams => 6,
             Self::Pauses => 7,
+            Self::Notifications => 8,
         }
     }
 
@@ -314,6 +350,7 @@ impl Log {
             Self::PluginCalls => RUN_TRACE_PLUGIN_CALLS,
             Self::PluginStreams => RUN_TRACE_PLUGIN_STREAMS,
             Self::Pauses => RUN_TRACE_PAUSES,
+            Self::Notifications => RUN_TRACE_NOTIFICATIONS,
         }
     }
 
@@ -328,6 +365,7 @@ impl Log {
             RUN_TRACE_PLUGIN_CALLS => Some(Self::PluginCalls),
             RUN_TRACE_PLUGIN_STREAMS => Some(Self::PluginStreams),
             RUN_TRACE_PAUSES => Some(Self::Pauses),
+            RUN_TRACE_NOTIFICATIONS => Some(Self::Notifications),
             _ => None,
         }
     }
@@ -624,6 +662,24 @@ impl RunTrace {
     pub async fn plugin_stream(&self, stream: &impl Serialize) -> io::Result<()> {
         let mut entry = serde_json::to_value(stream)?;
         self.written_masked(Log::PluginStreams, &mut entry).await
+    }
+
+    /// Appends `failure`, one failed Notification delivery attempt (ADRs 0027
+    /// and 0129; issue 3892), as a line of `trace/notifications.jsonl`, masked
+    /// by the Run's `Mask` as a kept output, and returns once it is written.
+    ///
+    /// # Errors
+    ///
+    /// When the line cannot be encoded, the writer cannot start, or the
+    /// file cannot be opened or written; the next entry opens it again.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future never stops a line being written once it was
+    /// sent to the writer.
+    pub async fn notification_failure(&self, failure: &NotificationFailure) -> io::Result<()> {
+        let mut entry = serde_json::to_value(failure)?;
+        self.written_masked(Log::Notifications, &mut entry).await
     }
 
     /// Writes `entry`, masked by the Run's `Mask` as a kept output, as one

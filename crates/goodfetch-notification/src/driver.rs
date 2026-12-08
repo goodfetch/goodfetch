@@ -103,12 +103,46 @@ impl Driver {
         channel: &C,
         message: &Message,
     ) -> Result<Entry, RunStateError> {
+        self.deliver_inner(channel, message, true).await
+    }
+
+    /// Delivers `message` on `channel` for any immediately-due attempt without
+    /// waiting through multi-second or multi-hour retry backoffs (ADR 0027).
+    ///
+    /// On a transient failure, records the scheduled `RetryAt` in the delivery
+    /// ledger and returns `Ok(Entry::Waiting { .. })` so Run end does not stall
+    /// on retry schedules while keeping the ledger state durable across resume.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::deliver`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::deliver`].
+    pub async fn deliver_now<C: Channel>(
+        &self,
+        channel: &C,
+        message: &Message,
+    ) -> Result<Entry, RunStateError> {
+        self.deliver_inner(channel, message, false).await
+    }
+
+    async fn deliver_inner<C: Channel>(
+        &self,
+        channel: &C,
+        message: &Message,
+        wait_for_retries: bool,
+    ) -> Result<Entry, RunStateError> {
         let (event, name) = (&message.event_id, channel.name());
         loop {
             let attempt = match self.ledger.entry(event, name).await? {
                 None => 0,
                 Some(Entry::Waiting { attempt, at }) => {
                     let wait = at.duration_since(self.clock.wall()).unwrap_or_default();
+                    if !wait_for_retries && !wait.is_zero() {
+                        return Ok(Entry::Waiting { attempt, at });
+                    }
                     self.clock.sleep(wait).await;
                     attempt
                 }
@@ -151,11 +185,13 @@ impl Driver {
             match wait {
                 Some(wait) if failure.is_transient() => {
                     let asked = failure.retry_after().unwrap_or_default();
-                    let at = self
-                        .clock
-                        .point_in_time_after((*wait).max(asked.min(RETRY_AFTER_CAP)));
+                    let delay = (*wait).max(asked.min(RETRY_AFTER_CAP));
+                    let at = self.clock.point_in_time_after(delay);
                     let retry = Settled::RetryAt { attempt: next, at };
                     self.ledger.settle(event, name, retry).await?;
+                    if !wait_for_retries && !delay.is_zero() {
+                        return Ok(Entry::Waiting { attempt: next, at });
+                    }
                 }
                 _ => {
                     let failed = Settled::Failed(failure.name());

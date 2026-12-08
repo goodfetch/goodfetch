@@ -639,12 +639,28 @@ impl<'read> ReadParams<'read> {
     }
 }
 
+/// A call started by [`Handler::call`]: its boxed answer future, and whether
+/// a guard opted into cooperative cancellation settlement before returning.
+pub(crate) struct StartedCall {
+    pub(crate) answer: Answer,
+    pub(crate) settles_cancellation: bool,
+}
+
+/// One guard registered on a [`Handler`], paired with whether its cancellable
+/// answers settle cancellation cooperatively instead of being dropped on
+/// `$/cancel`.
+#[derive(Clone)]
+struct GuardEntry {
+    guard: Guard,
+    settles_cancellation: bool,
+}
+
 /// A handler's call, given the call's params, its context and the guards
 /// to ask: the read of the params into the handler's type, in whose pass
 /// dispatch finds what it takes of them, then each guard, then the handler.
 /// It fails, before any guard is asked, only with what refuses the request
 /// before its call starts: a `_meta` dispatch does not take.
-type Call = dyn for<'params> Fn(Params<'params>, CallContext, &[Guard]) -> Result<Answer, CallError>
+type Call = dyn for<'params> Fn(Params<'params>, CallContext, &[GuardEntry]) -> Result<StartedCall, CallError>
     + Send
     + Sync;
 
@@ -666,7 +682,7 @@ pub struct Handler {
     operation: &'static Operation,
     call: Arc<Call>,
     /// The guards its calls ask before it, the last added first.
-    guards: Arc<[Guard]>,
+    guards: Arc<[GuardEntry]>,
     /// What ends its calls' answers at an enclosing call's end.
     encloses: Arc<[Enclose]>,
     streams: bool,
@@ -690,8 +706,8 @@ impl Handler {
     {
         let call = move |params: Params<'_>,
                          context: CallContext,
-                         guards: &[Guard]|
-              -> Result<Answer, CallError> {
+                         guards: &[GuardEntry]|
+              -> Result<StartedCall, CallError> {
             // The one read of the params (ADR 0140's E1): into `P`, and in
             // the same pass what dispatch takes of them. It changes
             // nothing, so the order of refusals stays: a `_meta` dispatch
@@ -699,9 +715,12 @@ impl Handler {
             let read = params.read::<P>();
             params.taken()?;
             let typed = ReadParams(read.as_ref().ok().map(|params| params as &dyn Any));
-            for guard in guards.iter().rev() {
-                if let Some(answer) = guard(operation, params, typed, &context) {
-                    return Ok(answer);
+            for entry in guards.iter().rev() {
+                if let Some(answer) = (entry.guard)(operation, params, typed, &context) {
+                    return Ok(StartedCall {
+                        answer,
+                        settles_cancellation: entry.settles_cancellation,
+                    });
                 }
             }
             // `handle` runs when the request arrives, before the next one
@@ -711,11 +730,14 @@ impl Handler {
                 let id = context.id();
                 (id, handle(params, context))
             });
-            Ok(Box::pin(async move {
-                let (id, answering) = answering?;
-                let result = answering.await?;
-                Answered::of(&id, &result)
-            }))
+            Ok(StartedCall {
+                answer: Box::pin(async move {
+                    let (id, answering) = answering?;
+                    let result = answering.await?;
+                    Answered::of(&id, &result)
+                }),
+                settles_cancellation: false,
+            })
         };
         Self {
             operation,
@@ -764,7 +786,23 @@ impl Handler {
 
     /// Appends `guard` to the guards checked before this handler runs.
     fn push_guard(&mut self, guard: &Guard) {
-        self.guards = self.guards.iter().chain([guard]).map(Arc::clone).collect();
+        self.push_guard_entry(GuardEntry {
+            guard: Arc::clone(guard),
+            settles_cancellation: false,
+        });
+    }
+
+    /// Appends a guard whose cancellable answers settle cancellation
+    /// cooperatively before returning.
+    fn push_settling_guard(&mut self, guard: &Guard) {
+        self.push_guard_entry(GuardEntry {
+            guard: Arc::clone(guard),
+            settles_cancellation: true,
+        });
+    }
+
+    fn push_guard_entry(&mut self, entry: GuardEntry) {
+        self.guards = self.guards.iter().cloned().chain([entry]).collect();
     }
 
     /// Appends `enclose` to the wrappers applied to this handler's cancellable answers.
@@ -784,15 +822,22 @@ impl Handler {
         &self,
         params: Params<'_>,
         context: CallContext,
-    ) -> Result<Answer, CallError> {
+    ) -> Result<StartedCall, CallError> {
         if self.encloses.is_empty() || !self.operation.cancellable {
             return (self.call)(params, context, &self.guards);
         }
         let enclosed = context.clone();
-        let answer = (self.call)(params, context, &self.guards)?;
-        Ok(self.encloses.iter().fold(answer, |answer, enclose| {
-            (enclose.0)(self.operation, params, &enclosed, answer)
-        }))
+        let started = (self.call)(params, context, &self.guards)?;
+        let answer = self
+            .encloses
+            .iter()
+            .fold(started.answer, |answer, enclose| {
+                (enclose.0)(self.operation, params, &enclosed, answer)
+            });
+        Ok(StartedCall {
+            answer,
+            settles_cancellation: started.settles_cancellation,
+        })
     }
 }
 
@@ -1043,6 +1088,18 @@ impl Contribution {
     pub fn guarded(mut self, guard: &Guard) -> Self {
         for handler in &mut self.handlers {
             handler.push_guard(guard);
+        }
+        self
+    }
+
+    /// The same as [`Self::guarded`], for a guard whose cancellable answers
+    /// watch [`CallContext::cancelled`] and settle cancellation before
+    /// returning (such as forwarding `$/cancel` to a remote Browser host and
+    /// awaiting its reply) instead of being dropped on `$/cancel`.
+    #[must_use]
+    pub fn guarded_settling_cancellation(mut self, guard: &Guard) -> Self {
+        for handler in &mut self.handlers {
+            handler.push_settling_guard(guard);
         }
         self
     }

@@ -8,25 +8,22 @@ use std::time::SystemTime;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_state::{RunState, RunStateError};
-use goodfetch_engine::secrets::{Purpose, RunSecrets};
+use goodfetch_engine::secrets::RunSecrets;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::webhook_signing::{Signer, SigningKey};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::notifications::{
     ChannelSettings, NOTIFICATIONS_CHANNELS, NotificationEvent, WEBHOOK,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::schedule::ScheduleId;
-use goodfetch_protocol::secret_reference::SecretReference;
-use secrecy::ExposeSecret as _;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use crate::channels::{BuildInputs, BuildOutcome, ProviderEndpoints, build_channel, matches_runs};
 use crate::driver::Driver;
 use crate::ledger::{Entry, Ledger};
 use crate::message::{EVENT_ID_MAX, EventId, Message};
 use crate::rate_limit::RateLimit;
-use crate::webhook::Webhook;
 
 const RECORDS_CHANGED_EVENT: NotificationEvent = NotificationEvent::from_static("records_changed");
 
@@ -191,17 +188,6 @@ pub fn configured_channels(settings: &Resolved) -> Vec<(String, ChannelSettings)
         .collect()
 }
 
-/// Whether a channel's `runs` filter (`all` or `tagged:<tag>`) matches
-/// `run_tags`.
-fn matches_runs(runs: Option<&str>, run_tags: &[String]) -> bool {
-    match runs {
-        None | Some("all") => true,
-        Some(filter) => filter
-            .strip_prefix("tagged:")
-            .is_some_and(|tag| run_tags.iter().any(|candidate| candidate == tag)),
-    }
-}
-
 /// Runtime dependencies for delivering a Notification to configured channels.
 pub struct DeliveryContext<'a> {
     /// The Run's state holding the delivery ledger.
@@ -243,72 +229,21 @@ pub async fn deliver_webhook_channels(
     }
     let ledger = Ledger::new(context.run_state.clone());
     let driver = Driver::new(ledger, Arc::clone(context.rate_limit), *context.clock);
+    let overrides = ProviderEndpoints::default();
+    let inputs = BuildInputs {
+        run_id: message.run_id.as_ref(),
+        secrets: context.secrets,
+        endpoint: context.endpoint,
+        clock: *context.clock,
+        overrides: &overrides,
+        plugin: None,
+    };
     let mut outcomes = Vec::with_capacity(matching.len());
     for (name, cfg) in matching {
-        let Some((url_ref, secret_ref, payload)) = cfg.webhook_delivery() else {
-            tracing::warn!(channel = %name, "skipping webhook Notification channel: missing url or signing secret");
+        let BuildOutcome::Built(channel) = build_channel(name, cfg, &inputs).await else {
             continue;
         };
-        let Ok(url_parsed_ref) = SecretReference::parse(url_ref) else {
-            tracing::warn!(channel = %name, "skipping webhook Notification channel: invalid url secret reference");
-            continue;
-        };
-        let url_placeholder = format!("{}.{name}.url", NOTIFICATIONS_CHANNELS.name);
-        let url_purpose = Purpose {
-            placeholder: &url_placeholder,
-            domain: None,
-            domains: &[],
-            layer: None,
-            run_id: message.run_id.as_ref(),
-        };
-        let Ok(resolved_url) = context.secrets.resolve(&url_parsed_ref, &url_purpose).await else {
-            tracing::warn!(channel = %name, "failed to resolve webhook channel URL secret");
-            continue;
-        };
-        let Ok(url) = Url::parse(resolved_url.expose_secret()) else {
-            tracing::warn!(channel = %name, "resolved webhook channel URL is invalid");
-            continue;
-        };
-        let Ok(secret_parsed_ref) = SecretReference::parse(secret_ref) else {
-            tracing::warn!(channel = %name, "skipping webhook Notification channel: invalid signing secret reference");
-            continue;
-        };
-        let secret_placeholder = format!("{}.{name}.webhook.secret", NOTIFICATIONS_CHANNELS.name);
-        let secret_purpose = Purpose {
-            placeholder: &secret_placeholder,
-            domain: None,
-            domains: &[],
-            layer: None,
-            run_id: message.run_id.as_ref(),
-        };
-        let Ok(resolved_secret) = context
-            .secrets
-            .resolve(&secret_parsed_ref, &secret_purpose)
-            .await
-        else {
-            tracing::warn!(channel = %name, "failed to resolve webhook channel signing secret");
-            continue;
-        };
-        let Ok(signing_key) = SigningKey::from_secret(&resolved_secret) else {
-            tracing::warn!(channel = %name, "webhook channel signing secret is invalid");
-            continue;
-        };
-        let Ok(signer) = Signer::new(vec![signing_key], None) else {
-            tracing::warn!(channel = %name, "failed to build webhook channel signer");
-            continue;
-        };
-        let Ok(channel) = Webhook::new(
-            name.clone(),
-            url,
-            signer,
-            payload,
-            context.endpoint.clone(),
-            *context.clock,
-        ) else {
-            tracing::warn!(channel = %name, "failed to construct webhook Notification channel");
-            continue;
-        };
-        let entry = driver.deliver(&channel, message).await?;
+        let entry = channel.deliver_now(&driver, message).await?;
         outcomes.push((name.clone(), entry));
     }
     Ok(outcomes)

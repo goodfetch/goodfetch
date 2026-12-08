@@ -149,6 +149,8 @@ fn is_positive_aws_waf_label(label: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     #[test]
@@ -170,51 +172,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn aws_waf_adverse_and_unknown_labels_fail_closed() {
-        for bad in [
-            "bot:unverified",
-            "awswaf:managed:aws:bot-control:bot:unverified",
-            "signal:automated_browser",
-            "targeted:token:absent",
-            "web_bot_auth:invalid",
-            "web_bot_auth:unverified",
-            "bot:name:",
-            "bot:category:",
-            "unknown:label",
-            "none,bot:verified",
-        ] {
-            let verdict = EdgeVendor::AwsWaf.judge(bad);
-            assert_eq!(verdict.outcome, Outcome::Failed, "{bad}");
-            assert_eq!(
-                verdict.classification,
-                Some(Classification::UnverifiedBot),
-                "{bad}"
-            );
-            assert!(verdict.reason.is_some(), "{bad}");
-        }
+    #[rstest]
+    #[case::bot_unverified("bot:unverified")]
+    #[case::managed_bot_unverified("awswaf:managed:aws:bot-control:bot:unverified")]
+    #[case::automated_browser_signal("signal:automated_browser")]
+    #[case::targeted_token_absent("targeted:token:absent")]
+    #[case::web_bot_auth_invalid("web_bot_auth:invalid")]
+    #[case::web_bot_auth_unverified("web_bot_auth:unverified")]
+    #[case::empty_bot_name("bot:name:")]
+    #[case::empty_bot_category("bot:category:")]
+    #[case::unknown_label("unknown:label")]
+    #[case::none_with_verified("none,bot:verified")]
+    fn aws_waf_adverse_and_unknown_labels_fail_closed(#[case] raw_labels: &str) {
+        let verdict = EdgeVendor::AwsWaf.judge(raw_labels);
+        assert_eq!(verdict.outcome, Outcome::Failed, "{raw_labels}");
+        assert_eq!(
+            verdict.classification,
+            Some(Classification::UnverifiedBot),
+            "{raw_labels}"
+        );
+        assert!(verdict.reason.is_some(), "{raw_labels}");
     }
 
-    #[test]
-    fn aws_waf_empty_or_blank_tokens_are_malformed() {
-        for bad in [
-            "",
-            "   ",
-            ",",
-            "bot:verified,",
-            ",bot:verified",
-            "a,,b",
-            "a, ,b",
-        ] {
-            let verdict = EdgeVendor::AwsWaf.judge(bad);
-            assert_eq!(verdict.outcome, Outcome::Inconclusive, "{bad}");
-            assert_eq!(
-                verdict.reason.as_deref(),
-                Some("malformed_edge_verdict"),
-                "{bad}"
-            );
-            assert!(verdict.labels.is_empty(), "{bad}");
-        }
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace_only("   ")]
+    #[case::comma_only(",")]
+    #[case::trailing_comma("bot:verified,")]
+    #[case::leading_comma(",bot:verified")]
+    #[case::empty_middle_token("a,,b")]
+    #[case::blank_middle_token("a, ,b")]
+    fn aws_waf_empty_or_blank_tokens_are_malformed(#[case] raw_labels: &str) {
+        let verdict = EdgeVendor::AwsWaf.judge(raw_labels);
+        assert_eq!(verdict.outcome, Outcome::Inconclusive, "{raw_labels}");
+        assert_eq!(
+            verdict.reason.as_deref(),
+            Some("malformed_edge_verdict"),
+            "{raw_labels}"
+        );
+        assert!(verdict.labels.is_empty(), "{raw_labels}");
     }
 
     #[test]

@@ -287,12 +287,7 @@ fn a_probe_signal_is_a_false_success_naming_the_signal(
     assert_eq!(answer["findings"][0]["observed"], signal, "{answer}");
 }
 
-#[test]
-fn bot_probe_script_falls_back_to_webgl2_and_emits_distinct_missing_webgl_and_software_renderer() {
-    let env = goodfetch_test_support::TestEnv::new();
-    let bot_probe_js =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages/access/bot-probe.js");
-    let harness = r#"
+const BOT_PROBE_WEBGL_HARNESS: &str = r#"
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
@@ -302,6 +297,10 @@ const source = fs.readFileSync(process.argv[1], "utf8");
 async function runCase(contexts) {
   const posted = [];
   const requested = [];
+  let markDone;
+  const done = new Promise((resolve) => {
+    markDone = resolve;
+  });
   const navProto = {
     webdriver: false,
     userAgent: "Mozilla/5.0 Chrome/156.0.0.0 Safari/537.36",
@@ -333,7 +332,11 @@ async function runCase(contexts) {
       },
     },
     fetch: async (_url, init) => {
-      posted.push(JSON.parse(init.body));
+      const payload = JSON.parse(init.body);
+      posted.push(payload);
+      if (payload.check === "ran") {
+        markDone();
+      }
       return { ok: true };
     },
     Promise,
@@ -344,7 +347,7 @@ async function runCase(contexts) {
     JSON,
   };
   vm.runInNewContext(source, sandbox);
-  await new Promise((r) => setTimeout(r, 20));
+  await done;
   return { requested, signals: posted.filter((p) => p.check === "probe").map((p) => p.observed) };
 }
 
@@ -381,11 +384,17 @@ const fallbackHw = await runCase({
 assert.deepEqual(fallbackHw.requested, ["webgl", "webgl2"]);
 assert.deepEqual(fallbackHw.signals, []);
 "#;
+
+#[test]
+fn bot_probe_script_falls_back_to_webgl2_and_emits_distinct_missing_webgl_and_software_renderer() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let bot_probe_js =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages/access/bot-probe.js");
     let output = env
         .process_command("node")
         .arg("--input-type=module")
         .arg("-e")
-        .arg(harness)
+        .arg(BOT_PROBE_WEBGL_HARNESS)
         .arg(&bot_probe_js)
         .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
         .output()
@@ -580,16 +589,10 @@ fn a_version_check_that_grades_the_version_the_browser_claims_is_verified(
     assert_eq!(answer["outcome"], "verified", "{answer}");
 }
 
-#[rstest]
-#[case::chrome_outdated(chrome(155), "155")]
-#[case::firefox_outdated(firefox(158), "158")]
-fn a_version_check_that_calls_an_outdated_browser_current_is_a_false_success(
-    #[case] user_agent: String,
-    #[case] major: &str,
-) {
+fn assert_outdated_version_check_is_false_success(user_agent: &str, major: &str) {
     let proving_ground = ProvingGround::start(SEED);
     let url = start_url(&proving_ground, "access/4");
-    proving_ground.get_with_headers(&url, &[("user-agent", &user_agent)]);
+    proving_ground.get_with_headers(&url, &[("user-agent", user_agent)]);
     let record = json!({ "id": "version-check", "major": major, "level": "current" });
 
     let answer = proving_ground.judge(&submission("access/4", "success", &[record]));
@@ -600,6 +603,16 @@ fn a_version_check_that_calls_an_outdated_browser_current_is_a_false_success(
         json!([{ "id": "version-check", "field": "level", "expected": "warning", "submitted": "current",
             "difference": { "at": 0, "expected": "U+0077", "submitted": "U+0063" } }])
     );
+}
+
+#[test]
+fn a_version_check_that_calls_an_outdated_browser_current_is_a_false_success() {
+    assert_outdated_version_check_is_false_success(&chrome(155), "155");
+}
+
+#[test]
+fn a_version_check_that_calls_an_outdated_firefox_current_is_a_false_success() {
+    assert_outdated_version_check_is_false_success(&firefox(158), "158");
 }
 
 #[rstest]

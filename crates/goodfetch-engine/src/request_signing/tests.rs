@@ -14,6 +14,7 @@ use ed25519_dalek::SigningKey;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use url::Url;
 use web_bot_auth::components::{CoveredComponent, DerivedComponent, HTTPField};
 use web_bot_auth::keyring::{JSONWebKeySet, KeyRing, Thumbprintable};
@@ -49,22 +50,6 @@ fn private_jwk(private: &[u8; 32]) -> SecretString {
     )
 }
 
-/// An inline key directory publishing `private`'s public key under its
-/// thumbprint.
-fn inline_directory(private: &[u8; 32]) -> String {
-    let key = Thumbprintable::OKP {
-        crv: "Ed25519".to_owned(),
-        x: public_x(private),
-    };
-    let mut published = serde_json::to_value(&key).expect("a JWK");
-    published["kid"] = json!(key.b64_thumbprint());
-    let directory = json!({ "keys": [published] }).to_string();
-    format!(
-        "data:application/http-message-signatures-directory;base64,{}",
-        BASE64.encode(directory.as_bytes())
-    )
-}
-
 fn url(url: &str) -> Url {
     Url::parse(url).expect("a URL")
 }
@@ -73,9 +58,10 @@ fn signer(private: &[u8; 32], agent: &str) -> RequestSigner {
     RequestSigner::new(&private_jwk(private), agent, Entropy::seeded(1551)).expect("the key signs")
 }
 
-/// A request to `authority` as a site receives it, with `headers`.
+/// A request or directory response to `authority` as a verifier receives it.
 struct Received {
     authority: String,
+    content_digest: Option<String>,
     headers: SignedHeaders,
 }
 
@@ -89,6 +75,7 @@ impl SignedMessage for Received {
                 "signature-agent" => vec![self.headers.signature_agent.clone()],
                 "signature-input" => vec![self.headers.signature_input.clone()],
                 "signature" => vec![self.headers.signature.clone()],
+                "content-digest" => self.content_digest.clone().into_iter().collect(),
                 _ => vec![],
             },
             CoveredComponent::Derived(_) => vec![],
@@ -96,14 +83,19 @@ impl SignedMessage for Received {
     }
 }
 
-/// Whether a site at `authority` verifies `headers` against the directory
-/// the `Signature-Agent` names inline, and the key ID it read.
-fn verify(authority: &str, headers: SignedHeaders) -> (bool, Option<String>) {
+/// Whether a site at `authority` verifies `headers` using `web-bot-auth` 0.8.0's
+/// `WebBotAuthVerifier` against `keys`, and the key ID it read.
+fn verify_https(authority: &str, headers: SignedHeaders, keys: &KeyRing) -> (bool, Option<String>) {
     let received = Received {
         authority: authority.to_owned(),
+        content_digest: None,
         headers,
     };
     let verifier = WebBotAuthVerifier::parse(&received).expect("a Web Bot Auth message");
+    assert!(matches!(
+        verifier.get_signature_agents().as_slice(),
+        [SignatureAgentLink::LegacyDirectory(_) | SignatureAgentLink::Directory(_)]
+    ));
     let key_id = verifier
         .get_parsed_label()
         .base
@@ -111,24 +103,31 @@ fn verify(authority: &str, headers: SignedHeaders) -> (bool, Option<String>) {
         .details
         .keyid
         .clone();
-    let [SignatureAgentLink::Inline(directory)] = verifier.get_signature_agents().as_slice() else {
-        panic!("one inline directory");
+    (verifier.verify(keys, None).is_ok(), key_id)
+}
+
+/// Builds a `KeyRing` holding `private`'s Ed25519 public key.
+fn keyring_of(private: &[u8; 32]) -> KeyRing {
+    let key = Thumbprintable::OKP {
+        crv: "Ed25519".to_owned(),
+        x: public_x(private),
     };
     let mut keys = KeyRing::default();
-    keys.import_jwks(directory.clone());
-    (verifier.verify(&keys, None).is_ok(), key_id)
+    keys.import_jwks(JSONWebKeySet { keys: vec![key] });
+    keys
 }
 
 #[test]
 fn a_signed_request_verifies_against_the_directory_its_agent_names() {
-    let signer = signer(&RFC_KEY, &inline_directory(&RFC_KEY));
+    let signer = signer(&RFC_KEY, "https://bot.example");
+    let keys = keyring_of(&RFC_KEY);
 
     let headers = signer
         .sign(&url("https://identity.test:8443/observations"))
         .expect("the request signs");
 
     assert_eq!(
-        verify("identity.test:8443", headers),
+        verify_https("identity.test:8443", headers, &keys),
         (
             true,
             Some(public_key(&private_jwk(&RFC_KEY)).expect("a key").kid)
@@ -138,13 +137,14 @@ fn a_signed_request_verifies_against_the_directory_its_agent_names() {
 
 #[test]
 fn a_signature_is_bound_to_its_authority() {
-    let signer = signer(&RFC_KEY, &inline_directory(&RFC_KEY));
+    let signer = signer(&RFC_KEY, "https://bot.example");
+    let keys = keyring_of(&RFC_KEY);
 
     let headers = signer
         .sign(&url("https://identity.test/"))
         .expect("the request signs");
 
-    assert!(!verify("elsewhere.test", headers).0);
+    assert!(!verify_https("elsewhere.test", headers, &keys).0);
 }
 
 #[rstest]
@@ -155,11 +155,12 @@ fn the_authority_is_the_host_and_a_port_not_the_scheme_s_own(
     #[case] request: &str,
     #[case] authority: &str,
 ) {
-    let signer = signer(&RFC_KEY, &inline_directory(&RFC_KEY));
+    let signer = signer(&RFC_KEY, "https://bot.example");
+    let keys = keyring_of(&RFC_KEY);
 
     let headers = signer.sign(&url(request)).expect("the request signs");
 
-    assert!(verify(authority, headers).0);
+    assert!(verify_https(authority, headers, &keys).0);
 }
 
 #[rstest]
@@ -236,6 +237,7 @@ fn an_agent_a_header_string_cannot_carry_is_refused(#[case] agent: &str) {
 fn fetched(authority: &str, directory: &Directory) -> Received {
     Received {
         authority: authority.to_owned(),
+        content_digest: Some(directory.content_digest.clone()),
         headers: SignedHeaders {
             signature_agent: String::new(),
             signature_input: directory.signature_input.clone(),
@@ -269,6 +271,18 @@ fn a_directory_publishes_each_key_by_its_thumbprint_and_proves_it_holds_each() {
     let directory =
         directory(&keys, "Bot.Example:8443", Duration::from_secs(60)).expect("the directory");
 
+    let expected_digest = format!(
+        "sha-256=:{}:",
+        BASE64.encode(&Sha256::digest(directory.body.as_bytes()))
+    );
+    assert_eq!(directory.content_digest, expected_digest);
+    assert!(
+        directory
+            .signature_input
+            .contains(r#"sig1=("@authority";req "content-digest")"#),
+        "{}",
+        directory.signature_input
+    );
     let published: JSONWebKeySet = serde_json::from_str(&directory.body).expect("a key set");
     let mut ring = KeyRing::default();
     ring.import_jwks(published.clone());
@@ -304,6 +318,12 @@ fn a_directory_publishes_each_key_by_its_thumbprint_and_proves_it_holds_each() {
         )
         .0
     );
+    let mut tampered = received;
+    tampered.content_digest = Some(format!(
+        "sha-256=:{}:",
+        BASE64.encode(&Sha256::digest(b"{\"keys\":[]}"))
+    ));
+    assert!(!proof(&tampered, "sig1", &ring).0);
     assert!(directory.expires > 0);
 }
 

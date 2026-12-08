@@ -20,10 +20,11 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use data_encoding::BASE64URL_NOPAD;
+use data_encoding::{BASE64, BASE64URL_NOPAD};
 use ed25519_dalek::SigningKey;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use web_bot_auth::components::{
     CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParametersSet,
 };
@@ -122,8 +123,10 @@ fn field(name: &str, value: &str) -> (CoveredComponent, String) {
 
 /// Serves a key directory on loopback for the rest of the test: `published`
 /// keys, each named `kid` by its thumbprint (or `wrong-kid`), each proving
-/// possession by signing the response. Its origin.
-fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
+/// possession by signing the response (`@authority;req` and `content-digest`).
+/// When `tamper_body` is true, appends trailing whitespace to the served body
+/// after signing to prove body tampering fails verification.
+fn serve_directory(published: &[[u8; 32]], thumbprint_kids: bool, tamper_body: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a directory port");
     let origin = format!("http://{}", listener.local_addr().expect("a bound address"));
     let host = origin.trim_start_matches("http://").to_owned();
@@ -140,7 +143,11 @@ fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
             value
         })
         .collect();
-    let body = json!({ "keys": keys }).to_string();
+    let signed_body = json!({ "keys": keys }).to_string();
+    let digest = format!(
+        "sha-256=:{}:",
+        BASE64.encode(&Sha256::digest(signed_body.as_bytes()))
+    );
     let mut inputs = Vec::new();
     let mut signatures = Vec::new();
     for (index, key) in published.iter().enumerate() {
@@ -149,16 +156,21 @@ fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
             key,
             "http-message-signatures-directory",
             label,
-            IndexMap::from([authority(&host, true)]),
+            IndexMap::from([authority(&host, true), field("content-digest", &digest)]),
         );
         inputs.push(input);
         signatures.push(signature);
     }
+    let served_body = if tamper_body {
+        format!("{signed_body} ")
+    } else {
+        signed_body
+    };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/http-message-signatures-directory+json\r\nSignature-Input: {}\r\nSignature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/http-message-signatures-directory+json\r\nContent-Digest: {digest}\r\nSignature-Input: {}\r\nSignature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served_body}",
         inputs.join(", "),
         signatures.join(", "),
-        body.len()
+        served_body.len()
     );
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -169,6 +181,10 @@ fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
         }
     });
     origin
+}
+
+fn directory(published: &[[u8; 32]], thumbprint_kids: bool) -> String {
+    serve_directory(published, thumbprint_kids, false)
 }
 
 /// The headers of a request to `host`'s `path` signed by `key` for
@@ -306,6 +322,29 @@ fn a_directory_whose_key_ids_are_not_their_thumbprints_is_refused() {
         check["error"]
             .as_str()
             .is_some_and(|error| error.contains("thumbprint")),
+        "{check}"
+    );
+}
+
+#[test]
+fn a_directory_whose_body_was_altered_after_signing_is_refused() {
+    let proving_ground = ProvingGround::start(SEED);
+    let origin = serve_directory(&[RFC_KEY], true, true);
+    let host = task_host(&proving_ground, "identity/1");
+    let own = format!("{host}:{}", proving_ground.port());
+
+    let check = checked(
+        &proving_ground,
+        &host,
+        "/catalog/1",
+        &signed_headers(&RFC_KEY, &origin, &own),
+    );
+
+    assert_eq!(check["verified"], false, "{check}");
+    assert!(
+        check["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Content-Digest")),
         "{check}"
     );
 }

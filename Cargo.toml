@@ -371,7 +371,7 @@ russh-sftp = { version = "4.0.0", default-features = false }
 suppaftp = { version = "13.0.0", default-features = false, features = ["rustls-ring"] }
 # The Proving ground's identity site verifies Web Bot Auth signatures with
 # Cloudflare's own verifier, as the lab's did with its npm package (#162).
-web-bot-auth = { version = "0.7.0", default-features = false }
+web-bot-auth = { version = "0.8.0", default-features = false }
 # An identified Session signs each request it sends, and the identity
 # site's tests sign as an agent would: web-bot-auth's signer takes its
 # covered components as an `IndexMap` and its keys as Ed25519.

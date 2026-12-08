@@ -37426,6 +37426,11 @@
           "description": "The response's body, the JSON key set, byte for byte.",
           "type": "string"
         },
+        "content_digest": {
+          "arrived_in": "0.1",
+          "description": "The response's RFC 9530 `Content-Digest` field (`sha-256=:<base64>:`)\nover `body`.",
+          "type": "string"
+        },
         "content_type": {
           "arrived_in": "0.1",
           "description": "The response's `Content-Type`.",
@@ -37464,6 +37469,7 @@
         "path",
         "content_type",
         "body",
+        "content_digest",
         "signature_input",
         "signature",
         "key_ids",

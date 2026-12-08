@@ -20,15 +20,15 @@
 
 use std::time::Duration;
 
+use data_encoding::BASE64;
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use web_bot_auth::SignatureAgentLink;
-use web_bot_auth::WebBotAuthVerifier;
 use web_bot_auth::components::{
     CoveredComponent, DerivedComponent, HTTPField, HTTPFieldParameters,
 };
-use web_bot_auth::keyring::{JSONWebKeySet, KeyRing, Thumbprintable};
+use web_bot_auth::keyring::{Algorithm, JSONWebKeySet, KeyRing, Thumbprintable};
 use web_bot_auth::message_signatures::{MessageVerifier, SignedMessage};
 
 use crate::observation::Verification;
@@ -96,10 +96,24 @@ pub(crate) async fn check(
         target,
         headers,
     };
-    let verifier = WebBotAuthVerifier::parse(&message).map_err(|error| error.to_string())?;
-    let parsed = verifier.get_parsed_label();
+    let agent_headers: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("signature-agent"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let verifier = parse_request_verifier(&message, !agent_headers.is_empty())?;
+    let parsed = &verifier.parsed;
     let details = &parsed.base.parameters.details;
-    if details.possibly_insecure(|_| false).is_expired != Some(false) {
+    if parsed.base.parameters.raw.get("alg").is_some()
+        && details.algorithm == Some(Algorithm::HmacSha256)
+    {
+        return Err("shared HMAC signatures are not allowed for Web Bot Auth".to_owned());
+    }
+    let advisory = details.possibly_insecure(|_| false);
+    if advisory.is_created_in_future != Some(false) {
+        return Err("the signature is created in the future or has no created time".to_owned());
+    }
+    if advisory.is_expired != Some(false) {
         return Err("the signature has expired or has no expiry".to_owned());
     }
     let key_id = details
@@ -115,21 +129,15 @@ pub(crate) async fn check(
             CoveredComponent::Derived(_) => None,
         })
         .collect();
+    let covered_agent_key = covered_signature_agent_key(&parsed.base);
     let replay_token = details.nonce.clone().unwrap_or_else(|| {
         headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("signature"))
             .map_or_else(|| format!("{key_id}:{target}"), |(_, value)| value.clone())
     });
-    let keys = match verifier.get_signature_agents().first() {
-        Some(SignatureAgentLink::Inline(keys)) => keys.clone(),
-        Some(SignatureAgentLink::External(url)) => {
-            tokio::time::timeout(FETCH_TIMEOUT, directory(url))
-                .await
-                .map_err(|_| "the key directory did not answer in time".to_owned())??
-        }
-        None => return Err("no Signature-Agent names a key directory".to_owned()),
-    };
+    let agent_uri = parse_signature_agent(&agent_headers, covered_agent_key)?;
+    let keys = resolve_agent_keys(&agent_uri).await?;
     let mut keyring = KeyRing::default();
     keyring.import_jwks(keys);
     verifier
@@ -140,6 +148,200 @@ pub(crate) async fn check(
         replay_token,
         covered_headers,
     })
+}
+
+fn parse_request_verifier(
+    message: &Incoming<'_>,
+    has_signature_agent: bool,
+) -> Result<MessageVerifier, String> {
+    MessageVerifier::parse(message, |(_, innerlist)| {
+        innerlist.params.contains_key("keyid")
+            && innerlist.params.contains_key("tag")
+            && innerlist.params.contains_key("expires")
+            && innerlist.params.contains_key("created")
+            && innerlist
+                .params
+                .get("tag")
+                .and_then(|tag| tag.as_string())
+                .is_some_and(|tag| tag.as_str() == "web-bot-auth")
+            && innerlist.items.iter().any(|item| {
+                item.params.is_empty()
+                    && item
+                        .bare_item
+                        .as_string()
+                        .is_some_and(|name| matches!(name.as_str(), "@authority" | "@target-uri"))
+            })
+            && (!has_signature_agent
+                || innerlist.items.iter().any(|item| {
+                    item.bare_item
+                        .as_string()
+                        .is_some_and(|name| name.as_str() == "signature-agent")
+                        && item.params.iter().all(|(key, value)| {
+                            key.as_str() == "key" && value.as_string().is_some()
+                        })
+                }))
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn covered_signature_agent_key(
+    base: &web_bot_auth::message_signatures::SignatureBase,
+) -> Option<&str> {
+    base.components.keys().find_map(|component| {
+        if let CoveredComponent::HTTP(HTTPField { name, parameters }) = component
+            && name == "signature-agent"
+        {
+            parameters.0.iter().find_map(|parameter| match parameter {
+                HTTPFieldParameters::Key(key) => Some(key.as_str()),
+                _ => None,
+            })
+        } else {
+            None
+        }
+    })
+}
+
+async fn resolve_agent_keys(agent_uri: &str) -> Result<JSONWebKeySet, String> {
+    if let Some(encoded) = agent_uri
+        .strip_prefix("data:application/http-message-signatures-directory;base64,")
+        .or_else(|| {
+            agent_uri
+                .strip_prefix("data:application/http-message-signatures-directory+json;base64,")
+        })
+    {
+        let decoded = BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|_| "the inline key directory is not valid base64".to_owned())?;
+        serde_json::from_slice::<JSONWebKeySet>(&decoded)
+            .map_err(|_| "the inline key directory is not a key set".to_owned())
+    } else {
+        tokio::time::timeout(FETCH_TIMEOUT, directory(agent_uri))
+            .await
+            .map_err(|_| "the key directory did not answer in time".to_owned())?
+    }
+}
+
+/// Parses `Signature-Agent` headers in either RFC 9651 `sf-string` (`cloudflare`)
+/// or `sf-dictionary` (`ietf_01`) form, enforcing that the covered component's
+/// `;key` parameter matches the wire representation.
+fn parse_signature_agent(headers: &[&str], covered_key: Option<&str>) -> Result<String, String> {
+    if headers.is_empty() {
+        return Err("no Signature-Agent names a key directory".to_owned());
+    }
+    let all_sf_strings = headers
+        .iter()
+        .all(|header| header.trim_start().starts_with('"'));
+    if all_sf_strings {
+        if covered_key.is_some() {
+            return Err(
+                "sf-string Signature-Agent must not be covered with a ;key parameter".to_owned(),
+            );
+        }
+        let first = headers[0].trim();
+        return parse_sf_string(first)
+            .ok_or_else(|| "Signature-Agent sf-string is malformed".to_owned());
+    }
+    let Some(expected_key) = covered_key else {
+        return Err(
+            "sf-dictionary Signature-Agent must be covered with a ;key parameter".to_owned(),
+        );
+    };
+    let mut matched: Option<String> = None;
+    for header in headers {
+        for member in split_dictionary_members(header) {
+            let member = member.trim();
+            if member.is_empty() {
+                continue;
+            }
+            let Some((key, rest)) = member.split_once('=') else {
+                return Err("Signature-Agent sf-dictionary member is malformed".to_owned());
+            };
+            if key.trim() == expected_key {
+                let value_part = strip_sf_item_parameters(rest.trim())
+                    .ok_or_else(|| "Signature-Agent dictionary value is malformed".to_owned())?;
+                let uri = parse_sf_string(value_part).ok_or_else(|| {
+                    "Signature-Agent dictionary value must be an sf-string".to_owned()
+                })?;
+                matched = Some(uri);
+            }
+        }
+    }
+    matched.ok_or_else(|| {
+        format!("Signature-Agent sf-dictionary has no member for key `{expected_key}`")
+    })
+}
+
+/// Splits an RFC 9651 dictionary header into top-level comma-separated members,
+/// respecting double-quoted strings and backslash escapes.
+fn split_dictionary_members(header: &str) -> Vec<&str> {
+    let mut members = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, byte) in header.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+        } else if byte == b'"' {
+            in_quotes = true;
+        } else if byte == b',' {
+            members.push(&header[start..index]);
+            start = index + 1;
+        }
+    }
+    members.push(&header[start..]);
+    members
+}
+
+/// Returns the leading double-quoted RFC 9651 string slice of an item, ignoring
+/// any trailing `;param` suffixes after the closing quote.
+fn strip_sf_item_parameters(item: &str) -> Option<&str> {
+    let bytes = item.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            let rest = item[index + 1..].trim_start();
+            if rest.is_empty() || rest.starts_with(';') {
+                return Some(&item[..=index]);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Parses an RFC 9651 double-quoted string (`"..."`) into its unescaped text.
+fn parse_sf_string(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(character) = chars.next() {
+        if character == '\\' {
+            let next = chars.next()?;
+            if matches!(next, '"' | '\\') {
+                out.push(next);
+            } else {
+                return None;
+            }
+        } else if character == '"' || !matches!(character, ' '..='~') {
+            return None;
+        } else {
+            out.push(character);
+        }
+    }
+    Some(out)
 }
 
 /// The keys of the directory at `url`, each proven by the directory's own
@@ -171,6 +373,7 @@ async fn directory(url: &str) -> Result<JSONWebKeySet, String> {
     {
         return Err("the key directory is not served as a directory".to_owned());
     }
+    verify_content_digest(&response)?;
     let named: Named = serde_json::from_slice(&response.body)
         .map_err(|_| "the key directory is not a key set".to_owned())?;
     let keys: JSONWebKeySet = serde_json::from_slice(&response.body)
@@ -196,6 +399,31 @@ async fn directory(url: &str) -> Result<JSONWebKeySet, String> {
         ));
     }
     Ok(keys)
+}
+
+/// Checks that `response` carries an RFC 9530 `Content-Digest` header whose
+/// `sha-256` member matches `response.body`.
+fn verify_content_digest(response: &Response) -> Result<(), String> {
+    let Some(header) = response.header("content-digest") else {
+        return Err("the key directory is missing Content-Digest".to_owned());
+    };
+    let expected = format!(
+        "sha-256=:{}:",
+        BASE64.encode(&Sha256::digest(&response.body))
+    );
+    let mut matched = false;
+    for member in header.split(',') {
+        let member = member.trim();
+        let value = member.split(';').next().unwrap_or_default().trim();
+        if value == expected {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        return Err("the key directory Content-Digest does not match the body".to_owned());
+    }
+    Ok(())
 }
 
 /// The IDs of the keys whose signature of the directory response verifies.
@@ -226,6 +454,23 @@ fn prove(response: &Response, authority: &str, keyring: &KeyRing) -> Vec<String>
                         .is_some_and(|tag| tag.as_str() == "http-message-signatures-directory")
             })
             .ok()?;
+            let components = &verifier.parsed.base.components;
+            let covers_authority_req = components.keys().any(|component| {
+                matches!(
+                    component,
+                    CoveredComponent::Derived(DerivedComponent::Authority { req: true })
+                )
+            });
+            let covers_content_digest = components.keys().any(|component| {
+                matches!(
+                    component,
+                    CoveredComponent::HTTP(HTTPField { name, parameters })
+                        if name == "content-digest" && parameters.0.is_empty()
+                )
+            });
+            if !covers_authority_req || !covers_content_digest {
+                return None;
+            }
             let key = verifier.parsed.base.parameters.details.keyid.clone()?;
             verifier.verify(keyring, None).ok().map(|_| key)
         })
@@ -341,16 +586,19 @@ fn field_values(headers: &[(String, String)], field: &HTTPField) -> Vec<String> 
         });
     match key {
         None => values.collect(),
-        Some(key) => values
-            .flat_map(|value| {
-                value
-                    .split(',')
-                    .filter_map(|member| member.trim().split_once('='))
-                    .filter(|(name, _)| *name == key)
-                    .map(|(_, value)| value.to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .collect(),
+        Some(key) => {
+            let mut last = None;
+            for value in values {
+                for member in split_dictionary_members(&value) {
+                    if let Some((name, member_value)) = member.trim().split_once('=')
+                        && name.trim() == key
+                    {
+                        last = Some(member_value.trim().to_owned());
+                    }
+                }
+            }
+            last.into_iter().collect()
+        }
     }
 }
 
@@ -404,7 +652,7 @@ impl SignedMessage for Directory<'_> {
     fn lookup_component(&self, name: &CoveredComponent) -> Vec<String> {
         match name {
             CoveredComponent::HTTP(field) => field_values(&self.response.headers, field),
-            CoveredComponent::Derived(DerivedComponent::Authority { .. }) => {
+            CoveredComponent::Derived(DerivedComponent::Authority { req: true }) => {
                 vec![self.authority.to_ascii_lowercase()]
             }
             CoveredComponent::Derived(DerivedComponent::Status { .. }) => {

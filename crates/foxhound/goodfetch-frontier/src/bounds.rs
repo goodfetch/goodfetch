@@ -140,6 +140,16 @@ impl Default for Bounds {
     }
 }
 
+/// A compiled path budget: its compiled URL pattern, its precomputed SQLite
+/// storage key, and its `max_requests` cap (built once on [`Invariants`] so
+/// Shared path `F3` performs zero per-URL key serialization).
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledBudget {
+    pub(crate) pattern: UrlPattern,
+    pub(crate) storage_key: String,
+    pub(crate) max_requests: u64,
+}
+
 impl Bounds {
     /// The bounds `settings` hold.
     pub fn of_settings(settings: &Resolved) -> Self {
@@ -168,17 +178,22 @@ impl Bounds {
         Ok(())
     }
 
-    /// Compiles each path budget's pattern in order, paired with its budget.
+    /// Compiles each path budget's pattern in order, paired with its
+    /// precomputed SQLite storage key and cap.
     ///
     /// # Errors
     ///
     /// The first pattern the matcher cannot read.
-    pub(crate) fn compile_path_budgets(
-        &self,
-    ) -> Result<Vec<(UrlPattern, PathBudget)>, UnsupportedPattern> {
+    pub(crate) fn compile_path_budgets(&self) -> Result<Vec<CompiledBudget>, UnsupportedPattern> {
         self.path_budgets
             .iter()
-            .map(|budget| Ok((compile_pattern(&budget.pattern)?, budget.clone())))
+            .map(|budget| {
+                Ok(CompiledBudget {
+                    pattern: compile_pattern(&budget.pattern)?,
+                    storage_key: budget.pattern.storage_key(),
+                    max_requests: budget.max_requests,
+                })
+            })
             .collect()
     }
 
@@ -288,7 +303,7 @@ impl Bounds {
         &self,
         url: &Url,
         depth: u64,
-        budget: Option<&PathBudget>,
+        budget: Option<&CompiledBudget>,
         so_far: &mut SoFar<'_, '_>,
     ) -> rusqlite::Result<Option<NotAddedReason>> {
         Ok(self
@@ -304,7 +319,7 @@ impl Bounds {
     pub(crate) fn past(
         &self,
         depth: u64,
-        budget: Option<&PathBudget>,
+        budget: Option<&CompiledBudget>,
         so_far: &mut SoFar<'_, '_>,
     ) -> rusqlite::Result<Option<NotAddedReason>> {
         if self.max_depth.is_some_and(|max| depth > max) {
@@ -316,7 +331,7 @@ impl Bounds {
             return Ok(Some(NotAddedReason::MaxRequests));
         }
         if let Some(budget) = budget
-            && so_far.reached(budget.max_requests, Some(&budget.pattern.storage_key()))?
+            && so_far.reached(budget.max_requests, Some(&budget.storage_key))?
         {
             return Ok(Some(NotAddedReason::PathBudget));
         }
@@ -510,7 +525,7 @@ fn counts(connection: &Connection) -> rusqlite::Result<Counts> {
 /// When the run file cannot be written.
 pub(crate) fn count_admitted(
     connection: &Connection,
-    budget: Option<&PathBudget>,
+    budget: Option<&CompiledBudget>,
 ) -> rusqlite::Result<()> {
     connection
         .prepare_cached(
@@ -524,7 +539,7 @@ pub(crate) fn count_admitted(
                 "INSERT INTO bounds_path_counts (pattern, admitted, refused) VALUES (?1, 1, 0)
                  ON CONFLICT (pattern) DO UPDATE SET admitted = admitted + 1",
             )?
-            .execute([budget.pattern.storage_key()])?;
+            .execute([budget.storage_key.as_str()])?;
     }
     Ok(())
 }
@@ -538,7 +553,7 @@ pub(crate) fn count_admitted(
 pub(crate) fn count_refused(
     connection: &Connection,
     reason: &NotAddedReason,
-    budget: Option<&PathBudget>,
+    budget: Option<&CompiledBudget>,
 ) -> rusqlite::Result<()> {
     if *reason == NotAddedReason::PathBudget
         && let Some(budget) = budget
@@ -548,7 +563,7 @@ pub(crate) fn count_refused(
                 "INSERT INTO bounds_path_counts (pattern, admitted, refused) VALUES (?1, 0, 1)
                  ON CONFLICT (pattern) DO UPDATE SET refused = refused + 1",
             )?
-            .execute([budget.pattern.storage_key()])?;
+            .execute([budget.storage_key.as_str()])?;
         return Ok(());
     }
     let Some(setting) = cut_by(reason) else {

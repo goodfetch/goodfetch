@@ -143,6 +143,26 @@ fn a_refused_pattern_raises_pattern_unsupported() {
 }
 
 /// Covers: error:pattern_unsupported
+#[rstest]
+#[case::named_backreference_python("(?P<x>a)(?P=x)", PatternConstruct::Backreference)]
+#[case::named_backreference_js(r"(?<x>a)\k<x>", PatternConstruct::Backreference)]
+#[case::named_backreference_utf8_name("(?P=é)", PatternConstruct::Backreference)]
+#[case::char_class_containing_named_backref_then_unclosed_group(
+    "[(?P=a](",
+    PatternConstruct::Other
+)]
+#[case::unclosed_char_class_containing_named_backref("[(?P=", PatternConstruct::Other)]
+#[case::escaped_named_backref_then_unclosed_group(r"\(?P=a(", PatternConstruct::Other)]
+#[case::utf8_unclosed_group("a(é", PatternConstruct::Other)]
+fn refused_regex_construct_classification_handles_classes_and_utf8(
+    #[case] pattern: &str,
+    #[case] expected: PatternConstruct,
+) {
+    let refused = UrlPattern::regex(pattern).unwrap_err();
+    assert_eq!(refused.construct(), expected);
+}
+
+/// Covers: error:pattern_unsupported
 #[test]
 fn cached_regex_compiles_once_and_reuses_the_engine_cache() {
     let work = goodfetch_counted_work::CountedWork::default();
@@ -166,6 +186,18 @@ fn cached_regex_compiles_once_and_reuses_the_engine_cache() {
 #[case::nested_class(r"^[[^0-9]a]+$", "aé", true)]
 #[case::empty_class_equiv(r"[a&&b]", "a", false)]
 #[case::dotall_any(r"(?s:.)", "\n", true)]
+#[case::triple_hyphen(r"^[\--\-]$", "-", true)]
+#[case::triple_ampersand(r"^[a\&\&\&b]$", "&", true)]
+#[case::triple_tilde(r"^[a\~\~\~b]$", "~", true)]
+#[case::range_ending_in_hyphen_matches_dollar(r"^[!-\-z]$", "$", true)]
+#[case::range_ending_in_hyphen_rejects_a(r"^[!-\-z]$", "a", false)]
+#[case::range_starting_at_hyphen(r"^[\--0]$", "/", true)]
+#[case::shorthand_after_hyphen_rejects_dollar(r"^[!\-0-9]$", "$", false)]
+#[case::shorthand_after_hyphen_matches_digit(r"^[!\-0-9]$", "5", true)]
+#[case::verbose_class_space_and_hash("(?x:^[a\\x20\\#b]$\n)", "#", true)]
+#[case::verbose_escaped_space("(?x:^a\\x20b$\n)", "a b", true)]
+#[case::verbose_escaped_space_rejects_joined("(?x:^a\\x20b$\n)", "ab", false)]
+#[case::unicode_surrogate_combined(r"(?u:^\x{1F600}$)", "\u{1F600}", true)]
 fn translated_regex_constructs_compile_and_match_in_engine(
     #[case] source: &str,
     #[case] input: &str,

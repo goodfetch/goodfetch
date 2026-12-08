@@ -557,12 +557,24 @@ impl LinkPattern {
 
     /// Canonical key for storing and counting this pattern in SQLite tables
     /// (`bounds_path_budgets`, `bounds_path_counts`): plain glob text for
-    /// globs (preserving compatibility with existing run files) and compact
-    /// JSON `{"kind":"regex","pattern":"..."}` for regular expressions.
+    /// ordinary globs (preserving bit-for-bit compatibility with existing run
+    /// files), compact JSON `{"kind":"glob","pattern":"..."}` when a glob's
+    /// raw text parses as a [`UrlMatcher`] (preventing collision with regex
+    /// keys and corruption on read-back), and compact JSON
+    /// `{"kind":"regex","pattern":"..."}` for regular expressions.
     #[must_use]
     pub fn storage_key(&self) -> String {
         match self {
-            Self::Glob(pattern) | Self::Matcher(UrlMatcher::Glob { pattern }) => pattern.clone(),
+            Self::Glob(pattern) | Self::Matcher(UrlMatcher::Glob { pattern }) => {
+                if pattern.starts_with('{') && serde_json::from_str::<UrlMatcher>(pattern).is_ok() {
+                    serde_json::to_string(&UrlMatcher::Glob {
+                        pattern: pattern.clone(),
+                    })
+                    .expect("invariant: a URL matcher encodes as JSON")
+                } else {
+                    pattern.clone()
+                }
+            }
             Self::Matcher(matcher @ UrlMatcher::Regex { .. }) => {
                 serde_json::to_string(matcher).expect("invariant: a URL matcher encodes as JSON")
             }
@@ -575,7 +587,10 @@ impl LinkPattern {
         if raw.starts_with('{')
             && let Ok(matcher) = serde_json::from_str::<UrlMatcher>(raw)
         {
-            return Self::Matcher(matcher);
+            return match matcher {
+                UrlMatcher::Glob { pattern } => Self::Glob(pattern),
+                regex @ UrlMatcher::Regex { .. } => Self::Matcher(regex),
+            };
         }
         Self::Glob(raw.to_owned())
     }

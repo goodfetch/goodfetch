@@ -113,6 +113,13 @@ fn link_pattern_storage_key_round_trips_globs_and_regexes() {
     assert_eq!(LinkPattern::from_storage_key(&glob.storage_key()), glob);
     assert_eq!(glob.display_text(), "/shop?*");
 
+    let brace_glob = LinkPattern::glob("{a,b}/shop");
+    assert_eq!(brace_glob.storage_key(), "{a,b}/shop");
+    assert_eq!(
+        LinkPattern::from_storage_key(&brace_glob.storage_key()),
+        brace_glob
+    );
+
     let regex = LinkPattern::regex("^/shop\\?.*");
     assert_eq!(
         regex.storage_key(),
@@ -120,6 +127,31 @@ fn link_pattern_storage_key_round_trips_globs_and_regexes() {
     );
     assert_eq!(LinkPattern::from_storage_key(&regex.storage_key()), regex);
     assert_eq!(regex.display_text(), "regex:^/shop\\?.*");
+
+    let json_shaped_regex_glob = LinkPattern::glob(r#"{"kind":"regex","pattern":"/shop"}"#);
+    let shop_regex = LinkPattern::regex("/shop");
+    assert_ne!(
+        json_shaped_regex_glob.storage_key(),
+        shop_regex.storage_key()
+    );
+    assert_eq!(
+        LinkPattern::from_storage_key(&json_shaped_regex_glob.storage_key()),
+        json_shaped_regex_glob
+    );
+    assert_eq!(
+        LinkPattern::from_storage_key(&json_shaped_regex_glob.storage_key()).display_text(),
+        r#"{"kind":"regex","pattern":"/shop"}"#
+    );
+
+    let json_shaped_glob_glob = LinkPattern::glob(r#"{"kind":"glob","pattern":"/shop"}"#);
+    assert_ne!(
+        json_shaped_glob_glob.storage_key(),
+        LinkPattern::glob("/shop").storage_key()
+    );
+    assert_eq!(
+        LinkPattern::from_storage_key(&json_shaped_glob_glob.storage_key()),
+        json_shaped_glob_glob
+    );
 }
 
 #[test]

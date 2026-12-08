@@ -32,7 +32,7 @@ from goodfetch_collie_client.url_pattern import (
         ),
         pytest.param(
             re.compile(r"[\d\w_-]+", re.ASCII),
-            r"[0-90-9A-Za-z__-]+",
+            r"[0-90-9A-Za-z__\-]+",
             id="ascii_inside_class",
         ),
         pytest.param(
@@ -87,13 +87,88 @@ from goodfetch_collie_client.url_pattern import (
         ),
         pytest.param(
             re.compile(r"[a&&b~~c[e]"),
-            r"[a\&&b\~~c\[e]",
+            r"[a\&\&b\~\~c\[e]",
             id="escapes_rust_class_ops",
         ),
         pytest.param(
             re.compile(r"[--]"),
-            r"[\--]",
+            r"[\-\-]",
             id="escapes_double_hyphen",
+        ),
+        pytest.param(
+            re.compile(r"[---]"),
+            r"[\--\-]",
+            id="escapes_triple_hyphen",
+        ),
+        pytest.param(
+            re.compile(r"[a&&&b]"),
+            r"[a\&\&\&b]",
+            id="escapes_triple_ampersand",
+        ),
+        pytest.param(
+            re.compile(r"[~~~]"),
+            r"[\~\~\~]",
+            id="escapes_triple_tilde",
+        ),
+        pytest.param(
+            re.compile(r"[!--]"),
+            r"[!-\-]",
+            id="preserves_range_ending_in_hyphen",
+        ),
+        pytest.param(
+            re.compile(r"[!--z]"),
+            r"[!-\-z]",
+            id="preserves_range_ending_in_hyphen_before_char",
+        ),
+        pytest.param(
+            re.compile(r"[--0]"),
+            r"[\--0]",
+            id="preserves_range_starting_at_hyphen",
+        ),
+        pytest.param(
+            re.compile(r"/items/\d{,3}"),
+            r"/items/\d{0,3}",
+            id="rewrites_omitted_lower_bound_quantifier",
+        ),
+        pytest.param(
+            re.compile(r"/items/\d{,3}?"),
+            r"/items/\d{0,3}?",
+            id="rewrites_lazy_omitted_lower_bound_quantifier",
+        ),
+        pytest.param(
+            re.compile(r"[ ]", re.VERBOSE),
+            "(?x:[\\x20]\n)",
+            id="verbose_space_in_class",
+        ),
+        pytest.param(
+            re.compile(r"[#?]", re.VERBOSE),
+            "(?x:[\\#?]\n)",
+            id="verbose_hash_in_class",
+        ),
+        pytest.param(
+            re.compile(r"[a b]", re.VERBOSE),
+            "(?x:[a\\x20b]\n)",
+            id="verbose_char_and_space_in_class",
+        ),
+        pytest.param(
+            re.compile(r"a\ b", re.VERBOSE),
+            "(?x:a\\x20b\n)",
+            id="verbose_escaped_space_outside_class",
+        ),
+        pytest.param(
+            re.compile(r"(?x:a\ [a #b])c d"),
+            r"(?x:a\x20[a\x20\#b])c d",
+            id="scoped_inline_verbose_space_and_hash",
+        ),
+        pytest.param(
+            re.compile(r"(?x)a\ [a #b]"),
+            "(?x:(?x)a\\x20[a\\x20\\#b]\n)",
+            id="top_level_inline_verbose_space_and_hash",
+        ),
+        pytest.param(
+            re.compile(r"[\s]\S", re.ASCII | re.VERBOSE),
+            "(?x:[\\t\\n\\x0B\\f\\r\\x20][^\\t\\n\\x0B\\f\\r\\x20]\n)",
+            id="verbose_and_ascii_whitespace_shorthands",
         ),
     ],
 )

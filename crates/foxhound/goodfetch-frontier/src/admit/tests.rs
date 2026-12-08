@@ -9,7 +9,9 @@
 
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::runs::CompletenessReason;
-use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod, NotAddedReason, PathBudget};
+use goodfetch_protocol::foxhound::frontier::{
+    Enqueued, HttpMethod, LinkPattern, NotAddedReason, PathBudget,
+};
 use goodfetch_protocol::run::{AxisReason, Completeness};
 use rusqlite::Connection;
 use url::Url;
@@ -669,6 +671,66 @@ fn a_path_budget_refuses_past_its_count_and_only_the_first_matching_entry_counts
                 ),
             ]
         )
+    );
+}
+
+/// A Playwright glob whose raw text looks like a serialized `UrlMatcher`
+/// JSON object must not collide in SQLite with the regex of the same pattern,
+/// must preserve its own counts and completeness reason, and must round-trip
+/// through `Bounds::read` on resume without mutating into a regex.
+///
+/// Covers: story:6-229, setting:crawl.path_budgets
+#[test]
+fn a_json_shaped_glob_and_regex_path_budget_coexist_and_round_trip_on_resume() {
+    let mut frontier = Frontier::new();
+    let json_glob = LinkPattern::glob(r#"{"kind":"regex","pattern":"/shop"}"#);
+    let shop_regex = LinkPattern::regex("/shop");
+    let expected_budgets = vec![
+        PathBudget {
+            pattern: json_glob.clone(),
+            max_requests: 5,
+        },
+        PathBudget {
+            pattern: shop_regex.clone(),
+            max_requests: 1,
+        },
+    ];
+    Bounds {
+        path_budgets: expected_budgets.clone(),
+        ..Bounds::default()
+    }
+    .record(&frontier.connection)
+    .unwrap();
+
+    // Resume round-trip: `Bounds::read` preserves both entries distinctly.
+    let read_back = Bounds::read(&frontier.connection).unwrap();
+    assert_eq!(read_back.path_budgets, expected_budgets);
+
+    // The regex entry (cap 1) governs `/shop*`, not the JSON-shaped glob (cap 5).
+    let answers = [
+        frontier.seed("http://shop.test/shop"),
+        frontier.enqueue("/shop/2", 1),
+    ];
+    assert_eq!(
+        answers.to_vec(),
+        vec![
+            added("1", "http://shop.test/shop"),
+            not_added(NotAddedReason::PathBudget, "/shop/2"),
+        ]
+    );
+
+    let reasons = completeness_reasons(&frontier.connection).unwrap();
+    assert_eq!(
+        reasons,
+        vec![CompletenessReason {
+            completeness: Completeness::Incomplete,
+            reason: AxisReason {
+                code: "crawl.path_budgets".to_owned(),
+                message: "`crawl.path_budgets`'s entry `regex:/shop` refused 1 URL past its 1 request the crawl would otherwise have admitted.".to_owned(),
+                count: Some(1),
+                call_id: None,
+            },
+        }]
     );
 }
 

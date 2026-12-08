@@ -335,17 +335,55 @@ fn glob_source(glob: &str) -> Result<String, PatternConstruct> {
 /// How a back-reference by name opens: JavaScript's and Python's.
 const NAMED_BACK_REFERENCES: [&str; 2] = ["\\k<", "(?P="];
 
+/// Whether byte offset `target` in `pattern` lies outside any `[...]`
+/// character class and is not backslash-escaped.
+fn outside_class_and_unescaped(pattern: &str, target: usize) -> bool {
+    let mut class_depth: usize = 0;
+    let mut escaped = false;
+    let mut class_start = false;
+    for (index, ch) in pattern.char_indices() {
+        if index >= target {
+            return class_depth == 0 && !escaped;
+        }
+        if escaped {
+            escaped = false;
+            class_start = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                class_start = false;
+            }
+            '[' => {
+                class_depth += 1;
+                class_start = true;
+            }
+            '^' if class_start => {}
+            ']' if class_depth > 0 && !class_start => {
+                class_depth -= 1;
+            }
+            _ => {
+                class_start = false;
+            }
+        }
+    }
+    class_depth == 0 && !escaped
+}
+
 /// The text of the pattern from where the parser's `error` points on,
-/// or, for a group, from the group's opening.
+/// or, for a `(?P=...)` group, from the group's opening.
 fn refused_text(error: &regex_syntax::ast::Error) -> &str {
     let pattern = error.pattern();
     let start = error.span().start.offset;
-    // The parser points inside `(?P=name)`, past its opening.
-    let within = (start + "(?P=".len()).min(pattern.len());
+    // The parser points inside `(?P=name)`, past its opening (`(`/`?`/`P`/`=`).
+    let within = pattern.ceil_char_boundary(start.saturating_add("(?P=".len()));
     let group = pattern
         .get(..within)
         .and_then(|before| before.rfind("(?P="))
-        .filter(|opened| !pattern[*opened..start.max(*opened)].contains(')'));
+        .filter(|&opened| {
+            start <= opened + "(?P=".len() && outside_class_and_unescaped(pattern, opened)
+        });
     pattern.get(group.unwrap_or(start)..).unwrap_or_default()
 }
 

@@ -1073,8 +1073,7 @@ fn admit_fetch(
         if let Some(holding) = &mut holding
             && admitting.writes()
         {
-            let budget_key = budget.map(|budget| budget.pattern.storage_key());
-            holding.counted(budget_key.as_deref());
+            holding.counted(budget.map(|budget| budget.storage_key.as_str()));
         }
     }
     drop(holding);

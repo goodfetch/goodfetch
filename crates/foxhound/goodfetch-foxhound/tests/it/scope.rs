@@ -234,16 +234,49 @@ fn a_domain_policy_entry_that_is_no_host_fails_the_start() {
     );
 }
 
-/// A `crawl.scope.include` or `crawl.scope.exclude` pattern the engine cannot
-/// match fails the start with `pattern_unsupported`, naming the construct,
-/// before the Run begins.
+/// A `crawl.scope.include` pattern the engine cannot match fails the start
+/// with `pattern_unsupported`, before the Run begins.
+///
+/// Covers: story:6-225, setting:crawl.scope.include, error:pattern_unsupported
+#[test]
+fn a_scope_pattern_the_engine_cannot_match_fails_the_start() {
+    let env = TestEnv::new();
+    let mut engine = attached(&env);
+
+    let answer = engine.call(
+        "start",
+        "crawl.start",
+        &json!({
+            "labels": { "page": {} },
+            "run_id": "unmatched",
+            "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+            "settings": { "crawl": { "scope": { "include": ["https://shop.test/{a,{b,c}}"] } } },
+        }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let begun = HomeLayout::of(env.home()).run_folder("unmatched").exists();
+    assert_eq!(
+        (
+            &answer["error"]["data"]["code"],
+            &answer["error"]["data"]["construct"],
+            begun
+        ),
+        (
+            &json!("pattern_unsupported"),
+            &json!("nested_braces"),
+            false
+        )
+    );
+}
+
+/// A regex `crawl.scope.include` or `crawl.scope.exclude` pattern the engine
+/// cannot match fails the start with `pattern_unsupported`, naming the
+/// construct, before the Run begins.
 ///
 /// Covers: story:6-225, setting:crawl.scope.include, setting:crawl.scope.exclude, error:pattern_unsupported
 #[rstest]
-#[case::nested_braces_glob(
-    json!({ "include": ["https://shop.test/{a,{b,c}}"] }),
-    "nested_braces",
-)]
 #[case::look_around_regex_include(
     json!({ "include": [{ "kind": "regex", "pattern": "/shop(?=/)"}] }),
     "look_around",
@@ -252,7 +285,7 @@ fn a_domain_policy_entry_that_is_no_host_fails_the_start() {
     json!({ "exclude": [{ "kind": "regex", "pattern": r"/(a)\1" }] }),
     "backreference",
 )]
-fn a_scope_pattern_the_engine_cannot_match_fails_the_start(
+fn a_regex_scope_pattern_the_engine_cannot_match_fails_the_start(
     #[case] scope: Value,
     #[case] construct: &str,
 ) {

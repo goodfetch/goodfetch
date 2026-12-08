@@ -271,15 +271,89 @@ fn a_regex_path_budget_refuses_past_its_count_and_the_run_ends_incomplete() {
     );
 }
 
+/// A JSON-shaped Playwright glob (whose raw text matches a serialized
+/// `UrlMatcher`) and a regex of the same pattern coexist in
+/// `crawl.path_budgets` without colliding in SQLite, keep separate caps, and
+/// report the regex entry's own cap on finish and read-back.
+///
+/// Covers: story:6-229, setting:crawl.path_budgets, operation:crawl_request.enqueue
+#[test]
+fn a_json_shaped_glob_and_regex_path_budget_do_not_collide_in_storage() {
+    let crawled = crawl_shop(&json!({ "path_budgets": [
+        { "pattern": r#"{"kind":"regex","pattern":"^/shop\\?"}"#, "max_requests": 5 },
+        { "pattern": { "kind": "regex", "pattern": r"^/shop\?" }, "max_requests": 20 },
+        { "pattern": { "kind": "regex", "pattern": r"^/shop" }, "max_requests": 1 },
+    ] }));
+
+    let refused = crawled.answers["path_budget"];
+    let reasons = json!([{
+        "code": "crawl.path_budgets",
+        "message": format!(
+            "`crawl.path_budgets`'s entry `regex:^/shop\\?` refused {refused} URLs past its 20 requests the crawl would otherwise have admitted."
+        ),
+        "count": refused,
+    }]);
+    let answers_given = crawled.answers.clone();
+    assert_eq!(
+        crawled,
+        Crawled {
+            answers: answers_given,
+            listings: 20,
+            products: PRODUCTS,
+            completeness: json!("incomplete"),
+            reasons: reasons.clone(),
+            read_back: (json!("incomplete"), reasons),
+        }
+    );
+}
+
 /// A path budget whose pattern the engine cannot match fails the start
+/// with `pattern_unsupported`, before the Run begins.
+///
+/// Covers: story:6-229, setting:crawl.path_budgets, error:pattern_unsupported
+#[test]
+fn a_path_budget_pattern_the_engine_cannot_match_fails_the_start() {
+    let env = TestEnv::new();
+    let mut engine = attached(&env);
+
+    let answer = engine.call(
+        "start",
+        "crawl.start",
+        &json!({
+            "labels": { "page": {} },
+            "run_id": "unmatched",
+            "seeds": [{ "url": "https://shop.test/", "label": "page" }],
+            "settings": { "crawl": { "path_budgets": [
+                { "pattern": "/shop/{a,{b,c}}", "max_requests": 1 },
+            ] } },
+        }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let begun = HomeLayout::of(env.home()).run_folder("unmatched").exists();
+    assert_eq!(
+        (
+            &answer["error"]["data"]["code"],
+            &answer["error"]["data"]["construct"],
+            begun
+        ),
+        (
+            &json!("pattern_unsupported"),
+            &json!("nested_braces"),
+            false
+        )
+    );
+}
+
+/// A regex path budget whose pattern the engine cannot match fails the start
 /// with `pattern_unsupported`, naming the construct, before the Run begins.
 ///
 /// Covers: story:6-229, setting:crawl.path_budgets, error:pattern_unsupported
 #[rstest]
-#[case::nested_braces_glob(json!("/shop/{a,{b,c}}"), "nested_braces")]
 #[case::look_around_regex(json!({ "kind": "regex", "pattern": r"^/shop(?=\?)" }), "look_around")]
 #[case::backreference_regex(json!({ "kind": "regex", "pattern": r"^/(shop)\1" }), "backreference")]
-fn a_path_budget_pattern_the_engine_cannot_match_fails_the_start(
+fn a_regex_path_budget_pattern_the_engine_cannot_match_fails_the_start(
     #[case] pattern: Value,
     #[case] construct: &str,
 ) {

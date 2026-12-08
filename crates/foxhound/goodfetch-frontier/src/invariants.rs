@@ -22,12 +22,12 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
 use goodfetch_page::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::foxhound::crawl::SitemapRule;
-use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason, PathBudget};
+use goodfetch_protocol::foxhound::frontier::{HttpMethod, NotAddedReason};
 use rusqlite::{Connection, OptionalExtension as _};
 use url::{Position, Url};
 
 use crate::behind::{Behind, Lesson, Watches};
-use crate::bounds::{Bounds, SoFar, count_refused, keep_counts};
+use crate::bounds::{Bounds, CompiledBudget, SoFar, count_refused, keep_counts};
 use crate::identity::{self, Fixed, Hop, Identities, VisitedStore, keep_learned};
 use crate::learn::EndMerged;
 use crate::rules;
@@ -40,8 +40,8 @@ pub struct Invariants {
     scope: Scope,
     bounds: Bounds,
     /// Each of `bounds.path_budgets`' patterns, compiled, paired with its
-    /// budget, in order.
-    budgets: Vec<(UrlPattern, PathBudget)>,
+    /// precomputed storage key and cap, in order.
+    budgets: Vec<CompiledBudget>,
     /// Each sitemap seed's rules, compiled, by their JSON as the run file
     /// keeps them with the seed's sitemaps.
     sitemap_rules: Mutex<HashMap<String, Arc<Rules>>>,
@@ -229,7 +229,7 @@ impl Invariants {
         let budget = self
             .budgets
             .iter()
-            .position(|(pattern, _)| pattern.matches(path_and_query));
+            .position(|budget| budget.pattern.matches(path_and_query));
         let shape = self.bounds.shape_refuses(url);
         (budget, shape)
     }
@@ -294,8 +294,8 @@ impl Invariants {
         (depth, budget_at, shape): (u64, Option<usize>, Option<&NotAddedReason>),
         admitting: &mut Admitting,
         holding: Option<&mut Holding<'_>>,
-    ) -> rusqlite::Result<Result<Option<&PathBudget>, NotAddedReason>> {
-        let budget = budget_at.and_then(|at| self.budgets.get(at).map(|(_, budget)| budget));
+    ) -> rusqlite::Result<Result<Option<&CompiledBudget>, NotAddedReason>> {
+        let budget = budget_at.and_then(|at| self.budgets.get(at));
         let mut so_far = SoFar {
             connection,
             holding,
@@ -370,7 +370,7 @@ impl Invariants {
         &self,
         connection: &Connection,
         (url, level): (&Url, u64),
-        budget: Option<&PathBudget>,
+        budget: Option<&CompiledBudget>,
         admitting: &mut Admitting,
         holding: Option<&mut Holding<'_>>,
     ) -> rusqlite::Result<Option<NotAddedReason>> {
@@ -607,12 +607,11 @@ impl Invariants {
 
     /// The first path budget whose pattern the path and query of `url`
     /// match: the one that counts it.
-    pub(crate) fn budget_of(&self, url: &Url) -> Option<&PathBudget> {
+    pub(crate) fn budget_of(&self, url: &Url) -> Option<&CompiledBudget> {
         let path_and_query = &url[Position::BeforePath..Position::AfterQuery];
         self.budgets
             .iter()
-            .find(|(pattern, _)| pattern.matches(path_and_query))
-            .map(|(_, budget)| budget)
+            .find(|budget| budget.pattern.matches(path_and_query))
     }
 
     /// Keeps `rules`, a sitemap seed's, compiled unless they are kept, for

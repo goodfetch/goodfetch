@@ -346,6 +346,62 @@ async def test_regex_sitemap_enqueue_links_and_unsupported_refusals(
     ]
     assert regex_enqueue == glob_enqueue
 
+    # 2b) Live-engine soundness checks for translated Python regex edge cases:
+    # `{,n}` quantifiers, `re.VERBOSE` classes & `\ `, set-operator triples, and
+    # ranges ending in `-` (`[!--3]` matches `!..-` or `3`, never `1` or `2`).
+    edge_results: dict[str, list[str]] = {}
+    edge_crawl = AsyncCrawl()
+    edge_idx = edge_crawl.label("index")
+    edge_pg = edge_crawl.label("page")
+
+    @edge_crawl.handle(edge_idx)
+    async def _handle_edges(ctx: AsyncCrawlContext[None]) -> None:
+        # Links matching `include` are either `added` or `duplicate`; non-matches
+        # are `out_of_scope`.
+        cases: list[tuple[str, re.Pattern[str]]] = [
+            ("omitted_lower_quantifier", re.compile(r"/answers/\d{,2}$")),
+            ("verbose_class_hash", re.compile(r"/answers/ [13#] # digits", re.VERBOSE)),
+            ("verbose_space_class", re.compile(r"/answers/[ ]$", re.VERBOSE)),
+            ("verbose_escaped_space", re.compile(r"/answers/1\ ", re.VERBOSE)),
+            ("triple_ampersand", re.compile(r"/answers/[1&&&3]$")),
+            ("triple_hyphen_tilde", re.compile(r"/answers/[---~~~1]$")),
+            ("range_ending_in_hyphen", re.compile(r"/answers/[!--3]$")),
+        ]
+        for name, pat in cases:
+            res = await ctx.enqueue_links(
+                ctx.page.locator("ul.links a"),
+                edge_pg,
+                include=[pat],
+            )
+            edge_results[name] = sorted(
+                entry.root.url
+                for entry in res.links
+                if entry.root.kind == "added"
+                or (entry.root.kind == "not_added" and entry.root.reason == "duplicate")
+            )
+
+    @edge_crawl.handle(edge_pg)
+    async def _handle_edge_page(ctx: AsyncCrawlContext[None]) -> None:
+        del ctx
+
+    edge_run = await foxhound.start_crawl(
+        edge_crawl, seeds=[seed(answers_url, edge_idx)]
+    )
+    edge_report = await edge_run.finish()
+    assert edge_report.lifecycle == "finished"
+    u1 = proving_ground.url("links.test", "/answers/1")
+    u2 = proving_ground.url("links.test", "/answers/2")
+    u3 = proving_ground.url("links.test", "/answers/3")
+    assert edge_results == {
+        "omitted_lower_quantifier": [u1, u2, u3],
+        "verbose_class_hash": [u1, u3],
+        "verbose_space_class": [],
+        "verbose_escaped_space": [],
+        "triple_ampersand": [u1, u3],
+        "triple_hyphen_tilde": [u1],
+        "range_ending_in_hyphen": [u3],
+    }
+
     # 3) Unsupported constructs fail start (crawl-wide) and enqueue_links (in handler).
     refusal_crawl = AsyncCrawl()
     idx = refusal_crawl.label("index")

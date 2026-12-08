@@ -324,6 +324,60 @@ describe("Regex link patterns in TypeScript SDK (Attached engine)", { tags: ["he
       ]);
       expect(regexEnqueue).toEqual(globEnqueue);
 
+      // 2b) Live-engine soundness checks for translated JS RegExp edge cases:
+      // set-operator triples, hyphen ranges, shorthand classes adjacent to `-`,
+      // non-`/u` `\u{...}` / `\p{...}`, and `/u` long escapes & surrogate pairs.
+      const edgeResults: Record<string, string[]> = {};
+      const edgeCrawl = new Crawl();
+      const edgeIdx = edgeCrawl.label("index");
+      const edgePg = edgeCrawl.label("page");
+      edgeCrawl.handle(edgeIdx, async (ctx) => {
+        const cases: readonly (readonly [string, RegExp])[] = [
+          ["triple_ampersand", /\/answers\/[1&&&3]$/],
+          ["triple_hyphen_tilde", /\/answers\/[---~~~1]$/],
+          ["range_ending_in_hyphen", /\/answers\/[!--3]$/],
+          ["shorthand_after_hyphen_a", /\/answers\/[a-\d]$/],
+          ["shorthand_after_hyphen_bang", /\/answers\/[!-\d]$/],
+          ["non_u_u_brace", new RegExp("/answers/\\u{1,3}$")],
+          ["non_u_p_brace", new RegExp("/answers/\\p{L}$")],
+          ["u_leading_zeros", /\/answers\/\u{00000031}$/u],
+          ["u_surrogate_pair", /\/answers\/\uD83D\uDE00$/u],
+        ];
+        for (const [name, pat] of cases) {
+          const res = await ctx.enqueueLinks(ctx.page.locator("ul.links a"), edgePg, {
+            include: [pat],
+          });
+          edgeResults[name] = res.links
+            .filter(
+              (entry) =>
+                entry.kind === "added" ||
+                (entry.kind === "not_added" && entry.reason === "duplicate"),
+            )
+            .map((entry) => entry.url)
+            .toSorted((left, right) => left.localeCompare(right));
+        }
+      });
+      edgeCrawl.handle(edgePg, () => undefined);
+      const edgeRun = await foxhound.startCrawl(edgeCrawl, {
+        seeds: [seed(answersUrl, edgeIdx)],
+      });
+      const edgeReport = await edgeRun.finish();
+      expect(edgeReport.lifecycle).toBe("finished");
+      const u1 = provingGroundUrl(provingGround, "links.test", "/answers/1");
+      const u2 = provingGroundUrl(provingGround, "links.test", "/answers/2");
+      const u3 = provingGroundUrl(provingGround, "links.test", "/answers/3");
+      expect(edgeResults).toEqual({
+        triple_ampersand: [u1, u3],
+        triple_hyphen_tilde: [u1],
+        range_ending_in_hyphen: [u3],
+        shorthand_after_hyphen_a: [u1, u2, u3],
+        shorthand_after_hyphen_bang: [u1, u2, u3],
+        non_u_u_brace: [],
+        non_u_p_brace: [],
+        u_leading_zeros: [u1],
+        u_surrogate_pair: [],
+      });
+
       // 3) Unsupported constructs fail start (crawl-wide) and enqueueLinks (in handler).
       const refusalCrawl = new Crawl();
       const idx = refusalCrawl.label("index");
@@ -334,6 +388,8 @@ describe("Regex link patterns in TypeScript SDK (Attached engine)", { tags: ["he
           [{ include: [/\/answers\/(?=\d+)/] }, "look_around"],
           [{ exclude: [/\/answers\/(\d)\1/] }, "backreference"],
           [{ include: [new RegExp("/answers/\\d+", "v")] }, "other"],
+          // oxlint-disable-next-line no-control-regex -- intentionally verifying refusal of legacy octal escape \1 in class.
+          [{ include: [new RegExp("/answers/[\\1]")] }, "other"],
         ] as const) {
           await expectUnsupported(
             () => ctx.enqueueLinks(ctx.page.locator("ul.links a"), pg, opts),
@@ -383,7 +439,7 @@ describe("Regex link patterns in TypeScript SDK (Attached engine)", { tags: ["he
       });
       const refusalReport = await refusalRun.finish();
       expect(refusalReport.lifecycle).toBe("finished");
-      expect(handlerCaught).toEqual(["look_around", "backreference", "other"]);
+      expect(handlerCaught).toEqual(["look_around", "backreference", "other", "other"]);
 
       await foxhound.close();
     },

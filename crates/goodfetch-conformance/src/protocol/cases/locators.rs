@@ -7,7 +7,10 @@ mod actions;
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::journey::TaskId;
-use goodfetch_protocol::page::functions::LOCATOR_EVALUATE_ALL;
+use goodfetch_protocol::page::functions::{
+    LOCATOR_EVALUATE, LOCATOR_EVALUATE_ALL, PAGE_EVALUATE, PAGE_FUNCTION_FAILED,
+    PAGE_VALUE_INVALID, PageFunctionFailedDetails, PageValueInvalidDetails,
+};
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_NEW_PAGE};
 use goodfetch_protocol::page::{
     LOCATOR_CLICK, LOCATOR_COUNT, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, PAGE_GOTO, RUN_NEW_PAGE,
@@ -16,7 +19,7 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::result_document::OracleOutcome;
 use serde_json::{Value, json};
 
-use super::{Checks, Site, finish_run, new_page, poll, start_run};
+use super::{CLEAN_UP_HOST, Checks, Site, finish_run, new_page, poll, run_trace, start_run};
 use crate::EngineTarget;
 use crate::protocol::connection::{Connection, Gone};
 use crate::proving_ground::Submission;
@@ -30,6 +33,8 @@ pub(crate) enum Case {
     TestIdAttributeScopedToRunSessionAndPage,
     OpenShadowRootsAndXpath,
     SelectorRulesRejectPlaywrightEngines,
+    ClosedShadowRoots,
+    LocatorEvaluateClosedShadow,
     StrictQuestionsAndNarrowing,
     WrongKindAndLabelFollowing,
     ForceAndProvenance,
@@ -48,6 +53,12 @@ impl Case {
             }
             "playwright-selector-engines-and-extensions-fail-with-selector-invalid" => {
                 Self::SelectorRulesRejectPlaywrightEngines
+            }
+            "closed-shadow-roots-match-click-and-strict-count-without-exposing-shadow-root" => {
+                Self::ClosedShadowRoots
+            }
+            "locator-evaluate-reaches-closed-shadow-roots-in-either-world" => {
+                Self::LocatorEvaluateClosedShadow
             }
             "non-waiting-questions-raise-target-not-unique-at-once-and-narrowing-answers" => {
                 Self::StrictQuestionsAndNarrowing
@@ -82,6 +93,10 @@ impl Case {
             Self::OpenShadowRootsAndXpath => open_shadow_roots_and_xpath(connection, site, checks),
             Self::SelectorRulesRejectPlaywrightEngines => {
                 selector_rules_reject_playwright_engines(connection, site, checks)
+            }
+            Self::ClosedShadowRoots => closed_shadow_roots(connection, site, checks),
+            Self::LocatorEvaluateClosedShadow => {
+                locator_evaluate_closed_shadow(connection, target, site, checks)
             }
             Self::StrictQuestionsAndNarrowing => {
                 strict_questions_and_narrowing(connection, site, checks)
@@ -721,6 +736,418 @@ fn check_locator_count(
             LOCATOR_COUNT.name
         ),
         narrowed_count["result"]["count"] == json!(1),
+    );
+    Ok(())
+}
+
+/// Page state conformance case for closed author shadow roots on Chromium
+/// (ADR 0121, `#3286`, `story:5-17`): CSS and `getBy*` locators, `click`,
+/// `count`, `is_visible`, and `target_not_unique` strictness span light DOM
+/// plus imperative and declarative closed roots; `element.shadowRoot` remains
+/// `null` and `attachShadow` stays native; XPath enters neither open nor closed
+/// shadow roots; and user-agent shadow roots (`<input>`) and inert `<template>`
+/// content are never entered.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single conformance case checking closed shadow root matching, actions, strictness, XPath, UA roots, and inert templates"
+)]
+fn closed_shadow_roots(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-closed-shadow-roots";
+    let url = site.named_url(CLEAN_UP_HOST, "/guard-closed-shadow");
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "timeout": { "action": 5_000 } }),
+        checks,
+    )?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            let matching_cases: &[(&str, Value, &[&str])] = &[
+                (
+                    "CSS pierces imperative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "#closed-btn" }),
+                    &["closed-btn"],
+                ),
+                (
+                    "CSS pierces declarative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "#decl-closed-btn" }),
+                    &["decl-closed-btn"],
+                ),
+                (
+                    "getByRole pierces imperative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "Closed button", "exact": true } }),
+                    &["closed-btn"],
+                ),
+                (
+                    "getByRole pierces declarative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "Declarative closed", "exact": true } }),
+                    &["decl-closed-btn"],
+                ),
+                (
+                    "getByText pierces imperative and declarative closed shadow roots",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "text", "text": "Inside imperative closed root" } }),
+                    &["closed-note"],
+                ),
+                (
+                    "getByText pierces declarative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "text", "text": "Inside declarative closed root" } }),
+                    &["decl-note"],
+                ),
+                (
+                    "getByLabel pierces imperative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "label", "text": "Closed field" } }),
+                    &["closed-input"],
+                ),
+                (
+                    "getByTestId pierces imperative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "test_id", "test_id": "closed-btn-tid" } }),
+                    &["closed-btn"],
+                ),
+                (
+                    "getByTestId pierces declarative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "test_id", "test_id": "decl-btn-tid" } }),
+                    &["decl-closed-btn"],
+                ),
+                (
+                    "XPath // does NOT pierce imperative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "//button[@id='closed-btn']" }),
+                    &[],
+                ),
+                (
+                    "XPath xpath= does NOT pierce declarative closed shadow root",
+                    json!({ "page_id": page_id, "selector": "xpath=//button[@id='decl-closed-btn']" }),
+                    &[],
+                ),
+                (
+                    "XPath // does NOT pierce open shadow root",
+                    json!({ "page_id": page_id, "selector": "//button[@id='open-btn']" }),
+                    &[],
+                ),
+                (
+                    "user-agent shadow root internals (#editing-view-port) are never entered",
+                    json!({ "page_id": page_id, "selector": "#editing-view-port" }),
+                    &[],
+                ),
+                (
+                    "user-agent shadow root internals (#placeholder) are never entered",
+                    json!({ "page_id": page_id, "selector": "#placeholder" }),
+                    &[],
+                ),
+                (
+                    "getByText never enters user-agent shadow root text",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "text", "text": "ua-placeholder" } }),
+                    &[],
+                ),
+                (
+                    "inert <template> content is never entered by CSS",
+                    json!({ "page_id": page_id, "selector": "#inert-btn" }),
+                    &[],
+                ),
+                (
+                    "inert <template> content is never entered by getByRole",
+                    json!({ "page_id": page_id, "selector": "", "by": { "kind": "role", "role": "button", "name": "Inert template button" } }),
+                    &[],
+                ),
+            ];
+            for (label, locator, expected) in matching_cases {
+                let actual = eval_ids(connection, locator)?;
+                let want: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+                checks.check(format!("{label} (got {actual:?})"), actual == want);
+            }
+
+            // `locator.evaluate_all` in main world also reaches closed roots without exposing shadowRoot.
+            let main_all = connection.call(
+                LOCATOR_EVALUATE_ALL.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": ".dup-item" },
+                    "function": "(els) => ({ ids: els.map(e => e.id), secret: window.__pageSecret, closedNull: document.getElementById('closed-host').shadowRoot === null })",
+                    "world": "main",
+                }),
+            )?;
+            checks.check(
+                "`locator.evaluate_all` in main world spans light + closed roots without exposing shadowRoot",
+                main_all["result"]["value"]
+                    == json!({
+                        "ids": ["light-dup", "closed-dup"],
+                        "secret": "closed-shadow-page-global",
+                        "closedNull": true
+                    }),
+            );
+
+            // `locator.count`, `locator.is_visible`, and strictness (`target_not_unique`) across light + closed roots.
+            let dup_count = connection.call(
+                LOCATOR_COUNT.name,
+                &json!({ "locator": { "page_id": page_id, "selector": ".dup-item" } }),
+            )?;
+            checks.check(
+                "`locator.count` counts matches across light DOM and closed shadow roots (2)",
+                dup_count["result"]["count"] == json!(2),
+            );
+            let dup_vis = connection.call(
+                LOCATOR_IS_VISIBLE.name,
+                &json!({ "locator": { "page_id": page_id, "selector": ".dup-item" } }),
+            )?;
+            let dup_details =
+                serde_json::from_value::<TargetNotUniqueDetails>(dup_vis["error"]["data"].clone())
+                    .ok();
+            checks.check(
+                "`locator.is_visible` across light + closed roots raises `target_not_unique` with 2 matches",
+                dup_vis["error"]["data"]["code"] == json!(TARGET_NOT_UNIQUE.name)
+                    && dup_details.as_ref().is_some_and(|d| d.matches.len() == 2),
+            );
+            let closed_vis = connection.call(
+                LOCATOR_IS_VISIBLE.name,
+                &json!({ "locator": { "page_id": page_id, "selector": "#closed-btn" } }),
+            )?;
+            checks.check(
+                "`locator.is_visible` on unique closed-root button answers true",
+                closed_vis["result"]["value"] == json!(true),
+            );
+
+            // `locator.click` reaches imperative and declarative closed shadow roots.
+            let click_imp_id = connection.request(
+                LOCATOR_CLICK.name,
+                &json!({
+                    "locator": {
+                        "page_id": page_id,
+                        "selector": "",
+                        "by": { "kind": "role", "role": "button", "name": "Closed button", "exact": true }
+                    }
+                }),
+            )?;
+            let click_imp = connection.browser_answer(click_imp_id)?.message;
+            checks.check(
+                "`locator.click` via getByRole lands inside imperative closed shadow root",
+                click_imp.get("result").is_some(),
+            );
+            let click_decl_id = connection.request(
+                LOCATOR_CLICK.name,
+                &json!({ "locator": { "page_id": page_id, "selector": "#decl-closed-btn" } }),
+            )?;
+            let click_decl = connection.browser_answer(click_decl_id)?.message;
+            checks.check(
+                "`locator.click` lands inside declarative closed shadow root",
+                click_decl.get("result").is_some(),
+            );
+
+            // Verify clicks landed and `shadowRoot === null` + native `attachShadow` in main world.
+            let state = connection.call(
+                PAGE_EVALUATE.name,
+                &json!({
+                    "page_id": page_id,
+                    "world": "main",
+                    "function": "() => ({
+                        closedClicks: window.__closedClicks,
+                        declClicks: window.__declClicks,
+                        closedShadowNull: document.getElementById('closed-host').shadowRoot === null,
+                        declShadowNull: document.getElementById('decl-host').shadowRoot === null,
+                        attachShadowNative: Function.prototype.toString.call(Element.prototype.attachShadow).includes('[native code]')
+                    })"
+                }),
+            )?;
+            checks.check(
+                "imperative and declarative clicks landed while shadowRoot stays null and attachShadow stays native",
+                state["result"]["value"]
+                    == json!({
+                        "closedClicks": 1,
+                        "declClicks": 1,
+                        "closedShadowNull": true,
+                        "declShadowNull": true,
+                        "attachShadowNative": true
+                    }),
+            );
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+/// Page state conformance case for `locator.evaluate` on elements inside closed
+/// author shadow roots (ADR 0121, `#3286`, `story:5-17`, `operation:locator.evaluate`):
+/// runs in both `main` (sees page global, Provenance marks main-world injection,
+/// `shadowRoot` stays `null`) and `isolated` (no page global), and enforces
+/// `target_not_unique`, `page_value_invalid`, and `page_function_failed`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single conformance case covering locator.evaluate in main and isolated worlds plus error contracts and Provenance"
+)]
+fn locator_evaluate_closed_shadow(
+    connection: &mut Connection,
+    target: &EngineTarget,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-locator-evaluate-closed-shadow";
+    let url = site.named_url(CLEAN_UP_HOST, "/guard-closed-shadow");
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "timeout": { "action": 750 } }),
+        checks,
+    )?;
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = json!(page.page_id);
+        if goto_locators(connection, &page_id, &url, checks)? {
+            // 1. Imperative closed root in main world: receives element + arg, sees page global, shadowRoot stays null.
+            let imp_main = connection.call(
+                LOCATOR_EVALUATE.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": "#closed-btn" },
+                    "function": "(el, prefix) => ({ id: el.id, text: `${prefix}:${el.textContent}`, secret: window.__pageSecret, shadowNull: document.getElementById('closed-host').shadowRoot === null })",
+                    "arg": "imp",
+                    "world": "main",
+                }),
+            )?;
+            checks.check(
+                "`locator.evaluate` in main world reaches imperative closed root, sees page global, and keeps shadowRoot null",
+                imp_main["result"]["value"]
+                    == json!({
+                        "id": "closed-btn",
+                        "text": "imp:Closed button",
+                        "secret": "closed-shadow-page-global",
+                        "shadowNull": true
+                    }),
+            );
+
+            // 2. Declarative closed root in main world.
+            let decl_main = connection.call(
+                LOCATOR_EVALUATE.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": "#decl-closed-btn" },
+                    "function": "(el) => ({ id: el.id, secret: window.__pageSecret, declNull: document.getElementById('decl-host').shadowRoot === null })",
+                    "world": "main",
+                }),
+            )?;
+            checks.check(
+                "`locator.evaluate` in main world reaches declarative closed root and keeps shadowRoot null",
+                decl_main["result"]["value"]
+                    == json!({
+                        "id": "decl-closed-btn",
+                        "secret": "closed-shadow-page-global",
+                        "declNull": true
+                    }),
+            );
+
+            // 3. Imperative and declarative closed roots in isolated world: no page global.
+            let imp_iso = connection.call(
+                LOCATOR_EVALUATE.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": "#closed-btn" },
+                    "function": "(el, tag) => ({ id: el.id, tag, globalType: typeof window.__pageSecret })",
+                    "arg": "iso",
+                    "world": "isolated",
+                }),
+            )?;
+            checks.check(
+                "`locator.evaluate` in isolated world reaches imperative closed root without seeing page global",
+                imp_iso["result"]["value"]
+                    == json!({
+                        "id": "closed-btn",
+                        "tag": "iso",
+                        "globalType": "undefined"
+                    }),
+            );
+            let decl_iso = connection.call(
+                LOCATOR_EVALUATE.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": "#decl-closed-btn" },
+                    "function": "(el) => ({ id: el.id, globalType: typeof window.__pageSecret })",
+                    "world": "isolated",
+                }),
+            )?;
+            checks.check(
+                "`locator.evaluate` in isolated world reaches declarative closed root without seeing page global",
+                decl_iso["result"]["value"]
+                    == json!({
+                        "id": "decl-closed-btn",
+                        "globalType": "undefined"
+                    }),
+            );
+
+            // 4. Ambiguous locator spanning light + closed roots raises `target_not_unique`.
+            let ambig = connection.call(
+                LOCATOR_EVALUATE.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": ".dup-item" },
+                    "function": "(el) => el.id",
+                    "world": "isolated",
+                }),
+            )?;
+            let ambig_details =
+                serde_json::from_value::<TargetNotUniqueDetails>(ambig["error"]["data"].clone())
+                    .ok();
+            checks.check(
+                "`locator.evaluate` across light + closed roots raises `target_not_unique` with 2 matches",
+                ambig["error"]["data"]["code"] == json!(TARGET_NOT_UNIQUE.name)
+                    && ambig_details.as_ref().is_some_and(|d| d.matches.len() == 2),
+            );
+
+            // 5. Returning a DOM node raises `page_value_invalid` naming `$.el` and `node`.
+            let bad_val = connection.call(
+                LOCATOR_EVALUATE.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": "#closed-btn" },
+                    "function": "(el) => ({ el })",
+                    "world": "isolated",
+                }),
+            )?;
+            let bad_val_details =
+                serde_json::from_value::<PageValueInvalidDetails>(bad_val["error"]["data"].clone())
+                    .ok();
+            checks.check(
+                format!(
+                    "`locator.evaluate` returning a DOM node raises `{}` naming `$.el` and `node`",
+                    PAGE_VALUE_INVALID.name
+                ),
+                bad_val["error"]["data"]["code"] == json!(PAGE_VALUE_INVALID.name)
+                    && bad_val_details.as_ref().is_some_and(|d| {
+                        d.path == "$.el" && serde_json::to_value(d.kind).ok() == Some(json!("node"))
+                    }),
+            );
+
+            // 6. Reading an undeclared program variable raises `page_function_failed` naming `locator.evaluate`.
+            let failed_fn = connection.call(
+                LOCATOR_EVALUATE.name,
+                &json!({
+                    "locator": { "page_id": page_id, "selector": "#closed-btn" },
+                    "function": "(el) => programVariable + el.id",
+                    "world": "main",
+                }),
+            )?;
+            let failed_details = serde_json::from_value::<PageFunctionFailedDetails>(
+                failed_fn["error"]["data"].clone(),
+            )
+            .ok();
+            checks.check(
+                format!(
+                    "`locator.evaluate` reading a program variable raises `{}` with a ReferenceError fix",
+                    PAGE_FUNCTION_FAILED.name
+                ),
+                failed_fn["error"]["data"]["code"] == json!(PAGE_FUNCTION_FAILED.name)
+                    && failed_details.as_ref().is_some_and(|d| {
+                        d.name.as_deref() == Some("ReferenceError")
+                            && d.fix.as_deref().is_some_and(|fix| {
+                                fix.contains("locator.evaluate(\"(element, programVariable)")
+                                    || fix.contains("locator.evaluate((element, programVariable)")
+                            })
+                    }),
+            );
+        }
+    }
+    finish_run(connection, run_id)?;
+    let marked = checks.run_trace(run_trace::provenance(target, run_id));
+    checks.check(
+        "the Session's Provenance marks main-world `locator.evaluate` as a main-world injection",
+        marked.iter().any(|line| {
+            line["action"] == json!("main_world_injection")
+                && line["by"] == json!(LOCATOR_EVALUATE.name)
+        }),
     );
     Ok(())
 }

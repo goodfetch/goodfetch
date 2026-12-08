@@ -424,8 +424,10 @@ fn reporting(page: &str, report: &str) -> String {
 }
 
 /// `/guard-closed-shadow`: imperative (`attachShadow({ mode: "closed" })`) and
-/// declarative (`<template shadowrootmode="closed">`) closed shadow roots with
-/// interactive targets for Collie guard integration tests (`#4227` / `#726`).
+/// declarative (`<template shadowrootmode="closed">`) closed shadow roots,
+/// paired with light-DOM duplicate, open shadow root, user-agent shadow root
+/// (`<input>`), and inert `<template>` targets for Collie guard and Page state
+/// conformance tests (`#4227` / `#726` / `#3286`).
 const GUARD_CLOSED_SHADOW: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -435,14 +437,19 @@ const GUARD_CLOSED_SHADOW: &str = r#"<!DOCTYPE html>
 <body>
 <main>
 <h1>Guard closed shadow roots</h1>
+<span id="light-dup" class="dup-item">Light dup</span>
 <div id="closed-host"></div>
-<div id="decl-host"><template shadowrootmode="closed"><button id="decl-closed-btn" onclick="window.__declClicks = (window.__declClicks || 0) + 1">Declarative closed</button></template></div>
+<div id="decl-host"><template shadowrootmode="closed"><button id="decl-closed-btn" data-testid="decl-btn-tid" onclick="window.__declClicks = (window.__declClicks || 0) + 1">Declarative closed</button><span id="decl-note">Inside declarative closed root</span></template></div>
+<div id="open-host"><template shadowrootmode="open"><button id="open-btn">Open button</button></template></div>
+<input id="ua-input" type="text" value="ua-text" placeholder="ua-placeholder">
+<template id="inert-tpl"><button id="inert-btn">Inert template button</button></template>
 <script>
 window.__closedClicks = 0;
 window.__declClicks = 0;
 window.__closedValue = "";
+window.__pageSecret = "closed-shadow-page-global";
 const root = document.getElementById("closed-host").attachShadow({ mode: "closed" });
-root.innerHTML = '<button id="closed-btn">Closed button</button><input id="closed-input" type="text">';
+root.innerHTML = '<button id="closed-btn" data-testid="closed-btn-tid">Closed button</button><label for="closed-input">Closed field</label><input id="closed-input" type="text"><span id="closed-dup" class="dup-item">Closed dup</span><span id="closed-note">Inside imperative closed root</span>';
 root.getElementById("closed-btn").addEventListener("click", (e) => {
   if (e.isTrusted) window.__closedClicks += 1;
 });

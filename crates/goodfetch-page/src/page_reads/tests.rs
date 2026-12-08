@@ -55,6 +55,9 @@ struct FakeBrowser {
     runtime_enabled: bool,
     next_call_result: Option<Value>,
     rendered_html: Option<(String, String)>,
+    commands: Vec<String>,
+    closed_shadow_root_ids: Vec<i64>,
+    resolved_nodes: Vec<i64>,
 }
 
 impl FakeBrowser {
@@ -75,6 +78,7 @@ impl FakeBrowser {
     )]
     fn handle(&mut self, command: &Value) -> Value {
         let method = command["method"].as_str().unwrap_or_default();
+        self.commands.push(method.to_owned());
         let session = command["sessionId"].as_str().unwrap_or_default().to_owned();
         match method {
             "Runtime.enable" => {
@@ -190,18 +194,67 @@ impl FakeBrowser {
                     .rendered_html
                     .as_ref()
                     .map_or("https://example.test/", |(url, _)| url.as_str());
+                let mut root = json!({
+                    "nodeId": 1,
+                    "backendNodeId": 1,
+                    "nodeType": 9,
+                    "nodeName": "#document",
+                    "localName": "",
+                    "nodeValue": "",
+                    "documentURL": url,
+                    "baseURL": url,
+                });
+                if !self.closed_shadow_root_ids.is_empty() {
+                    let mut children = vec![json!({
+                        "nodeId": 2,
+                        "backendNodeId": 2,
+                        "nodeType": 1,
+                        "nodeName": "INPUT",
+                        "localName": "input",
+                        "nodeValue": "",
+                        "shadowRoots": [{
+                            "nodeId": 3,
+                            "backendNodeId": 999,
+                            "nodeType": 11,
+                            "nodeName": "#document-fragment",
+                            "localName": "",
+                            "nodeValue": "",
+                            "shadowRootType": "user-agent",
+                        }],
+                    })];
+                    for (idx, &backend_id) in self.closed_shadow_root_ids.iter().enumerate() {
+                        let base = 10 + i64::try_from(idx).unwrap_or(0) * 2;
+                        children.push(json!({
+                            "nodeId": base,
+                            "backendNodeId": base,
+                            "nodeType": 1,
+                            "nodeName": "DIV",
+                            "localName": "div",
+                            "nodeValue": "",
+                            "shadowRoots": [{
+                                "nodeId": base + 1,
+                                "backendNodeId": backend_id,
+                                "nodeType": 11,
+                                "nodeName": "#document-fragment",
+                                "localName": "",
+                                "nodeValue": "",
+                                "shadowRootType": "closed",
+                            }],
+                        }));
+                    }
+                    root["children"] = Value::Array(children);
+                }
+                replay::answer(command, json!({ "root": root }))
+            }
+            "DOM.resolveNode" => {
+                let backend_id = command["params"]["backendNodeId"].as_i64().unwrap_or(0);
+                self.resolved_nodes.push(backend_id);
                 replay::answer(
                     command,
                     json!({
-                        "root": {
-                            "nodeId": 1,
-                            "backendNodeId": 1,
-                            "nodeType": 9,
-                            "nodeName": "#document",
-                            "localName": "",
-                            "nodeValue": "",
-                            "documentURL": url,
-                            "baseURL": url,
+                        "object": {
+                            "type": "object",
+                            "objectId": format!("closed-root-{backend_id}")
                         }
                     }),
                 )
@@ -1628,6 +1681,246 @@ fn turn_focus_child_frame_routes_follow_ups_and_check_resets_to_main_frame() {
         );
 
         drop((turn, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Shared paths C2 budget proof (ADR 0140, `#3286`):
+/// - On a document with no closed shadow roots, once probed, each subsequent
+///   read sends 1 CDP command (`C2.commands == 1`) with 0 `DOM.getDocument`,
+///   0 `DOM.resolveNode`, and 0 extra world creations (`C2.world_creations == 0`).
+/// - On a document holding closed author shadow roots, user-agent roots are
+///   skipped, closed author roots are registered once per world, and each
+///   subsequent read sends <= 3 CDP commands (`C2.closed_root_commands <= 3`,
+///   specifically 2: `DOM.getDocument` + `Runtime.callFunctionOn`) with 0
+///   redundant `DOM.resolveNode` calls and 0 extra world creations.
+#[test]
+fn closed_shadow_root_reads_meet_c2_command_and_world_budgets() {
+    #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
+    struct GuardReply {
+        value: i64,
+    }
+
+    const BUNDLE: &str = "(() => ({}))()";
+    const FN_ARG: &str = "function(a){return a}";
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let mut events = driver.events();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
+        // 1. Normal document (no closed shadow roots): warm guard world & probe once.
+        let (guard_ctx, _) = drive(
+            &mut played,
+            &mut connection,
+            reads.ensure_main_guard_bundle(BUNDLE, "locator.count"),
+            &mut browser,
+        )
+        .await
+        .expect("ensure guard bundle")
+        .expect("guard bundle present");
+        let has_closed = drive(
+            &mut played,
+            &mut connection,
+            cdp.sync_main_closed_shadow_roots(guard_ctx, false),
+            &mut browser,
+        )
+        .await;
+        assert!(!has_closed, "normal document has no closed shadow roots");
+
+        // Subsequent guard reads in the normal document take 1 CDP command each.
+        for _ in 0..3 {
+            let before = browser.commands.len();
+            let synced = drive(
+                &mut played,
+                &mut connection,
+                cdp.sync_main_closed_shadow_roots(guard_ctx, false),
+                &mut browser,
+            )
+            .await;
+            assert!(!synced);
+            let reply: Option<GuardReply> = drive(
+                &mut played,
+                &mut connection,
+                reads.call_guard(BUNDLE, FN_ARG, &(), "locator.count"),
+                &mut browser,
+            )
+            .await
+            .expect("normal guard read succeeds");
+            assert_eq!(reply, Some(GuardReply { value: guard_ctx }));
+            let sent = &browser.commands[before..];
+            assert_eq!(
+                sent,
+                ["Runtime.callFunctionOn"],
+                "normal document read must stay at C2.commands == 1: {sent:?}"
+            );
+        }
+
+        // Subsequent isolated page-function reads in the normal document also take 1 CDP command.
+        let isolated = page_functions::prepare("() => 1", None, World::Isolated);
+        browser.next_call_result = Some(json!({
+            "result": { "type": "object", "value": { "kind": "value", "value": 1 } }
+        }));
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate_with_closed_roots(&isolated, "locator.evaluate_all", true),
+            &mut browser,
+        )
+        .await
+        .expect("warm isolated page-function world");
+        for _ in 0..2 {
+            let before = browser.commands.len();
+            browser.next_call_result = Some(json!({
+                "result": { "type": "object", "value": { "kind": "value", "value": 1 } }
+            }));
+            let returned = drive(
+                &mut played,
+                &mut connection,
+                reads.evaluate_with_closed_roots(&isolated, "locator.evaluate_all", true),
+                &mut browser,
+            )
+            .await
+            .expect("normal isolated read succeeds");
+            assert!(
+                matches!(returned, Returned::Walked(v) if v == json!({ "kind": "value", "value": 1 }))
+            );
+            let sent = &browser.commands[before..];
+            assert_eq!(
+                sent,
+                ["Runtime.callFunctionOn"],
+                "normal document isolated read must stay at C2.commands == 1: {sent:?}"
+            );
+        }
+        assert!(browser.resolved_nodes.is_empty());
+        assert_eq!(driver.work().read(Row::PageReadWorldCreations), 0);
+
+        // 2. Navigate to a document holding 2 closed author shadow roots + 1 user-agent root.
+        browser.closed_shadow_root_ids = vec![100, 101];
+        played
+            .send(&[frame_navigated(
+                replay::SESSION,
+                replay::FRAME,
+                "https://closed.test/doc",
+            )])
+            .await;
+        let received = drive(&mut played, &mut connection, events.next(), &mut browser).await;
+        assert!(received.is_some(), "Page.frameNavigated delivered");
+
+        let (closed_guard_ctx, _) = drive(
+            &mut played,
+            &mut connection,
+            reads.ensure_main_guard_bundle(BUNDLE, "locator.count"),
+            &mut browser,
+        )
+        .await
+        .expect("ensure guard bundle after navigation")
+        .expect("guard bundle present");
+        assert_ne!(closed_guard_ctx, guard_ctx);
+
+        // First sync discovers & resolves only the 2 closed author roots (skipping user-agent 999).
+        let has_closed = drive(
+            &mut played,
+            &mut connection,
+            cdp.sync_main_closed_shadow_roots(closed_guard_ctx, false),
+            &mut browser,
+        )
+        .await;
+        assert!(has_closed, "closed-root document must report present");
+        assert_eq!(
+            browser.resolved_nodes,
+            vec![100, 101],
+            "must resolve only closed author roots and skip user-agent root 999"
+        );
+
+        // Subsequent guard reads in the closed-root document stay within C2.closed_root_commands <= 3.
+        for _ in 0..3 {
+            let before = browser.commands.len();
+            let resolved_before = browser.resolved_nodes.len();
+            let synced = drive(
+                &mut played,
+                &mut connection,
+                cdp.sync_main_closed_shadow_roots(closed_guard_ctx, false),
+                &mut browser,
+            )
+            .await;
+            assert!(synced);
+            let reply: Option<GuardReply> = drive(
+                &mut played,
+                &mut connection,
+                reads.call_guard(BUNDLE, FN_ARG, &(), "locator.count"),
+                &mut browser,
+            )
+            .await
+            .expect("closed-root guard read succeeds");
+            assert_eq!(reply, Some(GuardReply { value: closed_guard_ctx }));
+            let sent = &browser.commands[before..];
+            assert!(
+                sent.len() <= 3,
+                "closed-root read exceeded C2.closed_root_commands cap (3): {sent:?}"
+            );
+            assert_eq!(sent, ["DOM.getDocument", "Runtime.callFunctionOn"]);
+            assert_eq!(
+                browser.resolved_nodes.len(),
+                resolved_before,
+                "already-registered closed roots must not be re-resolved"
+            );
+        }
+
+        // Warm isolated page-function world on closed-root doc, then verify subsequent reads <= 3 cmds.
+        browser.next_call_result = Some(json!({
+            "result": { "type": "object", "value": { "kind": "value", "value": 2 } }
+        }));
+        let _ = drive(
+            &mut played,
+            &mut connection,
+            reads.evaluate_with_closed_roots(&isolated, "locator.evaluate_all", true),
+            &mut browser,
+        )
+        .await
+        .expect("warm isolated page-function world on closed-root doc");
+        assert_eq!(
+            browser.resolved_nodes,
+            vec![100, 101, 100, 101],
+            "isolated page-function world resolves closed author roots once"
+        );
+        for _ in 0..2 {
+            let before = browser.commands.len();
+            let resolved_before = browser.resolved_nodes.len();
+            browser.next_call_result = Some(json!({
+                "result": { "type": "object", "value": { "kind": "value", "value": 2 } }
+            }));
+            let returned = drive(
+                &mut played,
+                &mut connection,
+                reads.evaluate_with_closed_roots(&isolated, "locator.evaluate_all", true),
+                &mut browser,
+            )
+            .await
+            .expect("closed-root isolated read succeeds");
+            assert!(
+                matches!(returned, Returned::Walked(v) if v == json!({ "kind": "value", "value": 2 }))
+            );
+            let sent = &browser.commands[before..];
+            assert!(
+                sent.len() <= 3,
+                "closed-root isolated read exceeded C2.closed_root_commands cap (3): {sent:?}"
+            );
+            assert_eq!(sent, ["DOM.getDocument", "Runtime.callFunctionOn"]);
+            assert_eq!(browser.resolved_nodes.len(), resolved_before);
+        }
+
+        assert_eq!(
+            driver.work().read(Row::PageReadWorldCreations),
+            0,
+            "C2.world_creations must remain 0"
+        );
+        assert!(!browser.runtime_enabled, "Runtime.enable must never be called");
+
+        drop((reads, cdp, driver, played));
         connection.await;
     });
 }

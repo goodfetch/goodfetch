@@ -110,6 +110,133 @@ impl Pages {
         ))
     }
 
+    /// Loads a challenged page once more with its Filter lists off for the
+    /// Challenge ladder's `detected` step (ADR 0047; spec #599, ticket #1058),
+    /// recording the `blocking_off` Provenance entry and learning blocking off
+    /// for the domain only when the retry clears the challenge and passes the
+    /// Page check.
+    pub(super) async fn retry_challenge_without_lists(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        (destination, wait_until): (Destination<'_>, WaitUntil),
+        first_url: &str,
+        block: &Block,
+        events: Option<&Events>,
+    ) -> Result<ChallengeRetryResult, CallError> {
+        let again = match destination {
+            Destination::Url(url) => Destination::Url(url),
+            Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
+        };
+        let lists_off = page.owner.interception().lists_off();
+        let navigated = page
+            .life
+            .call(
+                PageEvent::Goto,
+                page_navigation::navigate(
+                    &page.owner,
+                    page.driver.clone(),
+                    again,
+                    wait_until,
+                    None,
+                ),
+            )
+            .await;
+        let navigated = match Self::left_failure(page) {
+            Some(failure) => Err(failure),
+            None => navigated,
+        };
+        let loaded = match navigated {
+            Ok(navigated) => {
+                self.judged_again_opt(page_id, page, again, navigated, events)
+                    .await
+            }
+            Err(failure) => Err(failure),
+        };
+        drop(lists_off);
+        let reason = Reason::Challenge(block.clone());
+        let passed = match &loaded {
+            Ok(Some((_, judged, retry_block, _))) => {
+                judged.is_ok() && passed(&reason, judged, retry_block.as_ref())
+            }
+            _ => false,
+        };
+        self.retried(page_id, page, first_url, reason, passed).await;
+        match loaded {
+            Ok(Some((response, judged, retry_block, consent_observed))) => {
+                if passed {
+                    Ok(ChallengeRetryResult::Cleared {
+                        response,
+                        consent_observed,
+                    })
+                } else {
+                    Ok(ChallengeRetryResult::NotCleared {
+                        response,
+                        judged,
+                        block: retry_block,
+                    })
+                }
+            }
+            Ok(None) => Ok(ChallengeRetryResult::NoDocument),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Like [`Self::judged_again`], with optional `events` (for unsent
+    /// navigations judged on a later call without an event stream).
+    async fn judged_again_opt(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        again: Destination<'_>,
+        navigated: NavigationArrived,
+        events: Option<&Events>,
+    ) -> Result<
+        Option<(
+            PageResponse,
+            Result<(), CallError>,
+            Option<Block>,
+            ConsentObserved,
+        )>,
+        CallError,
+    > {
+        let NavigationArrived {
+            arrived: landed,
+            read_encoding,
+        } = navigated;
+        let arrived_doc = match events {
+            Some(events) => arrived(page_id, landed, events).await,
+            None => match landed {
+                crate::cdp::driver::Arrived::Document(doc) => doc.map(|doc| *doc),
+                crate::cdp::driver::Arrived::Download { .. } => None,
+            },
+        };
+        let Some(ArrivedDocument {
+            mut response,
+            loader,
+        }) = arrived_doc
+        else {
+            return Ok(None);
+        };
+        self.events(page_id)?.judged(&response.request_id);
+        let judging_ctx = judging(page, page_id, again, self.blocks.as_ref());
+        let DetectedNavigation {
+            block,
+            consent_observed,
+            read,
+        } = self
+            .detect_navigation(
+                page,
+                &judging_ctx,
+                &mut response,
+                loader.as_deref(),
+                read_encoding,
+            )
+            .await?;
+        let judged = recovery::judge_with_read(&judging_ctx, &response, read).await;
+        Ok(Some((response, judged, block, consent_observed)))
+    }
+
     /// Loads the page `page_id` once more with its Filter lists off, since
     /// `first` failed for `reason`: to the URL its destination names, or
     /// else its document again. Blocking is learned off for the first
@@ -201,34 +328,8 @@ impl Pages {
         )>,
         CallError,
     > {
-        let NavigationArrived {
-            arrived: landed,
-            read_encoding,
-        } = navigated;
-        let Some(ArrivedDocument {
-            mut response,
-            loader,
-        }) = arrived(page_id, landed, events).await
-        else {
-            return Ok(None);
-        };
-        self.events(page_id)?.judged(&response.request_id);
-        let judging_ctx = judging(page, page_id, again, self.blocks.as_ref());
-        let DetectedNavigation {
-            block,
-            consent_observed,
-            read,
-        } = self
-            .detect_navigation(
-                page,
-                &judging_ctx,
-                &mut response,
-                loader.as_deref(),
-                read_encoding,
-            )
-            .await?;
-        let judged = recovery::judge_with_read(&judging_ctx, &response, read).await;
-        Ok(Some((response, judged, block, consent_observed)))
+        self.judged_again_opt(page_id, page, again, navigated, Some(events))
+            .await
     }
 
     /// Records in Provenance that the page `page_id`'s document at `url`
@@ -260,6 +361,25 @@ impl Pages {
         )
         .await;
     }
+}
+
+/// Outcome of ADR 0047's Filter-list retry run inside the Challenge ladder's
+/// `detected` state.
+pub(super) enum ChallengeRetryResult {
+    /// The retry cleared the challenge and passed the Page check.
+    Cleared {
+        response: PageResponse,
+        consent_observed: ConsentObserved,
+    },
+    /// The retry loaded a document that is still challenged, blocked, or failed
+    /// its Page check.
+    NotCleared {
+        response: PageResponse,
+        judged: Result<(), CallError>,
+        block: Option<Block>,
+    },
+    /// The retry produced no document (e.g. a download).
+    NoDocument,
 }
 
 /// Why a page is loaded once more with blocking off.

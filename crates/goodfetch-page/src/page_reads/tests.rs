@@ -1695,6 +1695,10 @@ fn turn_focus_child_frame_routes_follow_ups_and_check_resets_to_main_frame() {
 ///   specifically 2: `DOM.getDocument` + `Runtime.callFunctionOn`) with 0
 ///   redundant `DOM.resolveNode` calls and 0 extra world creations.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies normal and closed-root document C2 command and world budgets across guard and page-function worlds in one session"
+)]
 fn closed_shadow_root_reads_meet_c2_command_and_world_budgets() {
     #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
     struct GuardReply {
@@ -1795,7 +1799,7 @@ fn closed_shadow_root_reads_meet_c2_command_and_world_budgets() {
                 "normal document isolated read must stay at C2.commands == 1: {sent:?}"
             );
         }
-        assert!(browser.resolved_nodes.is_empty());
+        assert_eq!(browser.resolved_nodes, [] as [i64; 0]);
         assert_eq!(driver.work().read(Row::PageReadWorldCreations), 0);
 
         // 2. Navigate to a document holding 2 closed author shadow roots + 1 user-agent root.

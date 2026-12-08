@@ -243,6 +243,10 @@ fn guard_wait_for_hidden_and_detached_do_not_false_ready_on_isolated_targets() {
 ///
 /// Covers: story:5-17, operation:locator.evaluate
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single real-Chromium browser session proving CSS/getBy* matching, exclusions, strictness, and locator.evaluate across closed shadow roots"
+)]
 fn closed_shadow_root_locators_strictness_exclusions_and_locator_evaluate() {
     let gate = RecordingGate::new();
     let settings = serde_json::from_value::<Map<String, serde_json::Value>>(json!({

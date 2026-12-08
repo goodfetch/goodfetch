@@ -2746,24 +2746,27 @@ impl Pages {
                         owner: &page.owner,
                         test_id_attribute: &page.test_id_attribute,
                     };
-                    let captured =
-                        guard::capture_for_evaluate(&page.driver, &request, &page.clock).await?;
+                    let captured = Box::pin(guard::capture_for_evaluate(
+                        &page.driver,
+                        &request,
+                        &page.clock,
+                    ))
+                    .await?;
                     let reads = page.owner.reads(CdpPage::of(&page.driver)).await?;
-                    if let Some(returned) = reads
-                        .evaluate_captured_element(
-                            page_reads::CapturedTarget {
-                                target: captured.target.as_ref(),
-                                frame: &captured.frame,
-                                guard_bundle: &captured.guard_bundle,
-                                eval_handle: captured.eval_handle,
-                            },
-                            guard::CALL_TAKE_EVAL_TARGET,
-                            &params.function,
-                            params.arg.as_ref(),
-                            world,
-                            LOCATOR_EVALUATE.name,
-                        )
-                        .await?
+                    if let Some(returned) = Box::pin(reads.evaluate_captured_element(
+                        page_reads::CapturedTarget {
+                            target: captured.target.as_ref(),
+                            frame: &captured.frame,
+                            guard_bundle: &captured.guard_bundle,
+                            eval_handle: captured.eval_handle,
+                        },
+                        guard::CALL_TAKE_EVAL_TARGET,
+                        &params.function,
+                        params.arg.as_ref(),
+                        world,
+                        LOCATOR_EVALUATE.name,
+                    ))
+                    .await?
                     {
                         break Ok(returned);
                     }
@@ -2823,27 +2826,27 @@ impl Pages {
                     && CdpPage::of(&page.driver)
                         .probe_main_closed_shadow_roots(false)
                         .await
-                    && let Some((bundle, eval_handle, count)) = guard::collect_for_evaluate_all(
-                        &page.driver,
-                        &reads,
-                        LOCATOR_EVALUATE_ALL.name,
-                        locator_ref,
-                        &page.test_id_attribute,
-                    )
-                    .await?
-                {
-                    return reads
-                        .evaluate_captured_all_main(
-                            &bundle,
-                            eval_handle,
-                            count,
-                            guard::CALL_GET_EVAL_ITEM,
-                            guard::CALL_DROP_EVAL_TARGET,
-                            &params.function,
-                            params.arg.as_ref(),
+                    && let Some((bundle, eval_handle, count)) =
+                        Box::pin(guard::collect_for_evaluate_all(
+                            &page.driver,
+                            &reads,
                             LOCATOR_EVALUATE_ALL.name,
-                        )
-                        .await;
+                            locator_ref,
+                            &page.test_id_attribute,
+                        ))
+                        .await?
+                {
+                    return Box::pin(reads.evaluate_captured_all_main(
+                        &bundle,
+                        eval_handle,
+                        count,
+                        guard::CALL_GET_EVAL_ITEM,
+                        guard::CALL_DROP_EVAL_TARGET,
+                        &params.function,
+                        params.arg.as_ref(),
+                        LOCATOR_EVALUATE_ALL.name,
+                    ))
+                    .await;
                 }
                 reads
                     .evaluate_with_closed_roots(&prepared, LOCATOR_EVALUATE_ALL.name, sync_closed)

@@ -1577,6 +1577,9 @@ mod tests {
         let rt = goodfetch_test_support::runtime();
         rt.block_on(async {
             let worlds = PageWorlds::for_page("page-1");
+            let unreg = |world, ctx, ids: &[i64]| {
+                worlds.unregistered_closed_roots(None, "main", world, ctx, ids)
+            };
             let (status, gen_1) = worlds.closed_roots_status(None, "main");
             assert_eq!(status, ClosedRootsStatus::Unknown);
 
@@ -1600,13 +1603,7 @@ mod tests {
                 ClosedRootsStatus::Present
             );
             assert_eq!(
-                worlds.unregistered_closed_roots(
-                    None,
-                    "main",
-                    ClosedRootWorld::Guard,
-                    10,
-                    &[101, 202]
-                ),
+                unreg(ClosedRootWorld::Guard, 10, &[101, 202]),
                 vec![101, 202]
             );
             worlds.mark_closed_roots_registered(
@@ -1617,41 +1614,19 @@ mod tests {
                 gen_1,
                 &[101, 202],
             );
-            assert!(
-                worlds
-                    .unregistered_closed_roots(
-                        None,
-                        "main",
-                        ClosedRootWorld::Guard,
-                        10,
-                        &[101, 202]
-                    )
-                    .is_empty()
+            assert_eq!(
+                unreg(ClosedRootWorld::Guard, 10, &[101, 202]),
+                [] as [i64; 0]
             );
             assert_eq!(
-                worlds.unregistered_closed_roots(
-                    None,
-                    "main",
-                    ClosedRootWorld::Guard,
-                    10,
-                    &[101, 202, 303]
-                ),
+                unreg(ClosedRootWorld::Guard, 10, &[101, 202, 303]),
                 vec![303]
             );
 
             // PageFunction world tracks its own registrations independently.
             let (_, _, pf_gen) = worlds.main_page_function("main");
             assert!(!worlds.keep_main_page_function_world("main", 20, pf_gen));
-            assert_eq!(
-                worlds.unregistered_closed_roots(
-                    None,
-                    "main",
-                    ClosedRootWorld::PageFunction,
-                    20,
-                    &[101]
-                ),
-                vec![101]
-            );
+            assert_eq!(unreg(ClosedRootWorld::PageFunction, 20, &[101]), vec![101]);
             worlds.mark_closed_roots_registered(
                 None,
                 "main",
@@ -1660,35 +1635,18 @@ mod tests {
                 pf_gen,
                 &[101],
             );
-            assert!(
-                worlds
-                    .unregistered_closed_roots(
-                        None,
-                        "main",
-                        ClosedRootWorld::PageFunction,
-                        20,
-                        &[101]
-                    )
-                    .is_empty()
+            assert_eq!(
+                unreg(ClosedRootWorld::PageFunction, 20, &[101]),
+                [] as [i64; 0]
             );
 
             // Forgetting the guard world clears its registered set while keeping
             // the page-functions world's registrations intact.
             worlds.forget_main_guard("main", 10);
+            assert_eq!(unreg(ClosedRootWorld::Guard, 10, &[101]), vec![101]);
             assert_eq!(
-                worlds.unregistered_closed_roots(None, "main", ClosedRootWorld::Guard, 10, &[101]),
-                vec![101]
-            );
-            assert!(
-                worlds
-                    .unregistered_closed_roots(
-                        None,
-                        "main",
-                        ClosedRootWorld::PageFunction,
-                        20,
-                        &[101]
-                    )
-                    .is_empty()
+                unreg(ClosedRootWorld::PageFunction, 20, &[101]),
+                [] as [i64; 0]
             );
 
             // Navigation drops both status and registered sets; stale generation writes are ignored.

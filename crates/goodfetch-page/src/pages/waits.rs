@@ -399,7 +399,7 @@ impl Pages {
         page.life
             .call(
                 PageEvent::read(context.surface().acts_for_model()),
-                guard::wait(&page.driver, wait, &page.clock),
+                Box::pin(guard::wait(&page.driver, wait, &page.clock)),
             )
             .await
     }

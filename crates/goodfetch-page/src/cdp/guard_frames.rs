@@ -188,13 +188,28 @@ impl CdpPage {
 
         let missing =
             worlds.unregistered_closed_roots(session_key, frame_id, world, context, &root_ids);
-        if missing.is_empty() {
-            return true;
+        if !missing.is_empty() {
+            self.register_closed_shadow_roots(
+                target, frame_id, world, context, generation, &missing,
+            )
+            .await;
         }
 
+        true
+    }
+
+    async fn register_closed_shadow_roots(
+        &self,
+        target: Option<&TargetSession>,
+        frame_id: &str,
+        world: ClosedRootWorld,
+        context: i64,
+        generation: crate::page_worlds::WorldGeneration,
+        missing: &[i64],
+    ) {
         let mut resolved_ids = Vec::with_capacity(missing.len());
         let mut resolved_objects = Vec::with_capacity(missing.len());
-        for root_backend_id in missing {
+        for &root_backend_id in missing {
             if let Ok(resolved) = self
                 .page
                 .command_target(
@@ -214,60 +229,60 @@ impl CdpPage {
             }
         }
 
-        if let Some((first_object, rest_objects)) = resolved_objects.split_first() {
-            let extra_args = (!rest_objects.is_empty()).then(|| {
-                rest_objects
-                    .iter()
-                    .map(|object_id| runtime::CallArgument {
-                        value: None,
-                        unserializable_value: None,
-                        object_id: Some(object_id.clone()),
-                    })
-                    .collect()
-            });
-            let called = self
-                .page
-                .command_target(
-                    target,
-                    &runtime::CallFunctionOnParams {
-                        function_declaration: REGISTER_CLOSED_ROOTS.to_owned(),
-                        object_id: Some(first_object.clone()),
-                        arguments: extra_args,
-                        silent: Some(true),
-                        return_by_value: Some(true),
-                        generate_preview: None,
-                        user_gesture: None,
-                        await_promise: None,
-                        execution_context_id: None,
-                        object_group: None,
-                        throw_on_side_effect: None,
-                        unique_context_id: None,
-                        serialization_options: None,
-                    },
-                )
-                .await;
-            let _ = self
-                .page
-                .command_target(
-                    target,
-                    &runtime::ReleaseObjectGroupParams {
-                        object_group: CLOSED_ROOTS_OBJECT_GROUP.to_owned(),
-                    },
-                )
-                .await;
-            if called.is_ok() {
-                worlds.mark_closed_roots_registered(
-                    session_key,
-                    frame_id,
-                    world,
-                    context,
-                    generation,
-                    &resolved_ids,
-                );
-            }
+        let Some((first_object, rest_objects)) = resolved_objects.split_first() else {
+            return;
+        };
+        let extra_args = (!rest_objects.is_empty()).then(|| {
+            rest_objects
+                .iter()
+                .map(|object_id| runtime::CallArgument {
+                    value: None,
+                    unserializable_value: None,
+                    object_id: Some(object_id.clone()),
+                })
+                .collect()
+        });
+        let called = self
+            .page
+            .command_target(
+                target,
+                &runtime::CallFunctionOnParams {
+                    function_declaration: REGISTER_CLOSED_ROOTS.to_owned(),
+                    object_id: Some(first_object.clone()),
+                    arguments: extra_args,
+                    silent: Some(true),
+                    return_by_value: Some(true),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: None,
+                    execution_context_id: None,
+                    object_group: None,
+                    throw_on_side_effect: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await;
+        let _ = self
+            .page
+            .command_target(
+                target,
+                &runtime::ReleaseObjectGroupParams {
+                    object_group: CLOSED_ROOTS_OBJECT_GROUP.to_owned(),
+                },
+            )
+            .await;
+        if called.is_ok() {
+            let session_key = target.map(|session| session.0.as_str());
+            self.page.worlds().mark_closed_roots_registered(
+                session_key,
+                frame_id,
+                world,
+                context,
+                generation,
+                &resolved_ids,
+            );
         }
-
-        true
     }
 
     /// Lists all child frames currently attached to the page: both same-origin

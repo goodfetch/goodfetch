@@ -16,18 +16,6 @@
 //!   live writer (`run.progress`) shows the attach as `unconfirmed` without
 //!   writing, and when an engine next takes the writer role (`run.abort`), it
 //!   records `unconfirmed` in the Audit log.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration test drives raw WebSocket client, local HTTP fixture, and killed engine process"
-)]
-#![expect(
-    clippy::disallowed_types,
-    reason = "integration test uses TcpListener/TcpStream and AtomicBool for local fixture and raw WebSocket client"
-)]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};

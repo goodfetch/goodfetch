@@ -96,6 +96,11 @@ const GRACE: Duration = Duration::from_secs(2);
 /// reach a click's target before the engine moves it again.
 const MOVE_WAIT: Duration = Duration::from_millis(100);
 
+/// How long recording an accepted consent wall waits to snapshot the page's
+/// cookies and `localStorage` before skipping the diff so the runner's
+/// listener never stalls `Message::Settled` or falls behind on CDP events.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The watch, in a frame's guard world, of whether the pointer reaches a
 /// click's target there.
 const POINTER: &str = include_str!("consent/pointer.js");
@@ -427,28 +432,33 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
         tracing::debug!("the Consent prompt runner sent a message the engine does not read");
         return;
     };
-    // What the first pass found, and a wall left, are taken in the order
-    // the runner reported them, before the page's next event, so a call
-    // waiting on the pass's end finds its wall.
-    match &message {
+    // What the first pass found, and every reported outcome (including a wall
+    // left, consent-item diff, Audit entry, Run index update, and Provenance),
+    // are taken in the order the runner reported them, before the page's next
+    // event, so a call waiting on the pass's `Settled` end observes them all.
+    match message {
         Message::Detected | Message::Settled => {
             first_pass(shared, &frame, &message).await;
-            return;
         }
-        Message::Outcome(outcome) if outcome.action == Action::Wall => {
-            left_wall(shared, &frame, outcome).await;
+        Message::Outcome(outcome) => {
+            if outcome.action == Action::Wall {
+                left_wall(shared, &frame, &outcome).await;
+            }
+            tracing::debug!(action = ?outcome.action, rule = %outcome.rule, "Consent prompt");
+            recorded(shared, &frame, &outcome).await;
         }
-        _ => {}
+        message => {
+            let shared = Arc::clone(shared);
+            let stopping = shared.identity.owner().child_token();
+            shared.identity.clone().spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => {}
+                    () = answer(&shared, &frame, message) => {}
+                }
+            });
+        }
     }
-    let shared = Arc::clone(shared);
-    let stopping = shared.identity.owner().child_token();
-    shared.identity.clone().spawn(async move {
-        tokio::select! {
-            biased;
-            () = stopping.cancelled() => {}
-            () = answer(&shared, &frame, message) => {}
-        }
-    });
 }
 
 /// Prepares the out-of-process iframe on `session`, whose target is
@@ -560,12 +570,7 @@ async fn answer(shared: &Shared, frame: &Frame, message: Message) {
             }
             (id, json!(reply))
         }
-        Message::Outcome(outcome) => {
-            tracing::debug!(action = ?outcome.action, rule = %outcome.rule, "Consent prompt");
-            recorded(shared, frame, &outcome).await;
-            return;
-        }
-        Message::Detected | Message::Settled => return,
+        Message::Outcome(_) | Message::Detected | Message::Settled => return,
     };
     let _ = shared
         .driver
@@ -636,18 +641,7 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
                 entry["domain"] = json!(domain);
                 entry["approval"] = json!({ "key": CONSENT_DOMAINS.name, "layer": approval.layer });
                 if let Some(domain_name) = domain {
-                    let before = shared.pending_accept_snapshot.lock().await.take();
-                    if let Some(before) = before
-                        && let Some(after) = snapshot_consent_state(&shared.driver).await
-                    {
-                        let diff =
-                            crate::cdp::carried::Carried::diff_consent_items(&before, &after);
-                        shared
-                            .accepted_consent
-                            .lock()
-                            .await
-                            .record(&domain_name, diff);
-                    }
+                    record_accepted_consent_diff(shared, &domain_name).await;
                     let origin = Origin {
                         actor: Actor::Engine,
                         surface: None,
@@ -702,6 +696,28 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
         .counted_work()
         .count(Row::NavigationProvenanceEntries);
     provenance(&shared.trace, entry).await;
+}
+
+/// Captures a bounded post-acceptance snapshot and records any consent-set
+/// cookies or `localStorage` entries for `domain`, skipping the diff on
+/// timeout so `consent::listen` never stalls `Message::Settled`.
+async fn record_accepted_consent_diff(shared: &Shared, domain: &str) {
+    let Some(before) = shared.pending_accept_snapshot.lock().await.take() else {
+        return;
+    };
+    match tokio::time::timeout(SNAPSHOT_TIMEOUT, snapshot_consent_state(&shared.driver)).await {
+        Ok(Some(after)) => {
+            let diff = crate::cdp::carried::Carried::diff_consent_items(&before, &after);
+            shared.accepted_consent.lock().await.record(domain, diff);
+        }
+        Ok(None) => {}
+        Err(_) => {
+            tracing::debug!(
+                %domain,
+                "timed out capturing post-acceptance consent state snapshot"
+            );
+        }
+    }
 }
 
 /// Whether `frame` is the page's main frame.

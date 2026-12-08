@@ -701,3 +701,54 @@ fn read_origin_storage_reuses_guard_world_and_retries_once_on_context_gone() {
         );
     });
 }
+
+/// `PageDriver::read_origin_storage` bounds `READ_PAGE_STORAGE` by `call`'s
+/// command limit instead of waiting unboundedly when the renderer stalls.
+#[test]
+fn read_origin_storage_honors_call_deadline_when_cdp_stalls() {
+    runtime().block_on(async {
+        let ((connection, driver), mut played) = replay::connected();
+        let page = PageDriver::played(connection);
+        let call = page.browser.opening();
+        let done = Notify::new();
+        let stopped = Notify::new();
+        let (_, outcome, ()) = tokio::join!(
+            driver.run(),
+            async {
+                let bounded = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    page.read_origin_storage(&call),
+                )
+                .await;
+                done.notify_one();
+                stopped.notified().await;
+                drop(page);
+                bounded
+            },
+            async {
+                let create = played.command().await;
+                assert_eq!(create["method"], "Page.createIsolatedWorld");
+                assert!(
+                    played
+                        .send(&[replay::answer(&create, json!({ "executionContextId": 7 }))])
+                        .await,
+                    "the client left"
+                );
+                let read_cmd = played.command().await;
+                assert_eq!(read_cmd["method"], "Runtime.callFunctionOn");
+                // Deliberately never reply to `READ_PAGE_STORAGE`.
+                done.notified().await;
+                stopped.notify_one();
+                drop(played);
+            },
+        );
+        let err = outcome
+            .expect("read_origin_storage must honor call's deadline instead of hanging past 60s")
+            .expect_err("stalled READ_PAGE_STORAGE must fail with a timeout CallError");
+        assert_eq!(
+            err.code(),
+            goodfetch_protocol::connection::DEADLINE_EXCEEDED.name,
+            "expected deadline_exceeded CallError, got {err:?}"
+        );
+    });
+}

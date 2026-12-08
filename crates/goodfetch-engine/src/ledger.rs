@@ -761,6 +761,15 @@ impl Ledger {
     /// Opens the file as [`Ledger::open`] does when it exists; none when no
     /// engine created it yet, so it holds no Slice.
     fn open_existing(&self) -> Result<Option<Connection>, LedgerError> {
+        // Check absence before calling `sqlite3_open_v2(SQLITE_OPEN_READWRITE)`
+        // without `SQLITE_OPEN_CREATE`: if another engine or thread creates the
+        // file concurrently, SQLite's Unix VFS can observe `ENOENT` on `O_RDWR`
+        // and silently fall back to `O_RDONLY` (causing `SQLITE_READONLY` on
+        // WAL/schema setup), or return `CannotOpen` right before `absent()`
+        // observes the new file. Custom VFSs check existence through SQLite.
+        if self.vfs.is_none() && matches!(self.path.try_exists(), Ok(false)) {
+            return Ok(None);
+        }
         match self.connect(Folder::Exists, Access::ReadWrite) {
             Ok(connection) => Ok(Some(connection)),
             Err(OpenError::Unopened(error))

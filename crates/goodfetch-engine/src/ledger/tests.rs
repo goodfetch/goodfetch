@@ -722,3 +722,46 @@ fn the_wal_stays_beside_the_ledger_once_a_write_closed_its_connection() {
 
     assert!(wal_of(ledger.path()).exists());
 }
+
+/// Readers calling `open_existing` (`limits` / `active_authority`) while
+/// another engine or thread creates the ledger for the first time never fail
+/// with `CannotOpen` when the file appears between SQLite's open attempt and
+/// the absence check.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test opens the ledger from threads of its own, as concurrent calls do"
+)]
+fn concurrent_readers_never_fail_while_another_call_creates_the_ledger() {
+    let env = TestEnv::in_memory();
+    let mut failures = Vec::new();
+    for round in 0..200 {
+        let path = env.home().join(format!("race-{round}.sqlite"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                Ledger::at(path, None)
+                    .usage(Product::Collie, now())
+                    .map(drop)
+            }));
+        }
+        for _ in 0..4 {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                Ledger::at(path, None).limits().map(drop)
+            }));
+        }
+        failures.extend(
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().unwrap().err()),
+        );
+    }
+    assert_eq!(failures, []);
+}

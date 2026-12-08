@@ -1007,9 +1007,10 @@ impl PageDriver {
                 .await?;
             match self
                 .browser
-                .try_send(
+                .try_send_within(
                     Some(&self.session),
                     &world::call_typed::<_, OriginStorage>(READ_PAGE_STORAGE, (), context),
+                    self.browser.deadlines.command_limit(call),
                 )
                 .await
             {

@@ -305,6 +305,7 @@ async fn open_deliver_driver(
         resolved_settings: resolved,
         accounts: None,
         bridge_dir: context.engine().home().root().join("bridge-sinks"),
+        sink_process_cache_dir: context.engine().home().root().join("cache/sink-processes"),
     };
     let run_copy = RunCopy {
         run_id: run_id.as_str().to_owned(),

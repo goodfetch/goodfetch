@@ -490,38 +490,103 @@ impl Primitives for PluginSink {
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {
-        match error {
-            PluginSinkError::Rejected(reason) => Failure::new(FailureKind::RejectedRecords, reason),
-            PluginSinkError::NoRuntime => Failure::new(
-                FailureKind::Permanent,
-                "Sink Plugin requires an active Tokio runtime",
-            ),
-            PluginSinkError::Call(call_error) => {
-                let code = call_error.code();
-                if code == DEADLINE_EXCEEDED.name {
-                    Failure::new(
-                        FailureKind::Transient,
-                        format!(
-                            "deadline_exceeded ({}): {}",
-                            TIMEOUT_SINK_WRITE.name,
-                            call_error.message()
-                        ),
-                    )
-                } else if code == LIMIT_REACHED.name {
-                    Failure::new(FailureKind::QuotaExhausted, call_error.message().to_owned())
-                } else if code == PLUGIN_PERMISSION_DENIED.name || code == PLUGIN_NOT_ALLOWED.name {
-                    Failure::new(FailureKind::Permanent, call_error.message().to_owned())
-                } else if code == SINK_HANDLER_FAILED.name || code == SINK_UNAVAILABLE.name {
-                    Failure::new(
-                        FailureKind::Transient,
-                        format!("{code}: {}", call_error.message()),
-                    )
-                } else {
-                    Failure::new(FailureKind::Transient, call_error.message().to_owned())
-                }
-            }
-        }
+        map_plugin_failure(&self.name, error)
     }
+}
+
+/// Translates a [`PluginSinkError`] into a driver [`Failure`] (ADR 0127).
+///
+/// When a sink process or Sink Plugin answers `sink_handler_failed` with
+/// structured `details.sink_failure_kind`, maps that kind directly without
+/// inspecting third-party error text. Any `"unrecognized"` or unknown kind is
+/// mapped to [`FailureKind::Unrecognized`] (counted as transient by the
+/// driver) and logged at `warn` with its redacted reason.
+#[must_use]
+pub fn map_plugin_failure(sink_name: &str, error: PluginSinkError) -> Failure {
+    match error {
+        PluginSinkError::Rejected(reason) => Failure::new(FailureKind::RejectedRecords, reason),
+        PluginSinkError::NoRuntime => Failure::new(
+            FailureKind::Permanent,
+            "Sink Plugin requires an active Tokio runtime",
+        ),
+        PluginSinkError::Call(call_error) => map_plugin_call_error(sink_name, &call_error),
+    }
+}
+
+fn map_plugin_call_error(sink_name: &str, call_error: &CallError) -> Failure {
+    let code = call_error.code();
+    if code == DEADLINE_EXCEEDED.name {
+        return Failure::new(
+            FailureKind::Transient,
+            format!(
+                "deadline_exceeded ({}): {}",
+                TIMEOUT_SINK_WRITE.name,
+                call_error.message()
+            ),
+        );
+    }
+    if code == LIMIT_REACHED.name {
+        return Failure::new(FailureKind::QuotaExhausted, call_error.message().to_owned());
+    }
+    if code == PLUGIN_PERMISSION_DENIED.name || code == PLUGIN_NOT_ALLOWED.name {
+        return Failure::new(FailureKind::Permanent, call_error.message().to_owned());
+    }
+    if code == SINK_HANDLER_FAILED.name {
+        if let Some(details) = call_error.details()
+            && let Some(kind_str) = details.get("sink_failure_kind").and_then(|v| v.as_str())
+        {
+            let reason = details
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| call_error.message())
+                .to_owned();
+            let retry_after = details
+                .get("retry_after_ms")
+                .and_then(serde_json::Value::as_u64)
+                .map(Duration::from_millis);
+            let kind = match kind_str {
+                "transient" => FailureKind::Transient,
+                "quota_exhausted" => FailureKind::QuotaExhausted,
+                "rejected_records" => FailureKind::RejectedRecords,
+                "auth" => FailureKind::Auth,
+                "gone" => FailureKind::Gone,
+                "permanent" => FailureKind::Permanent,
+                _ => {
+                    tracing::warn!(
+                        sink = sink_name,
+                        sink_failure_kind = kind_str,
+                        reason = %reason,
+                        "sink process reported unrecognized failure; counting as transient"
+                    );
+                    FailureKind::Unrecognized
+                }
+            };
+            let failure = Failure::new(kind, reason);
+            return match (kind, retry_after) {
+                (FailureKind::Transient | FailureKind::QuotaExhausted, Some(wait)) => {
+                    failure.with_retry_after(wait)
+                }
+                _ => failure,
+            };
+        }
+        return Failure::new(
+            FailureKind::Transient,
+            format!("{code}: {}", call_error.message()),
+        );
+    }
+    if code == SINK_UNAVAILABLE.name {
+        return Failure::new(
+            FailureKind::Transient,
+            format!("{code}: {}", call_error.message()),
+        );
+    }
+    tracing::warn!(
+        sink = sink_name,
+        code,
+        message = %call_error.message(),
+        "unrecognized sink plugin CallError; counting as transient"
+    );
+    Failure::new(FailureKind::Unrecognized, call_error.message().to_owned())
 }
 
 #[cfg(test)]

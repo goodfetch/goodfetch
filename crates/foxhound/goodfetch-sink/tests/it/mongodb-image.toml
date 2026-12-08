@@ -1,0 +1,4 @@
+# Pinned MongoDB 8 container image for `goodfetch-plugin-sink-mongodb`
+# conformance integration tests (ADRs 0026 and 0062; issue 1176).
+repository = "docker.io/library/mongo"
+digest = "sha256:528a7717e782a548789e4559c6b416cc262dc997e1825110b2f0b7309c524f47"

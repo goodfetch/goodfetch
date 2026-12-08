@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "51"
+version = "52"
 
 [[capability]]
 name = "sessions.default"
@@ -818,6 +818,10 @@ covers = ["story:6-24", "operation:locator.scroll_collect"]
 [[capability.case]]
 id = "a-main-world-function-skips-the-rows-it-answers-null-for-on-a-list-of-unknown-size"
 covers = ["story:6-24", "operation:locator.scroll_collect"]
+
+[[capability.case]]
+id = "a-scroll-collection-passes-its-one-json-argument-and-refuses-a-non-json-value"
+covers = ["story:6-23", "operation:locator.scroll_collect", "error:page_value_invalid"]
 
 [[capability.case]]
 id = "a-scroll-collection-past-its-timeout-names-what-it-kept-and-a-throw-fails-as-evaluate-fails"

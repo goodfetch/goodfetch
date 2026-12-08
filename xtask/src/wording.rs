@@ -1,6 +1,7 @@
-//! The wording check (ADRs 0035, 0090 and 0097):
-//! - no text published about either Product uses a term of `wording.toml`
-//!   (whole words, case-insensitive, in prose only, skipping code);
+//! The wording check (ADRs 0035, 0090, 0097 and 0150):
+//! - no text published about either Product uses a term or combination of
+//!   `wording.toml` (whole words, case-insensitive, clause-scoped in prose
+//!   only, skipping code);
 //! - no published docs page or rendered skill names "Goodfetch Cloud" before
 //!   it exists (ADRs 0027 and 0097);
 //! - no repository README, docs home, published package README opening, or
@@ -39,10 +40,16 @@ const CONTRACTS: [&str; 2] = [tree::CATALOG, tree::BUNDLE];
 /// The keys of the contract files that hold prose.
 const PROSE_KEYS: [&str; 3] = ["description", "message", "title"];
 
+/// Maximum number of allowlisted filler tokens a `[[combination]]` may permit
+/// between its `lead` and `target` phrases.
+const MAX_COMBINATION_BETWEEN: usize = 2;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {
     term: Vec<TermEntry>,
+    #[serde(default)]
+    combination: Vec<CombinationEntry>,
 }
 
 #[derive(Deserialize)]
@@ -53,33 +60,132 @@ struct TermEntry {
     every_form: bool,
 }
 
-/// One term: its words in a row, lowercased, and whether its last word also
-/// matches every word it starts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CombinationEntry {
+    name: String,
+    lead: Vec<String>,
+    target: Vec<String>,
+    #[serde(default)]
+    between: Vec<String>,
+    #[serde(default)]
+    max_between: usize,
+}
+
+/// One token in a parsed `wording.toml` phrase.
+struct PhraseToken {
+    word: String,
+    /// Whether this token was separated from the previous token by a bare `.`
+    /// (as in `Castle.io`), so it matches `Gap::Dot`, `Gap::Space`, or
+    /// `Gap::Hyphen` rather than only `Gap::Space | Gap::Hyphen`.
+    dot_separated: bool,
+}
+
+/// A single-clause phrase of one or more lowercased words.
+struct Phrase {
+    tokens: Vec<PhraseToken>,
+}
+
+impl Phrase {
+    fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    fn matches(&self, slice: &[Token], every_form: bool) -> bool {
+        if slice.len() < self.tokens.len() {
+            return false;
+        }
+        let last = self.tokens.len() - 1;
+        self.tokens
+            .iter()
+            .zip(slice)
+            .enumerate()
+            .all(|(index, (expected, actual))| {
+                if index > 0 {
+                    let gap_ok = if expected.dot_separated {
+                        matches!(actual.gap, Gap::Dot | Gap::Space | Gap::Hyphen)
+                    } else {
+                        matches!(actual.gap, Gap::Space | Gap::Hyphen)
+                    };
+                    if !gap_ok {
+                        return false;
+                    }
+                }
+                if index == last && every_form {
+                    actual.word.starts_with(expected.word.as_str())
+                } else {
+                    actual.word == expected.word
+                }
+            })
+    }
+}
+
+/// One term: its words in a row within a single clause, lowercased, and
+/// whether its last word also matches every word it starts.
 struct Term {
     text: String,
-    words: Vec<String>,
+    phrase: Phrase,
     every_form: bool,
 }
 
 impl Term {
     /// Whether the term starts at `tokens[0]`.
     fn starts(&self, tokens: &[Token]) -> bool {
-        if tokens.len() < self.words.len() {
-            return false;
-        }
-        let last = self.words.len() - 1;
-        self.words
-            .iter()
-            .zip(tokens)
-            .enumerate()
-            .all(|(index, (word, token))| {
-                if index == last && self.every_form {
-                    token.word.starts_with(word.as_str())
-                } else {
-                    token.word == *word
-                }
-            })
+        self.phrase.matches(tokens, self.every_form)
     }
+}
+
+/// A clause-scoped compound `(lead, target)` rule with optional allowlisted
+/// single-word fillers between them.
+struct Combination {
+    name: String,
+    lead: Vec<Phrase>,
+    target: Vec<Phrase>,
+    between: Vec<String>,
+    max_between: usize,
+}
+
+impl Combination {
+    /// Returns the longest token span matched starting at `tokens[0]`, if any.
+    fn match_len(&self, tokens: &[Token]) -> Option<usize> {
+        let mut longest: Option<usize> = None;
+        for lead in &self.lead {
+            if !lead.matches(tokens, false) {
+                continue;
+            }
+            let after_lead = lead.len();
+            for skipped in 0..=self.max_between {
+                let target_start = after_lead + skipped;
+                if target_start >= tokens.len() {
+                    break;
+                }
+                if skipped > 0 {
+                    let filler = &tokens[target_start - 1];
+                    if !matches!(filler.gap, Gap::Space | Gap::Hyphen)
+                        || !self.between.contains(&filler.word)
+                    {
+                        break;
+                    }
+                }
+                if !matches!(tokens[target_start].gap, Gap::Space | Gap::Hyphen) {
+                    continue;
+                }
+                for target in &self.target {
+                    if target.matches(&tokens[target_start..], false) {
+                        let total = target_start + target.len();
+                        longest = Some(longest.map_or(total, |best| best.max(total)));
+                    }
+                }
+            }
+        }
+        longest
+    }
+}
+
+/// The parsed rules of `wording.toml`.
+struct Rules {
+    terms: Vec<Term>,
+    combinations: Vec<Combination>,
 }
 
 /// How a token is separated from the previous token in prose.
@@ -92,6 +198,9 @@ enum Gap {
     Space,
     /// Separated by a single hyphen (`-`) with no surrounding punctuation.
     Hyphen,
+    /// Separated by a single dot (`.`) with no surrounding whitespace, as in
+    /// `Castle.io`.
+    Dot,
     /// Separated by sentence/clause punctuation, a blank line, or a heading.
     Break,
 }
@@ -115,10 +224,10 @@ enum Place<'a> {
 /// The findings in `text`, a Markdown file at `file` that is published
 /// though no walk reads it, such as a skill's source (ADR 0065).
 pub(crate) fn markdown(root: &Path, file: &str, text: &str) -> Result<Vec<Finding>> {
-    let terms = read_terms(root)?;
+    let rules = read_rules(root)?;
     let mut findings = Vec::new();
     let prose = markdown_prose(text);
-    scan(&terms, &prose, &Place::Lines(file), &mut findings);
+    scan(&rules, &prose, &Place::Lines(file), &mut findings);
     Ok(findings)
 }
 
@@ -142,7 +251,7 @@ pub(crate) fn rendered_skill(
 }
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
-    let terms = read_terms(root)?;
+    let rules = read_rules(root)?;
     let mut findings = Vec::new();
     for file in tree::files(root, "")? {
         let Some(kind) = kind(&file) else {
@@ -153,7 +262,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         match kind {
             Kind::Markdown => {
                 let prose = markdown_prose(&text);
-                scan(&terms, &prose, &Place::Lines(&file), &mut findings);
+                scan(&rules, &prose, &Place::Lines(&file), &mut findings);
                 if is_docs_page(&file) {
                     scan_goodfetch_cloud(&prose, &file, &mut findings);
                 }
@@ -172,7 +281,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                 for (pointer, text) in strings(&value, "", &|key| PROSE_KEYS.contains(&key)) {
                     let prose = markdown_prose(&text);
                     scan(
-                        &terms,
+                        &rules,
                         &prose,
                         &Place::Field(&file, &pointer),
                         &mut findings,
@@ -189,7 +298,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                     .into_iter()
                     .filter(|(pointer, _)| is_published_field(&prefix, pointer))
                 {
-                    scan(&terms, &text, &Place::Field(&file, &pointer), &mut findings);
+                    scan(&rules, &text, &Place::Field(&file, &pointer), &mut findings);
                     if pointer == format!("{prefix}/description") {
                         let cleaned = blank_code_spans(&text);
                         if is_collie_first_mention_manifest(&file) {
@@ -214,26 +323,94 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     Ok(findings)
 }
 
-fn read_terms(root: &Path) -> Result<Vec<Term>> {
+fn parse_phrase(raw: &str, context: &str) -> Result<Phrase> {
+    let parsed = tokens(raw);
+    if parsed.is_empty() {
+        bail!("{LIST}: {context} has no word");
+    }
+    for token in parsed.iter().skip(1) {
+        if !matches!(token.gap, Gap::Space | Gap::Hyphen | Gap::Dot) {
+            bail!("{LIST}: {context} ({raw:?}) crosses a clause or punctuation break");
+        }
+    }
+    let tokens = parsed
+        .into_iter()
+        .map(|token| PhraseToken {
+            word: token.word,
+            dot_separated: token.gap == Gap::Dot,
+        })
+        .collect();
+    Ok(Phrase { tokens })
+}
+
+fn read_rules(root: &Path) -> Result<Rules> {
     let text =
         std::fs::read_to_string(root.join(LIST)).with_context(|| format!("reading {LIST}"))?;
     let list: List = toml::from_str(&text).with_context(|| format!("reading {LIST}"))?;
-    let mut terms = Vec::new();
+    let mut terms = Vec::with_capacity(list.term.len());
     for entry in list.term {
-        let words: Vec<String> = tokens(&entry.words)
-            .into_iter()
-            .map(|token| token.word)
-            .collect();
-        if words.is_empty() {
-            bail!("{LIST}: a term has no word");
-        }
+        let phrase = parse_phrase(&entry.words, "a term")?;
         terms.push(Term {
             text: entry.words,
-            words,
+            phrase,
             every_form: entry.every_form,
         });
     }
-    Ok(terms)
+    let mut combinations = Vec::with_capacity(list.combination.len());
+    for entry in list.combination {
+        if entry.name.trim().is_empty() {
+            bail!("{LIST}: a combination has no name");
+        }
+        if entry.max_between > MAX_COMBINATION_BETWEEN {
+            bail!(
+                "{LIST}: combination {:?} max_between={} exceeds maximum {MAX_COMBINATION_BETWEEN}",
+                entry.name,
+                entry.max_between
+            );
+        }
+        if entry.lead.is_empty() {
+            bail!("{LIST}: combination {:?} has no lead phrases", entry.name);
+        }
+        if entry.target.is_empty() {
+            bail!("{LIST}: combination {:?} has no target phrases", entry.name);
+        }
+        let mut lead = Vec::with_capacity(entry.lead.len());
+        for raw in &entry.lead {
+            lead.push(parse_phrase(
+                raw,
+                &format!("combination {:?} lead", entry.name),
+            )?);
+        }
+        let mut target = Vec::with_capacity(entry.target.len());
+        for raw in &entry.target {
+            target.push(parse_phrase(
+                raw,
+                &format!("combination {:?} target", entry.name),
+            )?);
+        }
+        let mut between = Vec::with_capacity(entry.between.len());
+        for raw in &entry.between {
+            let parsed = tokens(raw);
+            if parsed.len() != 1 {
+                bail!(
+                    "{LIST}: combination {:?} between entry {raw:?} must be a single word",
+                    entry.name
+                );
+            }
+            between.push(parsed.into_iter().next().expect("len == 1").word);
+        }
+        combinations.push(Combination {
+            name: entry.name,
+            lead,
+            target,
+            between,
+            max_between: entry.max_between,
+        });
+    }
+    Ok(Rules {
+        terms,
+        combinations,
+    })
 }
 
 enum Kind {
@@ -354,23 +531,56 @@ fn strings(value: &Value, pointer: &str, wanted: &dyn Fn(&str) -> bool) -> Vec<(
     found
 }
 
-/// Adds a finding for each term in `text`.
-fn scan(terms: &[Term], text: &str, place: &Place<'_>, findings: &mut Vec<Finding>) {
+/// Formats a matched slice of tokens using their intra-clause separators.
+fn format_matched_phrase(slice: &[Token]) -> String {
+    let mut out = String::new();
+    for (index, token) in slice.iter().enumerate() {
+        if index > 0 {
+            match token.gap {
+                Gap::Hyphen => out.push('-'),
+                Gap::Dot => out.push('.'),
+                Gap::Start | Gap::Space | Gap::Break => out.push(' '),
+            }
+        }
+        out.push_str(&token.word);
+    }
+    out
+}
+
+/// Adds a finding for each term and combination in `text`.
+fn scan(rules: &Rules, text: &str, place: &Place<'_>, findings: &mut Vec<Finding>) {
     let tokens = tokens(text);
     for start in 0..tokens.len() {
-        for term in terms.iter().filter(|term| term.starts(&tokens[start..])) {
-            let subject = match place {
-                Place::Lines(file) => format!("{file}:{}", tokens[start].line),
-                Place::Field(file, pointer) => format!("{file}#{pointer}"),
-            };
+        let subject = || match place {
+            Place::Lines(file) => format!("{file}:{}", tokens[start].line),
+            Place::Field(file, pointer) => format!("{file}#{pointer}"),
+        };
+        for term in rules
+            .terms
+            .iter()
+            .filter(|term| term.starts(&tokens[start..]))
+        {
             findings.push(Finding::new(
                 "wording",
-                subject,
+                subject(),
                 format!(
-                    "\"{}\" is on the wording list ({LIST}, ADRs 0035 and 0097); rewrite the sentence",
+                    "\"{}\" is on the wording list ({LIST}, ADRs 0035, 0097 and 0150); rewrite the sentence",
                     term.text
                 ),
             ));
+        }
+        for combination in &rules.combinations {
+            if let Some(len) = combination.match_len(&tokens[start..]) {
+                let matched = format_matched_phrase(&tokens[start..start + len]);
+                findings.push(Finding::new(
+                    "wording",
+                    subject(),
+                    format!(
+                        "\"{matched}\" matches wording combination \"{}\" ({LIST}, ADRs 0035, 0097 and 0150); rewrite the sentence",
+                        combination.name
+                    ),
+                ));
+            }
         }
     }
 }
@@ -704,6 +914,8 @@ fn tokens(text: &str) -> Vec<Token> {
                     }
                 } else if separator == "-" {
                     Gap::Hyphen
+                } else if separator == "." {
+                    Gap::Dot
                 } else if is_soft_gap(&separator) {
                     Gap::Space
                 } else {

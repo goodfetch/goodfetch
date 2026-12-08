@@ -23,8 +23,8 @@
 //! | Primitive | CDP | `WebDriver BiDi` | Playwright's driver |
 //! |---|---|---|---|
 //! | [`CdpPage::pointer_click`]: a left click at a point of the page's viewport, as trusted input | `Input.dispatchMouseEvent` ×3: `mouseMoved`, `mousePressed` and `mouseReleased`, written as one burst | one `input.performActions` with a `pointer` source: `pointerMove`, `pointerDown` and `pointerUp` | `mouseClick` |
-//! | [`CdpPage::pointer_move_to`], [`CdpPage::pointer_press_release`], [`CdpPage::pointer_down`], [`CdpPage::pointer_drag_to`], [`CdpPage::pointer_up`] and [`CdpPage::pointer_wheel`]: step-by-step pointer motion, press-and-release burst, press-and-hold and wheel notches, as trusted input within the action's deadline | `Input.dispatchMouseEvent`: `mouseMoved`, `[mousePressed, mouseReleased]` burst, `mousePressed`, `mouseMoved` with left button mask, `mouseReleased` and `mouseWheel` | `input.performActions` with `pointer` or `wheel` sources | `mouseMove`, `mouseDown`, `mouseUp` and `mouseWheel` |
-//! | [`CdpPage::press_keys`]: a key or a combination pressed on the focused element, as trusted input | one `Input.dispatchKeyEvent` for each key down and key up, written as one burst | one `input.performActions` with a `key` source: a `keyDown` and a `keyUp` for each key | `keyboardDown` and `keyboardUp`, or `keyboardPress` for one key |
+//! | [`CdpPage::pointer_move_to`], [`CdpPage::pointer_down`], [`CdpPage::pointer_drag_to`], [`CdpPage::pointer_up`], [`CdpPage::pointer_up_best_effort`] and [`CdpPage::pointer_wheel`]: step-by-step pointer motion, split press-and-release with cancel-safe drop release, press-and-hold and wheel notches, as trusted input within the action's deadline | `Input.dispatchMouseEvent`: `mouseMoved`, `mousePressed`, `mouseMoved` with left button mask, `mouseReleased` and `mouseWheel` | `input.performActions` with `pointer` or `wheel` sources | `mouseMove`, `mouseDown`, `mouseUp` and `mouseWheel` |
+//! | [`CdpPage::press_keys`], [`CdpPage::key_down`], [`CdpPage::key_up`] and [`CdpPage::key_up_best_effort`]: a key or a combination pressed on the focused element, as one burst or split into down/up halves with cancel-safe drop release, as trusted input | one `Input.dispatchKeyEvent` for each key down and key up | one `input.performActions` with a `key` source: a `keyDown` and a `keyUp` for each key | `keyboardDown` and `keyboardUp`, or `keyboardPress` for one key |
 //! | [`CdpPage::press_held`] and [`CdpPage::keys_going`]: keys pressed, or pressed down or released, on whatever has focus, with the keys the page's keyboard holds, as trusted input | one `Input.dispatchKeyEvent` for each key down and key up, each call's written as one burst | one `input.performActions` with a `key` source | `keyboardPress`, `keyboardDown` and `keyboardUp` |
 //! | [`CdpPage::mouse_move`], [`CdpPage::mouse_button`], [`CdpPage::mouse_click`] and [`CdpPage::mouse_wheel`]: the mouse moved in steps, a button pressed or released, clicks, and the wheel turned, with the buttons and keys held, as trusted input | `Input.dispatchMouseEvent`: `mouseMoved`, `mousePressed`, `mouseReleased` and `mouseWheel`, each call's written as one burst | one `input.performActions` with a `pointer` source (`pointerMove`, `pointerDown` and `pointerUp`), or with a `wheel` source's `scroll` | `mouseMove`, `mouseDown`, `mouseUp`, `mouseClick` and `mouseWheel` |
 //! | [`CdpPage::touch_tap`]: a tap at a point of the page's viewport with one finger, as trusted input | `Input.dispatchTouchEvent` ×2: `touchStart` and `touchEnd`, written as one burst | one `input.performActions` with a `pointer` source of `pointerType` `touch` | `touchscreenTap` |
@@ -145,9 +145,20 @@ pub(crate) struct TargetId(goodfetch_cdp::generated::target::TargetID);
 
 /// The key events that press one key or combination, from the first key
 /// down to the last key up, as [`keys::events`] spells them: sent whole by
-/// [`CdpPage::press_keys`], never read.
+/// [`CdpPage::press_keys`] or split into down and up halves by
+/// [`CdpPage::key_down`] / [`CdpPage::key_up`], never read.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct KeyPress(Vec<goodfetch_cdp::generated::input::DispatchKeyEventParams>);
+
+impl KeyPress {
+    fn down_events(&self) -> &[goodfetch_cdp::generated::input::DispatchKeyEventParams] {
+        &self.0[..self.0.len() / 2]
+    }
+
+    fn up_events(&self) -> &[goodfetch_cdp::generated::input::DispatchKeyEventParams] {
+        &self.0[self.0.len() / 2..]
+    }
+}
 
 /// The command that opens a page's target, which an ended lease withholds
 /// before it leaves (ADR 0087).
@@ -229,23 +240,6 @@ impl CdpPage {
         self.page.command_for(&moved, call).await.map(drop)
     }
 
-    /// Presses and releases the left mouse button at (`x`, `y`) as one
-    /// atomic burst, after the pointer has already moved there.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future sends both events or neither, leaving no button
-    /// down.
-    pub(crate) async fn pointer_press_release(
-        &self,
-        x: f64,
-        y: f64,
-        call: &Call,
-    ) -> Result<(), CallError> {
-        let [_, pressed, released] = pointer_click(x, y);
-        self.page.burst(&[pressed, released], call).await
-    }
-
     /// Presses the left mouse button at (`x`, `y`), within `call`'s deadline.
     pub(crate) async fn pointer_down(&self, x: f64, y: f64, call: &Call) -> Result<(), CallError> {
         let [_, pressed, _] = pointer_click(x, y);
@@ -276,6 +270,15 @@ impl CdpPage {
         self.page.command_for(&released, call).await.map(drop)
     }
 
+    /// Synchronously queues a best-effort left-button release at (`x`, `y`)
+    /// without waiting for a reply, used by cancel-safe drop guards so a
+    /// dropped click or press-and-hold leaves no button depressed and no
+    /// pending CDP orphan.
+    pub(crate) fn pointer_up_best_effort(&self, x: f64, y: f64) {
+        let [_, _, released] = pointer_click(x, y);
+        self.page.send_best_effort(&released);
+    }
+
     /// Sends one wheel notch `(dx, dy)` at `(x, y)` in the page's viewport,
     /// as trusted input, within `call`'s deadline.
     pub(crate) async fn pointer_wheel(
@@ -304,5 +307,28 @@ impl CdpPage {
     /// leaves no key down.
     pub(crate) async fn press_keys(&self, press: &KeyPress, call: &Call) -> Result<(), CallError> {
         self.page.burst(&press.0, call).await
+    }
+
+    /// Sends only the key-down half of `press` to the focused element within
+    /// `call`'s deadline. Pair with a cancel-safe drop guard calling
+    /// [`key_up_best_effort`](Self::key_up_best_effort) before awaiting a
+    /// key dwell and [`key_up`](Self::key_up).
+    pub(crate) async fn key_down(&self, press: &KeyPress, call: &Call) -> Result<(), CallError> {
+        self.page.burst(press.down_events(), call).await
+    }
+
+    /// Sends only the key-up half of `press` to the focused element within
+    /// `call`'s deadline.
+    pub(crate) async fn key_up(&self, press: &KeyPress, call: &Call) -> Result<(), CallError> {
+        self.page.burst(press.up_events(), call).await
+    }
+
+    /// Synchronously queues best-effort key-up events for `press` without
+    /// waiting for a reply, used by cancel-safe drop guards so a dropped
+    /// keystroke leaves no key depressed and no pending CDP orphan.
+    pub(crate) fn key_up_best_effort(&self, press: &KeyPress) {
+        for event in press.up_events() {
+            self.page.send_best_effort(event);
+        }
     }
 }

@@ -767,6 +767,7 @@ fn check_argument_serializes_exact_wire_json() {
         mime_type: Some("text/plain".to_owned()),
         content_base64: "YQ==".to_owned(),
     }];
+    let click_offsets = [[0.1, -0.05], [-0.12, 0.08]];
     let full = argument(
         Target::Locator("", Some(&by), &steps),
         "hover",
@@ -778,6 +779,7 @@ fn check_argument_serializes_exact_wire_json() {
             events: &HOVER_EVENTS,
             options: Some(&options),
             files: Some(&files),
+            click_offsets: Some(&click_offsets),
         },
     );
     assert_eq!(
@@ -787,6 +789,7 @@ fn check_argument_serializes_exact_wire_json() {
             "events": ["pointermove", "mousemove", "pointerenter", "mouseenter"],
             "slice": 250,
             "human_scroll": true,
+            "click_offsets": click_offsets,
             "force": true,
             "options": options,
             "files": files,
@@ -868,4 +871,351 @@ fn wait_argument_serializes_exact_wire_json() {
             "max": 5,
         })
     );
+}
+
+/// `PressSequentially` routes its command counts to `C3.commands.human_input`
+/// when human-like input is active and keeps `C3.commands.press` when off.
+#[test]
+fn press_sequentially_routes_human_input_counts() {
+    let seq = Action::PressSequentially {
+        text: "abc".to_owned(),
+        delay: Duration::ZERO,
+    };
+    assert_eq!(seq.commands(false), Row::ActionPressCommands);
+    assert_eq!(seq.commands(true), Row::ActionHumanInputCommands);
+}
+
+/// Builds a scripted `Turn` + `PageDriver` + `Played` + connection driver for
+/// human-input dispatch tests.
+async fn scripted_turn(
+    operation: &'static str,
+) -> (
+    crate::cdp::driver::PageDriver,
+    replay::Played,
+    impl std::future::Future<Output = ()>,
+    Turn,
+    GestureOrder,
+) {
+    let (driver, played, connection) = played_page();
+    let (mut order, _asks) = GestureOrder::new();
+    let (tx, rx) = oneshot::channel();
+    order.ask(tx);
+    let granted = rx.await.expect("gesture turn granted");
+    let turn = Turn::granted(
+        CdpPage::of(&driver),
+        driver.worlds().clone(),
+        operation,
+        granted,
+    );
+    (driver, played, connection, turn, order)
+}
+
+/// Human-like click emits approach moves, a non-zero hover-settle pause before
+/// `mousePressed`, and a non-zero log-normal button hold dwell before
+/// `mouseReleased`, verified deterministically via the paused `Clock`.
+#[test]
+fn human_click_emits_hover_settle_and_press_dwell_using_clock() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, mut turn, _order) =
+            scripted_turn("locator.click").await;
+        let input = PageHumanInput::new(Entropy::seeded(7), Arc::new(Shapes::GhostCursor));
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(5);
+        let target = Point { x: 320.0, y: 240.0 };
+        let viewport = Viewport {
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        let mut events: Vec<(String, tokio::time::Instant, f64, f64)> = Vec::new();
+        let outcome = {
+            let action = human::click(&mut turn, &input, (target, viewport), (&clock, end));
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Input.dispatchMouseEvent" => {
+                                let kind = command["params"]["type"].as_str().unwrap().to_owned();
+                                let x = command["params"]["x"].as_f64().unwrap();
+                                let y = command["params"]["y"].as_f64().unwrap();
+                                events.push((kind, clock.now(), x, y));
+                                json!({})
+                            }
+                            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+                            "Runtime.evaluate" => {
+                                json!({ "result": { "type": "object", "objectId": "guard-1" } })
+                            }
+                            "Runtime.callFunctionOn" => {
+                                json!({ "result": { "type": "object", "value": { "state": "landed" } } })
+                            }
+                            _ => json!({}),
+                        };
+                        played.send(&[replay::answer(&command, reply)]).await;
+                    }
+                }
+            }
+        };
+        assert!(matches!(outcome, Ok(Landed::Landed)), "{outcome:?}");
+        let down_idx = events
+            .iter()
+            .position(|(kind, ..)| kind == "mousePressed")
+            .expect("mousePressed sent");
+        let up_idx = events
+            .iter()
+            .position(|(kind, ..)| kind == "mouseReleased")
+            .expect("mouseReleased sent");
+        assert!(down_idx >= 1, "expected approach moves before mousePressed");
+        assert_eq!(up_idx, down_idx + 1, "expected mouseReleased right after mousePressed");
+        let hover_settle = events[down_idx].1.saturating_duration_since(events[down_idx - 1].1);
+        let press_dwell = events[up_idx].1.saturating_duration_since(events[down_idx].1);
+        assert!(
+            (Duration::from_millis(35)..=Duration::from_millis(140)).contains(&hover_settle),
+            "hover_settle={hover_settle:?}"
+        );
+        assert!(
+            (Duration::from_millis(55)..=Duration::from_millis(135)).contains(&press_dwell),
+            "press_dwell={press_dwell:?}"
+        );
+        assert_eq!((events[down_idx].2, events[down_idx].3), (target.x, target.y));
+        assert_eq!((events[up_idx].2, events[up_idx].3), (target.x, target.y));
+
+        let work = driver.work().clone();
+        drop((turn, driver, played));
+        connection.await;
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Dropping a human-like click future mid-dwell (after `mousePressed` is
+/// acknowledged, while sleeping in `press_dwell`) queues a best-effort
+/// `mouseReleased` and leaves zero `C1.pending_orphans`.
+#[test]
+fn human_click_dropped_mid_dwell_releases_pointer_without_pending_orphans() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, mut turn, _order) =
+            scripted_turn("locator.click").await;
+        let input = PageHumanInput::new(Entropy::seeded(19), Arc::new(Shapes::GhostCursor));
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(5);
+        let target = Point { x: 400.0, y: 220.0 };
+        let viewport = Viewport {
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        let mut down_at = None;
+        let mut cancelled_at = None;
+        let released_at = {
+            let mut action = Some(Box::pin(human::click(
+                &mut turn,
+                &input,
+                (target, viewport),
+                (&clock, end),
+            )));
+            let mut cancel_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match action.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    } => panic!("expected cancellation before completion, got {res:?}"),
+                    () = async {
+                        match cancel_timer.as_mut() {
+                            Some(sleep) => sleep.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        cancel_timer = None;
+                        cancelled_at = Some(clock.now());
+                        // Drop the click future mid-dwell (10 ms into >= 55 ms press_dwell).
+                        action = None;
+                    }
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        if command["method"] == "Input.dispatchMouseEvent" {
+                            let kind = command["params"]["type"].as_str().unwrap().to_owned();
+                            let x = command["params"]["x"].as_f64().unwrap();
+                            let y = command["params"]["y"].as_f64().unwrap();
+                            if kind == "mousePressed" {
+                                down_at = Some(clock.now());
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                                cancel_timer = Some(Box::pin(tokio::time::sleep(
+                                    Duration::from_millis(10),
+                                )));
+                            } else if kind == "mouseReleased" && cancelled_at.is_some() {
+                                break (x, y);
+                            } else {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        } else {
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                    }
+                }
+            }
+        };
+        assert_eq!(released_at, (target.x, target.y));
+        assert_eq!(
+            cancelled_at
+                .unwrap()
+                .saturating_duration_since(down_at.unwrap()),
+            Duration::from_millis(10)
+        );
+        let work = driver.work().clone();
+        drop((turn, driver, played));
+        connection.await;
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Human-like `fill` emits separated `keyDown` and `keyUp` events with
+/// non-zero log-normal dwell, runs `verifyFill`, and leaves zero orphans.
+#[test]
+fn human_fill_emits_split_key_dwell_and_verifies_value() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, mut turn, _order) =
+            scripted_turn("locator.fill").await;
+        let input = PageHumanInput::new(Entropy::seeded(3), Arc::new(Shapes::GhostCursor));
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(10);
+
+        let mut key_events: Vec<(String, String, tokio::time::Instant)> = Vec::new();
+        let mut saw_verify = false;
+        let outcome = {
+            let action = human::fill(&mut turn, &input, "ab", (&clock, end));
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Input.dispatchKeyEvent" => {
+                                let kind = command["params"]["type"].as_str().unwrap().to_owned();
+                                let key = command["params"]["key"].as_str().unwrap().to_owned();
+                                key_events.push((kind, key, clock.now()));
+                                json!({})
+                            }
+                            "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+                            "Runtime.callFunctionOn" => {
+                                saw_verify = true;
+                                json!({ "result": { "type": "boolean", "value": true } })
+                            }
+                            _ => json!({}),
+                        };
+                        played.send(&[replay::answer(&command, reply)]).await;
+                    }
+                }
+            }
+        };
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(saw_verify, "expected verifyFill call after human::fill");
+        assert!(
+            key_events.len() >= 4 && key_events.len().is_multiple_of(2),
+            "{key_events:?}"
+        );
+        for pair in key_events.as_chunks::<2>().0 {
+            assert!(
+                pair[0].0 == "keyDown" || pair[0].0 == "rawKeyDown",
+                "expected keyDown first: {pair:?}"
+            );
+            assert_eq!(pair[1].0, "keyUp", "expected keyUp second: {pair:?}");
+            assert_eq!(pair[0].1, pair[1].1);
+            let dwell = pair[1].2.saturating_duration_since(pair[0].2);
+            assert!(
+                (Duration::from_millis(55)..=Duration::from_millis(120)).contains(&dwell),
+                "unexpected key dwell {dwell:?} for {:?}",
+                pair[0].1
+            );
+        }
+        let work = driver.work().clone();
+        drop((turn, driver, played));
+        connection.await;
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Dropping a human-like `press_sequentially` future mid-dwell sends a
+/// best-effort `keyUp` for the depressed key and leaves zero `C1.pending_orphans`.
+#[test]
+fn human_press_sequentially_dropped_mid_dwell_releases_key_without_pending_orphans() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection, mut turn, _order) =
+            scripted_turn("locator.press_sequentially").await;
+        let input = PageHumanInput::new(Entropy::seeded(5), Arc::new(Shapes::GhostCursor));
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let end = clock.now() + Duration::from_secs(10);
+
+        let mut dropped_key = None;
+        let mut cancelled = false;
+        let released_key = {
+            let mut action = Some(Box::pin(human::press_sequentially(
+                &mut turn,
+                &input,
+                "xy\n",
+                (&clock, end),
+            )));
+            let mut cancel_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match action.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    } => panic!("expected cancellation mid-dwell, got {res:?}"),
+                    () = async {
+                        match cancel_timer.as_mut() {
+                            Some(sleep) => sleep.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        cancel_timer = None;
+                        cancelled = true;
+                        // Drop the typing future mid-dwell (10 ms into >= 55 ms key dwell).
+                        action = None;
+                    }
+                    () = &mut connection => panic!("scripted page connection ended early"),
+                    command = played.command() => {
+                        if command["method"] == "Input.dispatchKeyEvent" {
+                            let kind = command["params"]["type"].as_str().unwrap().to_owned();
+                            let key = command["params"]["key"].as_str().unwrap().to_owned();
+                            if dropped_key.is_none() && (kind == "keyDown" || kind == "rawKeyDown") {
+                                dropped_key = Some(key);
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                                cancel_timer = Some(Box::pin(tokio::time::sleep(
+                                    Duration::from_millis(10),
+                                )));
+                            } else if kind == "keyUp" && cancelled {
+                                break key;
+                            } else {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        } else {
+                            played.send(&[replay::answer(&command, json!({}))]).await;
+                        }
+                    }
+                }
+            }
+        };
+        assert!(cancelled);
+        assert_eq!(Some(released_key), dropped_key);
+        let work = driver.work().clone();
+        drop((turn, driver, played));
+        connection.await;
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
 }

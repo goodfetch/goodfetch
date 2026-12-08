@@ -696,6 +696,22 @@ impl Turn {
         self.cdp.press_keys(press, &self.call).await
     }
 
+    /// Sends the key-down half of `press` within this gesture's deadline.
+    pub(crate) async fn key_down(&self, press: &KeyPress) -> Result<(), CallError> {
+        self.cdp.key_down(press, &self.call).await
+    }
+
+    /// Sends the key-up half of `press` within this gesture's deadline.
+    pub(crate) async fn key_up(&self, press: &KeyPress) -> Result<(), CallError> {
+        self.cdp.key_up(press, &self.call).await
+    }
+
+    /// Clone of the underlying [`CdpPage`] handle for cancel-safe drop guards
+    /// releasing held pointer buttons or keys.
+    pub(crate) fn cdp(&self) -> CdpPage {
+        self.cdp.clone()
+    }
+
     /// Clicks at `(x, y)` in the page's viewport within this gesture's deadline.
     pub(crate) async fn pointer_click(&self, x: f64, y: f64) -> Result<(), CallError> {
         self.cdp.pointer_click(x, y, &self.call).await
@@ -704,11 +720,6 @@ impl Turn {
     /// Moves the pointer to `(x, y)` in the page's viewport within this gesture's deadline.
     pub(crate) async fn pointer_move_to(&self, x: f64, y: f64) -> Result<(), CallError> {
         self.cdp.pointer_move_to(x, y, &self.call).await
-    }
-
-    /// Presses and releases the primary button at `(x, y)` within this gesture's deadline.
-    pub(crate) async fn pointer_press_release(&self, x: f64, y: f64) -> Result<(), CallError> {
-        self.cdp.pointer_press_release(x, y, &self.call).await
     }
 
     /// Presses the primary button at `(x, y)` within this gesture's deadline.

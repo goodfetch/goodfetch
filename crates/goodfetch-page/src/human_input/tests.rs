@@ -167,7 +167,13 @@ proptest! {
         let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false)).typing(&text, budget);
 
         prop_assert_eq!(replay(&strokes), text);
-        prop_assert!(strokes.iter().map(|step| step.after).sum::<Duration>() <= budget);
+        prop_assert!(
+            strokes
+                .iter()
+                .map(|step| step.after + step.dwell)
+                .sum::<Duration>()
+                <= budget
+        );
     }
 
     /// For every seed, a press-and-hold approaches the target, holds with
@@ -350,4 +356,107 @@ fn unusable_recordings_are_refused(#[case] file: Vec<u8>, #[case] expected: &str
         RecordingsError::Empty => "Empty",
     };
     assert_eq!(kind, expected);
+}
+
+/// Click offset candidates are deterministic per seed, bounded inside the inner
+/// safe band (`[-0.325, 0.325]`), and avoid exact dead-center `(0, 0)`.
+#[test]
+fn click_offsets_are_deterministic_and_inside_inner_safe_band() {
+    let first = HumanInput::new(Entropy::seeded(11), shapes(false)).click_offsets();
+    let again = HumanInput::new(Entropy::seeded(11), shapes(false)).click_offsets();
+    let other = HumanInput::new(Entropy::seeded(12), shapes(false)).click_offsets();
+
+    assert_eq!(first, again);
+    assert_ne!(first, other);
+    assert_eq!(first.len(), super::CLICK_OFFSET_CANDIDATES);
+    for [dx, dy] in first {
+        assert!(dx.is_finite() && dy.is_finite());
+        assert!(
+            (-0.325..=0.325).contains(&dx) && (-0.325..=0.325).contains(&dy),
+            "offset outside inner safe band: [{dx}, {dy}]"
+        );
+        assert!(
+            dx.abs() > f64::EPSILON || dy.abs() > f64::EPSILON,
+            "offset should not be exact geometric center"
+        );
+    }
+}
+
+/// A human-like click plan includes non-zero log-normal hover-settle and
+/// button-hold dwell within the specified bands when unscaled, and scales
+/// cleanly to fit any tight action budget.
+#[test]
+fn click_plan_has_hover_settle_and_press_dwell_within_budget() {
+    let target = Point { x: 400.0, y: 300.0 };
+    for seed in 0..30 {
+        let mut input = HumanInput::new(Entropy::seeded(seed), shapes(false));
+        let generous = Duration::from_secs(5);
+        let plan = input.click_plan(target, VIEWPORT, generous);
+        assert!(!plan.approach.is_empty() && plan.approach.len() <= EVENTS_PER_GESTURE);
+        assert_eq!(plan.approach[plan.approach.len() - 1].to, target);
+        assert!(
+            plan.hover_settle >= Duration::from_millis(35)
+                && plan.hover_settle <= Duration::from_millis(140),
+            "seed {seed}: hover_settle={:?}",
+            plan.hover_settle
+        );
+        assert!(
+            plan.press_dwell >= Duration::from_millis(55)
+                && plan.press_dwell <= Duration::from_millis(135),
+            "seed {seed}: press_dwell={:?}",
+            plan.press_dwell
+        );
+        let total: Duration = plan
+            .approach
+            .iter()
+            .map(|step| step.after)
+            .sum::<Duration>()
+            + plan.hover_settle
+            + plan.press_dwell;
+        assert!(total <= generous, "seed {seed}: total={total:?}");
+
+        let tight = Duration::from_millis(80);
+        let tight_plan = HumanInput::new(Entropy::seeded(seed), shapes(false))
+            .click_plan(target, VIEWPORT, tight);
+        let tight_total: Duration = tight_plan
+            .approach
+            .iter()
+            .map(|step| step.after)
+            .sum::<Duration>()
+            + tight_plan.hover_settle
+            + tight_plan.press_dwell;
+        assert!(
+            tight_total <= tight,
+            "seed {seed}: tight_total={tight_total:?}"
+        );
+        assert!(!tight_plan.hover_settle.is_zero() || !tight_plan.press_dwell.is_zero());
+    }
+}
+
+/// Every human-like typing stroke carries a non-zero log-normal key dwell
+/// within the natural mechanical band when unscaled and fits tight budgets.
+#[test]
+fn typing_strokes_carry_log_normal_dwell_within_budget() {
+    for seed in 0..20 {
+        let strokes = HumanInput::new(Entropy::seeded(seed), shapes(false))
+            .typing("hello world", Duration::from_secs(30));
+        assert_eq!(replay(&strokes), "hello world");
+        for stroke in &strokes {
+            assert!(
+                stroke.dwell >= Duration::from_millis(55)
+                    && stroke.dwell <= Duration::from_millis(120),
+                "seed {seed}: dwell={:?}",
+                stroke.dwell
+            );
+        }
+
+        let tight = Duration::from_millis(100);
+        let tight_strokes =
+            HumanInput::new(Entropy::seeded(seed), shapes(false)).typing("hello world", tight);
+        let total: Duration = tight_strokes
+            .iter()
+            .map(|stroke| stroke.after + stroke.dwell)
+            .sum();
+        assert!(total <= tight, "seed {seed}: total={total:?}");
+    }
 }

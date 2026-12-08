@@ -1,6 +1,8 @@
 //! Human-like CDP input dispatch inside the guard's deadlines (ADR 0035;
-//! spec #599, #1018): curved pointer approaches, wheel scrolling, press-and-
-//! hold micro-tremors and key-by-key typing with corrected slips.
+//! spec #599, #1018, #4614): curved pointer approaches with hover-settle and
+//! mechanical button-hold dwell, wheel scrolling, press-and-hold micro-tremors,
+//! and key-by-key typing with split `keyDown`/`keyUp` dwell and cancel-safe
+//! release drop guards.
 
 use std::time::Duration;
 
@@ -9,9 +11,9 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use super::{Landed, landed};
-use crate::cdp::keys;
+use crate::cdp::{CdpPage, KeyPress, keys};
 use crate::errors::Unanswered;
-use crate::human_input::{KeyKind, PageHumanInput, Point, Viewport};
+use crate::human_input::{KeyKind, Keystroke, PageHumanInput, Point, Viewport};
 use crate::page_reads::Turn;
 
 /// The most time a human-like approach move or wheel scroll takes of an
@@ -26,6 +28,68 @@ const HUMAN_HOLD_CAP: Duration = Duration::from_secs(9);
 /// Verifies the focused field holds the exact requested value after typing.
 const VERIFY_FILL: &str = include_str!("verify_fill.js");
 
+/// Cancel-safe guard that queues a best-effort `mouseReleased` if an action
+/// future is dropped, timed out, or fails while the primary pointer button is
+/// depressed, without leaving a pending CDP entry.
+struct HeldPointer {
+    cdp: CdpPage,
+    at: Point,
+    armed: bool,
+}
+
+impl HeldPointer {
+    fn arm(cdp: CdpPage, at: Point) -> Self {
+        Self {
+            cdp,
+            at,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HeldPointer {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cdp.pointer_up_best_effort(self.at.x, self.at.y);
+        }
+    }
+}
+
+/// Cancel-safe guard that queues best-effort `keyUp` events if a typing future
+/// is dropped, timed out, or fails while a key is depressed, without leaving a
+/// pending CDP entry.
+struct HeldKey {
+    cdp: CdpPage,
+    key: KeyPress,
+    armed: bool,
+}
+
+impl HeldKey {
+    fn arm(cdp: CdpPage, key: KeyPress) -> Self {
+        Self {
+            cdp,
+            key,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HeldKey {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cdp.key_up_best_effort(&self.key);
+        }
+    }
+}
+
 /// Sleeps `delay` bounded by `end` on `clock`.
 async fn pace(clock: &Clock, end: tokio::time::Instant, delay: Duration) {
     let wait = delay.min(end.saturating_duration_since(clock.now()));
@@ -34,8 +98,9 @@ async fn pace(clock: &Clock, end: tokio::time::Instant, delay: Duration) {
     }
 }
 
-/// Moves the pointer along a human-like curve onto `target`, presses and
-/// releases as one atomic burst, then reads where the click landed.
+/// Moves the pointer along a human-like curve onto `target`, pauses briefly to
+/// settle on hover, presses and holds for a log-normal mechanical dwell before
+/// releasing (with a cancel-safe drop guard), then reads where the click landed.
 pub(super) async fn click(
     turn: &mut Turn,
     input: &PageHumanInput,
@@ -45,12 +110,17 @@ pub(super) async fn click(
     let budget = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
-    let moves = input.path_to(target, viewport, budget).await;
-    for step in moves {
+    let plan = input.click_plan(target, viewport, budget).await;
+    for step in plan.approach {
         pace(clock, end, step.after).await;
         turn.pointer_move_to(step.to.x, step.to.y).await?;
     }
-    turn.pointer_press_release(target.x, target.y).await?;
+    pace(clock, end, plan.hover_settle).await;
+    let mut held = HeldPointer::arm(turn.cdp(), target);
+    turn.pointer_down(target.x, target.y).await?;
+    pace(clock, end, plan.press_dwell).await;
+    turn.pointer_up(target.x, target.y).await?;
+    held.disarm();
     landed(turn).await
 }
 
@@ -93,28 +163,90 @@ pub(super) async fn press_and_hold(
             pace(clock, end, step.after).await;
             turn.pointer_move_to(step.to.x, step.to.y).await?;
         }
+        let mut pointer_guard = HeldPointer::arm(turn.cdp(), target);
         turn.pointer_down(target.x, target.y).await?;
         for tremor in plan.hold_moves {
             pace(clock, end, tremor.after).await;
             if let Err(error) = turn.pointer_drag_to(tremor.to.x, tremor.to.y).await {
                 let _ = turn.pointer_up(target.x, target.y).await;
+                pointer_guard.disarm();
                 return Err(error);
             }
         }
         pace(clock, end, plan.release_after).await;
         turn.pointer_up(target.x, target.y).await?;
+        pointer_guard.disarm();
     } else {
         turn.pointer_move_to(target.x, target.y).await?;
+        let mut pointer_guard = HeldPointer::arm(turn.cdp(), target);
         turn.pointer_down(target.x, target.y).await?;
         pace(clock, end, hold.min(remaining)).await;
         turn.pointer_up(target.x, target.y).await?;
+        pointer_guard.disarm();
     }
     landed(turn).await
 }
 
-/// Types `value` into the focused field key by key with human-like pacing
-/// and corrected neighbouring-key slips, then re-checks that the field holds
-/// `value` verbatim.
+/// Sends `key` as split `keyDown` -> `dwell` -> `keyUp` guarded by [`HeldKey`]
+/// so cancellation mid-dwell always releases the depressed key cleanly.
+async fn press_key_with_dwell(
+    turn: &Turn,
+    key: KeyPress,
+    dwell: Duration,
+    (clock, end): (&Clock, tokio::time::Instant),
+) -> Result<(), CallError> {
+    let mut held = HeldKey::arm(turn.cdp(), key);
+    turn.key_down(&held.key).await?;
+    pace(clock, end, dwell).await;
+    turn.key_up(&held.key).await?;
+    held.disarm();
+    Ok(())
+}
+
+/// Plays `strokes` into the focused target using split `keyDown` / `keyUp`
+/// events with log-normal dwell and cancel-safe drop guards.
+async fn dispatch_strokes(
+    turn: &mut Turn,
+    strokes: Vec<Keystroke>,
+    enter_as_key: bool,
+    (clock, end): (&Clock, tokio::time::Instant),
+) -> Result<(), CallError> {
+    for stroke in strokes {
+        pace(clock, end, stroke.after).await;
+        match stroke.kind {
+            KeyKind::Backspace => {
+                let key = keys::events("Backspace").map_err(|unknown| {
+                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+                })?;
+                press_key_with_dwell(turn, key, stroke.dwell, (clock, end)).await?;
+            }
+            KeyKind::Character(ch) if enter_as_key && matches!(ch, '\n' | '\r') => {
+                let key = keys::events("Enter").map_err(|unknown| {
+                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+                })?;
+                press_key_with_dwell(turn, key, stroke.dwell, (clock, end)).await?;
+            }
+            KeyKind::Character(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+                let text = ch.to_string();
+                let key = keys::events(&text).map_err(|unknown| {
+                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+                })?;
+                press_key_with_dwell(turn, key, stroke.dwell, (clock, end)).await?;
+            }
+            // Control characters (`\t`, `\n` in `fill`, etc.) and non-ASCII
+            // text go through `insert_text`, matching direct `fill` so `\t`
+            // never shifts focus and `\n` never submits a single-line form.
+            KeyKind::Character(ch) => {
+                turn.insert_text(&ch.to_string()).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Types `value` into the focused field key by key with split `keyDown`/`keyUp`
+/// dwell and corrected neighbouring-key slips, then re-checks that the field
+/// holds `value` verbatim.
 pub(super) async fn fill(
     turn: &mut Turn,
     input: &PageHumanInput,
@@ -123,33 +255,23 @@ pub(super) async fn fill(
 ) -> Result<(), CallError> {
     let budget = end.saturating_duration_since(clock.now());
     let strokes = input.typing(value, budget).await;
-    for stroke in strokes {
-        pace(clock, end, stroke.after).await;
-        match stroke.kind {
-            KeyKind::Backspace => {
-                let key = keys::events("Backspace").map_err(|unknown| {
-                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
-                })?;
-                turn.press_keys(&key).await?;
-            }
-            KeyKind::Character(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
-                let text = ch.to_string();
-                let key = keys::events(&text).map_err(|unknown| {
-                    CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
-                })?;
-                turn.press_keys(&key).await?;
-            }
-            // Control characters (`\t`, `\n`, etc.) and non-ASCII text go
-            // through `insert_text`, matching direct `fill` so `\t` never
-            // shifts focus and `\n` never submits a single-line form.
-            KeyKind::Character(ch) => {
-                turn.insert_text(&ch.to_string()).await?;
-            }
-        }
-    }
+    dispatch_strokes(turn, strokes, false, (clock, end)).await?;
     match turn.call_if_readable::<_, bool>(VERIFY_FILL, &value).await {
         Ok(Some(false)) => turn.insert_text(value).await,
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
         Err(Unanswered::Failed(error)) => Err(error),
     }
+}
+
+/// Types `text` sequentially into the focused target with split
+/// `keyDown`/`keyUp` dwell and corrected neighbouring-key slips.
+pub(super) async fn press_sequentially(
+    turn: &mut Turn,
+    input: &PageHumanInput,
+    text: &str,
+    (clock, end): (&Clock, tokio::time::Instant),
+) -> Result<(), CallError> {
+    let budget = end.saturating_duration_since(clock.now());
+    let strokes = input.typing(text, budget).await;
+    dispatch_strokes(turn, strokes, true, (clock, end)).await
 }

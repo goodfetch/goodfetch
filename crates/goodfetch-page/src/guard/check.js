@@ -30,6 +30,7 @@ async function check(
     min,
     max,
     human_scroll,
+    click_offsets,
     force,
     options,
     files,
@@ -483,6 +484,26 @@ async function check(
     }
     if (!hitsTarget(hit)) {
       return waiting("receives_events", `${describe(hit)} would receive the event`);
+    }
+    if (
+      Array.isArray(click_offsets) &&
+      click_offsets.length > 0 &&
+      box.width >= 2 &&
+      box.height >= 2
+    ) {
+      for (const pair of click_offsets) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const ox = Math.max(-0.325, Math.min(0.325, pair[0]));
+        const oy = Math.max(-0.325, Math.min(0.325, pair[1]));
+        const px = x + ox * box.width;
+        const py = y + oy * box.height;
+        if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue;
+        if (hitsTarget(hitAt(px, py))) {
+          x = px;
+          y = py;
+          break;
+        }
+      }
     }
     if (action === "drag_target") {
       return { state: "armed", x, y, width: innerWidth, height: innerHeight, forced: true };

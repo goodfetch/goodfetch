@@ -821,6 +821,18 @@ impl Browser {
         self.connection.burst(session, commands, limit).await
     }
 
+    /// Queues `params` on `session` synchronously without waiting for a reply,
+    /// for cancel-safe drop cleanup (such as releasing a held pointer button
+    /// or key when an action future is dropped mid-dwell). Unleased so an
+    /// ended lease or cancellation never leaves browser input stuck down.
+    fn send_best_effort<C: Command>(&self, session: Option<&TargetSession>, params: &C) -> bool {
+        let queued = self.connection.send_best_effort(session, params);
+        if queued {
+            self.counted();
+        }
+        queued
+    }
+
     /// Sends a raw CDP command `method` with `params` on `session` within the
     /// deadline of `call`, checking the page's in-memory lease before sending
     /// (ADR 0085, ADR 0140, ticket #751).
@@ -3916,6 +3928,12 @@ impl PageDriver {
         call: &Call,
     ) -> Result<C::Returns, CallError> {
         self.browser.send(Some(&self.session), params, call).await
+    }
+
+    /// Queues `params` on the page's target without waiting for a reply, for
+    /// cancel-safe drop cleanup (releasing a held button or key mid-dwell).
+    pub(crate) fn send_best_effort<C: Command>(&self, params: &C) -> bool {
+        self.browser.send_best_effort(Some(&self.session), params)
     }
 
     /// Sets a browser cookie on this page's Session via CDP `Network.setCookie`,

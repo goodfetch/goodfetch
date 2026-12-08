@@ -9,10 +9,16 @@ use std::time::Duration;
 
 use goodfetch_engine::entropy::Entropy;
 
-use super::{below, between, millis, scale_delays, unit};
+use super::{below, between, log_normal_clamped, millis, unit};
 
 /// The pause between two intended keystrokes, in milliseconds.
 const KEY_PAUSE: (f64, f64) = (35.0, 125.0);
+
+/// Mechanical key-hold dwell between `keyDown` and `keyUp`: log-normal median
+/// (80 ms, σ = 0.25), clamped to 55–120 ms.
+const KEY_DWELL_MEDIAN_MS: f64 = 80.0;
+const KEY_DWELL_SIGMA: f64 = 0.25;
+const KEY_DWELL_BOUNDS_MS: (f64, f64) = (55.0, 120.0);
 
 /// The probability that an ASCII alphanumeric character slips to an
 /// adjacent key before being corrected.
@@ -26,11 +32,13 @@ const SLIP_PAUSE: (f64, f64) = (70.0, 160.0);
 const CORRECTION_PAUSE: (f64, f64) = (45.0, 110.0);
 
 /// One step of a typing plan: what key or character to send once `after`
-/// has passed since the step before it.
+/// has passed since the step before it, and how long to hold the key down
+/// before releasing it (`dwell`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Keystroke {
     pub(crate) kind: KeyKind,
     pub(crate) after: Duration,
+    pub(crate) dwell: Duration,
 }
 
 /// What one typing step sends to the focused field.
@@ -59,24 +67,56 @@ pub(super) fn plan(entropy: &mut Entropy, text: &str, budget: Duration) -> Vec<K
             strokes.push(Keystroke {
                 kind: KeyKind::Character(wrong),
                 after: pause,
+                dwell: key_dwell(entropy),
             });
             strokes.push(Keystroke {
                 kind: KeyKind::Backspace,
                 after: millis(between(entropy, SLIP_PAUSE)),
+                dwell: key_dwell(entropy),
             });
             strokes.push(Keystroke {
                 kind: KeyKind::Character(ch),
                 after: millis(between(entropy, CORRECTION_PAUSE)),
+                dwell: key_dwell(entropy),
             });
         } else {
             strokes.push(Keystroke {
                 kind: KeyKind::Character(ch),
                 after: pause,
+                dwell: key_dwell(entropy),
             });
         }
     }
-    scale_delays(&mut strokes, |step| &mut step.after, budget);
+    scale_keystrokes(&mut strokes, budget);
     strokes
+}
+
+fn key_dwell(entropy: &mut Entropy) -> Duration {
+    log_normal_clamped(
+        entropy,
+        KEY_DWELL_MEDIAN_MS,
+        KEY_DWELL_SIGMA,
+        KEY_DWELL_BOUNDS_MS,
+    )
+}
+
+/// Scales inter-key pauses and key-hold dwells down proportionally with
+/// integer floor division when their sum exceeds `budget`, so total typing
+/// time never exceeds `budget` even by one nanosecond.
+fn scale_keystrokes(strokes: &mut [Keystroke], budget: Duration) {
+    let total: u128 = strokes
+        .iter()
+        .map(|step| step.after.as_nanos().saturating_add(step.dwell.as_nanos()))
+        .sum();
+    let budget_ns = budget.as_nanos();
+    if total > budget_ns && total > 0 {
+        for step in strokes {
+            let after_ns = step.after.as_nanos().saturating_mul(budget_ns) / total;
+            let dwell_ns = step.dwell.as_nanos().saturating_mul(budget_ns) / total;
+            step.after = Duration::from_nanos(u64::try_from(after_ns).unwrap_or(u64::MAX));
+            step.dwell = Duration::from_nanos(u64::try_from(dwell_ns).unwrap_or(u64::MAX));
+        }
+    }
 }
 
 /// Draws a QWERTY neighbouring key when `ch` slips, or `None` when typed

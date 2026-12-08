@@ -252,14 +252,19 @@ impl Action {
     }
 
     /// The row its attempt's commands count on: `C3.commands` of its kind
-    /// (ADR 0140), with human-like gestures (`Click`, `Fill`, `PressAndHold`)
-    /// counted on their own action kind while direct actions keep their
-    /// standard rows.
+    /// (ADR 0140), with human-like gestures (`Click`, `Fill`, `FillSecret`,
+    /// `PressSequentially`, `PressSequentiallySecret`, `PressAndHold`) counted
+    /// on their own action kind while direct actions keep their standard rows.
     const fn commands(&self, human_input: bool) -> Row {
         if human_input
             && matches!(
                 self,
-                Self::Click(_) | Self::Fill(_) | Self::FillSecret(_) | Self::PressAndHold(_)
+                Self::Click(_)
+                    | Self::Fill(_)
+                    | Self::FillSecret(_)
+                    | Self::PressSequentially { .. }
+                    | Self::PressSequentiallySecret { .. }
+                    | Self::PressAndHold(_)
             )
         {
             return Row::ActionHumanInputCommands;
@@ -562,15 +567,17 @@ impl ActionBudget {
 /// # Cancel safety
 ///
 /// Dropping the future stops sending further input. Direct clicks without
-/// `delay`, direct key presses without `delay`, and the press-and-release
-/// burst of a human-like click are sent as one atomic CDP burst, leaving no
-/// key and no button down. Multi-step human-like moves, wheel scrolling,
-/// `PressSequentially`, delayed `Click` and `Press`, `PressAndHold`, and
-/// `DragTo` `.await` between CDP steps (including between Down and Up
-/// events); dropping the future mid-gesture stops after the last acknowledged
-/// step and may leave a typed prefix in the field or a key/button held down
-/// until the caller or page resets it. An interception listener armed for a
-/// gesture never sent removes itself at the next check, or after 10 s.
+/// `delay` and direct key presses without `delay` are sent as one atomic CDP
+/// burst, leaving no key and no button down. Human-like clicks, human-like
+/// typing (`fill` and `pressSequentially`), and `PressAndHold` guard every
+/// held pointer button and key with a cancel-safe drop guard that queues a
+/// best-effort release (`mouseReleased` / `keyUp`) without leaving pending CDP
+/// orphans if the future is dropped mid-dwell. Multi-step moves, wheel
+/// scrolling, delayed direct `Click` and `Press`, and `DragTo` `.await`
+/// between CDP steps; dropping the future mid-gesture stops after the last
+/// acknowledged step and may leave a typed prefix in the field. An
+/// interception listener armed for a gesture never sent removes itself at the
+/// next check, or after 10 s.
 pub(crate) async fn act(
     page: &PageDriver,
     request: Request<'_>,
@@ -638,6 +645,17 @@ async fn attempt(
     }
     let mut human_scrolled = false;
     let mut answered_any = false;
+    let click_offsets = if !request.force
+        && matches!(
+            request.action,
+            Action::Click(_) | Action::PressAndHold(_) | Action::Tap
+        )
+        && let Some(input) = &request.human_input
+    {
+        Some(input.click_offsets().await)
+    } else {
+        None
+    };
     // Actions whose `check.js` mutates the page directly mark the send window
     // before the first check can mutate it.
     if request.action.mutates_in_check() {
@@ -684,6 +702,7 @@ async fn attempt(
                 Action::SetInputFiles(files) => Some(files.as_slice()),
                 _ => None,
             },
+            click_offsets: click_offsets.as_ref().map(AsRef::as_ref),
         };
         let argument = check::argument(
             target,
@@ -1035,7 +1054,7 @@ async fn perform_focused(
             Ok(FocusedOutcome::Settle(Box::new(watch)))
         }
         Action::PressSequentially { text, delay } => {
-            type_sequentially(page, turn, request, text, *delay, password, timing.0).await
+            type_sequentially(page, turn, request, text, *delay, password, timing).await
         }
         Action::PressSequentiallySecret { bound, delay } => {
             bound.admit(page, frame_url)?;
@@ -1048,7 +1067,7 @@ async fn perform_focused(
                         value.expose_secret(),
                         *delay,
                         password,
-                        timing.0,
+                        timing,
                     )
                     .await
                 }
@@ -1064,7 +1083,8 @@ async fn perform_focused(
 }
 
 /// Types `text` character by character as trusted keyboard input with optional
-/// per-key `delay`.
+/// per-key `delay`, or human-like split `keyDown`/`keyUp` dwell when
+/// `stealth.human_input` is active and `delay` is zero.
 async fn type_sequentially(
     page: &PageDriver,
     turn: &mut Turn,
@@ -1072,9 +1092,23 @@ async fn type_sequentially(
     text: &str,
     delay: Duration,
     password: bool,
-    clock: &Clock,
+    timing: (&Clock, tokio::time::Instant),
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
+    if delay.is_zero()
+        && !request.force
+        && let Some(input) = &request.human_input
+    {
+        if !text.is_empty() {
+            human::press_sequentially(turn, input, text, timing).await?;
+        }
+        return Ok(FocusedOutcome::Done(Acted {
+            password_filled: password,
+            needs_human_pause: None,
+            selected_values: Vec::new(),
+        }));
+    }
+    let clock = timing.0;
     let cdp = CdpPage::of(page);
     let call = Call::Action {
         operation: request.operation,

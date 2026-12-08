@@ -75,6 +75,32 @@ const TREMOR_RADIUS: f64 = 1.5;
 /// [`EVENTS_PER_GESTURE`] so tremor moves still fit under the bound.
 const HOLD_APPROACH_CAP: usize = 60;
 
+/// How many truncated 2D Gaussian click offset candidates are passed to
+/// `check.js` per human-like pointer check so a single isolated-world round
+/// trip can pick the first hit-tested point inside the element's inner safe
+/// band before falling back to the geometric center.
+pub(crate) const CLICK_OFFSET_CANDIDATES: usize = 5;
+
+/// Half-width of the inner safe band (`±30%` = inner 60% of the element's
+/// bounding box, within the 50%–65% safe band).
+const CLICK_OFFSET_HALF_BAND: f64 = 0.30;
+
+/// Standard deviation of the normalized truncated 2D Gaussian click offset
+/// (`2.5σ = 0.30`, giving natural central clustering inside the inner 60% band).
+const CLICK_OFFSET_SIGMA: f64 = 0.12;
+
+/// Hover-settle pause before pressing the pointer button: log-normal median
+/// (70 ms, σ = 0.35), clamped to 35–140 ms.
+const HOVER_SETTLE_MEDIAN_MS: f64 = 70.0;
+const HOVER_SETTLE_SIGMA: f64 = 0.35;
+const HOVER_SETTLE_BOUNDS_MS: (f64, f64) = (35.0, 140.0);
+
+/// Mechanical button-hold dwell between `mousePressed` and `mouseReleased`:
+/// log-normal median (85 ms, σ = 0.25), clamped to 55–135 ms.
+const PRESS_DWELL_MEDIAN_MS: f64 = 85.0;
+const PRESS_DWELL_SIGMA: f64 = 0.25;
+const PRESS_DWELL_BOUNDS_MS: (f64, f64) = (55.0, 135.0);
+
 /// A point of the page's viewport, in CSS pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Point {
@@ -129,6 +155,17 @@ pub(crate) struct HoldPlan {
     pub(crate) approach: Vec<Move>,
     pub(crate) hold_moves: Vec<Move>,
     pub(crate) release_after: Duration,
+}
+
+/// One human-like click gesture: approach moves onto the target, a brief
+/// hover-settle pause before pressing, and a mechanical button-hold dwell
+/// before releasing. Approach moves stay within [`EVENTS_PER_GESTURE`] and
+/// total duration within `budget`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClickPlan {
+    pub(crate) approach: Vec<Move>,
+    pub(crate) hover_settle: Duration,
+    pub(crate) press_dwell: Duration,
 }
 
 /// Where a Run's pointer paths take their shapes from.
@@ -231,13 +268,17 @@ impl PageHumanInput {
         Self(Arc::new(Mutex::new(HumanInput::new(entropy, shapes))))
     }
 
-    pub(crate) async fn path_to(
+    pub(crate) async fn click_offsets(&self) -> [[f64; 2]; CLICK_OFFSET_CANDIDATES] {
+        self.0.lock().await.click_offsets()
+    }
+
+    pub(crate) async fn click_plan(
         &self,
         to: Point,
         viewport: Viewport,
         budget: Duration,
-    ) -> Vec<Move> {
-        self.0.lock().await.path_to(to, viewport, budget)
+    ) -> ClickPlan {
+        self.0.lock().await.click_plan(to, viewport, budget)
     }
 
     pub(crate) async fn wheel(&self, delta: (f64, f64), budget: Duration) -> Vec<Notch> {
@@ -286,9 +327,84 @@ impl HumanInput {
         self.at
     }
 
+    /// Deterministic batch of normalized truncated 2D Gaussian click offset
+    /// candidates inside the inner 60% safe band (`[-0.30, 0.30]` of element
+    /// width/height), passed to `check.js` so hit-testing runs in the existing
+    /// single guard check round trip.
+    pub(crate) fn click_offsets(&mut self) -> [[f64; 2]; CLICK_OFFSET_CANDIDATES] {
+        std::array::from_fn(|_| {
+            let mut dx = truncated_normal(
+                &mut self.entropy,
+                CLICK_OFFSET_SIGMA,
+                CLICK_OFFSET_HALF_BAND,
+            );
+            let dy = truncated_normal(
+                &mut self.entropy,
+                CLICK_OFFSET_SIGMA,
+                CLICK_OFFSET_HALF_BAND,
+            );
+            // Avoid exact geometric center `(0.0, 0.0)`.
+            if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
+                dx = CLICK_OFFSET_SIGMA * 0.25;
+            }
+            [dx, dy]
+        })
+    }
+
+    /// Plans a human-like click onto `to` within `viewport`: approach moves,
+    /// log-normal hover-settle pause before pressing, and log-normal button
+    /// dwell before releasing, all scaled to fit `budget`.
+    pub(crate) fn click_plan(
+        &mut self,
+        to: Point,
+        viewport: Viewport,
+        budget: Duration,
+    ) -> ClickPlan {
+        let mut hover_settle = log_normal_clamped(
+            &mut self.entropy,
+            HOVER_SETTLE_MEDIAN_MS,
+            HOVER_SETTLE_SIGMA,
+            HOVER_SETTLE_BOUNDS_MS,
+        );
+        let mut press_dwell = log_normal_clamped(
+            &mut self.entropy,
+            PRESS_DWELL_MEDIAN_MS,
+            PRESS_DWELL_SIGMA,
+            PRESS_DWELL_BOUNDS_MS,
+        );
+        // Compute natural unscaled approach timing, then scale approach +
+        // hover_settle + press_dwell together if they exceed `budget`.
+        let mut approach = self.path_to_capped(to, viewport, Duration::MAX, EVENTS_PER_GESTURE);
+        let approach_ns: u128 = approach.iter().map(|step| step.after.as_nanos()).sum();
+        let total_ns = approach_ns
+            .saturating_add(hover_settle.as_nanos())
+            .saturating_add(press_dwell.as_nanos());
+        let budget_ns = budget.as_nanos();
+        if total_ns > budget_ns && total_ns > 0 {
+            for step in &mut approach {
+                let scaled = step.after.as_nanos().saturating_mul(budget_ns) / total_ns;
+                step.after = Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX));
+            }
+            hover_settle = Duration::from_nanos(
+                u64::try_from(hover_settle.as_nanos().saturating_mul(budget_ns) / total_ns)
+                    .unwrap_or(u64::MAX),
+            );
+            press_dwell = Duration::from_nanos(
+                u64::try_from(press_dwell.as_nanos().saturating_mul(budget_ns) / total_ns)
+                    .unwrap_or(u64::MAX),
+            );
+        }
+        ClickPlan {
+            approach,
+            hover_settle,
+            press_dwell,
+        }
+    }
+
     /// The moves from the pointer to `to` within `viewport`, whose delays
     /// add up to `budget` at most, the last one exactly on `to`; the
     /// pointer is then at `to`.
+    #[cfg(test)]
     pub(crate) fn path_to(&mut self, to: Point, viewport: Viewport, budget: Duration) -> Vec<Move> {
         self.path_to_capped(to, viewport, budget, EVENTS_PER_GESTURE)
     }
@@ -463,6 +579,37 @@ fn bound() -> u32 {
 /// A uniform draw in `[0, 1)`, from 52 bits of `entropy`.
 fn unit(entropy: &mut Entropy) -> f64 {
     f64::from_bits(0x3FF0_0000_0000_0000 | (entropy.next_u64() >> 12)) - 1.0
+}
+
+/// A standard normal draw `N(0, 1)` via Box-Muller from two uniform draws.
+pub(super) fn standard_normal(entropy: &mut Entropy) -> f64 {
+    let u1 = unit(entropy).max(f64::MIN_POSITIVE);
+    let u2 = unit(entropy);
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+/// A zero-mean Gaussian draw with standard deviation `sigma`, truncated to
+/// `[-bound, bound]` via bounded rejection sampling with clamping fallback.
+fn truncated_normal(entropy: &mut Entropy, sigma: f64, bound: f64) -> f64 {
+    for _ in 0..8 {
+        let sample = standard_normal(entropy) * sigma;
+        if sample.abs() <= bound {
+            return sample;
+        }
+    }
+    (standard_normal(entropy) * sigma).clamp(-bound, bound)
+}
+
+/// A log-normal duration draw with median `median_ms` and log-space spread
+/// `sigma`, clamped to `bounds_ms`.
+pub(super) fn log_normal_clamped(
+    entropy: &mut Entropy,
+    median_ms: f64,
+    sigma: f64,
+    (min_ms, max_ms): (f64, f64),
+) -> Duration {
+    let sample = median_ms * (sigma * standard_normal(entropy)).exp();
+    millis(sample.clamp(min_ms, max_ms))
 }
 
 /// A uniform draw in `[low, high)`.

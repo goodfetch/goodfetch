@@ -200,6 +200,7 @@ human = []
 
 # Which of `pages`'s own modules may import which.
 [submodules.pages]
+aria_snapshot = []
 arrival = []
 blocked = []
 blocking_off = ["arrival", "blocked"]

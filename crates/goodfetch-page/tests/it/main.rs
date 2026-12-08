@@ -11,7 +11,6 @@
 //! goes out in (issue 3259), and the tasks a recycled browser leaves
 //! (issue 3264).
 
-mod aria_snapshot;
 mod borrow;
 mod browser_recycle;
 mod cdp_session;

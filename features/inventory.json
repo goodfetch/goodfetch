@@ -6802,7 +6802,7 @@
     {
       "id": "operation:page.aria_snapshot",
       "kind": "operation",
-      "area": null,
+      "area": 9,
       "milestone": null,
       "status": "active",
       "products": [

@@ -20,7 +20,6 @@ use goodfetch_protocol::page::aria_snapshot::{
     AriaSnapshot, LOCATOR_ARIA_SNAPSHOT, LocatorAriaSnapshotParams, PAGE_ARIA_SNAPSHOT,
     PageAriaSnapshotParams,
 };
-use goodfetch_protocol::page::{TARGET_NOT_UNIQUE, TargetMatch, TargetNotUniqueDetails};
 
 use super::{Pages, in_call};
 use crate::aria_snapshot::{self, LocatorAnswer, PageAnswer};
@@ -240,56 +239,34 @@ fn locator_deadline_error(
     deadline: &goodfetch_engine::deadline::Deadline,
     pending: Pending,
 ) -> CallError {
-    let target = locator::render(form, locator, None);
     let limit = deadline.limit();
     let elapsed = u64::try_from(deadline.duration().as_millis()).unwrap_or(u64::MAX);
     match pending {
-        Pending::Ambiguous(matches) => {
-            let matches: Vec<TargetMatch> = matches
-                .into_iter()
-                .enumerate()
-                .map(|(index, element)| TargetMatch {
-                    element,
-                    locator: locator::render(form, locator, Some(index)),
-                })
-                .collect();
-            let listed = matches
-                .iter()
-                .map(|found| format!("{} ({})", found.element, found.locator))
-                .collect::<Vec<_>>()
-                .join(", ");
+        Pending::Ambiguous(matches) => crate::guard::target_not_unique_at_deadline(
+            form,
+            locator,
+            matches,
+            limit.clone(),
+            elapsed,
+        ),
+        Pending::Missing => {
+            let target = locator::render(form, locator, None);
             CallError::new(
-                &TARGET_NOT_UNIQUE,
+                &DEADLINE_EXCEEDED,
                 format!(
-                    "{target} still matched {} elements when `{}` ({} ms, {}) passed: {listed}. Make the locator match one element, or pick one with `nth()`.",
-                    matches.len(),
+                    "it waited for {target} to be attached until `{}` ({} ms, {}) passed: no element matched.",
                     limit.key,
                     limit.value,
                     limit.layer.as_str(),
                 ),
-                &TargetNotUniqueDetails {
-                    target,
-                    matches,
-                    limit: Some(limit.clone()),
+                &DeadlineExceededDetails {
+                    limit: limit.clone(),
                     elapsed,
+                    waited_for: WaitedFor::TARGET_ATTACHED.clone(),
+                    ended_by: None,
+                    observed: None,
                 },
             )
         }
-        Pending::Missing => CallError::new(
-            &DEADLINE_EXCEEDED,
-            format!(
-                "it waited for {target} to be attached until `{}` ({} ms, {}) passed: no element matched.",
-                limit.key,
-                limit.value,
-                limit.layer.as_str(),
-            ),
-            &DeadlineExceededDetails {
-                limit: limit.clone(),
-                elapsed,
-                waited_for: WaitedFor::TARGET_ATTACHED.to_owned(),
-                ended_by: None,
-                observed: None,
-            },
-        ),
     }
 }

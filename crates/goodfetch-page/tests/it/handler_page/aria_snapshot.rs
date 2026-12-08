@@ -9,12 +9,8 @@
 //! - on a virtualized list page, reading `aria_snapshot` leaves the scroll
 //!   position unchanged and emits no `ai`-mode count line.
 #![expect(
-    clippy::disallowed_methods,
-    reason = "real Chrome for Testing runs in real time (ADR 0060)"
-)]
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 #![expect(
     clippy::too_many_lines,
@@ -46,6 +42,7 @@ fn real_runtime() -> tokio::runtime::Runtime {
 /// On a Proving ground page, `page.aria_snapshot` with no mode and with
 /// `mode: "default"` returns Playwright's plain accessibility tree text
 /// (piercing open shadow roots) and holds no `[ref=`.
+/// Covers: operation:page.aria_snapshot
 #[test]
 fn page_aria_snapshot_default_mode_returns_expected_text_without_refs() {
     let gate = RecordingGate::new();
@@ -93,6 +90,7 @@ fn page_aria_snapshot_default_mode_returns_expected_text_without_refs() {
 /// `locator.aria_snapshot` returns only its element's subtree, honours `depth`
 /// and `boxes`, reaches elements inside closed shadow roots, and raises
 /// `target_not_unique` when ambiguous.
+/// Covers: operation:locator.aria_snapshot
 #[test]
 fn locator_aria_snapshot_returns_subtree_and_honours_depth_and_boxes() {
     let gate = RecordingGate::new();

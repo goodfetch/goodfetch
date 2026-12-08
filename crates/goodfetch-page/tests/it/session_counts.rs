@@ -315,17 +315,18 @@ fn a_planted_encode_adds_one_a_command() {
     );
 }
 
-/// Each engine read in a frame (locator wait or isolated-world page function)
-/// sends one command in the kept isolated world of that frame's document,
-/// making no world once the document's world was made, once its Page's owner
-/// answered its one ask (ADR 0146): every command sent while the program read
-/// is a read's, and four reads (two locator waits and two isolated evaluates)
-/// ran in each of the four non-blocked documents.
+/// Each engine read in a frame (locator wait, default-mode `page.aria_snapshot`,
+/// or isolated-world page function) sends one command in the kept isolated world
+/// of that frame's document, making no world once the document's world was made,
+/// once its Page's owner answered its one ask (ADR 0146): every command sent
+/// while the program read is a read's, and five reads (two locator waits, one
+/// default-mode `page.aria_snapshot`, and two isolated evaluates) ran in each of
+/// the four non-blocked documents.
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
 
-    assert_eq!((counted.reads, counted.documents), (16, 4));
+    assert_eq!((counted.reads, counted.documents), (20, 4));
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
         [counted.reads, 0, 0, counted.reads]

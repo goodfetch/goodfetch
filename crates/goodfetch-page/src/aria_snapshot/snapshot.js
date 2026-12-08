@@ -895,13 +895,13 @@ function ariaSnapshot(arg, resolveLocator) {
     if (/^\s|\s$/.test(str)) return true;
     // oxlint-disable-next-line no-control-regex -- YAML control-character escaping per Playwright
     if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(str)) return true;
-    if (/^-/.test(str)) return true;
+    if (str.startsWith("-")) return true;
     if (/[\n:](\s|$)/.test(str)) return true;
     if (/\s#/.test(str)) return true;
     if (/[\n\r]/.test(str)) return true;
     if (/^[&*\],?!>|@"'#%]/.test(str)) return true;
     if (/[{}`]/.test(str)) return true;
-    if (/^\[/.test(str)) return true;
+    if (str.startsWith("[")) return true;
     if (!Number.isNaN(Number(str)) || YAML_KEYWORDS.has(str.toLowerCase())) return true;
     return false;
   };

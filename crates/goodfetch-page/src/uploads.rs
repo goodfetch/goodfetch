@@ -62,7 +62,7 @@ pub(crate) struct StagedUpload {
 /// Per-Run registry of files streamed into the Run's directory by
 /// `run.upload_file`, plus sequence numbers for inline/local batch staging.
 #[derive(Clone, Default)]
-pub struct RunUploads {
+pub(crate) struct RunUploads {
     inner: Arc<Mutex<UploadsState>>,
 }
 

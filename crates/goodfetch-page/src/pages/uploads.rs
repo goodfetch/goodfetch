@@ -59,7 +59,8 @@ impl Pages {
         context: &CallContext,
     ) -> Result<UploadedFile, CallError> {
         let run = self.sessions.live_run(&params.run_id, context).await?;
-        uploads::stage_streamed(&run.identity, &run.files, &run.uploads, params, context).await
+        let run_uploads = self.sessions.run_uploads(&run).await;
+        uploads::stage_streamed(&run.identity, &run.files, &run_uploads, params, context).await
     }
 
     /// Resolves and stages `params.files` into the Run's directory (refusing
@@ -79,10 +80,11 @@ impl Pages {
             )
             .await?;
         let shared_host = uploads::is_shared_host(&page.run.identity, context);
+        let run_uploads = self.sessions.run_uploads(&page.run).await;
         let staged = uploads::resolve_input_files(
             &page.run.identity,
             &page.run.files,
-            &page.run.uploads,
+            &run_uploads,
             &params.files,
             shared_host,
         )
@@ -154,10 +156,11 @@ impl Pages {
             ));
         };
         let shared_host = uploads::is_shared_host(&page.run.identity, context);
+        let run_uploads = self.sessions.run_uploads(&page.run).await;
         let staged = uploads::resolve_input_files(
             &page.run.identity,
             &page.run.files,
-            &page.run.uploads,
+            &run_uploads,
             &params.files,
             shared_host,
         )

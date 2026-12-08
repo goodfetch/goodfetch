@@ -53,8 +53,6 @@ pub struct BrowserRun {
     /// Its compiled Wall detection rules and per-Run Wall allowance state
     /// (ADR 0052; ticket #757).
     pub walls: crate::wall_state::RunWalls,
-    /// Its staged upload files in `<run_folder>/uploads/` (ADRs 0056 and 0085).
-    pub uploads: crate::uploads::RunUploads,
     /// The engine's context: its sandbox probe, its Audit log, its
     /// known-certificates store and where its listeners record refusals.
     pub engine: EngineContext,
@@ -80,7 +78,6 @@ impl BrowserRun {
             send_window: parts.send_window.clone(),
             plugins: Arc::clone(&parts.plugins),
             walls: crate::wall_state::RunWalls::default(),
-            uploads: crate::uploads::RunUploads::default(),
             engine: engine.clone(),
         })
     }

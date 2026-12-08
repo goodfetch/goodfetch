@@ -346,6 +346,40 @@ impl CdpPage {
             Some(target) => self.page.command_for_on(target, &params, call).await,
             None => self.page.command_for(&params, call).await,
         };
+        if set_result.is_ok() && files.is_empty() {
+            // Chromium's `DOM.setFileInputFiles` with an empty list may leave
+            // previously chosen files intact (treating `[]` as chooser cancel);
+            // reset `value` directly so clearing always empties `input.files`.
+            const CLEAR_FILE_INPUT: &str = "function() { \
+                const had = this.files && this.files.length > 0; \
+                this.value = ''; \
+                if (had) { \
+                    this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); \
+                    this.dispatchEvent(new Event('change', { bubbles: true })); \
+                } \
+            }";
+            let _ = self
+                .page
+                .command_target(
+                    session,
+                    &runtime::CallFunctionOnParams {
+                        function_declaration: CLEAR_FILE_INPUT.to_owned(),
+                        object_id: Some(object_id.clone()),
+                        arguments: None,
+                        silent: Some(true),
+                        return_by_value: Some(true),
+                        generate_preview: None,
+                        user_gesture: None,
+                        await_promise: Some(false),
+                        execution_context_id: None,
+                        object_group: None,
+                        throw_on_side_effect: None,
+                        unique_context_id: None,
+                        serialization_options: None,
+                    },
+                )
+                .await;
+        }
         let _ = self
             .page
             .command_target(

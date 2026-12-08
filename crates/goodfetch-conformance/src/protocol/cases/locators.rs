@@ -3,6 +3,7 @@
 //! spec #576, ticket #3275).
 
 mod actions;
+mod uploads;
 
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,8 @@ pub(crate) enum Case {
     WrongKindAndLabelFollowing,
     ForceAndProvenance,
     EveryActionThroughGuard,
+    SetInputFilesUploads,
+    FileChooserEventAndSetFiles,
 }
 
 impl Case {
@@ -60,6 +63,12 @@ impl Case {
             }
             "every-locator-action-runs-through-the-guard-on-proving-ground-pages" => {
                 Self::EveryActionThroughGuard
+            }
+            "set-input-files-uploads-streamed-in-memory-and-path-files-to-the-proving-ground" => {
+                Self::SetInputFilesUploads
+            }
+            "file-chooser-event-intercepts-dialog-and-set-files-sets-chosen-files" => {
+                Self::FileChooserEventAndSetFiles
             }
             _ => return None,
         })
@@ -94,6 +103,12 @@ impl Case {
             }
             Self::EveryActionThroughGuard => {
                 actions::every_action_through_guard(connection, site, checks)
+            }
+            Self::SetInputFilesUploads => {
+                uploads::set_input_files_uploads(connection, target, site, checks)
+            }
+            Self::FileChooserEventAndSetFiles => {
+                uploads::file_chooser_event_and_set_files(connection, site, checks)
             }
         }
     }

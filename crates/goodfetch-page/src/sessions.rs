@@ -247,6 +247,10 @@ struct State {
     /// `(owning_run_id, open_session_count)` so a second Run is refused with
     /// `browser_borrowed` (ADR 0056; ticket #742).
     borrowed_browsers: BTreeMap<String, (RunId, usize)>,
+    /// Per-Run registries of staged upload files in `<run_folder>/uploads/`
+    /// (ADRs 0056 and 0085), shared across every `run.upload_file`,
+    /// `locator.set_input_files`, and `file_chooser.set_files` call of a Run.
+    uploads: BTreeMap<RunId, crate::uploads::RunUploads>,
 }
 
 impl State {
@@ -2140,6 +2144,32 @@ impl Sessions {
         live(run_id, context).await
     }
 
+    /// Returns the shared [`RunUploads`](crate::uploads::RunUploads) registry
+    /// for `run`, creating it lazily and cleaning it up when the Run ends
+    /// (ADRs 0056 and 0085).
+    pub(crate) async fn run_uploads(&self, run: &Arc<BrowserRun>) -> crate::uploads::RunUploads {
+        let run_id = run.identity.id().clone();
+        let (uploads, created) = {
+            let mut state = self.state.lock().await;
+            if let Some(existing) = state.uploads.get(&run_id) {
+                (existing.clone(), false)
+            } else {
+                let fresh = crate::uploads::RunUploads::default();
+                state.uploads.insert(run_id.clone(), fresh.clone());
+                (fresh, true)
+            }
+        };
+        if created {
+            let state = Arc::clone(&self.state);
+            let stopping = run.identity.owner().child_token();
+            run.identity.spawn(async move {
+                stopping.cancelled().await;
+                state.lock().await.uploads.remove(&run_id);
+            });
+        }
+        uploads
+    }
+
     /// Opens or joins the Session of `run_id` mapped to `browser_context_id`
     /// on a `run.borrow()` relayed browser (ADRs 0056 and 0089).
     #[expect(
@@ -3690,6 +3720,7 @@ impl Sessions {
                 let runs = state.runs.remove(&run_id);
                 state.crashed.retain(|_, (run, _)| run != &run_id);
                 state.borrowed_browsers.retain(|_, (run, _)| run != &run_id);
+                state.uploads.remove(&run_id);
                 (runs, sessions.index.run_ended(&run_id))
             };
             // Each Session ends with its Run: one that outlived its proxy's

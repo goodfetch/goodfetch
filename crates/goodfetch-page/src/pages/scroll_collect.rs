@@ -19,12 +19,6 @@ use goodfetch_protocol::page::functions::{
     Declared, LOCATOR_SCROLL_COLLECT, ListEnded, LocatorScrollCollectParams, ScrollCollected, World,
 };
 use serde_json::Value;
-#[expect(
-    clippy::disallowed_types,
-    reason = "single-flag closed-root reprobe tracker outside loom tests"
-)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use super::{Pages, gesture, in_call};
 use crate::cdp::CdpPage;
@@ -32,7 +26,6 @@ use crate::guard::{self, Action};
 use crate::locator::{self, LocatorRef};
 use crate::page_functions::{self, Collected, Injection, Returned};
 use crate::page_reads::{ClosedRootSync, MainEvalAll};
-use crate::page_worlds::ClosedRootsStatus;
 use crate::sessions::{OpenPage, PageEvent};
 
 mod kept;
@@ -68,7 +61,7 @@ struct Collection<'a> {
     arg: Option<&'a Value>,
     world: World,
     sync_closed: bool,
-    reprobe_closed: AtomicBool,
+    reprobe_closed: Mutex<bool>,
     prepared: page_functions::Prepared,
     form: Form,
     for_model: bool,
@@ -97,7 +90,7 @@ impl Collection<'_> {
                 let cdp = CdpPage::of(&self.page.driver);
                 let reads = self.page.owner.reads(cdp.clone()).await?;
                 if self.world == World::Main && self.sync_closed {
-                    let force = self.reprobe_closed.load(Ordering::Relaxed);
+                    let force = *self.reprobe_closed.lock();
                     let eval_all = || async {
                         let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
                             &self.page.driver,
@@ -128,7 +121,7 @@ impl Collection<'_> {
                     }
                     let returned = reads.evaluate(&self.prepared, operation).await?;
                     if is_empty_scroll_collect(&returned) {
-                        self.reprobe_closed.store(true, Ordering::Relaxed);
+                        *self.reprobe_closed.lock() = true;
                         if !force && cdp.probe_main_closed_shadow_roots(true).await {
                             return eval_all().await;
                         }
@@ -136,7 +129,7 @@ impl Collection<'_> {
                     return Ok(returned);
                 }
                 if self.world == World::Isolated && self.sync_closed {
-                    let force = self.reprobe_closed.load(Ordering::Relaxed);
+                    let force = *self.reprobe_closed.lock();
                     let sync_mode = if force {
                         ClosedRootSync::Force
                     } else {
@@ -146,11 +139,8 @@ impl Collection<'_> {
                         .evaluate_with_closed_roots(&self.prepared, operation, sync_mode)
                         .await?;
                     if is_empty_scroll_collect(&returned) {
-                        self.reprobe_closed.store(true, Ordering::Relaxed);
-                        if !force
-                            && cdp.worlds().closed_roots_status(None, cdp.main_frame()).0
-                                == ClosedRootsStatus::None
-                        {
+                        *self.reprobe_closed.lock() = true;
+                        if !force && cdp.main_closed_roots_cached_none() {
                             return reads
                                 .evaluate_with_closed_roots(
                                     &self.prepared,
@@ -279,7 +269,7 @@ impl Pages {
             arg: params.arg.as_ref(),
             world,
             sync_closed: !locator::is_pure_xpath(locator_ref),
-            reprobe_closed: AtomicBool::new(false),
+            reprobe_closed: Mutex::new(false),
             prepared: page_functions::prepare_scroll_collect(
                 &params.function,
                 params.arg.as_ref(),

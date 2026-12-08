@@ -184,6 +184,16 @@ impl CdpPage {
         present
     }
 
+    /// Whether the main document's closed-shadow-root cache currently holds
+    /// `ClosedRootsStatus::None` (probed and found empty).
+    pub(crate) fn main_closed_roots_cached_none(&self) -> bool {
+        self.page
+            .worlds()
+            .closed_roots_status(None, self.main_frame())
+            .0
+            == ClosedRootsStatus::None
+    }
+
     /// Whether the page's current main document might hold any child frames
     /// (same-origin iframes or OOPIFs). Returns `false` with zero CDP commands
     /// once the document was probed with zero child frames and no

@@ -16,6 +16,11 @@
 //! `Page.frameNavigated`, `Page.frameDetached`, or
 //! `Target.detachedFromTarget`. Out-of-process frames have their own
 //! sessions and therefore hold independent entries.
+//!
+//! Size: one concern, the single `PageWorlds` state table and lock that keeps
+//! per-frame guard worlds, page-function worlds, OOPIF sessions, and
+//! closed-root / child-frame status caches atomically invalidated on
+//! navigation and detach.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

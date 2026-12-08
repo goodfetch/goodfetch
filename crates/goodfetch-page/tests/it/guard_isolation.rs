@@ -554,9 +554,14 @@ fn closed_shadow_root_locators_strictness_exclusions_and_locator_evaluate() {
             "locator.scroll_collect(main) must reach light + closed shadow roots: {collect_main}"
         );
         assert_eq!(
-            collect_main["result"]["rows"][0]["value"]["matches"],
+            collect_main["result"]["rows"][0]["matches"],
             json!("undefined"),
             "locator.scroll_collect(main) must not leak `matches`: {collect_main}"
+        );
+        assert_eq!(
+            collect_main["result"]["rows"][0]["secret"],
+            json!("closed-shadow-page-global"),
+            "locator.scroll_collect(main) must run in the page's main world: {collect_main}"
         );
     });
 }

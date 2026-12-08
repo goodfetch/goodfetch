@@ -20,12 +20,6 @@ use goodfetch_protocol::page::waits::{
 };
 use goodfetch_protocol::page::{Locator, PageId};
 use serde_json::{Value, json};
-#[expect(
-    clippy::disallowed_types,
-    reason = "single-flag closed-root reprobe tracker outside loom tests"
-)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use super::{Pages, in_call, pattern_of};
 use crate::cdp::CdpPage;
@@ -33,9 +27,9 @@ use crate::guard::{self, Awaited, Wait, Waited, Window};
 use crate::locator::LocatorRef;
 use crate::page_events::WaitDeadline;
 use crate::page_functions::{self, Injection, Matches, Returned};
-use crate::page_reads::{ClosedRootSync, MainEvalAll};
-use crate::page_worlds::ClosedRootsStatus;
-use crate::sessions::PageEvent;
+use crate::page_reads::{ClosedRootSync, MainEvalAll, Reads};
+use crate::sessions::{OpenPage, PageEvent};
+use crate::sync::Mutex;
 
 /// How long `page.wait_for_function` leaves between two checks when the
 /// call names no interval: about one frame's.
@@ -304,6 +298,84 @@ fn is_missing_target(returned: &Returned) -> bool {
     matches!(returned, Returned::Walked(Value::Object(map)) if map.contains_key("missing"))
 }
 
+/// Evaluates one poll step of `wait_for_function`, bridging closed shadow roots
+/// through the guard world when waiting on a non-XPath locator in `World::Main`
+/// and reprobing after an initial miss when closed roots were cached `None`.
+async fn eval_wait_function_step(
+    page: &OpenPage,
+    cdp: &CdpPage,
+    reads: &Reads,
+    wait: &FunctionWait<'_>,
+    sync_closed: bool,
+    reprobe_closed: &Mutex<bool>,
+) -> Result<Returned, CallError> {
+    let operation = wait.by.1;
+    if wait.prepared.world() == World::Main && sync_closed {
+        let loc = wait
+            .locator
+            .as_ref()
+            .expect("invariant: sync_closed implies locator wait");
+        let force = *reprobe_closed.lock();
+        let eval_single = || async {
+            let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
+                &page.driver,
+                reads,
+                operation,
+                loc.locator,
+                loc.test_id_attribute,
+            ))
+            .await?
+            else {
+                return Ok(Returned::Walked(json!({ "missing": 0 })));
+            };
+            Box::pin(reads.evaluate_captured_single_main(
+                &captured,
+                MainEvalAll {
+                    get_item_call: guard::CALL_GET_EVAL_ITEM,
+                    drop_call: guard::CALL_DROP_EVAL_TARGET,
+                    function: loc.function,
+                    arg: loc.arg,
+                    operation,
+                    scroll_collect: false,
+                },
+            ))
+            .await
+        };
+        if cdp.probe_main_closed_shadow_roots(force).await {
+            return eval_single().await;
+        }
+        let returned = reads.evaluate(wait.prepared, operation).await?;
+        if is_missing_target(&returned) {
+            *reprobe_closed.lock() = true;
+            if !force && cdp.probe_main_closed_shadow_roots(true).await {
+                return eval_single().await;
+            }
+        }
+        return Ok(returned);
+    }
+    if wait.prepared.world() == World::Isolated && sync_closed {
+        let force = *reprobe_closed.lock();
+        let sync_mode = if force {
+            ClosedRootSync::Force
+        } else {
+            ClosedRootSync::Cached
+        };
+        let returned = reads
+            .evaluate_with_closed_roots(wait.prepared, operation, sync_mode)
+            .await?;
+        if is_missing_target(&returned) {
+            *reprobe_closed.lock() = true;
+            if !force && cdp.main_closed_roots_cached_none() {
+                return reads
+                    .evaluate_with_closed_roots(wait.prepared, operation, ClosedRootSync::Force)
+                    .await;
+            }
+        }
+        return Ok(returned);
+    }
+    reads.evaluate(wait.prepared, operation).await
+}
+
 /// `count`, or `invalid_params` when its least is above its most.
 fn count_of(count: Count) -> Result<Count, CallError> {
     match (count.min, count.max) {
@@ -388,81 +460,17 @@ impl Pages {
                     .locator
                     .as_ref()
                     .is_some_and(|loc| !crate::locator::is_pure_xpath(loc.locator));
-                let reprobe_closed = AtomicBool::new(false);
-                let driver = &page.driver;
+                let reprobe_closed = Mutex::new(false);
                 let truthy = Box::pin(page_functions::until_truthy(
-                    || async {
-                        if wait.prepared.world() == World::Main && sync_closed {
-                            let loc = wait
-                                .locator
-                                .as_ref()
-                                .expect("invariant: sync_closed implies locator wait");
-                            let force = reprobe_closed.load(Ordering::Relaxed);
-                            let eval_single = || async {
-                                let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
-                                    driver,
-                                    &reads,
-                                    operation,
-                                    loc.locator,
-                                    loc.test_id_attribute,
-                                ))
-                                .await?
-                                else {
-                                    return Ok(Returned::Walked(json!({ "missing": 0 })));
-                                };
-                                Box::pin(reads.evaluate_captured_single_main(
-                                    &captured,
-                                    MainEvalAll {
-                                        get_item_call: guard::CALL_GET_EVAL_ITEM,
-                                        drop_call: guard::CALL_DROP_EVAL_TARGET,
-                                        function: loc.function,
-                                        arg: loc.arg,
-                                        operation,
-                                        scroll_collect: false,
-                                    },
-                                ))
-                                .await
-                            };
-                            if cdp.probe_main_closed_shadow_roots(force).await {
-                                return eval_single().await;
-                            }
-                            let returned = reads.evaluate(wait.prepared, operation).await?;
-                            if is_missing_target(&returned) {
-                                reprobe_closed.store(true, Ordering::Relaxed);
-                                if !force && cdp.probe_main_closed_shadow_roots(true).await {
-                                    return eval_single().await;
-                                }
-                            }
-                            return Ok(returned);
-                        }
-                        if wait.prepared.world() == World::Isolated && sync_closed {
-                            let force = reprobe_closed.load(Ordering::Relaxed);
-                            let sync_mode = if force {
-                                ClosedRootSync::Force
-                            } else {
-                                ClosedRootSync::Cached
-                            };
-                            let returned = reads
-                                .evaluate_with_closed_roots(wait.prepared, operation, sync_mode)
-                                .await?;
-                            if is_missing_target(&returned) {
-                                reprobe_closed.store(true, Ordering::Relaxed);
-                                if !force
-                                    && cdp.worlds().closed_roots_status(None, cdp.main_frame()).0
-                                        == ClosedRootsStatus::None
-                                {
-                                    return reads
-                                        .evaluate_with_closed_roots(
-                                            wait.prepared,
-                                            operation,
-                                            ClosedRootSync::Force,
-                                        )
-                                        .await;
-                                }
-                            }
-                            return Ok(returned);
-                        }
-                        reads.evaluate(wait.prepared, operation).await
+                    || {
+                        eval_wait_function_step(
+                            &page,
+                            &cdp,
+                            &reads,
+                            &wait,
+                            sync_closed,
+                            &reprobe_closed,
+                        )
                     },
                     operation,
                     (interval, deadline.clock()),

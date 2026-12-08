@@ -1698,10 +1698,11 @@ pub(crate) async fn wait(
         if should_probe_isolated_wait(
             &seen,
             step,
-            sync_closed,
-            sync.probed(),
-            reply.dom_mutated,
-            cdp.may_have_child_frames(),
+            WaitProbeFlags {
+                can_reprobe_main: sync_closed && !sync.probed(),
+                dom_mutated: reply.dom_mutated,
+                may_have_children: cdp.may_have_child_frames(),
+            },
         ) {
             probed_isolated = true;
             if let Some(isolated) = tokio::select! {
@@ -1721,48 +1722,57 @@ pub(crate) async fn wait(
                 seen = isolated;
             }
         }
-        match seen {
-            Seen::Ready { count } => return wait_ready(wait.awaited, count),
-            seen @ (Seen::Armed { .. }
-            | Seen::Scroll { .. }
-            | Seen::Focused { .. }
-            | Seen::Scrolled
-            | Seen::Done
-            | Seen::Selected { .. }
-            | Seen::Unsupported { .. }
-            | Seen::Answer { .. }
-            | Seen::Count { .. }
-            | Seen::Captured { .. }
-            | Seen::CapturedAll { .. }) => {
-                return Err(mismatched(&seen));
-            }
-            Seen::Invalid { selector, message } => {
-                return Err(locator::unparsed(selector.as_deref(), &message));
-            }
-            waiting @ Seen::Waiting { .. } => last = waiting,
+        match interpret_wait_seen(wait.awaited, seen)? {
+            WaitStepOutcome::Ready(waited) => return Ok(waited),
+            WaitStepOutcome::Waiting(waiting) => last = waiting,
         }
     }
 }
 
-fn should_probe_isolated_wait(
-    seen: &Seen,
-    step: Step,
-    sync_closed: bool,
-    main_synced: bool,
+#[derive(Clone, Copy)]
+struct WaitProbeFlags {
+    can_reprobe_main: bool,
     dom_mutated: bool,
     may_have_children: bool,
-) -> bool {
-    let can_reprobe_main = sync_closed && !main_synced;
+}
+
+enum WaitStepOutcome {
+    Ready(Waited),
+    Waiting(Seen),
+}
+
+fn interpret_wait_seen(awaited: Awaited, seen: Seen) -> Result<WaitStepOutcome, CallError> {
+    match seen {
+        Seen::Ready { count } => Ok(WaitStepOutcome::Ready(wait_ready(awaited, count)?)),
+        seen @ (Seen::Armed { .. }
+        | Seen::Scroll { .. }
+        | Seen::Focused { .. }
+        | Seen::Scrolled
+        | Seen::Done
+        | Seen::Selected { .. }
+        | Seen::Unsupported { .. }
+        | Seen::Answer { .. }
+        | Seen::Count { .. }
+        | Seen::Captured { .. }
+        | Seen::CapturedAll { .. }) => Err(mismatched(&seen)),
+        Seen::Invalid { selector, message } => {
+            Err(locator::unparsed(selector.as_deref(), &message))
+        }
+        waiting @ Seen::Waiting { .. } => Ok(WaitStepOutcome::Waiting(waiting)),
+    }
+}
+
+fn should_probe_isolated_wait(seen: &Seen, step: Step, flags: WaitProbeFlags) -> bool {
     match seen {
         Seen::Waiting {
             step: Step::Attached | Step::Count,
             ..
-        } => can_reprobe_main || may_have_children,
+        } => flags.can_reprobe_main || flags.may_have_children,
         Seen::Ready { .. } if matches!(step, Step::Hidden | Step::Detached | Step::Count) => {
-            (can_reprobe_main && dom_mutated) || may_have_children
+            (flags.can_reprobe_main && flags.dom_mutated) || flags.may_have_children
         }
         Seen::Ready { .. } if matches!(step, Step::Attached | Step::Visible) => {
-            can_reprobe_main && dom_mutated
+            flags.can_reprobe_main && flags.dom_mutated
         }
         _ => false,
     }
@@ -2402,10 +2412,6 @@ fn wait_deadline_error(wait: &Wait<'_>, last: Seen) -> CallError {
 /// `None`): resolves closed author shadow roots in the main frame if not
 /// already probed on this attempt, then probes same-origin iframes and
 /// cross-origin OOPIFs (including their closed shadow roots).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares the action turn, request, extras, and closed-root probe state across main-frame and child-frame fallbacks"
-)]
 async fn probe_isolated_action(
     page: &PageDriver,
     turn: &mut Turn,
@@ -2429,11 +2435,12 @@ async fn probe_isolated_action(
         request.test_id_attribute,
         extras,
     );
+    let sync_closed = !locator::is_pure_xpath(request.locator);
 
     // 1. Closed author shadow roots in the main frame (skipped when already
     //    synced on this attempt to prevent double-probing).
     if !main_already_synced
-        && !locator::is_pure_xpath(request.locator)
+        && sync_closed
         && let Ok(main_ctx) = turn.main_guard_world().await
         && cdp
             .sync_main_closed_shadow_roots(main_ctx, true)
@@ -2457,14 +2464,24 @@ async fn probe_isolated_action(
         return None;
     }
 
-    // 2. Child frames (same-origin iframes and cross-origin OOPIFs) and any
-    //    closed author shadow roots inside them.
+    probe_child_frames_action(page, &cdp, turn, &probe_arg, sync_closed).await
+}
+
+/// Probes same-origin iframes and cross-origin OOPIFs (and their closed author
+/// shadow roots when `sync_closed` is true) for an action target.
+async fn probe_child_frames_action(
+    page: &PageDriver,
+    cdp: &CdpPage,
+    turn: &mut Turn,
+    probe_arg: &check::CheckArgument<'_>,
+    sync_closed: bool,
+) -> Option<Seen> {
     for child in cdp.child_frames().await {
         let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
             continue;
         };
         let mut child_seen = match page
-            .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
+            .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, probe_arg)
             .await
         {
             Ok(seen) => seen,
@@ -2474,7 +2491,7 @@ async fn probe_isolated_action(
             }
             Err(Unanswered::Failed(_)) => continue,
         };
-        if !locator::is_pure_xpath(request.locator)
+        if sync_closed
             && matches!(
                 child_seen,
                 Some(Seen::Waiting {
@@ -2488,7 +2505,7 @@ async fn probe_isolated_action(
                 .is_present()
         {
             child_seen = match page
-                .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
+                .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, probe_arg)
                 .await
             {
                 Ok(seen) => seen,

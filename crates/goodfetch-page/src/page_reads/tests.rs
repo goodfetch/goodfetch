@@ -1959,15 +1959,13 @@ fn closed_shadow_root_reads_meet_c2_command_and_world_budgets() {
     });
 }
 
-/// Verifies three M3 `#3286` review fixes:
+/// Verifies two M3 `#3286` review fixes:
 /// 1. `call_guard_with_bundle` returns the post-`ContextGone`-retry `(ctx, bundle)`
 ///    rather than a stale pre-retry bundle handle.
 /// 2. `register_closed_shadow_roots` mints a distinct CDP `objectGroup` per call
 ///    so concurrent `PageEvent::read` syncs cannot release each other's handles.
-/// 3. `ensure_page_function_on` counts `Row::PageReadCommands`,
-///    `Row::PageReadDocumentWorlds`, and `Row::PageReadWorldCreations` (ADR 0140).
 #[test]
-fn guard_bundle_retry_unique_object_groups_and_page_function_counting() {
+fn guard_bundle_retry_and_unique_object_groups() {
     #[derive(Debug, Eq, PartialEq, serde::Deserialize)]
     struct GuardReply {
         value: i64,
@@ -2034,7 +2032,22 @@ fn guard_bundle_retry_unique_object_groups_and_page_function_counting() {
             "each closed-root registration must mint a unique CDP objectGroup"
         );
 
-        // 3. `ensure_page_function_on` counts C2 rows (commands, document worlds, world creations).
+        drop((reads, cdp, driver, played));
+        connection.await;
+    });
+}
+
+/// Verifies `ensure_page_function_on` counts `Row::PageReadCommands`,
+/// `Row::PageReadDocumentWorlds`, and `Row::PageReadWorldCreations` (ADR 0140).
+#[test]
+fn ensure_page_function_on_counts_c2_world_and_command_rows() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let cdp = CdpPage::of(&driver);
+        let reads = Reads::of(cdp.clone());
+        let mut browser = FakeBrowser::default();
+
         let call = crate::errors::Call::Action {
             operation: "locator.evaluate",
         };

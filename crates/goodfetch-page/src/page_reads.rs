@@ -572,6 +572,18 @@ impl Reads {
     /// # Errors
     ///
     /// The browser's failure as the code of `eval.operation`.
+    async fn drop_eval_handle(&self, captured: &CapturedAll, drop_call: &str) {
+        let _ = self
+            .cdp
+            .call_on_handle::<_, serde::de::IgnoredAny>(
+                &captured.guard_bundle,
+                drop_call,
+                &captured.eval_handle,
+                false,
+            )
+            .await;
+    }
+
     pub(crate) async fn evaluate_captured_all_main(
         &self,
         captured: &CapturedAll,
@@ -581,12 +593,9 @@ impl Reads {
             operation: eval.operation,
         };
         if captured.count == 0 {
-            let empty = if eval.scroll_collect {
-                page_functions::prepare_empty_scroll_collect_main(eval.function, eval.arg)
-            } else {
-                page_functions::prepare_empty_elements_main(eval.function, eval.arg)
-            };
-            return self.evaluate(&empty, eval.operation).await;
+            return self
+                .evaluate(&prepare_empty_all_main(&eval), eval.operation)
+                .await;
         }
         let object_group = next_eval_all_object_group();
         let mut resolved = Vec::with_capacity(usize::try_from(captured.count).unwrap_or(0));
@@ -608,15 +617,7 @@ impl Reads {
                         self.cdp.forget_main_guard_world(captured.guard_context);
                     }
                     self.cdp.release_object_group(None, &object_group).await;
-                    let _ = self
-                        .cdp
-                        .call_on_handle::<_, serde::de::IgnoredAny>(
-                            &captured.guard_bundle,
-                            eval.drop_call,
-                            &captured.eval_handle,
-                            false,
-                        )
-                        .await;
+                    self.drop_eval_handle(captured, eval.drop_call).await;
                     return Err(self.cdp.raised(call, &not_taken).await);
                 }
             };
@@ -629,37 +630,18 @@ impl Reads {
                 Ok(None) => {}
                 Err(not_taken) => {
                     self.cdp.release_object_group(None, &object_group).await;
-                    let _ = self
-                        .cdp
-                        .call_on_handle::<_, serde::de::IgnoredAny>(
-                            &captured.guard_bundle,
-                            eval.drop_call,
-                            &captured.eval_handle,
-                            false,
-                        )
-                        .await;
+                    self.drop_eval_handle(captured, eval.drop_call).await;
                     return Err(self.cdp.raised(call, &not_taken).await);
                 }
             }
         }
-        let _ = self
-            .cdp
-            .call_on_handle::<_, serde::de::IgnoredAny>(
-                &captured.guard_bundle,
-                eval.drop_call,
-                &captured.eval_handle,
-                false,
-            )
-            .await;
+        self.drop_eval_handle(captured, eval.drop_call).await;
 
         let Some((first, rest)) = resolved.split_first() else {
             self.cdp.release_object_group(None, &object_group).await;
-            let empty = if eval.scroll_collect {
-                page_functions::prepare_empty_scroll_collect_main(eval.function, eval.arg)
-            } else {
-                page_functions::prepare_empty_elements_main(eval.function, eval.arg)
-            };
-            return self.evaluate(&empty, eval.operation).await;
+            return self
+                .evaluate(&prepare_empty_all_main(&eval), eval.operation)
+                .await;
         };
         let declaration = if eval.scroll_collect {
             page_functions::prepare_scroll_collect_on_elements_main(eval.function, eval.arg)
@@ -952,6 +934,87 @@ async fn evaluate(
     }
 }
 
+fn prepare_empty_all_main(eval: &MainEvalAll<'_>) -> Prepared {
+    if eval.scroll_collect {
+        page_functions::prepare_empty_scroll_collect_main(eval.function, eval.arg)
+    } else {
+        page_functions::prepare_empty_elements_main(eval.function, eval.arg)
+    }
+}
+
+/// Ensures the main frame's kept page-functions isolated world and walker
+/// handle exist, returning `Ok(None)` when `ContextGone` asks the caller to
+/// retry on attempt 0.
+async fn ensure_main_page_function_world(
+    cdp: &CdpPage,
+    call: &Call,
+    attempt: usize,
+) -> Result<Option<(crate::cdp::ExecutionContextId, Arc<str>)>, CallError> {
+    let work = cdp.work();
+    let frame = cdp.main_frame();
+    let worlds = cdp.worlds();
+    let (kept_context, kept_walker, generation) = worlds.main_page_function(frame);
+    let context = if let Some(context) = kept_context {
+        context
+    } else {
+        work.count(Row::PageReadCommands);
+        work.count(Row::PageReadDocumentWorlds);
+        let made = match cdp.page_function_world().await {
+            Ok(made) => made,
+            Err(not_taken) if not_taken.context_gone() && attempt == 0 => return Ok(None),
+            Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+        };
+        if worlds.keep_main_page_function_world(frame, made, generation) {
+            work.count(Row::PageReadWorldCreations);
+        }
+        made
+    };
+    let walker = if let Some(walker) = kept_walker {
+        walker
+    } else {
+        work.count(Row::PageReadCommands);
+        match cdp
+            .install_page_function_walker(context, page_functions::walker_installer())
+            .await
+        {
+            Ok(Ok(Some(object_id))) => {
+                let handle: Arc<str> = Arc::from(object_id);
+                worlds.keep_main_page_function_walker(
+                    frame,
+                    context,
+                    Arc::clone(&handle),
+                    generation,
+                );
+                handle
+            }
+            Ok(Ok(None)) => {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "the browser returned no remote-object handle for the page-function walker",
+                ));
+            }
+            Ok(Err(thrown)) => {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "installing the page-function walker threw in the page: {}",
+                        thrown.0
+                    ),
+                ));
+            }
+            Err(not_taken) if not_taken.context_gone() => {
+                worlds.forget_main_page_function(frame, context);
+                if attempt == 0 {
+                    return Ok(None);
+                }
+                return Err(cdp.raised(call, &not_taken).await);
+            }
+            Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
+        }
+    };
+    Ok(Some((context, walker)))
+}
+
 /// Runs an isolated-world page function `call_on_handle` in the main frame's
 /// kept page-functions world, creating the world and installing the walker
 /// bundle at most once per frame and document and counting C2's work
@@ -967,64 +1030,9 @@ async fn evaluate_isolated(
     let worlds = cdp.worlds();
 
     for attempt in 0..2 {
-        let (kept_context, kept_walker, generation) = worlds.main_page_function(frame);
-        let context = if let Some(context) = kept_context {
-            context
-        } else {
-            work.count(Row::PageReadCommands);
-            work.count(Row::PageReadDocumentWorlds);
-            let made = match cdp.page_function_world().await {
-                Ok(made) => made,
-                Err(not_taken) if not_taken.context_gone() && attempt == 0 => continue,
-                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
-            };
-            if worlds.keep_main_page_function_world(frame, made, generation) {
-                work.count(Row::PageReadWorldCreations);
-            }
-            made
-        };
-        let walker = if let Some(walker) = kept_walker {
-            walker
-        } else {
-            work.count(Row::PageReadCommands);
-            match cdp
-                .install_page_function_walker(context, page_functions::walker_installer())
-                .await
-            {
-                Ok(Ok(Some(object_id))) => {
-                    let handle: Arc<str> = Arc::from(object_id);
-                    worlds.keep_main_page_function_walker(
-                        frame,
-                        context,
-                        Arc::clone(&handle),
-                        generation,
-                    );
-                    handle
-                }
-                Ok(Ok(None)) => {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        "the browser returned no remote-object handle for the page-function walker",
-                    ));
-                }
-                Ok(Err(thrown)) => {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!(
-                            "installing the page-function walker threw in the page: {}",
-                            thrown.0
-                        ),
-                    ));
-                }
-                Err(not_taken) if not_taken.context_gone() => {
-                    worlds.forget_main_page_function(frame, context);
-                    if attempt == 0 {
-                        continue;
-                    }
-                    return Err(cdp.raised(call, &not_taken).await);
-                }
-                Err(not_taken) => return Err(cdp.raised(call, &not_taken).await),
-            }
+        let Some((context, walker)) = ensure_main_page_function_world(cdp, call, attempt).await?
+        else {
+            continue;
         };
         let sync = match sync_closed {
             ClosedRootSync::None => ClosedRootsSync::SkippedNone,

@@ -13,6 +13,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::files::UploadId;
 use super::input::{MouseButton, input as acted_operation};
 use super::{ARRIVED_IN, Locator};
 use crate::catalog::{Operation, OperationClass, OperationKind, Reach, Stability, schema_of};
@@ -176,21 +177,42 @@ pub struct SelectedOptions {
     pub values: Vec<String>,
 }
 
-/// One in-memory file passed to `locator.set_input_files` (ADR 0085).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// One file passed to `locator.set_input_files` or `file_chooser.set_files`
+/// (ADRs 0056 and 0085): pass exactly one of `upload_id` (a file streamed into
+/// the Run's directory with `run.upload_file`), `path` (a file on the engine's
+/// machine, refused on a Daemon with accounts), or `name` + `content_base64`
+/// (an in-memory file).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InputFile {
-    /// The file name exposed on `File.name` (e.g. `"report.txt"`).
+    /// Handle of a file streamed into the Run's directory by `run.upload_file`
+    /// (works through any engine: Attached, Daemon, Daemon with accounts or
+    /// remote).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub name: String,
-    /// The MIME type exposed on `File.type` (e.g. `"text/plain"`); empty when
-    /// absent.
+    pub upload_id: Option<UploadId>,
+    /// Path to a file on the engine's machine (allowed only on an engine
+    /// without accounts; refused on a Daemon with accounts or an Exposed
+    /// Daemon, ADR 0056).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub path: Option<String>,
+    /// The file name exposed on `File.name` (e.g. `"report.txt"`), required
+    /// for an in-memory file (`content_base64`) and optional to override the
+    /// name of a `path` upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub name: Option<String>,
+    /// The MIME type exposed on `File.type` (e.g. `"text/plain"`); inferred
+    /// from the file name when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub mime_type: Option<String>,
-    /// The file's bytes encoded in standard Base64 (RFC 4648).
+    /// The file's bytes encoded in standard Base64 (RFC 4648) for an in-memory
+    /// file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub content_base64: String,
+    pub content_base64: Option<String>,
 }
 
 /// What `locator.set_input_files` takes: the locator, the files to attach

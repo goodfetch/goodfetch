@@ -69,6 +69,7 @@ mod state_import;
 mod sync;
 mod trace;
 pub mod turns;
+mod uploads;
 pub mod url_pattern;
 mod version_check;
 mod wall_state;

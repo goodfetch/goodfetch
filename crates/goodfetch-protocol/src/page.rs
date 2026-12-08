@@ -62,6 +62,7 @@ pub mod cdp_url;
 pub mod dialog;
 pub mod emulation;
 pub mod events;
+pub mod files;
 pub mod functions;
 pub mod identity;
 pub mod input;
@@ -2401,6 +2402,8 @@ pub const ENTRIES: Entries = Entries {
         lend::PAGE_LEND,
         lend::CDP_ENDPOINT_CLOSE,
         borrow::RUN_BORROW,
+        files::RUN_UPLOAD_FILE,
+        files::FILE_CHOOSER_SET_FILES,
     ],
     events: &[
         PAGE_DOWNLOAD,
@@ -2419,6 +2422,7 @@ pub const ENTRIES: Entries = Entries {
         PAGE_CRASH,
         PAGE_CLOSE,
         PAGE_POPUP,
+        files::PAGE_FILE_CHOOSER,
         SESSION_PAGE,
         cdp_session::CDP_SESSION_EVENT,
     ],

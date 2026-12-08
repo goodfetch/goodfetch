@@ -111,6 +111,7 @@ use goodfetch_protocol::page::events::{
     WEB_SOCKET_CLOSE, WEB_SOCKET_FRAME_RECEIVED, WEB_SOCKET_FRAME_SENT, WebSocketClosed,
     WebSocketFrame,
 };
+use goodfetch_protocol::page::files::{FileChooserId, PAGE_FILE_CHOOSER, PageFileChooser};
 use goodfetch_protocol::page::{
     BodyHandle, PageId, PageResponse, RESPONSE_TRUNCATED, ResponseTruncatedDetails,
 };
@@ -482,6 +483,23 @@ const BATCH_LIMIT: usize = 256;
 /// line shows its call.
 const BODY_READ_TARGET: &str = "goodfetch::page::body_read";
 
+/// How many open file choosers a page remembers at most for
+/// `file_chooser.set_files`.
+const FILE_CHOOSER_LIMIT: usize = 64;
+
+/// One file chooser dialog opened by the page (`Page.fileChooserOpened`) and
+/// answered by `file_chooser.set_files` (ADR 0085).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingFileChooser {
+    /// Out-of-process frame session that emitted the event, or `None` for the
+    /// page's main session.
+    pub(crate) session: Option<TargetSession>,
+    /// CDP `backendNodeId` of the `<input type="file">` element.
+    pub(crate) backend_node_id: Option<i64>,
+    /// Whether the file chooser accepts multiple files.
+    pub(crate) is_multiple: bool,
+}
+
 #[derive(Default)]
 struct State {
     /// The calls that listen to each event.
@@ -490,9 +508,19 @@ struct State {
     work: CountedWork,
     /// The number the next listener takes.
     next_listener: u64,
+    /// How many lazy domain-arming tasks (`Runtime.enable` or
+    /// `Page.setInterceptFileChooserDialog`) are currently in flight.
+    arming_count: usize,
     /// When the `Runtime` domain was asked for, in milliseconds since the
     /// epoch: what the browser replays from before is passed over.
     runtime_since: Option<f64>,
+    /// Whether `Page.setInterceptFileChooserDialog(enabled: true)` has been
+    /// requested for this page while a `file_chooser` listener is active.
+    file_chooser_intercepting: bool,
+    /// The sequence number for the next `FileChooserId`.
+    next_file_chooser: u64,
+    /// The latest file choosers opened on this page, keyed by `FileChooserId`.
+    file_choosers: Latest<PendingFileChooser, FILE_CHOOSER_LIMIT>,
     /// Whether the page started a download during the current request
     /// (ADR 0143: a page that started a download closes instead of becoming
     /// a Spare page).
@@ -730,14 +758,21 @@ impl Listening {
 /// task of the Run's, so a `page.on` cancelled meanwhile neither leaves it off
 /// nor keeps the page's calls waiting: the answer goes to the call that asked,
 /// if it is still there, and the page's calls wait no more.
-fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>> {
-    /// Ends the arming however the task ends.
-    struct ArmingEnds(Arc<Shared>);
-    impl Drop for ArmingEnds {
-        fn drop(&mut self) {
+/// Ends one in-flight lazy arming task, clearing `shared.arming` only when no
+/// other arming task remains active.
+struct ArmingEnds(Arc<Shared>);
+
+impl Drop for ArmingEnds {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.arming_count = state.arming_count.saturating_sub(1);
+        if state.arming_count == 0 {
             self.0.arming.send_replace(false);
         }
     }
+}
+
+fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>> {
     let (answer, answered) = oneshot::channel();
     let ending = ArmingEnds(Arc::clone(shared));
     let stopping = shared.run.identity.owner().child_token();
@@ -761,6 +796,57 @@ fn arm_runtime(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>>
         let _ = answer.send(enabled);
     });
     answered
+}
+
+/// Turns `Page.setInterceptFileChooserDialog` on, on the page and every
+/// attached out-of-process frame, as a task of the Run's so a subsequent click
+/// waits behind `shared.arming` until Chromium intercepts the chooser dialog
+/// (ADR 0085).
+fn arm_file_chooser(shared: &Arc<Shared>) -> oneshot::Receiver<Result<(), CallError>> {
+    let (answer, answered) = oneshot::channel();
+    let ending = ArmingEnds(Arc::clone(shared));
+    let stopping = shared.run.identity.owner().child_token();
+    shared.spawn(async move {
+        let enabled = tokio::select! {
+            biased;
+            () = stopping.cancelled() => {
+                drop(ending);
+                return;
+            }
+            enabled = async {
+                let shared = &ending.0;
+                let enabled = shared.cdp.intercept_file_chooser_opening(true).await;
+                if enabled.is_ok() {
+                    enable_file_chooser_on_frames(shared).await;
+                }
+                enabled
+            } => enabled,
+        };
+        drop(ending);
+        let _ = answer.send(enabled);
+    });
+    answered
+}
+
+async fn enable_file_chooser_on_frames(shared: &Shared) {
+    let frames: Vec<TargetSession> = {
+        let mut state = lock(&shared.state);
+        state.frames.retain(|(_, gone)| !gone.is_cancelled());
+        state
+            .frames
+            .iter()
+            .map(|(session, _)| session.clone())
+            .collect()
+    };
+    for session in frames {
+        if let Err(error) = shared
+            .cdp
+            .intercept_frame_file_chooser_opening(&session, true)
+            .await
+        {
+            tracing::debug!(%error, "an out-of-process frame went before file chooser interception enabled");
+        }
+    }
 }
 
 /// Turns `Runtime` on in each of the page's out-of-process frames, once a
@@ -869,13 +955,16 @@ impl PageEvents {
                 let events = shared.cdp.frame_events(&session);
                 // Listed before its console is asked for, so a call that
                 // listens from now turns it on here, or finds it on.
-                let console = if kind == ChildKind::Frame {
+                let (console, file_chooser) = if kind == ChildKind::Frame {
                     let mut state = lock(&shared.state);
                     state.frames.retain(|(_, gone)| !gone.is_cancelled());
                     state.frames.push((session.clone(), gone.clone()));
-                    state.runtime_since.is_some()
+                    (
+                        state.runtime_since.is_some(),
+                        state.file_chooser_intercepting,
+                    )
                 } else {
-                    false
+                    (false, false)
                 };
                 match shared.cdp.follow_frame_network(&session).await {
                     Ok(()) => {
@@ -883,6 +972,14 @@ impl PageEvents {
                             && let Err(failure) = shared.cdp.follow_frame_console(&session).await
                         {
                             tracing::debug!(%failure, "an out-of-process frame went before its console was read");
+                        }
+                        if file_chooser
+                            && let Err(failure) = shared
+                                .cdp
+                                .intercept_frame_file_chooser(&session, true)
+                                .await
+                        {
+                            tracing::debug!(%failure, "an out-of-process frame went before file chooser interception enabled");
                         }
                         shared.spawn(read_frame(events, gone, session, Arc::clone(&shared)));
                     }
@@ -988,16 +1085,30 @@ impl PageEvents {
         let runtime = needs_runtime && state.runtime_since.is_none();
         if runtime {
             state.runtime_since = Some(millis_since_epoch(self.shared.clock.wall()));
+            state.arming_count += 1;
+            self.shared.arming.send_replace(true);
+        }
+        let file_chooser = event == PageEventName::FileChooser && !state.file_chooser_intercepting;
+        if file_chooser {
+            state.file_chooser_intercepting = true;
+            state.arming_count += 1;
             self.shared.arming.send_replace(true);
         }
         drop(state);
+        let armed = if runtime {
+            Some(arm_runtime(&self.shared))
+        } else if file_chooser {
+            Some(arm_file_chooser(&self.shared))
+        } else {
+            None
+        };
         Listening {
             shared: Arc::clone(&self.shared),
             event,
             id,
             events,
             overflowed: overflow,
-            armed: runtime.then(|| arm_runtime(&self.shared)),
+            armed,
         }
     }
 
@@ -1070,6 +1181,7 @@ impl PageEvents {
         state.request_waiters.clear();
         state.response_waiters.clear();
         state.url_waiters.clear();
+        state.file_choosers = Latest::default();
         state.kept = Latest::default();
         state.requested = Latest::default();
         state.staged.clear();
@@ -1089,10 +1201,12 @@ impl PageEvents {
         state.request_waiters.clear();
         state.response_waiters.clear();
         state.url_waiters.clear();
+        state.file_choosers = Latest::default();
         state.kept = Latest::default();
         state.requested = Latest::default();
         state.staged.clear();
         state.download_started = false;
+        state.file_choosers = Latest::default();
         let _ = state.observing.take();
     }
 
@@ -1147,39 +1261,60 @@ impl PageEvents {
         lock(&self.shared.state).download_started
     }
 
-    /// Disables `Runtime` on the page and every attached out-of-process frame
-    /// if a `page.on` listener enabled it during this request, after waiting
-    /// for any in-flight arming to finish (owner decision 2026-11-10; #2182).
-    /// Returns `true` when `Runtime` was never enabled or every `Runtime.disable`
-    /// succeeded, and `false` if any disable failed so the page closes.
+    /// Looks up a previously opened file chooser by its [`FileChooserId`].
+    pub(crate) fn file_chooser(&self, id: &FileChooserId) -> Option<PendingFileChooser> {
+        lock(&self.shared.state).file_choosers.get(&id.0).cloned()
+    }
+
+    /// Disables `Runtime` (and file chooser interception) on the page and
+    /// every attached out-of-process frame if a `page.on` listener enabled
+    /// them during this request, after waiting for any in-flight arming to
+    /// finish (owner decision 2026-11-10; #2182).
+    /// Returns `true` when neither was enabled or every disable succeeded,
+    /// and `false` if any disable failed so the page closes.
     pub(crate) async fn disable_runtime_for_release(&self) -> bool {
         if let Some(arming) = self.arming() {
             arming.await;
         }
-        let frames: Option<Vec<TargetSession>> = {
+        let (disable_runtime, disable_chooser, frames): (bool, bool, Vec<TargetSession>) = {
             let mut state = lock(&self.shared.state);
-            if state.runtime_since.take().is_none() {
-                None
-            } else {
-                state.frames.retain(|(_, gone)| !gone.is_cancelled());
-                Some(
-                    state
-                        .frames
-                        .iter()
-                        .map(|(session, _)| session.clone())
-                        .collect(),
-                )
+            let runtime = state.runtime_since.take().is_some();
+            let chooser = std::mem::take(&mut state.file_chooser_intercepting);
+            if !runtime && !chooser {
+                return true;
             }
+            state.frames.retain(|(_, gone)| !gone.is_cancelled());
+            let frames = state
+                .frames
+                .iter()
+                .map(|(session, _)| session.clone())
+                .collect();
+            (runtime, chooser, frames)
         };
-        let Some(frames) = frames else {
-            return true;
-        };
-        if self.shared.cdp.stop_console().await.is_err() {
-            return false;
-        }
-        for session in frames {
-            if self.shared.cdp.stop_frame_console(&session).await.is_err() {
+        if disable_runtime {
+            if self.shared.cdp.stop_console().await.is_err() {
                 return false;
+            }
+            for session in &frames {
+                if self.shared.cdp.stop_frame_console(session).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        if disable_chooser {
+            if self.shared.cdp.stop_file_chooser().await.is_err() {
+                return false;
+            }
+            for session in &frames {
+                if self
+                    .shared
+                    .cdp
+                    .intercept_frame_file_chooser(session, false)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
             }
         }
         true
@@ -1714,6 +1849,7 @@ fn answer_every_waiter(shared: &Shared) {
         state.request_waiters.clear();
         state.response_waiters.clear();
         state.url_waiters.clear();
+        state.file_choosers = Latest::default();
     }
     shared.gone.send_replace(true);
     shared.changed.notify_waiters();
@@ -1955,6 +2091,32 @@ fn take_in_locked(
         }
         FollowedEvent::DownloadWillBegin => {
             state.download_started = true;
+        }
+        FollowedEvent::FileChooserOpened {
+            multiple,
+            backend_node_id,
+        } => {
+            state.next_file_chooser += 1;
+            let page_id = shared.page_id();
+            let file_chooser_id = FileChooserId::of(&page_id, state.next_file_chooser);
+            state.file_choosers.keep(
+                file_chooser_id.0.clone(),
+                PendingFileChooser {
+                    session: session.cloned(),
+                    backend_node_id,
+                    is_multiple: multiple,
+                },
+            );
+            emit_with(
+                state,
+                PageEventName::FileChooser,
+                &PAGE_FILE_CHOOSER,
+                || PageFileChooser {
+                    page_id,
+                    file_chooser_id,
+                    is_multiple: multiple,
+                },
+            );
         }
         event @ (FollowedEvent::FrameNavigated(_)
         | FollowedEvent::NavigatedWithinDocument { .. }

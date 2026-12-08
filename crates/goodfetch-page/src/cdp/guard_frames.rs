@@ -279,6 +279,108 @@ impl CdpPage {
             .await
             .map(drop)
     }
+
+    /// Takes the `<input type="file">` element stashed by `check.js` in the
+    /// guard's isolated world `context` on `session` (or the page's main
+    /// session when `None`), sets its files through `DOM.setFileInputFiles`,
+    /// and releases the temporary remote object handle (ADRs 0056 and 0085).
+    ///
+    /// Returns `Ok(true)` once `DOM.setFileInputFiles` succeeded, or
+    /// `Ok(false)` when the execution context or stashed element went away so
+    /// the guard loop should retry.
+    pub(crate) async fn set_guard_file_input_files(
+        &self,
+        session: Option<&TargetSession>,
+        context: i64,
+        files: &[String],
+        call: &Call,
+    ) -> Result<bool, CallError> {
+        const TAKE_FILE_INPUT: &str = "(() => { \
+            const k = Symbol.for('goodfetch.guard.fileInput'); \
+            const el = globalThis[k]; \
+            delete globalThis[k]; \
+            return el; \
+        })()";
+        let eval = self
+            .page
+            .command_target(
+                session,
+                &runtime::EvaluateParams {
+                    expression: TAKE_FILE_INPUT.to_owned(),
+                    object_group: None,
+                    include_command_line_api: None,
+                    silent: Some(true),
+                    context_id: Some(context),
+                    return_by_value: Some(false),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: Some(false),
+                    throw_on_side_effect: None,
+                    timeout: None,
+                    disable_breaks: None,
+                    repl_mode: None,
+                    allow_unsafe_eval_blocked_by_csp: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await;
+        let eval = match eval {
+            Ok(eval) => eval,
+            Err(goodfetch_cdp::Failure::Refused {
+                refusal: goodfetch_cdp::Refusal::ContextGone,
+                ..
+            }) => return Ok(false),
+            Err(failure) => return Err(self.page.raised(call, &failure).await),
+        };
+        let Some(object_id) = eval.result.object_id else {
+            return Ok(false);
+        };
+        let params = dom::SetFileInputFilesParams {
+            files: files.to_vec(),
+            node_id: None,
+            backend_node_id: None,
+            object_id: Some(object_id.clone()),
+        };
+        let set_result = match session {
+            Some(target) => self.page.command_for_on(target, &params, call).await,
+            None => self.page.command_for(&params, call).await,
+        };
+        let _ = self
+            .page
+            .command_target(
+                session,
+                &runtime::ReleaseObjectParams {
+                    object_id: object_id.clone(),
+                },
+            )
+            .await;
+        set_result.map(|_| true)
+    }
+
+    /// Sets `files` on the `<input type="file">` identified by
+    /// `backend_node_id` on `session` (or the page's main session when `None`)
+    /// through `DOM.setFileInputFiles`, answering a `Page.fileChooserOpened`
+    /// event (ADRs 0056 and 0085).
+    pub(crate) async fn set_file_input_files_by_backend_node(
+        &self,
+        session: Option<&TargetSession>,
+        backend_node_id: i64,
+        files: &[String],
+        call: &Call,
+    ) -> Result<(), CallError> {
+        let params = dom::SetFileInputFilesParams {
+            files: files.to_vec(),
+            node_id: None,
+            backend_node_id: Some(backend_node_id),
+            object_id: None,
+        };
+        match session {
+            Some(target) => self.page.command_for_on(target, &params, call).await,
+            None => self.page.command_for(&params, call).await,
+        }
+        .map(drop)
+    }
 }
 
 fn collect_closed_shadow_roots(node: &dom::Node, out: &mut Vec<(i64, i64)>) {

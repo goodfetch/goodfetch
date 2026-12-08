@@ -735,6 +735,29 @@ impl Turn {
         self.cdp.pointer_wheel(anchor, delta, &self.call).await
     }
 
+    /// Sets `files` (staged inside the Run's directory) on the
+    /// `<input type="file">` stashed by `check.js` in the active target
+    /// frame's guard world via `DOM.setFileInputFiles` (ADRs 0056 and 0085).
+    ///
+    /// Returns `Ok(true)` once the files are set, or `Ok(false)` when the
+    /// execution context or element went away so the guard loop retries.
+    pub(crate) async fn set_file_input_files(
+        &mut self,
+        files: &[String],
+    ) -> Result<bool, CallError> {
+        let (session, context) = match self.target_frame.clone() {
+            Some((session, _frame_id, context)) => (Some(session), context),
+            None => match self.guard_world().await {
+                Ok(context) => (None, context),
+                Err(Unanswered::WorldGone) => return Ok(false),
+                Err(Unanswered::Failed(error)) => return Err(error),
+            },
+        };
+        self.cdp
+            .set_guard_file_input_files(session.as_ref(), context, files, &self.call)
+            .await
+    }
+
     /// The page's keyboard and mouse state held across gestures (ADR 0085).
     pub(crate) fn devices(&mut self) -> &mut crate::gesture_order::Devices {
         self.granted.devices()

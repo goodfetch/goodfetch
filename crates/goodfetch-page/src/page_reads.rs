@@ -5,6 +5,10 @@
 //! of the Page API reads once its Page's owner granted it ([`Reads`], from
 //! `PageOwner::reads`), one round trip; the Page's own work, its
 //! navigations' judgements and its parts' reads, reads as the owner's own.
+//!
+//! Size: one concern, the single `Reads` boundary that pairs a page's
+//! [`PageWorlds`] with CDP document reads, guard-world gesture calls, and
+//! closed-shadow cross-world evaluation transfers.
 
 use std::sync::Arc;
 

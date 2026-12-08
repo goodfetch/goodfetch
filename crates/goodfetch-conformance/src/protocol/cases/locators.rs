@@ -1,6 +1,10 @@
 //! Page API conformance cases for Playwright locator constructors, XPath,
-//! `locator.test_id_attribute` scoping, and open shadow roots (ADR 0085;
-//! spec #576, ticket #3275).
+//! `locator.test_id_attribute` scoping, open and closed shadow roots, and
+//! `locator.evaluate` (ADR 0085, ADR 0121; spec #576, tickets #3275, #3286).
+//!
+//! Size: one concern, the locator conformance suite's `Case` table and the
+//! assertions its selector, shadow-root, and `locator.evaluate` cases share
+//! against the proving ground.
 
 mod actions;
 
